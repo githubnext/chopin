@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createOutput } from "./output";
-import { ask, describePermission, permissionMemory } from "./permission";
+import { ask, describePermission, permissionMemory, PROMPT_CHARS, promptLines } from "./permission";
 import { PassThrough } from "node:stream";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { shownText } from "./terminal-text";
@@ -223,6 +223,19 @@ test("a permission request shows the tool kind and the actual command, paths or 
 	}))).toEqual(["edit: Edit file", "/w/a.ts:3", "/w/b.ts"]);
 	expect(describePermission(request({ title: "Fetch", rawInput: { url: "https://x.test" } })))
 		.toEqual(["tool: Fetch", '{"url":"https://x.test"}']);
+});
+
+test("a permission question shows all of what the agent asks when it fits, else its head and where the whole of it is", () => {
+	let fits = ["Allow execute: ls?", "  $ ls", "1. Allow once"];
+	expect(promptLines(fits, "/q/1.txt")).toBe(fits);
+	// One line past the characters the terminal shows is cut there, and the rest is named.
+	let long = [`Allow execute: ${"x".repeat(20_000)}?`, "1. Allow once"];
+	let shown = promptLines(long, "/q/2.txt");
+	expect(shown).toHaveLength(2);
+	expect(shown[0]).toHaveLength(PROMPT_CHARS);
+	expect(shown[1]).toBe(
+		"… 1 more line not shown. All of what the agent asks is in /q/2.txt: read it before you answer.",
+	);
 });
 
 test("always allow is remembered for that tool kind only", () => {

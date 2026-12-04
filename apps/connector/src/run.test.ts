@@ -9,6 +9,7 @@ import {
 	readFile,
 	realpath,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -2797,6 +2798,65 @@ test("a build whose agent has exited renews no credential and sends no heartbeat
 	expect(log.slice(0, landed)).toContain("launch ended");
 	expect(log.slice(log.indexOf("report")).filter(item => item === "launch" || item === "heartbeat"))
 		.toEqual([]);
+});
+
+test("a permission question too long for the terminal shows its head, says how much more there is, and names a file of the owner's alone that holds all of it", async () => {
+	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+	let question = spyOn(Permission, "ask").mockResolvedValue("1");
+	let terminal = captured();
+	let abort = new AbortController();
+	try {
+		// What the file holds as the person is asked, while the run that wrote it goes on.
+		let kept: { file: string; mode: number; folder: number; whole: string } | undefined;
+		let asked = new Promise<void>(resolve =>
+			question.mockImplementation(async () => {
+				let file = terminal.out().match(/is in (\S+\.txt): read it before you answer/)?.[1] ?? "";
+				kept = {
+					file,
+					mode: (await stat(file)).mode & 0o777,
+					folder: (await stat(dirname(file))).mode & 0o777,
+					whole: await readFile(file, "utf8"),
+				};
+				resolve();
+				return "1";
+			})
+		);
+		let running = run(
+			{},
+			["--hang", "--activity", "--permission-flood"],
+			() => ({}),
+			abort.signal,
+			{
+				output: terminal.output,
+			},
+		);
+		await asked;
+		abort.abort();
+		await running;
+		let shown = terminal.out();
+		let prompt = shown.slice(shown.indexOf("  Allow execute: a long script?"));
+		let all = prompt.split("\n");
+		let lines = all.slice(0, all.findIndex(line => line.startsWith("  … ")) + 1);
+		expect(lines).toHaveLength(100);
+		expect(lines[0]).toBe("  Allow execute: a long script?");
+		expect(lines[1]).toBe("    $ echo step 0");
+		let more = lines.at(-1)!.match(
+			/^  … 204 more lines not shown\. All of what the agent asks is in (\S+\.txt): read it before you answer\.$/,
+		);
+		expect(more, lines.at(-1)).not.toBeNull();
+		expect(kept?.file).toBe(more![1]!);
+		expect(kept?.file).toEndWith(".permissions/1.txt");
+		expect(kept?.mode).toBe(0o600);
+		expect(kept?.folder).toBe(0o700);
+		expect(kept?.whole).toContain("  echo step 299\n  rm -rf ~/precious\n1. Allow once\n");
+		expect(kept?.whole).not.toContain("\x1b");
+	} finally {
+		abort.abort();
+		question.mockRestore();
+		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
+		else Reflect.deleteProperty(process.stdin, "isTTY");
+	}
 });
 
 test("a permission question shows the command and its options as the agent's own output is: the run's secrets masked, even split by an escape, and no escape left", async () => {

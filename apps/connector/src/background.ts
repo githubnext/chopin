@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { errorLine } from "./terminal-text";
 
 /**
  * What chopin starts and doesn't wait on: a promise, or a callback a timer or an event runs. One
@@ -53,16 +54,12 @@ export function removeQuietlySync(path: string, recursive = false) {
 
 function gone(path: string, error: unknown) {
 	if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-	console.error(`chopin couldn't remove ${path} (${said(error)}), and left it.`);
+	console.error(`chopin couldn't remove ${path} (${errorLine(error)}), and left it.`);
 	return false;
 }
 
 function failed(what: string, error: unknown) {
-	console.error(`chopin couldn't ${what} (${said(error)}), and goes on.`);
-}
-
-function said(error: unknown) {
-	return error instanceof Error ? error.message : String(error);
+	console.error(`chopin couldn't ${what} (${errorLine(error)}), and goes on.`);
 }
 
 function thenable(value: unknown): value is PromiseLike<unknown> {

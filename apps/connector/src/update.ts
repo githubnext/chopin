@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fetchBytes } from "./download";
 import { jsonObject } from "./mcp";
 import { VERSION } from "./version";
+import { shownText } from "./terminal-text";
 
 /**
  * `chopin update [version]`: install a release over the running binary, verified as install.sh
@@ -46,7 +47,7 @@ async function download(url: string) {
 function releaseVersion(tag: string) {
 	let version = tag.replace(/^cli-/, "").replace(/^v/, "");
 	if (!/^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/.test(version)) {
-		fail(`"${version}" is not a version like 0.2.0.`);
+		fail(`"${shownText(version)}" is not a version like 0.2.0.`);
 	}
 	return version;
 }
@@ -219,7 +220,9 @@ export async function update(
 		if (!version) {
 			version = await newest(api);
 			log(
-				`Could not ask ${options.server} which chopin to install (${wanted.reason}), `
+				`Could not ask ${options.server} which chopin to install (${
+					shownText(wanted.reason ?? "")
+				}), `
 					+ `so installing the newest release, ${version}, instead.`,
 			);
 		}
@@ -278,7 +281,7 @@ export async function update(
 		if (!ran.success) {
 			fail(
 				`the downloaded chopin does not run on this machine: ${
-					(ran.stdout.toString() + ran.stderr.toString()).trim()
+					shownText(ran.stdout.toString() + ran.stderr.toString())
 				}`,
 			);
 		}

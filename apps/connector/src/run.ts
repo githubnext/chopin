@@ -56,7 +56,7 @@ import {
 import type { AgentInfo } from "./acp";
 import { blockedText, endingOf } from "./ending";
 import { createOutput, type JobKind, type Output } from "./output";
-import { ask, describePermission, permissionMemory } from "./permission";
+import { ask, describePermission, permissionMemory, promptLines } from "./permission";
 import type { Sandbox } from "./sandbox";
 import {
 	type AgentStore,
@@ -70,6 +70,7 @@ import {
 	agentFolder,
 	endWorkspace,
 	noPushEnvironment,
+	permissionFolder,
 	prepareWorkspace,
 	runAttempt,
 	type StartFailures,
@@ -77,7 +78,7 @@ import {
 } from "./workspace";
 import type { Checkouts } from "./checkouts";
 import { endGuestLaunch, type GuestFolder, guestFolder, makeGuestFolder } from "./guests";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunOutcome } from "./workspace";
 import { implementationPrompt, liveImplementationPrompt, rebuildPrompt } from "./implementation";
@@ -376,11 +377,13 @@ export async function runWork(
 	 */
 	let issued: Promise<GitHubToken> | undefined;
 	let github: GitHubToken | undefined;
-	let tokens = guest
-		? tokenFolder(guest.slot)
-		: tokenFolder(
-			join(options.directory, "runs", runAttempt(input.id, implementation ? 1 : claim.generation)),
-		);
+	/** The run's own worktree, beside which its token folder is, and a guest launch's slot. */
+	let runPath = guest
+		? guest.slot
+		: join(options.directory, "runs", runAttempt(input.id, implementation ? 1 : claim.generation));
+	let tokens = tokenFolder(runPath);
+	/** How many permission questions too long to show were written out for the owner to read. */
+	let writtenOut = 0;
 	let repository = input.source.repository;
 	let request: GitHubGrantRequest & { folder: string } = {
 		repository,
@@ -784,17 +787,25 @@ export async function runWork(
 						let settled = permissions.remembered(request);
 						if (settled || abort.signal.aborted) return settled;
 						// The agent wrote the command and the options, so they are shown as the agent's own
-						// output is, each line whole, as the person decides on all of it.
+						// output is, each line whole, as the person decides on all of it: in the terminal
+						// when they fit, else in a file of the owner's alone it names.
 						let whole = { limit: Infinity, masked: (text: string) => redacted(text, secrets()) };
 						let [heading = "", ...detail] = describePermission(request);
-						output.say(
-							"",
-							`  ${output.style.bold(`Allow ${shownText(heading, whole)}?`)}`,
-							...detail.map(line => `    ${shownText(line, whole)}`),
+						let lines = [
+							`Allow ${shownText(heading, whole)}?`,
+							...detail.map(line => `  ${shownText(line, whole)}`),
 							...request.options.map((option, index) =>
-								`  ${index + 1}. ${shownText(option.name, whole)}`
+								`${index + 1}. ${shownText(option.name, whole)}`
 							),
-						);
+						];
+						let file = join(permissionFolder(runPath), `${++writtenOut}.txt`);
+						let shown = promptLines(lines, file);
+						if (shown !== lines) {
+							await mkdir(permissionFolder(runPath), { recursive: true, mode: 0o700 });
+							await writeFile(file, `${lines.join("\n")}\n`, { mode: 0o600 });
+						}
+						let [first = "", ...rest] = shown;
+						output.say("", `  ${output.style.bold(first)}`, ...rest.map(line => `  ${line}`));
 						let answer = await ask("  Select option (blank cancels): ", {
 							input: process.stdin,
 							output: process.stdout,

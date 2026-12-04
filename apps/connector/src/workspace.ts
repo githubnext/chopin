@@ -120,6 +120,14 @@ export function tokenFolder(worktree: string) {
 const TOKENS = ".tokens";
 
 /**
+ * Where a run keeps, for its owner alone, the whole of each permission question of its agent's that
+ * was too long to show in the terminal: `<worktree>.permissions`, which no launch is given.
+ */
+export function permissionFolder(worktree: string) {
+	return `${worktree}.permissions`;
+}
+
+/**
  * Where a run's agent, or a Planner backend, keeps its state when it runs on people's AI accounts in
  * Chopin: `<worktree>.agent`, a folder of that launch alone, in place of the owner's agents' own. It
  * stays with the worktree for inspection, and goes with it.
@@ -129,13 +137,15 @@ export function agentFolder(worktree: string) {
 }
 
 /**
- * Whether `name`, a folder beside worktrees, is the token folder `tokenFolder` makes for one, or the
- * agent state folder `agentFolder` makes for one, rather than a worktree: a worktree's name is a
- * segment of a document or attempt id, which never ends so.
+ * Whether `name`, a folder beside worktrees, is the token folder `tokenFolder` makes for one, the
+ * agent state folder `agentFolder` makes for one, or the folder `permissionFolder` makes for one,
+ * rather than a worktree: a worktree's name is a segment of a document or attempt id, which never
+ * ends so.
  */
 function isTokenFolder(name: string) {
-	return name.length > TOKENS.length && name.endsWith(TOKENS)
-		|| name.length > ".agent".length && name.endsWith(".agent");
+	return [TOKENS, ".agent", ".permissions"].some(ending =>
+		name.length > ending.length && name.endsWith(ending)
+	);
 }
 
 /**
@@ -1102,6 +1112,7 @@ export async function pruneRuns(
 		if (where) await gitAsync(["worktree", "prune"], where).catch(() => {});
 		await rm(tokenFolder(path), { recursive: true, force: true });
 		await rm(agentFolder(path), { recursive: true, force: true });
+		await rm(permissionFolder(path), { recursive: true, force: true });
 		for (let file of legacyTokenFiles(path)) await rm(file, { force: true });
 		await rm(join(folder, `${entry.attempt}.json`), { force: true });
 		removed.push(entry.attempt);

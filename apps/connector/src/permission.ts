@@ -26,6 +26,38 @@ export function describePermission(request: RequestPermissionRequest): string[] 
 	return lines;
 }
 
+/** The most lines, and characters, of a permission question the terminal shows. */
+export const PROMPT_LINES = 100;
+export const PROMPT_CHARS = 10_000;
+
+/**
+ * A permission question's `lines` as the terminal shows them: all of them, the same array, when they
+ * fit in PROMPT_LINES lines and PROMPT_CHARS characters; else the first that fit, the last of them
+ * perhaps cut short, and a line that says how many more aren't shown and that `whole`, a file, holds
+ * every one, so the person can read all the agent asks before answering, and the question stays on
+ * the screen.
+ */
+export function promptLines(lines: string[], whole: string): string[] {
+	if (lines.length <= PROMPT_LINES && lines.join("").length <= PROMPT_CHARS) return lines;
+	let shown: string[] = [];
+	let chars = 0;
+	for (let line of lines) {
+		let room = PROMPT_CHARS - chars;
+		if (shown.length === PROMPT_LINES - 1 || room <= 0) break;
+		let part = [...line].slice(0, room).join("");
+		shown.push(part);
+		chars += part.length;
+		if (part.length < line.length) break;
+	}
+	let more = lines.length - shown.length;
+	return [
+		...shown,
+		`… ${more} more ${
+			more === 1 ? "line" : "lines"
+		} not shown. All of what the agent asks is in ${whole}: read it before you answer.`,
+	];
+}
+
 /**
  * Remembers an "always allow" answer for a tool kind for the rest of the connector's run, and
  * takes runs' questions in the terminal one at a time.
