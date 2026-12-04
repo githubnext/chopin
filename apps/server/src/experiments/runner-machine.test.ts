@@ -7,6 +7,7 @@ import {
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
+	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_SWITCH_SAVE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 	restore,
@@ -590,5 +591,43 @@ describe("a pool runner", () => {
 		expect(read()).toMatchObject({ saved: false, savedUnknown: true });
 		// One stored saved that attaches again on a fresh link is saved.
 		expect(step(read(true), { type: "planner-attached", saved: true }, 1).state.saved).toBe(true);
+	});
+
+	test("closes a runner whose dispatched Planner hasn't attached by its start deadline, saying so, and is spent once its copy ends", () => {
+		let leased = run([[0, { ...LEASE, kind: "planner" }]]).state;
+		expect(step(leased, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS - 1).state.vm).toBe("open");
+		let missed = step(leased, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS);
+		expect(missed.state).toMatchObject({
+			vm: "closing",
+			closeWhy: "start-deadline",
+			stopping: true,
+		});
+		expect(missed.effects.map(effect => effect.type)).toEqual([
+			"announce",
+			"end-planner-copy",
+			"notice",
+		]);
+		expect(missed.effects).toContainEqual({
+			type: "notice",
+			notice: "start-deadline",
+			document: "d",
+		});
+		let ended = step(
+			missed.state,
+			{ type: "effect-done", effect: "end-planner-copy", ok: true },
+			1,
+		);
+		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		// One that attaches in time keeps its runner; one read back after a restart has its own deadline.
+		let attached = step(leased, { type: "planner-attached", saved: true }, 1).state;
+		expect(step(attached, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS).state.vm).toBe("open");
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 0);
+		expect(step(restored, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS).state.closeWhy)
+			.toBeUndefined();
 	});
 });

@@ -12,6 +12,7 @@ import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
 import {
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
+	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_SWITCH_SAVE_MS,
 } from "./runner-machine";
 import { runnerKey } from "./runner-key";
@@ -1348,6 +1349,59 @@ describe("a runner's Planner record when storage fails", () => {
 			await Bun.sleep(20);
 			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
 			expect(await env.runtime.runnerSaving(env.channel.id, m1.id)).toEqual({ lastTurn: { turn } });
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("a Planner that never starts on its runner", () => {
+	it("closes the runner at its start deadline, which is spent, and a spare's next poll takes its document; after two in a row, it waits until someone asks again", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			// Its backend never attaches.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS - 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).vm).toBe("open");
+			env.advance(1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "spent",
+				closeWhy: "start-deadline",
+			});
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.",
+			]);
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			// Again: it takes no third machine until someone asks for it, and its status says why.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m2.id).vm).toBe("spent");
+			let m3 = await env.connectPool("pool-3");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect(await m3.poll([])).toEqual({ waiting: true });
+			expect(await env.runtime.plannerStarting(doc)).toMatchObject({
+				pool: true,
+				failure: {
+					attempts: 2,
+					reason:
+						"This Planner didn't start on 2 pool machines in a row, within 10 minutes each. Send it a message to try again.",
+				},
+			});
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await m3.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
 		} finally {
 			await env.cleanup();
 		}

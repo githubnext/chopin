@@ -59,7 +59,7 @@ import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
-import { registerExperimentRoutes } from "./experiments/routes";
+import { registerExperimentRoutes, SWEEP_MS } from "./experiments/routes";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
 import { MachineStores } from "./machine-store/service";
@@ -5108,7 +5108,7 @@ try {
 		void experiments!.sweep().catch(error =>
 			console.error("chopin: experiment recovery failed", error)
 		);
-	}, 15_000);
+	}, SWEEP_MS);
 	experimentTimer.unref();
 	jobRunner.start();
 	// Ready is decided here, once, from state the process already holds, so a check never
