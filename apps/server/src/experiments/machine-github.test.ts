@@ -452,6 +452,50 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(owners.calls.some(call => call.startsWith("token"))).toBe(false);
 	});
 
+	it("goes to a pool machine only for a launch of the document it is the runner of, never once spent", async () => {
+		let github = app();
+		let runner = { document: "D_1" as string | undefined };
+		let asked: string[] = [];
+		let pooled = {
+			...deps(github, { run: { kind: "build", starter: "alice", machineId: "M_1" } }).value,
+			run: async (id: string) =>
+				id === "run-1"
+					? {
+						kind: "build" as const,
+						repository: "octo-org/score",
+						starter: "alice",
+						machineId: "M_1",
+						documentId: "D_2",
+					}
+					: undefined,
+			planner: async () => ({ kind: "guest" as const, requester: "alice" }),
+			runner: async (machineId: string, documentId: string, userId: string) => {
+				asked.push(`${machineId} ${documentId} ${userId}`);
+				return runner.document === documentId;
+			},
+		};
+		let pool = { ...MACHINE, owner: { kind: "pool" as const } };
+		let planner = { repository: "octo-org/score", purpose: "planner" as const, document: "D_1" };
+		expect(await launchGitHubToken(pooled, pool, planner)).toMatchObject({
+			starter: { login: "alice" },
+		});
+		// A run of another document, and anything once the machine is spent, get nothing.
+		let error = await refused(
+			launchGitHubToken(pooled, pool, {
+				repository: "octo-org/score",
+				purpose: "run",
+				run: "run-1",
+				document: "D_2",
+			}),
+		);
+		expect(error.code).toBe("run-unknown");
+		runner.document = undefined;
+		expect((await refused(launchGitHubToken(pooled, pool, planner))).code).toBe("run-unknown");
+		expect(asked).toEqual(["M_1 D_1 alice", "M_1 D_2 alice", "M_1 D_1 alice"]);
+		// Refused before any token is minted.
+		expect(github.calls.filter(call => call.startsWith("token"))).toHaveLength(1);
+	});
+
 	it("is refused to a requester Chopin no longer admits, before one is minted", async () => {
 		for (
 			let [purpose, machine] of [

@@ -99,6 +99,7 @@ import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
+import { runnerHoldsOf } from "./runner-holds";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
@@ -2294,6 +2295,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return lease && { key: lease.key, document: lease.document, userId: lease.userId };
 	}
 	/**
+	 * Whether a machine may hold credentials for `userId`'s launch of `documentId` now: a person's
+	 * machine as its own checks decide, a pool machine only while it is leased as that launch's
+	 * runner (`runnerKey`), open or closing, and never once it is spent, revoked or unleased. Every
+	 * credential a launch on a pool machine gets or renews is asked this first.
+	 */
+	async function runnerHolds(machineId: string, documentId: string, userId: string) {
+		let machine = await auth.storage.machines.get(machineId);
+		return runnerHoldsOf(
+			machine && {
+				pool: machine.owner.kind === "pool",
+				revoked: !!machine.revokedAt,
+				spent: !!machine.spentAt,
+				leaseKey: machine.lease?.key,
+			},
+			documentId,
+			userId,
+		);
+	}
+	/**
 	 * Ends the copy of a launch a machine had, in the step Chopin takes the launch from that machine
 	 * (re-queues a run, or moves or clears a Planner), before it may start anywhere again: a copy
 	 * that runs on there, as in a microVM whose connector no longer answers, holds only dead
@@ -3467,9 +3487,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// must be able to write the document too, asked with their own live sign-in, never the
 		// owner's; the owner's own access above keeps the machine to repositories they can push to.
 		let requester = plannerRequester(machine.id, channel);
-		if (pooled && requester === undefined) {
-			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-		}
+		if (
+			pooled
+			&& (requester === undefined || !await runnerHolds(machine.id, channel.id, requester))
+		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		let teammates = `${machine.id}\u0000${channel.id}`;
 		if (requester !== undefined) withdrawnGuests.delete(teammates);
 		else {
@@ -3740,6 +3761,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		},
 		run: (id: string, documentId: string) => launchRun(id, documentId),
+		runner: runnerHolds,
 		async vouch(userId: string) {
 			let user = await auth.storage.users.get(userId);
 			if (!user) fail("starter-cannot-push", "Chopin doesn't know whom this launch is for.");
@@ -4120,6 +4142,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					planner: plannerHolder,
 					admitted: stillAdmitted,
 					ownerCannotPush: ownerLostPushTo,
+					runner: runnerHolds,
 				},
 				machine,
 				{
@@ -4283,6 +4306,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				fail("credential-invalid", "That Planner's document is archived or gone.");
 			}
 			let documentId = channel.id;
+			// Whom the Planner runs for: a pool machine's always has a requester.
+			let userId = issued.requester ?? machineUser(machine);
+			let runs = async () =>
+				userId !== undefined && await runnerHolds(machine.id, documentId, userId);
+			if (!await runs()) {
+				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+			}
 			return {
 				machineId: machine.id,
 				repositoryId: channel.repositoryId,
@@ -4293,7 +4323,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					let now = await mcpSources.plannerCredential(credentialDigest(asked.planner));
 					if (now?.machineId !== machine.id || now.channelId !== documentId) return false;
 					let document = await auth.storage.channels.get(documentId);
-					return !!document && !document.archivedAt;
+					return !!document && !document.archivedAt && await runs();
 				},
 			};
 		}
@@ -6757,6 +6787,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),
+		runnerHolds,
 		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
 		buildEnded: (documentId: string) => void appTokens?.check(documentId),
 		route,

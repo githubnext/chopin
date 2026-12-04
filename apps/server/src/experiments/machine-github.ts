@@ -122,6 +122,11 @@ export type LaunchGitHub = MachineGitHub & {
 	 * one else's launch there may run on it any more (G7).
 	 */
 	ownerCannotPush?: (machineId: string, owner: string, name: string) => void;
+	/**
+	 * Whether the machine may hold `userId`'s launch of `documentId` now: a pool machine only while
+	 * it is leased as that launch's runner, never once it is spent. Without it, every machine may.
+	 */
+	runner?: (machineId: string, documentId: string, userId: string) => Promise<boolean>;
 	log?: (line: string) => void;
 };
 
@@ -288,6 +293,13 @@ export async function launchGitHubToken(
 	if (machineOwner === undefined && request.purpose === "check") return { ok: true };
 	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machineOwner);
 	if (starterId === undefined) fail("invalid-request");
+	let documentId = run ? run.documentId : request.document;
+	if (
+		documentId !== undefined && deps.runner && !await deps.runner(machine.id, documentId, starterId)
+	) {
+		if (!run) notPlaced();
+		fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
+	}
 	// A guest launch: one whose requester isn't the machine's owner. Nothing of the owner's goes to
 	// it, and it goes to a machine only where its owner could push too: the owner controls the
 	// host, so it never holds a repository they can't reach.

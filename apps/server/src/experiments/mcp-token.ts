@@ -148,7 +148,26 @@ export type McpTokenSources = {
 	 * would act as; a machine's owner's own Planner rests on the machine instead.
 	 */
 	vouch?(userId: string): Promise<void>;
+	/**
+	 * Whether `machineId` may hold `userId`'s launch of `documentId` now: a pool machine only while
+	 * it is leased as that launch's runner, never once it is spent; a person's machine as its own
+	 * checks decide. Without it, every machine may.
+	 */
+	runner?(machineId: string, documentId: string, userId: string): Promise<boolean>;
 };
+
+/** Refuses unless the machine may hold the launch now (`McpTokenSources.runner`). */
+async function held(
+	sources: Pick<McpTokenSources, "runner">,
+	machineId: string,
+	documentId: string,
+	userId: string,
+	refusal: string,
+): Promise<void> {
+	if (sources.runner && !await sources.runner(machineId, documentId, userId)) {
+		fail("run-unknown", refusal);
+	}
+}
 
 /**
  * An MCP token for the launch a paired machine's own credential is for: `planner`, a Planner
@@ -175,6 +194,13 @@ export async function mintMcpToken(
 		if (userId === undefined) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
+		await held(
+			sources,
+			machine.id,
+			issued.channelId,
+			userId,
+			"Chopin no longer runs this document's Planner on this machine.",
+		);
 		// A teammate's Planner, or a pool machine's, rests on Chopin still vouching for whom it acts
 		// as; a machine's owner's own Planner rests on the machine.
 		if (userId !== machineUser(machine)) await sources.vouch?.(userId);
@@ -207,7 +233,7 @@ export async function mintMcpToken(
  * whoever started it, on their own machine or a teammate's. Throws otherwise.
  */
 export async function liveRun(
-	sources: Pick<McpTokenSources, "runCredential" | "run">,
+	sources: Pick<McpTokenSources, "runCredential" | "run" | "runner">,
 	machine: { id: string },
 	credential: string,
 ): Promise<{ runId: string; documentId: string; userId: string }> {
@@ -220,12 +246,26 @@ export async function liveRun(
 		!run || (run.machineId !== undefined && run.machineId !== machine.id)
 		|| (run.documentId !== undefined && run.documentId !== named.documentId)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
+	await held(
+		sources,
+		machine.id,
+		named.documentId,
+		run.starter,
+		"Chopin has no such run on this machine now.",
+	);
 	return { runId: named.runId, documentId: named.documentId, userId: run.starter };
+}
+
+/** Whether the machine an MCP token's launch is on may still hold it (`McpTokenSources.runner`). */
+async function runs(sources: Pick<McpTokenSources, "runner">, launch: McpLaunch) {
+	return !sources.runner
+		|| await sources.runner(launch.machineId, launch.documentId, launch.userId);
 }
 
 /**
  * The launch an MCP token names, while that launch is live: its Planner credential still stored
- * and unexpired, or its run still Chopin's on that machine. Undefined otherwise.
+ * and unexpired, or its run still Chopin's on that machine, which may still hold it. Undefined
+ * otherwise.
  */
 export async function liveMcpLaunch(
 	sources: Omit<McpTokenSources, "runCredential">,
@@ -240,6 +280,7 @@ export async function liveMcpLaunch(
 		);
 		return issued && issued.machineId === launch.machineId
 				&& issued.channelId === launch.documentId && issued.expiresAt.getTime() > now
+				&& await runs(sources, launch)
 			? launch
 			: undefined;
 	}
@@ -247,6 +288,7 @@ export async function liveMcpLaunch(
 	return run && run.starter === launch.userId
 			&& (run.machineId === undefined || run.machineId === launch.machineId)
 			&& (run.documentId === undefined || run.documentId === launch.documentId)
+			&& await runs(sources, launch)
 		? launch
 		: undefined;
 }
