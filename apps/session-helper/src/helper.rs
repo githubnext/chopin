@@ -98,6 +98,11 @@ pub trait Platform {
 	/// calling `Helper::complete_namespace_delete` once it is gone. A deletion already under way is
 	/// not started again.
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String>;
+	/// Deletes the namespace `id`, which nothing runs in, before it answers: gone already is done.
+	/// A helper that can't is refused, so a check that can't run fails.
+	fn delete_namespace(&self, _id: &str) -> Result<(), String> {
+		Err("This helper can't delete a network namespace at once.".into())
+	}
 	fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String>;
 	/// The compartment id Windows currently maps `session` to (`GetSessionCompartmentId`), or
 	/// `None` if unspecified/unavailable.
@@ -177,6 +182,19 @@ pub trait Platform {
 	fn launcher(&self) -> Option<String> {
 		None
 	}
+}
+
+/// Whether Windows gives a launch a network of its own here, as an attach would: a namespace made,
+/// with its compartment, and deleted again, with nothing in it. Each failure says which step Windows
+/// refused, in its own words.
+pub fn probe_network(platform: &impl Platform) -> Result<(), String> {
+	let id = platform.new_namespace_id();
+	platform
+		.create_compartment(&id)
+		.map_err(|error| format!("Windows couldn't make a network of its own for a launch: {error}"))?;
+	platform
+		.delete_namespace(&id)
+		.map_err(|error| format!("Windows made a network for a launch but couldn't delete it again: {error}"))
 }
 
 /// The live launches of `records` (fully attached, not deleting, with a compartment and SID), whose
@@ -429,6 +447,15 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
+			Request::Probe => {
+				if self.stopping.load(Ordering::Acquire) {
+					return Response::refused("stopping", "The helper service is stopping.");
+				}
+				match probe_network(&self.platform) {
+					Ok(()) => Response::Done { ok: true },
+					Err(error) => Response::refused("network-unavailable", error),
+				}
+			}
 			Request::Status => {
 				let _guard = self.lock();
 				let records: Vec<Record> = self.store.records().into_iter().filter(|r| r.owner == caller).collect();
@@ -1396,6 +1423,10 @@ mod tests {
 		torn: bool,
 		/// Windows refuses to change a job's limits.
 		refuse_hold: bool,
+		/// What Windows says making a namespace, where it refuses.
+		refuse_namespace: Option<String>,
+		/// What Windows says deleting a namespace at once, where it refuses.
+		refuse_namespace_delete: Option<String>,
 	}
 
 	#[derive(Default)]
@@ -1426,6 +1457,10 @@ mod tests {
 		}
 		fn create_compartment(&self, id: &str) -> Result<u32, String> {
 			let mut s = self.lock();
+			if let Some(error) = s.refuse_namespace.clone() {
+				s.calls.push(format!("create {id} refused"));
+				return Err(error);
+			}
 			s.compartments += 1;
 			let c = 1 + s.compartments;
 			s.calls.push(format!("create {id} -> {c}"));
@@ -1438,6 +1473,14 @@ mod tests {
 				return Err("timed out deleting namespace".into());
 			}
 			Ok(if s.slow_delete { Deleted::Later } else { Deleted::Now })
+		}
+		fn delete_namespace(&self, id: &str) -> Result<(), String> {
+			let mut s = self.lock();
+			s.calls.push(format!("delete {id} at once"));
+			match s.refuse_namespace_delete.clone() {
+				Some(error) => Err(error),
+				None => Ok(()),
+			}
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			let mut s = self.lock();
@@ -1619,6 +1662,9 @@ mod tests {
 		}
 		fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
 			(&**self).delete_compartment(record)
+		}
+		fn delete_namespace(&self, id: &str) -> Result<(), String> {
+			(&**self).delete_namespace(id)
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			(&**self).set_session_compartment(session, compartment)
@@ -1818,6 +1864,37 @@ mod tests {
 			share: None,
 		};
 		assert!(matches!(helper.handle(OWNER, other), Response::Refused { code: "attached", .. }));
+	}
+
+	#[test]
+	fn a_probe_makes_a_network_and_deletes_it_again_saying_which_step_windows_refused() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		assert_eq!(helper.handle(OWNER, Request::Probe), Response::Done { ok: true });
+		assert_eq!(fake.lock().calls, ["create ns-0 -> 2", "delete ns-0 at once"]);
+		fake.lock().refuse_namespace_delete = Some("It is in use.".into());
+		assert_eq!(
+			helper.handle(OWNER, Request::Probe),
+			Response::refused(
+				"network-unavailable",
+				"Windows made a network for a launch but couldn't delete it again: It is in use."
+			)
+		);
+		fake.lock().refuse_namespace = Some("The Host Networking Service isn't running.".into());
+		assert_eq!(
+			helper.handle(OWNER, Request::Probe),
+			Response::refused(
+				"network-unavailable",
+				"Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running."
+			)
+		);
+		// Nothing of a probe is kept, and only the owner may ask for one.
+		assert!((&memory).records().is_empty());
+		assert!(matches!(
+			helper.handle("S-1-5-21-1-2-3-1002", Request::Probe),
+			Response::Refused { code: "not-owner", .. }
+		));
 	}
 
 	#[test]

@@ -194,6 +194,7 @@ function fakeHelper(log: Log, ended = new Map<string, string>()): SessionHelper 
 		async status() {
 			return "test";
 		},
+		async probe() {},
 	};
 }
 

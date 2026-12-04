@@ -25,7 +25,13 @@ import {
 	WINDOWS_UNSUPPORTED_LEAD,
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
-import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
+import {
+	HELPER_VERSION,
+	HelperRefused,
+	helperTooOld,
+	type SessionHelper,
+	sessionHelper,
+} from "./windows-helper";
 import {
 	ensureMxc,
 	installedMxc,
@@ -290,6 +296,53 @@ export async function openMachineSandbox(options: {
 	});
 }
 
+/** Why a machine whose session helper can't give a launch a network of its own can't run work. */
+export const NETWORK_UNSUPPORTED_LEAD =
+	"This machine can't run Chopin's work: Chopin gives each agent a network of its own, which Windows didn't make here.";
+
+/**
+ * Why the session helper `helper` can't serve this chopin's launches, before any is taken: it can't
+ * be reached, it is older than this chopin needs, or Windows doesn't give a launch a network of its
+ * own here, which it checks by making one and deleting it again. It fails closed: a check that
+ * can't run refuses the machine as one that fails does. Undefined where it can.
+ */
+export async function sessionHelperRefusal(
+	helper: Pick<SessionHelper, "status" | "probe">,
+): Promise<Unsupported | undefined> {
+	let refused = (reason: string, fix?: string, lead = WINDOWS_UNSUPPORTED_LEAD): Unsupported => ({
+		supported: false,
+		lead,
+		reason,
+		...fix ? { fix } : {},
+	});
+	let version: string;
+	try {
+		version = await helper.status();
+	} catch (error) {
+		// What the helper said already says what to do.
+		return refused(error instanceof Error ? error.message : String(error));
+	}
+	if (helperTooOld(version)) {
+		return refused(
+			`Chopin's session helper here is version ${version}, older than this chopin needs (${HELPER_VERSION}) to check this machine before it takes any work.`,
+			"Run `chopin windows setup` from your own shell to update it; Windows asks an administrator to approve it.",
+		);
+	}
+	try {
+		await helper.probe();
+	} catch (error) {
+		let said = error instanceof Error ? error.message : String(error);
+		return refused(
+			error instanceof HelperRefused && error.code === "network-unavailable"
+				? said
+				: `chopin couldn't check that Windows makes a launch a network of its own here (${said}).`,
+			"Turn on the Windows feature Containers-HNS, which brings the Host Networking Service (`Enable-WindowsOptionalFeature -Online -FeatureName Containers-HNS -All`, as an administrator), restart Windows, then start chopin again.",
+			NETWORK_UNSUPPORTED_LEAD,
+		);
+	}
+	return undefined;
+}
+
 /**
  * Whether this Linux pool machine's MXC runs launches apart (see `mxcLinuxSupport`), MXC installed
  * first where the image has none of root's: what `pair --pool` asks before it pairs, as a connect
@@ -439,19 +492,8 @@ async function openWindowsSandbox(
 			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.",
 		);
 	}
-	let version: string;
-	try {
-		version = await sessionHelper().status();
-	} catch (error) {
-		// What the helper said already says what to do.
-		throw unsupported(error instanceof Error ? error.message : String(error));
-	}
-	if (helperTooOld(version)) {
-		throw unsupported(
-			`Chopin's session helper here is version ${version}, older than this chopin needs (${HELPER_VERSION}) to hold each agent to its share of the machine.`,
-			"Run `chopin windows setup` from your own shell to update it; Windows asks an administrator to approve it.",
-		);
-	}
+	let refused = await sessionHelperRefusal(sessionHelper());
+	if (refused) throw new MachineUnsupported(refused);
 	let pool = options.pool ?? resourcePool({
 		host: hostSize(),
 		saved: await savedLimits(options.directory, options.server),

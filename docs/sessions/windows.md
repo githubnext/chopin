@@ -36,6 +36,8 @@ Agents never edit your host checkout directly through Chopin. Before the agent s
 
 The **session helper** (`apps/session-helper`) is a Windows service installed by `chopin windows setup`. It assigns each launch its own **network compartment**: an isolated Windows network stack (HNS host namespace) with no network adapters and its own `127.0.0.1`.
 
+`chopin windows setup`, and `chopin` each time it connects, first check that Windows makes such a network here: the helper makes one and deletes it again. Where Windows refuses, or the check can't run, `chopin` takes no work and says which step Windows refused, in Windows' words. Chopin's Machines page shows it too.
+
 - **Authenticated proxy relay:** The only exit is a relay listening on the session's `127.0.0.1` at the port of `chopin`'s allow-list proxy. The relay adds a per-launch secret header and forwards traffic to `chopin`'s proxy in the host compartment. It verifies on every connection that the proxy port belongs to the installed owner.
 - **Guest proxy environment:** Launches receive `HTTPS_PROXY` and `HTTP_PROXY` pointing to `http://127.0.0.1:<proxyPort>`, `NO_PROXY=localhost,127.0.0.1,::1`, and `NODE_USE_ENV_PROXY=1`.
 - **Private `localhost` and `host.chopin.internal`:** Servers started in a session answer on its own `127.0.0.1` without colliding with yours or another launch's. Host loopback services (AI relay, local Chopin server, local session database, or `--sandbox-host host.chopin.internal:<port>`) are reached only as `host.chopin.internal:<port>`. Loopback literals are refused.

@@ -233,7 +233,7 @@ test.skipIf(!run)(
 		});
 		expect(result.failed).toBeNull();
 		expect(code).toBe(0);
-		expect(said).toEqual(["helper-installed", "projfs"]);
+		expect(said).toEqual(["helper-installed", "network", "projfs"]);
 		expect(await sessionHelper().status()).toBeString();
 		let acl = access(DIR);
 		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
@@ -670,6 +670,41 @@ test.skipIf(!run)(
 );
 
 test.skipIf(!run)(
+	"a machine where Windows makes a launch no network of its own stops setup there, in Windows' words",
+	() => {
+		// A helper whose probe fails as one does where the Host Networking Service can't make a namespace.
+		let from = join(work, "no-network");
+		mkdirSync(from);
+		copyFileSync(
+			join(PROGRAMS!, "chopin-checkout-projection.exe"),
+			join(from, "chopin-checkout-projection.exe"),
+		);
+		let source = join(work, "no-network.cs");
+		writeFileSync(
+			source,
+			`class Helper { static int Main(string[] args) { if (args.Length > 0 && args[0] == "probe") { System.Console.Error.WriteLine("Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running."); return 1; } return 0; } }`,
+		);
+		execFileSync("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe", [
+			"/nologo",
+			`/out:${join(from, "chopin-session-helper.exe")}`,
+			source,
+		]);
+		let { code, result } = elevated({ action: "setup", from, programs: programs(from) });
+		expect(code).toBe(1);
+		expect({ failed: result.failed, error: result.error, left: result.left }).toEqual({
+			failed: "network",
+			error:
+				"Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running.",
+			left: ["network", "projfs"],
+		});
+		// The helper chopin carries, back in place.
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
+			.toBeNull();
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
 	"a program that isn't the one chopin carries is installed by no one, and nothing changes",
 	async () => {
 		let from = join(work, "tampered");
@@ -680,7 +715,7 @@ test.skipIf(!run)(
 		let { code, result } = elevated({ action: "setup", from, programs: before });
 		expect(code).toBe(1);
 		expect(result.failed).toBe("stage");
-		expect(result.left).toEqual(["stage", "programs", "helper", "projfs"]);
+		expect(result.left).toEqual(["stage", "programs", "helper", "network", "projfs"]);
 		expect(
 			createHash("sha256").update(readFileSync(join(DIR, "chopin-session-helper.exe"))).digest(
 				"hex",

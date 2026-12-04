@@ -88,6 +88,9 @@ impl WindowsPlatform {
 	}
 }
 
+/// How long a namespace no launch used, as `probe_network` makes, may take to delete.
+const PROBE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn guid(text: &str) -> Result<GUID, String> {
 	let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
 	u128::from_str_radix(&hex, 16).map(GUID::from_u128).map_err(|_| format!("{text} isn't a namespace id."))
@@ -179,6 +182,10 @@ fn wts_string(session: u32, class: windows::Win32::System::RemoteDesktop::WTS_IN
 	let mut bytes = 0u32;
 	unsafe {
 		WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, class, &mut text, &mut bytes).ok()?;
+		// Read only where Windows handed a string back, as `handed` reads one.
+		if text.is_null() {
+			return None;
+		}
 		let value = text.to_string().ok();
 		WTSFreeMemory(text.0.cast());
 		value
@@ -274,6 +281,25 @@ impl Platform for WindowsPlatform {
 				.as_u64()
 				.map(|c| c as u32)
 				.ok_or_else(|| format!("Windows gave the namespace no compartment: {text}"))
+		}
+	}
+
+	fn delete_namespace(&self, id: &str) -> Result<(), String> {
+		let id = guid(id)?;
+		let (done, waited) = mpsc::channel();
+		std::thread::Builder::new()
+			.name("hcn-delete-probe".into())
+			.spawn(move || {
+				let mut said = PWSTR::null();
+				let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
+				let _ = done.send(result);
+			})
+			.map_err(|e| format!("Couldn't start namespace deletion thread: {e}"))?;
+		match waited.recv_timeout(PROBE_DELETE_TIMEOUT) {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(ref e)) if is_namespace_not_found(e) => Ok(()),
+			Ok(Err(e)) => Err(e),
+			Err(_) => Err(format!("it didn't answer within {} s.", PROBE_DELETE_TIMEOUT.as_secs())),
 		}
 	}
 
@@ -491,6 +517,18 @@ mod tests {
 		assert_eq!(listener_user(port).as_deref(), Some(expected.as_str()));
 		drop(listener);
 		assert_eq!(listener_user(port), None);
+	}
+
+	#[test]
+	fn windows_says_whether_it_gives_a_launch_a_network_of_its_own_and_never_crashes_saying_why() {
+		// Making a namespace needs an administrator, which CI's runner is.
+		if std::env::var_os("CHOPIN_TEST_WINDOWS_ADMIN").is_none() {
+			return;
+		}
+		match crate::helper::probe_network(&WindowsPlatform::new()) {
+			Ok(()) => {}
+			Err(error) => assert!(error.starts_with("Windows "), "{error}"),
+		}
 	}
 
 	#[test]

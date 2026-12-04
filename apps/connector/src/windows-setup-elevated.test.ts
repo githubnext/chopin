@@ -99,6 +99,7 @@ test("each action names its steps in order, so a failure can say what is left", 
 		"stage",
 		"programs",
 		"helper",
+		"network",
 		"projfs",
 		"ntlm",
 	]);

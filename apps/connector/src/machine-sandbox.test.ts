@@ -3,9 +3,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { buildingWords, machineRecipes, openMachineSandbox } from "./machine-sandbox";
+import {
+	buildingWords,
+	machineRecipes,
+	NETWORK_UNSUPPORTED_LEAD,
+	openMachineSandbox,
+	sessionHelperRefusal,
+} from "./machine-sandbox";
 import { createOutput } from "./output";
-import { MachineUnsupported } from "./sandbox";
+import { MachineUnsupported, WINDOWS_UNSUPPORTED_LEAD } from "./sandbox";
+import { HELPER_VERSION, HelperRefused } from "./windows-helper";
 import { MXC_RELEASE, mxcDirectory } from "./windows-mxc";
 
 test("connect says each image it builds, and that the Planner's is built now so the first document's Planner starts at once", () => {
@@ -148,4 +155,69 @@ test("a prepared Windows pool image's boot installs no MXC: it starts nothing wh
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+test("a Windows machine whose helper can't give a launch a network of its own takes no work, saying which step failed; one whose check can't run takes none either", async () => {
+	let helper = (probe: () => Promise<void>, status = async () => HELPER_VERSION) => ({
+		status,
+		probe,
+	});
+	let fix =
+		"Turn on the Windows feature Containers-HNS, which brings the Host Networking Service (`Enable-WindowsOptionalFeature -Online -FeatureName Containers-HNS -All`, as an administrator), restart Windows, then start chopin again.";
+	expect(await sessionHelperRefusal(helper(async () => {}))).toBeUndefined();
+	// Windows refused: the helper's words say which step.
+	expect(
+		await sessionHelperRefusal(helper(async () => {
+			throw new HelperRefused(
+				"network-unavailable",
+				"Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running.",
+			);
+		})),
+	).toEqual({
+		supported: false,
+		lead: NETWORK_UNSUPPORTED_LEAD,
+		reason:
+			"Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running.",
+		fix,
+	});
+	// A check that can't run, as a helper that answers nothing readable, fails closed.
+	for (
+		let failure of [
+			new HelperRefused("malformed", "The session helper's answer wasn't readable."),
+			new HelperRefused("unreachable", "Chopin's session helper couldn't be reached (EPIPE)."),
+			new Error("socket hang up"),
+		]
+	) {
+		expect(
+			await sessionHelperRefusal(helper(async () => {
+				throw failure;
+			})),
+		).toEqual({
+			supported: false,
+			lead: NETWORK_UNSUPPORTED_LEAD,
+			reason:
+				`chopin couldn't check that Windows makes a launch a network of its own here (${failure.message}).`,
+			fix,
+		});
+	}
+	// A helper that can't be reached, or is too old to be asked, says so first.
+	let probed = 0;
+	let never = async () => {
+		probed++;
+	};
+	expect(
+		await sessionHelperRefusal(helper(never, async () => {
+			throw new HelperRefused("unreachable", "Chopin's session helper isn't running.");
+		})),
+	).toEqual({
+		supported: false,
+		lead: WINDOWS_UNSUPPORTED_LEAD,
+		reason: "Chopin's session helper isn't running.",
+	});
+	expect(await sessionHelperRefusal(helper(never, async () => "0.2.0"))).toMatchObject({
+		lead: WINDOWS_UNSUPPORTED_LEAD,
+		reason:
+			`Chopin's session helper here is version 0.2.0, older than this chopin needs (${HELPER_VERSION}) to check this machine before it takes any work.`,
+	});
+	expect(probed).toBe(0);
 });

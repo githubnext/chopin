@@ -182,6 +182,9 @@ test("what the elevated step did is said in words, and a refusal is one", () => 
 	expect(saidWords({ c: "helper-running" }, "setup", "chopin").line).toBe(
 		"The session helper was already installed and running, for chopin.",
 	);
+	expect(saidWords({ c: "network" }, "setup").line).toBe(
+		"Windows makes each launch a network of its own here.",
+	);
 	expect(saidWords({ c: "exception-remove", server: "nas", on: false }, "smb-exception").line)
 		.toContain(
 			"aren't refused on this Windows",

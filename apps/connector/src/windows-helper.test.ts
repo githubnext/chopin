@@ -63,14 +63,31 @@ test("the pool's limits go to the helper, which says what its launches use", asy
 	expect(heard).toEqual([{ op: "pool", appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 }]);
 });
 
-test("a helper older than the one that holds launches to their share is too old, and this one's helper isn't", () => {
+test("a helper older than the one that checks a launch's network can be made is too old, and this one's helper isn't", () => {
 	let cargo = readFileSync(join(import.meta.dir, "../../session-helper/Cargo.toml"), "utf8");
 	expect(helperTooOld(/^version = "(.*)"$/m.exec(cargo)![1]!)).toBe(false);
 	expect(helperTooOld(HELPER_VERSION)).toBe(false);
-	for (let version of ["0.1.0", "0.1.9", "unknown", "0.2", ""]) {
+	for (let version of ["0.1.0", "0.2.0", "0.2.9", "unknown", "0.3", ""]) {
 		expect(helperTooOld(version)).toBe(true);
 	}
-	for (let version of ["0.2.0", "0.2.1", "0.10.0", "1.0.0"]) {
+	for (let version of ["0.3.0", "0.3.1", "0.10.0", "1.0.0"]) {
 		expect(helperTooOld(version)).toBe(false);
 	}
+});
+
+test("a probe asks the helper to make a launch's network and delete it, and its refusal comes back in its words", async () => {
+	let { heard, helper } = pipe(() => ({ ok: true }));
+	await helper.probe();
+	expect(heard).toEqual([{ op: "probe" }]);
+	let refusing = pipe(() => ({
+		ok: false,
+		code: "network-unavailable",
+		message: "Windows couldn't make a network of its own for a launch: HNS isn't running.",
+	}));
+	let refused = await refusing.helper.probe().then(() => undefined, (error: unknown) => error);
+	expect(refused).toMatchObject({
+		name: "HelperRefused",
+		code: "network-unavailable",
+		message: "Windows couldn't make a network of its own for a launch: HNS isn't running.",
+	});
 });
