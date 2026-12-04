@@ -6,6 +6,7 @@
  */
 
 import { turnFailureKind } from "./agent-failure";
+import { START_REASONS } from "./reasons";
 
 /** The kinds a Planner backend fails to start for. */
 export const START_FAILURE_KINDS = [
@@ -15,6 +16,7 @@ export const START_FAILURE_KINDS = [
 	"auth",
 	"rate-limited",
 	"quota",
+	"sandbox",
 	"other",
 ] as const;
 export type StartFailureKind = (typeof START_FAILURE_KINDS)[number];
@@ -84,6 +86,7 @@ export const START_FAILURE_SIDE: Record<StartFailureKind, "machine" | "person"> 
 	auth: "person",
 	"rate-limited": "person",
 	quota: "person",
+	sandbox: "machine",
 	other: "machine",
 };
 
@@ -91,20 +94,10 @@ export const START_FAILURE_SIDE: Record<StartFailureKind, "machine" | "person"> 
 const PROVIDER =
 	/\b(?:40[123]|429)\b|rate.?limit|too many requests|quota|usage limit|api[\s_-]*key|unauthori[sz]ed/i;
 
-const SAID: Record<StartFailureKind, string> = {
-	"not-found": "Its program wasn't found",
-	"not-allowed": "It isn't allowed to run its program",
-	"missing-path": "A file or folder it needs is missing",
-	auth: "Its AI provider refused the sign-in or key it was given",
-	"rate-limited": "Its AI provider's rate limit was reached",
-	quota: "Its AI provider's quota or usage limit was reached",
-	other: "It stopped before it connected",
-};
-
 /**
  * What the document's people read of a failed start: its kind and how it ended, then where its
- * owner finds the line it printed. As a clause, which a sentence ends.
+ * owner finds the line it printed (`START_REASONS`). As a clause, which a sentence ends.
  */
 export function startFailureSaid(kind: StartFailureKind, how?: string): string {
-	return `${SAID[kind]}${how ? ` (${how})` : ""}. The machine's log has the details`;
+	return START_REASONS[kind](how);
 }

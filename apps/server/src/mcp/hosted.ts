@@ -11,7 +11,8 @@ import {
 import { ownOrigin } from "../auth/config";
 import { documentUrl } from "../channels/document-url";
 import { CANNOT_STEER, QUEUE_FULL } from "../chat/steering";
-import { notAttachedMessage } from "../harness/remote/attachments";
+import { notAttachedRefusal } from "../harness/remote/attachments";
+import type { Refusal } from "@chopin/protocol/reasons";
 import { deterministicChannelId, isChannelId } from "../channels/id";
 import { documentSlug } from "../channels/slug";
 import { claimsMcpToken } from "../experiments/mcp-token";
@@ -144,7 +145,7 @@ export type HostedCallbacks = {
 	 */
 	launchCaller?: (token: string, sessionLaunch?: string) => Promise<HostedCaller | undefined>;
 	/** What `planner-not-attached` says for a document, at its URL; how to attach one by default. */
-	plannerNotAttached?: (channelId: string, url: string, repository: string) => Promise<string>;
+	plannerNotAttached?: (channelId: string, url: string, repository: string) => Promise<Refusal>;
 	/** Notified after a decision answer commits (for waking background prose follow-ups). */
 	onDecisionCommitted?: (
 		plan: Plan.Plan,
@@ -755,8 +756,8 @@ export function hosted(
 							return {
 								kind: "refused",
 								code,
-								message: await callbacks.plannerNotAttached?.(channel.id, document.url, fullName)
-									?? notAttachedMessage(document.url, fullName),
+								message: (await callbacks.plannerNotAttached?.(channel.id, document.url, fullName)
+									?? notAttachedRefusal(document.url, fullName)).message,
 							} as const;
 						}
 						if (code === "planner-busy") {
@@ -1438,11 +1439,11 @@ export function hosted(
 									: code === "queue-full"
 									? QUEUE_FULL
 									: code === "planner-not-attached"
-									? await callbacks.plannerNotAttached?.(
+									? (await callbacks.plannerNotAttached?.(
 										created.channel.id,
 										url,
 										`${repository.owner}/${repository.name}`,
-									) ?? notAttachedMessage(url, `${repository.owner}/${repository.name}`)
+									) ?? notAttachedRefusal(url, `${repository.owner}/${repository.name}`)).message
 									: undefined;
 								return {
 									ok: true,
@@ -1480,8 +1481,8 @@ export function hosted(
 									if (code === "queue-full") return QUEUE_FULL;
 									if (code !== "planner-not-attached") return undefined;
 									let fullName = `${channel.repositoryOwner}/${channel.repositoryName}`;
-									return await callbacks.plannerNotAttached?.(channel.id, url, fullName)
-										?? notAttachedMessage(url, fullName);
+									return (await callbacks.plannerNotAttached?.(channel.id, url, fullName)
+										?? notAttachedRefusal(url, fullName)).message;
 								},
 								appOrigin: auth.config.origin,
 								createdFrom: async (sourceId, limit) =>

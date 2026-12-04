@@ -119,7 +119,9 @@ async function room(
 		config: configured(REMOTE),
 		claimantSessionId: logins.get("rival"),
 		plannerNotAttached: async () =>
-			await server.attachments.confirmed(channel.id) ? undefined : "not attached",
+			await server.attachments.confirmed(channel.id)
+				? undefined
+				: { reason: "no-machine", message: "not attached" },
 		// As `main.ts` asks the selected harness.
 		steers: () => attachedLink(channel.id)?.steers === true,
 		perPerson: () => plannerRunsPerPerson("remote", channel.id),

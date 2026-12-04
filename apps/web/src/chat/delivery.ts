@@ -160,17 +160,18 @@ export function refusedByChopin(code: unknown): code is ChopinRefusal {
 
 const NO_MACHINE = "No machine is free to reply yet.";
 /**
- * A refusal the server words as one: why, that this message was not sent, which is what happened,
- * and what to do. It is shown as it is.
+ * What the server says of a message it refused for its session's machine (`REFUSALS` in
+ * `@chopin/protocol/reasons`): why, that this message was not sent, which is what happened, and the
+ * one thing to do. It is shown as it is.
  */
-const SAYS_UNSENT = /, so this message wasn't sent\. .+[.!?]$/;
+const SAYS_WHAT_TO_DO = /, so (?:this message|it) wasn't sent\. \S.*[.!?]$/;
 const MAX_REASON = 120;
 
 /** What a refusal of the send itself says, in plain words and no longer than a line. */
 export function refusalText(code: string | undefined, message: string): string {
 	if (code === "planner-not-attached") {
 		let trimmed = message.trim();
-		return SAYS_UNSENT.test(trimmed) ? trimmed : NO_MACHINE;
+		return SAYS_WHAT_TO_DO.test(trimmed) ? trimmed : NO_MACHINE;
 	}
 	if (
 		(code === "planner-busy" || code === "planner-starting" || code === "queue-full"

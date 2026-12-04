@@ -67,7 +67,10 @@ test("closing a held actual heading tool fences late document publication and re
 test("detaching during a held naming tool fences its write and returning does not replay it", async () => {
 	let { h, release, held } = await suspendHeading(false);
 	try {
-		h.context.plannerNotAttached = async () => "Attach the Planner";
+		h.context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "Attach the Planner",
+		});
 		await Chat.resetAgent(h.plan.chat, undefined, undefined, chopinWords("The Planner detached."));
 		expect(h.plan.chat.job).toBeUndefined();
 		release.resolve();

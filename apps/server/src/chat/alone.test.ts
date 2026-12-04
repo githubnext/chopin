@@ -117,7 +117,10 @@ test("alone, a message sent while chopin's turn runs is given to that turn", asy
 test("alone with no machine to take it, a message is refused as one to chopin is", async () => {
 	let h = await setup.harness();
 	h.context.people = () => new Set(["U_ana"]);
-	h.context.plannerNotAttached = async () => "chopin's machine is away.";
+	h.context.plannerNotAttached = async () => ({
+		reason: "no-machine",
+		message: "chopin's machine is away.",
+	});
 	await Chat.send(h.context, h.ws, message());
 	expect(h.replies.at(-1)).toMatchObject({
 		kind: "session:error",

@@ -4,11 +4,8 @@ import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ActiveOwnerBindings } from "../agent/active-owner";
 import { createPlannerAgent } from "../harness/agents";
 import { createRemoteAdapter } from "../harness/remote/adapter";
-import {
-	disconnectedMessage,
-	notAttachedMessage,
-	PlannerAttachments,
-} from "../harness/remote/attachments";
+import { refusal } from "@chopin/protocol/reasons";
+import { notAttachedRefusal, PlannerAttachments } from "../harness/remote/attachments";
 import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
 import { configured } from "../testing/config";
@@ -101,7 +98,7 @@ async function remoteRoom(graceMs?: number, operationMs?: number) {
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>
@@ -193,8 +190,9 @@ test("with no attached Planner, @chopin and invoke_planner are refused with how 
 		saves++;
 		await persist(chat);
 	};
-	let message = "This session has no agent client yet, so this message wasn't sent. Connect an "
-		+ `agent client to ${room.url} over the agent connection, from a checkout of octo-org/score.`;
+	let message =
+		"This session has no agent client yet, so this message wasn't sent. Connect an agent "
+		+ `client to ${room.url} over the agent connection, from a checkout of octo-org/score.`;
 
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
@@ -230,8 +228,9 @@ test("a message to a machine whose link dropped is refused saying it was not sen
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "This document's pool machine is offline, so this message wasn't sent. "
-			+ "Send it again when it's back.",
+		reason: "offline",
+		message: "This session's machine is offline, so this message wasn't sent. "
+			+ "Send it again once it's back.",
 	});
 	expect(String(refused?.message)).not.toMatch(/kept|picks up/);
 	// The machine's own work is another matter: it is kept, and the refusal does not touch it.
@@ -255,13 +254,14 @@ test("a message sent in the hand-over window before the machine resumes is refus
 	context.plannerNotAttached = async () =>
 		await next.confirmed(channel.id)
 			? undefined
-			: next.unavailable(channel.id) ?? disconnectedMessage();
+			: next.unavailable(channel.id) ?? refusal("offline");
 	expect(next.status(channel.id)).toEqual({ state: "attached", login: "member" });
 	let refused = await room.send("@chopin outline the plan");
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "Still connecting to the pool, so this message wasn't sent. "
+		reason: "reconnecting",
+		message: "This session is reconnecting to its machine, so this message wasn't sent. "
 			+ "Send it again in a moment.",
 	});
 	expect(context.chat.entries).toEqual([]);
@@ -317,6 +317,7 @@ test("once the attached Planner's owner sign-in expires, @chopin is refused with
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
+		reason: "no-client",
 		message: "This session has no agent client yet, so this message wasn't sent. Connect an "
 			+ `agent client to ${room.url} over the agent connection, from a checkout of octo-org/score.`,
 	});
@@ -764,7 +765,7 @@ test("a dropped link's open question stays open and answerable for as long as it
 	}
 	// Nobody else can take the Planner while its account's client may return.
 	expect(await Chat.invoke(context, RIVAL, "Anything?")).toBe("planner-not-attached");
-	expect(await context.plannerNotAttached!()).toContain("machine is offline");
+	expect(await context.plannerNotAttached!()).toMatchObject({ reason: "offline" });
 
 	lines = down.said();
 	await down.reconnect();
@@ -820,10 +821,11 @@ test("a dropped link's grace period only leases ownership: a Stop that ends a qu
 	expect(down.said().at(-1)).toBe("@rival stopped chopin and withdrew its open question.");
 	await until(() => server.attachments.status(down.channel.id).state === "held");
 	// The machine stepped away: a message to it is refused as one to a machine that is offline.
-	expect(await context.plannerNotAttached!()).toBe(
-		"This document's pool machine is offline, so this message wasn't sent. Send it again when "
+	expect(await context.plannerNotAttached!()).toEqual({
+		reason: "offline",
+		message: "This session's machine is offline, so this message wasn't sent. Send it again once "
 			+ "it's back.",
-	);
+	});
 	await clock.pass(GRACE_MS - 1);
 	expect(server.attachments.status(down.channel.id)).toMatchObject({ state: "held" });
 	await clock.pass(1);
@@ -2678,7 +2680,7 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>
@@ -2902,7 +2904,7 @@ test("keeps a retained session alive when its credential finishes rebinding betw
 			await server.attachments.confirmed(channel.id)
 				? undefined
 				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
+					?? notAttachedRefusal(url, "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, options) =>

@@ -1,0 +1,355 @@
+/**
+ * Every reason Chopin gives people for where a session runs, why it isn't running, and why a run
+ * ended: a stable code each, which a client reads instead of words, and the words for it, one
+ * table per place people read them. The words are the only copy of them: nothing else writes a
+ * reason's words, so a change of words changes nothing a client or a test decides by. A run's
+ * reason stored by a past release is read back to its code by `reasonOf`.
+ */
+
+/**
+ * Why a message to a session's Planner was refused (`Session.Failure.reason`, beside
+ * `planner-not-attached`). A refused message is never kept, so each says why (`why`), then that it
+ * wasn't sent, then the one thing to do (`todo`).
+ */
+export const REFUSALS = {
+	/** The server's pool has no machine for it at all. */
+	"no-machine": () => ({
+		why: "No machine for this session yet",
+		todo: "Ask whoever runs this Chopin server to add runners.",
+	}),
+	/** No agent client is attached, on a server that runs no machines of its own. */
+	"no-client": (url: string, repository: string) => ({
+		why: "This session has no agent client yet",
+		todo: `Connect an agent client to ${url} over the agent connection, from a checkout of `
+			+ `${repository}.`,
+	}),
+	/** Its machine went offline. */
+	offline: () => ({
+		why: "This session's machine is offline",
+		todo: "Send it again once it's back.",
+	}),
+	/** A process that just took over waits for its machine's connection to come back. */
+	reconnecting: () => ({
+		why: "This session is reconnecting to its machine",
+		todo: "Send it again in a moment.",
+	}),
+	/** It waits in line for a machine with room, at `position` (from 1). */
+	waiting: (position: number) => ({
+		why: `This session is waiting for a machine, ${ordinal(position)} in line`,
+		todo: "Send it again once it's running.",
+	}),
+	/** A machine is starting it. */
+	"still-starting": () => ({
+		why: "This session is still starting",
+		todo: "Send it again in a moment.",
+	}),
+	/** It can't start, for `reason` (`START_REASONS`). */
+	"cant-start": (reason: string) => ({
+		why: `This session can't start: ${lowered(reason)}`,
+		todo: "Send it again to try once more.",
+	}),
+	/** It didn't start on 2 machines in a row: a message clears that, so sending again tries again. */
+	"start-stalled": () => ({
+		why: "This session didn't start on 2 machines in a row",
+		todo: "Send it again to try once more.",
+	}),
+	/** The pool's start breaker holds it back: sending again changes nothing now. */
+	"pool-start-paused": () => ({
+		why: "Chopin paused new sessions after several in a row failed to start",
+		todo: "Send it again once this session is running.",
+	}),
+	/** Its runner closes, so its next turn starts on another machine. */
+	"runner-moving": () => ({
+		why: "This session is moving to another machine",
+		todo: "Send it again in a moment.",
+	}),
+	/** Chopin couldn't record the turn's start with its runner. */
+	"turn-unrecorded": () => ({
+		why: "Chopin couldn't save this message",
+		todo: "Send it again in a moment.",
+	}),
+} satisfies Record<string, (...values: never[]) => { why: string; todo: string }>;
+
+export type RefusalCode = keyof typeof REFUSALS;
+
+/** A refused message: its code, and the words people read for it. */
+export type Refusal = { reason: RefusalCode; message: string };
+
+/** The words of the refusal `reason`: why, that the message wasn't sent, and what to do. */
+export function refusalWords<C extends RefusalCode>(
+	reason: C,
+	...values: Parameters<(typeof REFUSALS)[C]>
+): string {
+	let { why, todo } = (REFUSALS[reason] as (...values: unknown[]) => { why: string; todo: string })(
+		...values,
+	);
+	return `${why}, so this message wasn't sent. ${todo}`;
+}
+
+/** The refusal `reason`, in its words. */
+export function refusal<C extends RefusalCode>(
+	reason: C,
+	...values: Parameters<(typeof REFUSALS)[C]>
+): Refusal {
+	return { reason, message: refusalWords(reason, ...values) };
+}
+
+/** `n` as an ordinal: 1st, 2nd, 3rd, 4th, 11th, 21st. */
+function ordinal(n: number) {
+	let tens = n % 100;
+	let suffix = tens >= 11 && tens <= 13
+		? "th"
+		: n % 10 === 1
+		? "st"
+		: n % 10 === 2
+		? "nd"
+		: n % 10 === 3
+		? "rd"
+		: "th";
+	return `${n}${suffix}`;
+}
+
+/** A failed start's words: what failed and how it ended, then where its machine's log is. */
+const said = (what: string) => (how?: string) =>
+	`${what}${how ? ` (${how})` : ""}. The machine's log has the details`;
+
+/** Chopin's own word for a start its machine's connector can't say why failed. */
+export type SilentStart = "stopped-silently" | "not-connected-yet" | "not-answering";
+const SILENT: Record<SilentStart, string> = {
+	"stopped-silently": "It started and stopped again before it connected",
+	"not-connected-yet": "It started but hasn't connected yet",
+	"not-answering": "It hasn't answered yet",
+};
+
+/**
+ * Why a session's Planner isn't starting, as its status says it (`PlannerStartFailure.code` and
+ * `.reason`), as a clause a sentence ends. The kinds a machine reports (`StartFailureKind`) take
+ * how its backend ended; Chopin's own word, where its connector can't say, takes none.
+ */
+export const START_REASONS = {
+	"not-found": said("Its program wasn't found"),
+	"not-allowed": said("It isn't allowed to run its program"),
+	"missing-path": said("A file or folder it needs is missing"),
+	auth: said("Its AI provider refused the sign-in or key it was given"),
+	"rate-limited": said("Its AI provider's rate limit was reached"),
+	quota: said("Its AI provider's quota or usage limit was reached"),
+	/** Its machine's sandbox launcher failed before its program could start. */
+	sandbox: said("Its machine's sandbox couldn't start it"),
+	other: said("It stopped before it connected"),
+	/** Chopin saw two or more launches end without connecting. */
+	"stopped-silently": () => SILENT["stopped-silently"],
+	/** Chopin saw one launch that hasn't connected yet. */
+	"not-connected-yet": () => SILENT["not-connected-yet"],
+	/** Its machine hasn't asked to launch it. */
+	"not-answering": () => SILENT["not-answering"],
+	/** Chopin's own word (`silent`), from a machine whose chopin can't say why: its image is old. */
+	"image-outdated": (silent: SilentStart, version: string, image: string): string =>
+		`${SILENT[silent]}. It runs chopin ${version}, which can't say why: make its image again with `
+		+ image,
+	/** It didn't start on 2 pool machines in a row, and why it last didn't, where its machine said. */
+	"start-stalled": (why?: string) =>
+		`It didn't start on 2 pool machines in a row${why ? `: ${lowered(why)}` : ""}`,
+	/** The pool's start breaker holds every Planner back. */
+	"pool-start-paused": () =>
+		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before "
+		+ "it tries again",
+} satisfies Record<string, (...values: never[]) => string>;
+
+export type StartCode = keyof typeof START_REASONS;
+
+/**
+ * Why a session waits for a VM (`Session.Runner.reason`), beside its phase: its OS has no pool VM
+ * at all, none at the pool's current size for it, or the pool's start breaker holds it back. The
+ * client words these itself.
+ */
+export const RUNNER_REASONS = [
+	"no-machine-for-os",
+	"no-machine-of-size",
+	"pool-start-paused",
+] as const;
+export type RunnerReason = (typeof RUNNER_REASONS)[number];
+
+/**
+ * Why a session's Planner is starting again (`PlannerAttachment.again`): its last machine didn't
+ * start it in time (`start-moved`), its backend stopped before it started there (`start-failed`),
+ * or its machine was lost (`machine-lost`).
+ */
+export const AGAIN_REASONS = ["start-moved", "start-failed", "machine-lost"] as const;
+export type AgainReason = (typeof AGAIN_REASONS)[number];
+
+/** `text`, then `why`, as a sentence of its own, where there is one. */
+const withWhy = (text: string, why: string | undefined) => (why ? `${text} ${why}.` : text);
+
+/** What a document's Chat is told of its Planner's machine. */
+export const NOTICES = {
+	/** Its machine was needed for other work after hours idle, with files it hadn't saved. */
+	"idle-reclaimed-unsaved": () =>
+		"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved "
+		+ "there were dropped.",
+	/** Its runner was released after hours idle, with files it hadn't saved. */
+	"idle-released-unsaved": () =>
+		"This Planner's machine was released after 4 hours idle; files it hadn't saved there were "
+		+ "dropped.",
+	/** Its runner closed (its life was up, its OS changed, it drained) before it saved. */
+	"closed-unsaved": () =>
+		"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+	/** After a restart, Chopin couldn't tell whether its files were saved. */
+	"restart-unconfirmed": () =>
+		"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there "
+		+ "was dropped.",
+	/** It didn't start on its runner in time, and why, where its machine said. */
+	"start-moved": (why?: string) =>
+		withWhy(
+			"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new "
+				+ "machine.",
+			why,
+		),
+	/** Its backend stopped before it started there, and why, where its machine said. */
+	"start-failed": (why?: string) =>
+		withWhy(
+			"This Planner stopped before it started on its pool machine, so it moved to a new machine.",
+			why,
+		),
+	/** It didn't start on 2 pool machines in a row, and why it last didn't, where its machine said. */
+	"start-stalled": (why?: string) =>
+		`${
+			withWhy("This Planner didn't start on 2 pool machines in a row.", why)
+		} Send it a message to `
+		+ "try again.",
+	/** Its machine stopped before saving a turn. */
+	"machine-lost-unsaved": () =>
+		"The last turn's file changes were on a machine that stopped before they were saved; its "
+		+ "messages are kept.",
+	/** Its machine stopped, and another takes it. */
+	"machine-lost": () => "The machine running this document's Planner stopped; another takes it.",
+	/** Chopin moved it off the machine called `label`. */
+	"moved-off": (label: string) => `Chopin moved this document's Planner off ${label}.`,
+} satisfies Record<string, (...values: never[]) => string>;
+
+export type NoticeCode = keyof typeof NOTICES;
+
+/**
+ * Why a build or investigation ended, as Chopin stores it with the run (`BuildRequest.error`, a
+ * failed investigation's `progress`), besides a connector's own sentences and a failed turn's.
+ */
+export const RUN_REASONS = {
+	/** The server restarted and forgot a build claimed before. */
+	restarted: () => "Chopin restarted, so this build ended.",
+	/** Its machine's connection ended, and it has no other. */
+	"machine-disconnected": () => "Your local agent disconnected.",
+	/** Its heartbeat stopped while its machine may still be connected. */
+	"machine-unresponsive": () => "Your local agent stopped responding.",
+	/** The machine a queued build waited for was disconnected from Chopin before it started. */
+	"machine-gone": () => "The machine this build waited for was disconnected from Chopin.",
+	/** The pool machine running it stopped: it may have pushed commits already. */
+	"machine-lost": () =>
+		"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
+	/** The pool machine running an investigation stopped. */
+	"machine-lost-investigation": () =>
+		"The machine running this stopped. Propose a new attempt to retry.",
+	/** No machine has what its document came to need. */
+	"no-capable": () =>
+		"No machine has what this document needs. Change what it needs, or ask whoever runs this Chopin "
+		+ "server to add a runner that has it.",
+	/** Its machine had no room for its agent in time; it goes back to its place in the line. */
+	"no-room": () =>
+		"Not run: its machine had no room for its agent in time. Build again once it has room.",
+	/** Its document was archived before it started. */
+	archived: () => "The document was archived before this build started.",
+	/** Its machine stopped taking it, as Chopin said before every machine took work from one line. */
+	withdrawn: () =>
+		"The machine stopped taking this build: it is no longer shared, its owner can no longer push to "
+		+ "this repository, or another machine was chosen.",
+	/** A person stopped it in Chopin, `by` whom where said. */
+	"stopped-in-chopin": (
+		by?: string,
+	) => (by ? `Stopped in Chopin by @${by}.` : "Stopped in Chopin."),
+	/** A rebuild's agent ended its turn without reporting the rebuild. */
+	"rebuild-unreported": () => "The agent finished without reporting the rebuild.",
+	/** Its machine's owner can no longer push to its repository, named where said. */
+	"owner-cannot-push": (repository?: string) =>
+		`This machine's owner can no longer push to ${repository ?? "this repository"}.`,
+	/** Its machine stopped its agent at its time limit, after it ran for `span`. */
+	"agent-timed-out": (span: string) => `Its agent ran for ${span}, so chopin stopped it.`,
+	/** Its machine was gone before the investigation started. */
+	unstarted: () => "The local agent disconnected before it could start.",
+	/** Its document changed before the investigation started. */
+	"document-changed": () =>
+		"The document changed before your local agent started. Propose a retry.",
+} satisfies Record<string, (...values: never[]) => string>;
+
+export type RunCode = keyof typeof RUN_REASONS;
+
+/** Every code a reason has, in any place people read one. */
+export type ReasonCode =
+	| RefusalCode
+	| StartCode
+	| RunnerReason
+	| AgainReason
+	| NoticeCode
+	| RunCode;
+
+/**
+ * A run's reasons as past releases stored them, which a change of words must still read: each
+ * stored sentence with its code. They are today's words too, until the session copy changes them.
+ */
+export const LEGACY: ReadonlyArray<readonly [RegExp, RunCode]> = [
+	[/^Chopin restarted, so this build ended\.$/, "restarted"],
+	[/^Your local agent disconnected\.$/, "machine-disconnected"],
+	[/^Your local agent stopped responding\.$/, "machine-unresponsive"],
+	[/^The machine this build waited for was disconnected from Chopin\.$/, "machine-gone"],
+	[
+		/^The machine running this build stopped\. Its branch may have commits; press Retry to continue\.$/,
+		"machine-lost",
+	],
+	[
+		/^The machine running this stopped\. Propose a new attempt to retry\.$/,
+		"machine-lost-investigation",
+	],
+	[
+		/^No machine has what this document needs now\. Change what it needs, or connect a machine that has it\.$/,
+		"no-capable",
+	],
+	[
+		/^Not run: its machine had no room for its agent in time\. Build again once it has room\.$/,
+		"no-room",
+	],
+	[/^The document was archived before this build started\.$/, "archived"],
+	[
+		/^The machine stopped taking this build: it is no longer shared, its owner can no longer push to this repository, or another machine was chosen\.$/,
+		"withdrawn",
+	],
+	[/^Stopped in Chopin(?: by @[A-Za-z0-9-]{1,39})?\.$/, "stopped-in-chopin"],
+	[/^The agent finished without reporting the rebuild\.$/, "rebuild-unreported"],
+	[
+		/^This machine's owner can no longer push to (?:this repository|[\w.-]{1,100}\/[\w.-]{1,100})\.$/,
+		"owner-cannot-push",
+	],
+	[/^Its agent ran for (.{1,40}), so chopin stopped it\.$/, "agent-timed-out"],
+	[/^The local agent disconnected before it could start\.$/, "unstarted"],
+	[
+		/^The document changed before your local agent started\. Propose a retry\.$/,
+		"document-changed",
+	],
+];
+
+/**
+ * The code of a run's stored reason: one written in today's words (`RUN_REASONS`), or as a past
+ * release wrote it (`LEGACY`). Undefined for a connector's own sentence, a failed turn's, or anything
+ * else, which are told by their own kind.
+ */
+export function reasonOf(text: string): RunCode | undefined {
+	for (
+		let [code, words] of Object.entries(RUN_REASONS) as Array<
+			[RunCode, (...values: never[]) => string]
+		>
+	) {
+		if (words.length === 0 && (words as () => string)() === text) return code;
+	}
+	return LEGACY.find(([pattern]) => pattern.test(text))?.[1];
+}
+
+/** `text` with its first letter lowered, to follow a colon. */
+function lowered(text: string) {
+	return `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+}

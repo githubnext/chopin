@@ -25,8 +25,10 @@ import { GitHubError } from "../../github/client";
 import { forgetHandedTurn, HandedTurn, handedTurn, registerHandedTurn } from "./handed-turns";
 import { AgentLink, type RejoinHost } from "./link";
 import { attachLink } from "./registry";
+import { refusal } from "@chopin/protocol/reasons";
 
 import type { Session } from "@chopin/protocol";
+import type { Refusal } from "@chopin/protocol/reasons";
 import type { Admission } from "../../auth/admission";
 import type { AuthConfig } from "../../auth/config";
 import type { AuthenticatedSession, Sessions } from "../../auth/session";
@@ -158,61 +160,32 @@ type PendingAttach = {
 };
 
 /**
- * What `@chopin` and `invoke_planner` say when no Planner is attached to the document, in plain
- * words that name none of Chopin's own terms, and never ask a person to connect a machine. With
- * `machines`, when Chopin runs Planners on its pool's machines, that none will start it and who adds
- * one, as the session's strip says it; otherwise how to attach an agent client.
+ * What `@chopin` and `invoke_planner` are refused with when no Planner is attached to the
+ * document, in plain words that name none of Chopin's own terms, and never ask a person to connect
+ * a machine. With `machines`, when Chopin runs Planners on its pool's machines, that none will
+ * start it and who adds one, as the session's strip says it (`no-machine`); otherwise how to attach
+ * an agent client (`no-client`).
  */
-export function notAttachedMessage(url: string, repository: string, machines = false): string {
-	if (machines) {
-		return "No machine for this session yet, so this message wasn't sent. Ask whoever runs this "
-			+ "Chopin server to add runners.";
-	}
-	return "This session has no agent client yet, so this message wasn't sent. Connect an agent "
-		+ `client to ${url} over the agent connection, from a checkout of ${repository}.`;
+export function notAttachedRefusal(url: string, repository: string, machines = false): Refusal {
+	return machines ? refusal("no-machine") : refusal("no-client", url, repository);
 }
 
 /**
- * What `@chopin` and `invoke_planner` say while the document's Planner is disconnected: that the
- * message was not sent, since nothing is kept for a machine that is away, and what to do. Its
- * machine is the pool's, never named as someone's.
- */
-export function disconnectedMessage(): string {
-	return "This document's pool machine is offline, so this message wasn't sent. "
-		+ "Send it again when it's back.";
-}
-
-/**
- * What `@chopin` and `invoke_planner` say while a process that has just taken over waits inside its
- * hand-over window for the machine's connection to return: still connecting, so this message was
- * not sent, and to send it again in a moment.
- */
-export function reconnectingMessage(): string {
-	return "Still connecting to the pool, so this message wasn't sent. Send it again in a moment.";
-}
-
-/**
- * What `@chopin` and `invoke_planner` say when the Planner the pool is starting is not ready: its
- * place in the line while it waits for a machine with room, still connecting, wait a moment, or,
- * once its backend has failed to start more than once, that it can't start and why, as the machine
+ * What `@chopin` and `invoke_planner` are refused with when the Planner the pool is starting is not
+ * ready: its place in the line while it waits for a machine with room, still connecting, or, once
+ * its backend has failed to start more than once, that it can't start and why, as the machine
  * reported it. What was tried is never counted for a person: it connects, or it can't, and why.
  * Held back by the pool's start breaker (`pool-start-paused`), that the message wasn't sent, to
  * send once the session starts.
  */
-export function startingMessage(failure?: Session.PlannerStartFailure, waiting?: number): string {
-	if (waiting !== undefined) {
-		return `This document waits for a pool machine with room, number ${waiting} in line. `
-			+ "It starts as soon as one has room.";
-	}
-	if (failure) {
-		// Held back by the pool's start breaker, sending again changes nothing: it tries by itself.
-		if (failure.code === "pool-start-paused") {
-			return `Can't start on the pool right now: ${failure.reason}. This message wasn't sent; `
-				+ "send it again once this session has started.";
-		}
-		return `Can't start on the pool: ${failure.reason}. Send a message to try again.`;
-	}
-	return "Still connecting to the pool. Try again in a moment.";
+export function startingRefusal(failure?: Session.PlannerStartFailure, waiting?: number): Refusal {
+	if (waiting !== undefined) return refusal("waiting", waiting);
+	// Held back by the pool's start breaker, sending again changes nothing: it tries by itself.
+	if (failure?.code === "pool-start-paused") return refusal("pool-start-paused");
+	// A message clears a stall, so sending again tries again.
+	if (failure?.code === "start-stalled") return refusal("start-stalled");
+	if (failure) return refusal("cant-start", failure.reason);
+	return refusal("still-starting");
 }
 
 export function forbiddenMessage(repository: string): string {
@@ -281,13 +254,14 @@ export class PlannerAttachments {
 
 	/**
 	 * What a Planner request is refused with while the document's machine is still connecting in its
-	 * hand-over window, or away (disconnected, or stepped away within its grace period); nothing when
-	 * it is neither.
+	 * hand-over window (`reconnecting`), or away (`offline`: disconnected, or stepped away within its
+	 * grace period); nothing when it is neither. Nothing is kept for a machine that is away, so each
+	 * says the message wasn't sent.
 	 */
-	unavailable(channelId: string): string | undefined {
-		if (this.reconnecting(channelId)) return reconnectingMessage();
+	unavailable(channelId: string): Refusal | undefined {
+		if (this.reconnecting(channelId)) return refusal("reconnecting");
 		let { state } = this.status(channelId);
-		if (state === "disconnected" || state === "held") return disconnectedMessage();
+		if (state === "disconnected" || state === "held") return refusal("offline");
 		return undefined;
 	}
 

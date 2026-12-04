@@ -487,7 +487,10 @@ for (let initiative of [true, false]) {
 		let root = plannerRoot(w);
 		let asked = w.prompts.length;
 		w.context.initiativeAuthorize = async () => initiative;
-		w.context.plannerNotAttached = async () => "chopin's machine is away.";
+		w.context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "chopin's machine is away.",
+		});
 		let before = w.broadcasts.length;
 
 		await w.reactInChatAs(ana.ws, root, "\u2753");

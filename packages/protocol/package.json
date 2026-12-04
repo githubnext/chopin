@@ -109,6 +109,10 @@
 			"types": "./pool-size.ts",
 			"default": "./pool-size.ts"
 		},
+		"./reasons": {
+			"types": "./reasons.ts",
+			"default": "./reasons.ts"
+		},
 		"./plain-words": {
 			"types": "./plain-words.ts",
 			"default": "./plain-words.ts"
