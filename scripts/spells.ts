@@ -5,8 +5,8 @@
  * `StringLiteral.value`, a template's cooked text, a JSX string) finds nothing in a file that never
  * spells it, so it can skip that file unparsed. A parser gives the word for more than its letters
  * written out, and each of these spells it too, so a skipped file never hides a finding:
- * - any letter escaped as a name or a string escapes it: `\u0066`, `\u{66}`, `\x66`, or `\e` for a
- *   letter with no escape of its own;
+ * - any letter escaped as a name or a string escapes it: `\u0066`, `\u{66}`, `\x66`, `\e` for a
+ *   letter with no escape of its own, or a script's legacy octal escape, `\146`;
  * - a string's line continuation (a backslash ending the line) between two letters, which adds none;
  * - a JSX character reference: `&#102;`, `&#x66;`.
  * A comment or a longer word holding it spells it as well: that only parses a file for nothing.
@@ -23,10 +23,11 @@ function hex(value: string) {
 function letterForms(letter: string) {
 	let point = letter.codePointAt(0)!;
 	let code = point.toString(16);
-	let written = letter === "$" ? "\\$" : letter;
+	let written = letter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	return [
 		written,
 		`\\\\${written}`,
+		`\\\\0?${point.toString(8)}`,
 		`\\\\x${hex(code.padStart(2, "0"))}`,
 		`\\\\u${hex(code.padStart(4, "0"))}`,
 		`\\\\u\\{0*${hex(code)}\\}`,

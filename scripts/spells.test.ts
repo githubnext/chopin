@@ -5,8 +5,11 @@ import { spells } from "./spells";
 
 type Node = { type: string; [key: string]: unknown };
 
-/** Every name, string, template text and JSX text the parser gives for `source`. */
-function read(source: string): string[] {
+/**
+ * Every name, string, template text and JSX text the parser gives for `source`: a module's, or a
+ * script's, where a string may hold legacy octal escapes.
+ */
+function read(source: string, sourceType: "module" | "script" = "module"): string[] {
 	let found: string[] = [];
 	let visit = (value: unknown) => {
 		if (Array.isArray(value)) return value.forEach(visit);
@@ -17,7 +20,7 @@ function read(source: string): string[] {
 		if (node.type === "TemplateElement") found.push((node.value as { cooked: string }).cooked);
 		for (let [key, child] of Object.entries(node)) if (key !== "loc") visit(child);
 	};
-	visit(parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] }).program);
+	visit(parse(source, { sourceType, plugins: ["typescript", "jsx"] }).program);
 	return found;
 }
 
@@ -40,6 +43,12 @@ function stringForms(letter: string) {
 	// A letter that is no escape of its own is itself after a backslash.
 	let plain = /[bfnrtvux0-9]/.test(letter) ? [] : [`\\${letter}`];
 	return [...nameForms(letter), `\\x${code}`, `\\x${code.toUpperCase()}`, ...plain];
+}
+
+/** Each way a script's string may write `letter` as a legacy octal escape. */
+function octalForms(letter: string) {
+	let octal = letter.codePointAt(0)!.toString(8);
+	return octal.length === 2 ? [`\\${octal}`, `\\0${octal}`] : [`\\${octal}`];
 }
 
 /** Each way JSX may write `letter`, as a character reference. */
@@ -77,11 +86,19 @@ test("a word is spelled however a name, a string, a template or JSX writes it, l
 		}
 		// Every letter escaped at once.
 		sources.push(`let s = "${[...word].map(letter => stringForms(letter)[2]).join("")}";`);
-		for (let source of sources) {
-			// The parser reads the word there: each is a real spelling of it.
-			expect([source, read(source)]).toEqual([source, expect.arrayContaining([word])]);
-			expect([source, spells(source, word)]).toEqual([source, true]);
-			checked++;
+		let scripts = [...word].flatMap((letter, at) =>
+			octalForms(letter).map(form => `var s = "${respelled(word, at, form)}";`)
+		);
+		for (let [sourceType, texts] of [["module", sources], ["script", scripts]] as const) {
+			for (let source of texts) {
+				// The parser reads the word there: each is a real spelling of it.
+				expect([source, read(source, sourceType)]).toEqual([
+					source,
+					expect.arrayContaining([word]),
+				]);
+				expect([source, spells(source, word)]).toEqual([source, true]);
+				checked++;
+			}
 		}
 	}
 	expect(checked).toBeGreaterThan(500);
