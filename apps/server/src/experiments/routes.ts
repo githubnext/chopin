@@ -111,6 +111,7 @@ import {
 	closingAt,
 	holds,
 	launched,
+	live,
 	mayRevoke,
 	owed,
 	owes,
@@ -2206,7 +2207,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * A document stops being used once nobody has had it open, and its Planner has been replying
 	 * to nobody and waiting on no question, for PLANNER_IDLE_MS: the machine the line gave its
 	 * Planner stops running it. Work under way and a question never time out by this route, however
-	 * long they take.
+	 * long they take. Nor does a Planner on its runner with files it hasn't saved: it stays until it
+	 * saves, or its runner's bound on an unsaved Planner releases it and tells its people what went
+	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
 	 */
 	async function plannersIdle() {
 		let now = auth.clock().getTime();
@@ -2219,7 +2222,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				inUse.set(documentId, now);
 				continue;
 			}
-			if (now - seen < PLANNER_IDLE_MS) continue;
+			if (now - seen < PLANNER_IDLE_MS || unsavedOnRunner(documentId)) continue;
 			inUse.delete(documentId);
 			runnerReleased.delete(documentId);
 			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
@@ -2249,6 +2252,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				documentId,
 			);
 		}
+	}
+	/**
+	 * Whether a document's Planner is idle on a live runner with files of its last turn only there,
+	 * as its client said (`portable-idle`): one whose client can't say is taken as it always was.
+	 */
+	function unsavedOnRunner(documentId: string) {
+		return !!options.attachments?.()?.unsaved(documentId)
+			&& Array.from(runnerStates?.values() ?? []).some(state =>
+				runnerDocument(state) === documentId && live(state) && state.planner === "idle"
+				&& !state.saved
+			);
 	}
 	/**
 	 * Stop the Planner backends `machineId` was told to run, except where `keep` says otherwise:

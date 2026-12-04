@@ -7,6 +7,7 @@ import {
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 } from "@chopin/protocol/connector";
 import { maskedTokens } from "@chopin/protocol/secret-text";
+import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
@@ -22,6 +23,7 @@ import {
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_SWITCH_SAVE_MS,
+	POOL_RUNNER_UNSAVED_MS,
 } from "./runner-machine";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
@@ -1943,6 +1945,97 @@ describe("a runner's release, against its document going unused", () => {
 			}
 		},
 		60_000,
+	);
+});
+
+describe("an unused document's Planner with files it hasn't saved", () => {
+	type Env = Awaited<ReturnType<typeof poolServer>>;
+	/** A Planner whose last turn ended with a file it couldn't save, on a document nobody opens. */
+	let unsaved = async (env: Env) => {
+		let doc = env.channel.id;
+		let m1 = await env.connectPool("pool-1");
+		await env.runtime.plannerUsed(doc, true, "U_member");
+		expect((await m1.poll([])).planners).toHaveLength(1);
+		let link = await m1.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await m1.poll([doc]);
+		let started = link.next("start").then(start =>
+			link.send({ type: "started", session: start.session })
+		);
+		let session = await env.server.links.at(-1)!.startSession("s1", {
+			channelId: doc,
+			isolated: false,
+		});
+		await started;
+		let running = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+		let { turn } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+		await running;
+		let flushed = (saved: boolean) =>
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: saved,
+				snapshot: saved ? "snap-1" : null,
+				omitted: saved ? [] : [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
+			});
+		flushed(false);
+		await Bun.sleep(20);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+		return { m1, flushed };
+	};
+	/** `ms` of quarter minutes: the sweep, which ends an unused document, and the demand poll. */
+	let pass = async (env: Env, ms: number) => {
+		for (let at = 0; at < ms; at += 15_000) {
+			env.advance(15_000);
+			await env.runtime.sweep();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+		}
+	};
+
+	it(
+		"stays on its runner past the half hour, and once it saves, its runner is released with nothing to say",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1, flushed } = await unsaved(env);
+				await pass(env, PLANNER_IDLE_MS + 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({
+					vm: "open",
+					planner: "idle",
+					saved: false,
+				});
+				flushed(true);
+				await Bun.sleep(20);
+				await pass(env, 30_000);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+				expect(env.notices).toEqual([]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"never saving, stays until its runner's bound on an unsaved Planner, which tells its people what went",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1 } = await unsaved(env);
+				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
+				expect(env.notices).toEqual([]);
+				await pass(env, 120_000);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+				expect(env.notices).toEqual([[env.channel.id, NOTICES["idle-released-unsaved"]()]]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		120_000,
 	);
 });
 
