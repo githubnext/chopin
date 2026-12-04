@@ -189,7 +189,7 @@ async function statusCommand(args: string[], injected: Injected = {}) {
 		directory,
 		server: chosen.origin,
 		source: chosen.source,
-		host: systemHost(),
+		host: injected.host ?? systemHost(),
 		sandbox: machineReport(injected.support, {
 			pool: (await readConfig(directory)).connect?.pool === true,
 		}),
@@ -1649,6 +1649,7 @@ async function serviceCommand(args: string[], injected: Injected = {}) {
 		await installCommand({
 			allowDowngrade: parsed.flags.has("allow-downgrade"),
 			check: !parsed.flags.has("skip-check"),
+			host: injected.host,
 			executable: injected.executable ?? installedChopin(),
 			support: injected.support,
 			recipes: injected.recipes,
@@ -1812,7 +1813,7 @@ type Command = {
 	state: true | string;
 };
 
-async function updateCommand(args: string[]) {
+async function updateCommand(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, { flags: ["allow-downgrade", "yes"] });
 	if (parsed.positional.length > 1 || parsed.rest) {
 		throw new Error(`Usage: ${SELF} update [version] [--allow-downgrade] [--yes]`);
@@ -1822,7 +1823,8 @@ async function updateCommand(args: string[]) {
 		allowDowngrade: parsed.flags.has("allow-downgrade"),
 		yes: parsed.flags.has("yes"),
 		server: await server(),
-		afterUpdate: target => restartAfterUpdate(systemHost(), stateDirectory(), target),
+		afterUpdate: target =>
+			restartAfterUpdate(injected.host ?? systemHost(), stateDirectory(), target),
 	});
 }
 

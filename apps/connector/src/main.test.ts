@@ -20,6 +20,7 @@ import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import { refusalWords, runCli } from "./main";
 import { answerTokens } from "./testing/github-grant";
 import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./testing/host-sandbox";
+import { recordingHost } from "./testing/service-host";
 import { git, lockWorkspace } from "./workspace";
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-main-"));
@@ -1305,6 +1306,17 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 			},
 		}),
 	);
+	// Paired, so nothing but the running connector stops it.
+	await writeFile(
+		join(directory, "machine.json"),
+		JSON.stringify({
+			servers: {
+				"http://127.0.0.1:9": { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true },
+			},
+		}),
+	);
+	let home = await realpath(await mkdtemp(join(scratch, "home-")));
+	let { host, calls } = recordingHost(home);
 	// The running connector.
 	let release = await lockWorkspace(directory, directory);
 	let opened = 0;
@@ -1316,6 +1328,7 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 	}) as typeof process.stderr.write;
 	try {
 		await runCli(["service", "install"], {
+			host,
 			executable: process.execPath,
 			support: { ...SUPPORTED_HOST, platform: "linux" },
 			recipes: hostRecipes,
@@ -1328,6 +1341,9 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 		expect(said).toContain("chopin is running on this pool machine");
 		expect(said).toContain("Nothing was installed.");
 		expect(opened).toBe(0);
+		// The service manager was never asked, and no unit was written.
+		expect(calls).toEqual([]);
+		expect(existsSync(join(home, ".config"))).toBe(false);
 	} finally {
 		process.stderr.write = write;
 		process.exitCode = 0;
@@ -1373,19 +1389,17 @@ test("service install on a prepared image checks what was staged and opens its s
 			},
 		}),
 	);
-	let ran: string[] = [];
-	let host: ServiceHost = {
-		platform: "linux",
-		home: await realpath(await mkdtemp(join(scratch, "home-"))),
-		user: "ada",
-		uid: 501,
-		env: { PATH: "/usr/bin:/bin" },
-		run: async command => {
-			ran.push(command);
-			return { code: 1, stdout: "", stderr: "not here" };
-		},
-		sleep: async () => {},
-	};
+	let home = await realpath(await mkdtemp(join(scratch, "home-")));
+	let { host, calls: ran } = recordingHost(home, {
+		answer: line =>
+			line === "systemctl --user show --property=Version"
+				? { stdout: "Version=255\n" }
+				: line.startsWith("loginctl show-user")
+				? { stdout: "yes\n" }
+				: line.startsWith("systemctl --user is-active")
+				? { code: 3, stdout: "inactive\n" }
+				: undefined,
+	});
 	let opened: Array<{ prepared?: boolean }> = [];
 	let install = () =>
 		runCli(["service", "install", "--skip-check"], {
@@ -1412,11 +1426,28 @@ test("service install on a prepared image checks what was staged and opens its s
 			`prepared by chopin 0.0.1, and this is chopin ${VERSION}, so nothing started`,
 		);
 		expect({ opened, ran }).toEqual({ opened: [], ran: [] });
-		// What was staged is this chopin's: it opens them prepared, building and installing nothing.
+		// What was staged is this chopin's: it opens them prepared, building and installing nothing,
+		// then installs the service with the stand-in it was given for this machine's service manager.
 		process.exitCode = 0;
 		await write(VERSION);
 		await install();
 		expect(opened, said).toEqual([{ prepared: true }]);
+		expect(process.exitCode, said).toBe(0);
+		expect(ran).toEqual([
+			"systemctl --user show --property=Version",
+			"loginctl show-user ada --property=Linger --value",
+			"systemctl --user is-active chopin.service",
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now chopin.service",
+		]);
+		expect(
+			(await readFile(join(home, ".config", "systemd", "user", "chopin.service"), "utf8"))
+				.match(/^ExecStart=.*$/m)?.[0],
+		).toBe(
+			`ExecStart="${process.execPath}" "connect" "--base-dir" "${await realpath(
+				directory,
+			)}" "--service"`,
+		);
 	} finally {
 		process.stderr.write = stderr;
 		process.exitCode = 0;
