@@ -159,16 +159,17 @@ type PendingAttach = {
 
 /**
  * What `@chopin` and `invoke_planner` say when no Planner is attached to the document, in plain
- * words that name none of Chopin's own terms: a machine is needed. With `machines`, when Chopin
- * runs Planners on its pool's machines, who adds them; otherwise how to connect a client.
+ * words that name none of Chopin's own terms, and never ask a person to connect a machine. With
+ * `machines`, when Chopin runs Planners on its pool's machines, that none will start it and who adds
+ * one, as the session's strip says it; otherwise how to attach an agent client.
  */
 export function notAttachedMessage(url: string, repository: string, machines = false): string {
 	if (machines) {
-		return "Connect a machine to get a reply. Ask whoever runs this Chopin server to add "
-			+ "machines to its pool.";
+		return "No machine for this session yet, so this message wasn't sent. Ask whoever runs this "
+			+ "Chopin server to add runners.";
 	}
-	return `Connect a machine to get a reply. Connect an agent client to ${url} over the agent `
-		+ `connection from a session in a checkout of ${repository}.`;
+	return "This session has no agent client yet, so this message wasn't sent. Connect an agent "
+		+ `client to ${url} over the agent connection, from a checkout of ${repository}.`;
 }
 
 /**

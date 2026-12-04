@@ -366,9 +366,10 @@ describe("the hosted MCP adapter", () => {
 			).toEqual({
 				kind: "refused",
 				code: "planner-not-attached",
-				message: "Connect a machine to get a reply. Connect an agent client to "
+				message: "This session has no agent client yet, so this message wasn't sent. "
+					+ "Connect an agent client to "
 					+ "https://chopin.test/documents/octo-org/score/release-readiness over the agent "
-					+ "connection from a session in a checkout of octo-org/score.",
+					+ "connection, from a checkout of octo-org/score.",
 			});
 		} finally {
 			await Service.close(opened.plan);

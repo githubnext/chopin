@@ -100,7 +100,11 @@ function BuildRunRow(
 					/>
 				</button>
 			</div>
-			{build.state === "queued" && placement && (
+			{
+				/* Where a queued build's session waits stands under its head, open or closed, as the Build
+			  view's card shows it in place of an activity it has none of yet. */
+			}
+			{build.state === "queued" && placement && !build.activity && (
 				<div className="pb-2 pl-[22px]" data-build-run-placement="">
 					<SessionStatusView density="line" status={placement} />
 				</div>

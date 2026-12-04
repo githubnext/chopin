@@ -3,6 +3,8 @@ import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { clockTime } from "@chopin/protocol/provider-wait";
 import { PLANNER_NAME } from "@chopin/editor/people";
+
+import { SESSION_NOT_RUNNING } from "./session-status";
 import type {
 	BuildRequest,
 	ImplementationSnapshot,
@@ -485,13 +487,11 @@ export function startedBy(snapshot: Snapshot | undefined, userId: string): strin
 	return snapshot.startedBy;
 }
 
-/** Why Build plan waits while no machine runs the document's session to draft the tasks. */
-export const CONNECT_MACHINE_TO_BUILD = "Waiting for a machine to start this build";
-
 /** Why work found no machine to take it: the server's pool has none that could. */
 export const NO_MACHINE =
 	"No machine can run this. Ask whoever runs this Chopin server to add runners";
-const RECONNECT_MACHINE_TO_BUILD = "This session's machine is offline. Build again once it's back";
+/** Why a build couldn't be drafted while its session's machine is away. */
+const MACHINE_OFFLINE_TO_BUILD = "This session's machine is offline. Build again once it's back";
 
 /**
  * Plain copy for a refusal the server explains, or `undefined` for one it does
@@ -499,7 +499,7 @@ const RECONNECT_MACHINE_TO_BUILD = "This session's machine is offline. Build aga
  */
 export function draftRefusalCopy(message: string, code?: string): string | undefined {
 	if (/ is offline, so this message wasn't sent/.test(message)) {
-		return `${RECONNECT_MACHINE_TO_BUILD}.`;
+		return `${MACHINE_OFFLINE_TO_BUILD}.`;
 	}
 	if (message.startsWith("Still connecting to ")) {
 		return message.replace(
@@ -507,8 +507,8 @@ export function draftRefusalCopy(message: string, code?: string): string | undef
 			". Try again in a moment.",
 		);
 	}
-	if (code === "planner-not-attached" || /Connect a machine to get a reply/.test(message)) {
-		return `${CONNECT_MACHINE_TO_BUILD}.`;
+	if (code === "planner-not-attached") {
+		return `${SESSION_NOT_RUNNING}. Build again once it's running.`;
 	}
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";
@@ -731,12 +731,11 @@ export type BuildContext = {
 	connected: boolean;
 	planner: boolean;
 	/**
-	 * Under the remote Planner harness, no Planner client is attached to draft tasks. Only
-	 * drafting needs one: starting drafted tasks, Retry and rebuilds do not.
+	 * Under the remote Planner harness, why no Planner is attached to draft tasks: the strip's own
+	 * words for where its session stands (`sessionReason`). Only drafting needs one: starting drafted
+	 * tasks, Retry and rebuilds do not.
 	 */
-	plannerDetached?: boolean;
-	/** The Planner is attached to this document but its connection dropped; it must reconnect. */
-	plannerDisconnected?: boolean;
+	plannerWaits?: string;
 	hasContent: boolean;
 	/** The time now, which a provider's wait on a failed build is held until (`providerWait`). */
 	now?: number;
@@ -801,9 +800,7 @@ function planBlocker(snapshot: Snapshot | undefined, context: BuildContext): str
 	if (phase.kind === "drafting" && !context.planner) {
 		return PLANNER_OFF;
 	}
-	if (phase.kind === "drafting" && context.plannerDetached) {
-		return context.plannerDisconnected ? RECONNECT_MACHINE_TO_BUILD : CONNECT_MACHINE_TO_BUILD;
-	}
+	if (phase.kind === "drafting" && context.plannerWaits) return context.plannerWaits;
 }
 
 /** Who else built a living document: their login, `""` when it is unknown, or nothing for you. */

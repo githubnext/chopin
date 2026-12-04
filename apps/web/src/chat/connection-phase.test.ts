@@ -757,3 +757,15 @@ test("connecting to a machine the person moved it to is said once, though connec
 		connectionSpeech(moved.spoken, step(INITIAL_MEMORY, { planner: toB, plannerMove: 1 }).view),
 	).toBeUndefined();
 });
+
+test("a screen reader hears the Planner's start when its words change, not its numbers", () => {
+	let view = (text: string) => step(INITIAL_MEMORY, { planner: { kind: "starting", text } }).view;
+	let waiting = connectionSpeech(NOTHING_SPOKEN, view("Waiting for a machine, 2nd in line"))!;
+	expect(waiting.said).toBe("Waiting for a machine, 2nd in line");
+	// Moving up the line is the same state.
+	expect(connectionSpeech(waiting.spoken, view("Waiting for a machine, 1st in line")))
+		.toBeUndefined();
+	// No machine of its system is another, and says so.
+	expect(connectionSpeech(waiting.spoken, view("This server has no Linux machines yet"))?.said)
+		.toBe("This server has no Linux machines yet");
+});

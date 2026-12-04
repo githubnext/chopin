@@ -9,7 +9,8 @@ import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
-import { buildLook, CONNECT_MACHINE_TO_BUILD, draftRefusalCopy } from "./build-model";
+import { buildLook, draftRefusalCopy } from "./build-model";
+import { SESSION_NOT_RUNNING, sessionReason } from "./session-status";
 import { BuildPlanButton } from "./build-plan-button";
 import { RunnerPool } from "./experiments/runner-pool";
 import { ChatComposer } from "./chat/composer";
@@ -115,7 +116,7 @@ test("the leak check flags every banned term in any form, and none of the plain 
 		"Build box is offline. Your work is kept.",
 		"Build box stepped away. Your work is kept until 10:31 AM.",
 		"No machine is connected.",
-		"Connect a machine to get a reply.",
+		"This session has no agent client yet, so this message wasn't sent.",
 		"This session's machine is offline. Build again once it's back.",
 		"The shelled output was upheld",
 		"Chopin",
@@ -400,31 +401,41 @@ const DRAFTING = {
 	lifecycle: { execution: { state: "idle" }, history: [] },
 } as ImplementationSnapshot;
 
+/** Every reason Build plan gives while no session drafts its tasks: the strip's words for each state. */
+const WAITS = [
+	{ kind: "idle" },
+	{ kind: "away" },
+	{ kind: "starting" },
+	{ kind: "waiting", position: 2 },
+	{ kind: "machine-coming", os: "linux" },
+	{ kind: "no-machine", os: "windows" },
+	{ kind: "unplaced" },
+	{ kind: "failed-after-retries" },
+	{ kind: "breaker-open" },
+	{ kind: "reconnecting" },
+].map(state => sessionReason(state as Parameters<typeof sessionReason>[0])!);
+
 test("every reason Build plan waits and every refusal Build shows is plain, machine-first words", () => {
 	let reasons: string[] = [];
 	for (let planner of [true, false]) {
 		for (let connected of [true, false]) {
 			for (let hasContent of [true, false]) {
-				for (let plannerDetached of [undefined, true]) {
-					for (let plannerDisconnected of [undefined, true]) {
-						let look = buildLook(DRAFTING, {
-							state: { stage: "idle" },
-							canEdit: true,
-							connected,
-							planner,
-							plannerDetached,
-							plannerDisconnected,
-							hasContent,
-						});
-						if ("blocked" in look && look.blocked) reasons.push(look.blocked);
-					}
+				for (let plannerWaits of [undefined, ...WAITS]) {
+					let look = buildLook(DRAFTING, {
+						state: { stage: "idle" },
+						canEdit: true,
+						connected,
+						planner,
+						plannerWaits,
+						hasContent,
+					});
+					if ("blocked" in look && look.blocked) reasons.push(look.blocked);
 				}
 			}
 		}
 	}
-	// The two reasons that used to name the Planner are among them, so this is not vacuous.
-	expect(reasons).toContain(CONNECT_MACHINE_TO_BUILD);
-	expect(reasons).toContain("This session's machine is offline. Build again once it's back");
+	// Every reason the session gives is among them, so this is not vacuous.
+	for (let wait of WAITS) expect(reasons).toContain(wait);
 	expectPlain("Build plan's reasons", reasons);
 
 	let refusals = [
@@ -438,8 +449,8 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 		],
 		["anything", "planner-not-attached"],
 		[
-			"Connect a machine to get a reply. Ask whoever runs this Chopin server to add machines to its pool.",
-			undefined,
+			"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
+			"planner-not-attached",
 		],
 		["accepted comments awaiting plan changes", undefined],
 		["implementation is already active", undefined],
@@ -453,7 +464,7 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	let shown = refusals.map(([message, code]) => draftRefusalCopy(message, code));
 	expect(shown.filter(Boolean)).toHaveLength(refusals.length);
 	expect(shown).toContain("This session's machine is offline. Build again once it's back.");
-	expect(shown).toContain(`${CONNECT_MACHINE_TO_BUILD}.`);
+	expect(shown).toContain(`${SESSION_NOT_RUNNING}. Build again once it's running.`);
 	expectPlain("Build's refusals", shown.filter(Boolean) as string[]);
 });
 
@@ -467,9 +478,9 @@ test("Build plan says why it waits plainly, in the inert button's tooltip and de
 				onOpen: () => {},
 			}),
 		);
-	let connect = plan(CONNECT_MACHINE_TO_BUILD);
-	expect(connect).toContain('aria-label="Build plan"');
-	expect(decode(connect)).toContain(`data-tooltip="${CONNECT_MACHINE_TO_BUILD}"`);
+	let waiting = plan("Waiting for a machine, 2nd in line");
+	expect(waiting).toContain('aria-label="Build plan"');
+	expect(decode(waiting)).toContain(`data-tooltip="Waiting for a machine, 2nd in line"`);
 	let reconnect = plan("This session's machine is offline. Build again once it's back");
 	expect(reconnect).toContain('aria-label="Build plan"');
 	expect(decode(reconnect)).toContain(

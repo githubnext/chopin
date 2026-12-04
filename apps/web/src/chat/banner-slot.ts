@@ -9,13 +9,14 @@ import type { ConnectionView } from "./connection-phase";
  * over the transcript. While the offline bar shows, the connection is the cause of anything it cut
  * off, so a refused send, a failed reply or the session's state waits behind it and the composer's
  * other notices give way. Otherwise a refused send comes first, then a failed reply, then the
- * session's state. Where the composer is not drawn (an archived or read-only document) there is no
+ * session's state. A refused send or a failed reply quiets the composer's other notices; the
+ * session's state stands beside them, as a machine's own state always has. Where the composer is not drawn (an archived or read-only document) there is no
  * slot, and nothing leaves the transcript.
  */
 export type BannerSlot = {
 	/** The refused send, the failed reply or the session's state, shown above the composer. */
 	lead?: "send" | "failure" | "session";
-	/** The composer's other notices (research, replies off) give way to the slot. */
+	/** The composer's other notices (research, replies off) give way to the slot's refusal or failure. */
 	quietsNotices: boolean;
 };
 
@@ -35,5 +36,5 @@ export function bannerSlot(
 		: session
 		? "session"
 		: undefined;
-	return { ...(lead ? { lead } : {}), quietsNotices: !!lead };
+	return { ...(lead ? { lead } : {}), quietsNotices: lead === "send" || lead === "failure" };
 }

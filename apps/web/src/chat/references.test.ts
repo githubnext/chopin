@@ -668,7 +668,7 @@ describe("acknowledged composer drafts", () => {
 	});
 
 	test("shows the instructions for a missing machine whole, however long", () => {
-		let message = `Connect a machine to get a reply. ${"Connect an agent client. ".repeat(20)}`
+		let message = `This session has no agent client yet. ${"Connect an agent client. ".repeat(20)}`
 			.trim();
 		expect(boundedChatError(new WireRefusal(message, "planner-not-attached"))).toBe(message);
 		expect(boundedChatError(new WireRefusal(message))).toEndWith("...");

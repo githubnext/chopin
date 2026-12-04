@@ -80,8 +80,7 @@ export function useBuildPlan(
 		enabled,
 		hasContent,
 		planner,
-		plannerDetached,
-		plannerDisconnected,
+		plannerWaits,
 		room,
 		userId,
 		wire,
@@ -92,10 +91,11 @@ export function useBuildPlan(
 		enabled: boolean;
 		hasContent: boolean;
 		planner: boolean;
-		/** `session:planner` reports no Planner client attached (remote harness only). */
-		plannerDetached?: boolean;
-		/** That Planner's connection dropped, and it keeps its work for its return. */
-		plannerDisconnected?: boolean;
+		/**
+		 * Why the session that drafts the tasks isn't there to, in the strip's words for where it stands
+		 * (`sessionReason`), while no Planner is attached (remote harness only).
+		 */
+		plannerWaits?: string;
 		room: string;
 		userId?: string;
 		wire?: Wire;
@@ -220,8 +220,7 @@ export function useBuildPlan(
 			canEdit,
 			connected,
 			planner,
-			plannerDetached,
-			plannerDisconnected,
+			plannerWaits,
 			hasContent,
 			now,
 		})

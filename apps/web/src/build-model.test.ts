@@ -423,7 +423,7 @@ describe("first build", () => {
 			});
 	});
 
-	it("keeps Build plan inert while no machine is connected to draft its tasks", () => {
+	it("keeps Build plan inert while no session drafts its tasks, saying where the session stands", () => {
 		let context = {
 			state: idle,
 			canEdit: true,
@@ -431,31 +431,10 @@ describe("first build", () => {
 			planner: true,
 			hasContent: true,
 		};
-		expect(buildLook(fresh, { ...context, plannerDetached: true })).toEqual({
-			kind: "plan",
-			blocked: "Waiting for a machine to start this build",
-		});
+		expect(buildLook(fresh, { ...context, plannerWaits: "Waiting for a machine, 2nd in line" }))
+			.toEqual({ kind: "plan", blocked: "Waiting for a machine, 2nd in line" });
 		expect(buildLook(fresh, context)).not.toMatchObject({
-			blocked: "Waiting for a machine to start this build",
-		});
-	});
-
-	it("says a disconnected machine must reconnect to draft tasks, not that none is connected", () => {
-		let context = {
-			state: idle,
-			canEdit: true,
-			connected: true,
-			planner: true,
-			hasContent: true,
-			plannerDetached: true,
-		};
-		expect(buildLook(fresh, { ...context, plannerDisconnected: true })).toEqual({
-			kind: "plan",
-			blocked: "This session's machine is offline. Build again once it's back",
-		});
-		// A machine that stepped away, or was never connected, is still told to connect one.
-		expect(buildLook(fresh, context)).toMatchObject({
-			blocked: "Waiting for a machine to start this build",
+			blocked: "Waiting for a machine, 2nd in line",
 		});
 	});
 
@@ -478,10 +457,8 @@ describe("first build", () => {
 				"build-box is offline. Start chopin connect on it, or choose another machine.",
 			),
 		).toBe("build-box is offline");
-		expect(draftRefusalCopy("Connect a machine to get a reply. Connect an agent client to …"))
-			.toBe("Waiting for a machine to start this build.");
 		expect(draftRefusalCopy("anything", "planner-not-attached"))
-			.toBe("Waiting for a machine to start this build.");
+			.toBe("This session isn't running yet. Build again once it's running.");
 		// Chopin says so when the machine was connected but its connection dropped.
 		expect(
 			draftRefusalCopy(

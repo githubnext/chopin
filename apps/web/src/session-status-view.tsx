@@ -2,7 +2,8 @@
  * Where a session runs, drawn the same way everywhere a person meets it: as the strip on Chat's
  * composer, and as a line in a build's run card or an investigation's card. A glyph, the one fact,
  * what comes next or what to do under it, and at most one action: Retry, which asks for the session
- * again without a message, or the runners, where an operator adds machines.
+ * again without a message, or the runners, where an operator adds machines. It is no live region of
+ * its own: the page's one polite live region speaks the same words (`spokenPlanner`).
  */
 
 import {
@@ -71,7 +72,6 @@ export function SessionStatusView(
 			data-session-status=""
 			data-tone={status.tone}
 			id={id}
-			role={status.tone === "danger" ? "alert" : "status"}
 		>
 			<span aria-hidden="true" className="session-status-glyph">
 				<Glyph glyph={status.glyph} />

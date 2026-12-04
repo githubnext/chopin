@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { CONNECT_MACHINE_TO_BUILD, NO_MACHINE } from "../build-model";
+import { NO_MACHINE } from "../build-model";
 import { BuildPlanButton } from "../build-plan-button";
+import { sessionReason } from "../session-status";
 import { AuditPlate } from "./frame";
 
 import type { BuildPlan } from "../build-plan-button";
@@ -46,7 +47,10 @@ export function BuildBlockerAudit() {
 				<BuildPlanButton
 					build={{
 						...build,
-						look: { kind: "plan", blocked: CONNECT_MACHINE_TO_BUILD },
+						look: {
+							kind: "plan",
+							blocked: sessionReason({ kind: "waiting", position: 2 }),
+						},
 					}}
 					canEdit
 					onHover={noop}

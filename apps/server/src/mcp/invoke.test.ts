@@ -156,7 +156,7 @@ test("invoke_planner exposes each refusal as an object code", async () => {
 });
 
 test("invoke_planner carries a refusal's message beside its code", async () => {
-	let message = "Connect a machine to get a reply. Connect an agent client to the document.";
+	let message = "No machine for this session yet, so this message wasn't sent.";
 	let mcp = endpoint({
 		invoke: async () => ({ kind: "refused", code: "planner-not-attached", message }),
 	});
