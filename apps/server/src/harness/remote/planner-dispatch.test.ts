@@ -2008,12 +2008,13 @@ function givesUpNextPoll(machines: Machines) {
 
 /**
  * A background job's turn on `link`, in an isolated session of its own, run to its end, then said
- * to be saved.
+ * to be saved or not (`saved`).
  */
 async function ranBackgroundJob(
 	server: { links: AgentLink[] },
 	link: Awaited<ReturnType<typeof rawLink>>,
 	document: string,
+	saved: boolean,
 ) {
 	let started = link.next("start").then(start => {
 		link.send({ type: "started", session: start.session });
@@ -2028,7 +2029,13 @@ async function ranBackgroundJob(
 	link.send({ type: "turn-end", session: "job-session", turn: id, status: "finished" });
 	await turn;
 	await session.doDestroy?.();
-	link.send({ type: "flushed", session: "job-session", turn: id, flushed: true, snapshot: null });
+	link.send({
+		type: "flushed",
+		session: "job-session",
+		turn: id,
+		flushed: saved,
+		...(saved ? { snapshot: null } : { omitted: [{ reason: "uncaptured" }] }),
+	});
 	await Bun.sleep(50);
 }
 
@@ -2397,8 +2404,8 @@ describe("the pool", () => {
 		expect(await laptop.poll([notes.id], 50)).toEqual({ waiting: true });
 	});
 
-	it("never moves an idle Planner whose last turn isn't saved, or whose client can't say, to make room", async () => {
-		for (let how of ["unsaved", "unsaid"] as const) {
+	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, or whose client can't say, to make room", async () => {
+		for (let how of ["unsaved", "unsaved since", "unsaid"] as const) {
 			let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 			let { machine, visit, channel, storage, url, skew, runtime, server } = dispatch;
 			let pool = await machine("operator", "U_operator", "pool-1", {
@@ -2435,7 +2442,11 @@ describe("the pool", () => {
 			if (how === "unsaved") {
 				let link = await ranOneTurn(server, pool, channel.id, false);
 				// A background job that ran since, whose own session is saved, saves nothing of it.
-				await ranBackgroundJob(server, link, channel.id);
+				await ranBackgroundJob(server, link, channel.id, true);
+			} else if (how === "unsaved since") {
+				// Its turn was saved, but a background job since left the worktree unsaved.
+				let link = await ranOneTurn(server, pool, channel.id, true);
+				await ranBackgroundJob(server, link, channel.id, false);
 			} else await (await pool.backend(undefined, channel.id)).next("attached");
 			await visit(notes.id);
 			await pool.poll([channel.id], 50);
