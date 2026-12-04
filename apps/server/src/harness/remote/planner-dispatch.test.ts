@@ -1988,7 +1988,9 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 
 /**
  * `box`'s backend for a document, offering `portable-idle`, once it has run one turn to its end and
- * said whether what the turn left is saved (`saved`): idle, and portable only when saved.
+ * said whether what the turn left is saved (`saved`): idle, and portable only when saved. With
+ * `background`, it first said the turn wasn't saved while its background work still ran, as a
+ * client whose session was destroyed then does, and `saved` is its later word for the same turn.
  */
 async function ranOneTurn(
 	server: { links: AgentLink[] },
@@ -1997,6 +1999,7 @@ async function ranOneTurn(
 	},
 	document: string,
 	saved: boolean,
+	background = false,
 ) {
 	let link = await box.backend(AGENT_FEATURES.portableIdle, document);
 	await link.next("attached");
@@ -2018,6 +2021,15 @@ async function ranOneTurn(
 	let { turn: id } = await link.next("turn");
 	link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
 	await turn;
+	if (background) {
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn: id,
+			flushed: false,
+			omitted: [{ reason: "background-work" }],
+		});
+	}
 	link.send({
 		type: "flushed",
 		session: "planner-session",
@@ -2282,7 +2294,8 @@ describe("the pool", () => {
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 		});
-		let link = await ranOneTurn(server, laptop, channel.id, true);
+		// Saved once its background work stopped: its later word for the turn is the one that counts.
+		let link = await ranOneTurn(server, laptop, channel.id, true, true);
 		await visit(notes.id);
 		expect(await laptop.poll([channel.id], 50)).toEqual({ waiting: true });
 		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;

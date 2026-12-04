@@ -676,12 +676,13 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 	 */
 	z.strictObject({ type: z.literal("ai-catalog") }),
 	/**
-	 * With `portable-idle`, once per turn after its `turn-end`, possibly after the session's
-	 * `destroy`: `flushed: true` once the turn's worktree snapshot (`snapshot`, Atomic's id of the
-	 * session's latest capture; null before any) is committed to the repository's session store and
-	 * the session is closed; `flushed: false` when the latest capture left something out
-	 * (`omitted`, at most 32: Atomic's reason, a repository-relative path, its size or how many
-	 * commits). A later turn of the session makes it stale.
+	 * With `portable-idle`, after each turn's `turn-end`, possibly after the session's `destroy`;
+	 * a later one for the same turn replaces an earlier one: `flushed: true` once the turn's
+	 * worktree snapshot (`snapshot`, Atomic's id of the session's latest capture; null before any)
+	 * is committed to the repository's session store and the session is closed; `flushed: false`
+	 * when the latest capture left something out (`omitted`, at most 32: Atomic's reason, a
+	 * repository-relative path, its size or how many commits). A later turn of the session makes it
+	 * stale.
 	 */
 	z.strictObject({
 		type: z.literal("flushed"),
