@@ -19,7 +19,7 @@ import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED, DISCONNECTED } from "./connector";
 import { testLease } from "../storage/contract-support";
 import { POOL_OWNER } from "../experiments/connections";
-import { noCapableMessage } from "../experiments/routes";
+import { noCapableMessage, POOL_RUNNER_RELEASE_MS } from "../experiments/routes";
 import { MACHINE_LOST, NO_CAPABLE } from "./build-reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
 import type { RepositoryStores } from "../machine-store/repositories";
@@ -4409,7 +4409,7 @@ test("Build goes to the pool for someone with no machine, and a pool machine run
 			undefined,
 			undefined,
 			undefined,
-			{ [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" },
+			{ [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		)).json();
 		// The line gives it to the pool machine at once, which has room; its poll offers it, and its
 		// claim says whose it is.
@@ -4456,7 +4456,10 @@ async function poolMachine(
 		undefined,
 		undefined,
 		undefined,
-		{ [CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64${more ? `,${more}` : ""}`, ...headers },
+		{
+			[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:8${more ? `,${more}` : ""}`,
+			...headers,
+		},
 	)).json();
 	return { id: machine.id, token: opened.token as string, connectionId: opened.connection.id };
 }
@@ -4576,13 +4579,15 @@ test("a pool build its machine can no longer take goes back in the pool's line, 
 			state: "queued",
 			connectionId: POOL_CHOICE,
 		});
-		// It waits needing what its document needs now.
+		// It waits needing what its document needs now: its runner, which hasn't it, closed and, with
+		// nothing of the document running there, is spent.
 		let demand = await (await context.call("/api/pool/demand")).json();
 		expect(demand.unplaceable).toEqual([expect.objectContaining({
-			needs: ["os:linux", "tool:verus"],
-			kind: "run",
+			needs: ["os:linux", "size:8", "tool:verus"],
 			count: 1,
 		})]);
+		expect(demand.machines.find((value: { id: string }) => value.id === plain.id))
+			.toMatchObject({ leased: true, spent: true });
 		// Given to the machine that has it, whose document then needs what no pool machine has: it ends
 		// saying so.
 		let capable = await poolMachine(context, "pool-verus-2", "tool:verus");
@@ -4718,8 +4723,9 @@ test("a build waiting in the pool's line needs what its document needs now", asy
 		);
 		expect(needs!.status).toBe(200);
 		let demand = await (await context.call("/api/pool/demand")).json();
+		// What a spare must have to take it: what the document needs, its OS and the pool's size.
 		expect(demand.unplaceable).toEqual([expect.objectContaining({
-			needs: ["os:linux", "tool:verus"],
+			needs: ["os:linux", "size:8", "tool:verus"],
 			count: 1,
 		})]);
 	} finally {
@@ -4991,23 +4997,37 @@ test("a drained pool machine takes nothing new, and is retired only once it hold
 					...(method === "POST" ? { body: "{}" } : {}),
 				}),
 			);
-		// Retiring it while it isn't draining, or runs a build, is refused.
+		// Retiring it while it isn't draining, or runs a build, is refused; and it is the document's
+		// runner, which is never drained, as the scaler that read it as a spare a moment before learns.
 		let early = await manage("POST", `/api/pool/machines/${pool.id}/retire`);
 		expect(early!.status).toBe(409);
-		expect((await manage("POST", `/api/pool/machines/${pool.id}/drain`))!.status).toBe(204);
-		let busy = await manage("POST", `/api/pool/machines/${pool.id}/retire`);
-		expect(busy!.status).toBe(409);
-		expect(await busy!.json()).toMatchObject({ error: "machine-busy", running: { runs: 1 } });
+		let leased = await manage("POST", `/api/pool/machines/${pool.id}/drain`);
+		expect(leased!.status).toBe(409);
+		expect(await leased!.json()).toEqual({ error: "machine-leased" });
 		let demand = await (await context.call("/api/pool/demand")).json();
 		expect(demand.machines).toEqual([
-			expect.objectContaining({ id: pool.id, draining: true, running: { planners: 0, runs: 1 } }),
+			expect.objectContaining({
+				id: pool.id,
+				draining: false,
+				leased: true,
+				closing: false,
+				spent: false,
+				running: { planners: 0, runs: 1 },
+			}),
 		]);
-		// The build ends: the drained machine holds nothing and is retired, its token refused.
+		// The build ends, and with nothing of its document to do for 10 minutes the runner is released:
+		// spent, it is drained and retired, its token refused.
 		await tool(context, pool.token, "report_implementation_build", {
 			id: built.id,
 			state: "failed",
 			error: "Stopped in Chopin.",
 		});
+		await context.call("/api/pool/demand");
+		context.now.setTime(context.now.getTime() + POOL_RUNNER_RELEASE_MS);
+		expect((await (await context.call("/api/pool/demand")).json()).machines).toEqual([
+			expect.objectContaining({ id: pool.id, leased: true, spent: true }),
+		]);
+		expect((await manage("POST", `/api/pool/machines/${pool.id}/drain`))!.status).toBe(204);
 		expect((await manage("POST", `/api/pool/machines/${pool.id}/retire`))!.status).toBe(204);
 		expect(await context.storage.machines.pool()).toEqual([]);
 		// Again, as a scaler that lost the answer asks: retired already.
@@ -5017,6 +5037,88 @@ test("a drained pool machine takes nothing new, and is retired only once it hold
 		await context.storage.machines.drain(away.id, context.now);
 		expect((await manage("POST", `/api/pool/machines/${away.id}/retire`))!.status).toBe(204);
 		expect(await context.storage.machines.pool()).toEqual([]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("while a document has a runner, a person's own machine with room gets nothing of it, and what waits runs on the runner", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let pool = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect(built.machineId).toBe(pool.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		// The person's own machine connects, with room. An investigation of the document waits for its
+		// runner, which runs the build: their machine, polling first, is given nothing of it.
+		let own = await paired(context);
+		let id = await investigate(context);
+		context.experiments.connections.stopWaiting();
+		expect(await tool(context, own.token, "wait_for_work")).toEqual({ waiting: true });
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		await tool(context, pool.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped in Chopin.",
+		});
+		expect(await tool(context, own.token, "wait_for_work")).toEqual({ waiting: true });
+		expect(await tool(context, pool.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a runner keeps its size: after a resize its document's work still runs there, and only a spare of the new size is leased", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let pool = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect(built.machineId).toBe(pool.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		// An operator makes new Linux VMs at 16 cores: a spare made at 8 takes nothing new.
+		let resized = await context.router.handle(
+			new Request("https://chopin.test/api/pool/sizes", {
+				method: "PUT",
+				headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+				body: JSON.stringify({ linux: 16 }),
+			}),
+		);
+		expect(resized!.status).toBe(200);
+		let old = await poolMachine(context, "pool-old");
+		let id = await investigate(context);
+		context.experiments.connections.stopWaiting();
+		// The document's investigation waits for its runner, made at 8 cores, and runs there.
+		expect(await tool(context, old.token, "wait_for_work")).toEqual({ waiting: true });
+		await tool(context, pool.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped in Chopin.",
+		});
+		expect(await tool(context, pool.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+		let demand = await (await context.call("/api/pool/demand")).json();
+		expect(demand.machines.find((value: { id: string }) => value.id === old.id))
+			.toMatchObject({ leased: false, spent: false });
 	} finally {
 		await Plan.close(context.plan);
 	}
@@ -5063,9 +5165,9 @@ test("a build no pool machine could take is refused up front, naming what none h
 		let demand = await (await context.call("/api/pool/demand")).json();
 		expect(demand).toMatchObject({
 			queued: 1,
+			// Documents that need a runner, whatever of theirs waits.
 			unplaceable: [{
-				needs: ["os:linux", "tool:verus"],
-				kind: "run",
+				needs: ["os:linux", "size:8", "tool:verus"],
 				count: 1,
 				reason: "no-capable-connected",
 			}],
