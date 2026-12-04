@@ -900,6 +900,16 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let spareStatus = spareStates(directory, directory);
 	let checkouts = machineCheckouts({ directory, registered });
 	let abort = new AbortController();
+	/**
+	 * What failed that nothing caught, as in a timer's callback: chopin stops as when asked to, letting
+	 * go of what it holds, and then says it, never ending at once with all of it held.
+	 */
+	let failed: { error: unknown } | undefined;
+	let uncaught = (error: unknown) => {
+		if (failed) console.error(error);
+		failed ??= { error };
+		abort.abort();
+	};
 	/** Why it stopped, when another chopin found that others could change its state folder. */
 	let untrusted: string | undefined;
 	let unwatchState = watchState(directory, why => {
@@ -964,6 +974,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 		);
 		return true;
 	};
+	process.on("uncaughtException", uncaught);
+	process.on("unhandledRejection", uncaught);
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
 		// Every request says this connector runs guest launches apart (see `guests.ts`) where its
@@ -1262,10 +1274,16 @@ export async function connect(args: string[], injected: Injected = {}) {
 		closeCap?.();
 		unwatchDrain();
 		clearInterval(drainTimer);
-		await sandbox.close();
-		await release();
+		try {
+			await sandbox.close();
+			await release();
+		} finally {
+			process.removeListener("uncaughtException", uncaught);
+			process.removeListener("unhandledRejection", uncaught);
+		}
 	}
 	if (untrusted) throw new Error(untrusted);
+	if (failed) throw failed.error;
 	if (install) {
 		await installCommand({
 			host: injected.host,
