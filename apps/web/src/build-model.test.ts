@@ -174,7 +174,7 @@ describe("endedCard", () => {
 			{ ...build("failed"), error: chopinWords("Stopped from the connector terminal.") },
 			"Stopped from the connector terminal.",
 		)).toEqual({
-			title: "Stopped from the connector terminal",
+			title: "Stopped on its machine",
 			detail: "Build plan builds it again.",
 		});
 	});
@@ -433,10 +433,10 @@ describe("first build", () => {
 		};
 		expect(buildLook(fresh, { ...context, plannerDetached: true })).toEqual({
 			kind: "plan",
-			blocked: "Connect a machine to this document to build",
+			blocked: "Waiting for a machine to start this build",
 		});
 		expect(buildLook(fresh, context)).not.toMatchObject({
-			blocked: "Connect a machine to this document to build",
+			blocked: "Waiting for a machine to start this build",
 		});
 	});
 
@@ -451,11 +451,11 @@ describe("first build", () => {
 		};
 		expect(buildLook(fresh, { ...context, plannerDisconnected: true })).toEqual({
 			kind: "plan",
-			blocked: "Reconnect the machine to build",
+			blocked: "This session's machine is offline. Build again once it's back",
 		});
 		// A machine that stepped away, or was never connected, is still told to connect one.
 		expect(buildLook(fresh, context)).toMatchObject({
-			blocked: "Connect a machine to this document to build",
+			blocked: "Waiting for a machine to start this build",
 		});
 	});
 
@@ -479,16 +479,16 @@ describe("first build", () => {
 			),
 		).toBe("build-box is offline");
 		expect(draftRefusalCopy("Connect a machine to get a reply. Connect an agent client to …"))
-			.toBe("Connect a machine to this document to build.");
+			.toBe("Waiting for a machine to start this build.");
 		expect(draftRefusalCopy("anything", "planner-not-attached"))
-			.toBe("Connect a machine to this document to build.");
+			.toBe("Waiting for a machine to start this build.");
 		// Chopin says so when the machine was connected but its connection dropped.
 		expect(
 			draftRefusalCopy(
 				"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
 				"planner-not-attached",
 			),
-		).toBe("Reconnect the machine to build.");
+		).toBe("This session's machine is offline. Build again once it's back.");
 		expect(
 			draftRefusalCopy(
 				"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
@@ -638,10 +638,10 @@ describe("living document sync", () => {
 	it("explains a first build waiting in the line for a machine with room", () => {
 		let line = { ...build("queued"), connectionId: "pool" };
 		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 0 } })))
-			.toBe("Starts when a machine has room");
+			.toBe("Starts when a machine is free");
 		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 2 } })))
-			.toBe("Starts when a machine has room (2 ahead)");
-		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine has room");
+			.toBe("Starts when a machine is free (2 ahead)");
+		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine is free");
 	});
 
 	it("explains a first build queued behind a prototype", () => {
@@ -729,9 +729,9 @@ describe("living document sync", () => {
 	});
 
 	it("says why an unfinished task stopped: its last report, else where the agent stopped", () => {
-		expect(unfinishedReason(undefined)).toBe("Your agent stopped before opening a pull request");
+		expect(unfinishedReason(undefined)).toBe("The session stopped before opening a pull request");
 		expect(unfinishedReason({ pullRequest: { url: PR, state: "open" } }))
-			.toBe("Your agent stopped before finishing this task");
+			.toBe("The session stopped before finishing this task");
 		expect(unfinishedReason({ summary: "  Tests still fail on CI. " }))
 			.toBe("Tests still fail on CI.");
 		let task = (progress: object) => ({
@@ -748,7 +748,7 @@ describe("living document sync", () => {
 			tasks: [task({})],
 		});
 		expect(attentionHint(quiet)).toBe(
-			"“Ship” didn’t finish: your agent stopped before opening a pull request. Edit the document to retry it.",
+			"“Ship” didn’t finish: the session stopped before opening a pull request. Edit the document to retry it.",
 		);
 		let reported = live({
 			outstandingTasks: [{ id: "a", title: "Ship", state: "queued" }],
@@ -995,8 +995,7 @@ describe("build status", () => {
 		let noMachine = look(snapshot(), { state: { stage: "failed", noMachine: true } });
 		expect(noMachine).toEqual({
 			kind: "stopped",
-			tip:
-				"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+			tip: "No machine can run this. Ask whoever runs this Chopin server to add runners.",
 			retry: true,
 		});
 		expect(buildTabReady(snapshot(), noMachine)).toBe(true);
@@ -1169,20 +1168,20 @@ describe("endedReason", () => {
 
 	it("names a build stopped from the connector or by its agent disconnecting", () => {
 		expect(endedReason({ error: "Stopped from the connector terminal." }))
-			.toBe("Build stopped from the connector terminal.");
+			.toBe("Build stopped on its machine.");
 		expect(endedReason({ error: "Your local agent disconnected." }))
-			.toBe("Build stopped — your local agent disconnected.");
+			.toBe("Build stopped: its session disconnected.");
 	});
 
 	it("says a disconnect only when the agent disconnected", () => {
 		expect(endedReason({ error: "Your local agent stopped responding." }))
-			.toBe("Build stopped — your local agent stopped responding.");
+			.toBe("Build stopped: its session stopped responding.");
 		expect(endedReason({ error: "Chopin restarted, so this build ended." }))
-			.toBe("Build stopped — Chopin restarted.");
+			.toBe("Build stopped: Chopin restarted.");
 		// Builds that ended before Chopin could tell these apart.
 		expect(endedReason({
 			error: "Workspace disconnected or agent stopped responding. No automatic replay.",
-		})).toBe("Build stopped — your local agent disconnected or stopped responding.");
+		})).toBe("Build stopped: its session disconnected or stopped responding.");
 	});
 
 	it("leaves other failures to the phase's own words", () => {
@@ -1196,7 +1195,7 @@ describe("an agent stopped at its time limit", () => {
 	const SAID = chopinWords("Its agent ran for 4 hours, so chopin stopped it.");
 
 	it("is named when it ends a build short of its tasks", () => {
-		expect(endedReason({ error: SAID })).toBe("Build stopped — its agent ran for 4 hours.");
+		expect(endedReason({ error: SAID })).toBe("Build stopped: its session ran for 4 hours.");
 	});
 
 	it("stays Built when every task finished first, and the card says how its agent ended", () => {
@@ -1212,7 +1211,7 @@ describe("an agent stopped at its time limit", () => {
 			}).kind,
 		).toBe("built");
 		expect(builtDetail(ended)).toBe(
-			"Every task finished, then its agent ran for 4 hours and chopin stopped it",
+			"Every task finished, then its session ran for 4 hours and Chopin stopped it",
 		);
 		expect(builtDetail(live())).toBeUndefined();
 	});

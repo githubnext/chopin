@@ -31,8 +31,8 @@ const RATE_LIMITED = "The model service answered 429: too many requests.";
 /** What the failure says of the machine's words: their kind in Chopin's words, never the words. */
 const RATE_LIMITED_SAID = "The AI provider's rate limit was reached.";
 const PLANNER_HELD =
-	/^@mona's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
-const NO_MACHINE = "No machine is connected.";
+	/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
+const NO_MACHINE = "No machine is running this session yet.";
 
 const ENV = {
 	SERVER_HOST: HOST,

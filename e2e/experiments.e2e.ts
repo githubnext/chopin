@@ -302,7 +302,7 @@ test("a proposal typed from the slash menu appears inline on a phone", async ({ 
 	await proposal.getByRole("button", { name: "Run", exact: true }).click();
 	// This server runs no pool, so nothing could take it, and the card says who can add machines.
 	await expect(proposal).toContainText(
-		"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+		"No machine can run this. Ask whoever runs this Chopin server to add runners.",
 	);
 	await expect(proposal.locator("code")).toHaveCount(0);
 	await expect(page.getByRole("alert")).toHaveCount(0);

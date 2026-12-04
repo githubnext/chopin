@@ -1,7 +1,8 @@
 /**
- * What the page says about the document's remote Planner. A healthy Planner is not mentioned, and
- * Chat never draws its state: chopin's avatar carries its presence, and a message chopin cannot take
- * is its ephemeral row, with the steps to fix it. A screen reader hears each state once from the
+ * What the page says about the document's remote Planner. A healthy Planner is not mentioned:
+ * chopin's avatar carries its presence, the session's strip on the composer says where it runs
+ * while it isn't running, and a message chopin cannot take is its ephemeral row, with the steps to
+ * fix it. A screen reader hears each state once from the
  * page's one polite live region, which speaks the room's connection and the Planner's alike. These
  * helpers read all of those.
  */
@@ -11,7 +12,7 @@ import { chatInput, fillChat } from "./chat-input";
 
 import type { Locator, Page } from "@playwright/test";
 
-export const NONE = "No machine is connected.";
+export const NONE = "No machine is running this session yet.";
 
 /**
  * Whatever the page draws of a connection: only the offline bar, for the room's own socket. The
@@ -104,7 +105,7 @@ export async function expectPlannerAttached(page: Page): Promise<void> {
 
 /** What a person reads or hears of a machine and its connection, in any form it takes. */
 export const MACHINE_WORDS =
-	/is offline|Connecting|Your work is kept|No machine|stepped away|Last seen|disconnected|Last reported|when the machine reconnects|It carries on|Answers reach it/;
+	/is offline|Connecting|Your work is kept|No machine|stepped away|Last seen|disconnected|Last reported|when the machine reconnects|It carries on|Answers reach it|Starting on a|Waiting for a machine|This session/;
 
 /**
  * The page says none of it while the connection banner tells the room's own connection: not in

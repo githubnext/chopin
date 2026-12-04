@@ -1,0 +1,85 @@
+/*
+ * Where a session runs: a glyph, the one fact, what comes next under it, at most one action. The
+ * same parts in two densities: a strip on Chat's composer, in its tone's surface pair as the failure
+ * banner is, and a line in a card, on the card's own surface.
+ */
+.session-status {
+	display: flex;
+	align-items: flex-start;
+	gap: calc(var(--spacing) * 2);
+	color: var(--color-text-secondary);
+}
+.session-status-glyph {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 1rem;
+	height: var(--text-sm--line-height);
+	--color-icon: var(--color-neutral-icon);
+}
+.session-status-words {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.session-status-text {
+	color: var(--color-text-primary);
+	font-size: var(--text-sm);
+	font-weight: 500;
+	line-height: var(--text-sm--line-height);
+}
+.session-status-next {
+	color: var(--color-text-tertiary);
+	font-size: var(--text-xs);
+	line-height: var(--text-xs--line-height);
+}
+.session-status-action {
+	flex: none;
+	align-self: center;
+}
+
+.session-status[data-tone="warning"] .session-status-glyph {
+	--color-icon: var(--color-warning-icon);
+}
+.session-status[data-tone="warning"] .session-status-text {
+	color: var(--color-warning-text);
+}
+.session-status[data-tone="danger"] .session-status-glyph {
+	--color-icon: var(--color-danger-icon);
+}
+.session-status[data-tone="danger"] .session-status-text {
+	color: var(--color-danger-text);
+}
+/* What happened rather than what is: its glyph in the brand's ink. */
+.session-status[data-passing] .session-status-glyph {
+	--color-icon: var(--color-brand-ink);
+}
+
+/* The strip on Chat's composer: the composer's notice geometry, tucked under the field. */
+.chat-composer .session-status[data-density="strip"] {
+	min-height: 2.75rem;
+	padding: 0.5rem 0.75rem 1rem;
+	margin-bottom: -0.5rem;
+	border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+	background: var(--color-neutral-surface);
+}
+.chat-composer .session-status[data-density="strip"][data-tone="warning"] {
+	background: var(--color-warning-surface);
+}
+.chat-composer .session-status[data-density="strip"][data-tone="danger"] {
+	background: var(--color-danger-surface);
+}
+@keyframes session-status-enter {
+	from {
+		opacity: 0;
+		transform: translateY(-0.25rem);
+	}
+}
+@media (prefers-reduced-motion: no-preference) {
+	.chat-composer .session-status[data-density="strip"] {
+		animation: session-status-enter var(--duration-base) var(--motion-smooth-out) both;
+	}
+}

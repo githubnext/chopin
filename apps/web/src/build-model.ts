@@ -155,7 +155,7 @@ export function builtDetail(snapshot: Snapshot | undefined): string | undefined 
 		? AGENT_TIMED_OUT.exec(build.error)
 		: undefined;
 	if (ran) {
-		notes.push(`Every task finished, then its agent ran for ${ran[1]} and chopin stopped it`);
+		notes.push(`Every task finished, then its session ran for ${ran[1]} and Chopin stopped it`);
 	}
 	return notes.length ? notes.join(". ") : undefined;
 }
@@ -165,22 +165,22 @@ export function endedReason(build: { error?: string } | undefined): string | und
 	// It never started: Chopin had no AI account of its starter's to run it on, and says so.
 	if (noAiAccountRun(error)) return error;
 	if (error === "Stopped from the connector terminal.") {
-		return "Build stopped from the connector terminal.";
+		return "Build stopped on its machine.";
 	}
 	if (error === "Your local agent disconnected.") {
-		return "Build stopped — your local agent disconnected.";
+		return "Build stopped: its session disconnected.";
 	}
 	if (error === "Your local agent stopped responding.") {
-		return "Build stopped — your local agent stopped responding.";
+		return "Build stopped: its session stopped responding.";
 	}
 	if (error === "Chopin restarted, so this build ended.") {
-		return "Build stopped — Chopin restarted.";
+		return "Build stopped: Chopin restarted.";
 	}
 	let ran = error && AGENT_TIMED_OUT.exec(error);
-	if (ran) return `Build stopped — its agent ran for ${ran[1]}.`;
+	if (ran) return `Build stopped: its session ran for ${ran[1]}.`;
 	// Builds that ended before Chopin told these apart.
 	if (error?.startsWith("Workspace disconnected")) {
-		return "Build stopped — your local agent disconnected or stopped responding.";
+		return "Build stopped: its session disconnected or stopped responding.";
 	}
 }
 
@@ -228,7 +228,7 @@ export function endedCard(snapshot: Snapshot, now = Date.now()): { title: string
 		return { title: "Blocked", detail: `${said(blockerText(blocked.blocker))} ${AGAIN}` };
 	}
 	if (build?.state === "failed" && build.error === "Stopped from the connector terminal.") {
-		return { title: "Stopped from the connector terminal", detail: AGAIN };
+		return { title: "Stopped on its machine", detail: AGAIN };
 	}
 	if (build?.state === "failed") {
 		let waiting = providerWait(build, now);
@@ -258,8 +258,8 @@ export function unfinishedReason(
 	let summary = progress?.summary?.trim();
 	if (summary) return summary;
 	return progress?.pullRequest
-		? "Your agent stopped before finishing this task"
-		: "Your agent stopped before opening a pull request";
+		? "The session stopped before finishing this task"
+		: "The session stopped before opening a pull request";
 }
 
 /**
@@ -281,7 +281,7 @@ export function attentionHint(
 	let reason = first.blocker
 		? `“${first.title}” is blocked: ${quote(first.blocker)}`
 		: `“${first.title}” didn’t finish: ${
-			quote(unfinishedReason(progress)).replace(/^Your agent/, "your agent")
+			quote(unfinishedReason(progress)).replace(/^The session/, "the session")
 		}`;
 	let more = tasks.length > 1 ? ` (and ${plural(tasks.length - 1, "other", "others")})` : "";
 	let said = `${reason}${more}`;
@@ -322,8 +322,8 @@ export function startingHint(snapshot: Snapshot | undefined): string | undefined
 	let other = snapshot.waitingForDocument;
 	if (snapshot.build.connectionId === POOL_CHOICE) {
 		return other?.ahead
-			? `Starts when a machine has room (${other.ahead} ahead)`
-			: "Starts when a machine has room";
+			? `Starts when a machine is free (${other.ahead} ahead)`
+			: "Starts when a machine is free";
 	}
 	if (other) {
 		let running = other.running ?? 1;
@@ -485,16 +485,13 @@ export function startedBy(snapshot: Snapshot | undefined, userId: string): strin
 	return snapshot.startedBy;
 }
 
-/**
- * Why Build plan waits when no machine can draft the tasks, in words that speak of a machine. The
- * first one also opens how to connect one, so the button keys on it.
- */
-export const CONNECT_MACHINE_TO_BUILD = "Connect a machine to this document to build";
+/** Why Build plan waits while no machine runs the document's session to draft the tasks. */
+export const CONNECT_MACHINE_TO_BUILD = "Waiting for a machine to start this build";
 
 /** Why work found no machine to take it: the server's pool has none that could. */
 export const NO_MACHINE =
-	"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool";
-const RECONNECT_MACHINE_TO_BUILD = "Reconnect the machine to build";
+	"No machine can run this. Ask whoever runs this Chopin server to add runners";
+const RECONNECT_MACHINE_TO_BUILD = "This session's machine is offline. Build again once it's back";
 
 /**
  * Plain copy for a refusal the server explains, or `undefined` for one it does

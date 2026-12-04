@@ -7,22 +7,17 @@ export const PLANNER_HOW_TO_FIX =
 	"https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#cant-connect-to-a-machine";
 
 /**
- * What the document says about its remote Planner when it is not simply attached and healthy,
- * which says nothing at all. chopin's presence and the page's live region use the same words (see
- * `connection-phase.ts`), and the fix-it steps start from them
- * (`machine-fix.ts`).
+ * What the document says about its session when it is not simply running, which says nothing at
+ * all: chopin's presence, the page's live region (see `connection-phase.ts`) and the fix-it steps
+ * (`machine-fix.ts`) start from it, in the words the session's strip uses (`session-status.ts`).
  *
- * Plain words, with none of Chopin's own terms (no Planner, attach, hold or Decisions, and no
- * mention of Chopin) and a machine, not a Planner, as the subject: `starting` is connecting to it,
- * or waiting its turn in the line, with its place,
- * `cant-start` is not being able to, with why as the machine reported it (or, from one that cannot
- * say, what Chopin saw of it) and when it was last tried, never how often (`attempt` and
- * `attempts` are for the rules, not the words);
- * `disconnected` and `held` say the work is kept; `none` says a machine is needed. Only the GitHub
- * login is ever named, never someone else's machine, so another person's machine is "@mona's
- * machine", a pool machine is "the pool", and one waiting in the line every machine takes from
- * names none; the viewer's own machine is named plainly (`where`). `status-copy.test.tsx` keeps it
- * so.
+ * Plain words, with none of Chopin's own terms (no Planner, attach, hold, pool or Decisions): the
+ * session as the subject, and its machine where it runs. `starting` is starting on a machine, or
+ * waiting its turn in the line, with its place; `cant-start` is not being able to, with why as the
+ * machine reported it (or, from one that cannot say, what Chopin saw of it) and when it was last
+ * tried, never how often (`attempt` and `attempts` are for the rules, not the words);
+ * `disconnected` and `held` say the work is kept; `none` says a machine is needed. No machine is
+ * named in the words; `where` names it for the steps. `status-copy.test.tsx` keeps it so.
  */
 export type PlannerStatus =
 	| { kind: "starting"; text: string }
@@ -53,7 +48,7 @@ function seenAt(iso: string, now: number): string {
 		: at.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-export const NO_MACHINE = "No machine is connected.";
+export const NO_MACHINE = "No machine is running this session yet.";
 
 /**
  * Whether the status of `planner` is only withheld: it is starting or has dropped, and `machine`
@@ -87,14 +82,18 @@ export function plannerStatus(
 	if (planner.state === "held") {
 		return {
 			kind: "held",
-			text: `${where} stepped away. Your work is kept until ${clockTime(planner.until)}.`,
+			text: `This session's machine stepped away. Your work is kept until ${
+				clockTime(planner.until)
+			}.`,
 		};
 	}
 	if (planner.state === "disconnected") {
 		let seen = lastSeen ? seenAt(lastSeen, now) : undefined;
 		return {
 			kind: "disconnected",
-			text: `${where} is offline. ${seen ? `Last seen ${seen}.` : "Your work is kept."}`,
+			text: `This session's machine is offline${
+				seen ? `, last seen ${seen}.` : ". Your work is kept."
+			}`,
 			where,
 			login: planner.login,
 			...(seen ? { seen } : {}),
@@ -103,24 +102,21 @@ export function plannerStatus(
 	// Any machine with room may take it: none is named, unless none of its OS exists.
 	if (planner.waiting !== undefined && noMachineFor) {
 		let os = noMachineFor === "windows" ? "Windows" : "Linux";
-		return { kind: "starting", text: `No ${os} machines are available in this pool yet` };
+		return { kind: "starting", text: `This server has no ${os} machines yet` };
 	}
 	if (planner.waiting !== undefined) {
 		return { kind: "starting", text: `Waiting for a machine, ${ordinal(planner.waiting)} in line` };
 	}
 	let failure = planner.failure;
 	if (!failure) {
-		return {
-			kind: "starting",
-			text: `Connecting to ${where}`,
-		};
+		return { kind: "starting", text: "Starting on a machine" };
 	}
 	return {
 		kind: "cant-start",
 		attempts: failure.attempts,
 		where,
 		login: planner.login,
-		title: `Can't connect to ${where}`,
+		title: "This session can't start",
 		// Chopin's words for the kind of failure and how it ended (`startFailureSaid`): the line the
 		// machine printed stays in its log, which `chopin status` names, as it can echo a key.
 		reason: failure.reason,
@@ -160,7 +156,7 @@ export function plannerPresence(
 /** The presence in words, as a screen reader hears it beside chopin's name. */
 export const PRESENCE_WORDS: Record<PlannerPresence, string> = {
 	active: "Active",
-	connecting: "Connecting",
-	failing: "Can't connect",
+	connecting: "Starting",
+	failing: "Can't start",
 	away: "Away",
 };

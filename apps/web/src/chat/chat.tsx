@@ -58,6 +58,7 @@ import { refusedSentence } from "../machine-fix";
 import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
+import { SessionStatusView } from "../session-status-view";
 import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
@@ -180,6 +181,7 @@ import type { ComposerModel } from "./use-model-choice";
 import type { PlannerPlace } from "./model-picker-state";
 import type { Typists } from "./typists";
 import type { RunnerOs } from "./os-chip";
+import type { SessionStatus } from "../session-status";
 
 export type ChatProps = {
 	/** The child document open beside this Chat, sent with a Planner message as its focus. */
@@ -234,6 +236,8 @@ export type ChatProps = {
 	onSourceShown?: (token: number) => void;
 	/** The document's running build, which Chat shows in a card under its transcript. */
 	build?: BuildRun;
+	/** Where the document's session stands while its build waits for a machine. */
+	placement?: SessionStatus;
 	/** Opens Build, where the running build's tasks are. */
 	onShowBuild?: () => void;
 	/**
@@ -257,6 +261,11 @@ export type ChatProps = {
 	 * How to fix unfolds.
 	 */
 	machine?: { presence?: PlannerPresence; fix?: MachineFix };
+	/**
+	 * Where the document's session runs, when there is something to say: the strip on the composer,
+	 * with Retry for a session that couldn't start, which asks for it again without a message.
+	 */
+	session?: SessionStatus;
 	/**
 	 * Where the document's Planner is, as the room last said, whether or not the machine is named
 	 * yet: `starting` while the machine starts it (and has not said it can't), `attached` once it is
@@ -353,6 +362,8 @@ export function Chat(
 		emptyNotice,
 		banner,
 		machine,
+		session,
+		placement,
 		plannerPlace,
 		runner,
 		onTranscript,
@@ -621,6 +632,15 @@ export function Chat(
 		}
 		: undefined;
 	let retrying = !!failed && retried?.entry === failed.entry && retried.refusal === undefined;
+	// Retry on a session that couldn't start asks for it again (`chat:wake`), sending nothing; the
+	// room's next word of it takes the strip's place, and the button waits for it.
+	let [waking, setWaking] = useState<SessionStatus>();
+	let wakeSession = wire
+		? () => {
+			setWaking(session);
+			wire.ask<Wire.Woke>("chat:wake").catch(() => setWaking(undefined));
+		}
+		: undefined;
 	let failedView = failed
 		&& refusedRetryView(failed, retried?.entry === failed.entry ? retried.refusal : undefined);
 	// Only a banner that says why a send could not go gives a refused message's line its quiet;
@@ -1517,6 +1537,7 @@ export function Chat(
 		!!sendBanner && !refusedByChopin(shownSend?.code),
 		!!failed,
 		!readonly && !archived,
+		!!agent && !!session,
 	);
 	let leadNode = slot.lead === "send" && sendBanner
 		? (
@@ -1540,6 +1561,16 @@ export function Chat(
 				retryDisabled={!composerReady || failedView.retryAt !== undefined}
 				retrying={retrying}
 				title={failedView.title}
+			/>
+		)
+		: slot.lead === "session" && session
+		? (
+			<SessionStatusView
+				density="strip"
+				id={bannerId}
+				onRetry={wakeSession}
+				retryDisabled={!composerReady || waking === session}
+				status={session}
 			/>
 		)
 		: undefined;
@@ -1790,7 +1821,7 @@ export function Chat(
 
 			{build && (
 				<div className="chat-runs flex shrink-0 flex-col px-2.5 pb-2" data-chat-runs="">
-					<BuildCard build={build} onShowBuild={onShowBuild} />
+					<BuildCard build={build} onShowBuild={onShowBuild} placement={placement} />
 				</div>
 			)}
 

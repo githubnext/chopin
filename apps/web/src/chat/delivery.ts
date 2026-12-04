@@ -158,7 +158,7 @@ export function refusedByChopin(code: unknown): code is ChopinRefusal {
 		|| code === "no-ai-account";
 }
 
-const NO_MACHINE = "No machine is connected to reply.";
+const NO_MACHINE = "No machine is free to reply yet.";
 /**
  * What the server says of a machine that is only away: that this message was not sent, which is
  * what happened, and to send it again when the machine is back, which is what to do. It names whose

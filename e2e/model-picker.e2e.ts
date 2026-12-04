@@ -62,7 +62,7 @@ const CATALOG: CapabilityCatalog = {
 	models: { available: [LARGE, SMALL, DEEP], default: { id: "acme/small" } },
 };
 /** What the banner says of a machine that went after it had answered a turn: its work is kept. */
-const HELD = /^@mona's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
+const HELD = /^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
 const WITHOUT_LARGE: CapabilityCatalog = {
 	models: { available: [SMALL, DEEP], default: { id: "acme/small" } },
 };

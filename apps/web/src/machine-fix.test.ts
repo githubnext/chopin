@@ -38,10 +38,10 @@ test("a Planner the pool can't start: why in words, then sending again, and who 
 	let fix = machineFix(plannerStatus(failing()))!;
 	expect(fix).toEqual({
 		kind: "cant-start",
-		title: "Can't connect to the pool",
+		title: "This session can't start",
 		why: "A program it needs can't be found on it.",
 		steps: [
-			{ text: "Send the message again.", hint: "Chopin starts it on a fresh machine of the pool." },
+			{ text: "Send the message again.", hint: "Chopin starts this session on another machine." },
 			{ text: "If it keeps stopping, tell whoever runs this Chopin server what the details say." },
 		],
 		// What Chopin was told of it, and when it was last tried, for Show details; how often is
@@ -61,11 +61,11 @@ test("an offline machine says when it was last seen and that the work is kept, a
 	let seen = new Date().toISOString();
 	let fix = machineFix(plannerStatus({ state: "disconnected", login: "mona" }, "the pool", seen))!;
 	expect(fix.kind).toBe("offline");
-	expect(fix.title).toBe("the pool is offline");
+	expect(fix.title).toBe("This session's machine is offline");
 	expect(fix.why).toMatch(/^It was last seen at .+\. Your work is kept\.$/);
 	expect(fix.steps).toEqual([{
 		text: "Send the message again in a moment.",
-		hint: "Chopin moves the work to another machine of the pool.",
+		hint: "Chopin moves this session to another machine.",
 	}]);
 	expect(fix.details).toBeUndefined();
 	expect(fix.learnMore).toBe(POOL_MACHINES);
@@ -73,9 +73,9 @@ test("an offline machine says when it was last seen and that the work is kept, a
 
 test("no machine at all is fixed by whoever runs the server adding one to its pool", () => {
 	let fix = machineFix(plannerStatus({ state: "none" }))!;
-	expect(fix.title).toBe("No machine is connected");
+	expect(fix.title).toBe("No machine for this session yet");
 	expect(fix.steps).toEqual([{ text: ADD_TO_POOL }]);
-	expect(ADD_TO_POOL).toBe("Ask whoever runs this Chopin server to add machines to its pool.");
+	expect(ADD_TO_POOL).toBe("Ask whoever runs this Chopin server to add runners.");
 	expect(fix.learnMore).toBe(POOL_MACHINES);
 });
 
@@ -85,7 +85,7 @@ test("the why is a plain sentence for each kind of failure Chopin was told, and 
 	expect(why("not-allowed")).toBe("It isn't allowed to run something it needs.");
 	expect(why("missing-path")).toBe("A file or folder it needs is missing on it.");
 	expect(why("auth")).toBe("Its AI provider turned it away.");
-	expect(why("other")).toBe("It stops each time before it connects.");
+	expect(why("other")).toBe("This session stops each time before it connects.");
 });
 
 test("every word of the steps is plain: none of Chopin's own terms, one action per step, no command to run", () => {
@@ -108,9 +108,9 @@ test("every word of the steps is plain: none of Chopin's own terms, one action p
 
 test("chopin's row says a refused message's cause in one sentence, the steps' own title, never the machine's raw line", () => {
 	expect(refusedSentence(machineFix(plannerStatus(failing()))!)).toBe(
-		"Can't connect to the pool, so this message wasn't sent.",
+		"This session can't start, so this message wasn't sent.",
 	);
 	expect(refusedSentence(machineFix(plannerStatus({ state: "none" }))!)).toBe(
-		"No machine is connected, so this message wasn't sent.",
+		"No machine for this session yet, so this message wasn't sent.",
 	);
 });

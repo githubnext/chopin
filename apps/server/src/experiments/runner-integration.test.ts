@@ -6,6 +6,7 @@ import {
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 } from "@chopin/protocol/connector";
+import { wakePlanner } from "../chat/wake";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import {
@@ -1431,6 +1432,46 @@ describe("a runner's Planner record when storage fails", () => {
 });
 
 describe("a Planner that never starts on its runner", () => {
+	it("Retry on a session that couldn't start (chat:wake) asks for it again with no message: a spare's next poll takes it, and asking twice takes one machine", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			// Two missed starts in a row: it waits for someone to ask, and a spare takes nothing.
+			let m3 = await env.connectPool("pool-3");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect(await m3.poll([])).toEqual({ waiting: true });
+			// Retry is chat:wake: the document has no Planner attached, so its machine is asked again.
+			let deps = {
+				attachments: { status: () => ({ state: "none" }) as const },
+				experiments: env.runtime,
+			};
+			expect(await wakePlanner(doc, deps, "U_member")).toEqual({ asked: true });
+			// Pressed again before anything changed, it asks for the same session, not a second machine.
+			expect(await wakePlanner(doc, deps, "U_member")).toEqual({ asked: true });
+			expect((await m3.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			let m4 = await env.connectPool("pool-4");
+			expect((await m4.poll([])).planners ?? []).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("closes the runner at its start deadline, which is spent, and a spare's next poll takes its document; after two in a row, it waits until someone asks again", async () => {
 		let env = await poolServer();
 		try {

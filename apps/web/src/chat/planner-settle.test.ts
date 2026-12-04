@@ -64,10 +64,9 @@ test("a state replaces the one shown at once unless it is one that waits, and wh
 });
 
 test("a state that follows the person's own choice of a machine is said at once, as it is theirs and not a restart's", () => {
-	// Choosing Box C while Box B was shown: Box C's being connected to is what they asked for.
-	// The list that names Box C is read after a gap, in which nothing was said, and a different
-	// state after a gap waits out its grace, as one after a restart does.
-	expect(plannerShownAtOnce(STARTING_B, STARTING_C, false, true)).toBe(false);
+	// Choosing Box C while Box B was shown: the words name no machine, so starting on Box C says
+	// what starting on Box B said, and the same state after a gap is said at once.
+	expect(plannerShownAtOnce(STARTING_B, STARTING_C, false, true)).toBe(true);
 	expect(plannerShownAtOnce(STARTING_B, STARTING_C, false, true, true)).toBe(true);
 	// With nothing shown before it, too.
 	expect(plannerShownAtOnce(undefined, STARTING_C, false, false)).toBe(false);
@@ -84,8 +83,10 @@ test("a state that follows the person's own choice of a machine is said at once,
 		1,
 	);
 	expect(after).toEqual({ shown: STARTING_C, gapped: false, chosen: 1 });
-	// Remembered through a later gap, the next state of that kind waits out its grace again.
-	expect(plannerShownAtOnce(after.shown, STARTING_B, false, true, false)).toBe(false);
+	// Remembered through a later gap, the next state of that kind is the same words, said at once.
+	expect(plannerShownAtOnce(after.shown, STARTING_B, false, true, false)).toBe(true);
+	// One of another kind still waits out its grace.
+	expect(plannerShownAtOnce(after.shown, NONE, false, true, false)).toBe(false);
 	// A choice is not spent while the status is withheld, or by a placeholder.
 	expect(plannerRemembered({ shown: STARTING_B, gapped: false }, STARTING_C, false, true, false, 1))
 		.toEqual({ shown: STARTING_B, gapped: true });
@@ -125,9 +126,8 @@ test("after a gap, what was shown before it is never drawn in place of a differe
 	expect(plannerDrawn(OFFLINE_B, STARTING_C, false, false, true)).toBeUndefined();
 	// away to none
 	expect(plannerDrawn(AWAY, NONE, false, false, true)).toBeUndefined();
-	// starting to starting on another machine: the same kind, but not the same state
-	expect(plannerShownAtOnce(STARTING_B, STARTING_C, false, true)).toBe(false);
-	expect(plannerDrawn(STARTING_B, STARTING_C, false, false, true)).toBeUndefined();
+	// starting to starting on another machine: the words name no machine, so it is the same state
+	expect(plannerShownAtOnce(STARTING_B, STARTING_C, false, true)).toBe(true);
 	// what a person can act on, and every state clearing, is drawn at once, as it always was
 	expect(plannerDrawn(STARTING_B, OFFLINE_C, false, false, true)).toBe(OFFLINE_C);
 	expect(plannerDrawn(OFFLINE_B, FAILING, false, false, true)).toBe(FAILING);
@@ -203,13 +203,12 @@ test("a state of another kind arriving after the gap is drawn by its own rules, 
 	expect(dropped.render(OFFLINE_C)).toBe(OFFLINE_C);
 	expect(dropped.render(OFFLINE_C)).toBe(OFFLINE_C);
 
-	// starting to starting on another machine
+	// starting to starting on another machine: the same words, so drawn at once after the gap
 	let rehomed = settling();
 	rehomed.render(STARTING_B);
 	rehomed.lapse(STARTING_B);
 	expect(rehomed.render(undefined, { withheld: true })).toBeUndefined();
-	expect(rehomed.render(STARTING_C)).toBeUndefined();
-	expect(rehomed.lapse(STARTING_C)).toBe(STARTING_C);
+	expect(rehomed.render(STARTING_C)).toBe(STARTING_C);
 });
 
 test("the same state returning after the gap is drawn at once, however long the gap, and does not wait out its grace again", () => {
