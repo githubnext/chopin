@@ -66,6 +66,10 @@ class FakeGitHub implements GitHub {
 		return undefined;
 	}
 
+	async teamMembership() {
+		return undefined;
+	}
+
 	async installations(): Promise<InstallationPage> {
 		return { installations: [], nextPage: undefined };
 	}

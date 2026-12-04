@@ -58,13 +58,13 @@ SESSION_ENCRYPTION_KEY=<preview-only-64-hex-character-key>
 
 Important notes for Coolify previews:
 
-- `GITHUB_ALLOWED_USERS` must be set as a runtime variable (it is checked ahead of any configured `GITHUB_ALLOWED_ORGANIZATIONS`).
+- `GITHUB_ALLOWED_USERS` must be set as a runtime variable (it is checked ahead of any configured `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`).
 - Generate a dedicated preview `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32`; never share the production key with PR code.
 - Coolify builds the container from the PR branch, but expands `compose.yaml` using the production branch. Keep preview-overridable variables in `compose.yaml` as direct `${NAME}` references (not `${NAME:-default}`), and merge Compose changes before testing a PR that depends on them.
 - Confirm the preview server's startup log prints at least one admitted user:
 
   ```text
-  auth: github (restricted: 1 users, ... organizations)
+  auth: github (restricted: 1 users, ... organizations, ... teams)
   ```
 
 ## Install operator tools

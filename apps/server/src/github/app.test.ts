@@ -215,7 +215,7 @@ describe("the GitHub App acting as itself", () => {
 		expect(calls.every(call => call.bearer === "ghs_r")).toBe(true);
 	});
 
-	it("asks whether someone is an active member of an organization it may read the members of, and gives its token back", async () => {
+	it("asks whether someone is an active member of an organization, or of a team in it, whose members it may read, and gives its token back", async () => {
 		let { client, calls } = github({
 			"GET /orgs/octo-org/installation": [200, {
 				id: 88,
@@ -229,6 +229,11 @@ describe("the GitHub App acting as itself", () => {
 			}],
 			"GET /orgs/octo-org/memberships/alice": [200, { state: "active", role: "member" }],
 			"GET /orgs/octo-org/memberships/bob": [200, { state: "pending", role: "member" }],
+			"GET /orgs/octo-org/teams/core/memberships/alice": [200, {
+				state: "active",
+				role: "maintainer",
+			}],
+			"GET /orgs/octo-org/teams/core/memberships/bob": [200, { state: "pending", role: "member" }],
 			"DELETE /installation/token": [204],
 			"GET /orgs/no-members/installation": [200, {
 				id: 89,
@@ -239,16 +244,18 @@ describe("the GitHub App acting as itself", () => {
 		expect(await client.memberOf("octo-org", "alice")).toBe(true);
 		expect(await client.memberOf("octo-org", "bob")).toBe(false);
 		expect(await client.memberOf("octo-org", "eve")).toBe(false);
+		expect(await client.memberOf("octo-org", "alice", "core")).toBe(true);
+		expect(await client.memberOf("octo-org", "bob", "core")).toBe(false);
+		expect(await client.memberOf("octo-org", "eve", "core")).toBe(false);
 		// Not installed there, or not let read its members: it can't say.
 		expect(await client.memberOf("elsewhere", "alice")).toBeUndefined();
 		expect(await client.memberOf("no-members", "alice")).toBeUndefined();
+		expect(await client.memberOf("no-members", "alice", "core")).toBeUndefined();
 		let mint = calls.find(call => call.path === "/app/installations/88/access_tokens");
 		expect(mint?.body).toEqual({ permissions: { members: "read" } });
-		expect(calls.filter(call => call.method === "DELETE").map(call => call.bearer)).toEqual([
-			"ghs_members",
-			"ghs_members",
-			"ghs_members",
-		]);
+		expect(calls.filter(call => call.method === "DELETE").map(call => call.bearer)).toEqual(
+			Array(6).fill("ghs_members"),
+		);
 	});
 
 	it("gives a token back, and throws what GitHub won't answer", async () => {

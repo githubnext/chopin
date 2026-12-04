@@ -47,6 +47,7 @@ function spawn(
 			GITHUB_APP_CLIENT_SECRET: "client-secret",
 			GITHUB_ALLOWED_USERS: "",
 			GITHUB_ALLOWED_ORGANIZATIONS: "",
+			GITHUB_ALLOWED_TEAMS: "",
 			// No proxy checks these servers, so a stop has no window to wait out.
 			HANDOVER_UNREADY_MS: "0",
 			PORT: String(port),

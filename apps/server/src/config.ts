@@ -518,10 +518,11 @@ export function load(): Config {
 export function describe(config: Config): string {
 	let users = config.auth.allowedUsers?.size ?? 0;
 	let organizations = config.auth.allowedOrganizations?.size ?? 0;
-	let admission = users || organizations
+	let teams = config.auth.allowedTeams?.length ?? 0;
+	let admission = users || organizations || teams
 		? `auth: github${
 			config.auth.local ? " local device flow" : ""
-		} (restricted: ${users} users, ${organizations} organizations)`
+		} (restricted: ${users} users, ${organizations} organizations, ${teams} teams)`
 		: `auth: github${config.auth.local ? " local device flow" : ""} (unrestricted)`;
 	let parts = [
 		config.devClient ? `client: vite (${config.devClient})` : "client: built",

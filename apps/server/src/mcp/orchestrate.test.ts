@@ -88,6 +88,9 @@ class FakeGitHub implements GitHub {
 	async organizationMembership() {
 		return undefined;
 	}
+	async teamMembership() {
+		return undefined;
+	}
 	async repositories(): Promise<RepositoryPage> {
 		return { repositories: [], nextPage: undefined };
 	}

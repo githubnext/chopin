@@ -21,6 +21,11 @@ export type GitHubOrganizationMembership = {
 	role: "admin" | "member" | "billing_manager";
 };
 
+export type GitHubTeamMembership = {
+	state: "active" | "pending";
+	role: "member" | "maintainer";
+};
+
 export type Repository = {
 	id: string;
 	owner: string;
@@ -136,6 +141,16 @@ export interface GitHub {
 		token: string,
 		organization: string,
 	): Promise<GitHubOrganizationMembership | undefined>;
+	/**
+	 * `login`'s membership of the team `slug` in `organization`, members of its child teams included
+	 * as GitHub counts them; none where they aren't in it or can't see it.
+	 */
+	teamMembership(
+		token: string,
+		organization: string,
+		slug: string,
+		login: string,
+	): Promise<GitHubTeamMembership | undefined>;
 	installations(token: string, page: number): Promise<InstallationPage>;
 	installations(
 		token: string,
@@ -260,6 +275,16 @@ function organizationMembership(value: unknown): GitHubOrganizationMembership {
 		|| (item.state !== "active" && item.state !== "pending")
 		|| (item.role !== "admin" && item.role !== "member" && item.role !== "billing_manager")
 	) throw new GitHubError("GitHub returned an invalid organization membership");
+	return { state: item.state, role: item.role };
+}
+
+function teamMembership(value: unknown): GitHubTeamMembership {
+	let item = record(value);
+	if (
+		!item
+		|| (item.state !== "active" && item.state !== "pending")
+		|| (item.role !== "member" && item.role !== "maintainer")
+	) throw new GitHubError("GitHub returned an invalid team membership");
 	return { state: item.state, role: item.role };
 }
 
@@ -618,6 +643,22 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 			return organizationMembership(
 				await this.#api(`/user/memberships/orgs/${encodeURIComponent(organization)}`, token),
 			);
+		} catch (err) {
+			if (err instanceof GitHubError && err.status === 404) return undefined;
+			throw err;
+		}
+	}
+
+	async teamMembership(
+		token: string,
+		organization: string,
+		slug: string,
+		login: string,
+	): Promise<GitHubTeamMembership | undefined> {
+		let path = `/orgs/${encodeURIComponent(organization)}/teams/${encodeURIComponent(slug)}`
+			+ `/memberships/${encodeURIComponent(login)}`;
+		try {
+			return teamMembership(await this.#api(path, token));
 		} catch (err) {
 			if (err instanceof GitHubError && err.status === 404) return undefined;
 			throw err;

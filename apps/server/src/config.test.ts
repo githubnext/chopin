@@ -352,8 +352,42 @@ describe("configuration", () => {
 		});
 		expect([...config.auth.allowedUsers!]).toEqual(["octocat", "hubot", "managed_user"]);
 		expect([...config.auth.allowedOrganizations!]).toEqual(["githubnext", "github"]);
-		expect(description(config)).toContain("restricted: 3 users, 2 organizations");
+		expect(description(config)).toContain("restricted: 3 users, 2 organizations, 0 teams");
 		expect(description(config)).not.toContain("octocat");
+	});
+
+	it("loads allowed teams as lowercase org/team-slug pairs, once each", () => {
+		let config = configured({
+			GITHUB_ALLOWED_TEAMS: " Octo-Org/Core_Team , octo-org/core_team,other/ops ",
+		});
+		expect(config.auth.allowedTeams).toEqual([
+			{ organization: "octo-org", slug: "core_team" },
+			{ organization: "other", slug: "ops" },
+		]);
+		expect(description(config)).toContain("restricted: 0 users, 0 organizations, 2 teams");
+		expect(description(config)).not.toContain("core_team");
+		expect(configured({ GITHUB_ALLOWED_TEAMS: " " }).auth.allowedTeams).toBeUndefined();
+	});
+
+	it("refuses to start on a team entry that isn't org/team-slug", () => {
+		for (
+			let value of [
+				"octo-org",
+				"octo-org/",
+				"/core",
+				"octo-org/core/extra",
+				"octo-org/core team",
+				"octo-org/core,,other/ops",
+				"-octo/core",
+				"octo_org/core",
+				"octo-org/../core",
+				"octo-org/ent:core",
+			]
+		) {
+			expect(() => configured({ GITHUB_ALLOWED_TEAMS: value })).toThrow(
+				"GITHUB_ALLOWED_TEAMS must be a comma-separated list of org/team-slug entries",
+			);
+		}
 	});
 
 	it("keeps blank admission lists unrestricted and rejects malformed entries", () => {

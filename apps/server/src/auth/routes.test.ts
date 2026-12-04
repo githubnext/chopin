@@ -13,6 +13,7 @@ import type {
 	GitHubCondition,
 	GitHubConditional,
 	GitHubOrganizationMembership,
+	GitHubTeamMembership,
 	GitHubTokenGrant,
 	GitHubUser,
 	InstallationPage,
@@ -36,6 +37,9 @@ class FakeGitHub implements GitHub {
 	membership: GitHubOrganizationMembership | undefined;
 	membershipFailure: GitHubError | undefined;
 	membershipCalls: string[] = [];
+	team: GitHubTeamMembership | undefined;
+	teamFailure: GitHubError | undefined;
+	teamCalls: string[] = [];
 
 	authorize(input: Parameters<GitHub["authorize"]>[0]): string {
 		this.authorized = input;
@@ -62,6 +66,12 @@ class FakeGitHub implements GitHub {
 		this.membershipCalls.push(organization);
 		if (this.membershipFailure) throw this.membershipFailure;
 		return this.membership;
+	}
+
+	async teamMembership(_token: string, organization: string, slug: string, login: string) {
+		this.teamCalls.push(`${organization}/${slug}/${login}`);
+		if (this.teamFailure) throw this.teamFailure;
+		return this.team;
 	}
 
 	installations(_token: string, page: number): Promise<InstallationPage>;
@@ -835,6 +845,64 @@ describe("hosted authentication routes", () => {
 		expect(await session!.json()).toEqual({ user: null, agent: true });
 		expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
 		expect(revoked).toEqual([sessionId]);
+	});
+
+	it("signs in an allowed team's member, and signs them out within 30 seconds of leaving it", async () => {
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		github.membershipFailure = new GitHubError("must not be queried", 500);
+		github.team = { state: "active", role: "member" };
+		let revoked: string[] = [];
+		let router = new Router();
+		registerAuthRoutes(router, {
+			config: { ...CONFIG, allowedTeams: [{ organization: "octo-org", slug: "core" }] },
+			storage,
+			github,
+			clock: () => now,
+			onSessionRevoked: async id => {
+				revoked.push(id);
+			},
+		});
+
+		let signedIn = await callback(router);
+		expect(signedIn.status).toBe(303);
+		expect(github.teamCalls).toEqual(["octo-org/core/octocat"]);
+		expect(github.membershipCalls).toEqual([]);
+		let sessionCookie = pair(
+			cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!,
+		);
+		let sessionId = sessionCookie.slice(sessionCookie.indexOf("=") + 1).split(".")[0]!;
+		let session = () =>
+			router.handle(
+				new Request("https://chopin.test/api/session", { headers: { cookie: sessionCookie } }),
+			);
+
+		let left = now.getTime();
+		github.team = undefined;
+		now = new Date(left + 29_999);
+		expect((await (await session())!.json()).user).toMatchObject({ login: "octocat" });
+		now = new Date(left + 30_000);
+		expect(await (await session())!.json()).toEqual({ user: null, agent: true });
+		expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
+		expect(revoked).toEqual([sessionId]);
+	});
+
+	it("refuses a pending team member, and answers 503 when only a failed team lookup could admit", async () => {
+		let github = new FakeGitHub();
+		github.team = { state: "pending", role: "member" };
+		let storage = new MemoryStorage();
+		let router = new Router();
+		let config = { ...CONFIG, allowedTeams: [{ organization: "octo-org", slug: "core" }] };
+		registerAuthRoutes(router, { config, storage, github });
+		expect((await callback(router)).status).toBe(403);
+
+		let failing = new FakeGitHub();
+		failing.teamFailure = new GitHubError("GitHub API rejected the request", 403);
+		let unavailableRouter = new Router();
+		registerAuthRoutes(unavailableRouter, { config, storage, github: failing });
+		expect((await callback(unavailableRouter)).status).toBe(503);
+		expect(await storage.users.get("U_octocat")).toBeUndefined();
 	});
 
 	it("uses the configured public origin behind a reverse proxy", async () => {

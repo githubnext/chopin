@@ -46,6 +46,10 @@ class GitHubBoundary implements GitHub {
 		return this.membership;
 	}
 
+	async teamMembership() {
+		return undefined;
+	}
+
 	async repositories(): Promise<RepositoryPage> {
 		return { repositories: [], nextPage: undefined };
 	}

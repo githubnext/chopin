@@ -36,6 +36,7 @@ export function configured(overrides: Record<string, string | undefined> = {}) {
 		TYPESAFE_API_KEY: undefined,
 		GITHUB_ALLOWED_USERS: undefined,
 		GITHUB_ALLOWED_ORGANIZATIONS: undefined,
+		GITHUB_ALLOWED_TEAMS: undefined,
 		...overrides,
 	};
 	let previous = { ...process.env };
