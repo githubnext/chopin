@@ -111,6 +111,7 @@ import {
 	waitingLaunches,
 	workspace,
 } from "./workspace";
+import { background, every, later } from "./background";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -790,9 +791,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 			host,
 			saved: await savedLimits(directory, url),
 			...("reason" in cap ? { uncapped: cap.reason } : { cap }),
-			keep: saved => void keepLimits(directory, url, saved),
+			keep: saved => background("keep the limits Chopin saved", keepLimits(directory, url, saved)),
 			waiting: launches => {
-				void waiting.record(launches);
+				background("record the launches waiting for room", waiting.record(launches));
 				if (launches.length) crowded?.();
 			},
 			failed: capFailed,
@@ -813,7 +814,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 					`${unsupportedWords(problem).join("\n")}\nchopin starts nothing more and leaves Chopin `
 						+ "until this machine can run microVMs again.",
 				);
-				if (paired) void reportCapability(url, paired, problem).catch(() => {});
+				if (paired) {
+					background(
+						"tell Chopin this machine can't run microVMs",
+						reportCapability(url, paired, problem).catch(() => {}),
+					);
+				}
 				away?.abort();
 			},
 			refused(host, port, why) {
@@ -860,15 +866,18 @@ export async function connect(args: string[], injected: Injected = {}) {
 	 * doesn't answer within 10 seconds is left unnamed until a job or the next connection.
 	 */
 	let probeAgent = (token: string, signal: AbortSignal) => {
-		void checkAgent(command, {
-			cwd: checkFolder(directory),
-			// In a microVM, as a run's agent starts: with nothing of the machine's GitHub setup.
-			env: withoutGitHub({ ...env }),
-			timeoutMs: 30_000,
-			signal,
-			sandbox,
-			onInfo: agent => void rememberAgent(agent, token),
-		}).catch(() => {});
+		background(
+			"ask the agent its name",
+			checkAgent(command, {
+				cwd: checkFolder(directory),
+				// In a microVM, as a run's agent starts: with nothing of the machine's GitHub setup.
+				env: withoutGitHub({ ...env }),
+				timeoutMs: 30_000,
+				signal,
+				sandbox,
+				onInfo: agent => background("remember the agent", rememberAgent(agent, token)),
+			}).catch(() => {}),
+		);
 	};
 	// An agent that asks permission in the terminal can't run unattended; say so before it pairs.
 	if (installing && known && known.unattended !== true) {
@@ -888,7 +897,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				env: withoutGitHub({ ...env }),
 				timeoutMs: 30_000,
 				sandbox,
-				onInfo: agent => void rememberAgent(agent),
+				onInfo: agent => background("remember the agent", rememberAgent(agent)),
 			});
 			if (failed) {
 				let secrets = Object.values(env);
@@ -916,7 +925,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	}
 	let failures = startFailures(directory, directory);
 	let builds = buildsAtOnceRecord(directory, directory);
-	void builds.record(pool.builds());
+	background("record how many builds run at once", builds.record(pool.builds()));
 	let keep = keepRuns ?? KEEP_RUNS;
 	// Older finished runs go as the connector starts and after each run, one pass at a time; never
 	// one still going.
@@ -969,8 +978,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 		output.say(
 			"Draining: chopin finishes what runs here and starts nothing new, until it restarts.",
 		);
-		void recordDrain();
-		drainTimer = setInterval(() => void recordDrain(), 1000);
+		background("record the drain", recordDrain);
+		drainTimer = every("record the drain", 1000, recordDrain);
 		drainTimer.unref?.();
 	});
 	// The first Ctrl-C reports running work as stopped, then disconnects; a second forces exit.
@@ -994,7 +1003,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		let before = shown();
 		pool.update(saved);
 		if (shown() === before) return false;
-		void builds.record(pool.builds());
+		background("record how many builds run at once", builds.record(pool.builds()));
 		output.say(
 			output.style.dim(
 				`… This machine's limits changed in Chopin, for agents started from now on. ${
@@ -1145,29 +1154,32 @@ export async function connect(args: string[], injected: Injected = {}) {
 			// connected, every hour, and once a Planner Chopin stopped asking for has exited; never
 			// one a running microVM has.
 			let sweep = () =>
-				void sweepPlannerDisks({
-					directory,
-					server: url,
-					output,
-					ask: documents => forgettablePlanners(url, machine, documents, abort.signal),
-					...plannerCommand.length
-						? {
-							beforeForget: ({ document, slot }) =>
-								forgetPlannerDocument({
-									url,
-									document,
-									slot,
-									command: plannerCommand,
-									sandbox,
-									env,
-									// A pool machine has no login of its own to clean up with.
-									...(agentStore && !agentStore.repositoriesOnly ? { agentStore } : {}),
-									output,
-									signal: backends.signal,
-								}),
-						}
-						: {},
-				}).catch(() => {});
+				background(
+					"sweep Planner disks",
+					sweepPlannerDisks({
+						directory,
+						server: url,
+						output,
+						ask: documents => forgettablePlanners(url, machine, documents, abort.signal),
+						...plannerCommand.length
+							? {
+								beforeForget: ({ document, slot }) =>
+									forgetPlannerDocument({
+										url,
+										document,
+										slot,
+										command: plannerCommand,
+										sandbox,
+										env,
+										// A pool machine has no login of its own to clean up with.
+										...(agentStore && !agentStore.repositoriesOnly ? { agentStore } : {}),
+										output,
+										signal: backends.signal,
+									}),
+							}
+							: {},
+					}).catch(() => {}),
+				);
 			// The Planners Chopin asks for, of documents this machine's owner chose it for.
 			let dispatched = plannerCommand.length
 				? dispatchedPlanners({
@@ -1207,7 +1219,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 							output.say(output.style.dim(sandboxLabel(report)));
 							output.say(output.style.dim(resourcesWords(pool, uncapped)));
 							sweep();
-							sweeping = setInterval(sweep, PLANNER_DISK_SWEEP_MS);
+							sweeping = every("sweep Planner disks", PLANNER_DISK_SWEEP_MS, sweep);
 							sweeping.unref();
 							for (let repository of registration.refused) {
 								output.error(
@@ -1219,7 +1231,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 							// The connection disconnects once it is serving, then the service installs.
 							if (installing) {
 								install = true;
-								setTimeout(() => abort.abort(), 0);
+								later("disconnect to install the service", 0, () => abort.abort());
 							}
 						}
 						announced = true;
@@ -1233,31 +1245,36 @@ export async function connect(args: string[], injected: Injected = {}) {
 					// Never into room a microVM it couldn't end still holds.
 					builds: () => Math.max(0, pool.builds().count - pool.held().builds),
 					draining: () => drainingSince !== undefined,
-					poke: poke => void (pokePolls = poke),
-					run: (api, kind, claim) => {
+					poke: poke => {
+						pokePolls = poke;
+					},
+					run: async (api, kind, claim) => {
 						going++;
-						return runWork(api, kind, claim, {
-							onAgent: agent => void rememberAgent(agent, connectionToken),
-							checkouts,
-							directory,
-							command,
-							url,
-							signal: abort.signal,
-							output,
-							permissions,
-							interrupt: stop,
-							failures,
-							env,
-							agentEnv,
-							...(poolMachine ? { pool: true } : {}),
-							machine,
-							sandbox,
-							...(agentStore ? { agentStore } : {}),
-							alongside: () => going > 1,
-						}).finally(() => {
+						try {
+							return await runWork(api, kind, claim, {
+								onAgent: agent =>
+									background("remember the agent", rememberAgent(agent, connectionToken)),
+								checkouts,
+								directory,
+								command,
+								url,
+								signal: abort.signal,
+								output,
+								permissions,
+								interrupt: stop,
+								failures,
+								env,
+								agentEnv,
+								...(poolMachine ? { pool: true } : {}),
+								machine,
+								sandbox,
+								...(agentStore ? { agentStore } : {}),
+								alongside: () => going > 1,
+							});
+						} finally {
 							going--;
-							return prune();
-						});
+							await prune();
+						}
 					},
 				});
 				if (!lost || abort.signal.aborted) break;

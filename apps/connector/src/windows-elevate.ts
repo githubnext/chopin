@@ -81,7 +81,7 @@ export async function runAsAdministrator(
 	info.writeInt32LE(0, 48);
 	let started = k.ShellExecuteExW(ptr(info));
 	// The strings the structure points at live until the call is done.
-	void [verb, path, words, folder];
+	alive(verb, path, words, folder);
 	if (!started) {
 		let error = k.GetLastError();
 		if (error === CANCELLED) return { declined: true };
@@ -122,3 +122,6 @@ export function runElevated(
 		child.once("exit", code => resolve({ declined: false, code: code ?? 1 }));
 	});
 }
+
+/** Keeps what it is given alive until it is called. */
+function alive(..._values: unknown[]) {}

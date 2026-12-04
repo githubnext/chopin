@@ -1,6 +1,7 @@
 import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, errorCode, machineMcpToken } from "./machine";
 import { renewalDelay, retryDelay, transient } from "./reconnect";
+import { later, removeQuietly } from "./background";
 
 /** A run's token for Chopin's tools lasts an hour; it is replaced 10 minutes before that ends. */
 export const RENEW_MCP_BEFORE_MS = 10 * 60_000;
@@ -91,12 +92,12 @@ export async function mcpTokenFile(options: {
 	/** Deletes the file: with `which`, only while the token in it is still the `which`th written. */
 	let forget = (which?: number) =>
 		serially(async () => {
-			if (which === undefined || written === which) await rm(file, { force: true });
+			if (which === undefined || written === which) await removeQuietly(file);
 		});
 	let schedule = (delay: number) => {
 		if (stopped) return;
 		clearTimeout(timer);
-		timer = setTimeout(() => void ask(), Math.min(Math.max(delay, 0), 2 ** 31 - 1));
+		timer = later("renew a run's MCP token", Math.min(Math.max(delay, 0), 2 ** 31 - 1), ask);
 		timer.unref?.();
 	};
 	let ask = () =>
@@ -115,9 +116,10 @@ export async function mcpTokenFile(options: {
 				await save(next.token);
 				clearTimeout(expiry);
 				let which = written;
-				expiry = setTimeout(
-					() => void forget(which),
+				expiry = later(
+					"remove an expired MCP token",
 					Math.min(Math.max(next.expiresAt - Date.now(), 0), 2 ** 31 - 1),
+					() => forget(which),
 				);
 				expiry.unref?.();
 				if (options.scheduled) {

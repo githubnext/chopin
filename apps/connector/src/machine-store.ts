@@ -29,6 +29,7 @@ import { delay, renewalDelay, retryDelay, transient } from "./reconnect";
 import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
 import { loopbackUrlInGuest } from "./nvx";
+import { background, later } from "./background";
 
 /** The adapter releases agents here are given, as the Atomic they run. */
 export const STORE_ADAPTER_RANGE = "^0.10.28";
@@ -422,7 +423,7 @@ export class LaunchStore implements SessionStore {
 	#later(ms: number) {
 		if (this.#stopped) return;
 		clearTimeout(this.#timer);
-		this.#timer = setTimeout(() => void this.#single(), ms);
+		this.#timer = later("renew a launch's database login", ms, () => this.#single());
 		this.#timer.unref?.();
 	}
 
@@ -432,9 +433,10 @@ export class LaunchStore implements SessionStore {
 			this.#stopped ? undefined : this.#ask()
 		);
 		this.#current = next;
-		void next.finally(() => {
+		let done = () => {
 			if (this.#current === next) this.#current = undefined;
-		});
+		};
+		background("finish a launch's database login", next.then(done, done));
 		return next;
 	}
 

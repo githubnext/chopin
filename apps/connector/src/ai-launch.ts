@@ -1,6 +1,7 @@
 import { errorCode, NoAiAccount, type RunAiLaunch, UNANSWERED } from "./machine";
 import { renewalDelay, retryDelay } from "./reconnect";
 import { ACCESS_ENDED, NO_AI_ACCOUNT, type Told, withdrawn } from "./told-chopin";
+import { background, later } from "./background";
 
 /**
  * The most a run's AI launch is renewed before its deadline: Chopin hands a run a launch for some
@@ -94,19 +95,27 @@ export function keepAiLaunch(options: {
 	let failures = 0;
 	let end = (launch: string) => options.end(launch).catch(() => {});
 	let retire = (launch: string) => {
-		let at = setTimeout(() => {
+		let at = later("end a replaced AI launch", replacedMs, () => {
 			retiring.delete(launch);
-			void end(launch);
-		}, replacedMs);
+			return end(launch);
+		});
 		at.unref?.();
 		retiring.set(launch, at);
 	};
 	let wait = (ms: number) => {
 		if (stopped) return;
 		clearTimeout(timer);
-		timer = setTimeout(() => {
-			renewing ??= renew().finally(() => renewing = undefined);
-		}, ms);
+		timer = later("renew a run's AI launch", ms, () => {
+			if (renewing) return;
+			renewing = (async () => {
+				try {
+					await renew();
+				} finally {
+					renewing = undefined;
+				}
+			})();
+			return renewing;
+		});
 		timer.unref?.();
 	};
 	/**
@@ -129,13 +138,17 @@ export function keepAiLaunch(options: {
 	let loseAtDeadline = (reason: Told) => {
 		doomed = reason;
 		if (!deadline) {
-			deadline = setTimeout(() => {
-				if (doomed !== undefined && !stopped) {
-					stopped = true;
-					clearTimeout(timer);
-					options.lost(doomed);
-				}
-			}, Math.min(Math.max(held.expiresAt - now(), 0), 2 ** 31 - 1));
+			deadline = later(
+				"end a run whose AI launch lapsed",
+				Math.min(Math.max(held.expiresAt - now(), 0), 2 ** 31 - 1),
+				() => {
+					if (doomed !== undefined && !stopped) {
+						stopped = true;
+						clearTimeout(timer);
+						options.lost(doomed);
+					}
+				},
+			);
 			deadline.unref?.();
 		}
 		again();
@@ -162,7 +175,7 @@ export function keepAiLaunch(options: {
 			return;
 		}
 		if (stopped) {
-			if (next) void end(next.launch);
+			if (next) background("end an AI launch", end(next.launch));
 			return;
 		}
 		// A Chopin that handed this run a launch and now says it hands out none, as one rolled back
@@ -175,7 +188,7 @@ export function keepAiLaunch(options: {
 			!next.providers.some(grant => grant.provider === provider)
 		);
 		if (missing.length) {
-			void end(next.launch);
+			background("end an AI launch", end(next.launch));
 			let gone = missing.filter(provider =>
 				!next.withheld.some(item => item.provider === provider && UNANSWERED.has(item.reason))
 			);
@@ -207,10 +220,10 @@ export function keepAiLaunch(options: {
 			clearTimeout(deadline);
 			// A renewal answered from now on ends its launch rather than holding it, and one answered
 			// before is held already; nothing here waits for it.
-			setTimeout(() => asking.abort(), AI_END_MS).unref?.();
+			later("stop asking for an AI launch", AI_END_MS, () => asking.abort()).unref?.();
 			for (let [launch, at] of retiring) {
 				clearTimeout(at);
-				void end(launch);
+				background("end an AI launch", end(launch));
 			}
 			retiring.clear();
 			await end(held.launch);

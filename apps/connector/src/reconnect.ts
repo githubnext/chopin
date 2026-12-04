@@ -1,5 +1,6 @@
 import { classifyConnectorError } from "./machine";
 import type { Classify, ErrorClass } from "./machine";
+import { later } from "./background";
 
 /** The first retry waits up to a second; each later one doubles that ceiling. */
 export const BASE_MS = 1000;
@@ -63,7 +64,7 @@ export function delay(ms: number, signal: AbortSignal) {
 			signal.removeEventListener("abort", finish);
 			resolve();
 		};
-		let timer = setTimeout(finish, ms);
+		let timer = later("end a wait", ms, finish);
 		signal.addEventListener("abort", finish, { once: true });
 		if (signal.aborted) finish();
 	});
@@ -160,7 +161,7 @@ export function runReports(api: Caller, options: {
 				let kind = classify(error);
 				if (transient(kind) && lostAt === undefined && !gone.signal.aborted) {
 					lostAt = now();
-					timer = setTimeout(() => expire("grace"), graceMs);
+					timer = later("end the grace period", graceMs, () => expire("grace"));
 					options.lost?.();
 				}
 				// Any other failure, such as a network error, shows Chopin may only be out of reach.
@@ -169,7 +170,11 @@ export function runReports(api: Caller, options: {
 					clearTimeout(forgetting);
 				} else if (forgottenAt === undefined && !gone.signal.aborted) {
 					forgottenAt = now();
-					forgetting = setTimeout(() => expire("forgotten"), forgetMs);
+					forgetting = later(
+						"give up on a forgotten connection",
+						forgetMs,
+						() => expire("forgotten"),
+					);
 				}
 				throw error;
 			}
@@ -181,15 +186,19 @@ export function runReports(api: Caller, options: {
 			pending++;
 			let waiting = AbortSignal.any([options.stop, gone.signal]);
 			let result = queue.then(async () => {
-				for (let retry = 0;; retry++) {
-					try {
-						return await reports.attempt(name, args, waiting);
-					} catch (error) {
-						if (!reports.retryable(error) || waiting.aborted) throw error;
-						await delay(Math.min(backoff(retry, options.random), reports.remaining()), waiting);
+				try {
+					for (let retry = 0;; retry++) {
+						try {
+							return await reports.attempt(name, args, waiting);
+						} catch (error) {
+							if (!reports.retryable(error) || waiting.aborted) throw error;
+							await delay(Math.min(backoff(retry, options.random), reports.remaining()), waiting);
+						}
 					}
+				} finally {
+					pending--;
 				}
-			}).finally(() => pending--);
+			});
 			queue = result.catch(() => {});
 			return result;
 		},

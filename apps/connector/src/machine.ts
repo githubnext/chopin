@@ -51,6 +51,7 @@ import {
 } from "./windows-acl";
 import { writeWhole } from "./whole-file";
 import { configFile } from "./config";
+import { every, later } from "./background";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -432,7 +433,7 @@ export function watchState(
 ) {
 	if (!access) return () => {};
 	let id = access.id(directory);
-	let timer = setInterval(() => {
+	let timer = every("check the state folder", everyMs, () => {
 		let why: string;
 		try {
 			if (access.recall(directory).reach !== "write" && access.id(directory) === id) return;
@@ -446,7 +447,7 @@ export function watchState(
 		}
 		clearInterval(timer);
 		stop(why);
-	}, everyMs);
+	});
 	timer.unref?.();
 	return () => clearInterval(timer);
 }
@@ -1468,7 +1469,7 @@ export function delay(ms: number, signal: AbortSignal) {
 			signal.removeEventListener("abort", finish);
 			resolve();
 		};
-		let timer = setTimeout(finish, ms);
+		let timer = later("end a wait", ms, finish);
 		signal.addEventListener("abort", finish, { once: true });
 		if (signal.aborted) finish();
 	});

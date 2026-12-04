@@ -20,8 +20,18 @@ import { createOutput } from "./output";
 import { dispatchedPlanners, servePlanners } from "./planner";
 import { type LaunchGate, launchGate } from "./launch-gate";
 import { type Memory, plannerSpares, READY_LINE, SPARE_BYTES } from "./planner-spare";
-import { git, plannerDisk, plannerDisks, plannerSlot, type SpareState } from "./workspace";
+import {
+	agentFolder,
+	diskImage,
+	git,
+	plannerDisk,
+	plannerDisks,
+	plannerSlot,
+	type SpareState,
+	tokenFolder,
+} from "./workspace";
 import { AgentStore } from "./machine-store";
+import { busyRemoving } from "./testing/busy-files";
 
 /**
  * Spare Planners: one Planner command started ahead per registered checkout's repository, handed a
@@ -419,6 +429,53 @@ test.skipIf(process.platform === "win32")(
 			}
 		}
 		await server.stop();
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a spare whose slot can't be removed as it is let go is said and left, and its replacement still starts",
+	async () => {
+		let server = chopin();
+		let it = await machine({ url: server.url, mode: "crash" });
+		let busy = busyRemoving();
+		let spares = it.start();
+		try {
+			// Nothing of the first spare's slot can be removed, as a launch could still hold it open.
+			let folder = join(it.directory, "planners", "octo-org", "score");
+			let slot: string | undefined;
+			await until(async () => {
+				let name = (await readdir(folder).catch(() => [] as string[]))
+					.map(entry => /^(spare-[0-9a-f]{12})\./.exec(entry)?.[1])
+					.find(Boolean);
+				slot = name && join(folder, name);
+				return !!slot;
+			}, 20_000);
+			let disk = plannerDisk(slot!);
+			busy.add(
+				slot!,
+				disk,
+				`${disk}.held`,
+				diskImage(disk),
+				tokenFolder(slot!),
+				agentFolder(slot!),
+			);
+			// It crashed after printing ready: let go of, said, and replaced on the backoff.
+			await until(
+				async () => (await it.events()).filter(entry => entry.event === "start").length >= 2,
+				20_000,
+			);
+			await until(
+				() => busy.said.some(line => line.includes(`chopin couldn't remove ${slot}`)),
+				10_000,
+			);
+			expect(it.state()).not.toBe("unsupported");
+		} finally {
+			it.abort.abort();
+			await spares.stop();
+			busy.restore();
+			await server.stop();
+		}
 	},
 	60_000,
 );

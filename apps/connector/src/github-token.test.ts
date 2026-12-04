@@ -14,6 +14,7 @@ import {
 import { githubExpired, githubRefusal, githubWithdrawn } from "./told-chopin";
 import { BOT, STARTER } from "./testing/github-grant";
 import { ended } from "./testing/ended";
+import { busyRemoving } from "./testing/busy-files";
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
 
@@ -285,6 +286,67 @@ test("a build's token Chopin refuses to renew for good stops the build, saying w
 		await github.stop();
 	} finally {
 		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build's token that can't be removed as it expires, or as Chopin refuses it for good, is said and left, and the build goes on", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-busy-"));
+	let expiring = chopin([
+		issued(`ghs_${"B".repeat(36)}`, Date.now() + 200),
+		() => new Response("unavailable", { status: 503 }),
+		issued(`ghs_${"N".repeat(36)}`),
+	]);
+	let refused = chopin([
+		issued(`ghs_${"R".repeat(36)}`, Date.now() + 150),
+		() => Response.json({ error: "repository-forbidden", message: "refused" }, { status: 403 }),
+	]);
+	let busy: ReturnType<typeof busyRemoving> | undefined;
+	try {
+		let github = await githubToken({
+			url: expiring.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder: join(folder, "expiring"),
+			renewBeforeMs: 100,
+			keepTrying: true,
+			retryMs: 400,
+		});
+		let ended = await githubToken({
+			url: refused.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-2",
+			folder: join(folder, "refused"),
+			renewBeforeMs: 100,
+			keepTrying: true,
+		});
+		busy = busyRemoving(github.file, ended.file, ended.config);
+		// Its expiry can't take it away: said, and the next renewal writes its successor.
+		for (let i = 0; i < 300 && expiring.asked.length < 3; i++) await Bun.sleep(10);
+		await Bun.sleep(50);
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${github.file} (EBUSY: resource busy or locked, rm '${github.file}'), and left it.`,
+		);
+		expect((await readFile(github.file, "utf8")).trim()).toBe(`ghs_${"N".repeat(36)}`);
+		// Refused for good: what used it still hears why, though its files stay.
+		for (let i = 0; i < 300 && !ended.expired.aborted; i++) await Bun.sleep(10);
+		expect((ended.expired.reason as Error).message).toBe(
+			githubWithdrawn("org/repo", "repository-forbidden"),
+		);
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${ended.file} (EBUSY: resource busy or locked, rm '${ended.file}'), and left it.`,
+		);
+		busy.restore();
+		await github.stop();
+		await ended.stop();
+	} finally {
+		busy?.restore();
+		expiring.stop();
+		refused.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
 });

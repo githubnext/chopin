@@ -303,7 +303,7 @@ export function windowsSessions(options: SessionsOptions) {
 		});
 		let done: WxcDone | undefined;
 		for (let wait of PROVISION_TRIES) {
-			if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+			if (wait) await Bun.sleep(wait);
 			done = await run([iso, "--operation", "provision"], SESSION_STEP_MS);
 			if (done.code === 0) return made(id, done.stdout);
 			if (!wxcBusy(done)) break;

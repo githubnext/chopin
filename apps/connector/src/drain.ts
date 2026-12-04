@@ -1,6 +1,7 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { connectors, type StartProbe } from "./workspace";
+import { every } from "./background";
 
 /**
  * Where `chopin service drain` asks the connector that holds the state directory to drain: the
@@ -16,13 +17,13 @@ export function drainFile(directory: string) {
  */
 export function onDrainRequest(directory: string, drain: () => void, intervalMs = 1000) {
 	let file = drainFile(directory);
-	let timer = setInterval(async () => {
+	let timer = every("check for a drain request", intervalMs, async () => {
 		let pid = await readFile(file, "utf8").catch(() => "");
 		if (pid.trim() === String(process.pid)) {
 			clearInterval(timer);
 			drain();
 		}
-	}, intervalMs);
+	});
 	timer.unref?.();
 	return () => clearInterval(timer);
 }

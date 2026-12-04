@@ -57,7 +57,7 @@ export async function stopProcessesIn(directory: string, graceMs = 1000): Promis
 	let alive = pids.filter(pid => signal(pid, "SIGTERM"));
 	let deadline = Date.now() + graceMs;
 	while (alive.length && Date.now() < deadline) {
-		await new Promise(resolve => setTimeout(resolve, 50));
+		await Bun.sleep(50);
 		alive = alive.filter(pid => signal(pid, 0 as unknown as NodeJS.Signals));
 	}
 	for (let pid of alive) signal(pid, "SIGKILL");

@@ -17,6 +17,7 @@ import { withoutGitHub } from "./github-token";
 import { managedEnvironment } from "./ai-agent";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
+import { background, later } from "./background";
 
 /** How long a stopped agent's process group has to exit before it is killed. */
 const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };
@@ -162,7 +163,10 @@ function startAgent(
 			if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal);
 			// A launch in a Windows session ends with its session.
 			else if (child.stopMicrovm) {
-				void child.stopMicrovm(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs);
+				background(
+					"stop an agent's session",
+					child.stopMicrovm(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs),
+				);
 			} else child.kill(signal);
 		} catch { /* Process may have already exited. */ }
 	};
@@ -206,7 +210,7 @@ function startAgent(
 			// process it left holding stderr open is not waited on past a second.
 			await Promise.race([
 				exited.then(() => closed),
-				new Promise(resolve => setTimeout(resolve, 1000)),
+				Bun.sleep(1000),
 			]);
 			let line = head.split("\n").map(text => text.trim()).find(Boolean);
 			return {
@@ -272,16 +276,20 @@ export async function checkAgent(
 	}
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let finished = false;
-	void agent.booted.then(() => {
-		if (finished) return;
-		deadline = setTimeout(
-			() =>
-				agent.connection.close(
-					new Error(`no answer to ACP initialize within ${timeoutMs / 1000}s`),
-				),
-			timeoutMs,
-		);
-	});
+	background(
+		"time an agent's start",
+		agent.booted.then(() => {
+			if (finished) return;
+			deadline = later(
+				"give up on an agent's start",
+				timeoutMs,
+				() =>
+					agent.connection.close(
+						new Error(`no answer to ACP initialize within ${timeoutMs / 1000}s`),
+					),
+			);
+		}),
+	);
 	let abort = () => agent.connection.close(new Error("stopped"));
 	options.signal?.addEventListener("abort", abort, { once: true });
 	if (options.signal?.aborted) abort();
@@ -419,13 +427,17 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 	let { connection } = agent;
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let finished = false;
-	void agent.booted.then(() => {
-		if (finished || sessionId) return;
-		deadline = setTimeout(
-			() => connection.close(new Error("ACP initialization timed out.")),
-			30_000,
-		);
-	});
+	background(
+		"time an agent's start",
+		agent.booted.then(() => {
+			if (finished || sessionId) return;
+			deadline = later(
+				"give up on an agent's start",
+				30_000,
+				() => connection.close(new Error("ACP initialization timed out.")),
+			);
+		}),
+	);
 	let sessionId: string | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let cancel = () => {
@@ -435,11 +447,14 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 			connection.close(new Error("Investigation cancelled."));
 			return;
 		}
-		void connection.agent.notify("session/cancel", { sessionId }).catch(() => {});
-		timer = setTimeout(() => {
+		background(
+			"cancel an agent's turn",
+			connection.agent.notify("session/cancel", { sessionId }).catch(() => {}),
+		);
+		timer = later("stop an agent that didn't wind down", 3000, () => {
 			agent.kill("SIGKILL");
 			connection.close();
-		}, 3000);
+		});
 	};
 	options.signal.addEventListener("abort", cancel, { once: true });
 	try {
@@ -466,7 +481,11 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		clearTimeout(deadline);
 		let limit = options.limitMs;
 		if (limit !== undefined) {
-			deadline = setTimeout(() => connection.close(new AgentTimedOut(limit)), limit);
+			deadline = later(
+				"end an agent's turn at its limit",
+				limit,
+				() => connection.close(new AgentTimedOut(limit)),
+			);
 		}
 		if (options.signal.aborted) {
 			cancel();

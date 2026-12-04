@@ -23,6 +23,7 @@ import {
 import { NVX_RELEASE } from "./nvx";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
 import { type SessionHelper, sessionHelper } from "./windows-helper";
+import { every, later } from "./background";
 
 /**
  * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
@@ -286,7 +287,7 @@ export function resourcePool(options: {
 		}
 		if (queue.length !== before) told();
 		if (queue.length && !timer) {
-			timer = setInterval(pump, pollMs);
+			timer = every("let waiting launches in", pollMs, pump);
 			timer.unref?.();
 		} else if (!queue.length && timer) {
 			clearInterval(timer);
@@ -385,10 +386,10 @@ export function resourcePool(options: {
 				};
 				let abort = () => leave(signal!.reason);
 				// Room that came since the last look lets it in rather than end it.
-				let deadline = setTimeout(() => {
+				let deadline = later("give up waiting for room", waitMs, () => {
 					pump();
 					if (queue.includes(waiter)) leave(new Error(full(waitMs)));
-				}, waitMs);
+				});
 				deadline.unref?.();
 				signal?.addEventListener("abort", abort, { once: true });
 				queue.push(waiter);
@@ -508,7 +509,9 @@ export type CgroupFiles = {
 const SYSTEM_FILES: CgroupFiles = {
 	read: path => readFileSync(path, "utf8"),
 	write: (path, value) => writeFileSync(path, value),
-	mkdir: path => void mkdirSync(path, { recursive: true }),
+	mkdir: path => {
+		mkdirSync(path, { recursive: true });
+	},
 };
 
 /** Whether the user's systemd unit `unit` has its cgroup delegated to it (`Delegate=yes`). */
@@ -677,7 +680,7 @@ export function windowsCap(
 			telling = undefined;
 		})();
 	};
-	let timer = setInterval(tell, options.everyMs ?? POOL_EVERY_MS);
+	let timer = every("tell Windows the pool's limits", options.everyMs ?? POOL_EVERY_MS, tell);
 	timer.unref?.();
 	return {
 		set(memoryBytes, cpus) {

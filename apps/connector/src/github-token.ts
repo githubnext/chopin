@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	classifyConnectorError,
@@ -10,6 +10,7 @@ import {
 } from "./machine";
 import { renewalDelay, retryDelay } from "./reconnect";
 import { githubExpired, githubRefusal, githubWithdrawn, type Told } from "./told-chopin";
+import { background, later, removeQuietly } from "./background";
 
 /** Chopin hands out a token with at least 30 minutes left; this one is replaced 25 before. */
 export const RENEW_BEFORE_MS = 25 * 60_000;
@@ -201,8 +202,8 @@ export async function githubToken(
 	let forget = (which: number) =>
 		serially(async () => {
 			if (written !== which) return;
-			await rm(file, { force: true });
-			await rm(join(config, "hosts.yml"), { force: true });
+			await removeQuietly(file);
+			await removeQuietly(join(config, "hosts.yml"));
 		});
 	await mkdir(config, { recursive: true, mode: 0o700 });
 	await put(join(config, "config.yml"), GH_CONFIG);
@@ -215,9 +216,11 @@ export async function githubToken(
 		if (!options.keepTrying || stopped) return;
 		clearTimeout(expiry);
 		let which = written;
-		expiry = setTimeout(() => {
-			if (!stopped) void forget(which);
-		}, Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1));
+		expiry = later(
+			"remove an expired GitHub token",
+			Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1),
+			() => stopped ? undefined : forget(which),
+		);
 		expiry.unref?.();
 	};
 	let stopped = false;
@@ -235,14 +238,16 @@ export async function githubToken(
 					retryDelay(Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS)),
 					expiresAt - Date.now(),
 				);
-				await new Promise(resolve => setTimeout(resolve, Math.max(wait, 0)).unref?.());
+				await new Promise<void>(resolve =>
+					later("revoke a GitHub token again", Math.max(wait, 0), () => resolve()).unref?.()
+				);
 			}
 		}
 	};
 	let remove = () =>
 		serially(async () => {
-			await rm(file, { force: true });
-			await rm(config, { recursive: true, force: true });
+			await removeQuietly(file);
+			await removeQuietly(config, true);
 		});
 	/**
 	 * Renews the token `renewBeforeMs` before it expires, or halfway through its life when that is
@@ -253,9 +258,10 @@ export async function githubToken(
 		let left = expiresAt - Date.now();
 		let wait = delay
 			?? renewalDelay(left - Math.min(options.renewBeforeMs ?? RENEW_BEFORE_MS, left / 2), floor);
-		timer = setTimeout(
-			() => void renew(expiresAt),
+		timer = later(
+			"renew a GitHub token",
 			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
+			() => renew(expiresAt),
 		);
 		timer.unref?.();
 	};
@@ -263,7 +269,7 @@ export async function githubToken(
 		try {
 			let next = await ask();
 			if (stopped) {
-				void revoking(next.token, next.expiresAt);
+				background("revoke a GitHub token", revoking(next.token, next.expiresAt));
 				return;
 			}
 			failures = 0;
@@ -318,11 +324,12 @@ export async function githubToken(
 			// A renewal answered from now on revokes its token rather than writing it, and one that
 			// already wrote it has its write queued before the removal; nothing here waits for it.
 			// Without `revoke` (a Planner's), its answer would only be dropped: it is asked no more.
-			if (options.revoke) setTimeout(() => asking.abort(), REVOKE_MS).unref?.();
-			else asking.abort();
+			if (options.revoke) {
+				later("stop asking for a GitHub token", REVOKE_MS, () => asking.abort()).unref?.();
+			} else asking.abort();
 			await remove();
 			for (let { token, expiresAt } of handed) {
-				if (Date.now() < expiresAt) void revoking(token, expiresAt);
+				if (Date.now() < expiresAt) background("revoke a GitHub token", revoking(token, expiresAt));
 			}
 		},
 	};

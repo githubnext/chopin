@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { basename, join } from "node:path";
 import { clonePath } from "./checkouts";
@@ -28,6 +28,7 @@ import {
 	type SpareStates,
 	tokenFolder,
 } from "./workspace";
+import { background, every, later as after, removeQuietly } from "./background";
 
 /**
  * Spare Planners: one Planner command per repository the machine recently ran a Planner in, its
@@ -238,12 +239,12 @@ async function writeRecord(directory: string, value: SpareRecord) {
 
 /** Remove a slot that never got a document: its disk, its token folder and its agents' state. */
 async function removeSlot(slot: string) {
-	await rm(plannerDisk(slot), { force: true });
-	await rm(diskImage(plannerDisk(slot)), { force: true });
-	await rm(plannerServer(slot), { force: true });
-	await rm(slot, { recursive: true, force: true });
-	await rm(tokenFolder(slot), { recursive: true, force: true });
-	await rm(agentFolder(slot), { recursive: true, force: true });
+	await removeQuietly(plannerDisk(slot));
+	await removeQuietly(diskImage(plannerDisk(slot)));
+	await removeQuietly(plannerServer(slot));
+	await removeQuietly(slot, true);
+	await removeQuietly(tokenFolder(slot), true);
+	await removeQuietly(agentFolder(slot), true);
 }
 
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
@@ -414,7 +415,8 @@ export function plannerSpares(options: {
 	let pending = new Set<Promise<unknown>>();
 	let track = <T>(work: Promise<T>) => {
 		pending.add(work);
-		void work.finally(() => pending.delete(work));
+		let done = () => pending.delete(work);
+		background("finish a spare Planner's work", work.then(done, done));
 		return work;
 	};
 	// One change to the record at a time, each to what the last one wrote.
@@ -467,35 +469,36 @@ export function plannerSpares(options: {
 		return quotas;
 	};
 	let publish = () =>
-		void options.states?.record(
-			[...quota().keys()].map(entry => {
-				let ready = entry.lanes.filter(lane => lane.ready).length;
-				return {
-					repository: entry.repository,
-					state: options.off
-						? "off"
-						: entry.unsupported
-						? "unsupported"
-						: ready
-						? "ready"
-						: entry.memory
-						? "memory"
-						: "starting",
-					since: entry.unsupported ?? entry.memory
-						?? Math.min(...entry.lanes.map(lane => lane.since), Date.now()),
-					command: basename(command[0] ?? ""),
-					...(ready > 1 ? { count: ready } : {}),
-				} satisfies SpareState;
-			}),
-		);
+		background("record the spare Planners", () =>
+			options.states?.record(
+				[...quota().keys()].map(entry => {
+					let ready = entry.lanes.filter(lane => lane.ready).length;
+					return {
+						repository: entry.repository,
+						state: options.off
+							? "off"
+							: entry.unsupported
+							? "unsupported"
+							: ready
+							? "ready"
+							: entry.memory
+							? "memory"
+							: "starting",
+						since: entry.unsupported ?? entry.memory
+							?? Math.min(...entry.lanes.map(lane => lane.since), Date.now()),
+						command: basename(command[0] ?? ""),
+						...(ready > 1 ? { count: ready } : {}),
+					} satisfies SpareState;
+				}),
+			));
 	let dim = (text: string) => output.say(output.style.dim(text));
 	let later = (entry: Entry, lane: Lane, ms: number) => {
 		if (stopped) return;
 		clearTimeout(lane.timer);
-		lane.timer = setTimeout(() => {
+		lane.timer = after("start a spare Planner", ms, () => {
 			lane.timer = undefined;
 			ensure(entry, lane);
-		}, ms);
+		});
 		lane.timer.unref?.();
 	};
 	/** Let go of `lane`'s spare, or its start under way, and of its wait for the next. */
@@ -506,7 +509,7 @@ export function plannerSpares(options: {
 		let spare = lane.spare;
 		lane.spare = undefined;
 		lane.ready = false;
-		if (spare) void track(spare.discard());
+		if (spare) background("let go of a spare Planner", track(spare.discard()));
 	};
 	/**
 	 * Give each entry the lanes its quota allows, start the spares they lack, `delay` from now
@@ -553,13 +556,18 @@ export function plannerSpares(options: {
 		lane.ready = false;
 		lane.since = Date.now();
 		publish();
-		void track(
-			// A start that failed in a way no step above foresaw is tried again later, never at once.
-			start(entry, lane).catch(() => later(entry, lane, backoff(lane.attempt++))).finally(() => {
-				lane.starting = false;
-				// What it started, or let go of, may let another start.
-				plan();
-			}),
+		background(
+			"start a spare Planner",
+			track((async () => {
+				try {
+					// A start that failed in a way no step above foresaw is tried again later, never at once.
+					await start(entry, lane).catch(() => later(entry, lane, backoff(lane.attempt++)));
+				} finally {
+					lane.starting = false;
+					// What it started, or let go of, may let another start.
+					plan();
+				}
+			})()),
 		);
 	};
 	/** Chopin refuses the machine a token for `entry`'s repository: no spare for it, now or later. */
@@ -568,7 +576,7 @@ export function plannerSpares(options: {
 		refusedAt.set(entry.repository.toLowerCase(), entry.refused);
 		entry.checked = undefined;
 		for (let each of entry.lanes.splice(0)) release(each);
-		void remember(entry.repository, undefined);
+		background("remember when a repository was served", remember(entry.repository, undefined));
 		// A clone's entry goes; a registered checkout's is asked about again.
 		if (!entry.registered) entries.delete(entry.repository.toLowerCase());
 		plan();
@@ -598,10 +606,10 @@ export function plannerSpares(options: {
 			return false;
 		}
 		entry.depth = cap;
-		entry.quiet = setTimeout(() => {
+		entry.quiet = after("keep fewer spare Planners", left, () => {
 			entry.depth = 1;
 			plan();
-		}, left);
+		});
 		entry.quiet.unref?.();
 		return true;
 	}
@@ -721,7 +729,7 @@ export function plannerSpares(options: {
 			booted = true;
 			free();
 		});
-		void spare.exited.then(free);
+		background("free a spare Planner's boot slot", spare.exited.then(free));
 		lane.spare = spare;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let ready = await Promise.race([
@@ -729,7 +737,7 @@ export function plannerSpares(options: {
 			// Counted from its boot: its microVM may wait for room in the machine's pool first.
 			new Promise<false>(resolve => {
 				spare.child.once("workload", () => {
-					timer = setTimeout(() => resolve(false), readyMs);
+					timer = after("give up on a spare Planner's start", readyMs, () => resolve(false));
 				});
 			}),
 		]);
@@ -749,25 +757,28 @@ export function plannerSpares(options: {
 			lane.since = Date.now();
 			lane.attempt = 0;
 			publish();
-			let aged = setTimeout(() => {
+			let aged = after("replace an old spare Planner", maxAgeMs, () => {
 				if (lane.spare !== spare) return;
 				// Too old to be handed a document: a new one takes its place.
 				lane.spare = undefined;
 				lane.ready = false;
-				void track(spare.discard());
+				background("let go of a spare Planner", track(spare.discard()));
 				ensure(entry, lane);
-			}, maxAgeMs);
-			aged.unref?.();
-			void spare.exited.then(how => {
-				clearTimeout(aged);
-				if (lane.spare !== spare) return;
-				lane.spare = undefined;
-				lane.ready = false;
-				if (stopped) return;
-				dim(`… The spare Planner for ${entry.repository} exited (${how}); starting another.`);
-				void track(spare.discard());
-				later(entry, lane, backoff(lane.attempt++));
 			});
+			aged.unref?.();
+			background(
+				"replace a spare Planner that exited",
+				spare.exited.then(how => {
+					clearTimeout(aged);
+					if (lane.spare !== spare) return;
+					lane.spare = undefined;
+					lane.ready = false;
+					if (stopped) return;
+					dim(`… The spare Planner for ${entry.repository} exited (${how}); starting another.`);
+					background("let go of a spare Planner", track(spare.discard()));
+					later(entry, lane, backoff(lane.attempt++));
+				}),
+			);
 			return;
 		}
 		// Never ready: it doesn't take spare mode, or not now.
@@ -857,7 +868,7 @@ export function plannerSpares(options: {
 			asking = false;
 		}
 	};
-	let rechecking = setInterval(() => void recheck(), checkMs);
+	let rechecking = every("ask again which repositories may have spares", checkMs, recheck);
 	rechecking.unref?.();
 
 	let stop = async () => {
@@ -883,13 +894,20 @@ export function plannerSpares(options: {
 		await options.states?.record([]);
 	};
 	let stopping: Promise<void> | undefined;
-	options.signal.addEventListener("abort", () => void (stopping ??= stop()), { once: true });
+	options.signal.addEventListener(
+		"abort",
+		() => background("stop the spare Planners", stopping ??= stop()),
+		{ once: true },
+	);
 	publish();
-	void loaded.then(() => {
-		settled = true;
-		if (options.off) publish();
-		else plan();
-	});
+	background(
+		"start the spare Planners",
+		loaded.then(() => {
+			settled = true;
+			if (options.off) publish();
+			else plan();
+		}),
+	);
 
 	/** Replaces each spare that did not start as `managed` says, so the next one does. */
 	let remake = () => {
@@ -899,7 +917,7 @@ export function plannerSpares(options: {
 				if (!spare || spare.managed === managed) continue;
 				each.spare = undefined;
 				each.ready = false;
-				void track(spare.discard());
+				background("let go of a spare Planner", track(spare.discard()));
 				ensure(entry, each);
 			}
 		}
@@ -939,13 +957,13 @@ export function plannerSpares(options: {
 			if (burst) plan();
 			if (!found || !spare) return undefined;
 			entry.served = now;
-			void remember(entry.repository, entry.served);
+			background("remember when a repository was served", remember(entry.repository, entry.served));
 			publish();
 			let current = now - spare.started < maxAgeMs
 				&& await commandIdentity(command).catch(() => "") === spare.identity;
 			if (!current) {
 				// A spare made by an older command, or too old, is never handed a document.
-				void track(spare.discard());
+				background("let go of a spare Planner", track(spare.discard()));
 				ensure(entry, found);
 				return undefined;
 			}
@@ -966,7 +984,7 @@ export function plannerSpares(options: {
 			entry.served = Date.now();
 			entry.refused = undefined;
 			entry.checked = { answer: "ok", at: asked };
-			void remember(entry.repository, entry.served);
+			background("remember when a repository was served", remember(entry.repository, entry.served));
 			// Its spare starts once the Planner that just started has had the machine to itself,
 			// unless its documents come in a burst.
 			plan(bursting(entry) ? 0 : replaceMs);
@@ -976,7 +994,7 @@ export function plannerSpares(options: {
 			refusedAt.set(repository.toLowerCase(), Date.now());
 			let entry = entries.get(repository.toLowerCase());
 			if (entry) refuse(entry);
-			else void remember(repository, undefined);
+			else background("remember when a repository was served", remember(repository, undefined));
 		},
 		stop: () => stopping ??= stop(),
 		crowded() {
@@ -1061,12 +1079,15 @@ function spawnSpare(
 		child.once("error", error => resolve(error.message));
 		child.once("exit", (code, name) => resolve(name ? `signal ${name}` : `exit ${code}`));
 	});
-	void exited.then(() => {
-		living = false;
-		isReady(false);
-		// `nvx` exits once its microVM has.
-		void releaseDisk();
-	});
+	background(
+		"let go of a spare Planner's disk",
+		exited.then(() => {
+			living = false;
+			isReady(false);
+			// `nvx` exits once its microVM has.
+			return releaseDisk();
+		}),
+	);
 	let writable = true;
 	child.stdin?.on("error", () => {
 		writable = false;
@@ -1080,7 +1101,7 @@ function spawnSpare(
 	let stop = async () => {
 		end();
 		if (living) {
-			await Promise.race([exited, new Promise(resolve => setTimeout(resolve, END_GRACE_MS))]);
+			await Promise.race([exited, Bun.sleep(END_GRACE_MS)]);
 		}
 		// Its children go with it, as a backend's do.
 		if (living || process.platform !== "win32") await stopBackend(child);

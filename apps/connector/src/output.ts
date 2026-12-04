@@ -97,7 +97,9 @@ export function createOutput(
 function lines(out: Stream, err: Stream, env: Record<string, string | undefined>) {
 	let s = style(colorful(out, env));
 	let e = style(colorful(err, env));
-	let say = (...lines: string[]) => void out.write(lines.join("\n") + "\n");
+	let say = (...lines: string[]) => {
+		out.write(lines.join("\n") + "\n");
+	};
 	return {
 		style: s,
 		pairing(repository: string, url: string, code: string) {
