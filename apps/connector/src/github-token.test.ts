@@ -15,6 +15,7 @@ import { githubExpired, githubRefusal, githubWithdrawn } from "./told-chopin";
 import { BOT, STARTER } from "./testing/github-grant";
 import { ended } from "./testing/ended";
 import { busyRemoving } from "./testing/busy-files";
+import { removals } from "./testing/removals";
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
 
@@ -189,13 +190,15 @@ test("a token that expires without a renewal is removed, and what used it hears 
 
 test("a build's token outlives a Chopin it can't reach: past its expiry nothing pushes with it, and the next renewal writes one again", async () => {
 	let renewed = `ghs_${"E".repeat(36)}`;
-	let answers = [
-		issued(`ghs_${"D".repeat(36)}`, Date.now() + 150),
-		...Array.from({ length: 4 }, () => () => new Response("unavailable", { status: 503 })),
-		issued(renewed),
-	];
-	let server = chopin(answers);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-github-keep-"));
+	let gone = () =>
+		!existsSync(join(folder, "github")) && !existsSync(join(folder, "gh", "hosts.yml"));
+	// Its life starts as Chopin hands it out, and Chopin is out of reach until it has expired and
+	// been taken away from where git and gh read it, however many renewals that takes.
+	let server = chopin([
+		() => issued(`ghs_${"D".repeat(36)}`, Date.now() + 150)(),
+		() => gone() ? issued(renewed)() : new Response("unavailable", { status: 503 }),
+	]);
 	try {
 		let github = await githubToken({
 			url: server.url,
@@ -208,20 +211,12 @@ test("a build's token outlives a Chopin it can't reach: past its expiry nothing 
 			keepTrying: true,
 			retryMs: 20,
 		});
-		let gone = false;
-		for (let i = 0; i < 300; i++) {
-			gone ||= !existsSync(github.file);
-			if (existsSync(github.file) && (await readFile(github.file, "utf8")).trim() === renewed) {
-				break;
-			}
-			await Bun.sleep(10);
-		}
+		let current = () => readFile(github.file, "utf8").then(text => text.trim(), () => "");
+		for (let i = 0; i < 300 && await current() !== renewed; i++) await Bun.sleep(10);
 		// The expired token was taken away while Chopin was out of reach, and the run went on.
-		expect(gone).toBe(true);
+		expect(await current()).toBe(renewed);
 		expect(github.expired.aborted).toBe(false);
-		expect((await readFile(github.file, "utf8")).trim()).toBe(renewed);
 		expect(await readFile(join(github.config, "hosts.yml"), "utf8")).toContain(renewed);
-		expect(server.asked.length).toBe(6);
 		await github.stop();
 	} finally {
 		server.stop();
@@ -230,11 +225,14 @@ test("a build's token outlives a Chopin it can't reach: past its expiry nothing 
 });
 
 test("a build's token is taken away the moment it expires without a renewal, however long until the next try", async () => {
+	// Its life starts as Chopin hands it out.
+	let expiresAt = 0;
 	let server = chopin([
-		issued(`ghs_${"J".repeat(36)}`, Date.now() + 200),
+		() => issued(`ghs_${"J".repeat(36)}`, expiresAt = Date.now() + 200)(),
 		() => new Response("unavailable", { status: 503 }),
 	]);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-github-expiry-"));
+	let removed = removals(join(folder, "github"), join(folder, "gh", "hosts.yml"));
 	try {
 		let github = await githubToken({
 			url: server.url,
@@ -247,15 +245,21 @@ test("a build's token is taken away the moment it expires without a renewal, how
 			keepTrying: true,
 			retryMs: 5_000,
 		});
-		await Bun.sleep(150);
-		expect(existsSync(github.file)).toBe(true);
-		await Bun.sleep(150);
+		let hosts = join(github.config, "hosts.yml");
+		for (let i = 0; i < 300 && (existsSync(github.file) || existsSync(hosts)); i++) {
+			await Bun.sleep(10);
+		}
 		// Expired, with the next try seconds away: nothing can push with it meanwhile.
 		expect(existsSync(github.file)).toBe(false);
-		expect(existsSync(join(github.config, "hosts.yml"))).toBe(false);
+		expect(existsSync(hosts)).toBe(false);
 		expect(github.expired.aborted).toBe(false);
+		// Its renewal failed, and it stayed until it expired.
+		expect(removed.asked.map(({ path }) => path)).toContain(github.file);
+		expect(removed.before(expiresAt)).toEqual([]);
+		removed.restore();
 		await github.stop();
 	} finally {
+		removed.restore();
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
@@ -703,17 +707,25 @@ test(
 );
 
 test("a build's token whose renewal can't be written is still taken away the moment it expires", async () => {
-	let expires = Date.now() + 1000;
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-unwritten-"));
+	let blocked = `${join(folder, "github")}.${process.pid}.tmp`;
+	let expiresAt = 0;
+	let answer = Promise.withResolvers<void>();
 	let server = chopin([
-		issued(`ghs_${"P".repeat(36)}`, expires),
-		issued(`ghs_${"Q".repeat(36)}`),
-		// Later renewals are slow to come back.
+		// Its life starts as Chopin hands it out.
+		() => issued(`ghs_${"P".repeat(36)}`, expiresAt = Date.now() + 1000)(),
+		// The renewed token can't be written where the token goes.
 		async () => {
-			await Bun.sleep(1000);
+			await mkdir(blocked);
+			return issued(`ghs_${"Q".repeat(36)}`)();
+		},
+		// Later renewals aren't answered until it is gone, so only its expiry can take it away.
+		async () => {
+			await answer.promise;
 			return new Response("unavailable", { status: 503 });
 		},
 	]);
-	let folder = await mkdtemp(join(tmpdir(), "chopin-github-unwritten-"));
+	let removed = removals(join(folder, "github"), join(folder, "gh", "hosts.yml"));
 	try {
 		let github = await githubToken({
 			url: server.url,
@@ -726,17 +738,21 @@ test("a build's token whose renewal can't be written is still taken away the mom
 			keepTrying: true,
 			retryMs: 5_000,
 		});
-		// The renewed token can't be written where the token goes.
-		await mkdir(`${github.file}.${process.pid}.tmp`);
-		for (let i = 0; i < 200 && server.asked.length < 2; i++) await Bun.sleep(10);
-		expect(server.asked.length).toBe(2);
-		expect(existsSync(github.file)).toBe(true);
-		await Bun.sleep(expires + 100 - Date.now());
+		let hosts = join(github.config, "hosts.yml");
+		let waiting = () => existsSync(github.file) || existsSync(hosts) || server.asked.length < 2;
+		for (let i = 0; i < 300 && waiting(); i++) await Bun.sleep(10);
 		expect(existsSync(github.file)).toBe(false);
-		expect(existsSync(join(github.config, "hosts.yml"))).toBe(false);
-		await rm(`${github.file}.${process.pid}.tmp`, { recursive: true });
+		expect(existsSync(hosts)).toBe(false);
+		expect(server.asked.length).toBeGreaterThanOrEqual(2);
+		// Not before it expired, as its renewal failed to be written.
+		expect(removed.before(expiresAt)).toEqual([]);
+		answer.resolve();
+		removed.restore();
+		await rm(blocked, { recursive: true });
 		await github.stop();
 	} finally {
+		answer.resolve();
+		removed.restore();
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
