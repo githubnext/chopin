@@ -50,9 +50,11 @@ import { textOutput } from "../chat/activity";
 import {
 	checkedHow,
 	isStartFailureKind,
+	START_FAILURE_SIDE,
 	startFailureKind,
 	startFailureSaid,
 } from "@chopin/protocol/planner-start";
+import type { StartFailureKind } from "@chopin/protocol/planner-start";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
@@ -506,7 +508,7 @@ type PlannerTurnRecord = {
 	 */
 	jobs: Record<string, string>;
 };
-type StartFailure = { attempts: number; reason: string; at: number };
+type StartFailure = { attempts: number; reason: string; at: number; kind: StartFailureKind };
 
 /**
  * What Chopin saw itself of a machine starting a document's Planner, which needs nothing from its
@@ -1155,34 +1157,46 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerReleased = new Set<string>();
 	/**
-	 * How many runners in a row each document's Planner didn't start on; reset once it attaches to
-	 * one, or someone asks for it again.
+	 * How many runners in a row each document's Planner didn't start on, and why it last didn't
+	 * where its machine said (`StartFailure.reason`); reset once it attaches to one, or someone asks
+	 * for it again.
 	 */
-	let startsMissed = new Map<string, number>();
+	let startsMissed = new Map<string, { missed: number; why?: string }>();
 	/**
 	 * A document's Planner didn't start on its runner, which closes: by its deadline, or its backend
-	 * exited first (`how`). Its people are told it moved to a new machine; after `POOL_START_MISSES`
-	 * in a row, it takes no new machine until someone asks for it again, and its status says why, as
-	 * a crash loop backs off.
+	 * exited first (`how`). Its people are told it moved to a new machine, and why where its machine
+	 * said; after `POOL_START_MISSES` in a row, it takes no new machine until someone asks for it
+	 * again, and its status says why, as a crash loop backs off. The pool's start breaker counts it
+	 * unless the machine last said it was the person's to fix (`START_FAILURE_SIDE`).
 	 */
 	function runnerStartMissed(
 		documentId: string,
 		machineId: string,
 		how: "start-deadline" | "start-failed",
 	) {
-		breakerStep({ type: "miss", document: documentId, machine: machineId });
-		let missed = (startsMissed.get(documentId) ?? 0) + 1;
-		startsMissed.set(documentId, missed);
+		let said = startFailures.get(documentId)?.get(machineId);
+		if (!said || START_FAILURE_SIDE[said.kind] === "machine") {
+			breakerStep({ type: "miss", document: documentId, machine: machineId });
+		}
+		let missed = (startsMissed.get(documentId)?.missed ?? 0) + 1;
+		startsMissed.set(documentId, { missed, ...(said ? { why: said.reason } : {}) });
 		if (missed < POOL_START_MISSES) {
 			options.plannerNotice?.(
 				documentId,
-				how === "start-failed" ? RUNNER_START_FAILED_MOVED : RUNNER_START_MOVED,
+				withWhy(
+					how === "start-failed" ? RUNNER_START_FAILED_MOVED : RUNNER_START_MOVED,
+					said?.reason,
+				),
 			);
 			return;
 		}
 		startStalledAt.set(documentId, auth.clock().getTime());
-		options.plannerNotice?.(documentId, RUNNER_START_STALLED);
+		options.plannerNotice?.(documentId, runnerStartStalled(said?.reason));
 		options.plannerStatus?.(documentId);
+	}
+	/** `text`, then why its Planner last didn't start where its machine said, as a sentence of its own. */
+	function withWhy(text: string, why: string | undefined) {
+		return why ? `${text} ${why}.` : text;
 	}
 	/** Documents whose Planner missed its start deadline too often in a row, since when (`runnerStartMissed`). */
 	let startStalledAt = new Map<string, number>();
@@ -1763,11 +1777,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** What a document's people are told when its Planner's backend exited before it started there. */
 	const RUNNER_START_FAILED_MOVED =
 		"This Planner stopped before it started on its pool machine, so it moved to a new machine.";
-	/** What a document's people are told once it didn't start too often. */
-	const RUNNER_START_STALLED =
-		"This Planner didn't start on 2 pool machines in a row. Send it a message to try again.";
-	/** Why its status says it can't start, then. */
-	const RUNNER_START_STALLED_REASON = "It didn't start on 2 pool machines in a row";
+	/** What a document's people are told once it didn't start too often, and why where it was said. */
+	const runnerStartStalled = (why: string | undefined) =>
+		withWhy("This Planner didn't start on 2 pool machines in a row.", why)
+		+ " Send it a message to try again.";
+	/** Why its status says it can't start, then: as a clause, with why it last didn't where said. */
+	const runnerStartStalledReason = (why: string | undefined) =>
+		`It didn't start on 2 pool machines in a row${
+			why ? `: ${why.charAt(0).toLowerCase()}${why.slice(1)}` : ""
+		}`;
 	/** Why a Planner the pool's start breaker holds back takes no machine now. */
 	const POOL_START_BREAKER_REASON =
 		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again";
@@ -2116,7 +2134,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				pool: true,
 				failure: {
 					attempts: POOL_START_MISSES,
-					reason: RUNNER_START_STALLED_REASON,
+					reason: runnerStartStalledReason(startsMissed.get(documentId)?.why),
 					at: new Date(stalledAt).toISOString(),
 					code: "start-stalled",
 				},
@@ -3355,12 +3373,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let reason = startFailureSaid(kind, checkedHow(failure.how));
 			let known = startFailures.get(documentId) ?? new Map<string, StartFailure>();
 			// The time is the server's own: a connector's clock is its own.
-			known.set(machine.id, { attempts: failure.attempts, reason, at: now });
+			known.set(machine.id, { attempts: failure.attempts, reason, at: now, kind });
 			startFailures.set(documentId, known);
-			// On its pool runner, a start that failed again, as its connector's next try did too, is
-			// one that missed: the runner closes now, as its start deadline would, rather than holding
-			// a VM until then. One exit alone may be a blip that the next try gets past.
-			if (machine.owner.kind === "pool" && failure.attempts >= PLANNER_FAILURE_SHOWN_AT) {
+			// On its pool runner, a start that failed again, as its connector's next try did too, for
+			// the machine's sake is one that missed: the runner closes now, as its start deadline
+			// would, rather than holding a VM until then. One exit alone may be a blip that the next
+			// try gets past. One for the person's sake (their AI account) keeps its runner: no fresh
+			// machine fixes it, and its status says why from now, so they can.
+			if (
+				machine.owner.kind === "pool" && failure.attempts >= PLANNER_FAILURE_SHOWN_AT
+				&& START_FAILURE_SIDE[kind] === "machine"
+			) {
 				await connections.locked("pool", async () => {
 					await readPoolRunners();
 					if (runnerDocument(runnerOf(machine.id)) !== documentId) return;
@@ -4731,10 +4754,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let stalled = await connections.locked("pool", async () => {
 			breakerStep({ type: "reset" });
 			let stalled = [...startStalledAt.keys()];
-			for (let documentId of stalled) {
-				startStalledAt.delete(documentId);
-				startsMissed.delete(documentId);
-			}
+			startStalledAt.clear();
+			// Every document's misses start over, not only the stalled ones': the fault is fixed.
+			startsMissed.clear();
 			return stalled;
 		});
 		let asked = 0;

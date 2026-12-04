@@ -71,6 +71,22 @@ export function startFailureKind(how: string, line = ""): StartFailureKind {
 	return kind === "auth" || kind === "rate-limited" || kind === "quota" ? kind : "other";
 }
 
+/**
+ * Whose a kind of failed start is to fix: the machine's (its program, its files, what it may run: a
+ * fault every machine shares is the pool's) or the person's (their AI account refused, limited or
+ * out of quota, which no machine fixes). Only the machine's count against the pool: as a breaker
+ * counts a server's faults and never its client's.
+ */
+export const START_FAILURE_SIDE: Record<StartFailureKind, "machine" | "person"> = {
+	"not-found": "machine",
+	"not-allowed": "machine",
+	"missing-path": "machine",
+	auth: "person",
+	"rate-limited": "person",
+	quota: "person",
+	other: "machine",
+};
+
 /** What a line says of an AI provider's refusal: its status, its limit, or the key it refused. */
 const PROVIDER =
 	/\b(?:40[123]|429)\b|rate.?limit|too many requests|quota|usage limit|api[\s_-]*key|unauthori[sz]ed/i;
