@@ -20,11 +20,15 @@ import type { RunnerEffect, RunnerEvent, RunnerState } from "./runner-machine";
 const LEASE = { type: "lease", key: "document:d", document: "d", userId: "u" } as const;
 
 /** Feed events in turn, each at its time: the state after, and every effect in order. */
-function run(events: Array<[number, RunnerEvent]>, from: RunnerState = spareRunner(true)) {
+function run(
+	events: Array<[number, RunnerEvent]>,
+	from: RunnerState = spareRunner(true),
+	releaseMs?: number,
+) {
 	let state = from;
 	let effects: RunnerEffect["type"][] = [];
 	for (let [now, event] of events) {
-		let next = step(state, event, now);
+		let next = step(state, event, now, releaseMs);
 		state = next.state;
 		effects.push(...next.effects.map(effect => effect.type));
 	}
@@ -53,6 +57,44 @@ function turned(): Array<[number, RunnerEvent]> {
 }
 
 describe("a pool runner", () => {
+	test("is released after the time an operator set, and at its next tick once its document goes unused, until the document is used again", () => {
+		let quiet: Array<[number, RunnerEvent]> = [
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+			[1, { type: "tick" }],
+		];
+		let set = 45 * 60_000;
+		expect(run([...quiet, [set - 1, { type: "tick" }]], spareRunner(true), set).state.vm).toBe(
+			"open",
+		);
+		expect(run([...quiet, [set, { type: "tick" }]], spareRunner(true), set).state).toMatchObject({
+			vm: "closing",
+			closeWhy: "idle",
+		});
+		// Unused: released at its next tick, long before its release time.
+		let unused = run([...quiet, [2, { type: "unused" }], [3, { type: "tick" }]]);
+		expect(unused.state).toMatchObject({ vm: "closing", closeWhy: "idle" });
+		expect(unused.effects).toContain("released");
+		// Unused, then used again by a turn: its release time holds again.
+		let used = run([
+			...quiet,
+			[2, { type: "unused" }],
+			[3, { type: "turn-started" }],
+			[4, { type: "turn-ended" }],
+			[5, { type: "saved", flushed: true }],
+			[6, { type: "tick" }],
+		]);
+		expect(used.state.vm).toBe("open");
+		// Not quiet while a build runs there: it waits for the build, then goes at once.
+		let building = run([...quiet, [2, { type: "admit", kind: "run" }], [3, { type: "unused" }], [
+			4,
+			{ type: "tick" },
+		]]);
+		expect(building.state.vm).toBe("open");
+		expect(run([[5, { type: "run-ended" }], [6, { type: "tick" }]], building.state).state.vm)
+			.toBe("closing");
+	});
+
 	test("is leased in storage before anything is offered, and is its document's until spent", () => {
 		let { state, effects } = run([[0, { ...LEASE, kind: "run" }]]);
 		expect(effects[0]).toBe("persist-lease");
@@ -60,7 +102,8 @@ describe("a pool runner", () => {
 		expect(live(state)).toBe(true);
 	});
 
-	test("is released after 10 minutes with nothing of its document to do: its Planner's copy ends first, and only then is it spent", () => {
+	test("is released after half an hour with nothing of its document to do: its Planner's copy ends first, and only then is it spent", () => {
+		expect(POOL_RUNNER_RELEASE_MS).toBe(30 * 60_000);
 		let events: Array<[number, RunnerEvent]> = [
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],

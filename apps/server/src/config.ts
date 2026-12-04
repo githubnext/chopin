@@ -13,6 +13,7 @@ import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
+import { POOL_RUNNER_RELEASE_MS, POOL_RUNNER_UNSAVED_MS } from "./experiments/runner-machine";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
@@ -117,6 +118,12 @@ export type Config = {
 	 * when its document needs `os:windows`.
 	 */
 	poolDefaultNeeds: string[];
+	/**
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a pool runner stays with nothing of its document to do
+	 * before it is released, in whole minutes from 1 to 240 (the bound on an unsaved Planner). 30 by
+	 * default.
+	 */
+	poolRunnerReleaseMs: number;
 	/**
 	 * Origin of a running Vite, when developing.
 	 *
@@ -314,6 +321,23 @@ function milliseconds(name: string, fallback: number, max = 600_000): number {
 	return value;
 }
 
+/**
+ * POOL_RUNNER_RELEASE_MINUTES, in milliseconds: whole minutes from 1 to the bound on an unsaved
+ * Planner (`POOL_RUNNER_UNSAVED_MS`), `POOL_RUNNER_RELEASE_MS` by default.
+ */
+function poolRunnerReleaseMs(): number {
+	let raw = process.env.POOL_RUNNER_RELEASE_MINUTES;
+	if (raw === undefined) return POOL_RUNNER_RELEASE_MS;
+	let minutes = Number(raw);
+	let most = POOL_RUNNER_UNSAVED_MS / 60_000;
+	if (!/^\d+$/.test(raw) || minutes < 1 || minutes > most) {
+		throw new Error(
+			`POOL_RUNNER_RELEASE_MINUTES must be a whole number of minutes from 1 to ${most}`,
+		);
+	}
+	return minutes * 60_000;
+}
+
 /** RESEARCH_EVIDENCE_TIMEOUT_MS: whole milliseconds, 2 minutes to 30 minutes, 10 minutes by default. */
 function researchEvidenceTimeoutMs(): number {
 	let raw = process.env.RESEARCH_EVIDENCE_TIMEOUT_MS;
@@ -479,6 +503,7 @@ export function load(): Config {
 			...counted("POOL_RUNS_PER_USER", "runs"),
 		},
 		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
+		poolRunnerReleaseMs: poolRunnerReleaseMs(),
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),

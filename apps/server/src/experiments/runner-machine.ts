@@ -14,8 +14,11 @@
  * runner is spent only once storage says so.
  */
 
-/** How long a runner stays with nothing of its document to do before it is released. */
-export const POOL_RUNNER_RELEASE_MS = 10 * 60_000;
+/**
+ * How long a runner stays with nothing of its document to do before it is released, unless an
+ * operator sets another (`POOL_RUNNER_RELEASE_MINUTES`, passed to `step` as `releaseMs`).
+ */
+export const POOL_RUNNER_RELEASE_MS = 30 * 60_000;
 /** How long after its lease a runner closes, so no document keeps an old image for long. */
 export const POOL_RUNNER_MAX_LIFE_MS = 24 * 60 * 60_000;
 /** How long a closing runner's Planner has to save its last turn after an OS switch. */
@@ -71,6 +74,11 @@ export type RunnerState = {
 	started: boolean;
 	quietSince?: number;
 	/**
+	 * Its document went unused (`unused`): once nothing of it is left to do here, it is released at
+	 * its next tick, without waiting out the release time. Its document used again clears it.
+	 */
+	unused?: true;
+	/**
 	 * When a starting process read it back with a Planner it may still have (`restore`): one that
 	 * hasn't attached again within the recovery time has its copy ended again.
 	 */
@@ -123,6 +131,11 @@ export type RunnerEvent =
 	| { type: "os-changed"; covered: boolean }
 	| { type: "drained" }
 	| { type: "tick" }
+	/**
+	 * Its document went unused: nobody has had it open, and its Planner has answered nobody, for
+	 * `PLANNER_IDLE_MS` (`plannersIdle`).
+	 */
+	| { type: "unused" }
 	/** Its caller carried out what it owed first of that kind, ok or not: one not ok is still owed. */
 	| { type: "effect-done"; effect: PendingEffect["type"]; ok: boolean }
 	/** Its Planner left it another way (moved, or yielded): whoever moved it ends its copy here. */
@@ -451,11 +464,12 @@ function observe(
 	from: RunnerState,
 	facts: RunnerFacts,
 	now: number,
+	releaseMs: number,
 ): { state: RunnerState; effects: RunnerEffect[] } {
 	let state = from;
 	let effects: RunnerEffect[] = [];
 	let hear = (event: RunnerEvent) => {
-		let next = step(state, event, now);
+		let next = step(state, event, now, releaseMs);
 		state = next.state;
 		effects.push(...next.effects);
 	};
@@ -518,10 +532,14 @@ function observe(
 	return { state, effects };
 }
 
+/** Events of its document being used: one used again is no longer `unused`. */
+const USED = new Set<RunnerEvent["type"]>(["admit", "turn-asked", "turn-begin", "turn-started"]);
+
 export function step(
 	from: RunnerState,
 	event: RunnerEvent,
 	now: number,
+	releaseMs = POOL_RUNNER_RELEASE_MS,
 ): { state: RunnerState; effects: RunnerEffect[] } {
 	let state: RunnerState = {
 		...from,
@@ -608,6 +626,7 @@ export function step(
 		spend();
 		return true;
 	};
+	if (USED.has(event.type)) delete state.unused;
 	switch (event.type) {
 		case "connected":
 			state.connected = true;
@@ -728,7 +747,7 @@ export function step(
 				state.lease && !state.gone && !state.connected && state.awaySince !== undefined
 				&& now - state.awaySince >= POOL_RUNNER_RECOVERY_MS
 			) {
-				return step(state, { type: "gone", why: "away" }, now);
+				return step(state, { type: "gone", why: "away" }, now, releaseMs);
 			}
 			if (lifeUp()) break;
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
@@ -750,11 +769,12 @@ export function step(
 				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined
 					&& now - state.idleSince >= POOL_RUNNER_UNSAVED_MS;
 				let released = state.quietSince !== undefined
-					&& now - state.quietSince >= POOL_RUNNER_RELEASE_MS;
+					&& (state.unused || now - state.quietSince >= releaseMs);
 				if (unsaved || released) {
 					state.vm = "closing";
 					state.closeWhy = "idle";
 					delete state.quietSince;
+					delete state.unused;
 					effects.push({ type: "announce" });
 					stop(unsaved && !released);
 					effects.push({ type: "released" });
@@ -796,6 +816,9 @@ export function step(
 			spend();
 			break;
 		}
+		case "unused":
+			if (state.vm === "open") state.unused = true;
+			break;
 		case "planner-left":
 			if (state.planner === "none" || stopping()) break;
 			state.planner = "none";
@@ -850,7 +873,7 @@ export function step(
 			);
 			break;
 		case "observed":
-			return observe(state, event.facts, now);
+			return observe(state, event.facts, now, releaseMs);
 		case "start-failed":
 			if (startingHere()) startMissed("start-failed");
 			break;

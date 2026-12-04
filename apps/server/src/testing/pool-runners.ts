@@ -77,6 +77,8 @@ export async function poolServer(opts: {
 	failLostPool?: () => boolean;
 	onMachineEndedRepo?: (id: string) => void;
 	onMachineEndedAi?: (id: string) => void;
+	/** POOL_RUNNER_RELEASE_MINUTES, in milliseconds. */
+	poolRunnerReleaseMs?: number;
 } = {}) {
 	let linked = await linkAuth();
 	let { auth, storage, sessions, cookies, channel } = linked;
@@ -167,6 +169,7 @@ export async function poolServer(opts: {
 				attachments: () => server.attachments,
 				plannerNotice: (id, text) => notices.push([id, text]),
 				runnerChanged: id => runnerEvents.push(id),
+				...(opts.poolRunnerReleaseMs ? { poolRunnerReleaseMs: opts.poolRunnerReleaseMs } : {}),
 				ai: () =>
 					({
 						endOwnedBy: async () => 0,
