@@ -25,7 +25,7 @@ import {
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
 import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
-import { ensureMxc, installedMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
+import { ensureMxc, installedMxc, MXC_RELEASE, probeMxc, systemLxcExec } from "./windows-mxc";
 import { createMxcSandbox, mxcLinuxSupport } from "./mxc-sandbox";
 import { mxcTools, notPrepared } from "./mxc-tools";
 import { createWindowsSandbox } from "./windows-sandbox";
@@ -304,7 +304,8 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 		});
 	let arch = host.arch;
 	if (arch !== "x64" && arch !== "arm64") throw unsupported(`This machine is ${arch}.`);
-	let lxcExec = options.prepared
+	// The image's own, root's, where it installed one; else chopin's, in its state directory.
+	let lxcExec = systemLxcExec(arch) ?? (options.prepared
 		? installedMxc(options.directory, arch, "lxc-exec")
 		: await ensureMxc(options.directory, arch, download, unpack, {
 			program: "lxc-exec",
@@ -314,7 +315,7 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 						`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a sandbox of its own (about 40 MB, once).`,
 					),
 				),
-		});
+		}));
 	if (!lxcExec) throw new Error(notPrepared(`MXC ${MXC_RELEASE.version}`));
 	let support = await mxcLinuxSupport(lxcExec);
 	if (!support.supported) throw unsupported(support.reason, support.fix);
