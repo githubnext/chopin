@@ -1,145 +1,67 @@
 # Chopin session helper
 
-A small Windows service that Chopin's Windows setup installs once, with the owner's consent. On a
-Windows machine, Chopin runs each Planner and build in an isolation session of its own: a fresh
-agent account with its own Windows session and desktop. The helper gives each such session a
-network of its own, which takes administrator rights:
+`chopin-session-helper` is a small Windows service that `chopin windows setup` installs once with administrator approval. On Windows, Chopin runs every Planner and build in its own **Windows isolation session** (a temporary agent account with its own desktop). Everything else Chopin does on Windows runs unelevated as the signed-in owner; this service handles the per-session isolation tasks that require administrator rights:
 
-- an HNS host namespace, whose compartment becomes the session's default, so every process the
-  session starts gets its own `127.0.0.1` and no network adapter;
-- a relay on that `127.0.0.1`, at the port of the owner's allow-list proxy, which carries each
-  connection to the proxy in the host's compartment in a single non-blocking `WSAPoll` loop per
-  launch, with per-relay and global concurrency caps plus connect and idle timeouts, opened with the
-  launch's secret line so the proxy serves it only while the launch is live;
-- a deny ACE for the session's agent account, first in the DACL of each named ALPC port of the
-  services that would otherwise act for it beyond its compartment (the DNS Client, WinHTTP's
-  auto-proxy service, the print spooler) and of each other interactive session's UI (its text
-  input, desktop composition and shell), so it can neither resolve names nor reach the owner's
-  desktop. The ACEs go at detach.
+- **Network compartment:** Creates a Host Networking Service (**HNS**) host namespace and makes its **network compartment** (isolated Windows network stack) the session's default. Every process in the session gets its own `127.0.0.1` and no network adapter.
+- **Authenticated proxy relay:** Listens on the session's `127.0.0.1` at the port of the owner's allow-list proxy and forwards connections to the proxy in the host's compartment. Each launch runs in one non-blocking `WSAPoll` loop with per-relay and global concurrency caps, connect and idle timeouts, and a per-launch secret header so the proxy serves only live launches.
+- **Service and desktop blocks:** Inserts a deny **ACE** (Access Control Entry) at the front of the **DACL** (permission list) for the agent account on named **ALPC** (local Windows IPC) ports of services that could bypass its network compartment—the DNS Client, WinHTTP's auto-proxy service, and the print spooler—and on every other interactive session's UI ports (text input, desktop composition, and shell). The helper removes these deny entries on detach.
+- **Resource job objects:** Creates a `SYSTEM`-owned Windows job object per launch capping memory, CPU share, and process count (default 1,024; `chopin-session-helper launch` joins before starting programs, and a 250 ms sweep catches other processes), and scales active jobs together every second to enforce machine-wide pool limits.
+- **Planner local groups and cleanup:** Manages `chopin-*` SAM local groups (`join` and `drop`) so a Planner's persistent folder stays accessible across launches, and `sweep`s orphaned sessions, networks, jobs, and groups left by dead connectors.
 
-Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
+## Pipe interface and commands
 
-## Who may ask it what
+The helper accepts requests only over one local named pipe: `\\.\pipe\chopin-session-helper`.
 
-- It answers on one named pipe, `\\.\pipe\chopin-session-helper`, owned by SYSTEM (`O:SY`), which
-  only SYSTEM and the owner recorded at install may open, and only from this machine. Who asks is
-  read from the pipe client's own token, never from the request. An agent account is refused even if
-  it could open the pipe. Pipe I/O is overlapped with bounded per-request timeouts and a stop event,
-  so a stalled client cannot wedge the service or delay shutdown.
-- It has six requests: `attach`, `detach`, `join` and `drop` (a Planner's group), `sweep`,
-  `status`. It runs no program and takes no path. Its own state lives under
-  `HKLM\SOFTWARE\Chopin\SessionHelper` (readable only by SYSTEM and Administrators), and it touches
-  only what its requests govern: HNS host namespaces, session compartment mappings, ALPC port DACLs,
-  and the `chopin-*` SAM local groups it creates.
-- `attach` acts only on an agent account Windows itself recorded as made for the owner, for a
-  Chopin app (`RegistrationId` and `SID` under the owner's SID in
-  `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to exactly one
-  session (matched by token SID). It refuses if the account's SID is missing, if a prior record is
-  still deleting, or if any required endpoint deny fails (rolling back everything it did). Its relay
-  leads only to a port where every listener belongs to the owner, checked again for every
-  connection.
-- `detach` and `sweep` act only on the sessions the helper itself recorded for the owner. They
-  never touch another application's network namespaces, and a record is never dropped until both its
-  endpoint deny ACEs and its HNS namespace have been undone cleanly.
-- `install <owner SID>` refuses to install from any executable or ancestor directory writable by
-  non-administrators up to the volume root (it expects an admin-only path such as
-  `C:\Program Files\Chopin`), locks down the service object with a protected DACL granting control
-  and stop rights (including `SERVICE_USER_DEFINED_CONTROL` / control 128) only to SYSTEM and
-  Administrators while keeping read-only status/config queries for unprivileged users, configures
-  SCM restart recovery for both crashes and non-zero exits, and updates and restarts an existing
-  installation. `uninstall` sends the admin-only stop-if-idle service control (control 128) that
-  checks under the helper's state lock for any live session — refusing without stopping if any
-  launch is still signed in, or latching stopping (refusing new attaches and joins until the process
-  exits) and waiting for a clean `SERVICE_STOPPED` exit (with watcher threads joined) if idle — then
-  enables `SeDebugPrivilege`, undoes every remaining recorded session, endpoint deny ACE, and HNS
-  namespace with a bounded deletion timeout, deletes all recorded `chopin-*` local groups, and
-  deletes the service and registry state only once every undo succeeds (restarting the service for
-  retry if any undo times out).
+- **Access control:** The pipe is owned by `SYSTEM` (`O:SY`) and allows only `SYSTEM` and the single owner recorded at install, from the local machine only. The helper checks the caller's identity from the pipe client's token, never from request fields, and refuses any agent account even if it could open the pipe.
+- **Bounded I/O:** Pipe I/O uses overlapped operations with per-request timeouts and a stop event so a stalled client cannot block the service or delay shutdown.
+- **Limited scope:** The helper supports six requests: `attach`, `detach`, `join` and `drop` (for a Planner's local group), `sweep`, and `status`. It runs no child programs and accepts no file paths. It stores state under `HKLM\SOFTWARE\Chopin\SessionHelper` (readable only by `SYSTEM` and Administrators) and touches only HNS host namespaces, session compartment mappings, ALPC port DACLs, and the `chopin-*` local groups it creates.
 
-## Threats it is built against
+### Request rules
 
-- **An agent in a session** can't reach the pipe (its DACL), the host's compartment (it has no
-  route there), or the proxy except through the relay, which adds the launch's secret itself. Nor
-  can it stop or send user-defined controls to the service (the service object's protected DACL
-  grants control rights only to SYSTEM and Administrators, protecting service availability against
-  unprivileged DoS). Opening many idle connections hits the relay's per-launch and process-wide
-  connection caps and idle timeout without spawning per-connection threads or exhausting handles.
-- **Another local user** can't open the pipe, can't hijack the binary (the install path must be
-  admin-only), and can't get a relay pointed at a port they took over (even via `SO_REUSEADDR`),
-  since every listener on the proxy port is verified to belong to the owner on each connection. Nor
-  can they serve the pipe in the helper's place: the helper reports `SERVICE_RUNNING` only after
-  making its first instance exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`), and always makes the next
-  instance before it lets one go, so the name never lapses while it runs. While it isn't running,
-  the connector checks a pipe's server (LocalSystem, running the installed helper) before it sends
-  anything.
-- **A member Windows wouldn't take out of a Planner's group** stays recorded as leaving. The
-  helper tries again at every detach, start and sweep, and `status` lists it until it's out.
-- **A deleted account's name given to a new account**, as Windows may: members and detaches match by
-  SID, so the new account joins as itself, detaching an older record never strips the new account,
-  and the old one is taken out at that join or at the next sweep.
-- **A launch that outlives its connector** keeps a relay only until the helper's sweep. Even with
-  one, a later connector's proxy never issued its secret, so it refuses the connection.
-- **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On
-  start it relays again only for sessions that finished attaching and are still live, detaches the
-  rest (including mid-attach or mid-detach records), and makes the endpoints deny the running ones
-  again. Because detach persists its deleting state before resetting a session's compartment, a
-  crash can never leave an unmapped session treated as live.
-- **A service that starts or restarts** makes its ports anew, without the ACEs. The helper watches
-  the DNS Client (1 ms timer on restart, keeping the old process handle open to prevent PID reuse,
-  and falling back to SCM notifications if a restart lasts over a minute), WinHTTP's demand-start
-  auto-proxy service, and the print spooler via SCM status notifications. When any of them starts or
-  restarts (including a demand-start of `WinHttpAutoProxySvc`), the helper denies its ports again
-  under the same state lock as attach and detach, inspects each live launch's processes for an ALPC
-  port connected to the new service process, and notes any launch with one as ended (without ever
-  resurrecting a detached record); `status` lists it with why, and the connector ends it. Every
-  endpoint is checked again each second, and a process that starts in an interactive session within
-  a quarter second, for the UI ports a session makes as it goes.
+- **`attach`:** Acts only on an agent account that Windows recorded for the installed owner under a Chopin app (`RegistrationId` and `SID` in `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to exactly one session matching the token **SID** (Security Identifier). It refuses if the account's SID is missing, if a prior record is still deleting, or if any required endpoint block fails (rolling back all partial steps). The relay forwards only to a port where every listener belongs to the owner, rechecked on every connection.
+- **`detach` and `sweep`:** Act only on sessions the helper itself recorded for the owner, never touching another application's network namespaces. A record is kept until both its endpoint deny entries and its HNS namespace are cleanly removed.
+
+### Install and uninstall
+
+- **`install <owner SID>`:**
+  - Refuses to install if the binary or any ancestor directory up to the volume root is writable by non-administrators (expects an admin-only path such as `C:\Program Files\Chopin`).
+  - Protects the service object with a DACL granting control and stop rights (including user-defined control `128`) only to `SYSTEM` and Administrators, while allowing unprivileged users to read status and config.
+  - Configures Service Control Manager (**SCM**) restart recovery for crashes and non-zero exits, and updates and restarts any existing install.
+- **`uninstall`:**
+  - Sends admin-only control `128` (stop-if-idle). Under the helper's state lock, if any launch session is still signed in, the service refuses without stopping. If idle, it blocks new `attach` and `join` requests, joins watcher threads, and exits cleanly (`SERVICE_STOPPED`).
+  - Enables `SeDebugPrivilege`, undoes all remaining recorded sessions, endpoint deny entries, and HNS namespaces within a bounded timeout, deletes all recorded `chopin-*` local groups, and deletes the service and registry state only after every cleanup succeeds. If any cleanup times out, it restarts the service so a retry can finish it.
+
+## Threats it defends against
+
+- **An agent inside a session** cannot open the pipe (blocked by its DACL), reach the host network compartment (no route), bypass the relay (which adds the launch secret itself), or stop/control the service (protected service DACL). Opening many idle connections hits per-launch and global caps and idle timeouts without spawning per-connection threads or exhausting handles.
+- **Another local user** cannot open the pipe, replace the binary (admin-only install path), or hijack the proxy port (even with `SO_REUSEADDR`), because every listener on the proxy port is verified to belong to the owner on each connection. They also cannot squat on the pipe name: the helper reports `SERVICE_RUNNING` only after creating the first pipe instance exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and always creates the next instance before closing an old one. While the service is stopped, the connector verifies that any pipe server runs as `LocalSystem` from the installed helper binary before sending anything.
+- **Stuck group removals:** If Windows refuses to remove a member from a Planner's local group, the helper keeps that member marked as leaving, retries on every `detach`, startup, and `sweep`, and reports it in `status` until removed.
+- **Reused account names:** Windows may assign a deleted account's name to a new account. The helper matches group members and detaches by SID, so a new account joins as itself, detaching an older record never removes the new account, and the stale SID is cleaned up on the next join or sweep.
+- **Orphaned launches after connector exit:** A launch that outlives its connector keeps a relay only until `sweep`, and a later connector's proxy rejects its secret anyway.
+- **Helper crashes:** If the helper crashes, running sessions keep their isolated compartment without a relay (blocking all egress). On restart, the helper restores relays only for sessions that finished attaching and are still live, detaches any incomplete or mid-detach records, and reapplies endpoint deny entries. Because `detach` persists its deleting state before resetting a session's compartment, a crash never leaves an unmapped session treated as live.
+- **Restarting Windows services:** A service that starts or restarts recreates its ALPC ports without deny entries. The helper watches the DNS Client (1 ms timer on restart, keeping the old process handle open to prevent PID reuse, falling back to SCM notifications if a restart takes over a minute), WinHTTP's demand-start auto-proxy service (`WinHttpAutoProxySvc`), and the print spooler via SCM notifications. When any starts or restarts, the helper reapplies its deny entries under the state lock, checks every live launch's processes for an ALPC port connected to the new service process, and marks any affected launch as ended (without resurrecting detached records); `status` reports the reason and the connector terminates the launch. All endpoints are rechecked every second, and new interactive-session processes are checked within 250 ms for newly created UI ports.
 
 ## The checkout projection
 
-The crate also builds `chopin-checkout-projection`, which is not a service and never runs as
-SYSTEM. The connector starts one, as the person, for each launch that reads the person's checkout
-(a Planner's, for example). It projects the checkout into a pre-created folder in the launch's
-sealed space with Windows' Projected File System, the counterpart of the read-only share a Linux
-launch reads the checkout through:
+This crate also builds `chopin-checkout-projection`, a non-service helper that never runs as `SYSTEM`. The connector starts one instance as the signed-in user for each launch that needs read-only access to the user's checkout (such as a Planner). Using Windows's **Projected File System** (`Client-ProjFS`, enabled by `chopin windows setup`), it projects the checkout into a pre-created folder inside the launch's sealed directory, matching Linux's read-only checkout share:
 
-- the launch reads the checkout live: an edit, a new file, a deletion, a file replaced by a rename
-  over it (an editor's atomic save), a file replaced by a directory or a directory by a file, or a
-  folder renamed or removed shows on its next read, even an edit that keeps a file's size and last
-  write time; an edit blocked by an open handle (`ERROR_SHARING_VIOLATION`) is queued and retried
-  until it succeeds;
-- the launch can't write there: the caller seals the folder read-only for the agent, the provider
-  refuses to create a missing root folder, and its ProjFS notification callback vetoes in-place
-  edits, deletes, renames, and hardlinks;
-- the checkout's own access never changes;
-- it shows only what resolves inside the checkout: a link that leads elsewhere isn't shown, and
-  every answer comes from the file it opened and checked, so a link changed meanwhile can't lead it
-  out;
-- a link inside the checkout shows what it leads to, follows that file's changes, and its alias is
-  pruned when removed or retargeted;
-- large files stream in bounded 1 MiB sector-aligned chunks, and read errors fail cleanly instead of
-  writing truncated data;
-- when Windows drops change notifications (`ERROR_NOTIFY_ENUM_DIR` or zero-byte overflow), the
-  watcher stays alive and checks everything projected so far again;
-- it announces readiness only after the directory watcher is armed, drains stdin in a fixed buffer,
-  and joins the watcher cleanly before stopping virtualization when stdin closes.
+- **Live updates:** Edits, new or deleted files, atomic rename-over saves, file-to-directory or directory-to-file replacements, and folder renames or removals appear on the launch's next read—even when size and last-write time stay unchanged. Updates blocked by an open handle (`ERROR_SHARING_VIOLATION`) queue and retry until they succeed.
+- **Strictly read-only:** The connector seals the root folder read-only for the agent, the provider refuses to create a missing root folder, and its ProjFS notification callback vetoes in-place edits, deletes, renames, and hardlinks. Permissions on the real checkout never change.
+- **Safe symlink resolution:** Symlinks pointing outside the checkout are hidden. Every read answers from the exact file handle opened and checked, preventing symlink-swap escapes. Symlinks pointing inside the checkout follow their target's changes and prune their alias if removed or retargeted.
+- **Streaming and resilience:** Large files stream in 1 MiB sector-aligned chunks, and read errors fail cleanly rather than returning truncated data. If Windows drops change notifications (`ERROR_NOTIFY_ENUM_DIR` or zero-byte overflow), the watcher stays running and rechecks every projected path.
+- **Clean lifecycle:** Signals readiness only after the directory watcher is armed, drains `stdin` in a fixed buffer, and joins the watcher cleanly before stopping virtualization when `stdin` closes.
 
-It needs the Projected File System feature (`Client-ProjFS`), which Chopin's Windows setup turns
-on.
-
-## Building
+## Building and testing
 
 ```powershell
 cargo test
 cargo build --release
 ```
 
-The projection's tests (`tests/projection.rs`) project folders on the machine they run on, so they
-need the Projected File System feature on there too:
-`Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart`, as an
-administrator.
+The projection tests (`tests/projection.rs`) project real folders, so enable `Client-ProjFS` as an administrator before running them:
 
-CI builds and tests it on Windows with the pinned toolchain, and checks its dependencies with
-`cargo deny`. Both programs link the C runtime in statically for both x64 and ARM64
-(`.cargo/config.toml`), so they run on a Windows with no Visual C++ runtime installed, as a fresh
-Windows 11 has none.
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
+```
+
+CI builds and tests this crate on Windows with the pinned Rust toolchain and checks dependencies with `cargo deny`. Both binaries statically link the C runtime for x64 and ARM64 (`.cargo/config.toml`), so they run on fresh Windows 11 installations without the Visual C++ Redistributable.

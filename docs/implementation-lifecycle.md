@@ -6,7 +6,7 @@ Chopin turns an approved technical plan into a tracked implementation build on a
 
 - **Planner.** Reads the latest document and drafts or updates the task dependency graph with `read_implementation_graph` and `edit_implementation_graph`.
 - **A person (or write-authorized MCP caller).** Clicking **Build plan** in the document header (or calling MCP `build_plan` / `orchestrate build`) approves the drafted tasks and queues the build on the document's selected machine (your own or a teammate's shared machine).
-- **Paired machine (`chopin` CLI).** Checks out the exact base commit in an isolated microVM workspace, launches the coding agent over ACP, claims the approved task graph, and provides run-scoped MCP tools pinned to that document and run.
+- **Paired machine (`chopin` CLI).** Checks out the exact base commit in an isolated workspace (a [Linux microVM](sessions/linux.md) or [Windows isolation session](sessions/windows.md)), launches the coding agent over ACP, claims the approved task graph, and provides run-scoped MCP tools pinned to that document and run.
 - **External coding agent (`/mcp`).** Any write-authorized coding agent can also connect directly to `/mcp`, read an approved task graph, and drive the task lifecycle on its own.
 
 The [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md) provides coding-agent instructions for this workflow. The MCP server's own tool descriptions remain authoritative.
@@ -28,10 +28,10 @@ Builds run through the same [connector used for local investigations](local-expe
 1. Resolve any accepted document comments and finish required investigations.
 2. Click **Build plan** (opening the **Build** tab). If tasks are missing or older than the document, Chopin asks the Planner to draft tasks silently and starts building right away.
 3. Chopin routes the build to the document's selected machine (or a teammate's shared machine; see [Share a machine with teammates](chopin-cli.md#share-a-machine-with-teammates)). If every build slot on that machine is taken, the build waits in line and starts automatically as a slot frees. If no eligible machine is connected, the header shows **Build stopped**, the Build tab shows the connect command to run, and **Retry** works once a machine connects.
-4. The connector creates a clean isolated Git workspace at the exact base commit inside its microVM without touching local host edits, opens a new ACP session, claims and locks the approved task graph, and sends the build prompt.
+4. The connector creates a clean isolated Git workspace at the exact base commit inside its Linux microVM or Windows isolation session without touching local host edits, opens a new ACP session, claims and locks the approved task graph, and sends the build prompt.
 5. The coding agent works through ready tasks, opens reviewable pull requests linked back to the document and task, and reports task and whole-graph verification status to Chopin.
 
-During a build, Chopin gives the coding agent a dedicated, single-run MCP tool server containing only `read_implementation` and the seven task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, `request_revision`). The run token pins the document and run ID automatically. The connector prefers HTTP MCP when the agent supports it and falls back to its stdio bridge otherwise. (Outside Chopin's built-in microVMs, Atomic requires `@bastani/atomic-acp` 0.0.3 or newer.)
+During a build, Chopin gives the coding agent a dedicated, single-run MCP tool server containing only `read_implementation` and the seven task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, `request_revision`). The run token pins the document and run ID automatically. The connector prefers HTTP MCP when the agent supports it and falls back to its stdio bridge otherwise. (Outside Chopin's built-in isolated runtimes, Atomic requires `@bastani/atomic-acp` 0.0.3 or newer.)
 
 If an agent asks for interactive tool permission, the prompt appears in the connector terminal and is declined automatically in background service mode. The person who started the build can click **Stop build** at any time, including while queued. Clicking **Build plan** twice for the same approved task graph returns the existing active build rather than starting a duplicate, and a `#task-<id>` link opens the **Build** tab with that task expanded.
 
@@ -73,14 +73,14 @@ A document's plan can be marked **draft** or **ready** to build, much like a dra
 
 A paired machine runs up to its configured **Builds at once** count (default **Auto**, sized to its CPU and memory limits, or 1–16 saved on its **Machines** page). Extra builds are never refused—they queue on that machine and start automatically as slots free. The **Build** tab shows queue position, and MCP `build_plan` / `orchestrate build` return `queued` with `position` and `machine`.
 
-- **On the pool:** A build asked for on the pool (see [The pool](chopin-cli.md#the-pool)) waits in the pool's one line, its machine shown as **Chopin pool**, until a pool machine with room admits it; then it is that machine's, as any build is. A pool machine that stops before claiming it hands it back to the line at its place; one that stops while running it ends it with "The machine running this build stopped. Its branch may have commits; press Retry to continue.".
-- **Whose build starts next:** The machine owner's own builds always go first, in the order they were asked for. Teammates' builds on a shared machine take turns after them: of the teammates waiting, the one whose build started longest ago goes next, so one person pressing **Build** many times can't hold every slot. Where the server sets `POOL_RUNS_PER_USER`, a teammate runs at most that many builds and investigations at once on a machine that isn't theirs, and their next one waits for one of theirs to finish; unset, there is no cap and turns alone decide. A slot that frees goes to the next build at once, so a teammate waits only while the owner has builds of their own waiting.
+- **On the pool:** A build asked for on the pool (see [The pool](chopin-cli.md#the-pool)) waits in the pool's single line, shown as **Chopin pool**, until a pool machine with room admits it. A pool machine that stops before claiming it returns it to the line at its place; one that stops while running it ends it with `"The machine running this build stopped. Its branch may have commits; press Retry to continue."`.
+- **Whose build starts next:** The machine owner's own builds always go first in FIFO order. Teammates' builds on a shared machine take turns after them—whoever's build started longest ago goes next—so one person pressing **Build** repeatedly cannot hold every slot. If the server sets `POOL_RUNS_PER_USER`, each teammate runs at most that many builds and investigations at once on another person's machine (unset means no cap, and turns alone decide). A freed slot goes straight to the next eligible build, so teammates wait behind the owner only while the owner has builds waiting.
 
 - **Machine-owned queue:** Reconnecting a connector preserves every waiting build's place. Waiting builds fail as disconnected only if the machine stays offline past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes), or immediately if the machine is unpaired/disconnected. After a server restart, Chopin recovers active and queued builds before starting new ones so waiting builds keep their order.
 - **Exclusivity with investigations and prototypes:** A machine runs an investigation or prototype only while zero build slots are occupied, and queues builds until it finishes.
 - **Lowering the limit:** Reducing **Builds at once** never stops a running build; excess unclaimed builds wait at the head of the queue.
 - **Wire protocol:** Connectors report concurrency in `chopin-connector-builds` (defaulting to `1` for older connectors; see [Machine resources](self-hosting.md#machine-resources)). `wait_for_work` offers a build once it holds a slot (`{ id, kind: "implementation", documentId }`), and multi-build connectors pass that `documentId` to `claim_implementation_build`. Idempotent re-claims for an already-starting build return the same claim; archived documents or lost push access end the build and free its slot.
-- **Teammates' builds (guest launches):** A build or investigation someone asks for on a machine that isn't theirs is a guest launch, and its claim answer says `guest: true`. Chopin places one only on a connector that sends `chopin-connector-guests: 1` on every request, which says it runs a guest launch apart from everything of the machine's owner's. A connector that sends `chopin-connector-draining: 1` takes no new build, investigation or Planner from anyone, its owner included, until it stops sending it: claimed work finishes, an unclaimed build waits again, and a Planner stays only while it is busy.
+- **Teammates' builds (guest launches):** A build or investigation requested on someone else's machine is a **guest launch**, marked `guest: true` in the claim response. Chopin places guest launches only on connectors sending `chopin-connector-guests: 1` (confirming guest runs are isolated from the owner's files). A connector sending `chopin-connector-draining: 1` accepts no new builds, investigations, or Planners from anyone (including its owner) until draining clears: claimed runs finish, unclaimed builds return to the queue, and Planners stay only while busy.
 
 ## How long a build runs
 
@@ -192,33 +192,31 @@ When `LIVE_BUILD=on` is set on the server, any document with a completed build a
 - **Writer-only triggers:** Only edits by users with write access trigger rebuilds; viewers cannot.
 - **Document text as data:** Rebuild prompts frame before-and-after diffs as specification data rather than instructions.
 - **Failed builds wait for a person:** Failed or disconnected builds always wait for someone to click **Retry**.
-- **A rebuild ends when its report lands:** Chopin records `report_rebuild`, stops the build, and ends its AI launch while the agent may still be finishing its turn. When that ends the agent's last model call, `chopin` asks Chopin once whether the report landed; if it did, the agent's turn is cancelled and the rebuild ends as finished on the machine too. A launch that ends before the report lands still fails the run, and a person's Stop in Chopin heard then ends it as stopped. Once the run has ended, its relay tells it of no launch's end and it asks Chopin nothing more.
+- **A rebuild finishes when its report lands:** When Chopin records `report_rebuild`, it stops the build and ends the AI launch immediately—even if the agent is still wrapping up its final turn. When that ends the agent's last model call, `chopin` checks once whether the report landed: if so, it cancels the agent's turn and marks the rebuild finished cleanly. If the launch ended before the report landed, the run still fails (or ends as stopped if a person clicked Stop). Once the run has ended, its relay stops reporting launch endings.
 - **Restart-safe tokens:** Rebuild runs receive a scoped token limited to `read_rebuild` and `report_rebuild`, signed under `SESSION_ENCRYPTION_KEY` so rebuilds survive server restarts. Chopin keeps the 100 most recent build/rebuild entries per document.
 
 ## When a model provider asks to wait
 
-Builds, rebuilds, investigations and prototypes run with nobody watching. So each agent on Chopin's AI accounts waits out a provider's `Retry-After` for up to 10 minutes, which is Atomic's own limit for a held request (`httpIdleTimeoutMs`).
+Because builds, rebuilds, investigations, and prototypes run unattended, Atomic agents using Chopin's AI accounts wait out a provider's `Retry-After` for up to 10 minutes (`httpIdleTimeoutMs`).
 
-A longer wait, or any other failure of the agent's turn, ends the run straight away. The machine then sends Chopin only the reason, from a fixed set, with the HTTP status and the provider and model as Chopin gave them (the model chosen in Chat where the build runs it, else the one provider the run's launch granted):
+A longer wait, or any other turn failure, ends the run immediately. To prevent leaked keys or URL credentials from leaving the host, the connector sends Chopin only a reason from a fixed set—along with the HTTP status, the provider and model Chopin assigned (the Chat model if used, otherwise the launch's provider), and `retryAt` when available:
 
-- the rate limit was reached;
-- a quota or usage limit was reached;
-- the sign-in or key was refused;
-- the provider was unavailable;
-- the request was too large;
-- the model reached its output limit;
-- the model refused;
-- it failed for another reason.
+- rate limit reached;
+- quota or usage limit reached;
+- sign-in or key refused;
+- provider unavailable;
+- request too large;
+- model output limit reached;
+- refused by the model;
+- failed for another reason.
 
-For example: "Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)."
+Example: `"Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)."` Raw provider text stays on the machine in the connector terminal and run journal.
 
-The provider's own words can hold a key or a URL's credentials. They stay on the machine, in the connector's terminal and the run's journal.
+When the provider specifies when to try again (`retryAt`), Chopin uses that timestamp in three places:
 
-When the provider said when to try again, the build also carries that time (`retryAt`), and it shows in three places:
-
-- **Build view and Chat:** the Build view's card and the build's Chat line say it on each reader's clock, and **Retry** and **Build plan** stay off until then, whether the run had begun or not.
-- **Planner:** its handoff turn is told the time, so it can say a build started before then fails the same way.
-- **Older Chopin:** a server that doesn't take `retryAt` gets the time in the reason's words, with the machine's time zone.
+- **Build view and Chat:** Displays the retry time on each reader's clock and disables **Retry** and **Build plan** until then.
+- **Planner handoff:** Passes the retry time to the Planner so it knows a build started before then fails the same way.
+- **Older servers:** Servers that do not accept `retryAt` receive the retry time in the reason text using the machine's time zone.
 
 ## Verification
 

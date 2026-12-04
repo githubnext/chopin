@@ -76,7 +76,7 @@ Example request:
 
 The instruction must be non-empty text up to 64 KiB (UTF-8), preserved verbatim.
 
-`checkout` applies only when the server runs `HARNESS=atomic` (where the Planner runs directly on the server host with shell and file access). Chopin verifies that the folder's Git `origin` matches the document's repository and remembers it until the server restarts. Other harnesses ignore `checkout`.
+`checkout` applies only under `HARNESS=atomic` (where the Planner runs directly on the server host without an OS sandbox). Chopin verifies that the folder's Git `origin` matches the document's repository and remembers it until the server restarts. Other harnesses ignore `checkout`.
 
 ### Retrying safely
 
@@ -238,12 +238,12 @@ Arguments:
 Success responses:
 
 - `{ "status": "started", "build": { ... } }`: a new build holds a slot on its machine; the machine's connector claims it next.
-- `{ "status": "queued", "build": { ... }, "position": 2, "machine": "Laptop" }`: a new build waits in line for a slot on that machine, which runs as many builds at once as its owner set under **Builds at once**; it starts by itself as one finishes (`position` 1 is next).
-- `{ "status": "already-building", "build": { ... } }`: matching active build already running for this caller and revision, with `position` and `machine` while it still waits for a slot.
-- `{ "status": "drafting", "planRevision": 4 }`: Planner started drafting tasks and will queue the build automatically once saved.
+- `{ "status": "queued", "build": { ... }, "position": 2, "machine": "Laptop" }`: the build waits in line for a free slot under that machine's **Builds at once** limit (owner's first, then teammates in turn) and starts automatically (`position: 1` is next).
+- `{ "status": "already-building", "build": { ... } }`: an active build already exists for this caller and revision (includes `position` and `machine` if still queued).
+- `{ "status": "drafting", "planRevision": 4 }`: the Planner started drafting tasks and will queue the build automatically once saved.
 - `{ "status": "rebuilding", "build": { ... } }`: queued an incremental rebuild.
 
-A plan marked a draft, or changed since it was marked ready, is refused `not-ready` with its reason in `blockers`; a plan never marked builds as before.
+Plans marked draft, or edited after being marked ready, return `not-ready` with reasons in `blockers`. Unmarked plans build normally.
 
 Refusal codes (`isError: true`): `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `machine-offline`, `machine-unavailable`, `machine-choice-unavailable`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
 
@@ -273,19 +273,6 @@ Arguments:
 
 A launch token's mark is recorded as the Planner's; a member's own token records the member and posts their mark in Chat.
 
-## Saying what a document needs with `set_document_needs`
-
-`set_document_needs` sets the capability labels a machine must have to run a document's work for someone on a teammate's shared machine or on the pool (see [The pool](chopin-cli.md#the-pool)). It requires push or admin access to the repository; a Planner's launch token may set them only for its own document.
-
-```json
-{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
-```
-
-- `id` (required): document UUID or canonical URL.
-- `needs` (required): up to 16 labels, each like `os:windows` or `tool:verus`. The list replaces what the document needed; an empty one needs nothing. A pool launch needs the pool's default `os:` label unless this names one.
-
-Success returns `{ "needs": [...] }`, the labels as saved, each once. Refusal codes (`isError: true`): `invalid-needs` (with a `message`), `document-archived`, `repository-forbidden`, `document-unavailable`.
-
 Success returns `{ "recorded": true, "changed": true, "planState": { "state", "reason", "revision", "by", "at", "seq" } }` (`changed: false` for a replayed key). `read_document` returns the current mark as `planState` (with `changedSince` once edited after `ready`) and a `plan:` line in its text header.
 
 Common refusal codes (`isError: true`):
@@ -295,6 +282,19 @@ Common refusal codes (`isError: true`):
 - `building`: converting to `draft` while a build is queued, starting, or running (`ready` is never blocked).
 - `stale-revision` / `revision-conflict`: revision is older than current or not yet reached.
 - `revision-required`, `based-on-required`, `idempotency-key-required`, `document-archived`, `document-unavailable`, `repository-forbidden`.
+
+## Saying what a document needs with `set_document_needs`
+
+`set_document_needs` sets the capability labels a machine must have to run a document's work on a teammate's shared machine or on the pool (see [The pool](chopin-cli.md#the-pool)). It requires push or admin access to the repository; a Planner's launch token may set them only for its own document.
+
+```json
+{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
+```
+
+- `id` (required): document UUID or canonical URL.
+- `needs` (required): up to 16 labels, such as `os:windows` or `tool:verus`. Replaces previous needs; an empty list clears them. A pool launch adds the pool's default `os:` label unless `needs` names one.
+
+Success returns `{ "needs": [...] }`, deduplicated as saved. Refusal codes (`isError: true`): `invalid-needs` (with `message`), `document-archived`, `repository-forbidden`, `document-unavailable`.
 
 ## Orchestrating created documents with `orchestrate`
 

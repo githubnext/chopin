@@ -289,14 +289,17 @@ Add an optional `publish({ job, artifact, commit })` hook only when saving the f
 
 ## Credentials and ownership
 
-- **`credential: "active-planner"`:** reuses the document's existing Planner owner and Copilot entitlement via `ActiveOwnerBindings` without claiming ownership itself. If no valid owner is active, the job pauses as `owner-unavailable`. Before running, Chopin verifies session, credential revision, ownership generation, admission, repository ID, GitHub App installation, write role, and expiry. Stored claim bindings contain only IDs and revisions, never raw tokens. Under `HARNESS=remote`, whose model work runs in the attached client, the credential also names `payer`, whoever caused the work (`jobPayer` in `apps/server/src/jobs/worker-payer.ts`), and the worker's session runs on that person's AI accounts; under `HARNESS=copilot-sdk` it runs on their own GitHub sign-in's Copilot, and waits while they aren't signed in; where the client runs each person's work on their own accounts, a job nobody can be named for waits as `owner-unavailable` (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)).
-- **`credential: "none"`:** skips owner checks. Note that setting `AGENT=off` still disables the entire job runner.
+- **`credential: "active-planner"`:** Reuses the document's existing Planner owner via `ActiveOwnerBindings` without claiming ownership itself (pausing as `owner-unavailable` if no valid owner is active). Before running, Chopin verifies session, credential revision, ownership generation, admission, repository ID, GitHub App installation, write role, and expiry. Stored claim bindings hold only IDs and revisions, never raw tokens.
+  - Under `HARNESS=remote`, the credential also names `payer` (`jobPayer` in `apps/server/src/jobs/worker-payer.ts`), so the worker runs on that person's AI accounts.
+  - Under `HARNESS=copilot-sdk`, the worker runs on the payer's own GitHub sign-in Copilot and waits while they are signed out.
+  - Where per-person accounts apply, a job with no attributable person waits as `owner-unavailable` (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)).
+- **`credential: "none"`:** Skips owner checks (`AGENT=off` still disables the entire job runner).
 
 ## Model-backed workers
 
 Background workers never share the Planner's conversation session. Each stage runs its own named `HarnessAgent` with a fresh disposable session and fixed structured output schema: four agents for research (public evidence, private document analysis, private report synthesis, and private answer synthesis), `summaryAgent` for document descriptions, and `researchBriefAgent` for Chat research offers.
 
-Where work runs on its payer's own AI accounts, a worker names its model from their accounts' models (`workerCredential`, `runModel`): the operator's `MODEL` or `HISTORY_MODEL` where those offer it, else their default, else their first. Where their models can't be listed, the job fails with `models-unread` before any session opens and is tried again. The machine's own person's worker names none instead, so their machine runs its default, and under `HARNESS=copilot-sdk` the configured model goes as it is, so their own Copilot decides, as for a Chat turn. The artifact records the model that ran.
+When a worker runs on its payer's AI accounts (`workerCredential`, `runModel`), it selects `MODEL` or `HISTORY_MODEL` if those accounts offer it, otherwise their default or first model. If their models cannot be read, the job fails with `models-unread` before opening a session and retries later. The machine owner's worker omits `model` so the machine runs its default, and under `HARNESS=copilot-sdk` the configured model passes through so Copilot decides. The completed artifact records which model ran.
 
 ### Private worker
 

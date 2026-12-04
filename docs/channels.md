@@ -55,7 +55,7 @@ The Projects sidebar stays up to date over a dedicated WebSocket (`/ws/sidebar`)
 - Up to 200 visible projects receive real-time updates when documents are created, renamed, archived, restored, deleted, or gain/settle Decisions. Projects beyond that limit refresh automatically over HTTP every minute and when you return to the tab.
 - The server verifies GitHub read access before subscribing a repository and rechecks access every minute, automatically unsubscribing any repository if access is revoked and telling the socket which ones (`sidebar:unwatched`).
 - Catalogue change notices do not include titles over the socket; the browser refetches the repository list through normal access checks after a short quiet pause.
-- After every commit that changes a document's open decision cards (one asked, answered, discarded, closed or reopened, or retitled, or an unsaved answer started or cleared on one), watching sockets get `sidebar:cards` with the document and its storage revision, even when its unanswered count is unchanged; an edit within an unsaved answer sends none. The frame carries no card; the Decisions inbox reads that document's cards again over HTTP, checking only that document's repository against GitHub. It is sent in the same per-repository order as the count frames.
+- After any commit that changes a document's open decision cards (asked, answered, discarded, closed, reopened, retitled, or an unsaved draft started or cleared), watching sockets receive `sidebar:cards` with the document ID and storage revision, in the same per-repository order as count frames—even if the unanswered count did not change. Keystrokes inside an existing unsaved draft do not send it. The frame carries no card data; the Decisions inbox refetches that document's cards over HTTP after rechecking GitHub access.
 
 ### Decisions inbox
 
@@ -147,7 +147,12 @@ When you open a document, the browser first verifies permissions over HTTP and t
 4. While the tab stays open, the server periodically rechecks your login, allowlist status, App installation, repository role, and archive state. Losing write access or archiving switches the tab to read-only; losing read access disconnects it.
 5. When the last participant leaves a document, the server checkpoints the latest state and closes the in-memory room.
 
-When a page loads directly at a document's URL, it starts this connection as soon as its code runs, alongside the session and sidebar requests, rather than after the page has rendered (`apps/web/src/early-room.ts`). It reads the document's record, opens the WebSocket, and, once the session says who is signed in, asks for the document: for one this browser kept a copy of, only what that copy lacks ([Documents kept in the browser](storage.md#documents-kept-in-the-browser)). The document view takes over that connection when it appears and receives everything that arrived on it, in order. If the read fails, the connection is refused or lost first, you navigate elsewhere, or no view takes it within 30 seconds, the early connection is silently closed and the view connects as usual. Child document URLs and documents opened from inside the app connect as usual.
+When a page loads directly at a document's URL, it starts this connection immediately as JavaScript boots—in parallel with the session and sidebar requests—before the page renders (`apps/web/src/early-room.ts`):
+
+- It fetches the document record, opens `/ws`, and, once the session identifies the signed-in user, requests the document (sending only the cached epoch and state vector if this browser has a copy; see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)).
+- When the document view mounts, it adopts that connection and receives every buffered frame in order.
+- If the lookup fails, the socket drops or is refused, you navigate away, or no view adopts it within 30 seconds, the early connection closes quietly and the view connects normally.
+- Child document URLs and in-app navigations connect through the normal path.
 
 ## What Chopin persists per document
 
