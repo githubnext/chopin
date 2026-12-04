@@ -157,6 +157,8 @@ async function connect(
 			...process.env,
 			CHOPIN_URL: url,
 			CHOPIN_CONNECTOR_STATE_DIR: directory,
+			// What the connector says of running others' work apart, as it says it outside tests.
+			CHOPIN_TEST_GUESTS: "1",
 			...extra,
 			PATH: [extra.PATH ?? process.env.PATH, programs].join(delimiter),
 		},
