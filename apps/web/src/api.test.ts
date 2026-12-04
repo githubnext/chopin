@@ -89,3 +89,45 @@ describe("document lifecycle API", () => {
 		}]);
 	});
 });
+
+describe("an answer", () => {
+	let answering = (body: () => Response) => {
+		globalThis.fetch = Object.assign(async () => body(), {
+			preconnect: originalFetch.preconnect,
+		}) as typeof fetch;
+	};
+	// What a browser's body read gives when the request is aborted, or the connection drops, after
+	// the headers came and before the body did.
+	let cut = (error: Error) => () =>
+		new Response(
+			new ReadableStream({
+				start(stream) {
+					stream.enqueue(new TextEncoder().encode('{"people":['));
+					stream.error(error);
+				},
+			}),
+			{ headers: { "content-type": "application/json" } },
+		);
+
+	it("whose body was cut off fails with what cut it, never reads as nothing", async () => {
+		for (
+			let error of [
+				new DOMException("The operation was aborted.", "AbortError"),
+				new TypeError("network error"),
+			]
+		) {
+			answering(cut(error));
+			let read = Api.response<{ people: unknown[] }>("/api/channels/one/people");
+			await expect(read).rejects.toBe(error);
+		}
+	});
+
+	it("with no body, as a 204 has, is nothing, and one that isn't JSON fails with its status", async () => {
+		answering(() => new Response(null, { status: 204 }));
+		expect(await Api.response("/api/channels/one")).toBeUndefined();
+		answering(() => new Response("<html>", { status: 502 }));
+		let failed = Api.response("/api/channels/one/people");
+		await expect(failed).rejects.toBeInstanceOf(Api.ApiError);
+		await expect(failed).rejects.toMatchObject({ status: 502, message: "request failed (502)" });
+	});
+});
