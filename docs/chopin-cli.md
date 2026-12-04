@@ -165,12 +165,12 @@ The **Machines** page offers two built-in agents. **Connect with** shows the `--
 | Agent                                                                                               | In its microVMs                                | Connect with      | Runs                               | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.29`, `@bastani/atomic-acp@0.0.28` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
+| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.30`, `@bastani/atomic-acp@0.0.29` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
 
 You do not need Node.js or these agents installed on the host. `chopin` builds an isolated runtime once with pinned versions:
 
 - **Copilot:** `@github/copilot@1.0.114`.
-- **Atomic:** On Linux, native `atomic@0.10.29` via `https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh` plus `@bastani/atomic-acp@0.0.28`; on Windows, `@bastani/atomic@0.10.29` and `@bastani/atomic-acp@0.0.28` installed with npm into the tools directory. (If you also use Atomic directly on your computer, install it with Atomic's standalone installer and update with `atomic update`.)
+- **Atomic:** On Linux, native `atomic@0.10.30` via `https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh` plus `@bastani/atomic-acp@0.0.29`; on Windows, `@bastani/atomic@0.10.30` and `@bastani/atomic-acp@0.0.29` installed with npm into the tools directory. (If you also use Atomic directly on your computer, install it with Atomic's standalone installer and update with `atomic update`.)
 
 Agents use the AI accounts connected in Chopin, so no host sign-in is needed. Extra arguments after `--` pass through to the agent: `chopin connect --agent atomic -- --model openai/gpt-5.5` runs `atomic-acp -- --model openai/gpt-5.5` as the agent's default model. Builds use the model chosen in the document's Chat wherever the agent offers it ([Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)). Any `--env` value overrides built-in agent defaults.
 
@@ -458,7 +458,7 @@ Remote Planner backends receive per-session AI grants the same way over the [age
 
 When your Chopin server provides a PostgreSQL database for machine agent sessions, pairing and `chopin connect` configure it automatically:
 
-1. `chopin` fetches a machine database login, saves it under `agent-store/` (password at mode `0600`), and installs `@bastani/atomic-storage-postgres` (`^0.10.29`) once.
+1. `chopin` fetches a machine database login, saves it under `agent-store/` (password at mode `0600`), and installs `@bastani/atomic-storage-postgres` (`^0.10.30`) once.
 2. Each Planner, spare Planner, and run asks Chopin (with its own launch credential) for a temporary login to its repository's database so later Planners or builds on any machine can resume earlier sessions. It gets the adapter, its `storage-password` file, and a generated `settings.json` inside its private agent state folder (never modifying `~/.atomic`). The login renews while active and ends on stop. Servers without repository databases use the machine's own database for your launches instead; a [teammate's launch](#what-a-teammates-work-gets-on-your-machine) never gets it.
 3. `chopin`'s proxy allows connections to that database host and port automatically.
 

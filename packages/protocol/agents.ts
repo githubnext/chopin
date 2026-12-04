@@ -108,13 +108,13 @@ export const AGENTS: readonly CodingAgent[] = [
 			["npm", "install", "-g", "@bastani/atomic-acp"],
 		],
 		signIn: { command: ["atomic"], afterward: "sign in with /login, then quit" },
-		image: ["atomic@0.10.29", "@bastani/atomic-acp@0.0.28"],
+		image: ["atomic@0.10.30", "@bastani/atomic-acp@0.0.29"],
 		imageInstall: [
-			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.10.29',
+			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.10.30',
 			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
-			"npm install -g @bastani/atomic-acp@0.0.28",
+			"npm install -g @bastani/atomic-acp@0.0.29",
 		],
-		imageInstallWindows: ["npm install -g '@bastani/atomic@0.10.29' '@bastani/atomic-acp@0.0.28'"],
+		imageInstallWindows: ["npm install -g '@bastani/atomic@0.10.30' '@bastani/atomic-acp@0.0.29'"],
 		imagePrograms: ["atomic"],
 		acp: ["atomic-acp"],
 		// atomic-acp passes the arguments after its own -- to every Atomic it starts.
