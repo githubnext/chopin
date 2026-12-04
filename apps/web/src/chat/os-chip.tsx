@@ -6,7 +6,9 @@
  */
 
 import { Menu } from "@base-ui/react/menu";
-import { CheckIcon, ChevronIcon, LinuxIcon, WindowsIcon } from "@chopin/icons";
+import { ChevronIcon, LinuxIcon, WindowsIcon } from "@chopin/icons";
+
+import { MenuCheck } from "./menu-check";
 
 export type RunnerOs = "linux" | "windows";
 
@@ -59,7 +61,7 @@ export function OsChip(
 									<system.Icon size={16} />
 									<span>{system.name}</span>
 									<Menu.RadioItemIndicator className="composer-os-check">
-										<CheckIcon aria-hidden="true" size={16} />
+										<MenuCheck />
 									</Menu.RadioItemIndicator>
 								</Menu.RadioItem>
 							))}
