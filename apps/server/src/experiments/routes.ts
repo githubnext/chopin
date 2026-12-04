@@ -3396,6 +3396,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		compatible(request, auth.config.origin, recommended);
 		let about = aboutMachine(request);
 		let machine = await machineOf(request);
+		// A pool machine is placed by what its labels say it is: one that doesn't say is refused,
+		// before anything of it is written.
+		if (machine.owner.kind === "pool") poolLabelsSaid(about.capabilities);
 		// Work goes only to a connector that runs it in microVMs. An older one is told to update,
 		// whatever it says of its agents, and one that says it can't is refused with its own words;
 		// either is kept on the machine, as `/api/connector/capability` keeps it, so the Machines page
@@ -3423,8 +3426,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!sameResources(about.resources, machine.resourceReport)) {
 			await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
 		}
-		// A pool machine is placed by what its labels say it is: one that doesn't say is refused.
-		if (machine.owner.kind === "pool") poolLabelsSaid(about.capabilities);
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
 			await auth.storage.machines.reportCapabilities(

@@ -40,6 +40,12 @@ describe("what a pool machine is, by its labels", () => {
 		expect(problem(["os:linux", "size:6"])).toBe(
 			"size:6 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.",
 		);
+		// Only as the scheduler matches it.
+		for (let size of ["size:08", "size:8.0", "size:0x8", "size: 8", "size:8e0"]) {
+			expect(problem(["os:linux", size]), size).toBe(
+				`${size} isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.`,
+			);
+		}
 	});
 
 	it("is made at a size only when it is that OS and that size", () => {

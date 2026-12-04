@@ -570,6 +570,11 @@ test("a pool machine that doesn't say its OS once and its size on that OS's ladd
 		["os:linux,size:8,size:16", "it said size:8 and size:16"],
 		["os:mac,size:8", "not os:mac"],
 	];
+	// What its last connection left, which a refused one doesn't touch.
+	let pooled = (await context.storage.machines.pool()).find(value =>
+		value.label === "pool-linux-2"
+	)!;
+	await context.storage.machines.vmProblem(pooled.id, { reason: "kept" }, pooled.tokenHash);
 	for (let [labels, words] of wrong) {
 		for (let asked of [await pair(labels!), await connect(labels!)]) {
 			expect(asked.status, labels).toBe(422);
@@ -578,6 +583,10 @@ test("a pool machine that doesn't say its OS once and its size on that OS's ladd
 			expect(answer.message, labels).toContain(words);
 		}
 	}
+	expect(await context.storage.machines.get(pooled.id)).toMatchObject({
+		vmProblem: { reason: "kept" },
+	});
+	expect((await context.storage.machines.get(pooled.id))?.capabilities).toBeUndefined();
 	// Refused before its key was spent: the machine set up right pairs with the same key.
 	let key = await mint("pool-linux-3");
 	let ask = (labels: string) =>

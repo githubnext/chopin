@@ -3421,7 +3421,7 @@ describe("the pool", () => {
 		void runtime;
 	});
 
-	it("counts in the demand a document per spare it will lease, refuses a VM that reports no size, and shows one kept from before under none (M7)", async () => {
+	it("counts in the demand a document per spare it will lease, refuses a VM that reports no size, and shows one kept from before under none", async () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 		let { machine, channel, storage, runtime, open, send, machines } = dispatch;
 		await machine("operator", "U_operator", "pool-1", {
