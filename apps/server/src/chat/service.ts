@@ -87,7 +87,7 @@ import {
 	renumber,
 	rowOf,
 } from "./message-queue";
-import type { ChatQueueRow, Lease } from "../storage/model";
+import type { ChannelRecord, ChatQueueRow, Lease } from "../storage/model";
 import type { ChatQueueStore } from "../storage/port";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import {
@@ -1640,6 +1640,8 @@ export type Room = {
 	 * document, before an `@chopin` message or `invoke_planner` is checked for one.
 	 */
 	plannerStarting?: () => Promise<void>;
+	/** The Planner changed what its document needs of a machine (`set_document_needs`). */
+	needsChanged?: (channel: ChannelRecord) => void;
 	/**
 	 * Whether a message sent while a turn runs can reach it: the document's harness takes input
 	 * mid-run. Absent, or false, a message sent while a turn runs waits in line for a turn of its own.
@@ -4034,6 +4036,7 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 					id: room,
 					needs: checkedNeeds(needs),
 				});
+				if (saved.changed) context.needsChanged?.(saved.channel);
 				return saved.channel.needs ?? [];
 			},
 			uploadImage: async ({ alt, bytes, mimeType }) => {

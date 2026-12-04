@@ -219,6 +219,13 @@ export class PoolQueue {
 		this.enqueue(admitted.item);
 	}
 
+	/** A document's needs changed: what of it waits needs them from now on, at the same place. */
+	renew(documentId: string, needs: readonly string[]) {
+		this.#waiting = this.#waiting.map(item =>
+			item.documentId === documentId ? { ...item, needs: [...needs] } : item
+		);
+	}
+
 	/**
 	 * The items of a kind that wait, in the order admission takes them: in turn by person, each
 	 * person's oldest first; and after all of those, each a cap holds back until one of its person's

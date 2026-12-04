@@ -25,6 +25,7 @@ import {
 	offlineMessage,
 	PLANNER_IDLE_MS,
 	PLANNER_PATIENCE_MS,
+	POOL_PLANNER_YIELD_MS,
 	registerExperimentRoutes,
 	unavailableMessage,
 } from "../../experiments/routes";
@@ -51,6 +52,7 @@ import { createNewDocument } from "../../agent/new-documents";
 
 import type { Caps } from "../../experiments/fair-share";
 import type { GitHubApp } from "../../github/app";
+import type { RepositoryStores } from "../../machine-store/repositories";
 import type { RepositoryPage } from "../../github/client";
 import type { RemotePlanner } from "./registry";
 import type { AuthenticatedSession } from "../../auth/session";
@@ -77,7 +79,16 @@ async function dispatchServer(
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
 	 * hands Planner sessions launches on people's AI accounts.
 	 */
-	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps, graceMs = 300, operators }: {
+	{
+		planners: runsPlanners = true,
+		ai = false,
+		sharedSetup,
+		app,
+		caps,
+		graceMs = 300,
+		operators,
+		repositoryStores,
+	}: {
 		planners?: boolean;
 		ai?: boolean;
 		/** How long a Planner that detached cleanly keeps its hold (PLANNER_ATTACH_GRACE_MS). */
@@ -90,6 +101,8 @@ async function dispatchServer(
 		caps?: Caps;
 		/** The logins of the people who manage the pool (CHOPIN_OPERATORS). */
 		operators?: string[];
+		/** Launches' logins to their repositories' databases, as a fake ends them. */
+		repositoryStores?: Pick<RepositoryStores, "withdrawn" | "endSlot">;
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -153,6 +166,7 @@ async function dispatchServer(
 				...ai ? { ai: () => ({}) as never } : {},
 				...app ? { app } : {},
 				...caps ? { caps } : {},
+				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -2986,6 +3000,83 @@ describe("the pool", () => {
 		let link = await first.backend();
 		await link.next("attached");
 		expect(server.attachments.holder(channel.id)).toBe("rival");
+	});
+
+	it("puts a Planner in the pool's line while no pool machine is connected, so its demand shows", async () => {
+		let { first, second, visit, channel, runtime } = await pooled();
+		await first.disconnect();
+		await second.disconnect();
+		await visit();
+		expect(await runtime.plannerStarting(channel.id)).toEqual({
+			login: "Chopin pool",
+			machineId: POOL_CHOICE,
+			waiting: 1,
+		});
+	});
+
+	it("runs an editor's choice of the pool there, not on the creator's own machine", async () => {
+		let { first, visit, channel, url, choose, machine } = await pooled();
+		let laptop = await machine("member", "U_member", "laptop");
+		// rival edits member's document, which member left on Default machine.
+		await choose("rival", POOL_CHOICE);
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
+	});
+
+	it("gives an idle Planner's room to what waits only once its copy there has ended", async () => {
+		let reachable = false;
+		let { machine, visit, channel, storage, url, skew, runtime } = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			repositoryStores: {
+				withdrawn: async () => {
+					if (!reachable) throw new Error("the database server is out of reach");
+				},
+				endSlot: async () => {},
+			},
+		});
+		// Room for one Planner.
+		let pool = await machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64",
+				...resourcesHeaders({
+					host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+					applied: {
+						cpus: 8,
+						memoryMib: 20_480,
+						capped: true,
+						agentProcessors: 4,
+						agentMemoryMib: 16_384,
+					},
+				}),
+			},
+		});
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await visit(notes.id);
+		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
+		// Idle from now on.
+		await pool.poll([channel.id], 50);
+		// The first has been idle long enough, but its copy can't be ended: nothing takes its room.
+		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
+		let asked = await pool.poll([channel.id], 50);
+		expect(JSON.stringify(asked)).not.toContain(notes.id);
+		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
+		// Once it can be, the one that waited takes its room.
+		reachable = true;
+		expect(await pool.poll([channel.id], 300)).toMatchObject({ planners: [{ id: notes.id, url }] });
 	});
 
 	it("moves an idle Planner off a pool machine that drains, so that machine retires", async () => {

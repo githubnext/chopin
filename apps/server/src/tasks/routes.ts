@@ -1,6 +1,7 @@
 import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
@@ -89,6 +90,7 @@ type Options = {
 		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
 		waiting(build: BuildRequest, documentId: string): Promise<void>;
 		running(build: BuildRequest, documentId: string): Promise<void>;
+		handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
 		position(id: string): number | undefined;
 	};
 };

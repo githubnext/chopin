@@ -1064,6 +1064,7 @@ function conversation(
 			}
 			: undefined,
 		plannerStarting: plannerAttachments ? () => plannerStarting(room.id) : undefined,
+		...(experiments ? { needsChanged: experiments.needsChanged } : {}),
 		aiAccount: plannerAttachments
 			? userId =>
 				aiCredentials ? aiAccountRefusal(aiCredentials, userId) : Promise.resolve(undefined)

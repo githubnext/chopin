@@ -15,6 +15,10 @@ export const MACHINE_GONE = chopinWords(
 export const MACHINE_LOST = chopinWords(
 	"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
 );
+/** A pool build whose document came to need what no pool machine has before it started. */
+export const NO_CAPABLE = chopinWords(
+	"No pool machine has what this document needs now. Change what it needs, or ask an operator for a machine that has it.",
+);
 /** A queued build whose document was archived before it started. */
 export const ARCHIVED = chopinWords("The document was archived before this build started.");
 /** A queued build on a teammate's shared machine that stopped taking it. */
@@ -38,6 +42,7 @@ export const BUILD_REASONS: readonly RegExp[] = [
 		UNRESPONSIVE,
 		MACHINE_GONE,
 		MACHINE_LOST,
+		NO_CAPABLE,
 		ARCHIVED,
 		WITHDRAWN,
 		STOPPED_IN_CHOPIN,

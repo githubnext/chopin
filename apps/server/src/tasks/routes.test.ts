@@ -20,7 +20,7 @@ import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
 import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage } from "../experiments/routes";
-import { MACHINE_LOST } from "./build-reasons";
+import { MACHINE_LOST, NO_CAPABLE } from "./build-reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
 import type { RepositoryStores } from "../machine-store/repositories";
 import type { GitHubApp } from "../github/app";
@@ -4401,7 +4401,12 @@ test("Build goes to the pool for someone with no machine, and a pool machine run
 });
 
 /** A pool machine, paired and connected, that has os:linux and `more`. */
-async function poolMachine(context: Awaited<ReturnType<typeof setup>>, label: string, more = "") {
+async function poolMachine(
+	context: Awaited<ReturnType<typeof setup>>,
+	label: string,
+	more = "",
+	headers: Record<string, string> = {},
+) {
 	let { token, machine } = await context.auth.machines.pairPool(label);
 	let opened = await (await context.call(
 		"/api/connector/connections",
@@ -4410,7 +4415,7 @@ async function poolMachine(context: Awaited<ReturnType<typeof setup>>, label: st
 		undefined,
 		undefined,
 		undefined,
-		{ [CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64${more ? `,${more}` : ""}` },
+		{ [CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64${more ? `,${more}` : ""}`, ...headers },
 	)).json();
 	return { id: machine.id, token: opened.token as string, connectionId: opened.connection.id };
 }
@@ -4452,6 +4457,266 @@ test("an investigation waiting in the pool's line outlasts the sweep, and runs o
 			id,
 			kind: "experiment",
 		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+/** Ask for an investigation of the document and run it, as its writer does. */
+async function investigate(context: Awaited<ReturnType<typeof setup>>) {
+	let id = crypto.randomUUID();
+	let experiments = `/api/documents/${context.plan.id}/experiments`;
+	expect((await context.call(experiments, { id, brief: "Measure startup" })).status).toBe(200);
+	expect((await context.call(`${experiments}/${id}/run`, {})).status).toBe(200);
+	return id;
+}
+
+test("a pool machine whose connector disconnects hands back what it hadn't started, and ends a build it ran as lost", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let first = await poolMachine(context, "pool-1");
+		let id = await investigate(context);
+		expect(await tool(context, first.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+		await tool(context, first.token, "disconnect_workspace");
+		// Never "Workspace disconnected.": it waits in the pool's line again.
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		let second = await poolMachine(context, "pool-2");
+		expect(await tool(context, second.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+		await tool(context, second.token, "claim_experiment", { id });
+		await context.call(`/api/documents/${context.plan.id}/experiments/${id}/cancel`, {});
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, second.token, "claim_implementation_build", { id: built.id });
+		await tool(context, second.token, "disconnect_workspace");
+		expect(await settled(context, build => build.state === "failed")).toMatchObject({
+			id: built.id,
+			error: MACHINE_LOST,
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a pool build its machine can no longer take goes back in the pool's line, or ends saying none has what it needs", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let plain = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, plain.token, "wait_for_work")).id).toBe(built.id);
+		// Its document now needs tool:verus, which only a machine away has: back in line, not withdrawn.
+		let { machine: verus } = await context.auth.machines.pairPool("pool-verus");
+		await context.storage.machines.reportCapabilities(verus.id, ["os:linux", "tool:verus"]);
+		let needs = await context.router.handle(
+			new Request(`https://chopin.test/api/documents/${context.plan.id}/needs`, {
+				method: "PUT",
+				headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+				body: JSON.stringify({ needs: ["tool:verus"] }),
+			}),
+		);
+		expect(needs!.status).toBe(200);
+		await context.implementations.sweep();
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		// It waits needing what its document needs now.
+		let demand = await (await context.call("/api/pool/demand")).json();
+		expect(demand.unplaceable).toEqual([expect.objectContaining({
+			needs: ["os:linux", "tool:verus"],
+			kind: "run",
+			count: 1,
+		})]);
+		// Given to the machine that has it, whose document then needs what no pool machine has: it ends
+		// saying so.
+		let capable = await poolMachine(context, "pool-verus-2", "tool:verus");
+		expect((await tool(context, capable.token, "wait_for_work")).id).toBe(built.id);
+		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:lean"] });
+		await context.implementations.sweep();
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "failed",
+			error: NO_CAPABLE,
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build waiting in the pool's line needs what its document needs now", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		// Paired, but away: the build waits for it.
+		let { machine } = await context.auth.machines.pairPool("pool-1");
+		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:verus"]);
+		expect((await (await context.call(context.path, review)).json()).state).toBe("queued");
+		let needs = await context.router.handle(
+			new Request(`https://chopin.test/api/documents/${context.plan.id}/needs`, {
+				method: "PUT",
+				headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+				body: JSON.stringify({ needs: ["tool:verus"] }),
+			}),
+		);
+		expect(needs!.status).toBe(200);
+		let demand = await (await context.call("/api/pool/demand")).json();
+		expect(demand.unplaceable).toEqual([expect.objectContaining({
+			needs: ["os:linux", "tool:verus"],
+			count: 1,
+		})]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("an investigation waiting in the pool's line keeps its place across a restart", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await poolMachine(context, "pool-1");
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let id = await investigate(context);
+		context.restart();
+		// As a starting server does: what was going ends, except what waits in the pool's line.
+		await context.experiments.service.recover(true);
+		await context.experiments.sweep();
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		let again = await poolMachine(context, "pool-2");
+		expect(await tool(context, again.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a pool machine an operator revokes whose build's copy can't be ended yet keeps the build until it can", async () => {
+	let ends = 0;
+	let reachable = false;
+	let context = await setup({
+		github: { commits: new Set() },
+		app: readerApp,
+		repositoryStores: {
+			endSlot: async () => {
+				ends++;
+				if (!reachable) throw new Error("the database server is out of reach");
+			},
+			withdrawn: async () => {},
+		},
+	});
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let manage = (method: "POST" | "DELETE", path: string) =>
+			context.router.handle(
+				new Request(`https://chopin.test${path}`, {
+					method,
+					headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+					body: "{}",
+				}),
+			);
+		// An investigation given to a machine that is then lost, whose copy there can't be ended: the
+		// machine still holds it, so it can't retire.
+		let lost = await poolMachine(context, "pool-1");
+		let id = await investigate(context);
+		expect(await tool(context, lost.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+		context.experiments.connections.revoke(lost.connectionId);
+		for (let tries = 0; tries < 100 && !ends; tries++) await Bun.sleep(10);
+		expect((await manage("POST", `/api/pool/machines/${lost.id}/drain`))!.status).toBe(204);
+		let busy = await manage("POST", `/api/pool/machines/${lost.id}/retire`);
+		expect(busy!.status).toBe(409);
+		expect(await busy!.json()).toMatchObject({ running: { runs: 1 } });
+		reachable = true;
+		await context.call("/api/pool/demand");
+		expect((await manage("POST", `/api/pool/machines/${lost.id}/retire`))!.status).toBe(204);
+		await context.call(`/api/documents/${context.plan.id}/experiments/${id}/cancel`, {});
+		// An operator revokes another whose build's copy can't be ended either: it is never ended as
+		// its machine gone, and goes back in line once its copy ends.
+		reachable = false;
+		let revoked = await poolMachine(context, "pool-2");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, revoked.token, "wait_for_work")).id).toBe(built.id);
+		let other = await poolMachine(context, "pool-3");
+		expect((await manage("POST", `/api/pool/machines/${revoked.id}/revoke`))!.status).toBe(200);
+		expect(context.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "queued" });
+		expect(context.plan.builds.at(-1)!.connectionId).not.toBe(POOL_CHOICE);
+		reachable = true;
+		await context.call("/api/pool/demand");
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		expect((await tool(context, other.token, "wait_for_work")).id).toBe(built.id);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a pool machine that ran work between two reads of the demand has been idle only since it ended", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let builds = runsAtOnce(4);
+		let pool = await poolMachine(context, "pool-1", "", builds);
+		let poll = () => tool(context, pool.token, "wait_for_work", {}, undefined, builds);
+		let demand = async () => (await (await context.call("/api/pool/demand")).json()).machines[0];
+		expect(await demand()).toMatchObject({ room: { builds: 4 }, idleMs: 0 });
+		context.now.setTime(context.now.getTime() + 10 * 60_000);
+		// A build runs there and ends before the next read: idle since it ended, not for ten minutes.
+		let built = await (await context.call(context.path, review)).json();
+		expect((await poll()).id).toBe(built.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		await tool(context, pool.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped in Chopin.",
+		});
+		expect((await demand()).idleMs).toBe(0);
+		// An investigation runs there, alone: no build slot is free beside it.
+		let id = await investigate(context);
+		expect(await poll()).toMatchObject({ id, kind: "experiment" });
+		expect(await demand()).toMatchObject({ room: { builds: 0 }, idleMs: null });
 	} finally {
 		await Plan.close(context.plan);
 	}
