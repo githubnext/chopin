@@ -5,6 +5,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
+import { background } from "./background";
 import { guestBridge } from "./bridge";
 import { shellWord } from "./images";
 import {
@@ -295,7 +296,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					child = start(options.lxcExec, [file], launch.stdin, pool.join?.procs);
 				} catch (error) {
 					admission.ended();
-					void rm(file, { force: true });
+					background("remove a launch's request", rm(file, { force: true }));
 					throw error;
 				}
 				child.once("spawn", () => {
@@ -304,8 +305,10 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 				});
 				child.once("close", () => {
 					admission.ended();
-					void rm(file, { force: true });
-					if (!lasting) void rm(work, { recursive: true, force: true });
+					background("remove a launch's request", rm(file, { force: true }));
+					if (!lasting) {
+						background("remove a run's folder", rm(work, { recursive: true, force: true }));
+					}
 				});
 				return child as Spawned;
 			};

@@ -871,6 +871,7 @@ test("a pool machine Chopin revoked stops and stays stopped, its service never p
 				planners: [],
 				plannerCommand: [],
 				pool: true,
+				capabilities: ["size:8"],
 				attest: "api://chopin-pool",
 			},
 		};
