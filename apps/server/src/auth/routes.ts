@@ -40,6 +40,8 @@ type Dependencies = {
 	credentials?: LocalCredentials;
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 	onSessionRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
+	/** GitHub refused a person's authorization of the App through their machine, as recorded. */
+	onUserRefused?: (userId: string) => Promise<void>;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -274,6 +276,12 @@ export function registerAuthRoutes(
 		invalidate: token => admission.invalidate(token),
 		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		...(dependencies.onMachineRevoked ? { revoked: dependencies.onMachineRevoked } : {}),
+		// Unless they signed in since GitHub last took the machine's token, it is theirs it refused.
+		refused: async (userId, validAt) => {
+			if (await storage.githubRefusals.refuse(userId, clock(), validAt)) {
+				await dependencies.onUserRefused?.(userId);
+			}
+		},
 	});
 	let attempts = new OAuthAttempts(config.encryptionKey, secure, clock);
 	let redirectUri = `${config.origin}/auth/github/callback`;

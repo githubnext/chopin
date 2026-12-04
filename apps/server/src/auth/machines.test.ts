@@ -35,6 +35,8 @@ async function setup() {
 		},
 	};
 	let admitted = true;
+	/** Whom GitHub refused through a machine, and when GitHub last took that machine's token. */
+	let refusals: Array<{ userId: string; validAt: Date }> = [];
 	let create = (
 		refresh = (token: string) => github.refresh(token),
 		scope: { origin: string; previousOrigins?: string[] } = { origin: "https://chopin.test" },
@@ -46,6 +48,7 @@ async function setup() {
 			refresh,
 			authorize: async () => admitted,
 			lease: () => lease,
+			refused: async (userId, validAt) => void refusals.push({ userId, validAt }),
 		});
 	let machines = create();
 	let paired = await machines.pair({
@@ -63,7 +66,9 @@ async function setup() {
 		github,
 		refreshed,
 		advance: (ms: number) => now = new Date(now.getTime() + ms),
+		now: () => now,
 		deny: () => admitted = false,
+		refusals,
 	};
 }
 
@@ -158,6 +163,34 @@ test("a freshly refreshed token GitHub still refuses needs re-authorization", as
 			throw new GitHubError("Bad credentials", 401);
 		})),
 	).toBe("machine-reauthorize");
+});
+
+test("GitHub refusing a machine's authorization is told with when GitHub last took its token", async () => {
+	let refusedRefresh = await setup();
+	let paired = refusedRefresh.now();
+	refusedRefresh.github.refuse = true;
+	refusedRefresh.advance(28_800_000);
+	let machine = await refusedRefresh.machines.authenticate(refusedRefresh.paired.token);
+	await failure(refusedRefresh.machines.use(machine, async token => token));
+	expect(refusedRefresh.refusals).toEqual([{ userId: "alice", validAt: paired }]);
+
+	// GitHub took the token it refreshed just before it refused that one too.
+	let refusedToken = await setup();
+	let answered = await refusedToken.machines.authenticate(refusedToken.paired.token);
+	refusedToken.advance(60_000);
+	await failure(refusedToken.machines.use(answered, async () => {
+		throw new GitHubError("Bad credentials", 401);
+	}));
+	expect(refusedToken.refusals).toEqual([{ userId: "alice", validAt: refusedToken.now() }]);
+
+	// A refresh token that ran out on its own is no refusal.
+	let expired = await setup();
+	expired.advance(15_897_600_000);
+	let lapsed = await expired.machines.authenticate(expired.paired.token);
+	expect(await failure(expired.machines.use(lapsed, async token => token))).toBe(
+		"machine-reauthorize",
+	);
+	expect(expired.refusals).toEqual([]);
 });
 
 test("an owner who is no longer admitted loses the machine", async () => {

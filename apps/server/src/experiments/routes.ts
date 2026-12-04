@@ -3393,10 +3393,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * are asked to sign in again.
 	 */
 	async function stillAdmitted(user: { id: string; login: string }): Promise<Admitted> {
+		return (await standing(user)).admitted;
+	}
+	/**
+	 * `stillAdmitted`, and whether only the App said yes: a sign-in's answer is rechecked by the
+	 * sign-in's own 30 seconds, and a list's needs no GitHub. A person it finds removed or refused
+	 * has what was minted on their word ended at once, signed in or not.
+	 */
+	async function standing(
+		user: { id: string; login: string },
+	): Promise<{ admitted: Admitted; byApp?: true }> {
 		let signedIn = await auth.sessions.forUser(user.id);
-		if (await auth.storage.githubRefusals.refusedAt(user.id)) return "refused";
-		if (!auth.admission.restricted || signedIn) return "admitted";
-		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return "admitted";
+		if (await auth.storage.githubRefusals.refusedAt(user.id)) {
+			userEnded(user.id);
+			return { admitted: "refused" };
+		}
+		if (!auth.admission.restricted || signedIn) return { admitted: "admitted" };
+		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return { admitted: "admitted" };
 		let asks = [
 			...[...auth.config.allowedOrganizations ?? []].map(organization => async () =>
 				options.app?.memberOf(organization, user.login)
@@ -3410,21 +3423,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let unconfirmed = false;
 		for (let ask of asks) {
 			let member = await ask().catch(() => undefined);
-			if (member) return "admitted";
+			if (member) return { admitted: "admitted", byApp: true };
 			if (member === undefined) unconfirmed = true;
 		}
-		return unconfirmed ? "unconfirmed" : "removed";
+		if (unconfirmed) return { admitted: "unconfirmed" };
+		userEnded(user.id);
+		return { admitted: "removed" };
 	}
-	/** Who `stillAdmitted` said is admitted, by user ID, and until when: each MCP call asks. */
+	/** Who only the App said is admitted, by user ID, and until when: each MCP call asks. */
 	let admittedUntil = new Map<string, number>();
-	/** `stillAdmitted`, relying on a yes for `VOUCHED_MS`; any other answer is asked again. */
+	/** How often each person was ended, so an answer asked for before an end isn't kept after it. */
+	let endings = new Map<string, number>();
+	/**
+	 * `stillAdmitted`, relying for `VOUCHED_MS` on a yes only the App gave; a sign-in's yes is
+	 * relied on for the sign-in's own 30 seconds, never for both, and any other answer is asked again.
+	 */
 	async function vouched(user: { id: string; login: string }): Promise<Admitted> {
 		let now = auth.clock().getTime();
 		if ((admittedUntil.get(user.id) ?? 0) > now) return "admitted";
 		admittedUntil.delete(user.id);
-		let admitted = await stillAdmitted(user);
-		if (admitted === "admitted") admittedUntil.set(user.id, now + VOUCHED_MS);
+		let ended = endings.get(user.id) ?? 0;
+		let { admitted, byApp } = await standing(user);
+		if (byApp && (endings.get(user.id) ?? 0) === ended) {
+			admittedUntil.set(user.id, now + VOUCHED_MS);
+		}
 		return admitted;
+	}
+	/**
+	 * A person Chopin no longer vouches for, as GitHub refused their authorization or they are no
+	 * longer admitted: the App tokens minted on their word are revoked at once, and their launches'
+	 * next MCP call or token asks again.
+	 */
+	function userEnded(userId: string) {
+		endings.set(userId, (endings.get(userId) ?? 0) + 1);
+		admittedUntil.delete(userId);
+		appTokens?.userEnded(userId);
 	}
 	/**
 	 * A GitHub token for a paired machine's Planner or run. A connector that says what it is for
@@ -5946,10 +5979,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		 * longer admitted: the App tokens minted on their word are revoked at once, and their launches'
 		 * next MCP call or token asks again.
 		 */
-		userEnded: (userId: string) => {
-			admittedUntil.delete(userId);
-			appTokens?.userEnded(userId);
-		},
+		userEnded,
 		/** The GitHub identity of a person a launch token was last issued for, to credit them. */
 		identity: (userId: string) => identities.get(userId),
 		/**
