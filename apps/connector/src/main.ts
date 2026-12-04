@@ -1,5 +1,6 @@
 import { appIdFor } from "./windows-session";
 import { windowsCommand, windowsSetupReport } from "./windows-setup";
+import { endWhole, setExitCode } from "./exit";
 import { appendFileSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -201,12 +202,22 @@ async function statusCommand(args: string[], injected: Injected = {}) {
 	else createOutput().say(...formatStatus(report));
 }
 
-/** Under Task Scheduler nothing collects output, so the Windows service appends it to its log. */
-function appendOutput(path: string) {
-	let write = (chunk: string | Uint8Array) => {
+/**
+ * Under Task Scheduler nothing collects output, so the Windows service appends it to its log. Each write is done once
+ * appended, and says so to its callback, as a stream's does, so whatever waits for output to be flushed (`endWhole`)
+ * goes on.
+ */
+export function appendOutput(path: string) {
+	let write = (
+		chunk: string | Uint8Array,
+		encoding?: BufferEncoding | ((error?: Error | null) => void),
+		done?: (error?: Error | null) => void,
+	) => {
 		try {
 			appendFileSync(path, chunk);
 		} catch { /* A full or vanished log must not stop the connector. */ }
+		let callback = typeof encoding === "function" ? encoding : done;
+		if (callback) process.nextTick(callback, null);
 		return true;
 	};
 	process.stdout.write = write as typeof process.stdout.write;
@@ -1643,7 +1654,7 @@ async function serviceCommand(args: string[], injected: Injected = {}) {
 				: {},
 			say: line => output.say(line),
 		});
-		if (code === DRAIN_TIMED_OUT) process.exitCode = DRAIN_TIMED_OUT;
+		if (code === DRAIN_TIMED_OUT) setExitCode(DRAIN_TIMED_OUT);
 		return;
 	}
 	if (parsed.positional.length || parsed.rest) throw new Error(SERVICE_USAGE);
@@ -1895,7 +1906,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		if (!command || !Object.hasOwn(COMMANDS, ALIASES[mode!] ?? mode!)) {
 			// The help as it is laid out, after the command given as the terminal shows it.
 			createOutput().error(mode ? `Unknown command: ${shownText(mode)}\n\n${HELP}` : HELP);
-			process.exitCode = 1;
+			setExitCode(1);
 			return;
 		}
 		// The state folder it names is made private, and what it keeps checked, before the command
@@ -1911,9 +1922,13 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 				connectorMessage(error)
 					?? (error instanceof Error ? endedWith(error.message) : "Connector failed"),
 			);
-			process.exitCode = error instanceof UsageError ? 2 : 1;
+			setExitCode(error instanceof UsageError ? 2 : 1);
 		}
 	}
 }
 
-if (import.meta.main) await runCli(process.argv.slice(2));
+if (import.meta.main) {
+	await runCli(process.argv.slice(2));
+	// Every command ends here with the code it set, whole on Windows too (see `endWhole`).
+	await endWhole();
+}

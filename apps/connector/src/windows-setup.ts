@@ -9,6 +9,7 @@ import {
 	systemDirectory,
 	windowsPowerShell,
 } from "./windows-elevate";
+import { setExitCode } from "./exit";
 import { sessionHelper } from "./windows-helper";
 import {
 	elevatedParameters,
@@ -694,7 +695,7 @@ export async function windowsCommand(args: string[]): Promise<void> {
 		let smb = info.smb;
 		if (smb.state === "unreadable") {
 			console.error(`The NTLM setting for file shares couldn't be read (${smb.error}).`);
-			process.exitCode = 1;
+			setExitCode(1);
 			return;
 		}
 		console.log(
@@ -712,7 +713,7 @@ export async function windowsCommand(args: string[]): Promise<void> {
 	}
 	if (command.action === "allow-ntlm" && !info.ntlmRecorded) {
 		console.error(saidWords({ c: "ntlm-unrecorded" }, "allow-ntlm").line);
-		process.exitCode = 1;
+		setExitCode(1);
 		return;
 	}
 	let forUser = command.action === "setup" ? command.forUser : undefined;
@@ -754,5 +755,5 @@ export async function windowsCommand(args: string[]): Promise<void> {
 	} finally {
 		files.done();
 	}
-	if (code !== 0) process.exitCode = code;
+	if (code !== 0) setExitCode(code);
 }

@@ -697,6 +697,25 @@ jobs:
 
       - run: ./dist/chopin-windows-x64.exe --version
 
+      # chopin's exit code reaches its caller whole, as Windows' conventions need: 3010, "succeeded,
+      # restart required", which `chopin windows setup` ends with, arrives as 3010, not as its low
+      # byte (apps/connector/src/exit.ts). A program compiled as chopin is sets each code as chopin's
+      # commands do and ends as chopin does; the built chopin.exe ends an unknown command with 1.
+      - name: Exit codes reach the caller whole
+        shell: pwsh
+        run: |
+          bun build --compile apps/connector/src/testing/exit-probe.ts --outfile exit-probe.exe
+          if ($LASTEXITCODE) { throw "bun build --compile ended with $LASTEXITCODE" }
+          & .\exit-probe.exe 3010 --bun-alone
+          "Bun alone ends a process given exit code 3010 with $LASTEXITCODE."
+          foreach ($code in 3010, 7, 0) {
+            & .\exit-probe.exe $code
+            if ($LASTEXITCODE -ne $code) { throw "exit-probe.exe $code ended with $LASTEXITCODE" }
+          }
+          & .\dist\chopin-windows-x64.exe not-a-command *> $null
+          if ($LASTEXITCODE -ne 1) { throw "chopin-windows-x64.exe not-a-command ended with $LASTEXITCODE, not 1" }
+          exit 0
+
       - name: install.ps1 against a fake release
         run: bun test apps/connector/install/install.test.ts
 
