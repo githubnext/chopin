@@ -1053,7 +1053,10 @@ function conversation(
 		},
 		plannerNotAttached: plannerAttachments
 			? async () => {
-				if (await plannerAttachments!.confirmed(room.id)) return undefined;
+				if (await plannerAttachments!.confirmed(room.id)) {
+					// On a runner that closes, it takes no new turn: the turn waits for the next runner.
+					return await experiments?.runnerTurnHeld(room.id) ? RUNNER_MOVING : undefined;
+				}
 				let channel = await storage.channels.get(room.id);
 				let path = channel
 					? await documentUrl(channel, storage.channels)
@@ -1593,6 +1596,13 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 		if (room.closing === closing) room.closing = undefined;
 	}
 }
+
+/**
+ * What a Planner request is told while the document's runner closes (its life is up, or its OS
+ * changed): its Planner takes no new turn there, and the next starts on a fresh pool machine.
+ */
+const RUNNER_MOVING =
+	"Still connecting to a fresh pool machine, so this message wasn't sent. Send it again in a moment.";
 
 /**
  * What a Planner request is told while the document has no Planner attached: that a machine is

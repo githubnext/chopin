@@ -2746,9 +2746,12 @@ describe("the pool", () => {
 		skew.ms += POOL_RUNNER_MAX_LIFE_MS - 60_000;
 		expect(await first.poll([channel.id], 50)).toEqual({ waiting: true });
 		expect((await runtime.runnerStatus(channel.id))?.phase).toBe("ready");
-		// Past its life it closes: nothing new starts there, but the turn running goes on.
+		expect(await runtime.runnerTurnHeld(channel.id)).toBe(false);
+		// Past its life it closes: nothing new starts there, a turn asked now included, but the turn
+		// running goes on.
 		skew.ms += 2 * 60_000;
 		expect(await first.poll([channel.id], 50)).toEqual({ waiting: true });
+		expect(await runtime.runnerTurnHeld(channel.id)).toBe(true);
 		expect((await runtime.leasedRunner(first.id))?.document).toBe(channel.id);
 		expect(await second.poll([], 50)).toEqual({ waiting: true });
 		// The turn ends and is saved: the Planner stops there at once, the runner is spent, and the
@@ -2765,6 +2768,7 @@ describe("the pool", () => {
 		await Bun.sleep(20);
 		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		expect(await runtime.leasedRunner(first.id)).toBeUndefined();
+		expect(await runtime.runnerTurnHeld(channel.id)).toBe(false);
 		await visit();
 		expect(await second.poll([], 300)).toEqual({
 			kind: "planners",
@@ -2846,6 +2850,53 @@ describe("the pool", () => {
 		await busy.poll([], 50);
 		expect((await runtime.runnerStatus(channel.id))?.phase).toBe("waiting");
 		void url;
+	});
+
+	it("tells each document its place in the order the line leases runners in: a person served less recently first", async () => {
+		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+		let { machine, channel, storage, url, runtime, open } = dispatch;
+		let spare = {
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+		} as const;
+		let busy = await machine("operator", "U_operator", "pool-busy", spare);
+		let document = (title: string, createdBy: string) =>
+			storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: channel.repositoryId,
+				repositoryOwner: channel.repositoryOwner,
+				repositoryName: channel.repositoryName,
+				title,
+				createdBy,
+				now: new Date(),
+			});
+		// Member's own document holds the only runner, so member was served last.
+		open.add(channel.id);
+		await runtime.plannerUsed(channel.id, false, "U_member");
+		expect(await busy.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Then member asks for two more, and rival for one after them.
+		let first = await document("First", "U_member");
+		let second = await document("Second", "U_member");
+		let rivals = await document("Rival's", "U_rival");
+		for (
+			let [id, by] of [[first.id, "U_member"], [second.id, "U_member"], [rivals.id, "U_rival"]]
+		) {
+			open.add(id!);
+			await runtime.plannerUsed(id!, false, by);
+		}
+		await busy.poll([channel.id], 50);
+		// Rival, never served, goes first, though asked for last.
+		let place = async (id: string) => (await runtime.runnerStatus(id))?.position;
+		expect([await place(rivals.id), await place(first.id), await place(second.id)]).toEqual([
+			1,
+			2,
+			3,
+		]);
+		// The one told it is first is the one a spare takes.
+		let fresh = await machine("operator", "U_operator", "pool-fresh", spare);
+		expect(await fresh.poll([])).toEqual({ kind: "planners", planners: [{ id: rivals.id, url }] });
+		expect([await place(first.id), await place(second.id)]).toEqual([1, 2]);
 	});
 
 	it("tells a document whose runner was lost that it waits for another", async () => {

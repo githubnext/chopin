@@ -243,6 +243,55 @@ export class PoolQueue {
 		this.enqueue(admitted.item, true);
 	}
 
+	/**
+	 * Every item that waits, in the order admission takes them were every machine able to take any:
+	 * of each kind, in turn by person, each person's oldest first while under their cap, and of those
+	 * the one asked for first, again and again; then what caps hold back, in the order it would go.
+	 */
+	admissionOrder(): PoolItem[] {
+		let waiting = [...this.#waiting];
+		// Turns taken in this replay count after every real one.
+		let tick = Number.MAX_SAFE_INTEGER / 2;
+		let served = { planner: new Map<string, number>(), run: new Map<string, number>() };
+		let more = new Map<string, number>();
+		let order: PoolItem[] = [];
+		for (;;) {
+			let candidates = (["planner", "run"] as const).flatMap(kind => {
+				let turns = this.#turns[kind];
+				let found = fairOrder(
+					waiting.filter(item => item.kind === kind),
+					user => served[kind].get(user) ?? turns.last(user),
+					item => item.userId,
+				).find(item => {
+					let cap = kind === "planner"
+						? this.caps(item.userId).planners
+						: this.caps(item.userId).runs;
+					return under(
+						cap,
+						this.running(item.userId, kind) + (more.get(`${kind}\n${item.userId}`) ?? 0),
+					);
+				});
+				return found ? [found] : [];
+			});
+			let next = candidates.reduce<PoolItem | undefined>(
+				(first, item) => !first || item.at < first.at ? item : first,
+				undefined,
+			);
+			if (!next) break;
+			order.push(next);
+			waiting = waiting.filter(item => item !== next);
+			served[next.kind].set(next.userId, ++tick);
+			let key = `${next.kind}\n${next.userId}`;
+			more.set(key, (more.get(key) ?? 0) + 1);
+		}
+		return [
+			...order,
+			...(["planner", "run"] as const).flatMap(kind => this.#order(kind)).filter(
+				item => waiting.includes(item),
+			),
+		];
+	}
+
 	/** A document's needs changed: what of it waits needs them from now on, at the same place. */
 	renew(documentId: string, needs: readonly string[]) {
 		this.#waiting = this.#waiting.map(item =>
