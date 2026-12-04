@@ -10,7 +10,6 @@ import {
 	pair,
 	secureState,
 	type StateAccess,
-	unpair,
 	watchState,
 } from "./machine";
 import type { Reach, Verdict } from "./windows-acl";
@@ -532,29 +531,13 @@ test("a Chopin that can't replace tokens yet gets the token as it is, replaced a
 	expect(await saved(home)).toEqual({ [server.url]: { token: OLD, label: "box", rotate: true } });
 });
 
-test("unpair revokes with the token a new one was to replace, where Chopin never took the new one", async () => {
-	let home = await scratch();
-	let server = chopin();
-	await keep(home, { [server.url]: { token: LOST, label: "box", previous: OLD } });
-	expect(await unpair(server.url, home)).toBe("unpaired");
-	expect(server.calls).toEqual([
-		["/api/connector/machine/revoke", LOST],
-		["/api/connector/machine/revoke", OLD],
-	]);
-	expect(server.token).toBe("");
-	expect(await saved(home)).toEqual({});
-});
-
 test("every command either keeps nothing in the state folder, saying why, or is checked below", () => {
 	for (let [name, command] of Object.entries(COMMANDS)) {
 		if (command.state !== true) expect(command.state, name).toBeString();
 	}
 	expect(Object.keys(COMMANDS).filter(name => COMMANDS[name]!.state === true).sort()).toEqual([
 		"connect",
-		"pair",
-		"service",
 		"status",
-		"unpair",
 	]);
 });
 
@@ -593,9 +576,10 @@ for (
 		);
 		let before = { home: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
 		delete process.env.CHOPIN_URL;
+		process.env.CHOPIN_HOME = home;
 		let { host, calls } = recordingHost(await scratch());
 		try {
-			await runCli([...command, "--base-dir", home], {
+			await runCli(command, {
 				host,
 				support: SUPPORTED_HOST,
 				state: access([], "write"),

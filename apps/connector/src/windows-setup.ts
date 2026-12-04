@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { UsageError } from "./args";
 import { runElevated, systemDirectory, windowsPowerShell } from "./windows-elevate";
 import { setExitCode } from "./exit";
 import { sessionHelper } from "./windows-helper";
@@ -10,8 +11,8 @@ import {
 	elevatedParameters,
 	type ElevatedRequest,
 	type ElevatedResult,
-	elevatedSteps,
 	SETUP_SCRIPT,
+	SETUP_STEPS,
 } from "./windows-setup-elevated";
 import {
 	poolSignInWords,
@@ -30,9 +31,6 @@ export const WINDOWS_PROGRAMS = [
 	"chopin-checkout-projection.exe",
 ] as const;
 
-/** A file-share server's name or address, as the NTLM exceptions take one: exact, no wildcard. */
-export const SERVER = /^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/;
-
 /** What the one-time Windows setup has done to this machine, as `chopin status` says it. */
 export type WindowsSetupReport = {
 	/** The session helper's version while it answers, or why it doesn't. */
@@ -43,12 +41,12 @@ export type WindowsSetupReport = {
 	projectedFileSystem: boolean;
 	/**
 	 * Whether this Windows refuses NTLM sign-ins to file shares (`Set-SmbClientConfiguration
-	 * -BlockNTLM`), which keeps a launch from writing files to a share somewhere, the servers the
-	 * owner excepted, and whether chopin changed it (`chopin windows allow-ntlm` puts it back).
-	 * `unsupported` before Windows 11 24H2, where the setting doesn't exist.
+	 * -BlockNTLM`), as setup makes it, which keeps a launch from writing files to a share somewhere,
+	 * and the servers excepted, if anyone excepted any. `unsupported` before Windows 11 24H2, where
+	 * the setting doesn't exist.
 	 */
 	smbNtlm:
-		| { state: "blocked" | "allowed"; exceptions: string[]; changedByChopin: boolean }
+		| { state: "blocked" | "allowed"; exceptions: string[] }
 		| { state: "unsupported" }
 		| { state: "unreadable"; error: string };
 	/** The sign-in `chopin status` runs in, which a pool machine's chopin runs in too (see `windows-signin.ts`). */
@@ -97,15 +95,9 @@ type MachineInfo = {
 	programFiles: string;
 	projection: boolean;
 	projectedFileSystem: boolean;
-	ntlmRecorded: boolean;
 	signIn: SignInFacts;
-	smb:
-		| WindowsSetupReport["smbNtlm"]
-		| ({ state: "blocked" | "allowed" } & Pick<NtlmState, "exceptions">);
+	smb: WindowsSetupReport["smbNtlm"];
 };
-
-/** The NTLM setting for file shares: whether it refuses, and to which servers it still allows. */
-type NtlmState = { blockNtlm: boolean; exceptions: string[] };
 
 const MACHINE_INFO = [
 	// Windows' own modules, whatever the person's module path says.
@@ -121,7 +113,6 @@ const MACHINE_INFO = [
 	"@{ sid = $id.User.Value; elevated = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); "
 	+ "programFiles = $pf; projection = (Test-Path -LiteralPath (Join-Path $dir 'chopin-checkout-projection.exe')); "
 	+ "projectedFileSystem = [bool]($f -and $f.StartType -ne 'Disabled'); "
-	+ "ntlmRecorded = (Test-Path -LiteralPath (Join-Path $dir 'ntlm-before.json')); "
 	+ `signIn = ${SIGN_IN_FACTS}; smb = $smb } | ConvertTo-Json -Compress -Depth 4`,
 ].join("; ");
 
@@ -165,7 +156,7 @@ export async function windowsSetupReport(): Promise<WindowsSetupReport> {
 		projectedFileSystem: info.projectedFileSystem,
 		signIn: signInOf(info.signIn),
 		smbNtlm: smb.state === "blocked" || smb.state === "allowed"
-			? { state: smb.state, exceptions: smb.exceptions, changedByChopin: info.ntlmRecorded }
+			? { state: smb.state, exceptions: smb.exceptions }
 			: smb.state === "unreadable"
 			? { state: "unreadable", error: smb.error }
 			: { state: "unsupported" },
@@ -183,12 +174,8 @@ export function windowsSetupWords(report: WindowsSetupReport): string[] {
 		: smb.state === "unreadable"
 		? `couldn't be read (${smb.error})`
 		: smb.state === "blocked"
-		? `refused${smb.exceptions.length ? `, except to ${smb.exceptions.join(", ")}` : ""}${
-			smb.changedByChopin
-				? "; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before"
-				: ""
-		}`
-		: `allowed: a launch could write files to a share somewhere. Run \`chopin windows setup --for <user> --block-ntlm\` as an administrator to refuse them`;
+		? `refused${smb.exceptions.length ? `, except to ${smb.exceptions.join(", ")}` : ""}`
+		: `allowed: a launch could write files to a share somewhere. ${SETUP_AGAIN}`;
 	return [
 		`Session helper: ${
 			report.helper.running
@@ -234,71 +221,52 @@ export const WINDOWS_POOL_GUESTS =
 const LOCAL_USER =
 	/^(?:(?:\.|[A-Za-z0-9_][A-Za-z0-9._-]{0,14})\\)?(?![-. ]+$|-)[^"/\\[\]:;|=,+*?<>@\p{Cc}]{1,20}$/u;
 
-/** What `chopin windows …` was asked, its arguments checked. */
-export type WindowsCommand =
-	| {
-		action: "setup";
-		blockNtlm: boolean;
-		devPrograms?: string;
-		/** `--for <user>`: the local user chopin runs as, whom the session helper serves. */
-		forUser: string;
-	}
-	| { action: "allow-ntlm"; force: boolean }
-	| { action: "uninstall"; devPrograms?: string }
-	| { action: "smb-exception"; change: "add" | "remove"; server: string }
-	| { action: "smb-exception-list" };
+/** What `chopin windows setup` was asked, its arguments checked. */
+export type WindowsCommand = {
+	action: "setup";
+	devPrograms?: string;
+	/** `--for <user>`: the local user chopin runs as, whom the session helper serves. */
+	forUser: string;
+};
 
-export const WINDOWS_USAGE =
-	"Usage, as an administrator: chopin windows setup --for <local user> [--block-ntlm] | allow-ntlm [--force] | uninstall | smb-exception add <server> | smb-exception remove <server> | smb-exception list";
+export const WINDOWS_USAGE = "Usage, as an administrator: chopin windows setup --for <local user>";
 
-/** Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice. */
+/** The options `chopin windows setup` takes. */
+const WINDOWS_OPTIONS = ["--for", "--dev-programs", "--block-ntlm"];
+
+/**
+ * Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice, as a mistake
+ * in how it was called, which exits 2.
+ */
 export function parseWindowsCommand(args: string[]): WindowsCommand {
 	let [action, ...rest] = args;
-	let usage = () => new Error(WINDOWS_USAGE);
+	let usage = () => new UsageError(WINDOWS_USAGE);
+	if (action !== "setup") throw usage();
+	let unknown = rest.find(word => word.startsWith("--") && !WINDOWS_OPTIONS.includes(word));
+	if (unknown !== undefined) throw new UsageError(`Unknown option: ${unknown}`);
 	// `--dev-programs <folder>`, a developer's: the programs to install from a folder, not a release.
 	let devPrograms: string | undefined;
 	let at = rest.indexOf("--dev-programs");
-	if (at >= 0 && (action === "setup" || action === "uninstall")) {
+	if (at >= 0) {
 		let folder = rest[at + 1];
 		if (!folder || folder.startsWith("--") || !win32.isAbsolute(folder)) {
-			throw new Error("--dev-programs takes the absolute path of a folder.");
+			throw new UsageError("--dev-programs takes the absolute path of a folder.");
 		}
 		devPrograms = folder;
 		rest = rest.filter((_, index) => index !== at && index !== at + 1);
 	}
-	if (action === "setup") {
-		let named = rest.indexOf("--for");
-		let user = named >= 0 ? rest[named + 1] : undefined;
-		if (user === undefined || rest.lastIndexOf("--for") !== named) throw usage();
-		if (!LOCAL_USER.test(user)) {
-			throw new Error(
-				`${user} isn't a local account's name: give it as <name>, .\\<name> or <computer>\\<name>.`,
-			);
-		}
-		rest = rest.filter((_, index) => index !== named && index !== named + 1);
-		let blockNtlm = rest.length === 1 && rest[0] === "--block-ntlm";
-		if (rest.length && !blockNtlm) throw usage();
-		return { action, blockNtlm, ...devPrograms ? { devPrograms } : {}, forUser: user };
+	let named = rest.indexOf("--for");
+	let user = named >= 0 ? rest[named + 1] : undefined;
+	if (user === undefined || rest.lastIndexOf("--for") !== named) throw usage();
+	if (!LOCAL_USER.test(user)) {
+		throw new UsageError(
+			`${user} isn't a local account's name: give it as <name>, .\\<name> or <computer>\\<name>.`,
+		);
 	}
-	if (action === "allow-ntlm" && (!rest.length || rest.length === 1 && rest[0] === "--force")) {
-		return { action, force: rest.length === 1 };
-	}
-	if (action === "uninstall" && !rest.length) {
-		return { action, ...devPrograms ? { devPrograms } : {} };
-	}
-	if (action === "smb-exception") {
-		let [change, server, ...more] = rest;
-		if (change === "list" && server === undefined) return { action: "smb-exception-list" };
-		if ((change === "add" || change === "remove") && server !== undefined && !more.length) {
-			if (!SERVER.test(server)) {
-				throw new Error(
-					`${server} isn't a server's name or address: give its exact name or address, without wildcards.`,
-				);
-			}
-			return { action, change, server };
-		}
-	}
-	throw usage();
+	rest = rest.filter((_, index) => index !== named && index !== named + 1);
+	// `--block-ntlm`, which setup always does, is taken and changes nothing.
+	if (rest.length > 1 || rest.length === 1 && rest[0] !== "--block-ntlm") throw usage();
+	return { action, ...devPrograms ? { devPrograms } : {}, forUser: user };
 }
 
 /** What the elevated step is given in a folder of the person's own, which it trusts for nothing. */
@@ -306,24 +274,23 @@ type Given = {
 	/** The setup script, checked by its SHA-256 before it runs. */
 	script: string;
 	/** The folder of the programs to install, and their SHA-256. */
-	from?: string;
-	programs?: Array<{ name: string; sha256: string }>;
+	from: string;
+	programs: Array<{ name: string; sha256: string }>;
 	done(): void;
 };
 
 /**
- * Writes the setup script, and for `setup` and `uninstall` the programs this release of chopin
- * carries with the SHA-256 the build embedded, to a temporary folder of the person's. A developer's
+ * Writes the setup script, and the programs this release of chopin carries with the SHA-256 the
+ * build embedded, to a temporary folder of the person's. A developer's
  * `--dev-programs <folder>` takes the programs from that folder instead, checked against their own
  * SHA-256: said plainly, and never without the flag.
  */
-async function given(withPrograms: boolean, devPrograms?: string): Promise<Given> {
+async function given(devPrograms?: string): Promise<Given> {
 	let work = mkdtempSync(join(tmpdir(), "chopin-setup-"));
 	let done = () => rmSync(work, { recursive: true, force: true });
 	try {
 		let script = join(work, "setup.ps1");
 		writeFileSync(script, SETUP_SCRIPT, "utf8");
-		if (!withPrograms) return { script, done };
 		if (devPrograms) {
 			let programs = WINDOWS_PROGRAMS.map(name => {
 				let path = join(devPrograms, name);
@@ -373,15 +340,7 @@ const STEPS: Record<string, string> = {
 	network: "checking that Windows makes each launch a network of its own",
 	projfs: "turning on the Projected File System",
 	ntlm: "the NTLM setting for file shares",
-	exception: "the file-share servers NTLM sign-ins are allowed to",
 };
-
-/** The NTLM setting in words. */
-function ntlmWords(state: NtlmState) {
-	return `${state.blockNtlm ? "refused" : "allowed"}${
-		state.exceptions.length ? `, except to ${state.exceptions.join(", ")}` : ""
-	}`;
-}
 
 /**
  * What the elevated script said it did, in the person's words, whether that was a refusal (nothing
@@ -389,8 +348,7 @@ function ntlmWords(state: NtlmState) {
  */
 export function saidWords(
 	said: ElevatedResult["said"][number],
-	action: ElevatedRequest["action"],
-	/** Whom the helper serves: the person who asked, or the user `--for` named. */
+	/** Whom the helper serves: the user `--for` named. */
 	who = "you",
 ): { line: string; refused?: boolean; restart?: boolean } {
 	switch (said.c) {
@@ -423,57 +381,11 @@ export function saidWords(
 			};
 		case "ntlm-unsupported":
 			return {
-				line: action === "smb-exception"
-					? "This Windows has no NTLM setting for file shares to change, so nothing changed."
-					: "This Windows can't refuse NTLM sign-ins to file shares (it needs Windows 11 24H2 or later), so nothing changed: a launch could still write files to a share somewhere.",
+				line:
+					"This Windows can't refuse NTLM sign-ins to file shares (it needs Windows 11 24H2 or later), so nothing changed: a launch could still write files to a share somewhere.",
 			};
 		case "ntlm-blocked":
-			return {
-				line:
-					"NTLM sign-ins to file shares are refused now, except to the servers you add. `chopin windows allow-ntlm` puts back what was there before.",
-			};
-		case "ntlm-unrecorded":
-			return {
-				line:
-					"chopin hasn't changed NTLM sign-ins to file shares on this Windows, so there's nothing to put back. Nothing changed.",
-				refused: true,
-			};
-		case "ntlm-changed":
-			return {
-				line: `NTLM sign-ins to file shares were changed since chopin last set them: they are ${
-					ntlmWords(said.now as NtlmState)
-				} now. \`chopin windows allow-ntlm --force\` makes them ${
-					ntlmWords(said.was as NtlmState)
-				} again, as before chopin changed them, which undoes that change too. Nothing changed.`,
-				refused: true,
-			};
-		case "ntlm-restored":
-			return {
-				line: `NTLM sign-ins to file shares are as they were before chopin changed them: ${
-					ntlmWords(said as unknown as NtlmState)
-				}.`,
-			};
-		case "exception-add":
-			return {
-				line: said.on
-					? `NTLM sign-ins to ${said.server} are allowed again. A launch can reach it too.`
-					: `${said.server} is on the list, which counts once NTLM sign-ins to file shares are refused (\`chopin windows setup --for <user> --block-ntlm\`).`,
-			};
-		case "exception-remove":
-			return {
-				line: said.on
-					? `NTLM sign-ins to ${said.server} are refused again.`
-					: `${said.server} is off the list. NTLM sign-ins to file shares aren't refused on this Windows, though: \`chopin windows setup --for <user> --block-ntlm\` refuses them.`,
-			};
-		case "uninstalled":
-			return {
-				line:
-					`Removed the session helper and the checkout projection. The Projected File System stays on${
-						said.recorded
-							? ", and NTLM sign-ins to file shares stay as setup left them: `chopin windows allow-ntlm` puts them back"
-							: ""
-					}.`,
-			};
+			return { line: "NTLM sign-ins to file shares are refused now." };
 		default:
 			return { line: `(${said.c})` };
 	}
@@ -532,12 +444,11 @@ async function forAccount(user: string) {
 export const RESTART_EXIT = 3010;
 
 /** The `chopin windows setup` command as it was given, for the person to run again. */
-export function setupCommand(command: Extract<WindowsCommand, { action: "setup" }>) {
+export function setupCommand(command: WindowsCommand) {
 	let quoted = (word: string) => /\s/.test(word) ? `"${word}"` : word;
 	return [
 		"chopin windows setup",
 		`--for ${quoted(command.forUser)}`,
-		...command.blockNtlm ? ["--block-ntlm"] : [],
 		...command.devPrograms === undefined ? [] : [`--dev-programs ${quoted(command.devPrograms)}`],
 	].join(" ");
 }
@@ -550,7 +461,6 @@ export function setupCommand(command: Extract<WindowsCommand, { action: "setup" 
  */
 export function elevatedOutcome(
 	result: ElevatedResult,
-	action: ElevatedRequest["action"],
 	who?: string,
 	again = "chopin windows setup --for <user>",
 ): { lines: Array<{ text: string; error?: true }>; code: number } {
@@ -558,7 +468,7 @@ export function elevatedOutcome(
 	let refused = false;
 	let restart = false;
 	for (let said of result.said) {
-		let words = saidWords(said, action, who);
+		let words = saidWords(said, who);
 		if (words.restart) restart = true;
 		if (words.refused) {
 			refused = true;
@@ -603,7 +513,7 @@ async function elevate(
 	let full: ElevatedRequest = {
 		...request,
 		nonce: randomBytes(16).toString("hex"),
-		steps: elevatedSteps(request),
+		steps: [...SETUP_STEPS],
 		system32,
 		owner: owner.sid,
 	};
@@ -640,7 +550,7 @@ async function elevate(
 		);
 		return 1;
 	}
-	let outcome = elevatedOutcome(result, request.action, owner.name, again);
+	let outcome = elevatedOutcome(result, owner.name, again);
 	for (let line of outcome.lines) {
 		if (line.error) console.error(line.text);
 		else console.log(line.text);
@@ -648,65 +558,26 @@ async function elevate(
 	return outcome.code;
 }
 
-/** `chopin windows …`: the one-time setup, its undoing, and the file-share exceptions. */
+/** `chopin windows setup`: the one-time setup of a Windows pool machine. */
 export async function windowsCommand(args: string[]): Promise<void> {
 	if (process.platform !== "win32") throw new Error("chopin windows runs on Windows only.");
 	let command = parseWindowsCommand(args);
 	let info = await machineInfo();
-	if (command.action === "smb-exception-list") {
-		let smb = info.smb;
-		if (smb.state === "unreadable") {
-			console.error(`The NTLM setting for file shares couldn't be read (${smb.error}).`);
-			setExitCode(1);
-			return;
-		}
-		console.log(
-			smb.state === "unsupported"
-				? "This Windows has no NTLM setting for file shares."
-				: smb.exceptions.length
-				? smb.exceptions.join("\n")
-				: "No servers are excepted.",
-		);
-		return;
-	}
-	if (command.action === "smb-exception" && info.smb.state === "unsupported") {
-		console.log("This Windows has no NTLM setting for file shares to change, so nothing changed.");
-		return;
-	}
-	if (command.action === "allow-ntlm" && !info.ntlmRecorded) {
-		console.error(saidWords({ c: "ntlm-unrecorded" }, "allow-ntlm").line);
-		setExitCode(1);
-		return;
-	}
 	if (!info.elevated) {
 		throw new Error(
-			`chopin windows ${command.action} runs in an administrator's elevated shell, or as SYSTEM, as a pool machine's provisioning runs it. Run it there.`,
+			"chopin windows setup runs in an administrator's elevated shell, or as SYSTEM, as a pool machine's provisioning runs it. Run it there.",
 		);
 	}
 	// Before anything is written or asked of Windows.
-	let owner = command.action === "setup" ? await forAccount(command.forUser) : undefined;
-	let withPrograms = command.action === "setup" || command.action === "uninstall";
-	let files = await given(
-		withPrograms,
-		withPrograms && "devPrograms" in command ? command.devPrograms : undefined,
-	);
+	let owner = await forAccount(command.forUser);
+	let files = await given(command.devPrograms);
 	let code: number;
 	try {
-		let base = {
-			script: files.script,
-			...files.from ? { from: files.from, programs: files.programs } : {},
-		};
 		code = await elevate(
-			command.action === "setup"
-				? { ...base, action: "setup", ...command.blockNtlm ? { blockNtlm: true } : {} }
-				: command.action === "uninstall"
-				? { ...base, action: "uninstall" }
-				: command.action === "allow-ntlm"
-				? { ...base, action: "allow-ntlm", ...command.force ? { force: true } : {} }
-				: { ...base, action: "smb-exception", change: command.change, server: command.server },
+			{ script: files.script, from: files.from, programs: files.programs, action: "setup" },
 			info,
 			owner,
-			command.action === "setup" ? setupCommand(command) : undefined,
+			setupCommand(command),
 		);
 	} finally {
 		files.done();

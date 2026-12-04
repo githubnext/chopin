@@ -26,21 +26,15 @@ import { createHash } from "node:crypto";
  * delete once read; a failed step says what was done and what is left, and running the same
  * command again finishes it.
  *
- * The NTLM setting is changed only when asked. The first change records what it was in
- * `Program Files\Chopin\ntlm-before.json`, and each change what chopin set (`ntlm-wrote.json`),
- * each written through to the disk and moved into place with `MoveFileEx`'s write-through.
- * `chopin windows allow-ntlm` puts exactly the recorded state back, unless the setting was changed
- * by hand since, which it undoes only with `--force`. Before each change, the record says what chopin
- * is about to set, so a run cut short leaves a setting the next one can tell is chopin's own: an
- * undo cut short is finished, never refused as a change by hand. A change writes down only the part
- * of the setting it changed, so a part changed by hand stays one chopin didn't write.
+ * Setup refuses NTLM sign-ins to file shares (`Set-SmbClientConfiguration -BlockNTLM`), which keeps
+ * a launch from writing files to a share somewhere, on a Windows that has the setting.
  */
 
 /** What the unelevated chopin asks of the elevated script. */
 export type ElevatedRequest = {
 	/** 32 lowercase hex characters naming this run's result file. */
 	nonce: string;
-	action: "setup" | "allow-ntlm" | "smb-exception" | "uninstall";
+	action: "setup";
 	/** The steps this action runs, in order, for a failure to name what is left. */
 	steps: string[];
 	/** Windows' System32, as the unelevated side found it; the script checks it is its own. */
@@ -52,10 +46,6 @@ export type ElevatedRequest = {
 	owner: string;
 	/** Where the unelevated chopin wrote `SETUP_SCRIPT`, which the bootstrap checks before running. */
 	script: string;
-	blockNtlm?: boolean;
-	force?: boolean;
-	change?: "add" | "remove";
-	server?: string;
 	/** The person's folder holding the programs; never trusted for what is in it. */
 	from?: string;
 	programs?: Array<{ name: string; sha256: string }>;
@@ -71,30 +61,19 @@ export type ElevatedResult = {
 	left: string[];
 };
 
-/** The steps each action runs, in order. */
-export function elevatedSteps(request: Pick<ElevatedRequest, "action" | "blockNtlm">): string[] {
-	switch (request.action) {
-		case "setup":
-			return [
-				"check",
-				"lock",
-				"folder",
-				"stage",
-				"programs",
-				"helper",
-				"hns",
-				"network",
-				"projfs",
-				...request.blockNtlm ? ["ntlm"] : [],
-			];
-		case "allow-ntlm":
-			return ["check", "lock", "folder", "ntlm"];
-		case "smb-exception":
-			return ["check", "lock", "folder", "exception"];
-		case "uninstall":
-			return ["check", "lock", "folder", "stage", "helper", "programs"];
-	}
-}
+/** The steps setup runs, in order. */
+export const SETUP_STEPS = [
+	"check",
+	"lock",
+	"folder",
+	"stage",
+	"programs",
+	"helper",
+	"hns",
+	"network",
+	"projfs",
+	"ntlm",
+];
 
 /**
  * The setup script, run by the bootstrap with the request in `$in` and System32 in `$sys`. It is
@@ -109,7 +88,6 @@ $tmp = $null
 $modules = [IO.Path]::Combine($sys, 'WindowsPowerShell\v1.0\Modules')
 $fsutil = [IO.Path]::Combine($sys, 'fsutil.exe')
 $trusted = @('S-1-5-18', 'S-1-5-32-544')
-$server = '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$'
 $names = @('chopin-session-helper.exe', 'chopin-checkout-projection.exe')
 # Every command is named with its module, every program by its full path: nothing is found by a name
 # the person's PATH or modules could answer.
@@ -136,7 +114,6 @@ function Private($more) { $a = [Security.AccessControl.DirectorySecurity]::new()
 $emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Win32', 'Public, Class')
 $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
 foreach ($f in @(
-	@('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [int])),
 	@('ntdll.dll', 'NtCreateFile', [int], @([IntPtr].MakeByRefType(), [int], [IntPtr], [IntPtr], [IntPtr], [int], [int], [int], [int], [IntPtr], [int])),
 	@('kernel32.dll', 'GetFinalPathNameByHandleW', [int], @($handle, [Text.StringBuilder], [int], [int])),
 	@('kernel32.dll', 'GetFileInformationByHandleEx', [bool], @($handle, [int], [byte[]], [int])),
@@ -257,55 +234,8 @@ function Drop($h, $p) {
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
 function Did($s) { $script:r.done += $s }
 function Smb { $c = SmbShare\Get-SmbClientConfiguration; if ($c.PSObject.Properties.Name -notcontains 'BlockNTLM') { return $null }; $c }
-# The servers excepted are a set, of names Windows matches whatever their case: sorted, once each.
+# A set of names, sorted, once each.
 function Unique($l) { @($l | Microsoft.PowerShell.Core\ForEach-Object { "$_".Trim() } | Microsoft.PowerShell.Core\Where-Object { $_ } | Microsoft.PowerShell.Utility\Sort-Object -Unique) }
-function List($c) { Unique (@($c.BlockNTLMServerExceptionList) | Microsoft.PowerShell.Core\ForEach-Object { "$_" -split ',' }) }
-function Servers($l) { foreach ($s in $l) { if ("$s" -cnotmatch $server) { throw "The servers excepted include $s, which isn't a server's name or address, so nothing changed." } } }
-function Save($to, $what) {
-	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes((Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $what -Compress -Depth 4))
-	$w = [IO.FileStream]::new($t, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
-	# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: in place, and on the disk, before it returns.
-	if (-not $win32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
-}
-function Read($p) { try { Microsoft.PowerShell.Utility\ConvertFrom-Json ([IO.File]::ReadAllText($p)) } catch { $null } }
-function Now($c) { @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(List $c) } }
-function Recorded {
-	$b = Read $record
-	if (-not $b -or $b.blockNtlm -isnot [bool]) { throw "What chopin recorded of the NTLM setting before it changed it ($record) can't be read, so nothing changed." }
-	$l = @(Unique $b.exceptions); Servers $l
-	@{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = $b.intent }
-}
-# What chopin last wrote of each part: ntlm-wrote.json, or before it wrote anything, the setting it found.
-function Last($b) {
-	$w = Read $wrote
-	if ($w -and $w.blockNtlm -is [bool]) { return @{ blockNtlm = $w.blockNtlm; exceptions = @(Unique $w.exceptions) } }
-	@{ blockNtlm = $b.blockNtlm; exceptions = @($b.exceptions) }
-}
-# Before chopin changes one part of the setting, the record says what it is about to set: that part as
-# the change makes it, the other as chopin last wrote it. A run cut short between the two leaves a
-# setting chopin can tell is its own, and a part changed by hand stays one chopin didn't write. The
-# setting as it is is written down as chopin's first when it is chopin's (Ours), or there is no record,
-# so an intent never hides what a run cut short had set. Answers the intent.
-function Intend($c, $part, $value) {
-	$n = Now $c
-	if (Exists $record) {
-		$b = Recorded
-		if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
-	} else {
-		Servers $n.exceptions
-		$b = @{ blockNtlm = $n.blockNtlm; exceptions = $n.exceptions }
-		# An ntlm-wrote.json without a record is left from an undo.
-		Save $wrote $n
-	}
-	$next = Last $b; $next[$part] = $value
-	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $b.exceptions; intent = $next }
-	$next
-}
-# Each part of the setting is what chopin last wrote, or what it was about to write.
-function Ours($n, $last, $intent) {
-	$same = { param($a, $b) (@(Unique $a) -join ',') -eq (@(Unique $b) -join ',') }
-	($n.blockNtlm -eq $last.blockNtlm -or ($intent -and $n.blockNtlm -eq $intent.blockNtlm)) -and ((& $same $n.exceptions $last.exceptions) -or ($intent -and (& $same $n.exceptions $intent.exceptions)))
-}
 function Stage {
 	$script:step = 'stage'
 	$from = "$($in.from)"
@@ -378,66 +308,15 @@ function Install {
 	$f = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
 	Say 'projfs' @{ restart = [bool]$f.RestartNeeded }
 	Did 'projfs'
-	if ($in.blockNtlm -eq $true) { Block }
+	Block
 }
 function Block {
 	$script:step = 'ntlm'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'ntlm'; return }
-	$next = Intend $c 'blockNtlm' $true
 	SmbShare\Set-SmbClientConfiguration -BlockNTLM $true -Force
-	Save $wrote $next
 	Say 'ntlm-blocked'
 	Did 'ntlm'
-}
-function Restore {
-	$script:step = 'ntlm'
-	if (-not (Exists $record)) { Say 'ntlm-unrecorded'; Did 'ntlm'; return }
-	$b = Recorded
-	$l = $b.exceptions
-	$c = Smb
-	if (-not $c) { throw 'This Windows has no NTLM setting for file shares any more.' }
-	# A change the person made since chopin last set it is undone only when they say so. One chopin
-	# cut short, an undo too, is finished.
-	$n = Now $c
-	if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
-	elseif (-not $in.force) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
-	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }
-	SmbShare\Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
-	if ($l.Count) { SmbShare\Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { SmbShare\Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
-	Gone $record; if (Exists $wrote) { Gone $wrote }
-	Say 'ntlm-restored' @{ blockNtlm = $b.blockNtlm; exceptions = $l }
-	Did 'ntlm'
-}
-function Exception {
-	$script:step = 'exception'
-	$c = Smb
-	if (-not $c) { Say 'ntlm-unsupported'; Did 'exception'; return }
-	$l = List $c; Servers $l
-	$name = "$($in.server)"
-	$l = @($l | Microsoft.PowerShell.Core\Where-Object { $_ -ne $name })
-	if ($in.change -ceq 'add') { $l += $name }
-	$l = @(Unique $l)
-	$next = Intend $c 'exceptions' $l
-	if ($l.Count) { SmbShare\Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { SmbShare\Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
-	Save $wrote $next
-	Say "exception-$($in.change)" @{ server = $name; on = $c.BlockNTLM -eq $true }
-	Did 'exception'
-}
-function Uninstall {
-	Stage
-	try {
-		$script:step = 'helper'
-		[void](Native ([IO.Path]::Combine($stage, 'chopin-session-helper.exe')) 'uninstall')
-		Did 'helper'
-		$script:step = 'programs'
-		foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $dir -Force -File)) {
-			if ($c.Name -clike 'ntlm-*.json' -or $c.Name -ceq 'setup.lock') { continue }
-			try { Gone $c.FullName } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
-		}
-	} finally { if (Exists $stage) { Gone $stage } }
-	Say 'uninstalled' @{ recorded = (Exists $record) }
-	Did 'programs'
 }
 try {
 	foreach ($m in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'CimCmdlets', 'Dism', 'SmbShare')) { Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($modules, $m, "$m.psd1")) }
@@ -445,11 +324,10 @@ try {
 	if ("$($in.system32)" -cne $sys -or [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName -ne $ps) { throw "This isn't Windows' own PowerShell, so chopin did nothing." }
 	$owner = [Security.Principal.SecurityIdentifier]::new("$($in.owner)").Value
 	if ($owner -cnotmatch '^S-1-5-21-\d+-\d+-\d+-\d+$' -or $owner -cne $in.owner) { throw "$($in.owner) isn't a person's SID." }
-	if ($in.server -and "$($in.server)" -cnotmatch $server) { throw "$($in.server) isn't a server's name or address." }
 	$programs = @($in.programs | Microsoft.PowerShell.Core\Where-Object { $_ })
 	foreach ($p in $programs) { if ($names -cnotcontains $p.name -or "$($p.sha256)" -cnotmatch '^[0-9a-f]{64}$') { throw 'These are not the programs chopin installs.' } }
-	# Setup and uninstall are given both programs, once each.
-	if (@('setup', 'uninstall') -ccontains $in.action -and ($programs.Count -ne $names.Count -or @(Unique ($programs | Microsoft.PowerShell.Core\ForEach-Object { $_.name })).Count -ne $names.Count)) { throw 'These are not the programs chopin installs.' }
+	# Setup is given both programs, once each.
+	if ($programs.Count -ne $names.Count -or @(Unique ($programs | Microsoft.PowerShell.Core\ForEach-Object { $_.name })).Count -ne $names.Count) { throw 'These are not the programs chopin installs.' }
 	Did 'check'
 	$step = 'lock'
 	$pf = [Environment]::GetFolderPath('ProgramFiles')
@@ -479,7 +357,6 @@ try {
 	}
 	Did 'lock'
 	$step = 'folder'
-	$record = [IO.Path]::Combine($dir, 'ntlm-before.json'); $wrote = [IO.Path]::Combine($dir, 'ntlm-wrote.json')
 	$temp = [IO.Path]::Combine($dir, 'temp')
 	$oldHelper = $false
 	# What an earlier run or a broken install left: links, what anyone else owns, and anything chopin didn't make go; what is kept takes the folder's access.
@@ -500,7 +377,7 @@ try {
 			continue
 		}
 		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
-		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Keep $p; continue }
+		if (-not $c.PSIsContainer -and $names -ccontains $c.Name -and (Links $p) -eq 1) { Keep $p; continue }
 		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { Gone $p } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
 	}
@@ -510,13 +387,8 @@ try {
 	[void][IO.Directory]::CreateDirectory($tmp, (Private ''))
 	$env:TEMP = $tmp; $env:TMP = $tmp
 	Did 'folder'
-	switch ("$($in.action)") {
-		'setup' { Install }
-		'allow-ntlm' { Restore }
-		'smb-exception' { Exception }
-		'uninstall' { Uninstall }
-		default { throw 'chopin asked for nothing it knows.' }
-	}
+	if ("$($in.action)" -cne 'setup') { throw 'chopin asked for nothing it knows.' }
+	Install
 } catch {
 	$r.failed = $step; $r.error = $_.Exception.Message
 	$i = [Array]::IndexOf($all, $step); if ($i -ge 0) { $r.left = @($all[$i..($all.Count - 1)]) }

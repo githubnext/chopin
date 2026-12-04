@@ -32,7 +32,20 @@ beforeAll(() => {
 	if (run) powershell(`New-LocalUser -Name '${USER}' -NoPassword | Out-Null`);
 });
 afterAll(() => {
-	if (run) powershell(`Remove-LocalUser -Name '${USER}'`);
+	if (!run) return;
+	powershell(`Remove-LocalUser -Name '${USER}'`);
+	// chopin has no uninstall, as a pool machine's VM goes with its helper: the runner's goes here.
+	powershell(
+		[
+			"$s = Get-Service -Name ChopinSessionHelper -ErrorAction SilentlyContinue",
+			"if ($s) { Stop-Service -InputObject $s -Force; $s.WaitForStatus('Stopped', '00:00:30'); sc.exe delete ChopinSessionHelper | Out-Null }",
+			"Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\Chopin\\SessionHelper' -Recurse -Force -ErrorAction SilentlyContinue",
+			// Its process may still hold its program for a moment after the service stopped.
+			"$dir = 'C:\\Program Files\\Chopin'",
+			"foreach ($try in 1..20) { if (-not (Test-Path -LiteralPath $dir)) { break }; try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop } catch { if ($try -eq 20) { throw }; Start-Sleep -Milliseconds 500 } }",
+		].join("; "),
+	);
+	expect(spawnSync("sc.exe", ["query", "ChopinSessionHelper"]).status).not.toBe(0);
 });
 
 test.skipIf(!run)(
@@ -70,17 +83,6 @@ test.skipIf(!run)(
 		).rejects.toThrow("isn't a local account of this computer");
 		// Nothing was asked of Windows.
 		expect(helperOwner()).toBe(before);
-	},
-	600_000,
-);
-
-test.skipIf(!run)(
-	"an administrator's uninstall runs with no prompt and removes the helper",
-	async () => {
-		process.exitCode = 0;
-		await windowsCommand(["uninstall", "--dev-programs", PROGRAMS!]);
-		expect(process.exitCode).toBe(0);
-		expect(spawnSync("sc.exe", ["query", "ChopinSessionHelper"]).status).not.toBe(0);
 	},
 	600_000,
 );

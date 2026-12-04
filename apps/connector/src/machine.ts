@@ -31,8 +31,6 @@ import {
 	NO_AI_ACCOUNT_RUN,
 } from "@chopin/protocol/ai-credentials";
 import {
-	MACHINE_STORE_REASON_LIMIT,
-	type MachineStoreReport,
 	passwordlessStoreUrl,
 	type RepositoryStoreLogin,
 	storeServerUrl,
@@ -246,7 +244,7 @@ async function stored(directory: string): Promise<Stored> {
 /**
  * Keeps chopin's state folder, which holds the machine token, its user's alone. On Windows the mode
  * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
- * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
+ * of where it is), so it is private wherever it is, a `CHOPIN_HOME` outside the
  * profile included, where every signed-in account, a launch's among them, could read it otherwise.
  * One not there yet is made with that access in the call that makes it. The folder is taken as
  * given (`StateAccess.check`), before it is made and once it is: one that is a link, or is in one,
@@ -290,7 +288,7 @@ export async function keepStatePrivate(
 		throw new Error(
 			`chopin keeps this machine's token in ${directory}, and couldn't make that folder yours alone (${
 				error instanceof Error ? error.message : String(error)
-			}). Give a folder of your own with --base-dir or CHOPIN_HOME.`,
+			}). Give a folder of your own with CHOPIN_HOME.`,
 			{ cause: error },
 		);
 	}
@@ -549,9 +547,9 @@ export async function machineToken(directory: string, origin: string) {
 }
 
 /**
- * What this process says of its agents on every request: nothing but while a `chopin pair` or
- * `connect` that found they run in sandboxes of their own here goes on, for Chopin hands its work
- * and credentials only to a connector that says they do.
+ * What this process says of its agents on every request: nothing but while a `connect` that found
+ * they run in sandboxes of their own here goes on, for Chopin hands its work and credentials only to
+ * a connector that says they do.
  */
 let agentsRun: Record<string, string> = {};
 
@@ -1078,20 +1076,6 @@ export async function endRepositoryStore(
 }
 
 /**
- * Tell Chopin why this machine couldn't set up the database login it was handed, so its Machines
- * page says so before the machine connects, as a standalone `chopin pair` never does.
- */
-export async function reportMachineStoreProblem(
-	url: string,
-	token: string,
-	problem: string,
-	signal?: AbortSignal,
-): Promise<void> {
-	let report: MachineStoreReport = { problem: problem.slice(0, MACHINE_STORE_REASON_LIMIT) };
-	await post(url + "/api/connector/machine-store", report, token, signal);
-}
-
-/**
  * Tell Chopin this machine can't run agents in sandboxes of their own, and why, so it says so while
  * the machine is away and Chopin never chooses it; one that can again says so as it connects.
  */
@@ -1130,25 +1114,6 @@ export const GITHUB_REFUSALS = new Set([
 	"run-unknown",
 	"no-grant",
 ]);
-
-/**
- * Revoke this machine on the server and forget its token, even if the server already had. A token
- * that replaced another Chopin never took is refused, and the one it replaced asks instead.
- */
-export async function unpair(url: string, directory: string): Promise<"unpaired" | "not-paired"> {
-	let server = (await stored(directory)).servers[url];
-	if (!server?.token) return "not-paired";
-	for (let token of [server.token, ...server.previous ? [server.previous] : []]) {
-		try {
-			await post(url + "/api/connector/machine/revoke", {}, token);
-			break;
-		} catch (error) {
-			if (classifyConnectorError(error) !== "revoked") throw error;
-		}
-	}
-	await forget(url, directory, server.token);
-	return "unpaired";
-}
 
 /**
  * The machine token to connect to `url` with. One marked to be replaced (`rotate`), as it may have

@@ -116,7 +116,7 @@ export async function startBuild(env: Environment): Promise<Build> {
 		env: {
 			...process.env,
 			CHOPIN_URL: env.origin,
-			CHOPIN_CONNECTOR_STATE_DIR: state,
+			CHOPIN_HOME: state,
 			CHOPIN_POOL_KEY: key,
 			CHOPIN_TEST_REPOSITORIES: repositories,
 		},

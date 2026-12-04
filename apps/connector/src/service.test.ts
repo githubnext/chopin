@@ -25,10 +25,10 @@ test("the systemd unit runs connect --service with every word quoted and no secr
 		"",
 		"[Service]",
 		"Type=simple",
-		'ExecStart="/home/ada/bin $HOME/chopin" "connect" "--base-dir" '
-		+ '"/home/ada/My \\"state\\"/it\'s 100%%" "--service"',
+		'ExecStart="/home/ada/bin $HOME/chopin" "connect" "--service"',
 		"WorkingDirectory=~",
 		'Environment="PATH=/opt/agent/bin:/usr/bin"',
+		'Environment="CHOPIN_HOME=/home/ada/My \\"state\\"/it\'s 100%%"',
 		"Restart=always",
 		"RestartSec=5",
 		"KillMode=mixed",
@@ -117,7 +117,7 @@ function argv(line: string) {
 	return words;
 }
 
-test("the scheduled task runs chopin through cmd with the service PATH set", () => {
+test("the scheduled task runs chopin through cmd with the service's state directory and PATH set", () => {
 	let program = {
 		executable: "C:\\Users\\O'Neil\\AppData\\Local\\chopin (x86)\\bin\\chopin.exe",
 		directory: "C:\\Users\\O'Neil\\R&D(old)^1\\.chopin\\",
@@ -126,17 +126,12 @@ test("the scheduled task runs chopin through cmd with the service PATH set", () 
 	let action = taskAction(program, path, "C:\\Windows\\System32\\cmd.exe");
 	expect(action.execute).toBe("C:\\Windows\\System32\\cmd.exe");
 	let { line, unquoted } = cmdParse(action.argument);
-	// cmd sees only `set`, the one `&&` and spaces outside quotes; everything else reaches chopin.
-	expect(unquoted.replaceAll(/[^&|<>()]/g, "")).toBe("&&");
-	let [set, run] = line.split(/ && (?=")/);
+	// cmd sees only `set`, the two `&&` and spaces outside quotes; everything else reaches chopin.
+	expect(unquoted.replaceAll(/[^&|<>()]/g, "")).toBe("&&&&");
+	let [home, set, run] = line.split(/ && (?=set "|")/);
+	expect(home).toBe(`set "CHOPIN_HOME=${program.directory}"`);
 	expect(set).toBe(`set "PATH=${path}"`);
-	expect(argv(run!)).toEqual([
-		program.executable,
-		"connect",
-		"--base-dir",
-		program.directory,
-		"--service",
-	]);
+	expect(argv(run!)).toEqual([program.executable, "connect", "--service"]);
 
 	let script = scheduledTaskScript(action, "C:\\Users\\O'Neil", "chopin-O~0027Neil");
 	let parts = script.split("; ");

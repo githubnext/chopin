@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { UsageError } from "./args";
 import {
 	elevatedOutcome,
 	parseWindowsCommand,
@@ -15,16 +16,12 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 		helper: { running: true, version: "0.1.0" },
 		projection: true,
 		projectedFileSystem: true,
-		smbNtlm: {
-			state: "blocked",
-			exceptions: ["nas.example.com", "10.0.0.5"],
-			changedByChopin: true,
-		},
+		smbNtlm: { state: "blocked", exceptions: ["nas.example.com", "10.0.0.5"] },
 	})).toEqual([
 		"Session helper: running (0.1.0)",
 		"Checkout projection: installed",
 		"Projected File System: on",
-		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5",
 		`Teammates' launches: ${WINDOWS_POOL_GUESTS}`,
 	]);
 	let missing = windowsSetupWords({
@@ -61,9 +58,11 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 			helper: { running: true, version: "0.1.0" },
 			projection: true,
 			projectedFileSystem: true,
-			smbNtlm: { state: "allowed", exceptions: [], changedByChopin: false },
+			smbNtlm: { state: "allowed", exceptions: [] },
 		})[3],
-	).toContain("chopin windows setup --for <user> --block-ntlm");
+	).toBe(
+		"NTLM sign-ins to file shares: allowed: a launch could write files to a share somewhere. Run `chopin windows setup --for <user>` as an administrator.",
+	);
 });
 
 test("status says whether chopin's sign-in is an auto-logon one of a local user, and that each launch is taken in a session of its own", () => {
@@ -71,7 +70,7 @@ test("status says whether chopin's sign-in is an auto-logon one of a local user,
 		helper: { running: true as const, version: "0.1.0" },
 		projection: true,
 		projectedFileSystem: true,
-		smbNtlm: { state: "blocked" as const, exceptions: [], changedByChopin: false },
+		smbNtlm: { state: "blocked" as const, exceptions: [] },
 		signIn: { account: "VM1\\pool", computer: "VM1", session: 1, autoLogon: "VM1\\pool" },
 	};
 	expect(windowsSetupWords(report).at(-1)).toBe(
@@ -88,39 +87,31 @@ test("status says whether chopin's sign-in is an auto-logon one of a local user,
 	expect(WINDOWS_POOL_GUESTS).toStartWith("taken here");
 });
 
-test("chopin windows takes each command whole, and refuses an argument it doesn't take or one left hanging", () => {
+test("chopin windows takes setup whole, for a local user, and refuses an argument it doesn't take or one left hanging, as a mistake in how it was called", () => {
+	let refusal = (args: string[]) => {
+		try {
+			parseWindowsCommand(args);
+		} catch (error) {
+			expect(error, args.join(" ")).toBeInstanceOf(UsageError);
+			return (error as Error).message;
+		}
+		throw new Error(`${args.join(" ")} was taken.`);
+	};
 	expect(parseWindowsCommand(["setup", "--for", "chopin", "--dev-programs", "C:\\build"])).toEqual({
 		action: "setup",
-		blockNtlm: false,
 		devPrograms: "C:\\build",
 		forUser: "chopin",
 	});
-	expect(parseWindowsCommand(["allow-ntlm"])).toEqual({ action: "allow-ntlm", force: false });
-	expect(parseWindowsCommand(["allow-ntlm", "--force"])).toEqual({
-		action: "allow-ntlm",
-		force: true,
-	});
-	expect(parseWindowsCommand(["uninstall"])).toEqual({ action: "uninstall" });
-	// An administrator sets it up for a local user of its own, as a pool machine is set up, and for
-	// no one else: there is no setup of the caller's own.
-	expect(parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"])).toEqual({
-		action: "setup",
-		blockNtlm: true,
-		forUser: "chopin",
-	});
+	// Setup always refuses NTLM sign-ins to file shares: --block-ntlm is taken, and changes nothing.
+	expect(parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"])).toEqual(
+		parseWindowsCommand(["setup", "--for", "chopin"]),
+	);
 	for (let user of [".\\chopin", "VM1\\chopin", "chopin pool"]) {
 		expect(parseWindowsCommand(["setup", "--for", user])).toEqual({
 			action: "setup",
-			blockNtlm: false,
 			forUser: user,
 		});
 	}
-	expect(parseWindowsCommand(["smb-exception", "add", "nas.example.com"])).toEqual({
-		action: "smb-exception",
-		change: "add",
-		server: "nas.example.com",
-	});
-	expect(parseWindowsCommand(["smb-exception", "list"])).toEqual({ action: "smb-exception-list" });
 	for (
 		let args of [
 			[],
@@ -128,36 +119,37 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 			["setup", "--block-ntlm"],
 			["setup", "--dev-programs", "C:\\build"],
 			["setup", "--for", "chopin", "--block-ntlm", "--block-ntlm"],
-			["setup", "--owner", "S-1-5-21-1-2-3-4"],
-			["setup", "--said", "C:\\x"],
-			["allow-ntlm", "now"],
-			["smb-exception", "add"],
-			["smb-exception", "add", "a.example.com", "b.example.com"],
-			["smb-exception", "list", "extra"],
-			["smb-exception", "remove"],
-			["uninstall", "--block-ntlm"],
+			["setup", "--for", "chopin", "pool"],
 			["setup", "--for"],
 			["setup", "--for", "a", "--for", "b"],
-			["uninstall", "--for", "chopin"],
-			["allow-ntlm", "--for", "chopin"],
+			// What a person's own Windows machine had, and a pool machine has none of.
+			["allow-ntlm"],
+			["allow-ntlm", "--force"],
+			["uninstall"],
+			["uninstall", "--dev-programs", "C:\\build"],
+			["smb-exception", "add", "nas.example.com"],
+			["smb-exception", "list"],
 		]
 	) {
-		expect(() => parseWindowsCommand(args)).toThrow(WINDOWS_USAGE);
+		expect(refusal(args)).toBe(WINDOWS_USAGE);
+	}
+	for (
+		let [option, ...value] of [
+			["--owner", "S-1-5-21-1-2-3-4"],
+			["--said", "C:\\x"],
+			["--base-dir", "C:\\x"],
+			["--force"],
+		]
+	) {
+		expect(refusal(["setup", "--for", "chopin", option!, ...value])).toBe(
+			`Unknown option: ${option}`,
+		);
 	}
 	for (let user of ["--block-ntlm", "a/b", "a\\b\\c", "x".repeat(21), "", "a@b", 'a"b']) {
-		expect(() => parseWindowsCommand(["setup", "--for", user])).toThrow(
-			"isn't a local account's name",
-		);
+		expect(refusal(["setup", "--for", user])).toContain("isn't a local account's name");
 	}
-	expect(() => parseWindowsCommand(["setup", "--dev-programs"])).toThrow("--dev-programs takes");
-	expect(() => parseWindowsCommand(["setup", "--dev-programs", "relative"])).toThrow(
-		"--dev-programs takes",
-	);
-	for (let server of ["*.example.com", "a b", "'; calc", "", "-x", "x".repeat(254)]) {
-		expect(() => parseWindowsCommand(["smb-exception", "add", server])).toThrow(
-			"isn't a server's name or address",
-		);
-	}
+	expect(refusal(["setup", "--dev-programs"])).toStartWith("--dev-programs takes");
+	expect(refusal(["setup", "--dev-programs", "relative"])).toStartWith("--dev-programs takes");
 });
 
 test("setup that turned on Containers-HNS asks for a restart, says to run it again, and ends with Windows' restart-required code", () => {
@@ -172,7 +164,6 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 			error: null,
 			left: [],
 		},
-		"setup",
 		"chopin",
 	);
 	expect(outcome).toEqual({
@@ -196,18 +187,16 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 	});
 	// Run again, it is the command as it was given, so it runs where it ran, for whom it ran.
 	let given = parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"]);
-	if (given.action !== "setup") throw new Error("not setup");
-	expect(setupCommand(given)).toBe("chopin windows setup --for chopin --block-ntlm");
+	expect(setupCommand(given)).toBe("chopin windows setup --for chopin");
 	expect(
 		elevatedOutcome(
 			{ done: [], said: [{ c: "hns", restart: true }], failed: null, error: null, left: [] },
-			"setup",
 			"chopin",
 			setupCommand(given),
 		).lines.at(-1),
 	).toEqual({
 		text:
-			"Restart Windows to finish setting up, then run `chopin windows setup --for chopin --block-ntlm` again.",
+			"Restart Windows to finish setting up, then run `chopin windows setup --for chopin` again.",
 	});
 	// The Projected File System's restart is asked for the same way.
 	expect(
@@ -217,7 +206,7 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 			failed: null,
 			error: null,
 			left: [],
-		}, "setup").code,
+		}).code,
 	).toBe(3010);
 	// Where Windows has the Host Networking Service already, nothing is turned on and nothing restarts.
 	expect(elevatedOutcome({
@@ -226,7 +215,7 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 		failed: null,
 		error: null,
 		left: [],
-	}, "setup")).toEqual({
+	})).toEqual({
 		code: 0,
 		lines: [
 			{ text: "The session helper was already installed and running, for you." },
@@ -241,7 +230,7 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 		failed: "hns",
 		error: "Feature name Containers-HNS is unknown.",
 		left: ["hns", "network", "projfs"],
-	}, "setup")).toEqual({
+	})).toEqual({
 		code: 1,
 		lines: [
 			{ text: "Installed and started the session helper, for you." },
@@ -264,43 +253,31 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 	});
 });
 
-test("what the elevated step did is said in words, and a refusal is one", () => {
-	expect(saidWords({ c: "projfs", restart: true }, "setup").line).toBe(
+test("what the elevated step did is said in words", () => {
+	expect(saidWords({ c: "projfs", restart: true }).line).toBe(
 		"Turned on the Projected File System; it works after Windows restarts.",
 	);
-	let changed = saidWords({
-		c: "ntlm-changed",
-		now: { blockNtlm: false, exceptions: [] },
-		was: { blockNtlm: false, exceptions: ["nas.example.com"] },
-	}, "allow-ntlm");
-	expect(changed.refused).toBe(true);
-	expect(changed.line).toContain("they are allowed now");
-	expect(changed.line).toContain(
-		"`chopin windows allow-ntlm --force` makes them allowed, except to nas.example.com again",
-	);
-	expect(saidWords({ c: "ntlm-unrecorded" }, "allow-ntlm").refused).toBe(true);
-	expect(saidWords({ c: "helper-installed" }, "setup").line).toBe(
+	expect(saidWords({ c: "helper-installed" }).line).toBe(
 		"Installed and started the session helper, for you.",
 	);
-	expect(saidWords({ c: "helper-running" }, "setup", "chopin").line).toBe(
+	expect(saidWords({ c: "helper-running" }, "chopin").line).toBe(
 		"The session helper was already installed and running, for chopin.",
 	);
-	expect(saidWords({ c: "network" }, "setup").line).toBe(
+	expect(saidWords({ c: "network" }).line).toBe(
 		"Windows makes each launch a network of its own here.",
 	);
-	expect(saidWords({ c: "exception-remove", server: "nas", on: false }, "smb-exception").line)
-		.toContain(
-			"aren't refused on this Windows",
-		);
-	expect(saidWords({ c: "ntlm-unsupported" }, "smb-exception").line).toBe(
-		"This Windows has no NTLM setting for file shares to change, so nothing changed.",
+	expect(saidWords({ c: "ntlm-blocked" }).line).toBe(
+		"NTLM sign-ins to file shares are refused now.",
+	);
+	expect(saidWords({ c: "ntlm-unsupported" }).line).toContain(
+		"it needs Windows 11 24H2 or later",
 	);
 });
 
 test.skipIf(process.platform === "win32")(
 	"chopin windows refuses to run anywhere but Windows",
 	async () => {
-		for (let args of [["setup"], ["allow-ntlm"], ["smb-exception", "list"]]) {
+		for (let args of [["setup", "--for", "chopin"], ["allow-ntlm"], ["smb-exception", "list"]]) {
 			await expect(windowsCommand(args)).rejects.toThrow("chopin windows runs on Windows only.");
 		}
 	},

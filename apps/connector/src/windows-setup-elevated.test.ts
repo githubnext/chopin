@@ -4,8 +4,8 @@ import {
 	BOOTSTRAP,
 	elevatedParameters,
 	type ElevatedRequest,
-	elevatedSteps,
 	SETUP_SCRIPT,
+	SETUP_STEPS,
 	setupScriptHash,
 } from "./windows-setup-elevated";
 
@@ -20,7 +20,7 @@ function request(more: Partial<ElevatedRequest> = {}): ElevatedRequest {
 	return {
 		nonce: "0123456789abcdef0123456789abcdef",
 		action: "setup",
-		steps: elevatedSteps({ action: "setup" }),
+		steps: [...SETUP_STEPS],
 		system32: "C:\\Windows\\system32",
 		owner: "S-1-5-21-1-2-3-1001",
 		script: "C:\\Users\\ada\\AppData\\Local\\Temp\\chopin-setup-x\\setup.ps1",
@@ -50,8 +50,8 @@ const HOSTILE = [
 
 test("every value reaches Windows' PowerShell as data in one base64 literal, and comes back exactly", () => {
 	for (let value of HOSTILE) {
-		for (let field of ["owner", "server", "from", "script"] as const) {
-			let asked = request({ [field]: value, action: "smb-exception", change: "add" });
+		for (let field of ["owner", "from", "script"] as const) {
+			let asked = request({ [field]: value });
 			let text = decoded(elevatedParameters(asked));
 			let literal = /FromBase64String\('([^']*)'\)/.exec(text)?.[1];
 			// The literal can't hold a quote, so nothing in it ends it.
@@ -79,9 +79,7 @@ test("the longest request still fits Windows' command line, and one that wouldn'
 	let longest = request({
 		from: `C:\\${"d".repeat(255)}`,
 		script: `C:\\${"d".repeat(255)}\\setup.ps1`,
-		server: "s".repeat(253),
 		owner: "S-1-5-21-4294967295-4294967295-4294967295-4294967295",
-		blockNtlm: true,
 		programs: [
 			{ name: "chopin-session-helper.exe", sha256: "a".repeat(64) },
 			{ name: "chopin-checkout-projection.exe", sha256: "b".repeat(64) },
@@ -91,8 +89,8 @@ test("the longest request still fits Windows' command line, and one that wouldn'
 	expect(() => elevatedParameters(request({ from: "x".repeat(30_000) }))).toThrow("too long");
 });
 
-test("each action names its steps in order, so a failure can say what is left", () => {
-	expect(elevatedSteps({ action: "setup", blockNtlm: true })).toEqual([
+test("setup names its steps in order, so a failure can say what is left, and always refuses NTLM sign-ins to file shares", () => {
+	expect(SETUP_STEPS).toEqual([
 		"check",
 		"lock",
 		"folder",
@@ -104,15 +102,13 @@ test("each action names its steps in order, so a failure can say what is left", 
 		"projfs",
 		"ntlm",
 	]);
-	expect(elevatedSteps({ action: "allow-ntlm" })).toEqual(["check", "lock", "folder", "ntlm"]);
-	expect(elevatedSteps({ action: "uninstall" })).toEqual([
-		"check",
-		"lock",
-		"folder",
-		"stage",
-		"helper",
-		"programs",
-	]);
+	// It blocks NTLM sign-ins unasked, and has nothing that would put them back.
+	expect(SETUP_SCRIPT).toContain("\tBlock\n}\nfunction Block {");
+	expect(SETUP_SCRIPT).toContain("SmbShare\\Set-SmbClientConfiguration -BlockNTLM $true -Force");
+	expect(SETUP_SCRIPT).not.toMatch(
+		/-BlockNTLM \$false|Reset-SmbClientConfiguration|BlockNTLMServerExceptionList/,
+	);
+	expect(SETUP_SCRIPT).not.toMatch(/function (Restore|Exception|Uninstall)\b/);
 });
 
 test("the setup script never runs what a value says: no Invoke-Expression, no command strings", () => {

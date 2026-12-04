@@ -148,8 +148,6 @@ export function dispatchedPlanners(options: {
 	agentStore?: AgentStore;
 	/** How many Planners boot at once; a launch waits for a slot (see `launchGate`). */
 	gate?: LaunchGate;
-	/** Whether the machine drains: the Planners it runs go on, and it starts no new one. */
-	draining?: () => boolean;
 	/** How long a yielded Planner has to exit by itself (`YIELD_CLOSE_MS`); for tests. */
 	yieldCloseMs?: number;
 }) {
@@ -169,11 +167,6 @@ export function dispatchedPlanners(options: {
 		yielded?: boolean;
 	};
 	let running = new Map<string, Backend>();
-	/**
-	 * Backends not yet over, withdrawn ones that are still stopping and letting go of their disks
-	 * among them, which a drain waits for.
-	 */
-	let serving = new Set<Promise<void>>();
 	/** Withdrawn backends whose launch hasn't gone yet, by document id; the yielded ones are `leaving`. */
 	let departing = new Map<string, Backend>();
 	let changes = new AbortController();
@@ -247,7 +240,7 @@ export function dispatchedPlanners(options: {
 				backend.exited?.(true);
 			}
 			for (let [id, planner] of wanted) {
-				if (running.has(id) || options.signal.aborted || options.draining?.()) continue;
+				if (running.has(id) || options.signal.aborted) continue;
 				let stop = new AbortController();
 				let backend: Backend = { url: planner.url, id, stop, served: Promise.resolve() };
 				let signal = AbortSignal.any([options.signal, stop.signal]);
@@ -298,19 +291,9 @@ export function dispatchedPlanners(options: {
 							else changed();
 						}),
 				});
-				let served = backend.served;
-				serving.add(served);
-				background(
-					"forget a Planner served",
-					served.catch(() => {}).then(() => serving.delete(served)),
-				);
 				running.set(id, backend);
 			}
 		},
-		/** How many of its backends are not yet over, as a drain counts them. */
-		serving: () => serving.size,
-		/** Whether it starts no new Planner now: the machine drains. */
-		paused: () => options.draining?.() === true,
 		/** Chopin answered a Planner poll naming `asked` with no change: it wants exactly those. */
 		unchanged(asked: string[]) {
 			let wanted = new Set(asked);

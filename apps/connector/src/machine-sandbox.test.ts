@@ -70,7 +70,7 @@ test("a Windows chopin in the services' session is refused before anything is do
 		let refused = await opened.then(() => undefined, (error: unknown) => error);
 		expect(refused).toBeInstanceOf(MachineUnsupported);
 		expect((refused as MachineUnsupported).message).toBe(
-			"chopin can't run Chopin's work from here: Windows makes the session each agent runs in only for a program in a sign-in. This chopin runs in Windows' session 0, where services run.\nFix: Run chopin in a Windows sign-in: have Windows sign a local user of chopin's own in at boot (auto-logon), and run `chopin service install` as that user.",
+			"chopin can't run Chopin's work from here: Windows makes the session each agent runs in only for a program in a sign-in. This chopin runs in Windows' session 0, where services run.\nFix: Run chopin in a Windows sign-in: have Windows sign a local user of chopin's own in at boot (auto-logon), and run `chopin connect --install-service` as that user.",
 		);
 		expect((refused as MachineUnsupported).message).toContain(
 			"Fix: Run chopin in a Windows sign-in",

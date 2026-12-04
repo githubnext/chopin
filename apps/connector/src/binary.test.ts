@@ -34,7 +34,7 @@ test.skipIf(!binary)(
 		let result = Bun.spawnSync([binary!, "status", "--json"], {
 			env: {
 				...process.env,
-				CHOPIN_CONNECTOR_STATE_DIR: scratch,
+				CHOPIN_HOME: scratch,
 				CHOPIN_URL: "http://127.0.0.1:9",
 			},
 			stdout: "pipe",
@@ -62,100 +62,53 @@ test.skipIf(!binary)("the compiled binary prints its version", () => {
 	expect(help.exitCode).toBe(0);
 });
 
-test.skipIf(!binary)(
-	"service install uses the server chopin connect saved, and refuses a different CHOPIN_URL",
-	async () => {
-		let directory = await mkdtemp(join(scratch, "state-"));
-		let saved = "https://chopin.example";
-		let install = (url?: string) => {
-			let env: Record<string, string | undefined> = {
-				...process.env,
-				CHOPIN_CONNECTOR_STATE_DIR: directory,
-				CHOPIN_URL: url,
-			};
-			if (!url) delete env.CHOPIN_URL;
-			let result = Bun.spawnSync([binary!, "service", "install"], {
-				env,
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			return { code: result.exitCode, stderr: result.stderr.toString() };
-		};
-		expect(install()).toEqual({
-			code: 1,
-			stderr: "Run chopin connect once first, then chopin service install.\n",
-		});
-		let settings = { server: saved, checkout: scratch, command: ["agent"], planners: [] };
-		await writeFile(
-			join(directory, "config.json"),
-			JSON.stringify({ connect: { ...settings, plannerCommand: [] } }),
-		);
-		expect(install("https://other.example")).toEqual({
-			code: 1,
-			stderr: `CHOPIN_URL is https://other.example, but chopin connect saved ${saved}. Nothing `
-				+ "was installed. Run chopin connect again with the server you want, then chopin "
-				+ "service install.\n",
-		});
-		// With CHOPIN_URL unset, or naming the saved server, install goes on with the saved server
-		// as far as the pairing it checks before touching the service manager.
-		for (let url of [undefined, `${saved}/`]) {
-			expect(install(url)).toEqual({
-				code: 1,
-				stderr: `This machine is not paired with ${saved}. Run \`chopin pair\` first, then `
-					+ "install the service.\n",
-			});
-		}
-	},
-	60_000,
-);
-
-// A systemctl on its PATH records what it is asked and stands in for systemd; the real one is never
-// run, and no user manager is in reach.
+// A systemctl and a loginctl on its PATH record what they are asked and stand in for systemd; the
+// real ones are never run, and no user manager is in reach.
 test.skipIf(!binary || process.platform !== "linux")(
-	"the compiled binary runs a person's service manager though their shell says NODE_ENV=test, and refuses it once a test started it",
+	"the compiled binary asks a person's service manager though their shell says NODE_ENV=test, and refuses it once a test started it",
 	async () => {
 		let home = await mkdtemp(join(scratch, "home-"));
 		let bin = join(home, "bin");
 		await mkdir(bin);
-		let log = join(home, "systemctl.log");
-		await writeFile(join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n`, {
-			mode: 0o755,
-		});
+		let log = join(home, "managers.log");
+		for (let manager of ["systemctl", "loginctl"]) {
+			await writeFile(join(bin, manager), `#!/bin/sh\necho "${manager} $*" >> "${log}"\n`, {
+				mode: 0o755,
+			});
+		}
 		let unit = join(home, ".config", "systemd", "user", "chopin.service");
-		let uninstall = async (env: Record<string, string>) => {
-			await mkdir(join(unit, ".."), { recursive: true });
-			await writeFile(unit, "[Service]\n");
+		await mkdir(join(unit, ".."), { recursive: true });
+		await writeFile(unit, "[Service]\n");
+		let status = async (env: Record<string, string>) => {
 			await rm(log, { force: true });
-			let result = Bun.spawnSync(
-				[binary!, "service", "uninstall", "--base-dir", join(home, "state")],
-				{
-					env: {
-						HOME: home,
-						PATH: `${bin}:/usr/bin:/bin`,
-						XDG_CONFIG_HOME: join(home, ".config"),
-						XDG_RUNTIME_DIR: home,
-						...env,
-					},
-					stdout: "pipe",
-					stderr: "pipe",
+			let result = Bun.spawnSync([binary!, "status", "--json"], {
+				env: {
+					HOME: home,
+					PATH: `${bin}:/usr/bin:/bin`,
+					XDG_CONFIG_HOME: join(home, ".config"),
+					XDG_RUNTIME_DIR: home,
+					CHOPIN_HOME: join(home, "state"),
+					CHOPIN_URL: "http://127.0.0.1:9",
+					...env,
 				},
-			);
+				stdout: "pipe",
+				stderr: "pipe",
+			});
 			return {
 				code: result.exitCode,
-				stderr: result.stderr.toString(),
+				service: JSON.parse(result.stdout.toString()).service,
 				asked: existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [],
-				removed: !existsSync(unit),
 			};
 		};
-		expect(await uninstall({ NODE_ENV: "test" })).toEqual({
-			code: 0,
-			stderr: "",
-			asked: ["systemctl --user disable --now chopin.service", "systemctl --user daemon-reload"],
-			removed: true,
-		});
-		let refused = await uninstall({ NODE_ENV: "production", CHOPIN_TEST_NO_REAL_SERVICE: "1" });
-		expect(refused).toMatchObject({ code: 1, asked: [], removed: false });
-		expect(refused.stderr).toStartWith(
+		let asked = await status({ NODE_ENV: "test" });
+		expect(asked.code).toBe(0);
+		expect(asked.service.state).not.toBe("unknown");
+		expect(asked.asked[0]).toBe(
+			"systemctl --user show chopin.service --property=LoadState,ActiveState,SubState,UnitFileState,MainPID",
+		);
+		let refused = await status({ NODE_ENV: "production", CHOPIN_TEST_NO_REAL_SERVICE: "1" });
+		expect(refused).toMatchObject({ code: 0, asked: [], service: { state: "unknown" } });
+		expect(refused.service.detail).toStartWith(
 			"chopin doesn't run this machine's service manager under bun test "
 				+ "(CHOPIN_TEST_NO_REAL_SERVICE is set).",
 		);
@@ -214,7 +167,7 @@ test.skipIf(!binary)(
 		);
 		let env: Record<string, string | undefined> = {
 			...process.env,
-			CHOPIN_CONNECTOR_STATE_DIR: state,
+			CHOPIN_HOME: state,
 			HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
 		};
 		let proxies = ["HTTP_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"];

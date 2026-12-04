@@ -12,7 +12,7 @@ export type Unsupported = { supported: false; reason: string; fix?: string; lead
 /** What the support check reads of the machine; tests give it a made-up one. */
 export type SupportHost = { platform: NodeJS.Platform; arch: string };
 
-/** The words for a machine that can't run Chopin's work, as `chopin pair`, `connect` and status say them. */
+/** The words for a machine that can't run Chopin's work, as `connect` and status say them. */
 export function unsupportedWords(support: Unsupported): string[] {
 	return [
 		`${support.lead ?? UNSUPPORTED_LEAD} ${support.reason}`,
@@ -239,7 +239,7 @@ export function checkGuestPath(guest: string, host: string) {
 			|| [...guest].some(character => character < " " || character === "\u007f"))
 	) {
 		throw new SandboxRefused(
-			`Not run: ${host} has a space, quote, backslash, = or control character in its path, which a sandbox can't be given. Choose another --base-dir.`,
+			`Not run: ${host} has a space, quote, backslash, = or control character in its path, which a sandbox can't be given. Choose another state directory with CHOPIN_HOME.`,
 		);
 	}
 }
@@ -356,7 +356,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		}
 		if (within(base, place.host)) {
 			throw new SandboxRefused(
-				`Not run: ${place.host} holds chopin's state directory, which no guest may see. Move it with --base-dir.`,
+				`Not run: ${place.host} holds chopin's state directory, which no guest may see. Move it with CHOPIN_HOME.`,
 			);
 		}
 	}

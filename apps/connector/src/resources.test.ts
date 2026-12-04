@@ -557,14 +557,14 @@ describe("holding the pool to its limits", () => {
 		let terminal = resourcePool({ host: HOST, uncapped: "not-service" });
 		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,59392,0,1,16384,not-service");
 		expect(resourcesWords(terminal)).toBe(
-			"Each agent boots with 1 vCPU and 16 GiB and up to 3 builds run at once, but agents aren't held to 12 of 12 CPUs and 58 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
+			"Each agent boots with 1 vCPU and 16 GiB and up to 3 builds run at once, but agents aren't held to 12 of 12 CPUs and 58 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it, run chopin as its service: chopin connect --install-service.",
 		);
 		let one = resourcePool({ host: HOST, saved: { builds: 1 }, cap: recorder().cap });
 		expect(resourcesWords(one)).toBe(
 			"Agents share at most 12 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB; one build runs at a time.",
 		);
 		expect(resourcesWords(resourcePool({ host: HOST, uncapped: "old-service" }))).toContain(
-			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it: chopin service install.",
+			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it, run chopin as its service: chopin connect --install-service.",
 		);
 		expect(
 			resourcesWords(resourcePool({ host: HOST, uncapped: "cgroup-failed" }), "EACCES"),

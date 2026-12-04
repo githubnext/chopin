@@ -4,16 +4,16 @@ import type { SandboxSettings } from "./sandbox-policy";
 import type { ServiceProgram } from "./service";
 import { writeWholeLater } from "./whole-file";
 
-/** The service `chopin service install` set up, so status, restart and reinstall know it. */
+/** The service `connect --install-service` set up, so status and a later install know it. */
 export type InstalledService = ServiceProgram & {
-	/** The chopin version that installed it; an older chopin refuses to replace it. */
+	/** The chopin version that installed it. */
 	version: string;
 	installedAt: number;
 	/** What the service runs: install's copy of the last connect. */
 	settings?: ConnectSettings;
 };
 
-/** What a `chopin connect` that connected ran, which `chopin service install` copies. */
+/** What a `chopin connect` that connected ran, which `--install-service` copies. */
 export type ConnectSettings = {
 	/** The Chopin origin connect connected to: CHOPIN_URL, or the default. */
 	server: string;
@@ -70,7 +70,7 @@ export type PreparedPool = {
 };
 
 /**
- * config.json in the state directory: what `chopin connect` and `chopin service install` stored.
+ * config.json in the state directory: what `chopin connect` and `--install-service` stored.
  * Only you can read it (mode 0600). The machine token stays in machine.json; `--env` values live
  * here, so a secret belongs in the agent's own login instead.
  */

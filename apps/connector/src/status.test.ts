@@ -120,7 +120,6 @@ test("status reports a paired machine Chopin accepts, its connectors, a stale lo
 			{ pid: process.pid, running: false, service: false },
 		],
 		pool: true,
-		draining: false,
 		// Its OS and architecture, as chopin names them, where nothing else was given.
 		capabilities: [
 			`os:${process.platform === "win32" ? "windows" : "linux"}`,
@@ -156,17 +155,12 @@ test("status reports a paired machine Chopin accepts, its connectors, a stale lo
 	expect(text.join("\n")).not.toContain(TOKEN);
 });
 
-test("status says a pool machine's connector drains, and what it still runs, and the capabilities it reports", async () => {
+test("status says a pool machine's connector runs, and the capabilities it reports", async () => {
 	let { directory, host } = await machine();
 	let lock = `${"e".repeat(64)}`;
 	await writeFile(
 		join(directory, `${lock}.lock`),
 		JSON.stringify({ pid: process.pid, checkouts: {}, pool: true }),
-	);
-	let since = Date.now() - 2 * 60_000;
-	await writeFile(
-		join(directory, `${lock}.draining.json`),
-		JSON.stringify({ since, runs: 1, planners: 2 }),
 	);
 	await writeFile(
 		join(directory, "config.json"),
@@ -183,22 +177,16 @@ test("status says a pool machine's connector drains, and what it still runs, and
 	);
 	let report = await collectStatus({ directory, server: "https://x", source: "config", host });
 	expect(report.pool).toBe(true);
-	expect(report.draining).toBe(true);
 	expect(report.capabilities).toEqual([
 		`os:${process.platform === "win32" ? "windows" : "linux"}`,
 		`arch:${process.arch}`,
 		"tool:verus",
 	]);
-	expect(report.connectors[0]).toMatchObject({
-		pool: true,
-		draining: { since: new Date(since).toISOString(), runs: 1, planners: 2 },
-	});
-	let text = formatStatus(report);
-	expect(text).toContain(
+	expect(report.connectors[0]).toMatchObject({ pool: true });
+	expect(report.connectors[0]).not.toHaveProperty("draining");
+	expect(report).not.toHaveProperty("draining");
+	expect(formatStatus(report)).toContain(
 		"              A pool machine: it runs the work Chopin places here, for anyone it lets in",
-	);
-	expect(text).toContain(
-		"              Draining since 2 min ago: it starts nothing new; 1 run and 2 Planners still running",
 	);
 });
 
@@ -299,7 +287,7 @@ test("status shows what the service runs, and the last connect when it differs",
 	);
 	expect(formatStatus(installed)).toContain(
 		"            chopin connect last ran /usr/bin/other-agent --acp and the Planners Chopin asks for, "
-			+ "on https://chopin.example; run chopin service install to use it",
+			+ "on https://chopin.example, which the service doesn't run",
 	);
 	let same = formatStatus({ ...installed, lastConnect: runs }).join("\n");
 	expect(same).not.toContain("last ran");
@@ -417,7 +405,7 @@ test("status of an unpaired machine asks Chopin nothing", async () => {
 	});
 	expect(report.connectors).toEqual([]);
 	let text = formatStatus(report).join("\n");
-	expect(text).toContain(`Machine:    not paired with ${server.url}; run \`${SELF} pair\``);
+	expect(text).toContain(`Machine:    not paired with ${server.url}; \`${SELF} connect\` pairs it`);
 	expect(text).toContain("Connector:  not running");
 });
 
@@ -487,7 +475,7 @@ test("status reports the HTTP status of a gateway that answers with an empty bod
 // Under a temporary HOME; and chopin-on-host refuses this machine's service manager, so the service
 // is unknown, saying why, and nothing is read or run.
 test.skipIf(process.platform === "win32")(
-	"chopin status --json reads the base dir it is given and prints the report",
+	"chopin status --json reads the state directory CHOPIN_HOME names and prints the report",
 	async () => {
 		using server = chopin(() => Response.json({ id: "m1", label: "build-box", login: "ada" }));
 		let { directory, host } = await machine(server.url);
@@ -497,10 +485,13 @@ test.skipIf(process.platform === "win32")(
 			join(import.meta.dir, "testing", "chopin-on-host.ts"),
 			"status",
 			"--json",
-			"--base-dir",
-			directory,
 		], {
-			env: { PATH: process.env.PATH, HOME: host.home, CHOPIN_URL: server.url },
+			env: {
+				PATH: process.env.PATH,
+				HOME: host.home,
+				CHOPIN_URL: server.url,
+				CHOPIN_HOME: directory,
+			},
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -544,9 +535,11 @@ test.skipIf(process.platform === "win32")(
 			"--no-env-file",
 			join(import.meta.dir, "testing", "chopin-on-host.ts"),
 			"status",
-			"--base-dir",
-			directory,
-		], { env: { PATH: process.env.PATH, HOME: host.home }, stdout: "pipe", stderr: "pipe" });
+		], {
+			env: { PATH: process.env.PATH, HOME: host.home, CHOPIN_HOME: directory },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
 		let [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 		expect(code).toBe(0);
 		expect(stdout).toContain(`Server:     ${server.url} (saved by chopin connect)\n`);
@@ -610,7 +603,7 @@ test("status says, on Windows, what chopin windows setup did", async () => {
 			helper: { running: true, version: "0.1.0" },
 			projection: true,
 			projectedFileSystem: false,
-			smbNtlm: { state: "blocked", exceptions: ["nas.example.com"], changedByChopin: true },
+			smbNtlm: { state: "blocked", exceptions: ["nas.example.com"] },
 		}),
 	});
 	let text = formatStatus(report).join("\n");
@@ -620,7 +613,7 @@ test("status says, on Windows, what chopin windows setup did", async () => {
 		"Projected File System: off, so a launch can't read its repository's source. Run `chopin windows setup --for <user>` as an administrator.",
 	);
 	expect(text).toContain(
-		"NTLM sign-ins to file shares: refused, except to nas.example.com; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+		"NTLM sign-ins to file shares: refused, except to nas.example.com",
 	);
 	expect(text).toContain("Teammates' launches: taken here, each in a Windows session of its own");
 	// Nothing of it anywhere but Windows.
@@ -633,7 +626,7 @@ const NO_AUTO_LOGON = async () => ({
 	helper: { running: true as const, version: "0.1.0" },
 	projection: true,
 	projectedFileSystem: true,
-	smbNtlm: { state: "blocked" as const, exceptions: [], changedByChopin: false },
+	smbNtlm: { state: "blocked" as const, exceptions: [] },
 	signIn: { account: "VM1\\chopin", computer: "VM1", session: 1 },
 });
 

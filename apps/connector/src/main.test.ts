@@ -152,7 +152,7 @@ async function connect(
 		env: {
 			...process.env,
 			CHOPIN_URL: url,
-			CHOPIN_CONNECTOR_STATE_DIR: directory,
+			CHOPIN_HOME: directory,
 			CHOPIN_POOL_KEY: POOL_KEY,
 			...extra,
 			PATH: [extra.PATH ?? process.env.PATH, programs].join(delimiter),
@@ -470,65 +470,19 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	for (let refused of [unsized, given, older, changed]) expect(refused.requests).toEqual([]);
 });
 
-test.skipIf(process.platform === "win32")(
-	"pair --pool on a Linux machine asks its MXC first, and one whose MXC can't run launches apart is never paired",
-	async () => {
-		let state = await mkdtemp(join(scratch, "state-"));
-		let asked: string[] = [];
-		let chopin = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch: request => {
-				asked.push(new URL(request.url).pathname);
-				return Response.json({ token: `chopin_m_${"P".repeat(43)}` });
-			},
-		});
-		try {
-			let child = Bun.spawn([
-				process.execPath,
-				"-e",
-				`import { runCli } from ${JSON.stringify(join(import.meta.dir, "main.ts"))};
-				await runCli(["pair", "--pool"], {
-					support: { platform: "linux", arch: "x64", exists: () => true, readWrite: () => true },
-					checkPool: async () => { throw new Error("MXC can't hold a launch to the proxy here."); },
-				});`,
-			], {
-				cwd: scratch,
-				env: {
-					...process.env,
-					CHOPIN_URL: `http://127.0.0.1:${chopin.port}`,
-					CHOPIN_CONNECTOR_STATE_DIR: state,
-					CHOPIN_POOL_KEY: `chopin_pk_${"K".repeat(43)}`,
-				},
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			expect(await child.exited).toBe(1);
-			expect(await new Response(child.stderr).text()).toContain(
-				"MXC can't hold a launch to the proxy here.",
-			);
-			expect(asked).toEqual([]);
-			expect(existsSync(join(state, "machine.json"))).toBe(false);
-		} finally {
-			await chopin.stop(true);
-		}
-	},
-);
-
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a sandbox's own loopback with where it is reached instead", () => {
 	let listed = refusalWords("registry.corp.example", 443, "not listed");
 	expect(listed).toStartWith(
-		"An agent's sandbox was kept from reaching registry.corp.example:443. To allow it: ",
+		"An agent's sandbox was kept from reaching registry.corp.example:443. To allow it, add "
+			+ "--sandbox-host registry.corp.example where this machine's image is prepared (",
 	);
-	expect(listed).toEndWith(
-		" connect --sandbox-host registry.corp.example, then service install again if it runs as a service.",
-	);
+	expect(listed).toEndWith(" connect --prepare).");
 	expect(refusalWords("Registry.Corp.Example.", 8443, "not listed")).toContain(
-		"--sandbox-host registry.corp.example:8443,",
+		"--sandbox-host registry.corp.example:8443 where",
 	);
 	for (let host of ["host.chopin.internal", "HOST.CHOPIN.INTERNAL."]) {
 		expect(refusalWords(host, 5432, "not listed"), host).toContain(
-			"--sandbox-host host.chopin.internal:5432,",
+			"--sandbox-host host.chopin.internal:5432 where",
 		);
 	}
 	expect(refusalWords("127.0.0.1", 19515, "own loopback")).toBe(
@@ -552,7 +506,7 @@ test("connect sends its protocol and stops when an older server refuses it", asy
 	expect(result.requests).toEqual([
 		["/api/connector/pairings", VERSION, String(CONNECTOR_PROTOCOL)],
 	]);
-	// A connect that never connected saves nothing for service install.
+	// A connect that never connected saves nothing for the service.
 	expect(await Bun.file(join(result.directory, "config.json")).exists()).toBe(false);
 });
 
@@ -736,7 +690,7 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test("connect saves the sandbox's hosts for service install, says where agents run, and refuses nonsense before it pairs", async () => {
+test("connect saves the sandbox's hosts for its service, says where agents run, and refuses nonsense before it pairs", async () => {
 	let started = await connect("nothing", [
 		"--capability",
 		"size:8",
@@ -837,13 +791,13 @@ test.skipIf(process.platform === "win32")(
 			.toEqual([join(only, "shell-agent")]);
 		expect(warned.stderr).toContain(
 			`shell-agent is ${join(only, "shell-agent")}, which lasts only as long as this shell, so `
-				+ "chopin service install will refuse it.",
+				+ "--install-service will refuse it.",
 		);
 	},
 );
 
 /**
- * The settings `chopin service install` copied for a service that runs on `server`, which locks the
+ * The settings `--install-service` copied for a service that runs on `server`, which locks the
  * base dir (see `serviceLock`).
  */
 function installed(directory: string, server: string) {
@@ -901,7 +855,7 @@ test("a prepared image's service checks what was staged as its boot does, and st
 	expect(result.requests).toEqual([]);
 });
 
-test("connect --service stops until service install has saved what it runs", async () => {
+test("connect --service stops until --install-service has saved what it runs", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
 	let settings = { server: "https://x.example", command: ["agent"], pool: true };
 	await writeFile(
@@ -911,7 +865,7 @@ test("connect --service stops until service install has saved what it runs", asy
 	let result = await connect("pairing", ["--service"], directory);
 	expect(result.code).toBe(1);
 	expect(result.stderr).toBe(
-		"Run chopin connect once first, then chopin service install.\n",
+		"Run chopin connect --install-service, which installs the service once it has connected.\n",
 	);
 	expect(result.requests).toEqual([]);
 	for (let args of [["--service", "--", "agent"], ["--service", "--planner-command", "planner"]]) {
@@ -921,7 +875,7 @@ test("connect --service stops until service install has saved what it runs", asy
 	}
 });
 
-test("connect while a connector runs is refused, and while the service runs saves its settings as the last connect only and leaves the service alone", async () => {
+test("connect while a connector runs is refused, and while the service runs too, changing nothing", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
 	// A terminal's connect holds the base dir: refused, and nothing is saved.
 	await serviceLock(directory, false);
@@ -934,35 +888,21 @@ test("connect while a connector runs is refused, and while the service runs save
 	await installed(directory, "https://service.example");
 	let before = JSON.parse(await readFile(join(directory, "config.json"), "utf8")).service;
 	await serviceLock(directory);
-	let saved = await connect(
+	// A pool machine connects once, as it first boots: beside its service, nothing changes.
+	let beside = await connect(
 		"pairing",
 		["--capability", "size:8", "--", "new-agent", "--acp"],
 		directory,
 	);
-	expect(saved.code).toBe(0);
-	expect(saved.stdout).toBe(
-		"The chopin service is running on this machine. Saved your settings; run chopin service "
-			+ "install to use them.\n",
+	expect(beside.code).toBe(1);
+	expect(beside.stderr).toBe(
+		"The chopin service is running on this machine, on the settings it was installed with, so "
+			+ "nothing changed. A pool machine is connected once, as it first boots.\n",
 	);
-	expect(saved.requests).toEqual([]);
+	expect(beside.requests).toEqual([]);
 	let config = JSON.parse(await readFile(join(directory, "config.json"), "utf8"));
-	expect(config.connect).toEqual({
-		server: saved.url,
-		command: [program(programs, "new-agent"), "--acp"],
-		plannerCommand: [],
-		pool: true,
-		capabilities: ["size:8"],
-	});
+	expect(config.connect).toBeUndefined();
 	expect(config.service).toEqual(before);
-	// Arguments connect refuses are never saved.
-	let invalid = await connect(
-		"pairing",
-		["--capability", "size:8", "--env", "CHOPIN_URL=https://x", "--", "a"],
-		directory,
-	);
-	expect(invalid.code).toBe(1);
-	expect(JSON.parse(await readFile(join(directory, "config.json"), "utf8")).connect.command)
-		.toEqual([program(programs, "new-agent"), "--acp"]);
 
 	// The service, started again, runs its own settings: the server it was installed with.
 	await rm(lockPath(directory, directory));
@@ -972,19 +912,18 @@ test("connect while a connector runs is refused, and while the service runs save
 });
 
 test.skipIf(process.platform === "win32")(
-	"service install runs the agent connect found on its PATH, not one another shell's PATH finds",
+	"the service runs the agent connect found on its PATH, not one another shell's PATH finds",
 	async () => {
 		let directory = await realpath(await mkdtemp(join(scratch, "state-")));
-		// Two installs of the same agent: connect's shell finds one, service install's the other.
+		// Two installs of the same agent: connect's shell finds one, the service's PATH the other.
 		let [checked, other] = [join(scratch, "install-a"), join(scratch, "install-b")];
 		for (let bin of [checked, other]) {
 			await mkdir(bin, { recursive: true });
 			await writeFile(join(bin, "atomic-acp"), "#!/bin/sh\n", { mode: 0o755 });
 		}
 		await installed(directory, "https://service.example");
-		await serviceLock(directory);
 		let saved = await connect(
-			"pairing",
+			"nothing",
 			["--capability", "size:8", "--agent", "atomic"],
 			directory,
 			{
@@ -992,7 +931,6 @@ test.skipIf(process.platform === "win32")(
 			},
 		);
 		expect(saved.code, saved.stderr).toBe(0);
-		await rm(lockPath(directory, directory));
 		let host: ServiceHost = {
 			platform: "linux",
 			home: await realpath(await mkdtemp(join(scratch, "home-"))),
@@ -1009,7 +947,7 @@ test.skipIf(process.platform === "win32")(
 		expect(formatStatus({ ...report, service: { ...service, notes: [] } })).toContain(
 			`            chopin connect last ran --agent atomic (${
 				join(checked, "atomic-acp")
-			}), on ${saved.url}; run chopin service install to use it`,
+			}), on ${saved.url}, which the service doesn't run`,
 		);
 		await installService(host, { executable: "/opt/chopin/bin/chopin", directory });
 		let config = JSON.parse(await readFile(join(directory, "config.json"), "utf8"));
@@ -1148,8 +1086,8 @@ test.skipIf(process.platform === "win32")(
 
 test("a connect another connector's base dir is locked by opens no sandbox, so it builds and prunes no tools and exits", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
-	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
-	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
+	let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+	process.env.CHOPIN_HOME = directory;
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	// The running connector.
 	let release = await lockWorkspace(directory, directory);
@@ -1175,7 +1113,7 @@ test("a connect another connector's base dir is locked by opens no sandbox, so i
 		process.exitCode = 0;
 		await release();
 		for (
-			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
+			let [name, value] of [["CHOPIN_HOME", before.state], [
 				"CHOPIN_URL",
 				before.url,
 			]]
@@ -1186,33 +1124,11 @@ test("a connect another connector's base dir is locked by opens no sandbox, so i
 	}
 });
 
-test("service install on a Linux pool machine refuses beside a running chopin, whose launches are in the state directory it would check", async () => {
+test("connect --install-service refuses beside a running chopin, whose launches are in the state directory it would check, and installs nothing", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
-	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
-	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
-	delete process.env.CHOPIN_URL;
-	await writeFile(
-		join(directory, "config.json"),
-		JSON.stringify({
-			connect: {
-				server: "http://127.0.0.1:9",
-				command: ["agent"],
-				planners: [],
-				plannerCommand: [],
-				pool: true,
-				capabilities: ["size:8"],
-			},
-		}),
-	);
-	// Paired, so nothing but the running connector stops it.
-	await writeFile(
-		join(directory, "machine.json"),
-		JSON.stringify({
-			servers: {
-				"http://127.0.0.1:9": { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true },
-			},
-		}),
-	);
+	let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+	process.env.CHOPIN_HOME = directory;
+	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let home = await realpath(await mkdtemp(join(scratch, "home-")));
 	let { host, calls } = recordingHost(home);
 	// The running connector.
@@ -1225,7 +1141,16 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 		return true;
 	}) as typeof process.stderr.write;
 	try {
-		await runCli(["service", "install"], {
+		await runCli([
+			"connect",
+			"--install-service",
+			"--capability",
+			"size:8",
+			"--install",
+			"true",
+			"--",
+			"agent",
+		], {
 			host,
 			executable: process.execPath,
 			support: { ...SUPPORTED_HOST, platform: "linux" },
@@ -1236,8 +1161,7 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 			},
 		});
 		expect(process.exitCode).toBe(1);
-		expect(said).toContain("chopin is running on this pool machine");
-		expect(said).toContain("Nothing was installed.");
+		expect(said).toContain("is already locked by a running connector");
 		expect(opened).toBe(0);
 		// The service manager was never asked, and no unit was written.
 		expect(calls).toEqual([]);
@@ -1247,7 +1171,7 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 		process.exitCode = 0;
 		await release();
 		for (
-			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
+			let [name, value] of [["CHOPIN_HOME", before.state], [
 				"CHOPIN_URL",
 				before.url,
 			]]
@@ -1267,7 +1191,7 @@ test("chopin windows sets up no machine under bun test, whatever stands in for i
 		return true;
 	}) as typeof process.stderr.write;
 	try {
-		for (let args of [["setup"], ["uninstall"], ["allow-ntlm"], ["smb-exception", "list"]]) {
+		for (let args of [["setup", "--for", "chopin"], ["allow-ntlm"], ["smb-exception", "list"]]) {
 			said = "";
 			await runCli(["windows", ...args], { host });
 			expect(process.exitCode).toBe(1);
@@ -1283,6 +1207,115 @@ test("chopin windows sets up no machine under bun test, whatever stands in for i
 		process.stderr.write = write;
 		process.exitCode = 0;
 	}
+});
+
+test("what a person's own machine took is gone: its commands are unknown, and its options and variables refused, before anything runs", async () => {
+	let directory = await mkdtemp(join(scratch, "state-"));
+	let before = {
+		state: process.env.CHOPIN_HOME,
+		url: process.env.CHOPIN_URL,
+		acp: process.env.CHOPIN_ACP_COMMAND,
+	};
+	process.env.CHOPIN_HOME = directory;
+	process.env.CHOPIN_URL = "http://127.0.0.1:9";
+	let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
+	let opened = 0;
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	let run = async (argv: string[]) => {
+		said = "";
+		process.exitCode = 0;
+		await runCli(argv, {
+			host,
+			executable: process.execPath,
+			support: SUPPORTED_HOST,
+			recipes: hostRecipes,
+			openSandbox: async options => {
+				opened++;
+				return hostSandbox({ work: join(options.directory, "work") });
+			},
+		});
+		return { code: process.exitCode, said };
+	};
+	try {
+		for (let command of ["pair", "unpair", "update", "service"]) {
+			let ran = await run([command]);
+			expect(ran.code, command).toBe(1);
+			expect(ran.said, command).toStartWith(`Unknown command: ${command}\n\nUsage:`);
+		}
+		let agent = ["--capability", "size:8", "--", "agent"];
+		for (
+			let given of [
+				["--checkout", "/work/score"],
+				["--key", `chopin_k_${"K".repeat(43)}`],
+				["--label", "box"],
+				["--planner", "https://chopin.example/doc"],
+				["--keep-runs", "3"],
+				["--sandbox-write", "/work"],
+				["--sandbox-hide", "/work/secret"],
+				["--base-dir", directory],
+				["--skip-check"],
+				["--no-planner-spare"],
+				["--allow-downgrade"],
+				["--yes"],
+			]
+		) {
+			let ran = await run(["connect", ...given, ...agent]);
+			expect(ran.code, given[0]).toBe(2);
+			expect(ran.said, given[0]).toBe(`Unknown option: ${given[0]}\n`);
+		}
+		let status = await run(["status", "--base-dir", directory]);
+		expect(status).toEqual({ code: 2, said: "Unknown option: --base-dir\n" });
+		// An agent's command comes only after --: CHOPIN_ACP_COMMAND says nothing.
+		process.env.CHOPIN_ACP_COMMAND = JSON.stringify(["agent"]);
+		let unnamed = await run(["connect", "--capability", "size:8"]);
+		expect(unnamed.code).toBe(1);
+		expect(unnamed.said).toStartWith("Usage: CHOPIN_URL=https://your-instance");
+		// Nothing was paired, saved, opened or asked of the service manager.
+		expect(opened).toBe(0);
+		expect(calls).toEqual([]);
+		for (let file of ["machine.json", "config.json"]) {
+			expect(existsSync(join(directory, file)), file).toBe(false);
+		}
+	} finally {
+		process.stderr.write = write;
+		process.exitCode = 0;
+		for (
+			let [name, value] of [
+				["CHOPIN_HOME", before.state],
+				["CHOPIN_URL", before.url],
+				["CHOPIN_ACP_COMMAND", before.acp],
+			]
+		) {
+			if (value === undefined) delete process.env[name!];
+			else process.env[name!] = value;
+		}
+	}
+});
+
+test("--pool, which every connect is, is taken and changes nothing", async () => {
+	let pooled = await connect("nothing", ["--pool", "--capability", "size:8", "--", "agent"]);
+	let plain = await connect("nothing", ["--capability", "size:8", "--", "agent"]);
+	for (let run of [pooled, plain]) {
+		expect(run.code, run.stderr).toBe(0);
+		// It paired into the pool, and registered as a pool machine.
+		expect(run.bodies[0]).toEqual([
+			"/api/connector/pairings",
+			{ label: expect.any(String), pool: true, key: POOL_KEY },
+		]);
+		expect(run.about[0]![CONNECTOR_POOL_HEADER]).toBe("1");
+	}
+	let saved = async (run: typeof plain) => {
+		let { server, ...settings } =
+			JSON.parse(await readFile(join(run.directory, "config.json"), "utf8")).connect;
+		expect(server).toBe(run.url);
+		return settings;
+	};
+	expect(await saved(pooled)).toEqual(await saved(plain));
 });
 
 test("an unknown command is named as the terminal shows it, before the help as it is laid out", async () => {
@@ -1307,113 +1340,145 @@ test("an unknown command is named as the terminal shows it, before the help as i
 	}
 });
 
-test("service install on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed", async () => {
-	let directory = await mkdtemp(join(scratch, "state-"));
-	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
-	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
-	delete process.env.CHOPIN_URL;
-	let write = (version: string) =>
-		writeFile(
-			join(directory, "config.json"),
-			JSON.stringify({
-				connect: {
-					server: "http://127.0.0.1:9",
-					command: ["agent"],
-					install: ["true"],
-					planners: [],
-					plannerCommand: [],
-					pool: true,
-					capabilities: ["size:8"],
-					prepared: { version, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
-				},
-			}),
-		);
-	await writeFile(
-		join(directory, "machine.json"),
-		JSON.stringify({
-			servers: {
-				"http://127.0.0.1:9": { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true },
-			},
-		}),
-	);
-	let home = await realpath(await mkdtemp(join(scratch, "home-")));
-	let { host, calls: ran } = recordingHost(home, {
-		answer: line =>
-			line === "systemctl --user show --property=Version"
-				? { stdout: "Version=255\n" }
-				: line.startsWith("loginctl show-user")
-				? { stdout: "yes\n" }
-				: line.startsWith("systemctl --user is-active")
-				? { code: 3, stdout: "inactive\n" }
-				: undefined,
-	});
-	let opened: Array<{ prepared?: boolean }> = [];
-	let install = () =>
-		runCli(["service", "install", "--skip-check"], {
-			host,
-			executable: process.execPath,
-			support: { ...SUPPORTED_HOST, platform: "linux" },
-			recipes: hostRecipes,
-			openSandbox: async options => {
-				opened.push(options.prepared ? { prepared: true } : {});
-				return hostSandbox({ work: join(options.directory, "work") });
+test(
+	"connect --install-service on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed",
+	async () => {
+		// Chopin, as far as a connection that stops once it is serving needs it.
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/connections") {
+					return Response.json({ token: "connection-token" });
+				}
+				if (path !== "/connector/mcp") return new Response(null, { status: 404 });
+				let server = new Server({ name: "fake-chopin", version: "1" }, {
+					capabilities: { tools: {} },
+				});
+				server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+				server.setRequestHandler(CallToolRequestSchema, async () => ({
+					content: [{ type: "text", text: "{}" }],
+				}));
+				let transport = new WebStandardStreamableHTTPServerTransport({
+					sessionIdGenerator: undefined,
+					enableJsonResponse: true,
+				});
+				await server.connect(transport);
+				return transport.handleRequest(request);
 			},
 		});
-	let said = "";
-	let stderr = process.stderr.write.bind(process.stderr);
-	process.stderr.write = ((chunk: string | Uint8Array) => {
-		said += String(chunk);
-		return true;
-	}) as typeof process.stderr.write;
-	try {
-		await write("0.0.1");
-		await install();
-		expect(process.exitCode).toBe(1);
-		expect(said).toContain(
-			`prepared by chopin 0.0.1, and this is chopin ${VERSION}, so nothing started`,
+		let url = `http://127.0.0.1:${chopin.port}`;
+		let directory = await mkdtemp(join(scratch, "state-"));
+		let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+		process.env.CHOPIN_HOME = directory;
+		delete process.env.CHOPIN_URL;
+		// What the image's --prepare saved, with an agent that answers its start check.
+		let write = (version: string) =>
+			writeFile(
+				join(directory, "config.json"),
+				JSON.stringify({
+					connect: {
+						server: url,
+						command: [process.execPath, join(import.meta.dir, "testing", "fake-agent.ts")],
+						install: ["true"],
+						plannerCommand: [],
+						pool: true,
+						capabilities: ["tool:verus"],
+						prepared: { version, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+					},
+				}),
+			);
+		await writeFile(
+			join(directory, "machine.json"),
+			JSON.stringify({
+				servers: { [url]: { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true } },
+			}),
 		);
-		expect({ opened, ran }).toEqual({ opened: [], ran: [] });
-		// What was staged is this chopin's: it opens them prepared, building and installing nothing,
-		// then installs the service with the stand-in it was given for this machine's service manager.
-		process.exitCode = 0;
-		await write(VERSION);
-		await install();
-		expect(opened, said).toEqual([{ prepared: true }]);
-		expect(process.exitCode, said).toBe(0);
-		expect(ran).toEqual([
-			"systemctl --user show --property=Version",
-			"loginctl show-user ada --property=Linger --value",
-			"systemctl --user is-active chopin.service",
-			"systemctl --user daemon-reload",
-			"systemctl --user enable --now chopin.service",
-		]);
-		expect(
-			(await readFile(join(home, ".config", "systemd", "user", "chopin.service"), "utf8"))
-				.match(/^ExecStart=.*$/m)?.[0],
-		).toBe(
-			`ExecStart="${process.execPath}" "connect" "--base-dir" "${await realpath(
-				directory,
-			)}" "--service"`,
-		);
-	} finally {
-		process.stderr.write = stderr;
-		process.exitCode = 0;
-		for (
-			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
-				"CHOPIN_URL",
-				before.url,
-			]]
-		) {
-			if (value === undefined) delete process.env[name!];
-			else process.env[name!] = value;
+		let home = await realpath(await mkdtemp(join(scratch, "home-")));
+		let { host, calls: ran } = recordingHost(home, {
+			answer: line =>
+				line === "systemctl --user show --property=Version"
+					? { stdout: "Version=255\n" }
+					: line.startsWith("loginctl show-user")
+					? { stdout: "yes\n" }
+					: line.startsWith("systemctl --user is-active")
+					? { code: 3, stdout: "inactive\n" }
+					: undefined,
+		});
+		let opened: Array<{ prepared?: boolean }> = [];
+		// The boot's connect: given no settings but the size the VM was made for.
+		let boot = () =>
+			runCli(["connect", "--install-service", "--capability", "size:8"], {
+				host,
+				executable: process.execPath,
+				support: { ...SUPPORTED_HOST, platform: "linux" },
+				recipes: hostRecipes,
+				openSandbox: async options => {
+					opened.push(options.prepared ? { prepared: true } : {});
+					return hostSandbox({ work: join(options.directory, "work") });
+				},
+			});
+		let said = "";
+		let stdout = process.stdout.write.bind(process.stdout);
+		let stderr = process.stderr.write.bind(process.stderr);
+		let hear = ((chunk: string | Uint8Array) => {
+			said += String(chunk);
+			return true;
+		}) as typeof process.stderr.write;
+		process.stdout.write = hear;
+		process.stderr.write = hear;
+		try {
+			await write("0.0.1");
+			await boot();
+			expect(process.exitCode).toBe(1);
+			expect(said).toContain(
+				`prepared by chopin 0.0.1, and this is chopin ${VERSION}, so nothing started`,
+			);
+			expect({ opened, ran }).toEqual({ opened: [], ran: [] });
+			// What was staged is this chopin's: its connect, then its service's check, open them prepared,
+			// building and installing nothing, and the service is installed with the stand-in it was given
+			// for this machine's service manager.
+			process.exitCode = 0;
+			await write(VERSION);
+			await boot();
+			expect(process.exitCode, said).toBe(0);
+			expect(opened, said).toEqual([{ prepared: true }, { prepared: true }]);
+			expect(ran).toEqual([
+				"systemctl --user show --property=Version",
+				"loginctl show-user ada --property=Linger --value",
+				"systemctl --user is-active chopin.service",
+				"systemctl --user daemon-reload",
+				"systemctl --user enable --now chopin.service",
+			]);
+			let unit = await readFile(join(home, ".config", "systemd", "user", "chopin.service"), "utf8");
+			expect(unit.match(/^ExecStart=.*$/m)?.[0]).toBe(
+				`ExecStart="${process.execPath}" "connect" "--service"`,
+			);
+			expect(unit).toContain(`Environment="CHOPIN_HOME=${await realpath(directory)}"\n`);
+		} finally {
+			process.stdout.write = stdout;
+			process.stderr.write = stderr;
+			process.exitCode = 0;
+			await chopin.stop(true);
+			for (
+				let [name, value] of [["CHOPIN_HOME", before.state], [
+					"CHOPIN_URL",
+					before.url,
+				]]
+			) {
+				if (value === undefined) delete process.env[name!];
+				else process.env[name!] = value;
+			}
 		}
-	}
-});
+	},
+	60_000,
+);
 
 test("a connect whose agent fails its start check lets go of its sandbox and the base dir", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
-	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
-	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
+	let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+	process.env.CHOPIN_HOME = directory;
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let opened = 0;
 	let closed = 0;
@@ -1451,7 +1516,7 @@ test("a connect whose agent fails its start check lets go of its sandbox and the
 	} finally {
 		process.exitCode = 0;
 		for (
-			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
+			let [name, value] of [["CHOPIN_HOME", before.state], [
 				"CHOPIN_URL",
 				before.url,
 			]]
@@ -1471,8 +1536,8 @@ test("a connect removes what guest launches of a connector that crashed left, on
 	await writeFile(join(left, "launch.tokens", "github"), `ghs_${"L".repeat(36)}`);
 	await mkdir(join(directory, "guests", "planners"), { recursive: true });
 	await writeFile(join(directory, "guests", "planners", "D_1.disk"), "");
-	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
-	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
+	let before = { state: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+	process.env.CHOPIN_HOME = directory;
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let leftAsItOpened: boolean | undefined;
 	let forgotten: string[] = [];
@@ -1512,7 +1577,7 @@ test("a connect removes what guest launches of a connector that crashed left, on
 	} finally {
 		process.exitCode = 0;
 		for (
-			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
+			let [name, value] of [["CHOPIN_HOME", before.state], [
 				"CHOPIN_URL",
 				before.url,
 			]]

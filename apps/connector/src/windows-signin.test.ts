@@ -44,7 +44,7 @@ test("chopin in the services' session is refused, saying why and how to run it i
 		"chopin can't run Chopin's work from here: Windows makes the session each agent runs in only for a program in a sign-in.",
 	);
 	expect(refusal?.reason).toBe("This chopin runs in Windows' session 0, where services run.");
-	expect(refusal?.fix).toContain("chopin service install");
+	expect(refusal?.fix).toContain("chopin connect --install-service");
 	expect(refusal?.fix).toContain("auto-logon");
 	expect(signInRefusal({ account: "VM1\\pool", computer: "VM1", session: 1 })).toBeUndefined();
 });

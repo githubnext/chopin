@@ -460,7 +460,11 @@ export function resourcesWords(
 			: `Each agent boots with ${sizeWords(planner)}`
 	} and ${builds}, but agents aren't held to ${limits} together: ${why}${
 		detail ? ` (${detail})` : ""
-	}.${service ? " To hold them to it: chopin service install." : ""}`;
+	}.${
+		service
+			? " To hold them to it, run chopin as its service: chopin connect --install-service."
+			: ""
+	}`;
 }
 
 /** `<base>/resources.json`: the limits each Chopin server last said its owner saved. */

@@ -79,11 +79,6 @@ export type StatusReport = {
 		 * Chopin or it is Auto, as many as the machine's limits hold side by side.
 		 */
 		builds?: { count: number; saved: boolean };
-		/**
-		 * It drains (`chopin service drain`): `since` when (ISO 8601), and how many `runs` and Planner
-		 * backends (`planners`) it still runs; it starts nothing new.
-		 */
-		draining?: { since: string; runs: number; planners: number };
 		/** It is a pool machine's connector, which the server owns. */
 		pool?: true;
 	}>;
@@ -92,8 +87,6 @@ export type StatusReport = {
 	 * every machine chopin runs is one.
 	 */
 	pool: boolean;
-	/** Whether its running connector drains, taking no new launches (see `connectors[].draining`). */
-	draining: boolean;
 	/**
 	 * What the machine has that a launch may need, as it tells Chopin: its OS and architecture, and
 	 * each `--capability` the service, or else the last connect, runs with.
@@ -110,9 +103,9 @@ export type StatusReport = {
 	windows?: WindowsSetupReport;
 	log: string;
 	baseDir: string;
-	/** What the installed service runs, as `chopin service install` copied it. */
+	/** What the installed service runs, as `connect --install-service` copied it. */
 	serviceRuns: ConnectSettings | null;
-	/** What the last `chopin connect` that connected ran, which the next install copies. */
+	/** What the last `chopin connect` that connected ran. */
 	lastConnect: ConnectSettings | null;
 };
 
@@ -219,19 +212,9 @@ export async function collectStatus(options: {
 				}
 				: {}),
 			...(item.builds ? { builds: item.builds } : {}),
-			...(item.draining
-				? {
-					draining: {
-						since: new Date(item.draining.since).toISOString(),
-						runs: item.draining.runs,
-						planners: item.draining.planners,
-					},
-				}
-				: {}),
 			...(item.pool ? { pool: true as const } : {}),
 		})),
 		pool: true,
-		draining: held.some(item => item.running && item.draining),
 		capabilities: machineCapabilities((config.service?.settings ?? config.connect)?.capabilities),
 		service,
 		...(options.sandbox
@@ -314,7 +297,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 	// What Chopin answered, or how asking it failed.
 	let detail = shownText(machine.detail ?? "");
 	let pairing = {
-		"not-paired": `not paired with ${report.server.origin}; run \`${SELF} pair\``,
+		"not-paired": `not paired with ${report.server.origin}; \`${SELF} connect\` pairs it`,
 		accepted: `${named}; Chopin accepts it`,
 		revoked: `${named}; Chopin no longer accepts it (${detail}). ${PAIR_AGAIN}`,
 		reauthorize: `${named}; GitHub no longer accepts its authorization. ${PAIR_AGAIN}`,
@@ -344,17 +327,6 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 					]
 					: []),
 				"  A pool machine: it runs the work Chopin places here, for anyone it lets in",
-				...(item.draining
-					? [
-						`  Draining since ${
-							ago(item.draining.since, now)
-						}: it starts nothing new; ${item.draining.runs} ${
-							item.draining.runs === 1 ? "run" : "runs"
-						} and ${item.draining.planners} ${
-							item.draining.planners === 1 ? "Planner" : "Planners"
-						} still running`,
-					]
-					: []),
 				...(item.canRunPlanners ? ["  Can run the Planners Chopin asks for"] : []),
 				...failures.filter(failure =>
 					failure.kind === "planner" && failure.document
@@ -388,11 +360,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 				more(`definition: ${service.definition}`),
 				...(runs ? [more(`runs ${describe(runs)}`)] : []),
 				...(last && !Bun.deepEquals(last, runs)
-					? [
-						more(
-							`chopin connect last ran ${describe(last)}; run chopin service install to use it`,
-						),
-					]
+					? [more(`chopin connect last ran ${describe(last)}, which the service doesn't run`)]
 					: []),
 				...service.notes.map(more),
 			]),

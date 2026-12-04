@@ -545,7 +545,7 @@ export function checkStatePath(path: string) {
 		if (there[index] !== 0xffffffff && there[index]! & 0x400) {
 			throw new Error(
 				`${at} is a link, which chopin never follows to keep this machine's token. Give a folder `
-					+ "under your profile with --base-dir or CHOPIN_HOME.",
+					+ "under your profile with CHOPIN_HOME.",
 			);
 		}
 	}
@@ -558,7 +558,7 @@ export function checkStatePath(path: string) {
 			throw new Error(
 				`Other Windows accounts may rename or replace what chopin would make in ${deepest}, on the way `
 					+ `to ${path}, so chopin won't keep this machine's token there. Give a folder under your `
-					+ "profile with --base-dir or CHOPIN_HOME.",
+					+ "profile with CHOPIN_HOME.",
 			);
 		}
 	}
@@ -574,8 +574,7 @@ export function checkStatePath(path: string) {
 		if (taken) {
 			throw new Error(
 				`Other Windows accounts may rename or replace ${taken}, which ${path} is in, so chopin won't `
-					+ "keep this machine's token there. Give a folder under your profile with --base-dir or "
-					+ "CHOPIN_HOME.",
+					+ "keep this machine's token there. Give a folder under your profile with CHOPIN_HOME.",
 			);
 		}
 	}

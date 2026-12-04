@@ -31,7 +31,7 @@ test.skipIf(process.platform === "win32")(
 		// As on a machine whose ~/.local is a link to another disk.
 		let scratch = await realpath(await mkdtemp(join(tmpdir(), "chopin-linked-state-")));
 		let saved = Object.fromEntries(
-			["CHOPIN_HOME", "CHOPIN_CONNECTOR_STATE_DIR", "XDG_STATE_HOME"].map(name => [
+			["CHOPIN_HOME", "XDG_STATE_HOME"].map(name => [
 				name,
 				process.env[name],
 			]),
@@ -43,10 +43,9 @@ test.skipIf(process.platform === "win32")(
 			let real = join(scratch, "disk", ".local", "state", "chopin", "connector");
 			// The default, under XDG_STATE_HOME, before the connector made it.
 			delete process.env.CHOPIN_HOME;
-			delete process.env.CHOPIN_CONNECTOR_STATE_DIR;
 			process.env.XDG_STATE_HOME = join(scratch, "home", ".local", "state");
 			expect(stateDirectory()).toBe(real);
-			// --base-dir, once it is there.
+			// CHOPIN_HOME, once it is there.
 			process.env.CHOPIN_HOME = join(scratch, "home", ".local", "state", "chopin", "connector");
 			await mkdir(process.env.CHOPIN_HOME, { recursive: true });
 			expect(stateDirectory()).toBe(real);

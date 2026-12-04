@@ -83,12 +83,12 @@ export function servicePath(platform: NodeJS.Platform, env: Env, agentDirectory:
 export type ServiceProgram = {
 	/** The absolute path of the installed chopin. */
 	executable: string;
-	/** The state directory, passed as `--base-dir`; config.json, machine.json and the log live there. */
+	/** The state directory, given as CHOPIN_HOME; config.json, machine.json and the log live there. */
 	directory: string;
 };
 
-export const CONNECT_FIRST = "Run chopin connect once first, then chopin service "
-	+ "install.";
+export const CONNECT_FIRST = "Run chopin connect --install-service, which installs the service "
+	+ "once it has connected.";
 
 export const UNIT = "chopin.service";
 /** The leaf of its cgroup chopin's own processes run in, beside its agents' (see `cgroupCap`). */
@@ -109,12 +109,11 @@ export function logPath(platform: NodeJS.Platform, directory: string) {
 }
 
 /**
- * `chopin connect`'s arguments under the service. `--service` runs the settings install copied
- * into config.json and marks its lock as the service's.
+ * `chopin connect`'s arguments under the service, which finds its state directory in CHOPIN_HOME.
+ * `--service` runs the settings install copied into config.json and marks its lock as the
+ * service's.
  */
-export function serviceArguments(program: ServiceProgram) {
-	return ["connect", "--base-dir", program.directory, "--service"];
-}
+export const SERVICE_ARGUMENTS = ["connect", "--service"];
 
 function control(character: string) {
 	let code = character.charCodeAt(0);
@@ -149,7 +148,7 @@ export function unsupportedPath(platform: NodeJS.Platform, program: ServiceProgr
 			+ " a backslash. Nothing was installed. Copy chopin to a directory whose path has none,",
 			"then install the service with that copy, for example:",
 			`  sudo install -m 755 ${shellWord(program.executable)} /usr/local/bin/chopin`,
-			"  /usr/local/bin/chopin service install",
+			"  /usr/local/bin/chopin connect --install-service …",
 		].join("\n");
 	}
 	let used = Object.values(named).find(value => value.includes("%"));
@@ -199,7 +198,7 @@ export function systemdUnit(program: ServiceProgram, path: string, version?: num
 	let log = logPath("linux", program.directory).replaceAll("%", "%%");
 	let command = [
 		systemdQuote(program.executable, "executable"),
-		...serviceArguments(program).map(word => systemdQuote(word, "argument")),
+		...SERVICE_ARGUMENTS.map(word => systemdQuote(word, "argument")),
 	];
 	return [
 		"[Unit]",
@@ -212,6 +211,7 @@ export function systemdUnit(program: ServiceProgram, path: string, version?: num
 		`ExecStart=${command.join(" ")}`,
 		"WorkingDirectory=~",
 		`Environment=${systemdQuote(`PATH=${path}`, "setting")}`,
+		`Environment=${systemdQuote(`CHOPIN_HOME=${program.directory}`, "setting")}`,
 		"Restart=always",
 		"RestartSec=5",
 		"KillMode=mixed",
@@ -255,20 +255,23 @@ function taskSelector(name: string) {
 export type TaskAction = { execute: string; argument: string };
 
 /**
- * The task's action: cmd sets the service's PATH, then runs chopin. Task Scheduler cannot set a
- * variable itself. cmd reads & | < > ^ ( ) only outside double quotes, and every " toggles that,
+ * The task's action: cmd sets the service's state directory and PATH, then runs chopin. Task
+ * Scheduler cannot set a variable itself. cmd reads & | < > ^ ( ) only outside double quotes, and every " toggles that,
  * so each one it would read there is escaped with ^; chopin then splits the line as written.
  * /d skips cmd's AutoRun commands, /v:off keeps ! literal, and a % is refused before this.
  */
 export function taskAction(program: ServiceProgram, path: string, cmd: string): TaskAction {
-	let run = [`"${program.executable}"`, ...serviceArguments(program).map(windowsArgument)]
-		.join(" ");
+	let run = [`"${program.executable}"`, ...SERVICE_ARGUMENTS.map(windowsArgument)].join(" ");
 	let quoted = false;
 	let escaped = [...run].map(character => {
 		if (character === '"') quoted = !quoted;
 		return !quoted && /[&|<>^()]/.test(character) ? `^${character}` : character;
 	}).join("");
-	return { execute: cmd, argument: `/d /v:off /s /c "set "PATH=${path}" && ${escaped}"` };
+	return {
+		execute: cmd,
+		argument:
+			`/d /v:off /s /c "set "CHOPIN_HOME=${program.directory}" && set "PATH=${path}" && ${escaped}"`,
+	};
 }
 
 /**
@@ -540,16 +543,6 @@ async function links(platform: NodeJS.Platform, file: string) {
 	return [first, ...hops, end];
 }
 
-function release(version: string) {
-	return /^\d+\.\d+\.\d+/.test(version);
-}
-
-/** Whether the service manager has the service, whatever state it is in. */
-async function installed(host: ServiceHost) {
-	if (serviceManager(host.platform) !== "task-scheduler") return existsSync(definitionPath(host));
-	return !!await taskState(host);
-}
-
 async function writeDefinition(path: string, text: string) {
 	try {
 		await mkdir(posix.dirname(path), { recursive: true });
@@ -584,8 +577,7 @@ async function checkStart(settings: ConnectSettings, check: StartCheck) {
 			+ `${shownText(failed.how, { masked })}${
 				failed.stderr ? `: ${shownText(failed.stderr, { limit: 200, masked })}` : ""
 			}). Nothing was installed.`,
-			"Fix that and install again. For an agent that can't start without a terminal, pass "
-			+ "--skip-check.",
+			"Fix that, then run chopin connect --install-service again.",
 		].join("\n"),
 	);
 }
@@ -600,13 +592,12 @@ export type StartCheck = (settings: ConnectSettings) => Promise<AgentFailure | u
  * Install `program` as this user's service and start it, so it starts again by itself. It copies
  * what the last `chopin connect` ran, checked here first, server included, into config.json as
  * the service's own settings, which a later connect leaves alone. With `check`, it first readies
- * the service's sandboxes, and refuses an agent that doesn't answer ACP initialize. A service
- * an older chopin than one already installed is refused without `allowDowngrade`.
+ * the service's sandboxes, and refuses an agent that doesn't answer ACP initialize.
  */
 export async function installService(
 	host: ServiceHost,
 	program: ServiceProgram,
-	options: { allowDowngrade?: boolean; version?: string; check?: StartCheck } = {},
+	options: { version?: string; check?: StartCheck } = {},
 ): Promise<Installed> {
 	refuseRealUnderTest(host);
 	let manager = serviceManager(host.platform);
@@ -620,17 +611,6 @@ export async function installService(
 	// PATH; the service's PATH finds what the connector itself runs, as git and tar.
 	let path = pathVariable(host);
 	if (options.check) await checkStart(settings, options.check);
-	let previous = config.service?.version;
-	if (
-		!options.allowDowngrade && previous && release(previous) && release(version)
-		&& Bun.semver.order(previous, version) > 0 && await installed(host)
-	) {
-		throw new ServiceError(
-			`The installed service was set up by chopin ${previous}, which is newer than this chopin `
-				+ `${version}. Nothing was changed. Install chopin ${previous} or later first, or pass `
-				+ "--allow-downgrade to replace it anyway.",
-		);
-	}
 	let definition = definitionPath(host);
 	let log = logPath(host.platform, program.directory);
 	let record = () =>
@@ -663,7 +643,7 @@ export async function installService(
 					[
 						`The service has to keep running after you log out, which needs linger for ${host.user}, `
 						+ `and enabling it needs an administrator (${why(enabled)}). Nothing was installed.`,
-						"Have an administrator run this once, then run chopin service install again:",
+						"Have an administrator run this once, then run chopin connect --install-service again:",
 						`  ${LINGER_COMMAND}`,
 						"Run only that command with sudo, never chopin itself.",
 					].join("\n"),
@@ -874,7 +854,7 @@ export async function serviceStatus(host: ServiceHost, directory: string): Promi
 				+ `log in and stops when you log out; ${LINGER_COMMAND} makes it start at boot.`,
 			];
 		let notes = [
-			...(!unit.enabled ? ["It is not enabled; chopin service install enables it."] : []),
+			...(!unit.enabled ? ["It is not enabled; chopin connect --install-service enables it."] : []),
 			...lingerNotes,
 			...(unit.restarting
 				? ["It exited, and systemd starts it again in a few seconds; the log says why."]
@@ -894,7 +874,7 @@ export async function serviceStatus(host: ServiceHost, directory: string): Promi
 			state: task.state === "Running" ? "running" : "stopped",
 			notes: [
 				...(task.state === "Disabled"
-					? ["The task is disabled; chopin service install enables it again."]
+					? ["The task is disabled; chopin connect --install-service enables it again."]
 					: []),
 				...(task.state !== "Running" && task.lastResult
 					? [`It last ended with result ${task.lastResult}; the log says why.`]
@@ -914,94 +894,16 @@ export async function serviceStatus(host: ServiceHost, directory: string): Promi
 	if (status.running && status.installed && status.running !== status.installed) {
 		status.state = "restart-pending";
 		status.notes.push(
-			`It runs chopin ${status.running}, but ${status.installed} is installed; `
-				+ "chopin service restart runs it.",
+			`It runs chopin ${status.running}, but ${status.installed} is installed; it runs that once `
+				+ "it restarts.",
 		);
 	}
 	return status;
 }
 
-function notInstalled(): never {
-	throw new ServiceError("chopin's service is not installed. Run chopin service install.");
-}
-
-/** Restart the service, so it runs the definition and chopin installed now. */
-export async function restartService(host: ServiceHost, directory: string) {
-	refuseRealUnderTest(host);
-	let manager = serviceManager(host.platform);
-	let definition = definitionPath(host);
-	if (manager === "systemd") {
-		if (!existsSync(definition)) notInstalled();
-		let restarted = await host.run("systemctl", ["--user", "restart", UNIT]);
-		if (restarted.code !== 0) {
-			throw new ServiceError(`systemctl --user restart ${UNIT} failed: ${why(restarted)}`);
-		}
-	} else {
-		if (!await taskState(host)) notInstalled();
-		await stopTask(host, directory);
-		let started = await powershell(
-			host,
-			`Start-ScheduledTask ${taskSelector(taskName(host.user))}`,
-		);
-		if (started.code !== 0) {
-			throw new ServiceError(
-				`Task Scheduler couldn't start the ${definition} task: ${why(started)}`,
-			);
-		}
-	}
-	return { manager, definition };
-}
-
 /**
- * Stop the service and remove it. The pairing in machine.json, config.json, the runs and the log
- * stay where they are.
- */
-export async function uninstallService(host: ServiceHost, directory: string) {
-	refuseRealUnderTest(host);
-	let manager = serviceManager(host.platform);
-	let definition = definitionPath(host);
-	let notes: string[] = [];
-	let remove = async () => {
-		try {
-			await rm(definition, { force: true });
-		} catch (error) {
-			throw new ServiceError(
-				`chopin couldn't remove ${definition}: ${error instanceof Error ? error.message : error}`,
-			);
-		}
-	};
-	if (manager === "systemd") {
-		if (!existsSync(definition)) return { manager, definition, removed: false, notes };
-		let disabled = await host.run("systemctl", ["--user", "disable", "--now", UNIT]);
-		if (disabled.code !== 0) {
-			throw new ServiceError(
-				`systemctl --user disable --now ${UNIT} failed: ${why(disabled)}. Nothing was removed.`,
-			);
-		}
-		await remove();
-		await host.run("systemctl", ["--user", "daemon-reload"]);
-		notes.push(
-			'Linger stays as it was; sudo loginctl disable-linger "$(id -un)" turns it off if '
-				+ "nothing else needs it.",
-		);
-	} else {
-		if (!await taskState(host)) return { manager, definition, removed: false, notes };
-		await stopTask(host, directory);
-		let task = taskSelector(taskName(host.user));
-		let removed = await powershell(host, `Unregister-ScheduledTask ${task} -Confirm:$false`);
-		if (removed.code !== 0) {
-			throw new ServiceError(
-				`Task Scheduler couldn't remove the ${definition} task: ${why(removed)}`,
-			);
-		}
-	}
-	notes.push(`The pairing and config.json in ${directory} stay in place.`);
-	return { manager, definition, removed: true, notes };
-}
-
-/**
- * Call `stop` once the stop request names this process, as `service restart` and `uninstall`
- * write it on Windows. Returns a function that stops watching. A check whose read comes back after
+ * Call `stop` once the stop request names this process, as installing the service again writes it
+ * on Windows. Returns a function that stops watching. A check whose read comes back after
  * another check heard the request, or after watching stopped (a disk slower than the interval),
  * calls nothing: a second `stop` would force the exit a first one lets finish.
  */

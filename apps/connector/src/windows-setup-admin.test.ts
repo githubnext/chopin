@@ -21,8 +21,8 @@ import {
 	elevatedParameters,
 	type ElevatedRequest,
 	type ElevatedResult,
-	elevatedSteps,
 	SETUP_SCRIPT,
+	SETUP_STEPS,
 } from "./windows-setup-elevated";
 
 /**
@@ -66,7 +66,7 @@ function request(asked: Asked): ElevatedRequest {
 	writeFileSync(script, SETUP_SCRIPT, "utf8");
 	return {
 		nonce,
-		steps: elevatedSteps(asked),
+		steps: [...SETUP_STEPS],
 		system32: powershell("[Environment]::SystemDirectory"),
 		owner: me,
 		script,
@@ -141,8 +141,6 @@ function access(path: string) {
 	return execFileSync("icacls.exe", [path], { encoding: "utf8" });
 }
 
-const recorded = () => JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
-const was = (record: NtlmState) => ({ blockNtlm: record.blockNtlm, exceptions: record.exceptions });
 const setting = (): NtlmState =>
 	JSON.parse(powershell(
 		"$c = Get-SmbClientConfiguration; @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { \"$_\" -split ',' } | Where-Object { $_ }) } | ConvertTo-Json -Compress",
@@ -234,8 +232,10 @@ test.skipIf(!run)(
 		expect(result.failed).toBeNull();
 		expect(code).toBe(0);
 		// Windows here has the Host Networking Service already: setup turns nothing on for it, and asks
-		// for no restart.
-		expect(said).toEqual(["helper-installed", "network", "projfs"]);
+		// for no restart. It refuses NTLM sign-ins to file shares, where this Windows can.
+		expect(said.slice(0, 3)).toEqual(["helper-installed", "network", "projfs"]);
+		expect(["ntlm-blocked", "ntlm-unsupported"]).toContain(said[3]!);
+		expect(said).toHaveLength(4);
 		expect(await sessionHelper().status()).toBeString();
 		let acl = access(DIR);
 		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
@@ -340,15 +340,11 @@ test.skipIf(!run)(
 			expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toContain(
 				"held",
 			);
-			let { code, result } = elevated({
-				action: "smb-exception",
-				change: "add",
-				server: "waited.example.com",
-			});
+			let { code, result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
 			expect(code).toBe(1);
 			expect(result.failed).toBe("lock");
 			expect(result.error).toBe("Another Chopin setup is running.");
-			expect(result.left).toEqual(["lock", "folder", "exception"]);
+			expect(result.left).toEqual(SETUP_STEPS.slice(1));
 		} finally {
 			holder.kill();
 			await holder.exited;
@@ -697,7 +693,7 @@ test.skipIf(!run)(
 			failed: "network",
 			error:
 				"Windows couldn't make a network of its own for a launch: The Host Networking Service isn't running.",
-			left: ["network", "projfs"],
+			left: ["network", "projfs", "ntlm"],
 		});
 		// The helper chopin carries, back in place.
 		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).result.failed)
@@ -717,7 +713,15 @@ test.skipIf(!run)(
 		let { code, result } = elevated({ action: "setup", from, programs: before });
 		expect(code).toBe(1);
 		expect(result.failed).toBe("stage");
-		expect(result.left).toEqual(["stage", "programs", "helper", "hns", "network", "projfs"]);
+		expect(result.left).toEqual([
+			"stage",
+			"programs",
+			"helper",
+			"hns",
+			"network",
+			"projfs",
+			"ntlm",
+		]);
 		expect(
 			createHash("sha256").update(readFileSync(join(DIR, "chopin-session-helper.exe"))).digest(
 				"hex",
@@ -730,89 +734,29 @@ test.skipIf(!run)(
 );
 
 test.skipIf(!run)(
-	"--block-ntlm records the setting first, and allow-ntlm puts exactly that back",
+	"setup refuses NTLM sign-ins to file shares, unasked, and records nothing to put back",
 	() => {
 		let supported = powershell(
 			"[bool]((Get-SmbClientConfiguration).PSObject.Properties.Name -contains 'BlockNTLM')",
 		) === "True";
-		let { result, said } = elevated({
-			action: "setup",
-			blockNtlm: true,
-			from: PROGRAMS!,
-			programs: programs(),
-		});
+		let { result, said } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
 		expect(result.failed).toBeNull();
+		expect(result.done).toContain("ntlm");
 		if (!supported) {
 			expect(said).toContain("ntlm-unsupported");
-			expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
 			return;
 		}
-		let first = recorded();
-		let before = was(first);
-		// What chopin is about to set is recorded before it sets it.
-		expect(first.intent).toEqual({ blockNtlm: true, exceptions: before.exceptions });
+		expect(said).toContain("ntlm-blocked");
 		expect(setting().blockNtlm).toBe(true);
-		let added = elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
-		expect(added.said).toEqual(["exception-add"]);
-		// The record is the state before chopin's first change, never one after.
-		expect(was(recorded())).toEqual(before);
-		expect(recorded().intent).toEqual({
-			blockNtlm: true,
-			exceptions: [...before.exceptions, "nas.example.com"],
-		});
-		// A change by hand since chopin's is undone only with --force.
-		powershell(
-			"Set-SmbClientConfiguration -BlockNTLMServerExceptionList 'byhand.example.com' -Force",
-		);
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
-		// A change cut short before chopin wrote down what it set: the setting is what it intended, so it is chopin's.
-		elevated({ action: "smb-exception", change: "add", server: "nas2.example.com" });
-		writeFileSync(
-			join(DIR, "ntlm-wrote.json"),
-			JSON.stringify({ blockNtlm: true, exceptions: ["byhand.example.com"] }),
-		);
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
-		expect(setting()).toEqual(before);
-		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
-		// An undo cut short between its two changes: the next one finishes it, never refuses it.
-		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
-		elevated({ action: "smb-exception", change: "add", server: "nas3.example.com" });
-		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, intent: before }));
-		powershell(`Set-SmbClientConfiguration -BlockNTLM $${before.blockNtlm} -Force`);
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
-		expect(setting()).toEqual(before);
-		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
-		// The servers excepted are a set: written back in a stable order, and the same servers in
-		// another order and case are still what chopin set.
-		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
-		elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
-		elevated({ action: "smb-exception", change: "add", server: "Alpha.example.com" });
-		expect(setting().exceptions.filter(server => /^(alpha|nas)\.example\.com$/i.test(server)))
-			.toEqual([
-				"Alpha.example.com",
-				"nas.example.com",
-			]);
-		powershell(
-			`Set-SmbClientConfiguration -BlockNTLMServerExceptionList '${
-				["NAS.EXAMPLE.COM", "alpha.example.com", ...before.exceptions].join(",")
-			}' -Force`,
-		);
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
-		expect(setting()).toEqual(before);
-		// A change by hand isn't chopin's because chopin changed the other part of the setting since.
-		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
-		powershell(
-			"Set-SmbClientConfiguration -BlockNTLMServerExceptionList 'byhand.example.com' -Force",
-		);
-		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
+		for (let name of ["ntlm-before.json", "ntlm-wrote.json"]) {
+			expect(existsSync(join(DIR, name))).toBe(false);
+		}
+		// Run again over a setting changed by hand since, it refuses them again.
 		powershell("Set-SmbClientConfiguration -BlockNTLM $false -Force");
-		elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
-		expect(elevated({ action: "allow-ntlm", force: true }).said).toEqual(["ntlm-restored"]);
-		expect(setting()).toEqual(before);
-		// Nothing recorded, nothing to put back.
-		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-unrecorded"]);
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).said).toContain(
+			"ntlm-blocked",
+		);
+		expect(setting().blockNtlm).toBe(true);
 	},
 	600_000,
 );
@@ -879,28 +823,7 @@ test.skipIf(!run)(
 		expect(
 			elevated({ action: "setup", from: PROGRAMS!, programs: programs() }, { env }).result.failed,
 		).toBeNull();
-		expect(
-			elevated({ action: "smb-exception", change: "add", server: "shadow.example.com" }, { env })
-				.result.failed,
-		).toBeNull();
-		expect(
-			elevated({ action: "smb-exception", change: "remove", server: "shadow.example.com" }, { env })
-				.result.failed,
-		).toBeNull();
 		expect(readdirSync(marks)).toEqual([]);
-	},
-	600_000,
-);
-
-test.skipIf(!run)(
-	"uninstall removes the helper and the programs, with the helper chopin checked",
-	async () => {
-		let { result, said } = elevated({ action: "uninstall", from: PROGRAMS!, programs: programs() });
-		expect(result.failed).toBeNull();
-		expect(said).toEqual(["uninstalled"]);
-		expect(spawnSync("sc.exe", ["query", "ChopinSessionHelper"]).status).not.toBe(0);
-		for (let name of NAMES) expect(existsSync(join(DIR, name))).toBe(false);
-		await expect(sessionHelper().status()).rejects.toThrow();
 	},
 	600_000,
 );

@@ -9,8 +9,8 @@ import { join } from "node:path";
  * gets past its stand-in (`recordingHost`) and the real service manager's refusal under `bun test`
  * still writes no unit, plist or state of the person running it, and reaches no user manager:
  * - XDG_CONFIG_HOME, where a systemd user unit is written;
- * - XDG_STATE_HOME, where chopin keeps its state unless told elsewhere, and none of CHOPIN_HOME or
- *   CHOPIN_CONNECTOR_STATE_DIR, which tell it;
+ * - XDG_STATE_HOME, where chopin keeps its state unless told elsewhere, and no CHOPIN_HOME, which
+ *   tells it;
  * - XDG_RUNTIME_DIR, with no DBUS_SESSION_BUS_ADDRESS, so `systemctl --user` finds no manager;
  * - on macOS, HOME, under which a LaunchAgent's plist is written.
  * Windows' Task Scheduler keeps nothing in a folder; there only chopin's state is moved.
@@ -29,7 +29,7 @@ let folders: Record<string, string> = {
 	},
 	...process.platform === "darwin" ? { HOME: join(root, "home") } : {},
 };
-for (let name of ["DBUS_SESSION_BUS_ADDRESS", "CHOPIN_HOME", "CHOPIN_CONNECTOR_STATE_DIR"]) {
+for (let name of ["DBUS_SESSION_BUS_ADDRESS", "CHOPIN_HOME"]) {
 	delete process.env[name];
 }
 Object.assign(process.env, folders, { CHOPIN_TEST_NO_REAL_SERVICE: "1" });

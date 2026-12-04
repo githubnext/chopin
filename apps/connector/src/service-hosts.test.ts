@@ -89,7 +89,6 @@ test.skipIf(process.platform === "win32")(
 		let fresh = await realpath(await mkdtemp(join(tmpdir(), "chopin-home-")));
 		process.env.HOME = fresh;
 		for (let name of names.slice(1)) delete process.env[name];
-		delete process.env.CHOPIN_CONNECTOR_STATE_DIR;
 		try {
 			expect(userHome()).toBe(fresh);
 			expect(stateDirectory()).toBe(join(fresh, ".local", "state", "chopin", "connector"));
