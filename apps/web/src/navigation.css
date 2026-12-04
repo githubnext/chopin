@@ -775,19 +775,19 @@
 	overflow: visible;
 }
 
-/* Machines and AI accounts in the sidebar and the phone documents sheet. */
-.machines-entry-icon,
+/* Runners and AI accounts in the sidebar and the phone documents sheet. */
+.runners-entry-icon,
 .ai-accounts-entry-icon {
 	flex: none;
 	color: var(--color-text-tertiary);
 }
 
-/* On /machines or /ai-accounts the entry is the current page, marked as a current document is. */
+/* On /runners or /ai-accounts the entry is the current page, marked as a current document is. */
 .project-sidebar-primary-action[aria-current="page"] {
 	background: var(--project-sidebar-selected);
 	color: var(--color-text-primary);
 
-	& :is(.machines-entry-icon, .ai-accounts-entry-icon) {
+	& :is(.runners-entry-icon, .ai-accounts-entry-icon) {
 		color: var(--color-text-secondary);
 	}
 }

@@ -8,7 +8,7 @@ import type { OwnMachine } from "./machine-placement";
 
 /**
  * A machine as an icon with its state as a dot on the icon's corner: the cloud icon for one the
- * background service runs, the laptop otherwise. The dot is the Machines page's status dot.
+ * background service runs, the laptop otherwise. The dot is the shared status dot (`.status-dot`).
  */
 export function MachineGlyph(
 	{ machine }: { machine: Pick<OwnMachine, "service" | "connected" | "reauthorize"> },

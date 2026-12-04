@@ -26,8 +26,8 @@ let DocumentRouteSwap = lazy(() => {
 	void import("./room-workspace").catch(() => {});
 	return import("./document-route-view");
 });
-// /machines, the server's pool, loads only when visited.
-let MachinesPage = lazy(() => import("./experiments/machines-page"));
+// /runners, the server's runners, loads only when visited.
+let RunnersPage = lazy(() => import("./experiments/runners-page"));
 let AiAccountsPage = lazy(() => import("./ai-accounts/page"));
 // The Decisions inbox, which loads the Decision card with it.
 let DecisionInboxPage = lazy(() => import("./decisions/inbox-page"));
@@ -73,7 +73,7 @@ export type HostedRoute =
 	| DocumentRouteIdentitySource
 	| { page: "repositories" }
 	| { page: "repository"; owner: string; repository: string }
-	| { page: "machines" }
+	| { page: "runners"; moved?: true }
 	| { page: "ai-accounts" }
 	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };
@@ -90,9 +90,10 @@ function decoded(value: string): string | undefined {
 
 export function hostedRoute(pathname: string): HostedRoute {
 	if (pathname === "/" || pathname === "") return { page: "repositories" };
-	// The server redirects /connect, the page's former address; a history entry made before still
-	// opens the page.
-	if (/^\/(?:machines|connect)\/?$/.test(pathname)) return { page: "machines" };
+	if (/^\/runners\/?$/.test(pathname)) return { page: "runners" };
+	// The page's former addresses, /machines and before it /connect, open it too, and the address
+	// bar then says /runners (`HostedApp`), so an old link or history entry still finds it.
+	if (/^\/(?:machines|connect)\/?$/.test(pathname)) return { page: "runners", moved: true };
 	if (/^\/ai-accounts\/?$/.test(pathname)) return { page: "ai-accounts" };
 	let decision = parseDecisionPath(pathname);
 	if (decision) return { page: "decisions", ...decision };
@@ -232,6 +233,11 @@ export function HostedApp(
 		);
 		setRoute(hostedRoute(pathname));
 	}, [childRouteChanged]);
+	// The Runners page opened at a former address says its own.
+	let moved = route.page === "runners" && !!route.moved;
+	useEffect(() => {
+		if (moved) canonicalPath("/runners");
+	}, [canonicalPath, moved]);
 	let beginChildClosing = useCallback((parentId: string, parentPath: string) => {
 		cancelChildFocusFrame();
 		let current = childFocus.current;
@@ -318,10 +324,10 @@ export function HostedApp(
 		case "repositories":
 		case "repository":
 			break;
-		case "machines":
+		case "runners":
 			workspace = (
 				<Suspense fallback={<Loading />}>
-					<MachinesPage />
+					<RunnersPage />
 				</Suspense>
 			);
 			break;

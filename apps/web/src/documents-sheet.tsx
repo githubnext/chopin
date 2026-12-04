@@ -22,7 +22,7 @@ import { unansweredDecisionsLabel } from "./decision-view-control";
 import { mayDeleteDocument } from "@chopin/protocol/document-delete";
 import { DocumentActionsMenu } from "./document-actions-menu";
 import { AiAccountsEntry } from "./ai-accounts/entry";
-import { MachinesEntry } from "./machines-entry";
+import { RunnersEntry } from "./runners-entry";
 import {
 	documentGroups,
 	filterDocumentGroups,
@@ -87,7 +87,7 @@ export function DocumentsSheet(
 		catalogueMode,
 		currentDocumentId,
 		decisions,
-		machinesCurrent,
+		runnersCurrent,
 		onAddProject,
 		onCatalogueModeChange,
 		onCreateDocument,
@@ -110,8 +110,8 @@ export function DocumentsSheet(
 		currentDocumentId?: string;
 		/** The open decisions the sheet lists in Decisions mode. */
 		decisions?: SidebarDecisions;
-		/** /machines is open, so the Machines row is the current page. */
-		machinesCurrent?: boolean;
+		/** /runners is open, so the Runners row is the current page. */
+		runnersCurrent?: boolean;
 		onAddProject: () => void;
 		onCatalogueModeChange: (mode: "active" | "archived") => void;
 		onCreateDocument: (project: Api.NavigationProject) => void;
@@ -489,9 +489,9 @@ export function DocumentsSheet(
 											</li>
 											<li
 												className="documents-sheet-row"
-												data-current={machinesCurrent || undefined}
+												data-current={runnersCurrent || undefined}
 											>
-												<MachinesEntry current={machinesCurrent} placement="sheet" />
+												<RunnersEntry current={runnersCurrent} placement="sheet" />
 											</li>
 											<li
 												className="documents-sheet-row"

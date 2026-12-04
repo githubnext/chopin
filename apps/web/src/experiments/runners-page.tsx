@@ -6,16 +6,16 @@ import { RunnerPool } from "./runner-pool";
 
 import type { ReactNode } from "react";
 
-import "./machines.css";
+import "./runners.css";
 
-/** Where the Machines page's Learn more goes: how the pool runs every document's work. */
+/** Where the Runners page's Learn more goes: how the runners take every document's work. */
 const POOL_GUIDE = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#the-pool";
 
 /**
- * The frame of /machines inside the navigation: the page title and a line under it, on the ground,
+ * The frame of /runners inside the navigation: the page title and a line under it, on the ground,
  * scrolling on its own.
  */
-function MachinesFrame(
+function RunnersFrame(
 	{ children, description, title }: {
 		children: ReactNode;
 		description?: ReactNode;
@@ -29,14 +29,14 @@ function MachinesFrame(
 		}
 	}, [title]);
 	return (
-		<div className="machines-page" data-hosted="">
-			<main className="machines-main">
-				<div className="machines-heading">
-					<div className="machines-title">
+		<div className="runners-page" data-hosted="">
+			<main className="runners-main">
+				<div className="runners-heading">
+					<div className="runners-title">
 						<div className="min-w-0">
 							<h1 className="text-xl font-semibold" ref={heading} tabIndex={-1}>{title}</h1>
 							{description && (
-								<p className="machines-description mt-1 text-sm text-text-secondary">
+								<p className="runners-description mt-1 text-sm text-text-secondary">
 									{description}
 								</p>
 							)}
@@ -49,43 +49,44 @@ function MachinesFrame(
 	);
 }
 
-/** A failed load of the pool, in words, and whether asking again now can help. */
+/** A failed load of the runners, in words, and whether asking again now can help. */
 function poolProblem(code: string): { title: string; body: string; retry: boolean } {
 	if (code === "authentication-required") {
 		return {
-			title: "Sign in to see the pool",
+			title: "Sign in to see the runners",
 			body: "Your Chopin session has ended. Reload the page to sign in again.",
 			retry: false,
 		};
 	}
 	return {
-		title: "Couldn't load the pool",
+		title: "Couldn't load the runners",
 		body: "Chopin keeps trying every few seconds. Check your connection, or try again now.",
 		retry: true,
 	};
 }
 
 /**
- * /machines: the server's pool, which everyone reads and an operator sizes, asked for again every
- * few seconds while the page is in view. On a server with no pool, who can add machines to one.
- * Nobody pairs a machine of their own: every document's work runs on the pool.
+ * /runners: the server's runners, the Linux and Windows machines of its pool, which everyone reads
+ * and an operator sizes, asked for again every few seconds while the page is in view. On a server
+ * with no pool, who can add runners. Nobody pairs a machine of their own: every document's work
+ * runs on a runner.
  */
-export default function MachinesPage() {
+export default function RunnersPage() {
 	let { loaded, pool, error } = useLivePool(true);
 	let retry = useCallback(() => void livePool.load(), []);
 	let problem = error ? poolProblem(error) : undefined;
 	return (
-		<MachinesFrame
+		<RunnersFrame
 			description={
 				<>
-					Your documents plan and build on shared Linux and Windows machines that Chopin starts for
-					you. Operators set their size.{" "}
-					<a className="machines-link" href={POOL_GUIDE} rel="noreferrer" target="_blank">
+					Runners are the Linux and Windows machines where chopin works for your documents. Chopin
+					keeps some ready and starts more as work queues, at the size operators choose.{" "}
+					<a className="runners-link" href={POOL_GUIDE} rel="noreferrer" target="_blank">
 						Learn more
 					</a>
 				</>
 			}
-			title="Machines"
+			title="Runners"
 		>
 			{problem && (
 				<InlineNotice
@@ -103,10 +104,10 @@ export default function MachinesPage() {
 				? <RunnerPool onSaved={retry} pool={pool} />
 				: loaded && !error && (
 					<p className="m-0 text-sm text-text-secondary">
-						This Chopin server has no pool yet. Ask whoever runs it to add machines to its pool.
+						This Chopin server has no runners yet. Ask whoever runs it to add some.
 					</p>
 				)}
-			{!loaded && !error && <p className="sr-only" role="status">Loading the pool…</p>}
-		</MachinesFrame>
+			{!loaded && !error && <p className="sr-only" role="status">Loading the runners…</p>}
+		</RunnersFrame>
 	);
 }

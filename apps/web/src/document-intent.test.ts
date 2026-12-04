@@ -308,7 +308,7 @@ test("a document's link has an address, and a child's, another page's and nothin
 	});
 	expect(addressOfHref("/documents/octo-org/score/plan/children/why")).toBeUndefined();
 	expect(addressOfHref("/documents/octo-org/score")).toBeUndefined();
-	expect(addressOfHref("/machines")).toBeUndefined();
+	expect(addressOfHref("/runners")).toBeUndefined();
 	expect(addressOfHref(undefined)).toBeUndefined();
 });
 

@@ -8,7 +8,7 @@ import { DocumentActionsMenu } from "./document-actions-menu";
 import { addressOfHref, documentIntent, DWELL_MS } from "./document-intent";
 import { IconButton } from "./icon-button";
 import { AiAccountsEntry } from "./ai-accounts/entry";
-import { MachinesEntry } from "./machines-entry";
+import { RunnersEntry } from "./runners-entry";
 import { ProjectSidebarSkeleton } from "./project-sidebar-chrome";
 import { motionContract } from "./motion-contract";
 import { motionImmediately } from "./motion-input";
@@ -456,7 +456,7 @@ export function ProjectSidebar(
 		currentDocumentId,
 		onAccount,
 		focusProjectId,
-		machinesCurrent,
+		runnersCurrent,
 		onAddProject,
 		onFocusedProject,
 		onCollapse,
@@ -488,8 +488,8 @@ export function ProjectSidebar(
 		newDocumentPhase?: DocumentCreationPhase | "loading";
 		pendingCreations: ReadonlyMap<string, DocumentCreationPhase>;
 		currentDocumentId?: string;
-		/** /machines is open, so the Machines entry is the current page. */
-		machinesCurrent?: boolean;
+		/** /runners is open, so the Runners entry is the current page. */
+		runnersCurrent?: boolean;
 		onAccount: () => void;
 		focusProjectId?: string;
 		onAddProject: () => void;
@@ -689,7 +689,7 @@ export function ProjectSidebar(
 					<span>Archived</span>
 				</button>
 			)}
-			<MachinesEntry current={machinesCurrent} placement="sidebar" />
+			<RunnersEntry current={runnersCurrent} placement="sidebar" />
 			<AiAccountsEntry current={aiAccountsCurrent} placement="sidebar" />
 		</div>
 	);

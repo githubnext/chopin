@@ -379,7 +379,7 @@ test("what a message's analysis, its evidence and a failed background job say is
 	expectPlainWords("the background jobs", [...words(jobs), JOB_RETRY_FAILED]);
 });
 
-test("the Machines page speaks of machines and runners, not of Planners", () => {
+test("the Runners page speaks of runners, not of Planners", () => {
 	let pool = render(createElement(RunnerPool, {
 		onSaved: () => {},
 		pool: {
@@ -388,7 +388,7 @@ test("the Machines page speaks of machines and runners, not of Planners", () => 
 			counts: [{ os: "linux", runners: 2, spares: 1, waiting: 0 }],
 		},
 	}));
-	expectPlain("the Machines page", words(pool));
+	expectPlain("the Runners page", words(pool));
 });
 
 /** A document with no tasks yet, so what is left to say about Build plan is why it must wait. */

@@ -676,10 +676,6 @@
 		"ms": 12284,
 		"tests": 2
 	},
-	"machines.e2e.ts": {
-		"ms": 5636,
-		"tests": 2
-	},
 	"markdown-paste.e2e.ts": {
 		"ms": 4613,
 		"tests": 2
@@ -975,6 +971,10 @@
 			"a tab holding a reply or a research question typed into the document is not reloaded for a chunk that is gone": 8191,
 			"an asset of a build that is gone answers 404, and a tab reloads for it only when it holds nothing": 8795
 		}
+	},
+	"runners.e2e.ts": {
+		"ms": 8000,
+		"tests": 3
 	},
 	"saved-decision-investigation.e2e.ts": {
 		"ms": 6475,

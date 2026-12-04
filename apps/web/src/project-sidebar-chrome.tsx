@@ -65,7 +65,7 @@ export function ProjectSidebarLoading(
 					</div>
 				</div>
 				<div aria-hidden="true" className="project-sidebar-footer-actions pointer-events-none">
-					{["Archived", "Machines", "AI accounts"].map(label => (
+					{["Archived", "Runners", "AI accounts"].map(label => (
 						<div className="project-sidebar-primary-action" key={label}>
 							<span className="size-4 shrink-0" />
 							<span>{label}</span>

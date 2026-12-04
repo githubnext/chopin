@@ -1010,7 +1010,7 @@ test("an operator sets each OS's runner size from its ladder; everyone reads the
 		linux: { cores: 2 },
 		windows: { cores: 16 },
 	});
-	// The Machines page: the sizes, who may change them, and what runs now per OS, with the sizes its
+	// The Runners page: the sizes, who may change them, and what runs now per OS, with the sizes its
 	// connected VMs were made at.
 	let { token: machineToken } = await context.auth.machines.pairPool("pool-linux-1");
 	let listed = async (cookie: string) =>

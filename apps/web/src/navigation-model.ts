@@ -12,7 +12,7 @@ export type NavigationRoute =
 	| DocumentRouteIdentitySource
 	| { page: "repositories" }
 	| { page: "repository"; owner: string; repository: string }
-	| { page: "machines" }
+	| { page: "runners"; moved?: true }
 	| { page: "ai-accounts" }
 	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };

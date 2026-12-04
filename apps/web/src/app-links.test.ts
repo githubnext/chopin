@@ -22,6 +22,8 @@ describe("where a link goes inside the app", () => {
 	});
 
 	it("is another page for the app's own pages beside documents", () => {
+		expect(appLink("/runners", here)).toEqual({ kind: "page", path: "/runners" });
+		// The page's former address goes through the app too, which moves it to /runners.
 		expect(appLink("/machines", here)).toEqual({ kind: "page", path: "/machines" });
 		expect(appLink("/ai-accounts", here)).toEqual({ kind: "page", path: "/ai-accounts" });
 	});
