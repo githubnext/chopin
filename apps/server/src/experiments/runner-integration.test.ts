@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
+import {
+	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_DRAINING_HEADER,
+	CONNECTOR_GUESTS_HEADER,
+	CONNECTOR_PLANNER_COMMAND_HEADER,
+} from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
@@ -234,6 +240,275 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			expect(demand.unplaceable).toEqual([
 				expect.objectContaining({ count: 1, reason: "no-capable-connected" }),
 			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/** A pool connector's headers, draining as `draining` says. */
+const poolHeaders = (draining = false) => ({
+	[CONNECTOR_GUESTS_HEADER]: "1",
+	[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
+	[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
+	...draining ? { [CONNECTOR_DRAINING_HEADER]: "1" } : {},
+});
+
+/** A runner whose attached Planner ran one turn, ended and said not saved, with no settle since. */
+async function unsavedTurn(env: Awaited<ReturnType<typeof poolServer>>) {
+	let m1 = await env.connectPool("pool-1");
+	await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+	expect((await m1.poll([])).planners).toHaveLength(1);
+	let link = await m1.backend(AGENT_FEATURES.portableIdle);
+	await link.next("attached");
+	await m1.poll([env.channel.id]);
+	let started = link.next("start").then(start =>
+		link.send({ type: "started", session: start.session })
+	);
+	let session = await env.server.links.at(-1)!.startSession("s1", {
+		channelId: env.channel.id,
+		isolated: false,
+	});
+	await started;
+	return { m1, link, session };
+}
+
+describe("a runner decides on what is so now, and every request of it is its own (round 3)", () => {
+	it("H1. a turn asked past a runner's life keeps a turn that ran and wasn't saved, and closes the runner to its save bound, rather than spending it", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let turn = session.doPromptTurn({
+				prompt: "edit files",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: id } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
+			expect(await env.runtime.runnerTurnHeld(env.channel.id)).toBe(true);
+			await Bun.sleep(50);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "max-life" });
+			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("H1. a turn asked past a runner's life never cuts a turn under way there", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let handle = await session.doPromptTurn({
+				prompt: "long turn",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let done = Promise.resolve(handle.done).catch((error: unknown) => error);
+			await link.next("turn");
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
+			expect(await env.runtime.runnerTurnHeld(env.channel.id)).toBe(true);
+			await Bun.sleep(50);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "running-turn",
+			});
+			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
+			expect(await Promise.race([done, Bun.sleep(50).then(() => "running")])).toBe("running");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("H2. a runner whose connector drains keeps its idle Planner's unsaved turn to its save bound", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let turn = session.doPromptTurn({
+				prompt: "unsaved work",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: id } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			let connection = await m1.reconnect();
+			await env.req("POST", "/connector/mcp", {
+				token: connection,
+				headers: poolHeaders(true),
+				body: {
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "wait_for_work", arguments: { planners: [env.channel.id] } },
+				},
+				signal: AbortSignal.timeout(100),
+			});
+			env.advance(1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "drain" });
+			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("H3. a live runner read back after a restart is neither drained nor retired, its connector draining or not", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			let link = await m1.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await m1.poll([env.channel.id]);
+			await env.restart();
+			let reconnected = await env.req("POST", "/api/connector/connections", {
+				token: m1.token,
+				body: { label: "pool-1", checkouts: [] },
+				headers: poolHeaders(true),
+			});
+			expect(reconnected.status).toBe(200);
+			let drain = await env.req("POST", `/api/pool/machines/${m1.id}/drain`, {
+				login: "member",
+				body: {},
+			});
+			expect(drain.status).toBe(409);
+			let retire = await env.req("POST", `/api/pool/machines/${m1.id}/retire`, {
+				login: "member",
+				body: {},
+			});
+			expect(retire.status).toBe(409);
+			expect(await retire.json()).toMatchObject({ error: "machine-leased" });
+			expect((await env.storage.machines.get(m1.id))?.revokedAt).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M4. a runner read back closing keeps the Planner its connector says it runs, rather than telling it to stop", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
+			await env.restart();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "starting" });
+			await m1.reconnect();
+			expect(await m1.poll([env.channel.id])).not.toEqual({ kind: "planners", planners: [] });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M5. a Planner asked for right after a start waits in line, however long storage takes to say the pool is scaled", async () => {
+		let env = await poolServer();
+		try {
+			let scaled = env.storage.pool.scaled.bind(env.storage.pool);
+			env.storage.pool.scaled = async () => {
+				await Bun.sleep(50);
+				return scaled();
+			};
+			await env.restart();
+			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			expect(await env.runtime.plannerStarting(env.channel.id)).toMatchObject({ waiting: 1 });
+			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+			expect(demand.queued).toBe(1);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("L6. a drained VM being made is not coming for a document: with no other of its OS, it waits for none", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			await env.req("PUT", `/api/documents/${doc}/needs`, {
+				login: "member",
+				body: { os: "windows" },
+			});
+			let windows = await env.pairPool("pool-windows", "os:windows,arch:x64,size:8");
+			await env.storage.machines.reportCapabilities(windows.id, [
+				"os:windows",
+				"arch:x64",
+				"size:8",
+			]);
+			let drained = await env.req("POST", `/api/pool/machines/${windows.id}/drain`, {
+				login: "member",
+				body: {},
+			});
+			expect(drained.status).toBe(204);
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.sweep();
+			await env.runtime.plannerStarting(doc);
+			expect(await env.runtime.runnerStatus(doc)).toEqual({
+				os: "windows",
+				phase: "waiting",
+				position: 1,
+				reason: "no-machine-for-os",
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("L8. a spare's drain is lifted only once storage has lifted it", async () => {
+		let env = await poolServer();
+		try {
+			let spare = await env.connectPool("pool-spare");
+			expect(
+				(await env.req("POST", `/api/pool/machines/${spare.id}/drain`, {
+					login: "member",
+					body: {},
+				}))
+					.status,
+			).toBe(204);
+			let drain = env.storage.machines.drain.bind(env.storage.machines);
+			env.storage.machines.drain = async (id, at) => {
+				if (at === undefined) throw new Error("the database server is out of reach");
+				return drain(id, at);
+			};
+			let undrained = await env.req("DELETE", `/api/pool/machines/${spare.id}/drain`, {
+				login: "member",
+			});
+			expect(undrained.status).toBeGreaterThanOrEqual(500);
+			expect(env.runtime.runnerState(spare.id).draining).toBe(true);
+			env.storage.machines.drain = drain;
+			expect(
+				(await env.req("DELETE", `/api/pool/machines/${spare.id}/drain`, { login: "member" }))
+					.status,
+			).toBe(204);
+			expect(env.runtime.runnerState(spare.id).draining).toBe(false);
 		} finally {
 			await env.cleanup();
 		}

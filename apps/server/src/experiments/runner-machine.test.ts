@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	adoptable,
 	closingAt,
 	live,
 	POOL_RUNNER_MAX_LIFE_MS,
@@ -388,5 +389,84 @@ describe("a pool runner", () => {
 		let ended = step(back.state, { type: "effect-done", effect: "end-planner-copy", ok: true }, 3);
 		let late = step(ended.state, { type: "tick" }, POOL_RUNNER_RECOVERY_MS);
 		expect(spendDone(late.state).state.vm).toBe("spent");
+	});
+
+	test("answers a drain, an undrain and a retirement itself, writing the drain mark to storage before it is so", () => {
+		let open = run([[0, { ...LEASE, kind: "run" }]]).state;
+		expect(step(open, { type: "retire-requested", draining: true }, 1).effects).toEqual([
+			{ type: "answer", status: 409, error: "machine-leased" },
+		]);
+		let drained = step(spareRunner(true), { type: "drain-requested" }, 1);
+		expect(drained.effects).toEqual([
+			{ type: "persist-drain", draining: true },
+			{ type: "answer", status: 204 },
+		]);
+		expect(step(spareRunner(true), { type: "retire-requested", draining: false }, 1).effects)
+			.toEqual([{ type: "answer", status: 409, error: "machine-not-drained" }]);
+		expect(step(drained.state, { type: "retire-requested", draining: true }, 2).effects).toEqual([
+			{ type: "answer", status: 204 },
+		]);
+		// Not of another size: it stays drained, and nothing is written.
+		expect(step(drained.state, { type: "undrain-requested", currentSize: false }, 3).effects)
+			.toEqual([{ type: "answer", status: 204 }]);
+		expect(step(drained.state, { type: "undrain-requested", currentSize: true }, 3).effects)
+			.toEqual([{ type: "persist-drain", draining: false }, { type: "answer", status: 204 }]);
+		// One whose spend isn't done is never retired.
+		let spending = step(spareRunner(true), { type: "gone", why: "revoked" }, 4).state;
+		expect(step(spending, { type: "retire-requested", draining: true }, 5).effects).toEqual([
+			{ type: "answer", status: 409, error: "machine-leased" },
+		]);
+	});
+
+	test("hears what is so now before it decides: a turn under way, and one that ended unsaved", () => {
+		let facts = {
+			connected: true,
+			placed: true,
+			stopping: false,
+			here: true,
+			attached: true,
+			turnRunning: false,
+			waiting: false,
+			ranTurn: false,
+			portable: false,
+			runs: 0,
+			runStarted: false,
+			queued: false,
+			revoked: false,
+			drained: false,
+			covered: true,
+		};
+		let attached =
+			step(run([[0, { ...LEASE, kind: "planner" }]]).state, { type: "observed", facts }, 1)
+				.state;
+		expect(attached).toMatchObject({ planner: "idle", saved: true });
+		let running =
+			step(attached, { type: "observed", facts: { ...facts, turnRunning: true } }, 2).state;
+		expect(running.planner).toBe("running-turn");
+		let unsaved = step(attached, { type: "observed", facts: { ...facts, ranTurn: true } }, 3).state;
+		expect(unsaved).toMatchObject({ planner: "idle", saved: false });
+		// Past its life, the turn under way is kept, and the unsaved one waits for its save bound.
+		expect(step(running, { type: "tick" }, POOL_RUNNER_MAX_LIFE_MS).state)
+			.toMatchObject({ vm: "closing", planner: "running-turn" });
+		expect(
+			step(unsaved, { type: "tick" }, POOL_RUNNER_MAX_LIFE_MS).effects.map(effect => effect.type),
+		)
+			.not.toContain("end-planner-copy");
+	});
+
+	test("adopts the Planner its connector reports only where it was read back after a restart and is still its document's", () => {
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 0);
+		expect(adoptable(restored)).toBe(true);
+		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		expect(step(closing, { type: "planner-reported" }, 2).effects).toEqual([
+			{ type: "adopt-reported", lease: { key: "document:d", document: "d", userId: "u" } },
+		]);
+		let fresh = run([[0, { ...LEASE, kind: "planner" }]]).state;
+		expect(step(fresh, { type: "planner-reported" }, 1).effects).toEqual([]);
 	});
 });
