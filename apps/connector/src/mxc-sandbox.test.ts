@@ -299,7 +299,12 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 				expect.arrayContaining([`${launch}.tokens`, "/usr/share", tools]),
 			);
 			expect(request.process.env).toEqual(
-				expect.arrayContaining([`CHOPIN_WORKTREE=${GUEST_WORK}/app`, `TMPDIR=${work}/.tmp`]),
+				expect.arrayContaining([`CHOPIN_WORKTREE=${GUEST_WORK}/app`, `TMPDIR=${GUEST_WORK}/.tmp`]),
+			);
+			// A socket's path, which can't be 108 bytes long, fits in it with room to spare, as Chrome's
+			// singleton socket, in a folder of its own, is made there.
+			expect(`${GUEST_WORK}/.tmp/org.chromium.Chromium.XXXXXX/SingletonSocket`.length).toBeLessThan(
+				80,
 			);
 			expect(request.process.commandLine).toContain(`mxc-work ${work} ${GUEST_WORK} /bin/sh -c`);
 			expect(request.process.env.some(entry => /^https?_proxy=/i.test(entry))).toBe(false);
@@ -357,7 +362,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			let work = request.filesystem.readwritePaths[0]!;
 			expect(work.startsWith(join(real, "mxc", "launches"))).toBe(true);
 			expect(existsSync(work)).toBe(true);
-			expect(request.process.env).toContain(`TMPDIR=${work}/.tmp`);
+			expect(request.process.env).toContain(`TMPDIR=${GUEST_WORK}/.tmp`);
 			expect(request.process.commandLine).toContain(`mxc-work ${work} ${GUEST_WORK}`);
 			expect(request.filesystem.readonlyPaths).toContain(join(real, "mxc", "tools", "k1"));
 			expect(request.filesystem.readonlyPaths.some(path => path.startsWith(linked))).toBe(false);
