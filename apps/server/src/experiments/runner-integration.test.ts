@@ -1470,6 +1470,7 @@ describe("a Planner that never starts on its runner", () => {
 				failure: {
 					attempts: 2,
 					reason: "It didn't start on 2 pool machines in a row",
+					code: "start-stalled",
 				},
 			});
 			// Where it is placed says it can't start on the pool, never that it waits for a machine.
@@ -1593,6 +1594,7 @@ describe("the pool's start breaker", () => {
 				failure: {
 					reason:
 						"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again",
+					code: "pool-start-paused",
 				},
 			});
 		} finally {
