@@ -21,7 +21,7 @@ describe("committed development inputs v2", () => {
 			for (let checkpoint of entry.checkpoints ?? [undefined]) {
 				let input = await loadCase(entry.id, checkpoint);
 				expect(input.id).toBe(entry.id);
-				expect(input.origin).toBe(entry.origin);
+				expect<string>(input.origin).toBe(entry.origin);
 				expect(input).not.toHaveProperty("expectations");
 				expect(input).not.toHaveProperty("labels");
 				if (input.kind === "synthetic-chat") {

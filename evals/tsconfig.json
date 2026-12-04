@@ -1,0 +1,20 @@
+{
+	"extends": [
+		"../tsconfig.json"
+	],
+	"include": [
+		"."
+	],
+	// planner-coach is a project of its own, on the server's settings.
+	"exclude": [
+		"planner-coach"
+	],
+	"compilerOptions": {
+		"target": "esnext",
+		"lib": ["esnext", "dom", "dom.iterable"],
+		"types": ["bun"],
+
+		"noUnusedLocals": true,
+		"noUnusedParameters": true
+	}
+}
