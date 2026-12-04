@@ -1801,8 +1801,10 @@ export function Chat(
 				agent={!!agent}
 				alone={alone}
 				model={pillModel}
+				// A choice is sent over HTTP and heard back on the socket, so the chip waits only while the
+				// page says the connection is gone, never through a deploy's hand-over.
 				os={runner && !readonly && !archived
-					? { os: runner.os, disabled: !connected, onChoose: runner.onChooseOs }
+					? { os: runner.os, disabled: connectionNotice !== "none", onChoose: runner.onChooseOs }
 					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode
