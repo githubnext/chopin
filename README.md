@@ -142,7 +142,7 @@ Chat messages also update blank or auto-generated document titles without overwr
 
 ## Run a pool machine
 
-Chopin runs every document's work on its server's pool, which the **Machines** page (`/machines`) shows. The `chopin` CLI runs a computer or VM as one of those pool machines: an operator mints a one-time pool pairing key for the machine, and it runs the Planners, builds, and investigations of everyone the server admits, each with its requester's own GitHub token and AI accounts.
+Chopin runs every document's work on its server's pool, which the **Runners** page (`/runners`) shows. The `chopin` CLI runs a computer or VM as one of those pool machines: an operator mints a one-time pool pairing key for the machine, and it runs the Planners, builds, and investigations of everyone the server admits, each with its requester's own GitHub token and AI accounts.
 
 A pool machine needs **Linux on x86_64**, or **Windows 11 26H2 or later**. You do not need to install or sign in to a coding agent on the host because `chopin` isolates every agent, Planner, and build:
 
