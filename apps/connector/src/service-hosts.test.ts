@@ -36,6 +36,7 @@ test("each test process keeps a user's services and chopin's state in folders of
 	expect(relative(tmpdir(), root)).not.toStartWith("..");
 	expect(existsSync(state)).toBe(true);
 	expect(relative(root, stateDirectory())).toBe(join("state", "chopin", "connector"));
+	expect(process.env.CHOPIN_TEST_NO_REAL_SERVICE).toBe("1");
 	if (process.platform === "win32") return;
 	expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
 	expect(process.env.XDG_RUNTIME_DIR).toBe(join(root, "runtime"));

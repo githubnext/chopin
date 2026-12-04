@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiledChopin } from "./testing/binary";
@@ -106,6 +106,60 @@ test.skipIf(!binary)(
 					+ "install the service.\n",
 			});
 		}
+	},
+	60_000,
+);
+
+// A systemctl on its PATH records what it is asked and stands in for systemd; the real one is never
+// run, and no user manager is in reach.
+test.skipIf(!binary || process.platform !== "linux")(
+	"the compiled binary runs a person's service manager though their shell says NODE_ENV=test, and refuses it once a test started it",
+	async () => {
+		let home = await mkdtemp(join(scratch, "home-"));
+		let bin = join(home, "bin");
+		await mkdir(bin);
+		let log = join(home, "systemctl.log");
+		await writeFile(join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n`, {
+			mode: 0o755,
+		});
+		let unit = join(home, ".config", "systemd", "user", "chopin.service");
+		let uninstall = async (env: Record<string, string>) => {
+			await mkdir(join(unit, ".."), { recursive: true });
+			await writeFile(unit, "[Service]\n");
+			await rm(log, { force: true });
+			let result = Bun.spawnSync(
+				[binary!, "service", "uninstall", "--base-dir", join(home, "state")],
+				{
+					env: {
+						HOME: home,
+						PATH: `${bin}:/usr/bin:/bin`,
+						XDG_CONFIG_HOME: join(home, ".config"),
+						XDG_RUNTIME_DIR: home,
+						...env,
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			return {
+				code: result.exitCode,
+				stderr: result.stderr.toString(),
+				asked: existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [],
+				removed: !existsSync(unit),
+			};
+		};
+		expect(await uninstall({ NODE_ENV: "test" })).toEqual({
+			code: 0,
+			stderr: "",
+			asked: ["systemctl --user disable --now chopin.service", "systemctl --user daemon-reload"],
+			removed: true,
+		});
+		let refused = await uninstall({ NODE_ENV: "production", CHOPIN_TEST_NO_REAL_SERVICE: "1" });
+		expect(refused).toMatchObject({ code: 1, asked: [], removed: false });
+		expect(refused.stderr).toStartWith(
+			"chopin doesn't run this machine's service manager under bun test "
+				+ "(CHOPIN_TEST_NO_REAL_SERVICE is set).",
+		);
 	},
 	60_000,
 );

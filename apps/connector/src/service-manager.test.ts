@@ -500,13 +500,22 @@ test.skipIf(process.platform !== "linux")(
 			let asked = existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [];
 			return { stdout, stderr, code, asked };
 		};
-		for (let env of [{ NODE_ENV: "test" }, { BUN_TEST_WORKER_ID: "2" }]) {
+		// The test preload's own flag, even where NODE_ENV says otherwise; a --parallel worker's id;
+		// and NODE_ENV=test, which `bun test` sets, for chopin run from source.
+		let cases: Array<[Record<string, string>, string]> = [
+			[
+				{ CHOPIN_TEST_NO_REAL_SERVICE: "1", NODE_ENV: "production" },
+				"CHOPIN_TEST_NO_REAL_SERVICE is set",
+			],
+			[{ BUN_TEST_WORKER_ID: "2" }, "BUN_TEST_WORKER_ID is set"],
+			[{ NODE_ENV: "test" }, "NODE_ENV is test"],
+		];
+		for (let [env, why] of cases) {
 			let refused = await uninstall(env);
 			expect(refused.code).toBe(1);
 			expect(refused.stderr).toBe(
-				`chopin doesn't run this machine's service manager under bun test (${
-					env.NODE_ENV ? "NODE_ENV is test" : "BUN_TEST_WORKER_ID is set"
-				}). A test gives chopin a stand-in for it, as Injected.host or the host it passes to `
+				`chopin doesn't run this machine's service manager under bun test (${why}). A test `
+					+ "gives chopin a stand-in for it, as Injected.host or the host it passes to "
 					+ "installService and the rest: recordingHost() in "
 					+ "apps/connector/src/testing/service-host.ts.\n",
 			);
