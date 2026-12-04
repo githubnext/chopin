@@ -40,53 +40,71 @@ test("every promise chopin doesn't wait on, and every timer's callback, goes thr
 });
 
 test("the scan of chopin's source finds work started beside it however it is written", () => {
-	let source = [
-		'import { setTimeout as sleep } from "node:timers/promises";',
-		'import { nextTick } from "node:process";',
-		"let wait = setTimeout;",
-		"globalThis.setTimeout(() => {}, 1);",
-		'globalThis["setInterval"](() => {}, 1);',
-		"setImmediate(() => {});",
-		"queueMicrotask(() => {});",
-		"process.nextTick(() => {});",
-		"let { setInterval: tick } = globalThis;",
-		"void work();",
-		"work().finally(() => {});",
-		"work().then(() => {});",
-		"work().catch(error => console.error(error));",
-		'emitter.on("data", async () => {});',
-		"let relay = async () => {};",
-		'socket.once("close", relay);',
-		'signal.addEventListener("abort", async function () {});',
+	// Each line of a module, with what the scan finds on it.
+	let lines: Array<[string, string[]]> = [
+		['import { setTimeout as sleep } from "node:timers/promises";', ["timer"]],
+		['import { nextTick } from "node:process";', ["timer"]],
+		["let wait = setTimeout;", ["timer"]],
+		["globalThis.setTimeout(() => {}, 1);", ["timer"]],
+		['globalThis["setInterval"](() => {}, 1);', ["timer"]],
+		["setImmediate(() => {});", ["timer"]],
+		["queueMicrotask(() => {});", ["timer"]],
+		["process.nextTick(() => {});", ["timer"]],
+		["let { setInterval: tick } = globalThis;", ["timer"]],
+		['let { ["setTimeout"]: once } = globalThis;', ["timer"]],
+		["let { [`setImmediate`]: soon } = globalThis;", ["timer"]],
+		['let key = "setTimeout"; globalThis[key](() => {}, 1);', ["timer"]],
+		['export * from "node:timers";', ["timer"]],
+		['export * as clocks from "timers";', ["timer"]],
+		['export { setInterval as every } from "node:timers";', ["timer"]],
+		['await import("node:timers");', ["timer"]],
+		['let where = "node:timers"; await import(where);', ["timer"]],
+		['require("timers");', ["timer"]],
+		["void work();", ["void"]],
+		["work().finally(() => {});", ["floating", "finally"]],
+		["work().then(() => {});", ["floating"]],
+		["work().catch(error => console.error(error));", ["floating"]],
+		["ready && work().then(() => {});", ["floating"]],
+		["ok ? work().then(() => {}) : undefined;", ["floating"]],
+		["(work().catch(error => console.error(error)), done());", ["floating"]],
+		["!work().then(() => {});", ["floating"]],
+		["for (;; work().then(() => {})) break;", ["floating"]],
+		['emitter.on("data", async () => {});', ["async listener"]],
+		["let relay = async () => {};", []],
+		['socket.once("close", relay);', ["async listener"]],
+		['signal.addEventListener("abort", async function () {});', ["async listener"]],
+		['let first = async () => {}; let second = first; emitter.on("x", second);', [
+			"async listener",
+		]],
+		['let changed = () => {}; changed = async () => {}; emitter.on("y", changed);', [
+			"async listener",
+		]],
+		['class Relay { async handle() {} start(e) { e.on("x", this.handle.bind(this)); } }', [
+			"async listener",
+		]],
+		['class Kept { handle = async () => {}; start(e) { e.once("x", this.handle); } }', [
+			"async listener",
+		]],
 		// None of these starts anything unwatched.
-		"let timer: ReturnType<typeof setTimeout> | undefined;",
-		"clearTimeout(timer);",
-		'background("relay", work().then(() => {}, () => {}));',
-		"let later = work().then(() => 1);",
-		'emitter.on("data", chunk => background("relay", relay(chunk)));',
-		"let options = { setTimeout: 1 };",
-		"await work().catch(() => {});",
-		"read.catch(() => {});",
-	].join("\n");
-	expect(unwatched(source, "probe.ts")).toEqual([
-		"timer probe.ts:1",
-		"timer probe.ts:2",
-		"timer probe.ts:3",
-		"timer probe.ts:4",
-		"timer probe.ts:5",
-		"timer probe.ts:6",
-		"timer probe.ts:7",
-		"timer probe.ts:8",
-		"timer probe.ts:9",
-		"void probe.ts:10",
-		"floating probe.ts:11",
-		"finally probe.ts:11",
-		"floating probe.ts:12",
-		"floating probe.ts:13",
-		"async listener probe.ts:14",
-		"async listener probe.ts:16",
-		"async listener probe.ts:17",
-	]);
+		['{ let handler = async () => {}; } let handler = () => {}; emitter.on("z", handler);', []],
+		['import type { TimerOptions } from "node:timers";', []],
+		['import { type TimerOptions as Options } from "node:timers";', []],
+		["let timer: ReturnType<typeof setTimeout> | undefined;", []],
+		["clearTimeout(timer);", []],
+		['background("relay", work().then(() => {}, () => {}));', []],
+		["let later = work().then(() => 1);", []],
+		["let kept = ready && work().then(() => 1);", []],
+		["await (ready && work().then(() => 1));", []],
+		['emitter.on("data", chunk => background("relay", relay(chunk)));', []],
+		["let options = { setTimeout: 1 };", []],
+		["await work().catch(() => {});", []],
+		["read.catch(() => {});", []],
+	];
+	let found = unwatched(lines.map(([line]) => line).join("\n"), "probe.ts");
+	expect(found.toSorted()).toEqual(
+		lines.flatMap(([, kinds], index) => kinds.map(kind => `${kind} probe.ts:${index + 1}`))
+			.toSorted(),
+	);
 	// background.ts, where timers are made, may name them.
 	expect(unwatched("let t = setTimeout(() => {}, 1);", "background.ts", true)).toEqual([]);
 });
