@@ -32,9 +32,12 @@ export type CloseWhy = "idle" | "max-life" | "os-switch" | "drain" | "gone";
 export type Gone = "lost" | "revoked" | "away";
 export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 
+/** Whose runner a VM is: its runner key, document and requester. */
+export type RunnerLease = { key: string; document: string; userId: string };
+
 export type RunnerState = {
 	vm: RunnerVm;
-	lease?: { key: string; document: string; userId: string; at: number };
+	lease?: RunnerLease & { at: number };
 	closeWhy?: CloseWhy;
 	gone?: Gone;
 	connected: boolean;
@@ -102,8 +105,59 @@ export type RunnerEvent =
 	/** Its Planner left it another way (moved, or yielded): whoever moved it ends its copy here. */
 	| { type: "planner-left" }
 	| { type: "gone"; why: Gone }
+	/** The scaler or an operator asks to drain it: never a document's runner. */
 	| { type: "drain-requested" }
-	| { type: "undrain-requested"; currentSize: boolean };
+	/** ... to lift the drain: only from a spare made at its OS's size now (`currentSize`). */
+	| { type: "undrain-requested"; currentSize: boolean }
+	/**
+	 * ... to retire it: never a document's runner, nor one whose spend isn't done, nor one not
+	 * drained (`draining`: the server's mark or its connector's word).
+	 */
+	| { type: "retire-requested"; draining: boolean }
+	/**
+	 * Its connector says it runs its document's Planner (its Planner poll's `planners`), as one told
+	 * to start it just before a hand-over says while still starting, with nothing stored to show it.
+	 */
+	| { type: "planner-reported" }
+	/**
+	 * What the routes see of it and its document's work now, read just before: whatever of it has
+	 * changed since it last heard is told it, in order, so nothing is decided on stale facts.
+	 */
+	| { type: "observed"; facts: RunnerFacts };
+
+/** What the routes see of a runner, and of its document's work, at one moment (`observed`). */
+export type RunnerFacts = {
+	/** Its connector is connected. */
+	connected: boolean;
+	/** The line placed the document's Planner here, told this machine to run it, or its link is here. */
+	placed: boolean;
+	/** The routes are ending the Planner's copy here. */
+	stopping: boolean;
+	/** The Planner's link is held here ... */
+	here: boolean;
+	/** ... and attached. */
+	attached: boolean;
+	/** A turn runs on it. */
+	turnRunning: boolean;
+	/** It waits on a question. */
+	waiting: boolean;
+	/** A turn has run on its link. */
+	ranTurn: boolean;
+	/** Its client says its last turn's files are saved (`portable-idle`). */
+	portable: boolean;
+	/** The builds and investigations of its document there, but those lost with it. */
+	runs: number;
+	/** One of them has started there. */
+	runStarted: boolean;
+	/** Work of its document waits in line. */
+	queued: boolean;
+	/** An operator revoked its machine. */
+	revoked: boolean;
+	/** Its connector drains, or the server's mark does. */
+	drained: boolean;
+	/** It has what its document needs. */
+	covered: boolean;
+};
 
 /**
  * What ending a Planner's copy on a VM withdraws, all of it before the VM may be spent: its
@@ -152,13 +206,19 @@ export type PendingEffect =
  */
 export type RunnerEffect =
 	| PendingEffect
-	| { type: "persist-lease" }
+	/** Its lease, written to storage before the step is committed. */
+	| { type: "persist-lease"; lease?: RunnerLease }
+	/** The server's drain mark, written to storage before the step is committed. */
+	| { type: "persist-drain"; draining: boolean }
 	| { type: "hold-turn" }
-	| { type: "notice"; notice: "unsaved-dropped" }
+	/** What its document's people are told (`document`, filled in as the step ends). */
+	| { type: "notice"; notice: "unsaved-dropped"; document?: string }
 	| { type: "requeue-or-report" }
-	| { type: "released" }
-	| { type: "announce" }
-	| { type: "answer"; status: 204 | 409; error?: "machine-leased" };
+	/** The Planner its connector reports is adopted there, as its lease says the runner is its. */
+	| { type: "adopt-reported"; lease: RunnerLease }
+	| { type: "released"; document?: string }
+	| { type: "announce"; document?: string }
+	| { type: "answer"; status: 204 | 409; error?: "machine-leased" | "machine-not-drained" };
 
 /** A VM paired as a spare: connected or not, it serves nobody yet. */
 export function spareRunner(connected = false): RunnerState {
@@ -228,6 +288,77 @@ export function spending(state: RunnerState): boolean {
 	return state.pending.some(effect => effect.type === "persist-spend");
 }
 
+/** Whether a VM is spent: it takes nothing ever again. */
+export function spent(state: RunnerState): boolean {
+	return state.vm === "spent";
+}
+
+/** Whose live runner a VM is, if it is one. */
+export function runnerLease(state: RunnerState): RunnerLease | undefined {
+	if (!live(state) || !state.lease) return undefined;
+	return { key: state.lease.key, document: state.lease.document, userId: state.lease.userId };
+}
+
+/** The document a VM is the live runner of, if it is one. */
+export function runnerDocument(state: RunnerState): string | undefined {
+	return runnerLease(state)?.document;
+}
+
+/** Whether a VM is the live runner of key `key`. */
+export function runnerOfKey(state: RunnerState, key: string): boolean {
+	return live(state) && state.lease?.key === key;
+}
+
+/**
+ * Whether a VM holds a launch of runner key `key` now: leased to it, open or closing, its spend not
+ * owed, and not gone. What a credential asked for there is checked against.
+ */
+export function holds(state: RunnerState, key: string): boolean {
+	return state.lease?.key === key && (state.vm === "open" || state.vm === "closing")
+		&& !spending(state) && !state.gone;
+}
+
+/** Whether a VM is a spare a document may lease: unleased, not draining, gone or being spent. */
+export function spare(state: RunnerState): boolean {
+	return state.vm === "spare" && !state.draining && !state.gone && state.pending.length === 0;
+}
+
+/** Whether a launch of its document has started on a VM (its Planner attached, or a run started). */
+export function launched(state: RunnerState): boolean {
+	return state.started;
+}
+
+/**
+ * Whether a runner read back after a restart, still live, may have a Planner its connector says it
+ * runs adopted there: one it hasn't heard from since.
+ */
+export function adoptable(state: RunnerState): boolean {
+	return live(state) && state.restoredAt !== undefined && !spending(state) && !state.gone;
+}
+
+/** Whether a VM may be retired: not a live runner, owing nothing, and drained (or spent). */
+export function mayRetire(state: RunnerState, draining: boolean): boolean {
+	return !live(state) && state.pending.length === 0 && (draining || state.vm === "spent");
+}
+
+/**
+ * Whether a VM's credentials may be revoked for its spend now: no copy the line took from it is
+ * left (`copies`), and no build of its document runs there (`runs`) unless the VM is gone.
+ */
+export function mayRevoke(state: RunnerState, copies: boolean, runs: number): boolean {
+	return !copies && (!!state.gone || runs === 0);
+}
+
+/** What a VM owes first, if anything: what is carried out next (`effect-done`). */
+export function owed(state: RunnerState): PendingEffect | undefined {
+	return state.pending[0];
+}
+
+/** Whether a VM owes an effect of `type`. */
+export function owes(state: RunnerState, type: PendingEffect["type"]): boolean {
+	return state.pending.some(effect => effect.type === type);
+}
+
 /**
  * Whether a live runner starts nothing new now, a turn included: it closes or is gone, or it is
  * open and its life is up, or it no longer has what its document needs (`covered` false), whether
@@ -254,6 +385,76 @@ function saveBound(why: CloseWhy | undefined): number {
 function quiet(state: RunnerState): boolean {
 	return state.vm === "open" && state.runs === 0 && !state.queued
 		&& (state.planner === "none" || state.planner === "idle" && state.saved);
+}
+
+/**
+ * What a VM makes of what the routes see of it now (`observed`): each fact it hasn't heard yet, as
+ * the event that tells it, in order.
+ */
+function observe(
+	from: RunnerState,
+	facts: RunnerFacts,
+	now: number,
+): { state: RunnerState; effects: RunnerEffect[] } {
+	let state = from;
+	let effects: RunnerEffect[] = [];
+	let hear = (event: RunnerEvent) => {
+		let next = step(state, event, now);
+		state = next.state;
+		effects.push(...next.effects);
+	};
+	if (facts.connected !== state.connected) {
+		hear({ type: facts.connected ? "connected" : "disconnected" });
+	}
+	if (!state.lease || state.vm === "spent") return { state, effects };
+	// Its Planner, as the line and its link say.
+	if (state.planner === "none" && facts.placed && !facts.stopping) {
+		hear({ type: "adopt", kind: "planner" });
+	}
+	if (state.planner === "starting" && facts.here && facts.attached) {
+		// Saved as its client says: one that has run no turn has nothing to save.
+		hear({
+			type: "planner-attached",
+			saved: !facts.ranTurn || facts.portable,
+			turn: facts.turnRunning ? "running" : "idle",
+		});
+	}
+	let busy = facts.here && (facts.turnRunning || facts.waiting);
+	// A turn that ran and ended since it last heard, its files not said to be saved.
+	if (
+		facts.here && !busy && state.planner === "idle" && state.saved && facts.ranTurn
+		&& !facts.portable
+	) {
+		hear({ type: "turn-started" });
+		hear({ type: "turn-ended" });
+	}
+	if (busy && state.planner === "idle") hear({ type: "turn-started" });
+	if (!busy && state.planner === "running-turn") hear({ type: "turn-ended" });
+	if (facts.here && state.planner === "idle" && !state.saved && facts.portable) {
+		hear({ type: "saved", flushed: true });
+	}
+	// One that left another way (moved, yielded, nobody uses it) has its copy ended by what moved
+	// it; one read back after a restart that hasn't attached again waits for its deadline.
+	if (
+		state.planner !== "none" && !facts.placed && !state.stopping && !facts.stopping
+		&& state.restoredAt === undefined
+	) {
+		hear({ type: "planner-left" });
+	}
+	// Its builds and investigations there.
+	for (let counted = state.runs; counted < facts.runs; counted++) {
+		hear({ type: "adopt", kind: "run" });
+		// One that adopts nothing more (it is gone, or being spent) stops here.
+		if (state.runs === counted) break;
+	}
+	while (!state.gone && state.runs > facts.runs) hear({ type: "run-ended" });
+	if (state.runs > 0 && !state.started && facts.runStarted) hear({ type: "run-started" });
+	hear({ type: "queue", queued: facts.queued });
+	// Only once it knows what of its document is there: whether it closes, or is gone.
+	if (!state.gone && facts.revoked) hear({ type: "gone", why: "revoked" });
+	if (facts.drained) hear({ type: "drained" });
+	if (!facts.covered) hear({ type: "os-changed", covered: false });
+	return { state, effects };
 }
 
 export function step(
@@ -516,17 +717,50 @@ export function step(
 			if (live(state)) effects.push({ type: "answer", status: 409, error: "machine-leased" });
 			else {
 				state.draining = true;
-				effects.push({ type: "answer", status: 204 });
+				effects.push({ type: "persist-drain", draining: true }, { type: "answer", status: 204 });
 			}
 			break;
 		case "undrain-requested":
-			if (state.draining && state.vm === "spare" && event.currentSize) state.draining = false;
+			if (state.draining && state.vm === "spare" && event.currentSize) {
+				state.draining = false;
+				effects.push({ type: "persist-drain", draining: false });
+			}
 			effects.push({ type: "answer", status: 204 });
 			break;
+		case "retire-requested":
+			effects.push(
+				mayRetire(state, event.draining)
+					? { type: "answer", status: 204 }
+					: live(state) || state.pending.length
+					? { type: "answer", status: 409, error: "machine-leased" }
+					: { type: "answer", status: 409, error: "machine-not-drained" },
+			);
+			break;
+		case "observed":
+			return observe(state, event.facts, now);
+		case "planner-reported": {
+			let lease = runnerLease(state);
+			if (lease && adoptable(state)) effects.push({ type: "adopt-reported", lease });
+			break;
+		}
 	}
 	if (quiet(state)) state.quietSince ??= now;
 	else delete state.quietSince;
 	state.stopping = stopping();
 	state.copies = state.pending.filter(endsCopy).length;
+	// What its caller needs to carry an effect out, so it reads nothing of the state itself.
+	let lease = state.lease ?? from.lease;
+	for (let effect of effects) {
+		if (effect.type === "persist-lease" && state.lease) {
+			effect.lease = {
+				key: state.lease.key,
+				document: state.lease.document,
+				userId: state.lease.userId,
+			};
+		}
+		if (effect.type === "notice" || effect.type === "released" || effect.type === "announce") {
+			effect.document ??= lease?.document;
+		}
+	}
 	return { state, effects };
 }

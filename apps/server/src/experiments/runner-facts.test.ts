@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { runnerFactSiteName, runnerFactSites } from "../testing/runner-fact-sites";
+import { runnerFactSiteName, runnerFactSites, runnerReadSites } from "../testing/runner-fact-sites";
+import type { RunnerReadSite } from "../testing/runner-fact-sites";
+import { spareRunner } from "./runner-machine";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -95,5 +97,130 @@ test("the scan finds a write that goes through no runner's event, and a drain ro
 		["top level", '"DELETE" "/api/pool/machines/:id/drain"', false],
 		['route("DELETE", "/api/pool/machines/:id/drain")', "connections.drain", false],
 		["top level", '"POST" "/api/pool/machines/:id/drain"', true],
+	]);
+});
+
+/** A runner's state, as `runner-machine.ts` keeps it: what only its predicates read. */
+const RUNNER_FIELDS = new Set(Object.keys({
+	...spareRunner(),
+	lease: undefined,
+	closeWhy: undefined,
+	gone: undefined,
+	awaySince: undefined,
+	turnEndedAt: undefined,
+	idleSince: undefined,
+	quietSince: undefined,
+	restoredAt: undefined,
+	loadedAt: undefined,
+}));
+
+/** What carries out a pool effect: a copy's end, a Planner's move, and storage's spend, lease and drain. */
+const EFFECTS = new Set([
+	"endLaunchCopy",
+	"endPoolCopy",
+	"movePoolPlanner",
+	"machines.spend",
+	"machines.lease",
+	"machines.drain",
+	"connections.drain",
+]);
+
+/** Where a runner's effects are carried out: what its step asks (`applyRunner`) and owes (`carryOut`). */
+const CARRIERS = new Set(["applyRunner()", "perform()", "endLost()", "endRunnerPlanner()"]);
+
+/** A read or a call as an excuse names it: its file, its function and what it calls as written. */
+const name = ({ file, scope, written }: RunnerReadSite) => `${file}, ${scope}: ${written}`;
+
+/** Where a pool effect is carried out elsewhere, each with why. */
+const EFFECTS_EXCUSED = new Map([
+	[
+		"experiments/routes.ts, poolPlannerMachine(): movePoolPlanner",
+		"a Planner the line placed on a person's own machine that can't run it now moves; a runner's own is kept (`readyFor`)",
+	],
+	[
+		"experiments/routes.ts, plannerUsed(): movePoolPlanner",
+		"a Planner placed for someone with no sign-in here moves to whoever asks, on a person's machine",
+	],
+	[
+		"experiments/routes.ts, settlePool(): endPoolCopy",
+		"ends the copies the line holds (`poolCopies`) of launches moved off a machine, a person's or a spare",
+	],
+	[
+		"experiments/routes.ts, settlePool(): movePoolPlanner",
+		"a Planner on a person's machine, or a spare, that no longer runs it moves",
+	],
+	[
+		"experiments/routes.ts, poolMachineLost(): endPoolCopy",
+		"what a pool machine that isn't a runner held when it was lost ends there",
+	],
+	[
+		"experiments/routes.ts, finishYield(): endLaunchCopy",
+		"a Planner gives its room to what waits on the same machine: its copy there ends before the room frees",
+	],
+	[
+		"experiments/routes.ts, endCopy(): endLaunchCopy",
+		"a build a machine said it had no room for goes back in line once its copy there ends",
+	],
+	[
+		"experiments/routes.ts, endPoolCopy(): endLaunchCopy",
+		"the line's own end of a copy, which `endPoolCopy` keeps in `poolCopies` until done",
+	],
+	[
+		'experiments/routes.ts, route("POST", "/api/connector/connections"): connections.drain',
+		"puts the drain mark storage keeps, which its runner was read back with, on a new connection",
+	],
+]);
+
+test("outside runner-machine.ts, nothing reads a runner's state but through its predicates, and its effects are carried out only where its steps are", () => {
+	let sites = runnerReadSites(
+		sources(ROOT).filter(({ file }) => file !== "experiments/runner-machine.ts"),
+		RUNNER_FIELDS,
+		EFFECTS,
+		CARRIERS,
+	);
+	expect(
+		sites.filter(site => site.what === "field").map(site =>
+			`${site.file}:${site.line}: ${site.written}`
+		),
+	)
+		.toEqual([]);
+	let effects = sites.filter(site => site.what === "effect");
+	expect(
+		effects.filter(site => !EFFECTS_EXCUSED.has(name(site))).map(site =>
+			`${site.file}:${site.line}: ${name(site)}`
+		),
+	)
+		.toEqual([]);
+	// An excuse names calls that are still there: one whose function goes, or no longer makes them,
+	// fails.
+	expect([...EFFECTS_EXCUSED.keys()].filter(key => !effects.some(site => name(site) === key)))
+		.toEqual([]);
+});
+
+test("the scan finds a runner's state read off its predicates, and an effect carried out off its steps", () => {
+	let sites = runnerReadSites(
+		[{
+			file: "x.ts",
+			text: `
+				function a(id) { let state = runnerOf(id); return state.vm === "spent"; }
+				function b(state: RunnerState) { return state.lease?.document; }
+				function c() { for (let [id, runner] of runners()) if (runner.draining) return id; }
+				function d(id) { return runners().get(id)?.pending.length; }
+				function e(machine) { return machine.lease; }
+				async function f(id) { await auth.storage.machines.spend(id, now); movePoolPlanner(item, id); }
+				async function perform(id) { await auth.storage.machines.spend(id, now); }
+			`,
+		}],
+		RUNNER_FIELDS,
+		EFFECTS,
+		CARRIERS,
+	);
+	expect(sites.map(site => [site.scope, site.what, site.written])).toEqual([
+		["a()", "field", "state.vm"],
+		["b()", "field", "state.lease"],
+		["c()", "field", "runner.draining"],
+		["d()", "field", "runners().get(id)?.pending"],
+		["f()", "effect", "auth.storage.machines.spend"],
+		["f()", "effect", "movePoolPlanner"],
 	]);
 });

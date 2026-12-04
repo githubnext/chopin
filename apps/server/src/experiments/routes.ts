@@ -99,8 +99,29 @@ import { isRunnerCores } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { runnerPhase, runnerPosition } from "./runner-phase";
-import { admits, closingAt, live, restore, spareRunner, step } from "./runner-machine";
-import type { PendingEffect, RunnerEvent, RunnerState } from "./runner-machine";
+import {
+	admits,
+	closingAt,
+	launched,
+	mayRevoke,
+	owed,
+	owes,
+	restore,
+	runnerDocument,
+	runnerOfKey,
+	spare,
+	spareRunner,
+	spent,
+	step,
+} from "./runner-machine";
+import type {
+	PendingEffect,
+	RunnerEffect,
+	RunnerEvent,
+	RunnerFacts,
+	RunnerLease,
+	RunnerState,
+} from "./runner-machine";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, machineGitHubToken, refuseUnadmitted } from "./machine-github";
@@ -669,6 +690,11 @@ function described(live: Connection[], machine?: Pick<StoredMachine, "vmProblem"
 	};
 }
 
+/** What a runner's step answered a request, if the step was taken. */
+function answerOf(effects: RunnerEffect[] | false) {
+	return effects ? effects.find(effect => effect.type === "answer") : undefined;
+}
+
 export function registerExperimentRoutes(router: Router, auth: HostedAuth, options: Options) {
 	let connections = new Connections(undefined, auth.config.encryptionKey);
 	if (options.caps) connections.caps = options.caps;
@@ -712,11 +738,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let poolRunnersRead: Promise<void> | undefined;
 	function readPoolRunners() {
 		poolRunnersRead ??= (async () => {
-			let [machines, sizes] = await Promise.all([
+			let [machines, sizes, scaled] = await Promise.all([
 				auth.storage.machines.pool(),
 				auth.storage.pool.sizes(),
+				auth.storage.pool.scaled(),
 			]);
 			poolCores = { linux: sizes.linux.cores, windows: sizes.windows.cores };
+			// Whether this deployment has a pool is known before anything is admitted or asked for.
+			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
 				read.set(
@@ -756,15 +785,93 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function runnerOf(machineId: string): RunnerState {
 		return runners().get(machineId) ?? spareRunner(connections.machine(machineId).length > 0);
 	}
+	/** Whether a pool machine is spent, as its runner says. */
+	function spentMachine(machineId: string) {
+		return spent(runnerOf(machineId));
+	}
 	/**
 	 * Feed a pool machine's runner an event: what it becomes is committed and what it asks is carried
-	 * out at once (`applyRunner`), then what it owes, in order (`carryOut`). False where its lease
-	 * couldn't be written, and nothing changes. Under the line's lock, as admission.
+	 * out at once (`applyRunner`), then what it owes, in order (`carryOut`). A tick, a turn asked, a
+	 * request of the scaler's or an operator's, or its machine gone is decided on what is so now: the
+	 * runner observes its facts first (`runnerFacts`). Returns what the step asked (its answer among
+	 * them), or false where a storage write it needed first failed, and nothing changes. Under the
+	 * line's lock, as admission.
 	 */
-	async function runnerEvent(machineId: string, event: RunnerEvent): Promise<boolean> {
-		if (!await applyRunner(machineId, event)) return false;
+	async function runnerEvent(
+		machineId: string,
+		event: RunnerEvent,
+	): Promise<RunnerEffect[] | false> {
+		if (OBSERVING.has(event.type)) {
+			await applyRunner(machineId, { type: "observed", facts: await runnerFacts(machineId) });
+		}
+		let effects = await applyRunner(machineId, event);
+		if (!effects) return false;
 		await carryOut(machineId);
-		return true;
+		return effects;
+	}
+	/** The events a runner decides only on fresh facts. */
+	const OBSERVING = new Set<RunnerEvent["type"]>([
+		"lease",
+		"tick",
+		"turn-asked",
+		"drain-requested",
+		"undrain-requested",
+		"retire-requested",
+		"gone",
+	]);
+	/**
+	 * What is so now of a pool machine and its document's work, as the line, its link, its connection
+	 * and storage say: what its runner is told before it decides (`observed`).
+	 */
+	async function runnerFacts(machineId: string): Promise<RunnerFacts> {
+		let documentId = runnerDocument(runnerOf(machineId));
+		let connected = connections.machine(machineId).length > 0;
+		let drained = connections.drained(machineId)
+			|| connections.machine(machineId).some(value => value.about?.draining);
+		let revoked = !!(await auth.storage.machines.get(machineId))?.revokedAt;
+		if (documentId === undefined) {
+			return {
+				connected,
+				placed: false,
+				stopping: false,
+				here: false,
+				attached: false,
+				turnRunning: false,
+				waiting: false,
+				ranTurn: false,
+				portable: false,
+				runs: 0,
+				runStarted: false,
+				queued: false,
+				revoked,
+				drained,
+				covered: true,
+			};
+		}
+		let attachments = options.attachments?.();
+		let id = plannerItem(documentId);
+		let holder = attachments?.holding(documentId);
+		let here = holder?.machineId === machineId;
+		let held = await poolHeld(machineId);
+		let left = copiesLeftOn(machineId).filter(item => item.kind === "run").length;
+		return {
+			connected,
+			placed: poolQueue.machineOf(id) === machineId || !!dispatched.get(machineId)?.has(documentId)
+				|| here,
+			stopping: runnerStops.has(id),
+			here,
+			attached: here && !!holder?.attached,
+			turnRunning: here && !!attachments?.busy(documentId),
+			waiting: here && !!attachments?.waiting(documentId),
+			ranTurn: !!attachments?.ranTurn(documentId),
+			portable: !!attachments?.portable(documentId),
+			runs: Math.max(0, held.runs - left),
+			runStarted: await runStarted(machineId),
+			queued: poolQueue.waiting().some(item => item.documentId === documentId),
+			revoked,
+			drained,
+			covered: await runnerCovers(machineId, documentId),
+		};
 	}
 	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
@@ -772,21 +879,38 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * lost with it kept until their copy there ends (`lostWith`); what its document's people are told.
 	 * What it owes stays in its state, carried out by `carryOut`.
 	 */
-	async function applyRunner(machineId: string, event: RunnerEvent): Promise<boolean> {
+	async function applyRunner(
+		machineId: string,
+		event: RunnerEvent,
+	): Promise<RunnerEffect[] | false> {
 		let from = runnerOf(machineId);
 		let now = auth.clock();
 		let { state, effects } = step(from, event, now.getTime());
-		let lease = state.lease ?? from.lease;
-		if (effects.some(effect => effect.type === "persist-lease")) {
-			let ok = !!lease && await auth.storage.machines.lease(options.lease(), machineId, {
-				key: lease.key,
-				document: lease.document,
-				userId: lease.userId,
-			}, now).catch(error => {
-				console.error("chopin: could not lease a pool machine -", error);
-				return false;
-			});
-			if (!ok) return false;
+		// What storage must hold first: the step is committed only once it does.
+		for (let effect of effects) {
+			if (effect.type === "persist-lease") {
+				let lease = effect.lease;
+				let ok = !!lease && await auth.storage.machines.lease(options.lease(), machineId, {
+					key: lease.key,
+					document: lease.document,
+					userId: lease.userId,
+				}, now).catch(error => {
+					console.error("chopin: could not lease a pool machine -", error);
+					return false;
+				});
+				if (!ok) return false;
+			}
+			if (effect.type === "persist-drain") {
+				// Under the machine's admission, so nothing is admitted to it meanwhile.
+				let ok = await connections.admitting(machineId, async () => {
+					let marked = effect.draining
+						? await auth.storage.machines.drain(machineId, now)
+						: await auth.storage.machines.drain(machineId);
+					if (marked) connections.drain(machineId, effect.draining);
+					return marked;
+				});
+				if (!ok) return false;
+			}
 		}
 		runners().set(machineId, state);
 		for (let effect of effects) {
@@ -803,17 +927,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				}
 				case "notice":
-					if (lease) options.plannerNotice?.(lease.document, RUNNER_DROPPED);
+					if (effect.document) options.plannerNotice?.(effect.document, RUNNER_DROPPED);
 					break;
 				case "released":
-					if (lease) runnerReleased.add(lease.document);
+					if (effect.document) runnerReleased.add(effect.document);
 					break;
 				case "announce":
-					if (lease) options.runnerChanged?.(lease.document);
+					if (effect.document) options.runnerChanged?.(effect.document);
+					break;
+				case "adopt-reported":
+					await adoptPlanner(machineId, effect.lease);
 					break;
 			}
 		}
-		return true;
+		return effects;
 	}
 	/**
 	 * The launches lost with a runner that went, by machine, until their copy there ends
@@ -834,11 +961,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			for (let item of lostWith.get(machineId) ?? []) {
 				if (!await endLost(machineId, item)) return;
 			}
-			for (
-				let effect = runnerOf(machineId).pending[0];
-				effect;
-				effect = runnerOf(machineId).pending[0]
-			) {
+			for (let effect = owed(runnerOf(machineId)); effect; effect = owed(runnerOf(machineId))) {
 				let ok = await perform(machineId, effect);
 				await applyRunner(machineId, { type: "effect-done", effect: effect.type, ok });
 				if (!ok) return;
@@ -854,6 +977,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function endLost(machineId: string, item: PoolItem): Promise<boolean> {
 		try {
 			await endLaunchCopy(machineId, item);
+			// Back in line, or reported, before it leaves what the runner owes: a failure here is tried
+			// again, with the copy's end, which is idempotent.
+			await poolItemLost(machineId, item);
 		} catch (error) {
 			console.error(
 				"chopin: could not end a launch's copy on the runner it was lost with -",
@@ -865,9 +991,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (left.length) lostWith.set(machineId, left);
 		else lostWith.delete(machineId);
 		if (item.kind === "planner") plannerStopped(machineId, item.documentId);
-		await poolItemLost(machineId, item);
 		let effect = item.kind === "planner" ? "end-planner-copy" as const : "end-run-copy" as const;
-		if (runnerOf(machineId).pending.some(value => value.type === effect)) {
+		if (owes(runnerOf(machineId), effect)) {
 			await applyRunner(machineId, { type: "effect-done", effect, ok: true });
 		}
 		return true;
@@ -875,7 +1000,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Carry out one effect a runner owes: true once it is done, false while it can't be. */
 	async function perform(machineId: string, effect: PendingEffect): Promise<boolean> {
 		let state = runnerOf(machineId);
-		let documentId = state.lease?.document;
+		let documentId = runnerDocument(state);
 		switch (effect.type) {
 			case "end-planner-copy":
 				return documentId === undefined || await endRunnerPlanner(machineId, documentId);
@@ -883,11 +1008,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// None of the launches lost with it is left to stand for it (`endLost`): nothing to end.
 				return true;
 			case "revoke-credentials":
-				// Not while a copy the line took from the machine isn't ended, nor, unless it is gone, while a
-				// build of its document is there still.
-				if (copiesOn(machineId) || !state.gone && (await poolHeld(machineId)).runs > 0) {
-					return false;
-				}
+				// Not while a copy the line took from the machine isn't ended, nor a build of its document
+				// is there still (`mayRevoke`).
+				if (!mayRevoke(state, copiesOn(machineId), (await poolHeld(machineId)).runs)) return false;
 				return documentId === undefined || await revokeRunner(machineId, documentId);
 			case "persist-spend":
 				try {
@@ -999,7 +1122,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function liveRunner(key: string): string | undefined {
 		for (let [machineId, state] of runners()) {
-			if (state.lease?.key === key && live(state)) return machineId;
+			if (runnerOfKey(state, key)) return machineId;
 		}
 		return undefined;
 	}
@@ -1036,10 +1159,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function runnerTakes(machineId: string, connection: Connection, item: PoolItem) {
 		let state = runnerOf(machineId);
-		if (state.vm === "spent" || state.gone) return false;
 		let key = runnerKey(item.documentId, item.userId);
-		if (state.lease) return state.lease.key === key && admits(state);
-		return !state.draining && !liveRunner(key) && !plannerOnPersonal(item.documentId)
+		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
+		return !liveRunner(key) && !plannerOnPersonal(item.documentId)
 			&& !!connection.about?.capabilities?.includes(`size:${poolCores[osOf(item.needs)]}`);
 	}
 	/**
@@ -1047,21 +1169,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * storage, before anything is offered it; false where it can't be, and nothing is offered.
 	 */
 	async function leaseRunner(machineId: string, item: PoolItem) {
-		let state = runnerOf(machineId);
-		if (state.lease) {
-			if (state.lease.key !== runnerKey(item.documentId, item.userId) || !admits(state)) {
-				return false;
-			}
-			return runnerEvent(machineId, { type: "admit", kind: item.kind });
+		let key = runnerKey(item.documentId, item.userId);
+		if (!spare(runnerOf(machineId))) {
+			if (!admits(runnerOf(machineId)) || !runnerOfKey(runnerOf(machineId), key)) return false;
+			return await runnerEvent(machineId, { type: "admit", kind: item.kind }) !== false;
 		}
-		if (!state.connected) await runnerEvent(machineId, { type: "connected" });
-		return runnerEvent(machineId, {
+		let leased = await runnerEvent(machineId, {
 			type: "lease",
-			key: runnerKey(item.documentId, item.userId),
+			key,
 			document: item.documentId,
 			userId: item.userId,
 			kind: item.kind,
 		});
+		return leased !== false && runnerOfKey(runnerOf(machineId), key);
 	}
 	/**
 	 * Every Planner, build and investigation people ask for, in one line every machine takes from
@@ -1348,7 +1468,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let guests = !!options.app;
 		// A spent pool machine takes nothing ever again.
 		let pool = (guests ? await auth.storage.machines.pool() : []).filter(machine =>
-			!machine.spentAt && runners().get(machine.id)?.vm !== "spent"
+			!machine.spentAt && !spentMachine(machine.id)
 		).map(machine => ({
 			capabilities: machine.capabilities,
 			needs: needsOnPool(channel.needs),
@@ -1528,12 +1648,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function readyFor(machineId: string, channel: ChannelRecord, user: string) {
 		// A document's runner keeps its Planner, whatever the document needs now: once the runner no
 		// longer has it, it closes, and the Planner stops there only when idle (`settleRunners`).
-		let runner = runners().get(machineId);
-		if (runner?.vm === "spent") return false;
-		let ours = runner?.lease?.key === runnerKey(channel.id, user);
+		let runner = runnerOf(machineId);
+		if (spent(runner)) return false;
+		let ours = runnerOfKey(runner, runnerKey(channel.id, user));
 		return connections.machine(machineId).some(value =>
 			serves(value, channel.repositoryId) && runsPlanners(value)
-			&& (!value.about?.draining || drainingKeeps(machineId, channel.id))
+			// A runner's own Planner stays while its runner keeps it: a drain closes the runner, which
+			// stops it once saved or past its save bound (`runner-machine.ts`).
+			&& (ours || !value.about?.draining || drainingKeeps(machineId, channel.id))
 			&& (ours || !lacking(
 				value.about?.capabilities,
 				isPool(value) ? needsOnPool(channel.needs) : channel.needs ?? [],
@@ -1871,9 +1993,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (requester !== connection.owner && !await guestMay(connection, channel)) continue;
 			await add(channel, requester);
 		}
-		// A machine that drains starts no Planner, and keeps one only while it is busy there.
+		// A machine that drains starts no Planner, and keeps one only while it is busy there, or, as a
+		// runner, while the runner keeps its own (`readyFor`).
 		if (connection.about?.draining) {
-			documents = documents.filter(document => drainingKeeps(connection.machineId, document.id));
+			let runner = runnerDocument(runnerOf(connection.machineId));
+			documents = documents.filter(document =>
+				drainingKeeps(connection.machineId, document.id) || runner === document.id
+			);
 		}
 		let told = new Map(dispatched.get(connection.machineId));
 		// Whether each goes to this machine as someone else's, so that withdrawing it before its first
@@ -1979,6 +2105,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		} | undefined
 	> {
 		if (!options.planners || !auth.machines.durable) return undefined;
+		// Whether this deployment has a pool, and its runners, are known before it is placed.
+		await readPoolRunners();
 		if (options.attachments?.()?.holding(documentId)) return undefined;
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel || channel.archivedAt) return undefined;
@@ -2467,98 +2595,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await settleRunners();
 	}
 	/**
-	 * Each live runner, under the line's lock: what is so of its document's work there now goes to
-	 * its runner as events (`runner-machine.ts`), which decides whether it closes (its life is up, its
-	 * document needs what it hasn't, its connector drains), is released, stops its Planner, or is
-	 * spent, and in what order; a Planner stop that failed is tried again.
+	 * Each live runner, under the line's lock, observes what is so of its document's work there now
+	 * and hears the time (`runnerEvent`): `runner-machine.ts` decides whether it closes (its life is
+	 * up, its document needs what it hasn't, its connector drains), is released, stops its Planner,
+	 * or is spent, and in what order; what it owes is carried out again. A spare that went owes its
+	 * spend.
 	 */
 	async function settleRunners() {
-		let attachments = options.attachments?.();
-		for (let [machineId, before] of Array.from(runners())) {
-			if (!before.lease || before.vm === "spent") {
-				// A spare that went owes its spend.
-				await carryOut(machineId);
-				continue;
-			}
-			// What it hears is committed now; what it owes is carried out once it has heard it all.
-			let event = (value: RunnerEvent) => applyRunner(machineId, value);
-			let state = () => runnerOf(machineId);
-			let documentId = before.lease.document;
-			let id = plannerItem(documentId);
-			let connected = connections.machine(machineId).length > 0;
-			if (connected !== state().connected) {
-				await event({ type: connected ? "connected" : "disconnected" });
-			}
-			// Its Planner, as the line and its link say.
-			let holder = attachments?.holding(documentId);
-			let here = holder?.machineId === machineId;
-			let placed = poolQueue.machineOf(id) === machineId
-				|| !!dispatched.get(machineId)?.has(documentId) || here;
-			if (state().planner === "none" && placed && !runnerStops.has(id)) {
-				await event({ type: "adopt", kind: "planner" });
-			}
-			if (state().planner === "starting" && here && holder?.attached) {
-				// Saved as its client says: one that has run no turn has nothing to save.
-				await event({
-					type: "planner-attached",
-					saved: !attachments?.ranTurn(documentId) || !!attachments.portable(documentId),
-					turn: attachments?.busy(documentId) ? "running" : "idle",
-				});
-			}
-			let busy = here && (!!attachments?.busy(documentId) || !!attachments?.waiting(documentId));
-			// A turn that ran and ended between two settles, its files not said to be saved.
-			if (
-				here && !busy && state().planner === "idle" && state().saved
-				&& !!attachments?.ranTurn(documentId) && !attachments.portable(documentId)
-			) {
-				await event({ type: "turn-started" });
-				await event({ type: "turn-ended" });
-			}
-			if (busy && state().planner === "idle") await event({ type: "turn-started" });
-			if (!busy && state().planner === "running-turn") await event({ type: "turn-ended" });
-			if (
-				here && state().planner === "idle" && !state().saved && attachments?.portable(documentId)
-			) {
-				await event({ type: "saved", flushed: true });
-			}
-			// One that left another way (moved, yielded, nobody uses it) has its copy ended by what
-			// moved it; one read back after a restart that hasn't attached again waits for its deadline.
-			if (
-				state().planner !== "none" && !placed && !state().stopping && !runnerStops.has(id)
-				&& state().restoredAt === undefined
-			) {
-				await event({ type: "planner-left" });
-			}
-			// Its builds and investigations there.
-			let held = await poolHeld(machineId);
-			let left = copiesLeftOn(machineId).filter(item => item.kind === "run").length;
-			let runs = Math.max(0, held.runs - left);
-			for (let counted = state().runs; counted < runs; counted++) {
-				await event({ type: "adopt", kind: "run" });
-				// One it adopts nothing more of (it is gone, or being spent) stops here.
-				if (state().runs === counted) break;
-			}
-			while (!state().gone && state().runs > runs) await event({ type: "run-ended" });
-			if (state().runs > 0 && !state().started && await runStarted(machineId)) {
-				await event({ type: "run-started" });
-			}
-			await event({
-				type: "queue",
-				queued: poolQueue.waiting().some(item => item.documentId === documentId),
-			});
-			// Only once it knows what of its document is there: whether it closes, or is gone.
-			if (!state().gone && (await auth.storage.machines.get(machineId))?.revokedAt) {
-				await event({ type: "gone", why: "revoked" });
-			}
-			if (
-				connections.drained(machineId)
-				|| connections.machine(machineId).some(value => value.about?.draining)
-			) await event({ type: "drained" });
-			if (!await runnerCovers(machineId, documentId)) {
-				await event({ type: "os-changed", covered: false });
-			}
-			await event({ type: "tick" });
-			await carryOut(machineId);
+		for (let [machineId, state] of Array.from(runners())) {
+			if (runnerDocument(state) !== undefined) await runnerEvent(machineId, { type: "tick" });
+			else await carryOut(machineId);
 		}
 	}
 	/**
@@ -2589,15 +2635,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string, why: "lost" | "revoked" = "lost") {
 		await connections.locked("pool", async () => {
 			await readPoolRunners();
-			let runner = runnerOf(machineId);
-			if (runner.lease && runner.vm !== "spent") {
-				// A runner gone: what ran there goes back in line or is reported once its copy there ends,
-				// and it is spent only then (`runner-machine.ts`).
-				let runs = poolQueue.admittedTo(machineId).filter(item => item.kind === "run").length;
-				for (let counted = runnerOf(machineId).runs; counted < runs; counted++) {
-					await applyRunner(machineId, { type: "adopt", kind: "run" });
-					if (runnerOf(machineId).runs === counted) break;
-				}
+			if (runnerDocument(runnerOf(machineId)) !== undefined) {
+				// A runner gone, once it has observed what of its document is there: what ran there goes
+				// back in line or is reported once its copy there ends, and it is spent only then
+				// (`runner-machine.ts`).
 				await runnerEvent(machineId, { type: "gone", why });
 				return;
 			}
@@ -2704,27 +2745,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function adoptReported(machineId: string, running: ReadonlySet<string>) {
 		await readPoolRunners();
-		let state = runnerOf(machineId);
-		let documentId = state.lease?.document;
-		if (!state.lease || documentId === undefined || !running.has(documentId)) return;
-		if (state.restoredAt === undefined || !admits(state)) return;
-		let id = plannerItem(documentId);
+		let documentId = runnerDocument(runnerOf(machineId));
+		if (documentId === undefined || !running.has(documentId)) return;
+		await runnerEvent(machineId, { type: "planner-reported" });
+	}
+	/**
+	 * Adopt on a runner the Planner its connector reports running there (`adopt-reported`), unless
+	 * the line already has it somewhere, or a copy of it elsewhere is still ending.
+	 */
+	async function adoptPlanner(machineId: string, lease: RunnerLease) {
+		let id = plannerItem(lease.document);
 		if (poolQueue.machineOf(id) !== undefined || poolCopies.has(id) || poolUnclaimed.has(id)) {
 			return;
 		}
-		let channel = await auth.storage.channels.get(documentId);
+		let channel = await auth.storage.channels.get(lease.document);
 		if (!channel || channel.archivedAt) return;
 		poolQueue.adopt({
 			id,
 			kind: "planner",
-			userId: state.lease.userId,
-			documentId,
+			userId: lease.userId,
+			documentId: lease.document,
 			repositoryId: channel.repositoryId,
 			at: auth.clock().getTime(),
 			needs: channel.needs ?? [],
 		}, machineId);
-		defaults.set(documentId, machineId);
-		inUse.set(documentId, auth.clock().getTime());
+		defaults.set(lease.document, machineId);
+		inUse.set(lease.document, auth.clock().getTime());
 	}
 	/**
 	 * The Planners found at start (`poolUnclaimed`): adopted where their machine is connected again,
@@ -4753,9 +4799,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let machine of machines) {
 			let count = counts.get(poolOs(machine))!;
 			let connected = connections.machine(machine.id).length > 0;
-			let runner = runners().get(machine.id);
-			if (machine.spentAt || runner?.vm === "spent") count.spent++;
-			else if (machine.lease || runner?.lease) count.runners++;
+			if (machine.spentAt || spentMachine(machine.id)) count.spent++;
+			else if (machine.lease || runnerDocument(runnerOf(machine.id))) count.runners++;
 			else if (connected) {
 				// One that reports no OS or no size stands under `none`, where the deploy sees it.
 				if (count.os === "none" || spareNow(machine)) count.spares++;
@@ -4772,10 +4817,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * drain marked, nor its connector draining), neither leased nor spent, and made at its OS's size.
 	 */
 	function spareNow(machine: StoredMachine) {
-		let runner = runners().get(machine.id);
 		let os = poolOs(machine);
-		return os !== "none" && !runner?.lease && runner?.vm !== "spent" && !runner?.draining
-			&& !machine.lease && !machine.spentAt
+		return os !== "none" && spare(runnerOf(machine.id)) && !machine.lease && !machine.spentAt
 			&& !machine.drainingAt && !connections.drained(machine.id)
 			&& connections.machine(machine.id).some(value =>
 				!value.about?.draining && !!value.about?.capabilities?.includes(`size:${poolCores[os]}`)
@@ -4798,13 +4841,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let found = await connections.locked("pool", async () => {
 			// What ended, or a runner since lost or released, settles first.
 			await settlePool();
-			if (live(runnerOf(params.id))) fail("machine-leased");
-			return connections.admitting(params.id, async () => {
-				if (!await auth.storage.machines.drain(params.id, auth.clock())) return false;
-				connections.drain(params.id, true);
-				await runnerEvent(params.id, { type: "drain-requested" });
-				return true;
-			});
+			if ((await auth.storage.machines.get(params.id))?.owner.kind !== "pool") return false;
+			// Its runner decides; the mark is stored before it is taken as so.
+			let effects = await runnerEvent(params.id, { type: "drain-requested" });
+			if (answerOf(effects)?.error === "machine-leased") fail("machine-leased");
+			return effects !== false;
 		});
 		if (!found) fail("not-found");
 		await poolDrained(params.id);
@@ -4850,16 +4891,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let machine = await auth.storage.machines.get(params.id);
 			if (!machine || machine.owner.kind !== "pool" || machine.revokedAt) return false;
 			let os = poolOs(machine);
-			await runnerEvent(params.id, {
+			// Its runner decides; the mark's end is stored before it is taken as so.
+			return await runnerEvent(params.id, {
 				type: "undrain-requested",
 				currentSize: os !== "none" && !!machine.capabilities?.includes(`size:${poolCores[os]}`),
-			});
-			if (runnerOf(params.id).draining) return true;
-			return connections.admitting(params.id, async () => {
-				if (!await auth.storage.machines.drain(params.id)) return false;
-				connections.drain(params.id, false);
-				return true;
-			});
+			}) !== false;
 		});
 		if (!found) fail("not-found");
 		connections.wakePool();
@@ -4897,8 +4933,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let current = await auth.storage.machines.get(params.id);
 				let draining = !!current?.drainingAt || connections.drained(params.id)
 					|| connections.machine(params.id).some(value => value.about?.draining);
+				// Its runner decides: never a document's runner, nor one whose spend isn't done
+				// (`machine-leased`), nor one not drained.
+				let answer = answerOf(await runnerEvent(params.id, { type: "retire-requested", draining }));
+				if (answer?.error === "machine-leased") fail("machine-leased");
 				let running = await poolHeld(params.id);
-				if (!draining || running.planners || running.runs) return { draining, running };
+				if (answer?.status !== 204 || running.planners || running.runs) {
+					return { draining, running };
+				}
 				let revoked = await auth.machines.revokePool(params.id).catch(cutoff);
 				return revoked instanceof MachineCutoffError ? revoked : revoked ? undefined : {
 					draining,
@@ -4954,9 +4996,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				0,
 			);
 			let running = await poolHeld(machine.id);
-			let runner = runners().get(machine.id);
-			let spent = runner?.vm === "spent" || !!machine.spentAt;
-			let leased = !!runner?.lease || !!machine.lease;
+			let spent = spentMachine(machine.id) || !!machine.spentAt;
+			let leased = !!runnerDocument(runnerOf(machine.id)) || !!machine.lease;
 			return {
 				id: machine.id,
 				label: machine.label,
@@ -5293,12 +5334,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let os = osOf(channel.needs);
 		await readPoolRunners();
 		let open = [...runners()].find(([machineId, state]) =>
-			state.lease?.document === documentId && live(state) && !closing(machineId)
+			runnerDocument(state) === documentId && !closing(machineId)
 		)?.[0];
 		// Its Planner attached there, or a run of it started there, is a launch of it started, said as
 		// soon as it is, before a settle tells its runner.
 		let holder = options.attachments?.()?.holding(documentId);
-		let started = !!open && (runnerOf(open).started
+		let started = !!open && (launched(runnerOf(open))
 			|| holder?.machineId === open && holder.attached || await runStarted(open));
 		let waits = runnerWaits().filter(value => value.os === os);
 		let place = waits.findIndex(value => value.item.documentId === documentId);
@@ -5313,9 +5354,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				spareNow(machine)
 					? !!item && poolQueue.considers(machine.id, item)
 					: !connections.machine(machine.id).length && !machine.spentAt && !machine.lease
-						&& runners().get(machine.id)?.vm !== "spent"
+						&& !machine.drainingAt && !spentMachine(machine.id)
 						&& machine.lastSeenAt.getTime() <= machine.createdAt.getTime()
 						&& !!machine.capabilities?.includes(`size:${poolCores[os]}`)
+						&& !!item && !lacking(machine.capabilities, needsOnPool(item.needs)).length
 			)
 		).length;
 		let phase = runnerPhase(
@@ -5329,7 +5371,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (phase !== "waiting") return { os, phase };
 		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made.
 		let none = !machines.some(machine =>
-			poolOs(machine) === os && !machine.spentAt && runners().get(machine.id)?.vm !== "spent"
+			poolOs(machine) === os && !machine.spentAt && !machine.drainingAt
+			&& !spentMachine(machine.id)
 		);
 		return {
 			os,
@@ -5350,12 +5393,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
 		if (machineId === undefined) return false;
 		let state = runnerOf(machineId);
-		if (state.lease?.document !== documentId) return false;
+		if (runnerDocument(state) !== documentId) return false;
 		let covered = await runnerCovers(machineId, documentId);
 		if (!closingAt(state, auth.clock().getTime(), covered)) return false;
+		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
+		// way, or one not saved, is kept to its save bound; then the turn asked.
 		void connections.locked("pool", async () => {
-			if (!covered) await runnerEvent(machineId, { type: "os-changed", covered });
-			await runnerEvent(machineId, { type: "tick" });
+			await settlePool();
 			await runnerEvent(machineId, { type: "turn-asked" });
 		}).catch(error => console.error("chopin: could not hold a turn on a closing runner -", error));
 		return true;
@@ -5382,7 +5426,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await readPoolRunners();
 		let documents = new Set(poolQueue.waiting().map(item => item.documentId));
 		for (let state of runners().values()) {
-			if (state.lease && live(state)) documents.add(state.lease.document);
+			let document = runnerDocument(state);
+			if (document) documents.add(document);
 		}
 		for (let documentId of documents) options.runnerChanged?.(documentId);
 	}

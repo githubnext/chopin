@@ -191,3 +191,135 @@ export function runnerFactSites(
 /** A site as an exception names it: its file, its function and what it calls as written. */
 export const runnerFactSiteName = ({ file, scope, written }: RunnerFactSite) =>
 	`${file}, ${scope}: ${written}`;
+
+/** A place outside `runner-machine.ts` that reads a runner's state, or carries out a pool effect. */
+export type RunnerReadSite = {
+	file: string;
+	line: number;
+	/** The named function it is in, as `RunnerFactSite.scope` says. */
+	scope: string;
+	/** What it reads or calls, as written, its spaces made one. */
+	written: string;
+	/** `field` for a read of a runner's state, `effect` for a call that carries out a pool effect. */
+	what: "field" | "effect";
+};
+
+/** Whether `node` gives a runner's state: `runnerOf(…)`, `runnerState(…)` or `runners().get(…)`. */
+function runnerCall(node: Node): boolean {
+	let value = bare(node);
+	if (value.type === "LogicalExpression") return runnerCall(value.left as Node);
+	if (value.type !== "CallExpression" && value.type !== "OptionalCallExpression") return false;
+	let callee = bare(value.callee as Node);
+	if (callee.type === "Identifier") {
+		return ["runnerOf", "runnerState"].includes(callee.name as string);
+	}
+	if (memberName(callee) !== "get") return false;
+	let object = bare(callee.object as Node);
+	return object.type === "CallExpression" && keyName(bare(object.callee as Node)) === "runners";
+}
+
+/** Whether `node` iterates the runners: `runners()`, or `Array.from(runners())`. */
+function runnersIterated(node: Node): boolean {
+	let value = bare(node);
+	if (value.type !== "CallExpression") return false;
+	let callee = bare(value.callee as Node);
+	if (callee.type === "Identifier") return callee.name === "runners";
+	return memberName(callee) === "from" && runnersIterated((value.arguments as Node[])[0]!);
+}
+
+/**
+ * Each place in `files` that reads one of `fields` of a runner's state (on what `runnerOf`,
+ * `runnerState` or `runners().get` give, a variable bound to one, a parameter typed `RunnerState`,
+ * or the runners iterated), or calls one of `effects` (by name, or as `receiver.method`) outside
+ * the functions named in `carriers`.
+ */
+export function runnerReadSites(
+	files: ReadonlyArray<{ file: string; text: string }>,
+	fields: ReadonlySet<string>,
+	effects: ReadonlySet<string>,
+	carriers: ReadonlySet<string>,
+): RunnerReadSite[] {
+	return files.flatMap(({ file, text }) => {
+		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
+			.program as unknown as Node;
+		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");
+		let found: RunnerReadSite[] = [];
+		let named = (node: Node, parent: Node | undefined, key: string) => {
+			let name = node.type === "FunctionDeclaration" || node.type === "ObjectMethod"
+					|| node.type === "ClassMethod" || node.type === "ClassPrivateMethod"
+				? keyName((node.id ?? node.key) as Node)
+				: parent?.type === "VariableDeclarator" && key === "init"
+				? keyName(parent.id as Node)
+				: parent?.type === "ObjectProperty" && key === "value" && !parent.computed
+				? keyName(parent.key as Node)
+				: undefined;
+			if (name !== undefined) return `${name}()`;
+			let callee = parent?.type === "CallExpression" && key === "arguments"
+				? bare(parent.callee as Node)
+				: undefined;
+			if (callee?.type === "Identifier" && callee.name === "route") {
+				let words = (parent!.arguments as Node[]).filter(value => value.type === "StringLiteral");
+				return `route(${words.map(source).join(", ")})`;
+			}
+			return undefined;
+		};
+		/** The names bound to a runner's state, by function, innermost last. */
+		let walk = (
+			node: Node,
+			parent: Node | undefined,
+			key: string,
+			scope: string,
+			bound: Set<string>,
+		) => {
+			if (FUNCTIONS.has(node.type)) {
+				scope = named(node, parent, key) ?? scope;
+				bound = new Set(bound);
+				for (let param of (node.params as Node[] | undefined) ?? []) {
+					let annotation = (param.typeAnnotation as Node | undefined)?.typeAnnotation as
+						| Node
+						| undefined;
+					if (
+						param.type === "Identifier" && annotation?.type === "TSTypeReference"
+						&& keyName(annotation.typeName as Node) === "RunnerState"
+					) bound.add(param.name as string);
+				}
+			}
+			if (
+				node.type === "VariableDeclarator" && (node.id as Node).type === "Identifier" && node.init
+			) {
+				if (runnerCall(node.init as Node)) bound.add((node.id as Node).name as string);
+			}
+			if (node.type === "ForOfStatement" && runnersIterated(node.right as Node)) {
+				let left = node.left as Node;
+				let pattern = left.type === "VariableDeclaration"
+					? ((left.declarations as Node[])[0]!.id as Node)
+					: left;
+				let element = pattern.type === "ArrayPattern" ? (pattern.elements as Node[])[1] : undefined;
+				if (element?.type === "Identifier") bound.add(element.name as string);
+			}
+			let at = { file, line: node.loc?.start.line ?? 0, scope };
+			if (
+				(node.type === "MemberExpression" || node.type === "OptionalMemberExpression")
+				&& fields.has(memberName(node) ?? "")
+			) {
+				let object = bare(node.object as Node);
+				if (
+					runnerCall(object) || object.type === "Identifier" && bound.has(object.name as string)
+				) found.push({ ...at, written: source(node), what: "field" });
+			}
+			if (
+				(node.type === "CallExpression" || node.type === "OptionalCallExpression")
+				&& !carriers.has(scope)
+			) {
+				let callee = bare(node.callee as Node);
+				let name = callee.type === "Identifier" ? callee.name as string : called(node);
+				if (name && effects.has(name)) {
+					found.push({ ...at, written: source(callee), what: "effect" });
+				}
+			}
+			for (let [childKey, child] of children(node)) walk(child, node, childKey, scope, bound);
+		};
+		walk(program, undefined, "", "top level", new Set());
+		return found;
+	});
+}
