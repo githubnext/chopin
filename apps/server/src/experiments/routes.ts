@@ -3378,7 +3378,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/machine/token", async request => {
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
-		let issued = await auth.machines.issueToken(machine);
+		let issued = await machineRefusal(() => auth.machines.issueToken(machine));
 		if ("token" in issued) return json({ token: issued.token });
 		let response = json({ error: "token-rate-limited" }, 429);
 		response.headers.set("retry-after", String(Math.ceil(issued.retryAfterMs / 1000)));

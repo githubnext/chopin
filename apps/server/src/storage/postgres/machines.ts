@@ -227,7 +227,7 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
 		credentials?: MachineCredentials,
 	) {
 		return this.run("replace machine token", async () => {
@@ -243,6 +243,7 @@ export class PostgresMachineStore implements MachineStore {
 					credential_revision = ${credentials?.revision ?? null}
 				WHERE id = ${id} AND revoked_at IS NULL AND token_hash = ${expected.tokenHash}
 					AND pending_token_hash = ${expected.pendingHash}
+					AND pending_token_issued_at > ${expected.issuedAfter}
 					AND credential_revision IS NOT DISTINCT FROM ${expected.revision ?? null}::bigint
 				RETURNING id
 			`;

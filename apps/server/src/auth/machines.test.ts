@@ -67,6 +67,7 @@ async function setup() {
 		refreshed,
 		advance: (ms: number) => now = new Date(now.getTime() + ms),
 		now: () => now,
+		clock: () => now,
 		deny: () => admitted = false,
 		refusals,
 	};
@@ -407,4 +408,58 @@ test("a refresh for a caller that read the machine before its token was replaced
 	let reader = create(unexpectedRefresh);
 	expect(await reader.use(await reader.authenticate(token), async github => github))
 		.toBe("ghu_machine_2");
+});
+
+test("a new token that waited too long by the time its first use is written is no token", async () => {
+	let { storage, machines, paired, advance, clock } = await setup();
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	let reached = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<void>();
+	let slowMachines = new Proxy(storage.machines, {
+		get(target, key) {
+			if (key === "get") {
+				return async (id: string) => {
+					reached.resolve();
+					await held.promise;
+					return target.get(id);
+				};
+			}
+			let value = Reflect.get(target, key);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	let slowStorage = new Proxy(storage, {
+		get(target, key) {
+			if (key === "machines") return slowMachines;
+			let value = Reflect.get(target, key);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	let slow = new Machines(slowStorage, clock, {
+		key: KEY,
+		origin: "https://chopin.test",
+		clientId: "client",
+		refresh: unexpectedRefresh,
+	});
+	let late = slow.authenticate(token);
+	await reached.promise;
+	advance(10 * 60_000);
+	held.resolve();
+	expect(await failure(late)).toBe("machine-revoked");
+	expect((await machines.authenticate(paired.token)).id).toBe(paired.machine.id);
+	expect((await storage.machines.get(paired.machine.id))!.credentials?.revision).toBe(1);
+});
+
+test("a token replaced since it was authenticated is issued no new one", async () => {
+	let { machines, paired, advance } = await setup();
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	let before = await machines.authenticate(paired.token);
+	await machines.authenticate(token);
+	advance(30_000);
+	expect(await failure(machines.issueToken(before))).toBe("machine-revoked");
+	let machine = await machines.authenticate(token);
+	expect(machine.pendingToken).toBeUndefined();
+	expect("token" in await machines.issueToken(machine)).toBe(true);
 });

@@ -119,7 +119,7 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
 		credentials?: MachineCredentials,
 	) {
 		if (
@@ -129,6 +129,7 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		if (
 			!found || found.revokedAt || !found.pendingToken || !holds(found, expected)
+			|| found.pendingToken.issuedAt <= expected.issuedAfter
 			|| found.credentials?.revision !== expected.revision
 		) return false;
 		this.#tokens.delete(hex(found.tokenHash));

@@ -57,7 +57,7 @@ function access(strangers: string[] = [], reached = false): StateAccess {
  * A Chopin that issues new machine tokens as the server does: a new one is pending beside the
  * machine's token until its first use, which makes it the machine's token alone.
  */
-function chopin(options: { token?: string; rotates?: boolean } = {}) {
+function chopin(options: { token?: string; rotates?: boolean; unavailable?: number } = {}) {
 	let token = options.token ?? OLD;
 	let pending: string | undefined;
 	let issued = 0;
@@ -83,6 +83,9 @@ function chopin(options: { token?: string; rotates?: boolean } = {}) {
 			}
 			if (path === "/api/connector/machine") {
 				if (!accepted(bearer)) return Response.json({ error: "machine-revoked" }, { status: 401 });
+				if (options.unavailable && options.unavailable-- > 0) {
+					return Response.json({ error: "unavailable" }, { status: 503 });
+				}
 				return Response.json({ id: "m1", label: "box", login: "alice" });
 			}
 			if (path === "/api/connector/machine/revoke") {
@@ -220,6 +223,20 @@ test("a new token Chopin never took gives way to the old one, which is replaced 
 	expect(server.calls).toEqual([
 		["/api/connector/machine", LOST],
 		["/api/connector/machine/token", OLD],
+		["/api/connector/machine", token!],
+	]);
+	expect(server.token).toBe(token!);
+	expect(await saved(home)).toEqual({ [server.url]: { token, label: "box" } });
+});
+
+test("a new token whose first use went unanswered is used again, never given up for the old one", async () => {
+	let home = await scratch();
+	let server = chopin({ unavailable: 1 });
+	await keep(home, { [server.url]: { token: OLD, label: "box", rotate: true } });
+	let token = await use(server.url, home);
+	expect(server.calls).toEqual([
+		["/api/connector/machine/token", OLD],
+		["/api/connector/machine", token!],
 		["/api/connector/machine", token!],
 	]);
 	expect(server.token).toBe(token!);

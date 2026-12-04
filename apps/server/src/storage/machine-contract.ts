@@ -46,6 +46,8 @@ export function machine(userId: string, overrides: Partial<CreateMachine> = {}):
 	};
 }
 
+const EPOCH = new Date(0);
+
 export function machineContract(name: string, factory: StorageFactory) {
 	describe(`${name} machines`, () => {
 		it("keeps a paired machine, found by its token hash", async () => {
@@ -330,7 +332,12 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.machines.create(input);
 				let pending = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
 				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, pending);
-				let expected = { tokenHash: input.tokenHash, pendingHash: pending.hash, revision: 1 };
+				let expected = {
+					tokenHash: input.tokenHash,
+					pendingHash: pending.hash,
+					issuedAfter: new Date("2026-01-05T02:54:05.000Z"),
+					revision: 1,
+				};
 				let credentials = { ciphertext: bytes(48, 2), revision: 2 };
 				let refused = await storage.machines.replaceToken(input.id, expected, {
 					...credentials,
@@ -350,6 +357,14 @@ export function machineContract(name: string, factory: StorageFactory) {
 						...credentials,
 						revision: 3,
 					}),
+				).toBe(false);
+				// A pending token that waited too long by the time it is written is no token.
+				expect(
+					await storage.machines.replaceToken(
+						input.id,
+						{ ...expected, issuedAfter: pending.issuedAt },
+						credentials,
+					),
 				).toBe(false);
 				expect(await storage.machines.replaceToken(input.id, expected, credentials)).toBe(true);
 				// Of two that read the same tokens, only the first replaces them.
@@ -389,14 +404,14 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(
 					await storage.machines.replaceToken(
 						input.id,
-						{ tokenHash: input.tokenHash, pendingHash: lost.hash, revision: 1 },
+						{ tokenHash: input.tokenHash, pendingHash: lost.hash, issuedAfter: EPOCH, revision: 1 },
 						{ ciphertext: bytes(48, 2), revision: 2 },
 					),
 				).toBe(false);
 				// GitHub's refresh stored revision 2 first, so a replacement that read revision 1 waits for it.
 				let refreshed = { ciphertext: bytes(48, 3), revision: 2 };
 				expect(await storage.machines.rotate(input.id, 1, refreshed)).toBe(true);
-				let tokens = { tokenHash: input.tokenHash, pendingHash: stored.hash };
+				let tokens = { tokenHash: input.tokenHash, pendingHash: stored.hash, issuedAfter: EPOCH };
 				let credentials = { ciphertext: bytes(48, 4), revision: 3 };
 				expect(
 					await storage.machines.replaceToken(input.id, { ...tokens, revision: 1 }, {
@@ -427,7 +442,11 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.machines.create(input);
 				let pending = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
 				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, pending);
-				let expected = { tokenHash: input.tokenHash, pendingHash: pending.hash };
+				let expected = {
+					tokenHash: input.tokenHash,
+					pendingHash: pending.hash,
+					issuedAfter: EPOCH,
+				};
 				let given = await storage.machines.replaceToken(input.id, expected, {
 					ciphertext: bytes(48, 2),
 					revision: 2,
@@ -448,6 +467,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 					await storage.machines.replaceToken(input.id, {
 						tokenHash: pending.hash,
 						pendingHash: next.hash,
+						issuedAfter: EPOCH,
 					}),
 				).toBe(false);
 			} finally {

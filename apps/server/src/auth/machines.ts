@@ -187,7 +187,9 @@ export class Machines {
 	 * A new token for `machine`, which replaces its token at its first use (`authenticate`). Until
 	 * then, and for good if it goes unused for MACHINE_TOKEN_PENDING_MS, the token it was to replace
 	 * still works, so a machine that never stored it isn't locked out. One is issued at most every
-	 * MACHINE_TOKEN_ISSUE_MS, replacing any still pending; of concurrent calls, one is issued.
+	 * MACHINE_TOKEN_ISSUE_MS, replacing any still pending; of concurrent calls, one is issued. It is
+	 * issued only while the token `machine` was authenticated with is still its token: one replaced
+	 * since is refused, so whoever still holds it can't take the machine back.
 	 */
 	async issueToken(machine: StoredMachine): Promise<IssuedToken> {
 		let now = this.#clock();
@@ -207,14 +209,19 @@ export class Machines {
 			},
 			{ hash: digest(token), issuedAt: now },
 		);
-		return issued ? { token } : { retryAfterMs: MACHINE_TOKEN_ISSUE_MS };
+		if (issued) return { token };
+		let found = await this.#storage.machines.get(machine.id);
+		if (!found || !same(found.tokenHash, machine.tokenHash)) {
+			throw new MachineError("machine-revoked");
+		}
+		return { retryAfterMs: MACHINE_TOKEN_ISSUE_MS };
 	}
 
 	/**
 	 * Makes the pending token `hash` the machine's token, its credentials, which are bound to its
 	 * token, encrypted for the new one in the same write. A pending token unused for
-	 * MACHINE_TOKEN_PENDING_MS, or replaced by a newer one, names no machine. Of concurrent calls one
-	 * writes and the others find it written.
+	 * MACHINE_TOKEN_PENDING_MS, as the write itself checks, or replaced by a newer one, names no
+	 * machine. Of concurrent calls one writes and the others find it written.
 	 */
 	async #promote(found: StoredMachine, hash: Uint8Array): Promise<StoredMachine | undefined> {
 		let machine: StoredMachine | undefined = found;
@@ -244,6 +251,7 @@ export class Machines {
 					{
 						tokenHash: machine.tokenHash,
 						pendingHash: hash,
+						issuedAfter: new Date(this.#clock().getTime() - MACHINE_TOKEN_PENDING_MS),
 						...grant ? { revision: grant.revision } : {},
 					},
 					credentials,
