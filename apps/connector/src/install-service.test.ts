@@ -160,12 +160,12 @@ function systemd(line: string): Partial<Outcome> | undefined {
 }
 
 test.skipIf(process.platform === "win32")(
-	"connect --install-service connects, saves, disconnects, then installs the service",
+	"connect --install-service connects, saves, leaves asking for no work, then installs the service",
 	async () => {
 		await using machine = await setup(systemd);
 		await machine.run();
-		expect(machine.tools).toContain("wait_for_work");
-		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+		// Work it took would lease the machine for a launch it then left: the service asks for it.
+		expect(machine.tools).toEqual(["disconnect_workspace"]);
 		expect(machine.calls).toContain("systemctl --user enable --now chopin.service");
 		let config = await readConfig(machine.directory);
 		expect(config.service?.settings?.command).toEqual([join(machine.bin, "agent"), "--acp"]);

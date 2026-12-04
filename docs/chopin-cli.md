@@ -112,7 +112,7 @@ CHOPIN_POOL_KEY=chopin_pk_… chopin connect \
   --name "$HOSTNAME" --capability size:8 --install-service
 ```
 
-- `--install-service` runs an agent startup check inside the sandbox, then installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows).
+- `--install-service` pairs the VM and connects once, asking for no work, so no runner is leased to a run that would leave with it. It then runs an agent startup check inside the sandbox and installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows), which takes the work.
 - `--pool` (on `connect`) and `--block-ntlm` (on `windows setup`) are always on by default and accepted as silent no-ops for one release while existing image scripts drop them.
 - A revoked or retired pool VM stops its service and never re-pairs itself.
 

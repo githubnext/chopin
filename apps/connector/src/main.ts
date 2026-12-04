@@ -90,7 +90,7 @@ import {
 	stateDirectory,
 	waitingLaunches,
 } from "./workspace";
-import { background, later } from "./background";
+import { background } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
@@ -334,8 +334,9 @@ function sandboxSaved(saved: SandboxSettings | undefined): SandboxSettings {
 
 /**
  * `connect`. `--service` marks the connector the installed service runs, which runs what install
- * copied. `--install-service` installs the service once connected, then stops; `injected` stands
- * in for this machine's service manager and chopin in tests.
+ * copied. `--install-service` connects once, asking for no work or Planners, then installs the
+ * service, which takes them; `injected` stands in for this machine's service manager and chopin in
+ * tests.
  */
 /**
  * What the operator is told of a connection the sandbox's proxy refused (see `proxyRoute`): how to
@@ -869,8 +870,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 		// Planner backends run beside the work loop with this machine token and stop with it, so
 		// none outlives a revoked token and a machine paired again starts them with its new one.
 		let planners = new AbortController();
-		// The Planners Chopin asks for, each a launch of the document's requester.
-		let dispatched = plannerCommand.length
+		// The Planners Chopin asks for, each a launch of the document's requester; none for a connect
+		// that only proves it reaches Chopin before the service takes over.
+		let dispatched = plannerCommand.length && !installing
 			? dispatchedPlanners({
 				url,
 				machine,
@@ -899,7 +901,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 						signal,
 						{
 							service,
-							plannerCommand: plannerCommand.length > 0,
+							// A connect that only proves it reaches Chopin runs no Planner, so says it has none.
+							plannerCommand: !installing && plannerCommand.length > 0,
 							agent: (await readConfig(directory)).agents?.[program],
 							sandbox: report,
 							...(storeProblem ? { storeProblem } : {}),
@@ -909,18 +912,17 @@ export async function connect(args: string[], injected: Injected = {}) {
 					connectionToken = registration.token;
 					limits(registration.resources);
 					let api = await remote(url, connectionToken, signal);
-					probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));
+					// A connect that only proves it reaches Chopin leaves at once: its service's install checks
+					// the agent instead.
+					if (!installing) probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));
 					if (!announced) {
 						output.connected();
 						output.say(output.style.dim(sandboxLabel(report)));
 						output.say(output.style.dim(resourcesWords(pool, uncapped)));
 						// Only a connect that got this far saves its settings, which the service runs.
 						if (!service) await save();
-						// The connection disconnects once it is serving, then the service installs.
-						if (installing) {
-							install = true;
-							later("disconnect to install the service", 0, () => abort.abort());
-						}
+						// It leaves once connected, asking for no work, then the service installs.
+						if (installing) install = true;
 					}
 					announced = true;
 					return api;
@@ -928,6 +930,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				// A machine that can't run its sandboxes any more leaves, once its runs have ended.
 				signal: AbortSignal.any([abort.signal, planners.signal]),
 				output,
+				connectOnly: installing,
 				...(dispatched ? { planners: dispatched } : {}),
 				limits,
 				// Never into room a launch it couldn't end still holds.
