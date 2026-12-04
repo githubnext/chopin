@@ -646,7 +646,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect(starting).toMatchObject({ attempt: 3, failure: { attempts: 2 } });
 		expect(starting.failure!.reason).toBe(
 			"It started and stopped again before it connected. It runs chopin 0.0.22, "
-				+ "which can't say why: run `chopin update` on it",
+				+ "which can't say why: make its image again with the newest chopin",
 		);
 		expect(Date.parse(starting.failure!.at)).toBeGreaterThan(0);
 		// The people of the document are told it as they are told a connector's own report.
@@ -755,7 +755,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect(starting.failure).toEqual({
 			attempts: 0,
 			reason: "It hasn't answered yet. It runs chopin 0.0.22, which can't say why: "
-				+ "run `chopin update` on it",
+				+ "make its image again with the newest chopin",
 			at: expect.any(String),
 		});
 
@@ -1150,7 +1150,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 				headers,
 				body: { document: channel.id },
 			});
-		// chopin 0.0.30, from before microVMs, is told to update, whatever it says of its agents.
+		// chopin 0.0.30, from before microVMs, is told what its image needs, whatever it says of its agents.
 		let older = await ask({
 			...CONNECTOR,
 			[CONNECTOR_VERSION_HEADER]: "0.0.30",
@@ -1159,7 +1159,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(older.status).toBe(409);
 		let told = await older.json();
 		expect(told.error).toBe(CONNECTOR_UPDATE_REQUIRED);
-		expect(told.message).toStartWith("chopin 0.0.30 runs agents outside a microVM");
+		expect(told.message).toStartWith("chopin 0.0.30 runs agents outside a sandbox of their own");
 		let olderWindows = await ask({
 			[CONNECTOR_VERSION_HEADER]: "0.0.30",
 			[CONNECTOR_PROTOCOL_HEADER]: "7",

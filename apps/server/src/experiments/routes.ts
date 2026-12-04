@@ -169,7 +169,7 @@ type Options = {
 		decision: string,
 		remove: boolean,
 	) => Promise<void>;
-	/** The chopin release this server recommends, which `chopin update` installs by default. */
+	/** The chopin release this server recommends, which a refusal names for a pool machine's image. */
 	connectorVersion?: string;
 	/** Planner credentials for paired machines; set only under HARNESS=remote with AGENT on. */
 	planners?: MachinePlanners;
@@ -520,12 +520,21 @@ function olderThan(version: string | undefined, minimum: string): boolean {
 }
 
 /**
- * The release a connector is told to install: the one this server recommends, or, where that one
- * is older than `NVX_RELEASE`, that one, since this server takes no work from a connector before it.
- * Undefined where it recommends none, and `chopin update` then installs the newest release.
+ * The release a connector is told to make its pool machine's image again with: the one this server
+ * recommends, or, where that one is older than `NVX_RELEASE`, that one, since this server takes no
+ * work from a connector before it. Undefined where it recommends none: the newest release, then.
  */
 function releaseToInstall(recommended: string | undefined): string | undefined {
 	return recommended && olderThan(recommended, NVX_RELEASE) ? NVX_RELEASE : recommended;
+}
+
+/**
+ * The chopin a pool machine's image is made again with when this server takes no work from its own:
+ * `release`, or, where none is named, the newest. A pool machine's chopin never updates itself: a
+ * machine of the new image takes its place.
+ */
+function imageChopin(release: string | undefined): string {
+	return release ? `chopin ${release}` : "the newest chopin";
 }
 
 /**
@@ -540,7 +549,9 @@ function silentReason(launches: number, version: string | undefined): string {
 		? "It started but hasn't connected yet"
 		: "It hasn't answered yet";
 	return olderThan(version, PLANNER_REPORTS_FROM)
-		? `${why}. It runs chopin ${version}, which can't say why: run \`chopin update\` on it`
+		? `${why}. It runs chopin ${version}, which can't say why: make its image again with ${
+			imageChopin(undefined)
+		}`
 		: why;
 }
 
@@ -592,12 +603,10 @@ function compatible(
 	let fix = !release
 		? "Download the connector again: mkdir -p ~/.chopin && curl -fsSL "
 			+ `${origin}/connector.js -o ~/.chopin/connector.js`
-		: recommended
-		? `Run \`chopin update ${recommended}\`, then connect again.`
-		: protocol < min
-		? "Run `chopin update` to install the newest chopin, then connect again."
-		: "Install an older chopin with `chopin update <version>`, or ask whoever runs this Chopin "
-			+ "server to update it.";
+		: recommended || protocol < min
+		? `Make this pool machine's image again with ${imageChopin(recommended)}.`
+		: "Make this pool machine's image again with an older chopin, or ask whoever runs this "
+			+ "Chopin server to update it.";
 	fail(
 		CONNECTOR_UPDATE_REQUIRED,
 		`${release ? `chopin ${release}` : "This connector"} speaks connector protocol ${protocol}, `
@@ -607,9 +616,10 @@ function compatible(
 
 /**
  * Refuse a connection, a launch's credential or a machine's login to a connector that would start
- * agents outside a microVM. One speaking a protocol before `NVX_PROTOCOL` ran them in the system's
- * process sandbox, or none, whatever it says of them: it is told to update, which stops it without
- * retrying. A current one must say it runs each agent apart: in an NVX microVM, or a Windows session.
+ * agents outside a sandbox of their own. One speaking a protocol before `NVX_PROTOCOL` ran them in
+ * the system's process sandbox, or none, whatever it says of them: it is told what its image needs,
+ * which stops it without retrying. A current one must say it runs each agent apart: in an MXC
+ * sandbox, a Windows session, or, from a connector before MXC, an NVX microVM.
  */
 function microvmsOnly(request: Request, origin: string, recommended: string | undefined) {
 	if (protocolOf(request) >= NVX_PROTOCOL) {
@@ -625,12 +635,9 @@ function microvmsOnly(request: Request, origin: string, recommended: string | un
 	let release = releaseVersion(request);
 	fail(
 		CONNECTOR_UPDATE_REQUIRED,
-		`${release ? `chopin ${release}` : "This connector"} runs agents outside a microVM, and `
-			+ `${origin} runs each agent in its own NVX microVM. ${
-				recommended
-					? `Run \`chopin update ${recommended}\`, then connect again.`
-					: "Run `chopin update` to install the newest chopin, then connect again."
-			}`,
+		`${release ? `chopin ${release}` : "This connector"} runs agents outside a sandbox of their `
+			+ `own, and ${origin} runs each agent in a sandbox of its own. Make this pool machine's image `
+			+ `again with ${imageChopin(recommended)}.`,
 	);
 }
 
@@ -1337,7 +1344,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			needs: channel?.needs ?? [],
 		};
 	}
-	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
+	/** What every refusal names: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
 	/** Revoke one of a person's machines; with `token`, as the machine revoking itself with it. */
 	function revokeMachine(machineId: string, userId: string, token?: string) {
@@ -2982,17 +2989,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A pool machine is placed by what its labels say it is: one that doesn't say is refused,
 		// before anything of it is written.
 		if (machine.owner.kind === "pool") poolLabelsSaid(about.capabilities);
-		// Work goes only to a connector that runs it in microVMs. An older one is told to update,
-		// whatever it says of its agents, and one that says it can't is refused with its own words;
-		// either is kept on the machine, as `/api/connector/capability` keeps it, so the Machines page
-		// says why while it is away.
+		// Work goes only to a connector that runs each agent in a sandbox of its own. An older one is
+		// told what its image needs, whatever it says of its agents, and one that says it can't is
+		// refused with its own words; either is kept on the machine, as `/api/connector/capability`
+		// keeps it, to say why while it is away.
 		let older = protocolOf(request) < NVX_PROTOCOL;
 		if (older || !runsAgentsApart(about.sandbox)) {
 			let release = releaseVersion(request);
 			let problem = older
 				? {
-					reason: `Its chopin${release ? ` ${release}` : ""} runs agents outside a microVM.`,
-					fix: recommended ? `chopin update ${recommended}` : "chopin update",
+					reason: `Its chopin${
+						release ? ` ${release}` : ""
+					} runs agents outside a sandbox of their own.`,
+					fix: `make its image again with ${imageChopin(recommended)}`,
 				}
 				: about.sandbox?.engine === "none"
 				? { reason: about.sandbox.reason, ...about.sandbox.fix ? { fix: about.sandbox.fix } : {} }

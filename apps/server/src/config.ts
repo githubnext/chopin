@@ -98,7 +98,7 @@ export type Config = {
 	 */
 	decisionsModel?: string;
 	decisionsTimeoutMs?: number;
-	/** The chopin release `chopin update` installs from this server, and a refusal names. */
+	/** The chopin release a refusal names for a pool machine's image, and `/api/connector/version` answers. */
 	connectorVersion?: string;
 	/**
 	 * CHOPIN_BUILD_RESUME_MS: how long after it starts the server waits for a machine to come back

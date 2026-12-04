@@ -1685,8 +1685,8 @@ test("only a connector whose agents run in microVMs connects, and why one can't 
 		return (await router.handle(opened, new URL(opened.url)))!;
 	};
 	let current = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max) };
-	// A connector from before microVMs ran agents in a process sandbox: it is told to update,
-	// whatever it says of them.
+	// A connector from before microVMs ran agents in a process sandbox: it is told what its image
+	// needs, whatever it says of them.
 	for (
 		let older of [
 			{ [CONNECTOR_PROTOCOL_HEADER]: "7", [CONNECTOR_SANDBOX_HEADER]: "bubblewrap" },
@@ -1698,13 +1698,13 @@ test("only a connector whose agents run in microVMs connects, and why one can't 
 		expect(refused.status).toBe(409);
 		let body = await refused.json();
 		expect(body.error).toBe(CONNECTOR_UPDATE_REQUIRED);
-		expect(body.message).toContain("runs agents outside a microVM");
-		expect(body.message).toContain("chopin update");
+		expect(body.message).toContain("runs agents outside a sandbox of their own");
+		expect(body.message).toContain("Make this pool machine's image again with chopin 0.1.3.");
 	}
-	// Kept on the machine while it is away, with what to install.
+	// Kept on the machine while it is away, with what its image needs.
 	expect(await kept()).toEqual({
-		reason: "Its chopin runs agents outside a microVM.",
-		fix: "chopin update 0.1.3",
+		reason: "Its chopin runs agents outside a sandbox of their own.",
+		fix: "make its image again with chopin 0.1.3",
 	});
 	// A current one that says it can't run them is refused, and what it said is kept.
 	let unable = await connect({
@@ -1752,7 +1752,7 @@ test("only a connector whose agents run in microVMs connects, and why one can't 
 	}
 });
 
-test("an older connector is told to install a release that runs agents in microVMs, never an older one this server recommends", async () => {
+test("an older connector is told to make its pool machine's image again with a release that runs each agent apart, never an older one this server recommends", async () => {
 	for (
 		let [recommended, named] of [
 			// What this server recommends speaks only protocol 7: the first that speaks 8 is named.
@@ -1761,7 +1761,7 @@ test("an older connector is told to install a release that runs agents in microV
 			// A release that speaks 8, the first or a later one, is named as it is.
 			["0.0.32", "0.0.32"],
 			["0.1.3", "0.1.3"],
-			// None recommended: `chopin update` installs the newest release.
+			// None recommended: the newest release.
 			[undefined, undefined],
 		] as const
 	) {
@@ -1785,16 +1785,16 @@ test("an older connector is told to install a release that runs agents in microV
 			});
 			return (await router.handle(asked, new URL(asked.url)))!;
 		};
-		let fix = named
-			? `Run \`chopin update ${named}\`, then connect again.`
-			: "Run `chopin update` to install the newest chopin, then connect again.";
+		let fix = `Make this pool machine's image again with ${
+			named ? `chopin ${named}` : "the newest chopin"
+		}.`;
 		// chopin 0.0.31 speaks protocol 7, which this server takes no work from.
 		let older = await ask("/api/connector/connections", "0.0.31", 7);
 		expect(older.status).toBe(409);
 		expect(await older.json()).toEqual({
 			error: CONNECTOR_UPDATE_REQUIRED,
-			message: "chopin 0.0.31 runs agents outside a microVM, and https://chopin.test runs each "
-				+ `agent in its own NVX microVM. ${fix}`,
+			message: "chopin 0.0.31 runs agents outside a sandbox of their own, and https://chopin.test "
+				+ `runs each agent in a sandbox of its own. ${fix}`,
 			protocol: CONNECTOR_PROTOCOLS,
 			version: named ?? null,
 		});
@@ -1803,10 +1803,10 @@ test("an older connector is told to install a release that runs agents in microV
 		expect((await oldest.json()).message).toEndWith(fix);
 		// It is kept with the machine while it is away.
 		expect((await context.storage.machines.get(paired.machine))?.vmProblem).toEqual({
-			reason: "Its chopin 0.0.31 runs agents outside a microVM.",
-			fix: named ? `chopin update ${named}` : "chopin update",
+			reason: "Its chopin 0.0.31 runs agents outside a sandbox of their own.",
+			fix: `make its image again with ${named ? `chopin ${named}` : "the newest chopin"}`,
 		});
-		// And `chopin update` without a version, which asks this server, installs it.
+		// And the release this server names, which an older connector asks for.
 		expect((await (await request("/api/connector/version")).json()).version).toBe(named ?? null);
 	}
 });
@@ -3046,8 +3046,8 @@ test("a connector outside the supported protocol range is refused with the comma
 	for (
 		let [version, protocol, fix] of [
 			// Both directions name the exact release this server recommends, a downgrade if need be.
-			["0.0.1", min - 1, "Run `chopin update 0.1.3`"],
-			["9.0.0", max + 1, "Run `chopin update 0.1.3`"],
+			["0.0.1", min - 1, "Make this pool machine's image again with chopin 0.1.3."],
+			["9.0.0", max + 1, "Make this pool machine's image again with chopin 0.1.3."],
 			// A script without a release version is fixed by downloading this server's connector again.
 			["dev", min - 1, "curl -fsSL https://chopin.test/connector.js -o ~/.chopin/connector.js"],
 		] as const
@@ -4638,8 +4638,9 @@ async function refusedOutsideMicrovms(ask: (headers: Record<string, string>) => 
 		let told = await older.json();
 		expect(told).toEqual({
 			error: CONNECTOR_UPDATE_REQUIRED,
-			message: "chopin 0.0.30 runs agents outside a microVM, and https://chopin.test runs each "
-				+ "agent in its own NVX microVM. Run `chopin update 0.1.3`, then connect again.",
+			message: "chopin 0.0.30 runs agents outside a sandbox of their own, and https://chopin.test "
+				+ "runs each agent in a sandbox of its own. Make this pool machine's image again with "
+				+ "chopin 0.1.3.",
 			protocol: CONNECTOR_PROTOCOLS,
 			version: "0.1.3",
 		});
