@@ -373,7 +373,7 @@ test("restoring ordinary and Planner history does not enqueue inference", async 
 test("pending inference resumes after an actual server process restart", async ({ browser }) => {
 	await resetJevControl();
 	let room = crypto.randomUUID();
-	await createChannel(e2ePort(8789), room);
+	await createChannel(e2ePort("fixtures"), room);
 	let first = await startJevProcess();
 	let second: typeof first | undefined;
 	let context = await browser.newContext({ baseURL: RESTART_URL });

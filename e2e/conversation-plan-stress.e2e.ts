@@ -75,7 +75,7 @@ async function persistedConversation(port: number, room: string) {
 	let database = new SQL(
 		process.env.E2E_DATABASE_URL_0
 			?? `postgresql://chopin:chopin@127.0.0.1:${
-				port === e2ePort(8789) ? 5434 : 5433
+				port === e2ePort("fixtures") ? 5434 : 5433
 			}/chopin?sslmode=disable`,
 	);
 	try {

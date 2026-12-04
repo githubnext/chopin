@@ -51,7 +51,7 @@ import { expectInsideViewport, expectNoHorizontalOverflow } from "./responsive";
 import type { Browser, Page } from "@playwright/test";
 import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8794);
+const PORT = e2ePort("planner-picker");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_planner_picker");
 const DESKTOP = { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 };

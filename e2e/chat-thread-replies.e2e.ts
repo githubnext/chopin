@@ -24,7 +24,7 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Locator, Page } from "@playwright/test";
 import type { ServerMessageOf } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8806);
+const PORT = e2ePort("chat-thread-replies");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_thread_replies");
 const DESKTOP = { viewport: { width: 1600, height: 900 } };

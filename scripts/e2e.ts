@@ -12,8 +12,7 @@ const databases = [
 	"postgresql://chopin:chopin@127.0.0.1:5435/chopin?sslmode=disable",
 	"postgresql://chopin:chopin@127.0.0.1:5436/chopin?sslmode=disable",
 ];
-// Not `8788 + index`: the harness server is 8792, clear of local-auth's 8791.
-const appOrigins = [8788, 8789, 8792, 8791].map(e2ePort);
+const appOrigins = [e2ePort("plain"), e2ePort("fixtures"), e2ePort("harness"), e2ePort("auth")];
 
 async function run(command: string[], env: Record<string, string> = {}): Promise<void> {
 	let child = Bun.spawn(command, {

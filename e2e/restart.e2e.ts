@@ -24,7 +24,7 @@ import { HOST, ROOT } from "./servers";
 
 import type { Page } from "@playwright/test";
 
-const PORT = e2ePort(8796);
+const PORT = e2ePort("restart");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_restart_quiet");
 
