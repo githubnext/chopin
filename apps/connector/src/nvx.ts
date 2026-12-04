@@ -413,12 +413,19 @@ export function guestRepositoryPath(repository: string, work = GUEST_WORK) {
  * What the guest runs before the agent: a clone of the repository where there is none, the commit
  * and branch checked out, then the agent, in it. Its parameters come in the environment
  * (`CHOPIN_GUEST_*`), and git's output goes to stderr, since the agent's stdout is its protocol.
+ *
+ * A Planner's clone (`CHOPIN_GUEST_DISSOCIATE`) takes its source's own `refs/remotes/origin/*`, the
+ * GitHub repository's branches as the source last fetched them, in place of the ones a clone makes
+ * of the source's local branches: Atomic's worktree snapshot bundles the commits no remote-tracking
+ * ref reaches, so one the person never pushed must be among them for the Planner to go on elsewhere.
  */
 export const PREPARE = [
 	'set -e; R="$CHOPIN_GUEST_REPOSITORY"; P="$R.part"',
 	// Made whole or not at all: a clone cut short is made again at the next start.
 	'if [ ! -d "$R/.git" ]; then rm -rf "$P"; mkdir -p "$(dirname "$R")"',
 	' if [ -n "$CHOPIN_GUEST_DISSOCIATE" ]; then git clone -q --no-checkout --reference "$CHOPIN_GUEST_SOURCE" --dissociate "$CHOPIN_GUEST_SOURCE" "$P" >&2',
+	'  git -C "$P" for-each-ref --format=\'delete %(refname)\' refs/remotes/ | git -C "$P" update-ref --no-deref --stdin',
+	'  git -C "$P" fetch -q --no-tags "$CHOPIN_GUEST_SOURCE" \'+refs/remotes/origin/*:refs/remotes/origin/*\' >&2',
 	' else git clone -q --no-checkout --shared "$CHOPIN_GUEST_SOURCE" "$P" >&2; fi',
 	' [ -z "$CHOPIN_GUEST_ORIGIN" ] || git -C "$P" remote set-url origin "$CHOPIN_GUEST_ORIGIN"',
 	' git -C "$P" checkout -q --detach "${CHOPIN_GUEST_COMMIT:-HEAD}" >&2',

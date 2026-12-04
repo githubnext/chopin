@@ -479,6 +479,56 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	);
 
 	test(
+		"a Planner's clone counts as pushed only what its source last fetched from GitHub, so a commit never pushed is in its snapshot",
+		async () => {
+			// A person's checkout: `pushed` is on GitHub, `local-only` only here, and HEAD is on it.
+			let person = join(scratch, "person");
+			mkdirSync(person);
+			git(person, "init", "-q", "--bare", "-b", "main", "github.git");
+			git(person, "clone", "-q", "github.git", "checkout");
+			let checkout = join(person, "checkout");
+			git(checkout, "commit", "-q", "--allow-empty", "-m", "base");
+			git(checkout, "push", "-q", "origin", "HEAD:main");
+			git(checkout, "checkout", "-q", "-b", "pushed");
+			git(checkout, "commit", "-q", "--allow-empty", "-m", "pushed");
+			git(checkout, "push", "-q", "origin", "pushed");
+			git(checkout, "checkout", "-q", "-b", "local-only");
+			git(checkout, "commit", "-q", "--allow-empty", "-m", "never pushed");
+			git(checkout, "fetch", "-q");
+			let folder = join(base, "planners", "octo-org", "person", "doc-refs");
+			mkdirSync(`${folder}.tokens`, { recursive: true });
+			await sandbox.makeDisk!(`${folder}.disk`);
+			let result = await run({
+				kind: "planner",
+				command: [
+					"bash",
+					"-c",
+					"git for-each-ref --format='%(refname)' refs/remotes/; git log --format=%s HEAD --not --remotes",
+				],
+				cwd: "/work/person",
+				env: {},
+				stdin: "ignore",
+				own: [`${folder}.tokens`],
+				reads: [checkout],
+				repository: {
+					source: join(checkout, ".git"),
+					path: "/work/person",
+					dissociate: true,
+					origin: "https://github.com/octo-org/person.git",
+					commit: git(checkout, "rev-parse", "HEAD"),
+				},
+				disk: `${folder}.disk`,
+			});
+			expect(result.code).toBe(0);
+			let lines = result.out.trim().split("\n");
+			expect(lines).toContain("refs/remotes/origin/pushed");
+			expect(lines).not.toContain("refs/remotes/origin/local-only");
+			expect(lines.at(-1)).toBe("never pushed");
+		},
+		180_000,
+	);
+
+	test(
 		"a Planner's disk booted on an earlier image loses what its guest left in the image's paths, and keeps its repository",
 		async () => {
 			let folder = join(base, "planners", "octo-org", "repo", "doc-image");
