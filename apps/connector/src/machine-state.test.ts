@@ -20,6 +20,7 @@ import { storeAdapter } from "./machine-store";
 import { nvxDirectory } from "./nvx";
 import { installedArtifacts } from "./sandbox";
 import { SUPPORTED_HOST } from "./testing/host-sandbox";
+import { recordingHost } from "./testing/service-host";
 
 const OLD = `chopin_m_${"O".repeat(43)}`;
 const LOST = `chopin_m_${"L".repeat(43)}`;
@@ -595,12 +596,15 @@ for (
 		);
 		let before = { home: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
 		delete process.env.CHOPIN_URL;
+		let { host, calls } = recordingHost(await scratch());
 		try {
 			await runCli([...command, "--base-dir", home], {
+				host,
 				support: SUPPORTED_HOST,
 				state: access([], "write"),
 			});
 			expect(process.exitCode).toBe(1);
+			expect(calls).toEqual([]);
 		} finally {
 			reads.mockRestore();
 			process.exitCode = 0;

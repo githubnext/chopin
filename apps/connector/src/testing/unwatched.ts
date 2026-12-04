@@ -1,6 +1,6 @@
 import { parse } from "@babel/parser";
 
-type Node = {
+export type Node = {
 	type: string;
 	loc?: { start: { line: number } } | null;
 	[key: string]: unknown;
@@ -68,7 +68,7 @@ type Scope = {
 	class?: Node;
 };
 
-function children(node: Node): Array<[string, Node]> {
+export function children(node: Node): Array<[string, Node]> {
 	let found: Array<[string, Node]> = [];
 	for (let [key, value] of Object.entries(node)) {
 		if (key === "loc" || TYPE_KEYS.has(key)) continue;
@@ -82,7 +82,7 @@ function children(node: Node): Array<[string, Node]> {
 }
 
 /** `node` without the parentheses and TypeScript assertions around it. */
-function bare(node: Node): Node {
+export function bare(node: Node): Node {
 	while (
 		["ParenthesizedExpression", "TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression"]
 			.includes(node.type)
@@ -95,7 +95,7 @@ function bare(node: Node): Node {
  * as `a.b`, `a["b"]`, `` a[`b`] `` and `{ ["b"]: c }` name it alike. Undefined for one only known
  * as the program runs.
  */
-function keyName(key: Node, computed: boolean): string | undefined {
+export function keyName(key: Node, computed: boolean): string | undefined {
 	if (!computed && key.type === "Identifier") return key.name as string;
 	if (!computed && key.type === "PrivateName") return `#${(key.id as Node).name}`;
 	if (key.type === "StringLiteral") return key.value as string;
@@ -105,12 +105,12 @@ function keyName(key: Node, computed: boolean): string | undefined {
 	}
 }
 
-function isMember(node: Node) {
+export function isMember(node: Node) {
 	return node.type === "MemberExpression" || node.type === "OptionalMemberExpression";
 }
 
 /** The name a member expression reads (`keyName`). */
-function memberName(node: Node): string | undefined {
+export function memberName(node: Node): string | undefined {
 	return isMember(node) ? keyName(node.property as Node, !!node.computed) : undefined;
 }
 

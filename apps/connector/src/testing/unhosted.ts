@@ -1,0 +1,332 @@
+import { parse } from "@babel/parser";
+import { dirname, join, resolve } from "node:path";
+import { bare, children, isMember, keyName, memberName, type Node } from "./unwatched";
+
+/** chopin's CLI, which reaches the service manager, and the module that holds the real one. */
+const MAIN = join(import.meta.dir, "..", "main");
+const SERVICE = join(import.meta.dir, "..", "service");
+/** What runs chopin's CLI in this process, by its name in main.ts. */
+const CLI = new Set(["runCli", "connect"]);
+/** chopin's commands by name, each with a `run`. */
+const COMMANDS = "COMMANDS";
+/** This machine's own service manager (`systemHost`) and what runs its programs. */
+const REAL = new Set(["systemHost", "runProcess"]);
+const TYPE_DECLARATIONS = new Set([
+	"TSTypeAliasDeclaration",
+	"TSInterfaceDeclaration",
+	"TSDeclareFunction",
+	"TSModuleDeclaration",
+]);
+const FUNCTIONS = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+	"ObjectMethod",
+	"ClassMethod",
+	"ClassPrivateMethod",
+]);
+
+type Module = "main" | "service";
+/** What a name may hold: chopin's CLI, its commands, the real service manager, or a module. */
+type Held = "cli" | "commands" | "real" | Module;
+
+/** The module `specifier` names from `file`, if it is main.ts or service.ts. */
+function moduleOf(specifier: Node | undefined, file: string): Module | "unknown" | undefined {
+	let name = specifier ? keyName(specifier, true) : undefined;
+	if (name === undefined) return "unknown";
+	if (!name.startsWith(".")) return undefined;
+	let path = resolve(dirname(file), name).replace(/\.(?:[cm]?[jt]s|tsx)$/, "");
+	return path === MAIN ? "main" : path === SERVICE ? "service" : undefined;
+}
+
+/** What `module`'s export `name` holds. */
+function exported(module: Module, name: string | undefined): Held | "unknown" | undefined {
+	if (name === undefined) return "unknown";
+	if (module === "main") return CLI.has(name) ? "cli" : name === COMMANDS ? "commands" : undefined;
+	return REAL.has(name) ? "real" : undefined;
+}
+
+/** `import("…")` or `require("…")`: the module it loads, as `moduleOf` reads it. */
+function loads(node: Node, file: string) {
+	if (node.type === "ImportExpression") return moduleOf(node.source as Node, file);
+	if (node.type !== "CallExpression") return undefined;
+	let callee = bare(node.callee as Node);
+	if (callee.type !== "Import" && !(callee.type === "Identifier" && callee.name === "require")) {
+		return undefined;
+	}
+	return moduleOf((node.arguments as Node[])[0], file);
+}
+
+/** Whether a call's injected argument is an object written out with a `host` that is something. */
+function injectsHost(call: Node) {
+	let [argv, injected] = call.arguments as Node[];
+	if (argv?.type === "SpreadElement" || !injected) return false;
+	let object = bare(injected);
+	return object.type === "ObjectExpression" && (object.properties as Node[]).some(property => {
+		if (property.type !== "ObjectProperty") return false;
+		if (keyName(property.key as Node, !!property.computed) !== "host") return false;
+		let value = bare(property.value as Node);
+		return !(value.type === "Identifier" && value.name === "undefined")
+			&& !(value.type === "UnaryExpression" && value.operator === "void");
+	});
+}
+
+/** What wraps an expression without changing its value: parentheses and TypeScript's assertions. */
+const WRAPPERS = new Set([
+	"ParenthesizedExpression",
+	"TSAsExpression",
+	"TSSatisfiesExpression",
+	"TSNonNullExpression",
+	"AwaitExpression",
+]);
+
+/** `node` with what wraps it (`WRAPPERS`), and what that is in. */
+function unwrapped(node: Node, parents: Node[]) {
+	let at = parents.length - 1;
+	while (at >= 0 && WRAPPERS.has(parents[at]!.type)) node = parents[at--]!;
+	return { node, parent: parents[at] };
+}
+
+/**
+ * Where `source`, of `file`, runs chopin's CLI in this process, or reaches the service manager, with
+ * no stand-in for this machine's service manager. Each is a kind of form, whatever it is written as:
+ * - a call of `runCli` or `connect` from main.ts, or of any `.run` in a module that has chopin's
+ *   `COMMANDS`, whose injected argument (the second) is not an object written out with a `host`;
+ * - `runCli` or `connect`, or a `.run` there, handed on as a value, whose calls can't be read;
+ * - `systemHost` or `runProcess` from service.ts, anywhere: the real service manager;
+ * - main.ts or service.ts re-exported, or loaded by a name only known as it runs.
+ * Any name counts: imported, renamed, kept in another name, the module's namespace (`import * as`,
+ * `import()` or `require()`, destructured or not), or a property of one by any key, computed or not.
+ *
+ * What it doesn't see, by design: it reads one module's syntax. A program it starts (`chopin
+ * service …` in a child process) is refused by the real service manager under `bun test` instead.
+ */
+export function unhosted(source: string, file: string): string[] {
+	let program = parse(source, {
+		sourceType: "module",
+		plugins: ["typescript", "explicitResourceManagement"],
+	}).program as unknown as Node;
+	let found = new Set<string>();
+	let say = (what: string, node: Node) => found.add(`${what} ${file}:${node.loc?.start.line}`);
+	let held = new Map<string, Held>();
+	/** What `value`, given to a name, holds. */
+	let holds = (value: Node | undefined): Held | "unknown" | undefined => {
+		if (!value) return undefined;
+		value = bare(value);
+		if (value.type === "AwaitExpression") value = bare(value.argument as Node);
+		if (value.type === "Identifier") return held.get(value.name as string);
+		if (isMember(value)) {
+			let object = holds(value.object as Node);
+			return object === "main" || object === "service"
+				? exported(object, memberName(value))
+				: undefined;
+		}
+		return loads(value, file);
+	};
+	/** Gives each name `pattern` binds what it takes of `value`. */
+	let bind = (pattern: Node, value: Held | "unknown" | undefined, at: Node): boolean => {
+		if (!value) return false;
+		if (value === "unknown") {
+			say("main.ts or service.ts loaded by a name only known as it runs:", at);
+			return false;
+		}
+		pattern = bare(pattern);
+		if (pattern.type === "AssignmentPattern") pattern = pattern.left as Node;
+		if (pattern.type === "Identifier") {
+			let name = pattern.name as string;
+			let before = held.get(name);
+			if (before === value) return false;
+			// Held only ever grows, so this ends; a name that holds two things can't be read.
+			if (before) {
+				say(`${name} given both ${before} and ${value}:`, at);
+				return false;
+			}
+			held.set(name, value);
+			return true;
+		}
+		if (pattern.type !== "ObjectPattern" || (value !== "main" && value !== "service")) {
+			return false;
+		}
+		let changed = false;
+		for (let property of pattern.properties as Node[]) {
+			if (property.type === "RestElement") {
+				changed = bind(property.argument as Node, value, at) || changed;
+				continue;
+			}
+			let taken = exported(value, keyName(property.key as Node, !!property.computed));
+			if (taken === "unknown") say(`${value}.ts read by a key only known as it runs:`, at);
+			else changed = bind(property.value as Node, taken, at) || changed;
+		}
+		return changed;
+	};
+	/** Each place a name is given a value: a declaration, or an assignment. */
+	let sites: Array<{ pattern: Node; value: Node }> = [];
+	let collect = (node: Node) => {
+		if (TYPE_DECLARATIONS.has(node.type)) return;
+		if (
+			node.type === "TSImportEqualsDeclaration" && node.importKind !== "type"
+			&& (node.moduleReference as Node).type === "TSExternalModuleReference"
+		) {
+			let module = moduleOf((node.moduleReference as Node).expression as Node, file);
+			if (module === "main" || module === "service") {
+				held.set((node.id as Node).name as string, module);
+			}
+		}
+		if (node.type === "ImportDeclaration" && node.importKind !== "type") {
+			let module = moduleOf(node.source as Node, file);
+			if (module === "main" || module === "service") {
+				for (let specifier of node.specifiers as Node[]) {
+					let local = specifier.local as Node;
+					if (specifier.type !== "ImportSpecifier") held.set(local.name as string, module);
+					else if (specifier.importKind !== "type") {
+						let value = exported(module, keyName(specifier.imported as Node, false));
+						if (value && value !== "unknown") held.set(local.name as string, value);
+					}
+				}
+			}
+		}
+		if (
+			(node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration")
+			&& node.source && node.exportKind !== "type"
+			&& moduleOf(node.source as Node, file) !== undefined
+		) say("main.ts or service.ts re-exported:", node);
+		if (node.type === "VariableDeclarator" && node.init) {
+			sites.push({ pattern: node.id as Node, value: node.init as Node });
+		}
+		if (node.type === "AssignmentExpression" && node.operator === "=") {
+			sites.push({ pattern: node.left as Node, value: node.right as Node });
+		}
+		for (let [, child] of children(node)) collect(child);
+	};
+	collect(program);
+	// A name kept in another, in any order: until nothing more is learned.
+	for (let changed = true; changed;) {
+		changed = false;
+		for (let site of sites) changed = bind(site.pattern, holds(site.value), site.value) || changed;
+	}
+	/** Whether this module may run one of chopin's commands by its `.run`. */
+	let commands = [...held.values()].some(value => value === "commands" || value === "main");
+	/** The values given to names whole, which `held` follows. */
+	let kept = new Set(sites.map(site => {
+		let value = bare(site.value);
+		return value.type === "AwaitExpression" ? bare(value.argument as Node) : value;
+	}));
+	/**
+	 * `node`, which runs chopin's CLI, as what it is in uses it: called, given to a name `held`
+	 * follows (`followed`), or else handed on.
+	 */
+	let runs = (node: Node, parents: Node[], what: string, followed = true) => {
+		let { node: whole, parent } = unwrapped(node, parents);
+		if (
+			(parent?.type === "CallExpression" || parent?.type === "OptionalCallExpression")
+			&& parent.callee === whole
+		) {
+			if (!injectsHost(parent)) say(`${what} without a host:`, parent);
+		} else if (!followed || !kept.has(node)) say(`${what} handed on as a value:`, node);
+	};
+	let visit = (node: Node, parents: Node[], binding: boolean) => {
+		if (TYPE_DECLARATIONS.has(node.type)) return;
+		let parent = parents.at(-1);
+		// A name bound here, in a pattern, never read.
+		if (binding && node.type === "Identifier") return;
+		if (node.type === "Identifier") {
+			let value = held.get(node.name as string);
+			if (value === "real") say(`${node.name}, the real service manager:`, node);
+			if (value === "cli") runs(node, parents, node.name as string);
+			let read = !!parent && isMember(parent) && bare(parent.object as Node) === node;
+			if ((value === "main" || value === "service") && !read) {
+				if (!kept.has(node)) say(`${node.name}, ${value}.ts's namespace, handed on:`, node);
+			}
+		}
+		let loaded = loads(node, file);
+		if (loaded && !kept.has(node)) say(`${loaded} module loaded other than into a name:`, node);
+		if (isMember(node)) {
+			let object = held.get((bare(node.object as Node).name ?? "") as string);
+			let name = memberName(node);
+			if (object === "main" || object === "service") {
+				let value = exported(object, name);
+				if (value === "unknown") say(`${object}.ts read by a key only known as it runs:`, node);
+				if (value === "real") say(`${name}, the real service manager:`, node);
+				if (value === "cli") runs(node, parents, name!);
+			}
+			// A command's `run`, by its name or by a key only known as it runs, called.
+			if (commands && name === "run") runs(node, parents, "a command's run", false);
+			if (commands && name === undefined) {
+				let { node: whole, parent: call } = unwrapped(node, parents);
+				if (call?.type === "CallExpression" && call.callee === whole && !injectsHost(call)) {
+					say("a call by a key only known as it runs, without a host:", call);
+				}
+			}
+		}
+		let at = [...parents, node];
+		let walk = (child: Node | undefined | null, asBinding = false) => {
+			if (child && typeof child === "object") visit(child, at, asBinding);
+		};
+		switch (node.type) {
+			case "TSImportEqualsDeclaration":
+				return;
+			case "ImportDeclaration":
+			case "ExportAllDeclaration":
+				return;
+			case "VariableDeclarator":
+				walk(node.id as Node, true);
+				walk(node.init as Node);
+				return;
+			case "AssignmentExpression":
+				walk(node.left as Node, (node.left as Node).type !== "MemberExpression");
+				walk(node.right as Node);
+				return;
+			case "CatchClause":
+				walk(node.param as Node, true);
+				walk(node.body as Node);
+				return;
+			case "ObjectProperty":
+				if (binding) {
+					if (node.computed) walk(node.key as Node);
+					walk(node.value as Node, true);
+					return;
+				}
+				if (node.computed) walk(node.key as Node);
+				walk(node.value as Node);
+				return;
+			case "AssignmentPattern":
+				walk(node.left as Node, true);
+				walk(node.right as Node);
+				return;
+			case "MemberExpression":
+			case "OptionalMemberExpression":
+				walk(node.object as Node);
+				if (node.computed) walk(node.property as Node);
+				return;
+			case "ClassDeclaration":
+			case "ClassExpression":
+				walk(node.superClass as Node);
+				walk(node.body as Node);
+				return;
+			case "ClassMethod":
+			case "ClassPrivateMethod":
+			case "ClassProperty":
+			case "ClassPrivateProperty":
+			case "ObjectMethod":
+				if (node.computed) walk(node.key as Node);
+				break;
+			case "LabeledStatement":
+				walk(node.body as Node);
+				return;
+			case "BreakStatement":
+			case "ContinueStatement":
+				return;
+		}
+		if (FUNCTIONS.has(node.type)) {
+			for (let parameter of node.params as Node[]) walk(parameter, true);
+			walk(node.body as Node);
+			return;
+		}
+		for (let [key, child] of children(node)) {
+			if (key === "key" && !node.computed) continue;
+			walk(child, binding && ["ArrayPattern", "RestElement", "ObjectPattern"].includes(node.type));
+		}
+	};
+	visit(program, [], false);
+	return [...found];
+}
