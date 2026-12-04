@@ -372,6 +372,20 @@ export class PlannerAttachments {
 		return this.waiting(channelId) || this.busy(channelId);
 	}
 
+	/**
+	 * Waits, while the document's Planner is in its hand-over window, for its client to resume there
+	 * or the window to run out, whichever comes first; whether one is attached then. Returns at once
+	 * outside a window.
+	 */
+	resumed(channelId: string): Promise<boolean> {
+		let hold = this.#holds.get(channelId);
+		if (!hold || !this.#inWindow(hold)) return Promise.resolve(this.attached(channelId));
+		return this.attachedWithin(
+			channelId,
+			hold.handoverUntil!.getTime() - this.#auth.clock().getTime(),
+		);
+	}
+
 	/** Waits at most `ms` for a client to attach to the document; whether one is attached then. */
 	attachedWithin(channelId: string, ms: number): Promise<boolean> {
 		if (this.attached(channelId)) return Promise.resolve(true);

@@ -1640,8 +1640,14 @@ async function plannerNotAttached(channelId: string, url: string, repository: st
  * Planner if none runs it, and the request waits a bounded time for it to attach.
  */
 async function plannerStarting(channelId: string, by?: string): Promise<void> {
-	// A Planner a cut closed is shown as attached through its window and is on its way back.
-	if (!plannerAttachments || plannerAttachments.attached(channelId) || !experiments) return;
+	if (!plannerAttachments || plannerAttachments.attached(channelId)) return;
+	// A Planner a cut closed is shown as attached through its window and is on its way back: the
+	// request waits for it there, never refused for arriving first.
+	if (plannerAttachments.reconnecting(channelId)) {
+		await plannerAttachments.resumed(channelId);
+		return;
+	}
+	if (!experiments) return;
 	if (plannerAttachments.status(channelId).state === "attached") return;
 	// A turn: a Planner whose runner was released idle takes a fresh one.
 	await experiments.plannerUsed(channelId, false, by, true);
@@ -1761,6 +1767,10 @@ const modelChoices: ModelChoiceDeps = {
 function announceModel(channelId: string): void {
 	let room = Rooms.get(channelId);
 	if (!room || room.parentChannelId || cutting) return;
+	// While its Planner is on its way back through a hand-over window, what it offers is not known
+	// here yet: the room keeps what it was told until the Planner resumes or the window runs out,
+	// either of which announces it again.
+	if (plannerAttachments?.reconnecting(channelId)) return;
 	void publishModelState(modelChoices, channelId, async (state, personal) => {
 		if (!server || cutting) return;
 		if (!personal) return broadcast(server, channelId, state);
@@ -1999,8 +2009,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					let typists = opened.chat.typists;
 					if (typists && !ws.data.closed) typists.greet(ws);
 				}
-				// What the Planner can be set to run, and what it is set to, for the composer.
-				if (!parent) {
+				// What the Planner can be set to run, and what it is set to, for the composer: told once its
+				// Planner is back if a hand-over window holds it (`announceModel`).
+				if (!parent && !plannerAttachments?.reconnecting(room.id)) {
 					void publishModelState(modelChoices, room.id, async (state, personal) => {
 						let own = personal ? await personal(ws.data.principalId) : state;
 						if (!ws.data.closed && room.members.get(ws.data.client) === ws) tell(ws, own);

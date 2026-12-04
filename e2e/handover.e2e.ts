@@ -42,6 +42,7 @@ import { startHoldingProxy } from "./holding-proxy";
 import { expectPlannerAttached, machineButton, strip } from "./planner-status";
 import { RELEASE } from "./release";
 import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
+import { connectAi } from "./pool";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { HOST, ROOT } from "./servers";
 
@@ -174,6 +175,8 @@ function slotServer(slot: Slot, database: string): Running {
 	let child = spawn(process.execPath, [
 		"--preload",
 		"./e2e/github.ts",
+		"--preload",
+		"./e2e/ai-providers.ts",
 		"--preload",
 		"./e2e/jev.ts",
 		"apps/server/src/main.ts",
@@ -712,7 +715,13 @@ async function pair(page: Page, label: string): Promise<Machine> {
 async function backend(
 	token: string,
 	document: string,
-	options: { onTurn?: () => void; resumeAfter?: Promise<unknown>; steers?: boolean } = {},
+	options: {
+		onTurn?: () => void;
+		resumeAfter?: Promise<unknown>;
+		steers?: boolean;
+		/** Whether it runs each turn on its person's own AI launch (it offers `ai-credentials`). */
+		launches?: boolean;
+	} = {},
 ) {
 	let prompts: Array<{ tag: string; prompt: string; at: number; child?: string }> = [];
 	/** What its running turns were given by a person, by the tag the message carries. */
@@ -798,6 +807,8 @@ async function backend(
 				},
 			}
 			: {}),
+		// Its turns call no model, so a launch's grants are only taken.
+		...(options.launches ? { ai() {} } : {}),
 	};
 	/** Turns in flight, and when the machine last did anything: Chopin's own upkeep counts. */
 	let working = 0;
@@ -1030,7 +1041,11 @@ async function mcp(body: unknown, session?: string): Promise<Response> {
 	return response;
 }
 
-/** A document of the signed-in person, whose Planner runs on their paired machine and is attached. */
+/**
+ * A document of the signed-in person, whose Planner runs on their paired machine and is attached,
+ * each turn on their own AI account: one they connected, whose models their composer lists while
+ * what the Planner offers isn't known.
+ */
 async function arrange(
 	page: Page,
 	options: {
@@ -1045,6 +1060,7 @@ async function arrange(
 	let { room } = world;
 	await options.seed?.(room);
 	await authenticate(page, HANDLE, ORIGIN);
+	await connectAi(page, ORIGIN);
 	await page.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(page);
 	await createdBy(world.database, room, HANDLE);
@@ -1063,6 +1079,7 @@ async function arrange(
 	let planner = await backend(await machine.credential(room), room, {
 		resumeAfter: options.resumeAfter,
 		steers: options.steers,
+		launches: true,
 	});
 	closers.push(() => planner.detach());
 	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}`);
@@ -1219,21 +1236,18 @@ async function holdRow(database: string, room: string, text: string): Promise<vo
 }
 
 /**
- * What the page said of a deploy that was meant to be invisible: nothing, but for the one message
- * it could not send, which says why above the composer and keeps the draft. The machine was shown
- * attached throughout.
+ * What the page said of a deploy that was meant to be invisible: nothing, with no message refused.
+ * The machine was shown attached throughout.
  */
-async function expectOnlyRefusals(page: Page, loads: { count: number }, expectedBanner?: string) {
+async function expectNothingSaid(page: Page, loads: { count: number }) {
 	let seen = await probe(page);
-	expect(seen.violations, seen.timeline.join("\n")).toEqual(
-		expectedBanner ? [`chopin note ${expectedBanner}`] : [],
-	);
+	expect(seen.violations, seen.timeline.join("\n")).toEqual([]);
 	expect(seen.planner.filter(state => state !== "attached")).toEqual([]);
 	expect(seen.resets).toEqual([]);
 	expect(loads.count).toBe(0);
 }
 
-test("messages sent before, during and after the machine's hand-over window each end as started, given to the running turn or refused, and none is lost or left at Sending", async ({ browser, page }) => {
+test("messages sent before, during and after the machine's hand-over window each end as started or given to the running turn, and none is refused, lost or left at Sending", async ({ browser, page }) => {
 	test.setTimeout(240_000);
 	let back = Promise.withResolvers<void>();
 	let { world, room, planner, loads } = await arrange(page, {
@@ -1267,54 +1281,55 @@ test("messages sent before, during and after the machine's hand-over window each
 	await expectGap(done, page);
 
 	// The new process has the lease and the machine is shown attached, but its client has not
-	// resumed, inside its window: the browser sent the message again, and it was refused saying
-	// still connecting, with the typed text kept in the draft and nothing kept on the server. chopin
-	// says so to this person alone, in its quiet row at the end of the transcript.
+	// resumed, inside its window: the browser sent the message again, the worst moment for it, and
+	// it waits for the machine there. Nothing refuses it, and nothing tells the machine yet.
 	let banner = chat(page).locator("[data-quiet-note]");
-	let inWindowWords =
-		`Still connecting to @${HANDLE}'s machine, so this message wasn't sent. Send it again in a moment.`;
-	await expect(banner).toContainText(inWindowWords);
-	await expectChatValue(chatInput(page), "@chopin [m4] sent while the page is between processes");
-	await expect(message(page, "[m4]")).toHaveCount(0);
+	await Bun.sleep(1_000);
+	// Nor does the composer's model pill change: what the Planner offers isn't known here until it
+	// is back, so the page keeps what it was told, which was no list at all.
+	await expect(page.locator(".composer-model-pill")).toHaveCount(0);
+	await expect(banner).toHaveCount(0);
+	await expect(message(page, "[m4]")).toHaveCount(1);
+	await expect(failure(page, "[m4]")).toHaveCount(0);
 	expect(planner.prompts.map(prompt => prompt.tag)).toEqual(["m1"]);
 	expect(planner.resumes).toEqual([]);
 
-	// The machine is back, inside the window, and a message sent now starts a turn.
+	// The machine is back, inside the window: the message that waited starts a turn, once, and so
+	// does one sent now.
 	back.resolve();
 	await until("the Planner to resume", () => planner.resumes.length > 0, WINDOW_MS);
+	await expect(replies(page, "Reply m4")).toHaveCount(1);
 	await quiet(planner);
 	await say(page, keys, "[m5] sent once the machine is back");
 	await expect(replies(page, "Reply m5")).toHaveCount(1);
 	await expect(banner).toHaveCount(0);
 
-	// Each one's end, in the Chat and at the machine: started (m1, m5), given to the running turn,
-	// which read it (m2, m3), or refused with its draft kept (m4). None twice, none at Sending, none waiting.
+	// Each one's end, in the Chat and at the machine: started (m1, m4, m5), or given to the running
+	// turn, which read it (m2, m3). None twice, none refused, none at Sending, none waiting.
 	await expect(replies(page, "Reply m1")).toHaveCount(1);
 	await expect(replies(page, "Read m2")).toHaveCount(1);
 	await expect(replies(page, "Read m3")).toHaveCount(1);
-	await expect(replies(page, "Reply m4")).toHaveCount(0);
-	await expect(message(page, "[m4]")).toHaveCount(0);
-	for (let tag of ["m1", "m2", "m3", "m5"]) {
+	await expect(replies(page, "Reply m4")).toHaveCount(1);
+	for (let tag of ["m1", "m2", "m3", "m4", "m5"]) {
 		await expect(message(page, `[${tag}]`)).toHaveCount(1);
 		await expect(failure(page, `[${tag}]`)).toHaveCount(0);
 	}
 	await expect(sending(page)).toHaveCount(0);
 	await expect(chat(page).locator('[data-chat-state="queued"]')).toHaveCount(0);
 	await Bun.sleep(1_000);
-	expect(tagsOf(planner.prompts)).toEqual(["m1", "m5"]);
+	expect(tagsOf(planner.prompts)).toEqual(["m1", "m4", "m5"]);
 	expect(tagsOf(planner.steered)).toEqual(["m2", "m3"]);
 	expect(planner.errors).toEqual([]);
-	await expectOnlyRefusals(page, loads, inWindowWords);
+	await expectNothingSaid(page, loads);
 
-	// The refused message was never kept: a tab opened afterwards has the other four, once, and
-	// the server holds no row for any of them.
+	// A tab opened afterwards has all five, once, and the server holds no row for any of them.
 	let later = await browser.newContext();
 	closers.push(() => later.close());
 	let fresh = await later.newPage();
 	await authenticate(fresh, "hubot", ORIGIN);
 	await fresh.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(fresh);
-	await expect.poll(() => sentTags(fresh)).toEqual(["m1", "m2", "m3", "m5"]);
+	await expect.poll(() => sentTags(fresh)).toEqual(["m1", "m2", "m3", "m4", "m5"]);
 	expect(await rowStates(world.database, room)).toEqual([]);
 });
 
@@ -1367,7 +1382,7 @@ for (let steers of [true, false]) {
 		await expect(banner).toHaveCount(0);
 		await expect(sending(page)).toHaveCount(0);
 		expect(planner.errors).toEqual([]);
-		await expectOnlyRefusals(page, loads);
+		await expectNothingSaid(page, loads);
 	});
 }
 
@@ -1429,7 +1444,7 @@ test("once the new release has the lease the transcript holds no waiting or ghos
 	expect(tagsOf(planner.steered)).toEqual(["m2"]);
 	expect(planner.prompts.some(prompt => prompt.prompt.includes("[h1]"))).toBe(false);
 	expect(planner.errors).toEqual([]);
-	await expectOnlyRefusals(page, loads);
+	await expectNothingSaid(page, loads);
 });
 
 test("a Decision answered while the old process waits for the turn that asked it reaches that turn once, and starts no second one after the deploy", async ({ page }) => {
