@@ -678,7 +678,10 @@ test(
 			// A size its connector takes, off the Linux ladder: Chopin refuses it as it pairs.
 			let offLadder = await boot(["size:3"]);
 			expect(offLadder.exited, offLadder.output).toBe(1);
-			expect(offLadder.output).toContain("pool-labels-invalid");
+			// The connector shows Chopin's own words for a refusal it has none of its own for.
+			expect(offLadder.output).toContain(
+				"size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.",
+			);
 			expect(await context.storage.machines.pool()).toEqual([]);
 		} finally {
 			await server.stop(true);

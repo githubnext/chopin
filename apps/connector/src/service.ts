@@ -11,7 +11,7 @@ import { connectors, processStart } from "./workspace";
 import { programAt } from "./nvx";
 import { every } from "./background";
 import { userHome } from "./home";
-import { redacted } from "./terminal-text";
+import { redacted, shownText } from "./terminal-text";
 export { programAt };
 
 /**
@@ -664,11 +664,12 @@ async function checkStart(settings: ConnectSettings, check: StartCheck) {
 	if (!failed) return;
 	let agent = settings.command[programAt(settings.command)];
 	let secrets = Object.values(settings.env ?? {});
+	let masked = (text: string) => redacted(text, secrets);
 	throw new ServiceError(
 		[
 			`${agent} didn't answer ACP initialize when started as the service would start it (`
-			+ `${redacted(failed.how, secrets)}${
-				failed.stderr ? `: ${redacted(failed.stderr, secrets).slice(0, 200)}` : ""
+			+ `${shownText(failed.how, { masked })}${
+				failed.stderr ? `: ${shownText(failed.stderr, { limit: 200, masked })}` : ""
 			}). Nothing was installed.`,
 			"Fix that and install again. For an agent that can't start without a terminal, pass "
 			+ "--skip-check.",

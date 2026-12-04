@@ -783,14 +783,17 @@ export async function runWork(
 						// Another run's question, answered while this one waited, may have settled it.
 						let settled = permissions.remembered(request);
 						if (settled || abort.signal.aborted) return settled;
-						// The agent wrote the command, so it is masked as the agent's own output is.
-						let masked = (text: string) => redacted(text, secrets());
-						let [heading, ...detail] = describePermission(request).map(masked);
+						// The agent wrote the command and the options, so they are shown as the agent's own
+						// output is, each line whole, as the person decides on all of it.
+						let whole = { limit: Infinity, masked: (text: string) => redacted(text, secrets()) };
+						let [heading = "", ...detail] = describePermission(request);
 						output.say(
 							"",
-							`  ${output.style.bold(`Allow ${heading}?`)}`,
-							...detail.map(line => `    ${line}`),
-							...request.options.map((option, index) => `  ${index + 1}. ${masked(option.name)}`),
+							`  ${output.style.bold(`Allow ${shownText(heading, whole)}?`)}`,
+							...detail.map(line => `    ${shownText(line, whole)}`),
+							...request.options.map((option, index) =>
+								`  ${index + 1}. ${shownText(option.name, whole)}`
+							),
 						);
 						let answer = await ask("  Select option (blank cancels): ", {
 							input: process.stdin,

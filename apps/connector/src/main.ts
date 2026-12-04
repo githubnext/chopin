@@ -115,7 +115,7 @@ import {
 	workspace,
 } from "./workspace";
 import { background, every, later } from "./background";
-import { redacted, shownText } from "./terminal-text";
+import { errorLine, redacted, shownText } from "./terminal-text";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -912,7 +912,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		let capFailed = (error: unknown) =>
 			output.error(
 				`chopin can no longer hold its agents to this machine's limits together (${
-					error instanceof Error ? error.message : String(error)
+					errorLine(error)
 				}).`,
 			);
 		let cap = machineCap(service, appIdFor(directory), { failed: capFailed });

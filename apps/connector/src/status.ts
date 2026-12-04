@@ -438,7 +438,7 @@ function sandboxRows(report: SandboxReport) {
 /** The report as lines for a person; `now` says when a failing Planner is tried again. */
 export function formatStatus(report: StatusReport, now = Date.now()) {
 	let { machine, service } = report;
-	let named = `paired as ${machine.label ?? "this machine"}${
+	let named = `paired as ${shownText(machine.label ?? "this machine")}${
 		machine.login ? ` (${shownText(machine.login)})` : ""
 	}`;
 	// What Chopin answered, or how asking it failed.
@@ -506,7 +506,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 				}),
 				...(item.spares ?? []).map(spare => `  ${spareLine(spare, now)}`),
 				...(item.waiting ?? []).map(launch =>
-					`  Waiting for room in the machine's memory limit: ${launch.what} (since ${
+					`  Waiting for room in the machine's memory limit: ${shownText(launch.what)} (since ${
 						ago(launch.since, now)
 					})`
 				),
