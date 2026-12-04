@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
 import { HOST_NAME, loopbackEntry, loopbackName } from "./sandbox-policy";
+import { downloadChecked, type Downloader } from "./download";
 
 /**
  * The NVX release this connector runs every agent in: its version and, for each host, the package
@@ -861,13 +862,6 @@ export function makeWritable(spec: VmSpec) {
 	}
 }
 
-/** Fetches a URL into a file; resolves once the file holds all of it. */
-export type Fetcher = (
-	url: string,
-	path: string,
-	progress?: (bytes: number) => void,
-) => Promise<void>;
-
 /** Unpacks a package archive into a folder: `tar` reads `.tar.gz` and, on Windows 10 and later, `.zip`. */
 export type Unpacker = (archive: string, into: string) => Promise<void>;
 
@@ -880,7 +874,7 @@ export type Unpacker = (archive: string, into: string) => Promise<void>;
 export async function installNvx(
 	base: string,
 	name: NvxPackage,
-	fetchTo: Fetcher,
+	fetchTo: Downloader,
 	unpack: Unpacker,
 	progress?: (bytes: number) => void,
 ): Promise<NvxArtifacts> {
@@ -891,24 +885,16 @@ export async function installNvx(
 	await mkdir(work, { recursive: true, mode: 0o700 });
 	try {
 		let archive = join(work, pinned.file);
-		let failures: string[] = [];
-		for (let url of packageUrls(name)) {
-			try {
-				await fetchTo(url, archive, progress);
-				break;
-			} catch (error) {
-				failures.push(error instanceof Error ? error.message : String(error));
-			}
-		}
-		if (failures.length === packageUrls(name).length) {
-			throw new Error(`Couldn't download NVX ${NVX_RELEASE.version}: ${failures.join("; ")}`);
-		}
-		let digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
-		if (digest !== pinned.sha256) {
+		await downloadChecked(packageUrls(name), archive, pinned.sha256, {
+			fetchOne: fetchTo,
+			...progress ? { progress } : {},
+		}).catch(error => {
 			throw new Error(
-				`The NVX package downloaded isn't the one this chopin pins (SHA-256 ${digest}), so nothing was installed.`,
+				`Couldn't download NVX ${NVX_RELEASE.version}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
 			);
-		}
+		});
 		let unpacked = join(work, "unpacked");
 		await mkdir(unpacked);
 		await unpack(archive, unpacked);

@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { holdLock } from "./file-lock";
-import type { Fetcher, Unpacker } from "./nvx";
+import { downloadChecked, type Downloader } from "./download";
+import type { Unpacker } from "./nvx";
 import { processStart, type StartProbe } from "./workspace";
 
 /**
@@ -87,7 +88,7 @@ export function installedMxc(base: string, arch: MxcArch, program: MxcProgram): 
 export async function ensureMxc(
 	base: string,
 	arch: MxcArch,
-	fetchTo: Fetcher,
+	fetchTo: Downloader,
 	unpack: Unpacker,
 	options: { probe?: StartProbe; installing?: () => void; program?: MxcProgram } = {},
 ): Promise<string> {
@@ -115,7 +116,7 @@ export async function ensureMxc(
 export async function installMxc(
 	base: string,
 	arch: MxcArch,
-	fetchTo: Fetcher,
+	fetchTo: Downloader,
 	unpack: Unpacker,
 	program: MxcProgram = "wxc-exec.exe",
 ) {
@@ -124,21 +125,14 @@ export async function installMxc(
 	await mkdir(work, { recursive: true, mode: 0o700 });
 	try {
 		let archive = join(work, "mxc-sdk.tgz");
-		try {
-			await fetchTo(MXC_RELEASE.url, archive);
-		} catch (error) {
-			throw new Error(
-				`Couldn't download MXC ${MXC_RELEASE.version}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
-		}
-		let digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
-		if (digest !== MXC_RELEASE.sha256) {
-			throw new Error(
-				`The MXC package downloaded isn't the one this chopin pins (SHA-256 ${digest}), so nothing was installed.`,
-			);
-		}
+		await downloadChecked(MXC_RELEASE.url, archive, MXC_RELEASE.sha256, { fetchOne: fetchTo })
+			.catch(error => {
+				throw new Error(
+					`Couldn't download MXC ${MXC_RELEASE.version}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+			});
 		let unpacked = join(work, "unpacked");
 		await mkdir(unpacked);
 		await unpack(archive, unpacked);

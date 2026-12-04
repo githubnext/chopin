@@ -8,6 +8,7 @@ import { createMxcSandbox, mxcLinuxSupport } from "./mxc-sandbox";
 import { resourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import { ensureMxc, systemLxcExec } from "./windows-mxc";
+import { fetchTo } from "./download";
 
 /**
  * Launches in real MXC sandboxes, on a Linux machine whose image has MXC's packages and AppArmor
@@ -20,12 +21,6 @@ let base = join(scratch, "base");
 let lxcExec = "";
 let sandbox: Sandbox;
 let repository = join(scratch, "repo");
-
-async function download(url: string, path: string) {
-	let response = await fetch(url);
-	if (!response.ok) throw new Error(`${url}: ${response.status}`);
-	await Bun.write(path, response);
-}
 
 function git(cwd: string, ...args: string[]) {
 	let result = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
@@ -44,7 +39,7 @@ beforeAll(async () => {
 	lxcExec = systemLxcExec(process.arch as "x64" | "arm64") ?? await ensureMxc(
 		base,
 		process.arch as "x64" | "arm64",
-		download,
+		fetchTo,
 		async (archive, into) => {
 			let tar = spawnSync("tar", ["-xzf", archive, "-C", into]);
 			if (tar.status !== 0) throw new Error(String(tar.stderr));

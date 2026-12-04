@@ -34,6 +34,7 @@ import { clearLeftovers, holdLock, takeLock, tryLock, writeWhole } from "./file-
 import { HOST_NAME } from "./sandbox-policy";
 import { holds, processStart, type StartProbe } from "./workspace";
 import { background } from "./background";
+import { downloadChecked, type Downloader } from "./download";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */
 export const NODE_RELEASE = {
@@ -390,21 +391,15 @@ export const BUILD_ROOM_BYTES = 10 * 1024 ** 3;
 /** Runs one microVM to its end; resolves with its exit code and what it printed. */
 export type VmRunner = (spec: VmSpec) => Promise<{ code: number | null; output: string }>;
 
-/** Fetches `url` to `path`; resolves once it is there whole. */
-export type Downloader = (url: string, path: string) => Promise<void>;
+export type { Downloader };
 
 async function sha256(path: string) {
 	return createHash("sha256").update(await readFile(path)).digest("hex");
 }
 
-/** How many times a download's sources are tried, and how much longer it waits before each. */
-const FETCH_ROUNDS = 3;
-const FETCH_WAIT_MS = 3_000;
-
 /**
  * `<base>/images/cache/<sha256>`, fetched once from the first of `urls` that has it whole, and
- * checked. A source can fail for a while (the archive's snapshot service answers 5xx under load),
- * so the sources are tried again, in order, a few times.
+ * checked (`downloadChecked`, with `download` fetching each).
  */
 export async function cached(
 	base: string,
@@ -417,29 +412,13 @@ export async function cached(
 	let path = join(folder, digest);
 	if (await stat(path).then(() => true, () => false) && await sha256(path) === digest) return path;
 	let partial = `${path}.${randomBytes(4).toString("hex")}.part`;
-	let failures: string[] = [];
 	try {
-		for (let round = 0; round < FETCH_ROUNDS; round++) {
-			if (round) await Bun.sleep(FETCH_WAIT_MS * round);
-			failures = [];
-			for (let url of typeof urls === "string" ? [urls] : urls) {
-				try {
-					await download(url, partial);
-					let got = await sha256(partial);
-					if (got !== digest) {
-						throw new Error(`${url} isn't what chopin pins: its SHA-256 is ${got}.`);
-					}
-					await rename(partial, path);
-					return path;
-				} catch (error) {
-					failures.push(error instanceof Error ? error.message : String(error));
-				}
-			}
-		}
+		await downloadChecked(urls, partial, digest, { fetchOne: download });
+		await rename(partial, path);
+		return path;
 	} finally {
 		await rm(partial, { force: true });
 	}
-	throw new Error(failures.join(" "));
 }
 
 async function fetched(

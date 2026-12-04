@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fetchBytes } from "./download";
 import { jsonObject } from "./mcp";
 import { VERSION } from "./version";
 
@@ -29,32 +30,16 @@ function allowed(value: string) {
 			&& !url.password && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
 }
 
-/** Follows redirects only to https. */
+/** `url`'s whole answer, bounded (`fetchBytes`), following redirects only to https. */
 async function download(url: string) {
-	let current = url;
-	for (let hop = 0; hop < 10; hop++) {
-		let response;
-		try {
-			response = await fetch(current, {
-				redirect: "manual",
-				headers: { "user-agent": `chopin/${VERSION}` },
-			});
-		} catch (error) {
-			fail(`could not download ${url}: ${error instanceof Error ? error.message : error}`);
-		}
-		let location = response.headers.get("location");
-		if (response.status >= 300 && response.status < 400 && location) {
-			let next = new URL(location, current).href;
-			if (!next.startsWith("https://")) {
-				fail(`${url} was redirected to ${next}, which is not HTTPS. Refusing to use it.`);
-			}
-			current = next;
-			continue;
-		}
-		if (!response.ok) fail(`could not download ${url} (HTTP ${response.status}).`);
-		return response;
+	try {
+		return await fetchBytes(url, {
+			headers: { "user-agent": `chopin/${VERSION}` },
+			httpsOnly: true,
+		});
+	} catch (error) {
+		fail(error instanceof Error ? error.message : String(error));
 	}
-	fail(`${url} redirected too many times.`);
 }
 
 /** 0.2.0 from 0.2.0, v0.2.0 or cli-v0.2.0. */
@@ -156,7 +141,8 @@ export async function removeReplaced() {
 
 /** The newest CLI release that is neither a draft nor a prerelease. */
 async function newest(api: string) {
-	let releases = await (await download(`${api}?per_page=100`)).json().catch(() => []) as Array<
+	let listed = await download(`${api}?per_page=100`);
+	let releases = await new Response(listed).json().catch(() => []) as Array<
 		{ tag_name?: unknown; draft?: unknown; prerelease?: unknown }
 	>;
 	let latest = Array.isArray(releases)
@@ -172,7 +158,7 @@ async function newest(api: string) {
 /** The release a Chopin server recommends to its connectors, if it can be asked. */
 async function recommended(server: string) {
 	try {
-		let body = await jsonObject(await download(`${server}/api/connector/version`));
+		let body = await jsonObject(new Response(await download(`${server}/api/connector/version`)));
 		if (typeof body.version !== "string") return { reason: "it recommends none" };
 		return { version: releaseVersion(body.version) };
 	} catch (error) {
@@ -255,8 +241,8 @@ export async function update(
 
 	let release = `${base}/cli-v${version}`;
 	log(`Downloading chopin ${version} (${asset}) from ${release}`);
-	let bytes = new Uint8Array(await (await download(`${release}/${asset}`)).arrayBuffer());
-	let checksums = await (await download(`${release}/checksums.txt`)).text();
+	let bytes = await download(`${release}/${asset}`);
+	let checksums = new TextDecoder().decode(await download(`${release}/checksums.txt`));
 	let expected = checksums.split(/\r?\n/).map(line =>
 		line.match(/^([0-9a-fA-F]{64})\s+\*?(\S+)\s*$/)
 	).find(match => match?.[2] === asset)?.[1].toLowerCase();

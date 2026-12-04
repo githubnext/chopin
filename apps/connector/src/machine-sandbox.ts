@@ -1,8 +1,7 @@
 import { spawn } from "node:child_process";
-import { createWriteStream, mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { fetchTo } from "./download";
 import { builtInRecipe, imageName, type ImageRecipe, incompleteCommand } from "./images";
 import {
 	guestProgram,
@@ -156,18 +155,6 @@ function builtName(recipes: ImageRecipe[], platform: NodeJS.Platform) {
 		: `the tools ${names.slice(0, -1).join(", ")} and ${names.at(-1)} share`;
 }
 
-/** Fetches `url` into `path`, saying how much is in as it goes. */
-async function download(url: string, path: string, progress?: (bytes: number) => void) {
-	let response = await fetch(url, { redirect: "follow" });
-	if (!response.ok || !response.body) throw new Error(`${url} answered ${response.status}`);
-	let bytes = 0;
-	let counted = Readable.fromWeb(response.body as never).on("data", (chunk: Buffer) => {
-		bytes += chunk.length;
-		progress?.(bytes);
-	});
-	await pipeline(counted, createWriteStream(path, { mode: 0o600 }));
-}
-
 /**
  * Unpacks a package with `tar`, which reads `.zip` too on Windows 10 and later: Windows' own there,
  * never one a folder on the PATH has first, such as Git's GNU tar, which reads `C:` as a host.
@@ -249,7 +236,7 @@ export async function openMachineSandbox(options: {
 		artifacts = await installNvx(
 			options.directory,
 			support.package,
-			download,
+			fetchTo,
 			unpack,
 			bytes => {
 				let megabytes = Math.floor(bytes / 1024 / 1024 / 50) * 50;
@@ -358,7 +345,7 @@ export async function checkMxcPool(directory: string, output: Output, host = sys
 	}
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	let lxcExec = systemLxcExec("x64")
-		?? await ensureMxc(realpathSync(directory), "x64", download, unpack, {
+		?? await ensureMxc(realpathSync(directory), "x64", fetchTo, unpack, {
 			program: "lxc-exec",
 			installing: () =>
 				output.say(
@@ -405,7 +392,7 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 	// The image's own, root's, where it installed one; else chopin's, in its state directory.
 	let lxcExec = systemLxcExec(arch) ?? (options.prepared
 		? installedMxc(directory, arch, "lxc-exec")
-		: await ensureMxc(directory, arch, download, unpack, {
+		: await ensureMxc(directory, arch, fetchTo, unpack, {
 			program: "lxc-exec",
 			installing: () =>
 				output.say(
@@ -419,7 +406,7 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 	if (!support.supported) throw unsupported(support.reason, support.fix);
 	let tools = await mxcTools(recipes.values(), {
 		base: directory,
-		download,
+		download: fetchTo,
 		...options.prepared ? { prepared: true } : {},
 		building: recipe =>
 			output.say(
@@ -474,7 +461,7 @@ async function openWindowsSandbox(
 	// A prepared image's MXC is the one `--prepare` installed, the pinned one, or nothing starts.
 	let wxcExec = options.prepared
 		? installedWxcExec(options.directory, arch)
-		: await ensureMxc(options.directory, arch, download, unpack, {
+		: await ensureMxc(options.directory, arch, fetchTo, unpack, {
 			installing: () =>
 				output.say(
 					output.style.dim(
@@ -507,7 +494,7 @@ async function openWindowsSandbox(
 		wxcExec,
 		mxc: { version: MXC_RELEASE.version, sha256: MXC_RELEASE.wxcExec[arch] },
 		...options.prepared ? { prepared: true } : {},
-		download,
+		download: fetchTo,
 		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes, "win32")}`)),
 		waiting: recipes =>
 			output.say(
