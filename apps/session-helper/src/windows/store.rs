@@ -16,8 +16,8 @@ use windows::Win32::System::Registry::{
 
 use super::STATE_KEY;
 use crate::helper::{Group, Record, Store};
-use crate::jobs::{is_job_name, Job, Share};
-use crate::request::agent_name;
+use crate::jobs::{is_job_name, Job, Pool, Share};
+use crate::request::{agent_name, chopin_app_id};
 
 struct OwnedKey(HKEY);
 impl Drop for OwnedKey {
@@ -253,6 +253,10 @@ impl RegistryStore {
 		format!("{}\\Records", self.base)
 	}
 
+	fn pools_key(&self) -> String {
+		format!("{}\\Pools", self.base)
+	}
+
 	fn groups_key(&self) -> String {
 		format!("{}\\Groups", self.base)
 	}
@@ -377,6 +381,32 @@ impl Store for RegistryStore {
 		if name.starts_with("chopin-") {
 			delete_key(self.root, &format!("{}\\{name}", self.groups_key()));
 		}
+	}
+
+	fn pools(&self) -> Vec<(String, Pool)> {
+		subkeys(self.root, &self.pools_key())
+			.into_iter()
+			.filter(|app| chopin_app_id(app))
+			.filter_map(|app| {
+				let key = format!("{}\\{app}", self.pools_key());
+				let number = |value: &str| {
+					read_registry_text(self.root, &key, value).ok().flatten().and_then(|v| v.parse::<u32>().ok())
+				};
+				let pool = Pool { memory_mib: number("MemoryMib")?, cpus: number("Cpus") };
+				Some((app, pool))
+			})
+			.collect()
+	}
+
+	fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String> {
+		let key = format!("{}\\{app_id}", self.pools_key());
+		// Written whole: a pool's processors left out are the machine's, not those of one told before.
+		delete_key(self.root, &key);
+		let mut values = vec![("MemoryMib", pool.memory_mib.to_string())];
+		if let Some(cpus) = pool.cpus {
+			values.push(("Cpus", cpus.to_string()));
+		}
+		create_and_write(self.root, &key, &values)
 	}
 }
 
