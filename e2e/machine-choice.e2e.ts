@@ -1,4 +1,4 @@
-import { MICROVMS } from "../apps/server/src/testing/microvms";
+import { OWN_MICROVMS } from "../apps/server/src/testing/microvms";
 import { mkdir } from "node:fs/promises";
 import {
 	CONNECTOR_PLATFORM_HEADER,
@@ -70,7 +70,7 @@ async function connected(page: Page, label: string, headers: Record<string, stri
 			headers: {
 				"content-type": "application/json",
 				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
-				...MICROVMS,
+				...OWN_MICROVMS,
 				[CONNECTOR_VERSION_HEADER]: RELEASE,
 				...extra,
 			},
@@ -139,15 +139,23 @@ function machineButton(page: Page) {
 	return page.getByRole("button", { name: /^Runs on/ });
 }
 
-/** Open the machine button's menu. */
+/** Open the machine button's menu: where the document's work runs, read-only. */
 async function runOn(page: Page) {
 	await machineButton(page).click();
 	let menu = page.getByRole("menu", { name: "Runs on", exact: true });
-	await expect(menu.getByRole("menuitemradio").first()).toBeVisible();
+	await expect(menu.getByRole("group", { name: "Where it runs", exact: true })).toBeVisible();
 	return menu;
 }
 
-/** On a phone: the top bar's machine button opens a sheet of machines. */
+/** What the menu says while Chopin runs no Planner on machines: the line places everything. */
+const ANY_MACHINE = "Chopin runs replies, builds and runs on any machine that can take them.";
+
+/** The sidebar's Machines menu: the person's machines, Add machine and Manage machines. */
+function machinesMenu(page: Page) {
+	return page.getByRole("menu").filter({ hasText: "Manage machines" });
+}
+
+/** On a phone: the top bar's machine button opens the same as a sheet. */
 async function phoneRunOn(page: Page) {
 	await machineButton(page).tap();
 	let sheet = page.getByRole("dialog", { name: "Runs on", exact: true });
@@ -155,19 +163,19 @@ async function phoneRunOn(page: Page) {
 	return sheet;
 }
 
-test("the machine button left of Build plan chooses where work runs, and an offline choice stops Build plan", async ({ seed, join: enter }) => {
-	await seed("# Machine choice\n\nThe build goes to the machine chosen here.\n", { graph: GRAPH });
+test("the machine button left of Build plan says where work runs, and nobody picks a machine there", async ({ seed, join: enter }) => {
+	await seed("# Machine placement\n\nThe line places the build.\n", { graph: GRAPH });
 	let page = await enter(person(), DESKTOP);
 	let box = await connected(page, "build-box", { [CONNECTOR_SERVICE_HEADER]: "1" });
 	await connected(page, "laptop");
 	await page.reload();
-	// Chat has no picker.
+	// Chat has no machine control.
 	await expect(composer(page).getByRole("button", { name: /^Runs on/ })).toHaveCount(0);
 	let button = machineButton(page);
 	let menu = page.getByRole("menu", { name: "Runs on", exact: true });
 
-	// With no choice the icon shows the machine Automatic uses, an icon only, just left of Build.
-	await expect(button).toHaveAccessibleName(/^Runs on (build-box|laptop)$/);
+	// An icon only, just left of Build plan, naming no machine while none runs a Planner here.
+	await expect(button).toHaveAccessibleName("Runs on: no machine");
 	await expect(button).toHaveText("");
 	let build = page.getByRole("button", { name: "Build plan", exact: true });
 	let at = (await button.boundingBox())!;
@@ -177,195 +185,78 @@ test("the machine button left of Build plan chooses where work runs, and an offl
 	expect(Math.abs(at.y + at.height / 2 - (next.y + next.height / 2))).toBeLessThan(2);
 	await shoot(page, "desktop-machine-button");
 
-	// Its menu groups Local and Cloud machines, with no Automatic row or star, and checks the
-	// machine Automatic uses.
+	// Its menu says where work runs, in words, with Add machine and no machine to pick.
 	await button.click();
-	await expect(menu.getByRole("group", { name: "Local" }).getByRole("menuitemradio"))
-		.toHaveText(/laptop\s*Connected/);
-	await expect(menu.getByRole("group", { name: "Cloud" }).getByRole("menuitemradio"))
-		.toHaveText(/build-box\s*Connected/);
-	await expect(menu.getByRole("menuitemradio")).toHaveCount(2);
-	await expect(menu.getByRole("menuitemradio", { name: /Default machine/ })).toHaveCount(0);
+	await expect(menu.getByRole("group", { name: "Where it runs", exact: true })).toHaveText(
+		ANY_MACHINE,
+	);
+	await expect(menu.getByRole("menuitemradio")).toHaveCount(0);
 	await expect(menu.locator("[data-star]")).toHaveCount(0);
-	await expect(menu.getByRole("menuitemradio", { checked: true })).toHaveCount(1);
-	await expect(menu.getByRole("menuitemradio", { checked: true })).toBeFocused();
-	await expect(menu.getByRole("menuitem", { name: "Add machine", exact: true })).toBeVisible();
+	let add = menu.getByRole("menuitem", { name: "Add machine", exact: true });
+	await expect(add).toBeFocused();
 	// The hairline edge every menu surface draws, as an outline.
 	expect(await menu.evaluate(element => getComputedStyle(element).outlineStyle)).toBe("solid");
 	await shoot(page, "desktop-machine");
 	await page.keyboard.press("End");
-	await expect(menu.getByRole("menuitem", { name: "Add machine", exact: true })).toBeFocused();
+	await expect(add).toBeFocused();
 	await page.keyboard.press("Escape");
 	await expect(menu).toBeHidden();
 	await expect(button).toBeFocused();
 
-	// Choosing a machine closes the menu and is remembered across a reload.
-	await (await runOn(page)).getByRole("menuitemradio", { name: /^build-box/ }).click();
-	await expect(menu).toBeHidden();
-	await expect(button).toHaveAccessibleName("Runs on build-box");
-	await page.reload();
-	await expect(button).toHaveAccessibleName("Runs on build-box");
-	await expect((await runOn(page)).getByRole("menuitemradio", { checked: true }))
-		.toHaveText(/build-box/);
-	await page.keyboard.press("Escape");
-
-	// An offline choice stops Build plan rather than using the laptop: dimmed, still focusable,
-	// with the reason only in its accessible description.
+	// A machine going offline stops nothing: Build plan never waits on one machine.
 	await box.disconnect();
 	await page.reload();
-	let plan = page.locator(".build-plan");
-	let offlineLook = async (enabled: boolean) => {
-		if (enabled) {
-			await expect(plan).not.toHaveClass(/\bmachine-offline\b/);
-			await expect(build).not.toHaveAttribute("aria-disabled", "true");
-		} else {
-			await expect(plan).toHaveClass(/\bmachine-offline\b/);
-			await expect(build).toHaveAttribute("aria-disabled", "true");
-		}
-	};
-	await offlineLook(false);
-	await expect(button).toHaveClass(/\bmachine-offline\b/);
-	await expect(build).toHaveAccessibleDescription("build-box is offline");
-	await expect(build).not.toHaveAttribute("disabled");
-	await expect(build).not.toHaveAttribute("data-tooltip");
-	await expect(plan).toHaveText("Build plan");
-	await build.focus();
-	await expect(build).toBeFocused();
-	// Pressing it starts nothing and says nothing.
-	let posted: string[] = [];
-	let record = (request: import("@playwright/test").Request) => {
-		let path = new URL(request.url()).pathname;
-		if (request.method() === "POST" && /implementation|build/.test(path)) posted.push(path);
-	};
-	page.on("request", record);
-	await plan.click({ force: true });
-	await page.keyboard.press("Enter");
-	await page.waitForTimeout(500);
-	page.off("request", record);
-	expect(posted).toEqual([]);
-	await expect(plan).toHaveText("Build plan");
-	await expect(page.getByRole("alert").filter({ hasText: /offline/i })).toHaveCount(0);
-	await crop(page, [button, plan], "desktop-build-offline");
-	// The list shows the chosen machine offline and not choosable.
-	await runOn(page);
-	let offline = menu.getByRole("menuitemradio", { name: /^build-box/ });
-	await expect(offline).toHaveAttribute("aria-disabled", "true");
-	await expect(offline).toHaveAttribute("aria-checked", "true");
-	await expect(offline).toContainText("Offline");
-	await shoot(page, "desktop-machine-offline");
-	await page.keyboard.press("Escape");
-
-	// The machine reconnecting enables Build plan again, as choosing another connected one does.
-	await box.reconnect();
-	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-	await offlineLook(true);
-	await box.disconnect();
-	await page.reload();
-	await offlineLook(false);
-	await (await runOn(page)).getByRole("menuitemradio", { name: /^laptop/ }).click();
-	await offlineLook(true);
-	await expect(button).toHaveAccessibleName("Runs on laptop");
+	await expect(build).not.toHaveAttribute("aria-disabled", "true");
+	await expect(page.locator(".build-plan")).not.toHaveClass(/\bmachine-offline\b/);
+	await expect(button).not.toHaveClass(/\bmachine-offline\b/);
+	await crop(page, [button, page.locator(".build-plan")], "desktop-build-ready");
 });
 
-test("on a phone, the top bar's machine button opens a sheet of machines", async ({ join: enter }) => {
+test("on a phone, the top bar's machine button opens the same as a sheet", async ({ join: enter }) => {
 	let page = await enter(person(), PHONE);
-	let box = await connected(page, "build-box", { [CONNECTOR_SERVICE_HEADER]: "1" });
+	await connected(page, "build-box", { [CONNECTOR_SERVICE_HEADER]: "1" });
 	await page.reload();
 	await page.getByRole("navigation", { name: "Workspace view" })
 		.getByRole("button", { name: "Chat", exact: true }).tap();
 	let sheet = await phoneRunOn(page);
-	let row = sheet.getByRole("menuitemradio", { name: /^build-box/ });
-	await expect(sheet.getByRole("menuitemradio", { name: /Default machine/ })).toHaveCount(0);
-	// The machine Automatic uses is the checked one.
-	await expect(row).toHaveAttribute("aria-checked", "true");
-	await expect(row).toContainText("Connected");
-	expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+	await expect(sheet.getByRole("group", { name: "Where it runs", exact: true })).toHaveText(
+		ANY_MACHINE,
+	);
+	await expect(sheet.getByRole("menuitemradio")).toHaveCount(0);
+	let add = sheet.getByRole("menuitem", { name: "Add machine", exact: true });
+	await expect(add).toBeVisible();
+	expect((await add.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 	await shoot(page, "phone-sheet");
-	await row.tap();
+	await add.tap();
 	await expect(sheet).toBeHidden();
-	await expect(machineButton(page)).toHaveAccessibleName("Runs on build-box");
-
-	// Offline, its row is still checked but can't be chosen.
-	await box.disconnect();
-	await page.reload();
-	await page.getByRole("navigation", { name: "Workspace view" })
-		.getByRole("button", { name: "Chat", exact: true }).tap();
-	sheet = await phoneRunOn(page);
-	row = sheet.getByRole("menuitemradio", { name: /^build-box/ });
-	await expect(row).toHaveAttribute("aria-checked", "true");
-	await expect(row).toHaveAttribute("aria-disabled", "true");
-	await expect(row).toContainText("Offline");
-	await shoot(page, "phone-sheet-offline");
+	await expect(page.getByRole("dialog", { name: "Add a local machine" })).toBeVisible();
 });
 
 /** Sixty characters: a machine named as people name their computers, at length. */
 const LONG_NAME = "alex-lavaee-workstation-in-the-basement-closet-under-stairs2";
 
-test("a phone's Machine sheet keeps a long machine name inside its rows", async ({ join: enter }) => {
-	expect(LONG_NAME).toHaveLength(60);
-	let page = await enter(person(), PHONE);
-	await connected(page, LONG_NAME, { [CONNECTOR_SERVICE_HEADER]: "1" });
-	await page.reload();
-	await page.getByRole("navigation", { name: "Workspace view" })
-		.getByRole("button", { name: "Chat", exact: true }).tap();
-	let sheet = await phoneRunOn(page);
-	let row = sheet.getByRole("menuitemradio", { name: new RegExp(`^${LONG_NAME}`) });
-	// The full name stays in the row's accessible name, however it is cut on screen.
-	await expect(row).toBeVisible();
-	// After the sheet's rise, every row and its detail inside the window, and the sheet never
-	// scrolls sideways.
-	await page.waitForTimeout(800);
-	let measured = await sheet.evaluate(item => {
-		let group = item.querySelector(".machine-sheet-group")!;
-		return {
-			scroll: group.scrollWidth,
-			client: group.clientWidth,
-			rights: [...group.querySelectorAll("[role=menuitemradio], .app-menu-item-meta")]
-				.map(target => target.getBoundingClientRect().right),
-		};
-	});
-	expect(measured.scroll).toBeLessThanOrEqual(measured.client);
-	// The one machine's row and its state.
-	expect(measured.rights.length).toBeGreaterThanOrEqual(2);
-	for (let right of measured.rights) expect(right).toBeLessThanOrEqual(390);
-	await shoot(page, "phone-sheet-long-name");
-	await row.tap();
-	await expect(sheet).toBeHidden();
-	await expect(machineButton(page)).toHaveAccessibleName(`Runs on ${LONG_NAME}`);
-	await expect(machineButton(page)).toBeInViewport();
-});
-
-test("a chosen machine going offline and coming back shows within seconds, without a reload", async ({ seed, join: enter }) => {
-	await seed("# Live machines\n\nThe build goes to the machine chosen here.\n", { graph: GRAPH });
+test("a machine going offline and coming back shows within seconds, without a reload", async ({ seed, join: enter }) => {
+	await seed("# Live machines\n\nThe line places the build.\n", { graph: GRAPH });
 	let page = await enter(person(), DESKTOP);
 	let box = await connected(page, "build-box");
 	let laptop = await connected(page, "laptop");
 	await page.reload();
-	let build = page.getByRole("button", { name: "Build plan", exact: true });
-	let plan = page.locator(".build-plan");
 	let entry = page.getByRole("complementary", { name: "Projects" })
 		.getByRole("button", { name: /^Machines/ });
-	await (await runOn(page)).getByRole("menuitemradio", { name: /^build-box/ }).click();
-	await expect(build).not.toHaveAttribute("aria-disabled", "true");
 	await expect(entry).toHaveAccessibleName("Machines, 2 connected");
 	await expect(entry).toContainText("2/2");
 	await shoot(page, "live-before-full");
 
 	// The machine stops. Nothing reloads the page or refocuses its window, and within five seconds
-	// Build plan greys and the sidebar counts one connected.
+	// the sidebar counts one connected.
 	let live = { timeout: 5_000 };
 	await box.disconnect();
-	await expect(build).toHaveAttribute("aria-disabled", "true", live);
-	await expect(build).toHaveAccessibleDescription("build-box is offline");
-	await expect(plan).toHaveClass(/\bmachine-offline\b/);
 	await expect(entry).toHaveAccessibleName("Machines, 1 of 2 connected", live);
 	await expect(entry).toContainText("1/2");
 	await shoot(page, "live-offline-full");
 
-	// It comes back, and so does Build plan.
+	// It comes back.
 	await box.reconnect();
-	await expect(build).not.toHaveAttribute("aria-disabled", "true", live);
-	await expect(plan).not.toHaveClass(/\bmachine-offline\b/);
 	await expect(entry).toHaveAccessibleName("Machines, 2 connected", live);
 
 	// On the Machines page, the sidebar's count follows the table.
@@ -398,7 +289,7 @@ async function machines(page: Page, count: number) {
 				headers: {
 					"content-type": "application/json",
 					[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
-					...MICROVMS,
+					...OWN_MICROVMS,
 					[CONNECTOR_VERSION_HEADER]: RELEASE,
 					...extra,
 				},
@@ -434,7 +325,7 @@ async function machines(page: Page, count: number) {
  */
 async function reachable(page: Page, panel: Locator, labels: string[]) {
 	// A visible phone drawer may still be rising; actionability waits for stable geometry.
-	await panel.getByRole("menuitemradio").first().click({ trial: true });
+	await panel.getByRole("menuitem").first().click({ trial: true });
 	let viewport = page.viewportSize()!;
 	let box = (await panel.boundingBox())!;
 	expect(box.x).toBeGreaterThanOrEqual(0);
@@ -442,7 +333,7 @@ async function reachable(page: Page, panel: Locator, labels: string[]) {
 	expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 0.5);
 	expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 0.5);
 	for (let label of labels) {
-		let row = panel.getByRole("menuitemradio", { name: new RegExp(`^${label}`) });
+		let row = panel.getByRole("menuitem", { name: new RegExp(`^${label}`) });
 		await row.scrollIntoViewIfNeeded();
 		await row.click({ trial: true });
 		expect(await shownIn(row, panel), label).toBe(true);
@@ -462,28 +353,9 @@ async function shownIn(item: Locator, panel: Locator) {
 	}, await panel.elementHandle());
 }
 
-test("twelve machines in a short window: the machine menu fits, scrolls and reaches every row", async ({ seed, join: enter }) => {
-	await seed("# Machine choice\n\nThe build goes to the machine chosen here.\n", { graph: GRAPH });
-	let page = await enter(person(), { viewport: { width: 1280, height: 600 } });
-	let labels = await machines(page, 12);
-	await page.reload();
-	let titleMenu = await runOn(page);
-	await reachable(page, titleMenu, labels);
-	let box = (await titleMenu.boundingBox())!;
-	expect(box.y + box.height).toBeLessThanOrEqual(600.5);
-	await page.keyboard.press("End");
-	await expect(titleMenu.getByRole("menuitem", { name: "Add machine", exact: true })).toBeFocused();
-	await page.keyboard.press("ArrowUp");
-	let titleLast = titleMenu.getByRole("menuitemradio").last();
-	await expect(titleLast).toBeFocused();
-	await expect.poll(() => shownIn(titleLast, titleMenu)).toBe(true);
-	await shoot(page, "short-window-title-menu");
-	await page.keyboard.press("Escape");
-});
-
 for (let height of [1080, 969]) {
 	test(
-		`machine menus fit after creating projects without reloading at 1920x${height}`,
+		`the sidebar's machine menu fits after creating projects without reloading at 1920x${height}`,
 		async ({ page, baseURL }, testInfo) => {
 			await page.setViewportSize({ width: 1920, height });
 			await authenticate(page, `document-creator-${crypto.randomUUID()}`, baseURL!);
@@ -516,22 +388,20 @@ for (let height of [1080, 969]) {
 				await title.fill(`Menu check ${repository}`);
 				await title.press("Enter");
 				await ready(page);
-				let menu = await runOn(page);
-				await reachable(page, menu, labels);
+				let entry = sidebar.getByRole("button", { name: /^Machines/ });
+				await entry.click();
+				let menu = machinesMenu(page);
+				await menu.getByRole("menuitem").first().click({ trial: true });
+				await settledMenu(menu);
 				await testInfo.attach(`creation ${repository}`, {
 					body: await page.screenshot(),
 					contentType: "image/png",
 				});
-				await page.keyboard.press("Escape");
-				let entry = sidebar.getByRole("button", { name: /^Machines/ });
-				await entry.click();
-				let defaults = page.getByRole("menu").filter({ hasText: "Default" });
-				await defaults.getByRole("menuitemradio").first().click({ trial: true });
-				await settledMenu(defaults);
-				expect((await defaults.boundingBox())!.y + (await defaults.boundingBox())!.height)
+				expect((await menu.boundingBox())!.y + (await menu.boundingBox())!.height)
 					.toBeLessThanOrEqual((await entry.boundingBox())!.y);
-				for (let row of await defaults.locator('[role^="menuitem"]').all()) {
-					expect(await shownIn(row, defaults)).toBe(true);
+				await reachable(page, menu, labels);
+				for (let row of await menu.locator('[role^="menuitem"]').all()) {
+					expect(await shownIn(row, menu)).toBe(true);
 					await row.click({ trial: true });
 				}
 				await page.keyboard.press("Escape");
@@ -542,7 +412,7 @@ for (let height of [1080, 969]) {
 
 for (let height of [800, 600, "phone"] as const) {
 	test(
-		`populated workspace machine menus fit and reach every row at ${height}`,
+		`the document's machine menu fits beside a populated workspace at ${height}`,
 		async ({ seed, join: enter }, testInfo) => {
 			await seed(
 				"# Machine choice\n\n" + "A populated document with its sidebar projects.\n\n".repeat(30),
@@ -578,7 +448,7 @@ for (let height of [800, 600, "phone"] as const) {
 				});
 				expect(added.ok(), await added.text()).toBe(true);
 			}
-			let labels = await machines(page, 3);
+			await machines(page, 3);
 			await page.reload();
 			if (height === "phone") {
 				await page.getByRole("navigation", { name: "Workspace view" })
@@ -598,50 +468,20 @@ for (let height of [800, 600, "phone"] as const) {
 				body: await page.screenshot(),
 				contentType: "image/png",
 			});
-			if (height === "phone") {
-				for (let label of labels) {
-					await expect(menu.getByRole("menuitemradio", { name: new RegExp(`^${label}`) }))
-						.toBeVisible();
-				}
-				return;
-			}
-			await reachable(page, menu, labels);
+			// Whole inside the window, every row of it reached.
+			let add = menu.getByRole("menuitem", { name: "Add machine", exact: true });
+			await add.click({ trial: true });
+			let viewport = page.viewportSize()!;
+			let box = (await menu.boundingBox())!;
+			expect(box.y).toBeGreaterThanOrEqual(0);
+			expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 0.5);
+			expect(await shownIn(add, menu)).toBe(true);
+			if (height === "phone") return;
 			await page.keyboard.press("End");
-			await expect(menu.getByRole("menuitem", { name: "Add machine", exact: true })).toBeFocused();
-			await page.keyboard.press("ArrowUp");
-			await expect(menu.getByRole("menuitemradio").last()).toBeFocused();
+			await expect(add).toBeFocused();
 		},
 	);
 }
-
-test("twelve machines on a phone: the machine sheet scrolls to its last row", async ({ join: enter }) => {
-	let page = await enter(person(), PHONE);
-	let labels = await machines(page, 12);
-	await page.reload();
-	await page.getByRole("navigation", { name: "Workspace view" })
-		.getByRole("button", { name: "Chat", exact: true }).tap();
-	let sheet = await phoneRunOn(page);
-	await expect(sheet).toBeVisible();
-	await page.waitForTimeout(800);
-	let group = sheet.locator(".machine-sheet-group");
-	let box = (await group.boundingBox())!;
-	expect(box.y).toBeGreaterThanOrEqual(0);
-	expect(box.y + box.height).toBeLessThanOrEqual(844.5);
-	for (let label of labels) {
-		let row = sheet.getByRole("menuitemradio", { name: new RegExp(`^${label}`) });
-		await row.scrollIntoViewIfNeeded();
-		expect(await shownIn(row, group), label).toBe(true);
-	}
-	await shoot(page, "phone-sheet-twelve-scrolled");
-	let last = sheet.getByRole("menuitemradio", { name: new RegExp(`^${LONG_NAME}`) });
-	await last.scrollIntoViewIfNeeded();
-	await last.tap();
-	await expect(sheet).toBeHidden();
-	await expect(
-		(await phoneRunOn(page)).getByRole("menuitemradio", { name: new RegExp(`^${LONG_NAME}`) }),
-	)
-		.toHaveAttribute("aria-checked", "true");
-});
 
 /** Wait for actual placement and entrance motion, not an arbitrary delay. */
 async function settledMenu(menu: Locator) {
@@ -671,7 +511,7 @@ test("Manage machines closes the sidebar menu after navigation", async ({ join: 
 	await page.reload();
 	let sidebar = page.getByRole("complementary", { name: "Projects" });
 	await sidebar.getByRole("button", { name: /^Machines/ }).click();
-	let menu = page.getByRole("menu").filter({ hasText: "Default" });
+	let menu = machinesMenu(page);
 	await menu.getByRole("menuitem", { name: "Manage machines", exact: true }).click();
 	await expect(page).toHaveURL(/\/machines$/);
 	await expect(page.getByRole("heading", { name: "Machines", exact: true })).toBeVisible();
@@ -721,9 +561,11 @@ test("the sidebar machine menu gives focus back to its entry when it closes, but
 	await page.reload();
 	let entry = page.getByRole("complementary", { name: "Projects" })
 		.getByRole("button", { name: /^Machines/ });
-	let sidebar = page.getByRole("menu").filter({ hasText: "Default" });
+	let sidebar = machinesMenu(page);
 	let gone = () =>
-		expect(page.getByRole("menu", { includeHidden: true }).filter({ hasText: "Default" }))
+		expect(
+			page.getByRole("menu", { includeHidden: true }).filter({ hasText: "Manage machines" }),
+		)
 			.toHaveCount(0);
 	// Closed with nothing else taking focus meanwhile, it is the entry's again.
 	await entry.click();
@@ -741,7 +583,7 @@ test("the sidebar machine menu gives focus back to its entry when it closes, but
 	await settledMenu(sidebar);
 	await page.keyboard.press("Escape");
 	let runs = await runOn(page);
-	let current = runs.getByRole("menuitemradio", { checked: true });
+	let current = runs.getByRole("menuitem", { name: "Add machine", exact: true });
 	await expect(current).toBeFocused();
 	await gone();
 	await expect(machineButton(page)).toHaveAttribute("aria-expanded", "true");
@@ -764,7 +606,7 @@ for (let activation of ["Enter", "Space", "touch"] as const) {
 				await entry.focus();
 				await page.keyboard.press("ArrowDown");
 			}
-			let menu = page.getByRole("menu").filter({ hasText: "Default" });
+			let menu = machinesMenu(page);
 			await expect(menu).toBeVisible();
 			await settledMenu(menu);
 			return menu;
@@ -776,10 +618,12 @@ for (let activation of ["Enter", "Space", "touch"] as const) {
 				await page.keyboard.press(activation);
 			}
 		};
-		for (let name of [/^Any connected/, /^devbox/]) {
-			await activate((await open()).getByRole("menuitemradio", { name }));
-			await expect(page.getByRole("menu", { includeHidden: true })).toHaveCount(0);
-		}
+		// A machine's row leads to the Machines page, as nobody picks one here.
+		await activate((await open()).getByRole("menuitem", { name: /^devbox/ }));
+		await expect(page).toHaveURL(/\/machines$/);
+		await expect(page.getByRole("menu", { includeHidden: true })).toHaveCount(0);
+		await page.goBack();
+		await ready(page);
 		await activate((await open()).getByRole("menuitem", { name: "Add machine", exact: true }));
 		await expect(page.getByRole("dialog", { name: "Add a local machine" })).toBeVisible();
 		await expect(page.getByRole("menu", { includeHidden: true })).toHaveCount(0);
@@ -850,7 +694,7 @@ for (
 	]
 ) {
 	for (let projects of [1, 3]) {
-		test(`populated sidebar Default machine fits ${viewport.width}x${viewport.height} with ${projects} projects`, async ({ seed, join: enter }) => {
+		test(`populated sidebar Machines menu fits ${viewport.width}x${viewport.height} with ${projects} projects`, async ({ seed, join: enter }) => {
 			let title = `Sidebar ${viewport.width}x${viewport.height} ${projects}`;
 			await seed(`# ${title}\n\nA document open beside Chat.\n`, {
 				graph: GRAPH,
@@ -892,8 +736,7 @@ for (
 				await expect(link).toBeInViewport({ ratio: 1 });
 				await link.tap();
 				await expect(page).toHaveURL(/\/machines$/);
-				await expect(page.getByRole("button", { name: "Favorite devbox", exact: true }))
-					.toBeVisible();
+				await expect(page.getByText("devbox", { exact: true }).first()).toBeVisible();
 				return;
 			}
 			let sidebar = page.getByRole("complementary", { name: "Projects" });
@@ -901,8 +744,8 @@ for (
 			let entry = sidebar.getByRole("button", { name: /^Machines/ });
 			await expect(entry).toBeInViewport({ ratio: 1 });
 			await entry.click();
-			let menu = page.getByRole("menu").filter({ hasText: "Default" });
-			await menu.getByRole("menuitemradio").first().click({ trial: true });
+			let menu = machinesMenu(page);
+			await menu.getByRole("menuitem").first().click({ trial: true });
 			await settledMenu(menu);
 			if (SHOTS) {
 				await mkdir(SHOTS, { recursive: true });
@@ -940,8 +783,8 @@ test("the populated sidebar menu scrolls and refits while the viewport shrinks",
 	let sidebar = page.getByRole("complementary", { name: "Projects" });
 	let entry = sidebar.getByRole("button", { name: /^Machines/ });
 	await entry.click();
-	let menu = page.getByRole("menu").filter({ hasText: "Default" });
-	await menu.getByRole("menuitemradio").first().click({ trial: true });
+	let menu = machinesMenu(page);
+	await menu.getByRole("menuitem").first().click({ trial: true });
 	await page.keyboard.press("End");
 	let last = menu.getByRole("menuitem", { name: "Manage machines", exact: true });
 	await expect(last).toBeFocused();
@@ -950,7 +793,7 @@ test("the populated sidebar menu scrolls and refits while the viewport shrinks",
 	await settledMenu(menu);
 	if (SHOTS) {
 		await mkdir(SHOTS, { recursive: true });
-		await page.screenshot({ path: `${SHOTS}/sidebar-default-machine-resize.png` });
+		await page.screenshot({ path: `${SHOTS}/sidebar-machines-resize.png` });
 	}
 	expect(await shownIn(last, menu)).toBe(true);
 	let panel = (await menu.boundingBox())!;
@@ -966,14 +809,13 @@ test("the populated sidebar menu scrolls and refits while the viewport shrinks",
 });
 
 for (let width of [1280, 600, 390]) {
-	test(`the sidebar's default machine control is never clipped at ${width}px`, async ({ join: enter }) => {
+	test(`the sidebar's Machines control and its menu are never clipped at ${width}px`, async ({ join: enter }) => {
 		let phone = width === 390;
 		let page = await enter(
 			person(),
 			phone ? PHONE : { viewport: { width, height: 800 } },
 		);
 		await connected(page, "studio");
-		// The newest, so Any connected uses it and says so.
 		await connected(page, LONG_NAME, { [CONNECTOR_SERVICE_HEADER]: "1" });
 		await page.reload();
 		// Narrower than a desktop, the sidebar or a phone's documents sheet opens first.
@@ -994,25 +836,20 @@ for (let width of [1280, 600, 390]) {
 			let link = page.getByRole("link", { name: /^Machines/ });
 			await expect(link).toBeVisible();
 			expect(await whole(link)).toBe(true);
-			await shoot(page, `sidebar-default-machine-${width}`);
+			await shoot(page, `sidebar-machines-${width}`);
 			return;
 		}
 		let entry = page.getByRole("button", { name: /^Machines/ });
 		expect(await whole(entry)).toBe(true);
 		await entry.click();
-		let menu = page.getByRole("menu");
-		await expect(menu.getByText("Default", { exact: true })).toBeVisible();
-		let any = menu.getByRole("menuitemradio", { name: /^Any connected/ });
-		await expect(any).toContainText(`Uses ${LONG_NAME}`);
-		let long = menu.getByRole("menuitemradio", { name: new RegExp(`^${LONG_NAME}`) });
-		// Every row whole inside the menu, the menu inside the window; a long name or detail ends
-		// in an ellipsis, its whole text in its title and the row's accessible name.
-		for (let row of await menu.getByRole("menuitemradio").all()) {
+		let menu = machinesMenu(page);
+		let long = menu.getByRole("menuitem", { name: new RegExp(`^${LONG_NAME}`) });
+		// Every row whole inside the menu, the menu inside the window; a long name ends in an
+		// ellipsis, its whole text in its title and the row's accessible name.
+		for (let row of await menu.getByRole("menuitem").all()) {
 			expect(await whole(row)).toBe(true);
 		}
 		expect(await whole(menu)).toBe(true);
-		await expect(any.getByText("Any connected", { exact: true })).toBeVisible();
-		await expect(any.locator(".app-menu-item-meta")).toHaveAttribute("title", `Uses ${LONG_NAME}`);
 		await expect(long.getByTitle(LONG_NAME, { exact: true })).toBeVisible();
 		await expect(long.locator(".app-menu-item-meta")).toHaveText("Connected");
 		expect(
@@ -1020,12 +857,7 @@ for (let width of [1280, 600, 390]) {
 				item.scrollWidth <= item.clientWidth
 			),
 		).toBe(true);
-		await shoot(page, `sidebar-default-machine-${width}`);
-		// Chosen as the default, it is the entry's, and the menu still fits.
-		await long.click();
-		await entry.click();
-		await expect(long).toHaveAttribute("aria-checked", "true");
-		expect(await whole(menu)).toBe(true);
+		await shoot(page, `sidebar-machines-${width}`);
 		await page.keyboard.press("Escape");
 	});
 }
