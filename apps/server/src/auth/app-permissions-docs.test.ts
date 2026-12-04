@@ -7,8 +7,8 @@ const GUIDES = ["README.md", "docs/authentication.md", "docs/self-hosting.md"];
 
 /**
  * The GitHub App's repository permissions, as every guide that sets the App up lists them. Contents
- * and Pull requests are writable because machines push and open draft pull requests as their
- * owner; `machineGitHubToken` checks for both.
+ * and Pull requests are writable because launches push and open draft pull requests with the App's
+ * installation tokens; `launchGitHubToken` checks for both.
  */
 const PERMISSIONS = [
 	"Contents:        Read and write",
