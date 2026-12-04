@@ -47,7 +47,7 @@ function glyphs(element: ReactElement, row: string): Glyph[] {
 	let result: Glyph[] = [];
 	let rows = html.split(row).slice(1);
 	rows.forEach((markup, index) => {
-		for (let [, attributes, inner] of markup.matchAll(/<svg([^>]*)>([\s\S]*?)<\/svg>/g)) {
+		for (let [, attributes, inner] of markup.matchAll(/<(?:svg)([^>]*)>([\s\S]*?)<\/svg>/g)) {
 			result.push({
 				row: index,
 				check: inner!.includes(checkGlyph),
