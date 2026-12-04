@@ -861,6 +861,81 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("leases a pool machine once, as its runner key's one live runner, until it is spent; spent is final", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let poolMachine = () => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+					});
+					delete input.credentials;
+					return input;
+				};
+				let first = poolMachine();
+				let second = poolMachine();
+				let third = poolMachine();
+				let own = machine(userId);
+				for (let input of [first, second, third, own]) await storage.machines.create(input);
+				let key = `document:${id("runner")}`;
+				let runner = { key, document: id("runner-document"), userId };
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				let lease = await testLease(storage);
+				// A person's own machine is no runner.
+				expect(await storage.machines.lease(lease, own.id, runner, at)).toBe(false);
+				expect(await storage.machines.lease(lease, first.id, runner, at)).toBe(true);
+				expect((await storage.machines.get(first.id))?.lease).toEqual({ ...runner, at });
+				expect((await storage.machines.pool()).find(value => value.id === first.id)?.lease)
+					.toEqual({ ...runner, at });
+				// Set once: not again, for any key.
+				expect(
+					await storage.machines.lease(lease, first.id, { ...runner, key: `${key}:other` }, at),
+				).toBe(false);
+				// One live runner per key.
+				expect(await storage.machines.lease(lease, second.id, runner, at)).toBe(false);
+				expect((await storage.machines.get(second.id))?.lease).toBeUndefined();
+				// Spent once, final; then the key may have a new runner.
+				let spent = new Date("2026-01-05T04:00:00.000Z");
+				expect(await storage.machines.spend(first.id, spent)).toBe(true);
+				expect(await storage.machines.spend(first.id, spent)).toBe(false);
+				expect((await storage.machines.get(first.id))?.spentAt).toEqual(spent);
+				expect(await storage.machines.lease(lease, second.id, runner, spent)).toBe(true);
+				// A spent machine is leased to nothing again, even unleased.
+				expect(await storage.machines.spend(third.id, spent)).toBe(true);
+				expect(await storage.machines.lease(lease, third.id, { ...runner, key: `${key}:3` }, spent))
+					.toBe(false);
+				// An operator's revocation spends a leased runner, so its key may lease again.
+				expect(await storage.machines.revokePool(await testLease(storage), second.id, spent))
+					.toBe(true);
+				expect((await storage.machines.get(second.id))?.spentAt).toEqual(spent);
+				let fourth = poolMachine();
+				await storage.machines.create(fourth);
+				expect(await storage.machines.lease(lease, fourth.id, runner, spent)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the pool's size for each OS, 8 cores until an operator sets another", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let operator = await owner(storage);
+				expect(await storage.pool.sizes()).toEqual({ linux: { cores: 8 }, windows: { cores: 8 } });
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				await storage.pool.setSize("windows", 16, operator, at);
+				expect(await storage.pool.sizes()).toEqual({
+					linux: { cores: 8 },
+					windows: { cores: 16, updatedAt: at, updatedBy: operator },
+				});
+				await storage.pool.setSize("linux", 2, operator, at);
+				expect((await storage.pool.sizes()).linux.cores).toBe(2);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps the capabilities a machine reports, and what a document needs", async () => {
 			let storage = await openedStorage(factory);
 			try {

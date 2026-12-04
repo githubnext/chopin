@@ -335,7 +335,16 @@ export type StoredMachine = {
 	 * attestation; a VM pairs so once, so no other machine, even a revoked one, has it.
 	 */
 	resourceId?: string;
+	/**
+	 * The runner a pool machine is leased as, set once (`MachineStore.lease`): its key
+	 * (`runnerKey`), its document, and who asked for the work that leased it, and when.
+	 */
+	lease?: MachineLease;
+	/** When this pool machine was spent: it admits nothing again, ever. */
+	spentAt?: Date;
 };
+/** What a pool machine is leased as: one document's runner. */
+export type MachineLease = { key: string; document: string; userId: string; at: Date };
 export type CreateMachine = Omit<
 	StoredMachine,
 	| "reauthorizeAt"
@@ -347,7 +356,13 @@ export type CreateMachine = Omit<
 	| "drainingAt"
 	| "tokenIssuedAt"
 	| "pendingToken"
+	| "lease"
+	| "spentAt"
 >;
+/** The size every new pool VM of an OS is made at: its cores, at 4 GB per core. */
+export type PoolSize = { cores: number; updatedAt?: Date; updatedBy?: string };
+/** The OSes the pool runs, each with a size of its own. */
+export type PoolOs = "linux" | "windows";
 /**
  * A one-time key an operator minted to pair one pool machine under `label`, kept only as its
  * SHA-256 digest: spent by the pairing it lets through, and dead once expired or replaced.

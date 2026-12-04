@@ -1,6 +1,14 @@
 import { conflict, missing } from "../errors";
 
-import type { Lease, PoolCaps, PoolPairingKey, PoolScalerToken, PoolStatusToken } from "../model";
+import type {
+	Lease,
+	PoolCaps,
+	PoolOs,
+	PoolPairingKey,
+	PoolScalerToken,
+	PoolSize,
+	PoolStatusToken,
+} from "../model";
 import type { PoolStore } from "../port";
 
 function hex(value: Uint8Array): string {
@@ -13,6 +21,7 @@ export class MemoryPoolStore implements PoolStore {
 	#tokens = new Map<string, PoolStatusToken>();
 	#scalerTokens = new Map<string, PoolScalerToken>();
 	#caps = new Map<string, PoolCaps>();
+	#sizes: Record<PoolOs, PoolSize> = { linux: { cores: 8 }, windows: { cores: 8 } };
 	constructor(
 		private userExists: (id: string) => boolean,
 		private machineExists: (id: string) => boolean,
@@ -87,5 +96,12 @@ export class MemoryPoolStore implements PoolStore {
 	async setCaps(caps: PoolCaps) {
 		if (!this.userExists(caps.userId)) throw missing(`user ${caps.userId} does not exist`);
 		this.#caps.set(caps.userId, { ...caps });
+	}
+	async sizes() {
+		return structuredClone(this.#sizes);
+	}
+	async setSize(os: PoolOs, cores: number, userId: string, now: Date) {
+		if (!this.userExists(userId)) throw missing(`user ${userId} does not exist`);
+		this.#sizes[os] = { cores, updatedAt: new Date(now), updatedBy: userId };
 	}
 }

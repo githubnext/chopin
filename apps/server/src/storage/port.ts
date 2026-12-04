@@ -75,8 +75,10 @@ import type {
 	PlannerLinkHold,
 	PlannerModelChoice,
 	PoolCaps,
+	PoolOs,
 	PoolPairingKey,
 	PoolScalerToken,
+	PoolSize,
 	PoolStatusToken,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
@@ -259,6 +261,19 @@ export interface MachineStore {
 	 * else.
 	 */
 	drain(id: string, at?: Date): Promise<boolean>;
+	/**
+	 * Lease a live, unleased, unspent pool machine as `runner`'s, from `now`, written under `lease`:
+	 * true only for the call that leased it. False for anything else, and while another machine is
+	 * a live (unspent) runner of the same key: a key has one live runner at a time.
+	 */
+	lease(
+		lease: Lease,
+		id: string,
+		runner: { key: string; document: string; userId: string },
+		now: Date,
+	): Promise<boolean>;
+	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
+	spend(id: string, now: Date): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }
@@ -296,6 +311,10 @@ export interface PoolStore {
 	caps(): Promise<PoolCaps[]>;
 	/** Set one person's caps, replacing what was set. */
 	setCaps(caps: PoolCaps): Promise<void>;
+	/** The size new pool VMs of each OS are made at. */
+	sizes(): Promise<Record<PoolOs, PoolSize>>;
+	/** An operator sets the size new pool VMs of `os` are made at. */
+	setSize(os: PoolOs, cores: number, userId: string, now: Date): Promise<void>;
 }
 
 export interface ImageStore {
