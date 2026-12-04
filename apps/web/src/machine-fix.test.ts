@@ -85,6 +85,8 @@ test("the why is a plain sentence for each kind of failure Chopin was told, read
 	expect(startWhy("auth")).toBe("Its AI provider turned it away.");
 	expect(startWhy("other")).toBe("This session stops each time before it connects.");
 	expect(startWhy(undefined)).toBe("This session stops each time before it connects.");
+	// A code a newer server added, read by a page loaded before it, stays general.
+	expect(startWhy("newer" as StartCode)).toBe("This session stops each time before it connects.");
 	// The words the machine reported change nothing: only the code is read.
 	let failing = {
 		state: "starting",
