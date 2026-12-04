@@ -58,5 +58,23 @@ export async function signIn(origin: string, handle: string): Promise<string> {
 	return session;
 }
 
+/** A key the fake providers of e2e/ai-providers.ts take. */
+const OPENAI_KEY = "sk-e2e-load-openai";
+
+/**
+ * Connects an AI account for the person signed in as `cookie`: work on the pool runs only on its
+ * requester's own AI accounts, a Planner's turn too.
+ */
+export async function connectAi(origin: string, cookie: string): Promise<void> {
+	let connected = await fetch(`${origin}/api/ai/credentials/openai`, {
+		method: "PUT",
+		headers: { cookie, origin, "content-type": "application/json" },
+		body: JSON.stringify({ kind: "api-key", secret: OPENAI_KEY }),
+	});
+	if (!connected.ok) {
+		throw new Error(`no AI account: ${connected.status} ${await connected.text()}`);
+	}
+}
+
 /** The ghu_ token the fake GitHub gives `handle`, which `/mcp` and the agent link take as a bearer. */
 export const bearerOf = (handle: string) => `ghu_e2e_${handle}_1`;

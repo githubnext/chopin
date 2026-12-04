@@ -1,20 +1,21 @@
 /**
- * A build that runs across the deploys: the real connector (`apps/connector`), paired with a key
- * and given a checkout, runs the fake implementer of the connector's own tests as its coding
- * agent. The agent starts the first task and waits at a file until the run says to go on, so the
+ * A build that runs across the deploys: the real connector (`apps/connector`), a pool machine
+ * paired with a key the operator mints, runs the fake implementer of the connector's own tests as
+ * its coding agent, in a launch that clones the repository from a local stand-in for GitHub. The agent starts the first task and waits at a file until the run says to go on, so the
  * build is running while Chopin is deployed; once let go it must finish Built, with the pull
  * requests it reported, as `e2e/build-restart.e2e.ts` holds one to across a restart.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createChannel, seedChannel } from "../../e2e/database";
-import { mintPairingKey } from "./planner";
-import { signIn } from "./session";
+import { fixtureCheckout } from "../../e2e/fixture-checkout";
+import { mintPoolKey, OPERATOR } from "./planner";
+import { connectAi, signIn } from "./session";
 
 import type { ChildProcess } from "node:child_process";
 import type { Graph } from "../../apps/server/src/tasks/graphs";
@@ -71,39 +72,40 @@ type Snapshot = BuildSnapshot & {
 /** Starts the connector and the build, and returns once the agent is running its first task. */
 export async function startBuild(env: Environment): Promise<Build> {
 	let cookie = await signIn(env.origin, BUILDER);
-	let key = await mintPairingKey(env.origin, cookie, BUILDER);
+	await connectAi(env.origin, cookie);
+	let label = "pool-load-build";
+	let key = await mintPoolKey(env.origin, await signIn(env.origin, OPERATOR), label);
 	let room = crypto.randomUUID();
 	await createChannel(env.port, room);
 	await seedChannel(env.port, room, "# Build under load\n\nBuild through the deploys.\n", {
 		graph: graph(),
 	});
 	let directories = [
-		await mkdtemp(join(tmpdir(), "chopin-load-checkout-")),
+		await mkdtemp(join(tmpdir(), "chopin-load-repositories-")),
 		await mkdtemp(join(tmpdir(), "chopin-load-state-")),
 		await mkdtemp(join(tmpdir(), "chopin-load-signals-")),
 	];
-	let [checkout, state, signals] = directories as [string, string, string];
-	let git = (...args: string[]) =>
-		execFileSync("git", ["-C", checkout, "-c", "commit.gpgsign=false", ...args], {
-			stdio: "pipe",
-			env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
-		});
-	git("init", "-b", "main");
-	git("config", "user.name", "Fixture");
-	git("config", "user.email", "fixture@example.test");
-	git("remote", "add", "origin", "https://github.com/octo-org/score.git");
-	await writeFile(join(checkout, "sample.txt"), "committed source");
-	git("add", ".");
-	git("commit", "-m", "fixture");
+	let [repositories, state, signals] = directories as [string, string, string];
+	// What the fake GitHub has of octo-org/score, at the head it names, which the build's launch
+	// clones with its own token.
+	let checkout = join(repositories, "octo-org", "score");
+	await mkdir(checkout, { recursive: true });
+	await fixtureCheckout(checkout);
 	let paused = join(signals, "paused");
 	let resume = join(signals, "resume");
 	let connector: ChildProcess = spawn("bun", [
 		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
 		"connect",
-		checkout,
-		"--key",
-		key,
+		"--name",
+		label,
+		"--capability",
+		"size:8",
 		"--",
+		// The agent's own command names where it signals: it gets nothing of the connector's
+		// environment.
+		"env",
+		`CHOPIN_TEST_PAUSED=${paused}`,
+		`CHOPIN_TEST_RESUME=${resume}`,
 		"bun",
 		join(ROOT, "apps/connector/src/testing/fake-implementer.ts"),
 		"--complete",
@@ -115,8 +117,8 @@ export async function startBuild(env: Environment): Promise<Build> {
 			...process.env,
 			CHOPIN_URL: env.origin,
 			CHOPIN_CONNECTOR_STATE_DIR: state,
-			CHOPIN_TEST_PAUSED: paused,
-			CHOPIN_TEST_RESUME: resume,
+			CHOPIN_POOL_KEY: key,
+			CHOPIN_TEST_REPOSITORIES: repositories,
 		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});

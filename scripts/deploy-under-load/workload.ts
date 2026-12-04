@@ -6,16 +6,15 @@
 import { SQL } from "bun";
 
 import { createChannel, registerTestDatabase, seedChannel } from "../../e2e/database";
-import { bearerOf, Calls, signIn } from "./session";
+import { bearerOf, Calls, connectAi, signIn } from "./session";
 import { EditorClient } from "./client";
-import { pairMachine, pollPlanners, startBackend } from "./planner";
+import { OPERATOR, pairMachine, pollPlanners, startBackend } from "./planner";
 
 import type { Prompt, Request } from "./analysis";
 import type { Backend, Machine } from "./planner";
 import type { Environment } from "./environment";
 
 export const OWNER = "mona";
-const MACHINE = "studio";
 const ANCHOR = "Anchor sentence for the comments.";
 
 export type Document = { id: string; index: number; editors: EditorClient[]; owner: EditorClient };
@@ -28,7 +27,11 @@ export async function seedDocuments(
 	registerTestDatabase(env.port, env.database);
 	let cookies = new Map<string, string>();
 	let session = async (handle: string) => {
-		if (!cookies.has(handle)) cookies.set(handle, await signIn(env.origin, handle));
+		if (!cookies.has(handle)) {
+			let cookie = await signIn(env.origin, handle);
+			await connectAi(env.origin, cookie);
+			cookies.set(handle, cookie);
+		}
 		return cookies.get(handle)!;
 	};
 	await session(OWNER);
@@ -76,44 +79,67 @@ export async function startEditors(documents: Document[]): Promise<void> {
 }
 
 export type Planners = {
-	machine: Machine;
+	machines: Machine[];
 	backends: Backend[];
-	connector: ReturnType<typeof pollPlanners>;
+	/** The machines' Planner polls together: how often they opened a connection again, and what was withdrawn. */
+	connector: { readonly reopened: number; readonly withdrawn: string[] };
 	calls: Calls;
 	stop(): Promise<void>;
 };
 
-/** The owner's machine, paired and connected, and a backend attached for each document. */
+/**
+ * A pool machine for each document, as a pool machine serves one document in its life, paired and
+ * connected, and a backend attached for each document on the machine Chopin placed it on.
+ */
 export async function startPlanners(
 	env: Environment,
 	documents: Document[],
 	turnMs: number,
 ): Promise<Planners> {
 	let calls = new Calls();
-	let cookie = await signIn(env.origin, OWNER);
-	let machine = await pairMachine(env.origin, cookie, OWNER, MACHINE, calls);
-	let asked = 0;
-	for (let attempt = 0; attempt < 20 && asked < documents.length; attempt++) {
-		asked = (await machine.poll([])).planners?.length ?? 0;
-		if (asked < documents.length) await Bun.sleep(250);
+	let cookie = await signIn(env.origin, OPERATOR);
+	let machines: Machine[] = [];
+	for (let index = 0; index < documents.length; index++) {
+		machines.push(await pairMachine(env.origin, cookie, `pool-load-${index + 1}`, calls));
 	}
-	if (asked !== documents.length) {
-		throw new Error(`the machine is asked for ${asked} Planners, not ${documents.length}`);
+	/** The documents each machine is asked to run Planners for. */
+	let placed = new Map<Machine, string[]>();
+	for (let attempt = 0; attempt < 40; attempt++) {
+		for (let machine of machines) {
+			let asked = (await machine.poll(placed.get(machine) ?? [])).planners?.map(value => value.id);
+			if (asked?.length) placed.set(machine, asked);
+		}
+		if ([...placed.values()].flat().length >= documents.length) break;
+		await Bun.sleep(250);
+	}
+	let asked = [...placed.values()].flat();
+	if (asked.length !== documents.length) {
+		throw new Error(`the pool is asked for ${asked.length} Planners, not ${documents.length}`);
 	}
 	let backends: Backend[] = [];
-	for (let document of documents) {
-		let token = await machine.credential(document.id);
-		if (!token) throw new Error(`no credential for ${document.id}`);
-		backends.push(await startBackend(env.origin, token, document.id, { turnMs }));
+	let connectors: Array<ReturnType<typeof pollPlanners>> = [];
+	for (let [machine, ids] of placed) {
+		for (let id of ids) {
+			let token = await machine.credential(id);
+			if (!token) throw new Error(`no credential for ${id}`);
+			backends.push(await startBackend(env.origin, token, id, { turnMs }));
+		}
+		connectors.push(pollPlanners(machine, () => ids));
 	}
-	let connector = pollPlanners(machine, () => documents.map(document => document.id));
 	return {
-		machine,
+		machines,
 		backends,
-		connector,
+		connector: {
+			get reopened() {
+				return connectors.reduce((sum, connector) => sum + connector.reopened, 0);
+			},
+			get withdrawn() {
+				return connectors.flatMap(connector => connector.withdrawn);
+			},
+		},
 		calls,
 		stop: async () => {
-			await connector.stop();
+			for (let connector of connectors) await connector.stop();
 			for (let backend of backends) await backend.detach();
 		},
 	};
