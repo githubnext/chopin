@@ -114,6 +114,11 @@ export type AgentHooks = {
 	attachments: PlannerAttachments;
 	/** A document being deleted cannot be attached. */
 	unavailable?: (channelId: string) => boolean;
+	/**
+	 * Why a document's attached Planner takes no new turn now (its pool runner closes); nothing when
+	 * it may (`LinkOptions.turnHeld`).
+	 */
+	turnHeld?: (channelId: string) => string | undefined;
 	/** Observes attached links. */
 	register?: LinkOptions["register"];
 	/**
@@ -396,6 +401,7 @@ export function agentLink(
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
+		turnHeld: () => channelId === undefined ? undefined : hooks.turnHeld?.(channelId),
 		...(ai
 			? {
 				ai: {

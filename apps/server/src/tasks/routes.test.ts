@@ -4803,12 +4803,18 @@ test("a pool machine an operator revokes whose build's copy can't be ended yet k
 		});
 		context.experiments.connections.revoke(lost.connectionId);
 		for (let tries = 0; tries < 100 && !ends; tries++) await Bun.sleep(10);
-		expect((await manage("POST", `/api/pool/machines/${lost.id}/drain`))!.status).toBe(204);
+		// It stays its document's runner while that copy holds anything live: never drained, and
+		// nothing of its document leases another meanwhile.
+		let leased = await manage("POST", `/api/pool/machines/${lost.id}/drain`);
+		expect(leased!.status).toBe(409);
+		expect(await leased!.json()).toEqual({ error: "machine-leased" });
 		let busy = await manage("POST", `/api/pool/machines/${lost.id}/retire`);
 		expect(busy!.status).toBe(409);
 		expect(await busy!.json()).toMatchObject({ running: { runs: 1 } });
+		// Once the copy ends, it is spent: drained and retired.
 		reachable = true;
 		await context.call("/api/pool/demand");
+		expect((await manage("POST", `/api/pool/machines/${lost.id}/drain`))!.status).toBe(204);
 		expect((await manage("POST", `/api/pool/machines/${lost.id}/retire`))!.status).toBe(204);
 		await context.call(`/api/documents/${context.plan.id}/experiments/${id}/cancel`, {});
 		// An operator revokes another whose build's copy can't be ended either: it is never ended as

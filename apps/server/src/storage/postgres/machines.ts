@@ -330,7 +330,7 @@ export class PostgresMachineStore implements MachineStore {
 						SET runner_key = ${runner.key}, leased_document = ${runner.document},
 							leased_to = ${runner.userId}, leased_at = ${now}
 						WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL AND runner_key IS NULL
-							AND spent_at IS NULL
+							AND spent_at IS NULL AND draining_at IS NULL
 						RETURNING id
 					`;
 					return updated.length > 0;
@@ -406,9 +406,7 @@ export class PostgresMachineStore implements MachineStore {
 				await this.fence(transaction, lease);
 				let updated = await transaction<{ id: string }[]>`
 					UPDATE machines
-					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now},
-						-- A revoked pool machine is spent: its runner, if any, is no longer live.
-						spent_at = CASE WHEN kind = 'pool' THEN COALESCE(spent_at, ${now}) ELSE spent_at END
+					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now}
 					WHERE id = ${id} AND revoked_at IS NULL AND kind = ${userId === null ? "pool" : "user"}
 						AND user_id IS NOT DISTINCT FROM ${userId}
 						${

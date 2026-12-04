@@ -906,12 +906,19 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.machines.spend(third.id, spent)).toBe(true);
 				expect(await storage.machines.lease(lease, third.id, { ...runner, key: `${key}:3` }, spent))
 					.toBe(false);
-				// An operator's revocation spends a leased runner, so its key may lease again.
+				// An operator's revocation leaves spending to Chopin, once what ran there is ended; but a
+				// revoked runner is no live one, so its key may lease again.
 				expect(await storage.machines.revokePool(await testLease(storage), second.id, spent))
 					.toBe(true);
-				expect((await storage.machines.get(second.id))?.spentAt).toEqual(spent);
+				expect((await storage.machines.get(second.id))?.spentAt).toBeUndefined();
 				let fourth = poolMachine();
+				let fifth = poolMachine();
 				await storage.machines.create(fourth);
+				await storage.machines.create(fifth);
+				// A draining machine is leased to nothing.
+				expect(await storage.machines.drain(fifth.id, spent)).toBe(true);
+				expect(await storage.machines.lease(lease, fifth.id, { ...runner, key: `${key}:5` }, spent))
+					.toBe(false);
 				expect(await storage.machines.lease(lease, fourth.id, runner, spent)).toBe(true);
 			} finally {
 				await storage.close();

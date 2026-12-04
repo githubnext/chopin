@@ -318,6 +318,17 @@ export class PlannerAttachments {
 		return !!this.#holds.get(channelId)?.link?.portable;
 	}
 
+	/**
+	 * Whether a Planner turn ran on the document's attached link, or on one that dropped with its
+	 * work kept: none ran on one just attached, which has nothing to save.
+	 */
+	ranTurn(channelId: string): boolean {
+		let hold = this.#holds.get(channelId);
+		return hold?.link
+			? hold.link.ranTurn
+			: hold?.parked !== undefined || this.#unsaved.has(channelId);
+	}
+
 	/** Whether the document's attached client says whether its turns are saved (`portable-idle`). */
 	offersPortable(channelId: string): boolean {
 		return !!this.#holds.get(channelId)?.link?.offersPortable;

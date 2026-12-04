@@ -202,6 +202,11 @@ export type LinkOptions = {
 	attach(message: ClientMessageOf<"attach">): Promise<AttachOutcome>;
 	/** Rechecks the caller's access; false closes the link. */
 	revalidate?(): Promise<boolean>;
+	/**
+	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
+	 * pool runner closes); nothing when it may. Asked before every turn starts.
+	 */
+	turnHeld?(): string | undefined;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -405,6 +410,8 @@ type Port = {
 	kept(session: string): boolean;
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
+	/** Why no new turn starts on the link now (`LinkOptions.turnHeld`); nothing when one may. */
+	turnHeld(): string | undefined;
 	timeoutMs: number;
 	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
 	startTimeoutMs: number;
@@ -1644,6 +1651,9 @@ class RemoteSession {
 		let { prompt, attachments } = promptParts(options.prompt, takesAttachments);
 		await this.#port.revalidate();
 		this.#ready();
+		// Every turn passes here, whoever started it: one held now never starts on this link.
+		let held = this.#port.turnHeld();
+		if (held) throw new Error(held);
 		// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
 		let payer = this.planner.payer?.();
 		await this.#payFor(payer);
@@ -1976,6 +1986,7 @@ export class AgentLink {
 				return found !== undefined && this.#keeps(found);
 			},
 			revalidate: () => this.#recheck(),
+			turnHeld: () => options.turnHeld?.(),
 			timeoutMs: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
 			startTimeoutMs: options.features?.includes(AGENT_FEATURES.portableIdle)
 				? options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS
@@ -2351,6 +2362,11 @@ export class AgentLink {
 	get portable(): boolean {
 		if (!this.offersPortable || this.busy) return false;
 		return this.#lastTurn?.flushed === true;
+	}
+
+	/** Whether a Planner turn has run on this link: one that has run none has nothing to save. */
+	get ranTurn(): boolean {
+		return this.#lastTurn !== undefined;
 	}
 
 	/**
