@@ -138,7 +138,10 @@ async function decoded<T>(result: Response): Promise<T> {
 	let value: unknown;
 	try {
 		value = await result.json();
-	} catch {
+	} catch (error) {
+		// A body that isn't JSON, as a 204's empty one, is nothing. A body cut off, by an abort or a
+		// dropped connection after the headers came, is that failure: an answer that was never read.
+		if (result.ok && !(error instanceof SyntaxError)) throw error;
 		value = undefined;
 	}
 	if (!result.ok) {
