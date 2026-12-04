@@ -4432,6 +4432,8 @@ test("Build goes to the pool for someone with no machine, and a pool machine run
 			id: built.id,
 			kind: "implementation",
 			documentId: context.plan.id,
+			// The limits of the size it was made at, as every answer to a pool machine says.
+			resources: { cpus: 8, memoryMib: 28_672 },
 		});
 		let claim = await tool(context, pool.token, "claim_implementation_build", { id: built.id });
 		expect(claim.build).toMatchObject({ state: "starting", user: "U_test" });
@@ -5111,8 +5113,12 @@ test("a runner keeps its size: after a resize its document's work still runs the
 		let old = await poolMachine(context, "pool-old");
 		let id = await investigate(context);
 		context.experiments.connections.stopWaiting();
-		// The document's investigation waits for its runner, made at 8 cores, and runs there.
-		expect(await tool(context, old.token, "wait_for_work")).toEqual({ waiting: true });
+		// The document's investigation waits for its runner, made at 8 cores, and runs there. The spare
+		// made at 8 keeps the limits of its own size, never the new one's.
+		expect(await tool(context, old.token, "wait_for_work")).toEqual({
+			waiting: true,
+			resources: { cpus: 8, memoryMib: 28_672 },
+		});
 		await tool(context, pool.token, "report_implementation_build", {
 			id: built.id,
 			state: "failed",

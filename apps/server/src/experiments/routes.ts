@@ -97,7 +97,7 @@ import {
 } from "./pool-attestation";
 import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
-import { madeAt, poolLabels, sizeLabel } from "./pool-labels";
+import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
@@ -5986,19 +5986,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 	}
 	/**
-	 * The limits a connection was last told its owner saved for its machine's agents, so a poll that
-	 * would wait answers at once when they changed since. `told` records them and gives the field an
-	 * answer carries them in: none while nothing is saved, which a connector reads as the defaults.
+	 * The limits a connection was last told its machine's agents run under, so a poll that would wait
+	 * answers at once when they changed since. `told` records them and gives the field an answer
+	 * carries them in: none while there are none, which a connector reads as its host's defaults.
 	 */
 	let limitsTold = new WeakMap<Connection, string>();
 	function told(connection: Connection, machine: StoredMachine): { resources?: ResourceLimits } {
-		let limits = savedLimits(machine);
+		let limits = limitsOf(connection, machine);
 		limitsTold.set(connection, JSON.stringify(limits));
 		return Object.keys(limits).length ? { resources: limits } : {};
 	}
 	function untold(connection: Connection, machine: StoredMachine) {
 		// One told nothing yet runs its agents under the defaults.
-		return (limitsTold.get(connection) ?? "{}") !== JSON.stringify(savedLimits(machine));
+		return (limitsTold.get(connection) ?? "{}") !== JSON.stringify(limitsOf(connection, machine));
+	}
+	/**
+	 * The limits a machine's agents run under: a pool machine's, those of the size its connection
+	 * says it was made at (`poolLimits`), the same on every host it may land on; a person's, those
+	 * they saved, `{}` while none are.
+	 */
+	function limitsOf(connection: Connection, machine: StoredMachine): ResourceLimits {
+		if (!isPool(connection)) return savedLimits(machine);
+		return poolLimits(connection.about?.capabilities ?? machine.capabilities) ?? {};
 	}
 	/**
 	 * What a connector reports of its machine's resources on a request of its connection, stored when

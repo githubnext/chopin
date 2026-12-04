@@ -54,6 +54,15 @@ function fakeApp(): GitHubApp {
 }
 
 /**
+ * A connector tool's answer, less the limits its pool machine's agents run under, which every
+ * answer to a pool machine carries (its own tests say what they are).
+ */
+function answered(text: string) {
+	let { resources: _resources, ...answer } = JSON.parse(text);
+	return answer;
+}
+
+/**
  * A server with the pool's routes over a fake clock, a link server and memory storage whose spend
  * and Planner withdrawal can be made to fail: pool and personal machines pair, connect and poll as
  * connectors do, and the process can be replaced mid-run (`restart`), as a deploy's hand-over or a
@@ -325,7 +334,7 @@ export async function poolServer(opts: {
 					},
 					signal: AbortSignal.timeout(waitMs),
 				});
-				return JSON.parse((await res.json()).result.content[0].text);
+				return answered((await res.json()).result.content[0].text);
 			},
 			/** Its connector's work poll (`wait_for_work` with no Planners): the pool's line admits what it may take. */
 			pollWork: async (waitMs = 80) => {
@@ -340,7 +349,7 @@ export async function poolServer(opts: {
 					},
 					signal: AbortSignal.timeout(waitMs),
 				});
-				return JSON.parse((await res.json()).result.content[0].text);
+				return answered((await res.json()).result.content[0].text);
 			},
 			disconnect: async () => {
 				await req("POST", "/connector/mcp", {
@@ -427,7 +436,7 @@ export async function poolServer(opts: {
 					},
 					signal: AbortSignal.timeout(waitMs),
 				});
-				return JSON.parse((await res.json()).result.content[0].text);
+				return answered((await res.json()).result.content[0].text);
 			},
 			credential: async (docId = channel.id) =>
 				(await req("POST", "/api/connector/planner", { token, body: { document: docId } })).json(),
