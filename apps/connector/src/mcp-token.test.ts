@@ -162,22 +162,25 @@ test("a run's token for Chopin's tools that arrives already expired, as when clo
 });
 
 test("a run's token file that can't be removed, as it expires or once the run is over, is said and left, and renewing goes on", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-busy-"));
+	let file = join(folder, "mcp");
+	let ended = join(folder, "ended");
+	let busy = busyRemoving(file, ended);
+	// Chopin is out of reach until the first token has expired and its removal was refused, then
+	// renews it: the expiry is never raced by the renewal.
+	let expired = () => busy.said.some(line => line.includes(file));
 	let expiring = chopin(n =>
 		n === 1
 			? minted(n, 250)
-			: n === 2
-			? new Response("unavailable", { status: 503 })
-			: minted(n)
+			: expired()
+			? minted(3)
+			: new Response("unavailable", { status: 503 })
 	);
 	let over = chopin(n =>
 		n === 1
 			? minted(n, 100)
 			: Response.json({ error: "run-unknown", message: "over" }, { status: 409 })
 	);
-	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-busy-"));
-	let file = join(folder, "mcp");
-	let ended = join(folder, "ended");
-	let busy = busyRemoving(file, ended);
 	try {
 		let tokens = await mcpTokenFile({
 			url: expiring.url,
