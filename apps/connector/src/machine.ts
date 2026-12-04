@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import type { LaunchLine } from "@chopin/protocol/launch-lines";
 import { mkdir, open, readdir, readFile, rm, rmdir, stat, unlink } from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
@@ -778,6 +779,8 @@ export async function plannerCredential(
 			: {}),
 		// It runs for someone other than the machine's owner: a guest launch (see `guests.ts`).
 		...(value.guest === true ? { guest: true as const } : {}),
+		// This Chopin takes a failed start's `lines`, which an older one refuses.
+		...(value.takesLines === true ? { takesLines: true as const } : {}),
 	};
 }
 
@@ -792,6 +795,11 @@ export type PlannerStartFailure = {
 	 * itself stays in this machine's terminal and log, as it can echo a provider's key.
 	 */
 	reason?: string;
+	/**
+	 * The last lines its stderr carried, its launcher's own first, scrubbed (see `launchLines`): sent
+	 * only to a Chopin that takes them, as its Planner credential said (`takesLines`).
+	 */
+	lines?: LaunchLine[];
 	/** When it exited (ms). */
 	at: number;
 };

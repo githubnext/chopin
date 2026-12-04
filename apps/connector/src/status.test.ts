@@ -305,7 +305,7 @@ test("status shows what the service runs, and the last connect when it differs",
 	expect(same).not.toContain("last ran");
 });
 
-test("status shows an agent that failed to start under its connector", async () => {
+test("status shows an agent that failed to start under its connector, by its launcher's own words where it has some, else the last line it printed", async () => {
 	let { directory, host } = await machine();
 	let lock = `${"e".repeat(64)}`;
 	await writeFile(
@@ -315,19 +315,52 @@ test("status shows an agent that failed to start under its connector", async () 
 	let at = Date.UTC(2026, 9, 13, 9, 30);
 	await writeFile(
 		join(directory, `${lock}.failures.json`),
-		JSON.stringify([{ kind: "agent", how: "exit 127", stderr: "agent: no credentials", at }]),
+		JSON.stringify([{
+			kind: "agent",
+			how: "exit 127",
+			lines: [
+				{ source: "backend", text: "starting" },
+				{ source: "backend", text: "agent: no credentials" },
+			],
+			at,
+		}]),
 	);
 	let report = await collectStatus({ directory, server: "https://x", source: "config", host });
 	expect(report.connectors[0]?.failures).toEqual([
 		{
 			kind: "agent",
 			how: "exit 127",
-			stderr: "agent: no credentials",
+			lines: [
+				{ source: "backend", text: "starting" },
+				{ source: "backend", text: "agent: no credentials" },
+			],
 			at: "2026-10-13T09:30:00.000Z",
 		},
 	]);
 	expect(formatStatus(report)).toContain(
 		"              Agent: failing (exit 127: agent: no credentials)",
+	);
+	await writeFile(
+		join(directory, `${lock}.failures.json`),
+		JSON.stringify([{
+			kind: "agent",
+			how: "exit 1",
+			lines: [
+				{
+					source: "launcher",
+					text: "bwrap: Can't chdir to /work/score: No such file or directory",
+				},
+				{ source: "backend", text: "agent: exiting" },
+			],
+			at,
+		}]),
+	);
+	expect(
+		formatStatus(
+			await collectStatus({ directory, server: "https://x", source: "config", host }),
+		),
+	).toContain(
+		"              Agent: failing (exit 1: bwrap: Can't chdir to /work/score: No such file or directory)",
 	);
 	// Of the runs whose agents failed to start, the latest is shown.
 	await writeFile(

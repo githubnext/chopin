@@ -13,6 +13,7 @@ import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./launch-spec";
 import { type NoRoom, type Sandbox, spawnIn } from "./sandbox";
+import { type LaunchLines, launchLines } from "./launch-lines";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { background, later } from "./background";
@@ -120,8 +121,11 @@ function agentInfo(answer: unknown): AgentInfo | undefined {
 	return { name, ...(typeof info?.version === "string" ? { version: info.version } : {}) };
 }
 
-/** How an agent that failed to start ended, and the first line of its stderr. */
-export type AgentFailure = { how: string; stderr?: string };
+/**
+ * How an agent that failed to start ended, the first line of its stderr, and what its stderr said
+ * of why, its launcher's own words first (see `launchLines`).
+ */
+export type AgentFailure = { how: string; stderr?: string; heard?: LaunchLines };
 
 /**
  * Start `command` in its own process group and connect `app` to it over ACP. The connection
@@ -165,8 +169,10 @@ function startAgent(
 		} catch { /* Process may have already exited. */ }
 	};
 	let head = "";
+	let heard = launchLines();
 	child.stderr.on("data", chunk => {
 		if (head.length < 4096) head += String(chunk);
+		heard.hear(String(chunk));
 		stderr?.(String(chunk));
 	});
 	/** Set once the machine's pool had no room for it in time, so it never started. */
@@ -215,6 +221,9 @@ function startAgent(
 			return {
 				how: ended ?? (error instanceof Error ? error.message : String(error)),
 				...(line ? { stderr: line } : {}),
+				// Where the machine's pool had no room for it, what it "printed" is the connector's own
+				// words about the machine, which name other launches: none of it is its own to tell.
+				...(noRoom ? {} : { heard }),
 			};
 		},
 		/**

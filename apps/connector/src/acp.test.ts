@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { checkAgent, runAgent } from "./acp";
+import { type AgentFailure, checkAgent, runAgent } from "./acp";
 import { serveLocalBridge } from "./local-bridge";
 
 test.skipIf(!process.env.CHOPIN_TEST_ACP_COMMAND)(
@@ -317,8 +317,19 @@ test("ACP cancellation finishes the active turn through the standard protocol", 
 	expect(stop).toBe("cancelled");
 });
 
+/** An agent's failure to start as a run hears it: how it ended, and what it printed of why. */
+function seen(failure?: AgentFailure) {
+	return failure && { how: failure.how, stderr: failure.stderr, lines: failure.heard?.lines() };
+}
+
+const NO_CREDENTIALS = {
+	how: "exit 127",
+	stderr: "agent: no credentials",
+	lines: [{ source: "backend", text: "agent: no credentials" }],
+};
+
 test.skipIf(process.platform === "win32")(
-	"an agent that exits before its session reports how, and one that starts says so",
+	"an agent that exits before its session reports how and what it printed, and one that starts says so",
 	async () => {
 		let starts: unknown[] = [];
 		let options = {
@@ -328,7 +339,7 @@ test.skipIf(process.platform === "win32")(
 			signal: new AbortController().signal,
 			onUpdate: () => {},
 			permission: async () => undefined,
-			onStart: (failure?: unknown) => void starts.push(failure),
+			onStart: (failure?: AgentFailure) => void starts.push(seen(failure)),
 		};
 		let failed = await runAgent({
 			sandbox: HOST_SANDBOX,
@@ -336,13 +347,13 @@ test.skipIf(process.platform === "win32")(
 			command: ["/bin/sh", "-c", "echo 'agent: no credentials' >&2; exit 127"],
 		}).catch(error => error);
 		expect(failed).toBeInstanceOf(Error);
-		expect(starts).toEqual([{ how: "exit 127", stderr: "agent: no credentials" }]);
+		expect(starts).toEqual([NO_CREDENTIALS]);
 		await runAgent({
 			sandbox: HOST_SANDBOX,
 			...options,
 			command: [process.execPath, new URL("./testing/fake-agent.ts", import.meta.url).pathname],
 		});
-		expect(starts).toEqual([{ how: "exit 127", stderr: "agent: no credentials" }, undefined]);
+		expect(starts).toEqual([NO_CREDENTIALS, undefined]);
 	},
 );
 
@@ -360,10 +371,10 @@ test.skipIf(process.platform === "win32")(
 			signal: new AbortController().signal,
 			onUpdate: () => {},
 			permission: async () => undefined,
-			onStart: (failure?: unknown) => void starts.push(failure),
+			onStart: (failure?: AgentFailure) => void starts.push(seen(failure)),
 		}).catch(error => error);
 		expect(failed).toBeInstanceOf(Error);
-		expect(starts).toEqual([{ how: "exit 127", stderr: "agent: no credentials" }]);
+		expect(starts).toEqual([NO_CREDENTIALS]);
 	},
 );
 

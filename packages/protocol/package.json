@@ -89,6 +89,22 @@
 			"types": "./planner-start.ts",
 			"default": "./planner-start.ts"
 		},
+		"./launch-lines": {
+			"types": "./launch-lines.ts",
+			"default": "./launch-lines.ts"
+		},
+		"./launch-lines.test-fixtures": {
+			"types": "./launch-lines.test-fixtures.ts",
+			"default": "./launch-lines.test-fixtures.ts"
+		},
+		"./secret-text": {
+			"types": "./secret-text.ts",
+			"default": "./secret-text.ts"
+		},
+		"./terminal-safe": {
+			"types": "./terminal-safe.ts",
+			"default": "./terminal-safe.ts"
+		},
 		"./pool-size": {
 			"types": "./pool-size.ts",
 			"default": "./pool-size.ts"

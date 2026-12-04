@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { LaunchLine } from "@chopin/protocol/launch-lines";
 import { realpathSync } from "node:fs";
 import { mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, win32 } from "node:path";
@@ -356,8 +357,8 @@ function lockId(root: string) {
 
 /**
  * How the agent of a run (`run`, its id) or a document's Planner backend last failed to start or
- * exited early: how it ended, the first line of its stderr, when, and when the Planner backend is
- * started again. A Planner that Chopin refused for good is `stopped`, with the refusal as `how`,
+ * exited early: how it ended, the last lines its stderr carried, its launcher's own first (see
+ * `launchLines`), when, and when the Planner backend is started again. A Planner that Chopin refused for good is `stopped`, with the refusal as `how`,
  * and is not started again. Times are in ms.
  */
 export type StartFailure = {
@@ -365,7 +366,7 @@ export type StartFailure = {
 	document?: string;
 	run?: string;
 	how: string;
-	stderr?: string;
+	lines?: LaunchLine[];
 	stopped?: true;
 	at: number;
 	retryAt?: number;
@@ -394,7 +395,11 @@ export function startFailures(directory: string, root: string) {
 			current.set(failure.run === undefined ? failure.document ?? "" : `run ${failure.run}`, {
 				...failure,
 				how: redacted(failure.how, secrets).slice(0, 200),
-				...(failure.stderr ? { stderr: redacted(failure.stderr, secrets).slice(0, 200) } : {}),
+				...(failure.lines
+					? {
+						lines: failure.lines.map(line => ({ ...line, text: redacted(line.text, secrets) })),
+					}
+					: {}),
 			});
 			return save();
 		},

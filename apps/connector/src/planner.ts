@@ -46,6 +46,7 @@ import {
 } from "./machine-store";
 import { background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
+import { type LaunchLines, launchLines } from "./launch-lines";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
@@ -330,8 +331,8 @@ export function dispatchedPlanners(options: {
 
 /**
  * What Chopin is told of a failed start, which it shows the document's people: how the backend
- * ended where it is an exit code or a signal, and the kind of failure its last line tells. The line
- * itself can echo a provider's refusal with its key, so it stays in this terminal and the log.
+ * ended where it is an exit code or a signal, and the kind of failure its last line tells. Its last
+ * lines go to Chopin apart from these, scrubbed, and only where it takes them (`lines`).
  */
 function toldChopin(how: string, line?: string): Pick<PlannerStartFailure, "how" | "reason"> {
 	return { how: checkedHow(how) ?? "", reason: startFailureKind(how, line) };
@@ -525,7 +526,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let mcp: McpTokenFile | undefined;
 		/** Where its backend keeps its Atomic sessions: its people's AI accounts in Chopin. */
 		let sessions: Promise<SessionStore | undefined> = Promise.resolve(undefined);
-		let outcome: { how: string; reason?: string } | undefined;
+		let outcome: { how: string; reason?: string; heard?: LaunchLines } | undefined;
 		let github: GitHubToken | undefined;
 		let handled = false;
 		// It boots once its GitHub token and checkout are there: it waits for a slot of the machine's
@@ -710,7 +711,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				);
 			}
 		}
-		let { how, reason } = outcome!;
+		let { how, reason, heard } = outcome!;
 		booted();
 		await releaseDisk?.();
 		await github?.stop();
@@ -730,6 +731,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			...values,
 		];
 		let masked = (text: string) => redacted(text, secrets);
+		// What its stderr last said, and its launcher's own words, scrubbed of its secrets.
+		let lines = heard?.lines(masked) ?? [];
 		let ended = Date.now();
 		let early = ended - launched < healthyMs;
 		streak = early ? streak + 1 : 0;
@@ -738,6 +741,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				kind: "planner",
 				document: shown,
 				how,
+				...(lines.length ? { lines } : {}),
 				at,
 				...(retryAt === undefined ? {} : { retryAt }),
 			}, secrets);
@@ -754,7 +758,13 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			await failed(at, at + wait);
 			// What Chopin's people read in the document: why, and how often in a row.
 			reported = true;
-			report(reportedAs, { attempts: streak, ...toldChopin(how, reason), at: ended });
+			report(reportedAs, {
+				attempts: streak,
+				...toldChopin(how, reason),
+				// Where Chopin takes them: an older one refuses a failure with lines.
+				...(credential.takesLines && lines.length ? { lines } : {}),
+				at: ended,
+			});
 		}
 		output.say(
 			output.style.dim(
@@ -907,9 +917,10 @@ export function plannerEnvironment(
 }
 
 /**
- * Run the backend once; resolves with how it exited and the line of its stderr that says why (see
- * `startFailureReason`), which only ever reaches Chopin as the kind of failure it tells (see
- * `toldChopin`). Nothing it prints is passed on. Aborting stops it, then kills it. Its sessions run
+ * Run the backend once; resolves with how it exited, the line of its stderr that says why (see
+ * `startFailureReason`), which reaches Chopin as the kind of failure it tells (see `toldChopin`),
+ * and what it printed of why (`heard`, see `launchLines`). Nothing it prints is passed on to this
+ * terminal or the log. Aborting stops it, then kills it. Its sessions run
  * on its people's AI accounts in Chopin, and it starts with nothing of the machine's agent setup
  * (`plannerEnvironment`) and reads none of it on disk (`Launch.agentHome`).
  */
@@ -940,7 +951,7 @@ async function launch(
 	repository: string,
 	tokens?: PlannerTokenFile,
 	mcp?: McpTokenFile,
-): Promise<{ how: string; reason?: string }> {
+): Promise<{ how: string; reason?: string; heard?: LaunchLines }> {
 	let child;
 	try {
 		child = spawnIn(options.sandbox, {
@@ -987,9 +998,19 @@ async function launch(
 	child.once("workload", booted);
 	// The last lines it printed, for the one that says why it exited.
 	let tail: string[] = [];
+	// And for what its machine keeps and Chopin is told of why (see `launchLines`), from either
+	// stream: a backend may say why it stops on its standard output, as its log.
+	let heard = launchLines();
+	// The machine's pool had no room for it in time: what its stderr then carries is the connector's
+	// own words about the machine, which name other launches, and none of it is its own to tell.
+	let noRoom = false;
+	child.once("no-room", () => noRoom = true);
+	// Whole lines, each stream's own: one's last line, cut short, never runs into the other's.
+	let hear = (text: string) => heard.hear(text.endsWith("\n") ? text : `${text}\n`);
 	let drained = Promise.all([
-		heardLines(child.stdout!),
+		heardLines(child.stdout!, hear),
 		heardLines(child.stderr!, text => {
+			hear(text);
 			let lines = text.split("\n").map(line => line.trim()).filter(Boolean);
 			tail.push(...lines.map(line => line.slice(0, 1000)));
 			if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
@@ -1014,7 +1035,7 @@ async function launch(
 	how ??= await exited;
 	await Promise.race([drained, Bun.sleep(500)]);
 	let reason = startFailureReason(tail);
-	return { how, ...(reason ? { reason } : {}) };
+	return { how, ...(reason ? { reason } : {}), ...(noRoom ? {} : { heard }) };
 }
 
 /**

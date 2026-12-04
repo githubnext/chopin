@@ -201,7 +201,7 @@ Chopin starts a document's Planner as soon as someone creates or opens the docum
 
 ### Can't connect to a machine
 
-If Chat says **Can't connect to `<machine>`** (or **Can't start on the pool** for a pool machine), the Planner command exited repeatedly before attaching. **How to fix**, under chopin's note when it can't take a message, shows the summary, **Show details** for the classified failure kind, how the backend ended, and when it was last tried, plus copyable fix steps. The raw `stderr` line stays on the machine—in the connector terminal (foreground) or `chopin.log` (background service)—so credentials never leave the host.
+If Chat says **Can't connect to `<machine>`** (or **Can't start on the pool** for a pool machine), the Planner command exited repeatedly before attaching. **How to fix**, under chopin's note when it can't take a message, shows the summary, **Show details** for the classified failure kind, how the backend ended, and when it was last tried, plus copyable fix steps. `chopin status` on the machine shows the last lines the launch printed, its sandbox launcher's own first (such as `bwrap:` or `lxc-exec`'s errors), scrubbed of the launch's secrets, and the connector sends them with the failure to a Chopin that takes them. Nothing the launch printed goes to the connector terminal or `chopin.log`.
 
 Chopin retries automatically with backoff, so the warning clears once fixed. Run `chopin status` on the machine and check the **Log** file it prints (common causes: a missing program or an invalid `--env`).
 

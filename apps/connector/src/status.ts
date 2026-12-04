@@ -61,7 +61,8 @@ export type StatusReport = {
 		 * The latest failure to start of each run's agent and of each Planner backend, while it runs:
 		 * `kind` (`agent` or `planner`), `document` for a Planner, `run` for a run's agent where the
 		 * connector names it, `how` it ended (`exit 127`,
-		 * `signal SIGKILL`), the first line of its `stderr`, `at` and the Planner's `retryAt`; or
+		 * `signal SIGKILL`), the last `lines` its stderr carried (its launcher's own first), `at` and
+		 * the Planner's `retryAt`; or
 		 * for a Planner Chopin refused for good, `stopped` with the refusal as `how`.
 		 */
 		failures?: Array<
@@ -278,7 +279,9 @@ function failing(failure: Failure, now: number) {
 	let how = shownText(failure.how);
 	if (failure.stopped) return `: stopped: ${how}`;
 	let wait = failure.retryAt ? Math.ceil((Date.parse(failure.retryAt) - now) / 1000) : undefined;
-	return `: failing (${how}${failure.stderr ? `: ${shownText(failure.stderr)}` : ""})${
+	// Its launcher's own words where it has some, else the last line it printed.
+	let line = failure.lines?.find(each => each.source === "launcher") ?? failure.lines?.at(-1);
+	return `: failing (${how}${line ? `: ${shownText(line.text)}` : ""})${
 		wait === undefined ? "" : wait > 0 ? `, retrying in ${wait}s` : ", retrying now"
 	}`;
 }
