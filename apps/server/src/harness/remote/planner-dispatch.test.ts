@@ -532,8 +532,9 @@ describe("a Planner backend that keeps failing to start", () => {
 		});
 
 		// The second in a row is not. What the backend printed stays on the machine: the document's
-		// people read only its kind and how it ended.
-		let printed = "unsafe-checkout: ~/src/score's own git configuration sets a credential helper";
+		// people read only its kind and how it ended. Its AI account refused, theirs to fix, it keeps
+		// its machine, which no other would fix it on.
+		let printed = "Error: 401 Unauthorized: the API key ~/src/score's settings name was refused";
 		let before = Date.now();
 		expect(await (await laptop.report(failing(channel.id, 2, printed))).json())
 			.toEqual({ recorded: true });
@@ -544,7 +545,8 @@ describe("a Planner backend that keeps failing to start", () => {
 			attempt: 3,
 			failure: {
 				attempts: 2,
-				reason: "It stopped before it connected (exit 1). The machine's log has the details",
+				reason: "Its AI provider refused the sign-in or key it was given (exit 1). The machine's "
+					+ "log has the details",
 				at: expect.any(String),
 			},
 		});
@@ -573,7 +575,8 @@ describe("a Planner backend that keeps failing to start", () => {
 		let laptop = await machine("laptop", { headers });
 		await visit();
 		await laptop.poll([]);
-		await laptop.report(failing(channel.id, 3));
+		// Its AI provider's quota, the person's to fix: it keeps its machine and says why.
+		await laptop.report(failing(channel.id, 3, "quota"));
 		expect((await runtime.plannerStarting(channel.id))?.failure?.attempts).toBe(3);
 		// A launch that stays up: no failure to report any more.
 		expect(await (await laptop.report({ document: channel.id })).json())
@@ -581,7 +584,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect((await runtime.plannerStarting(channel.id))?.failure).toBeUndefined();
 
 		// A failure of the laptop does not follow the document to the desk, once the laptop drains.
-		await laptop.report(failing(channel.id, 2));
+		await laptop.report(failing(channel.id, 2, "quota"));
 		let desk = await machine("desk");
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await laptop.poll([channel.id])).toMatchObject({ planners: [] });
@@ -655,7 +658,7 @@ describe("a Planner backend that keeps failing to start", () => {
 	});
 
 	it("never tells the document's people a line the backend printed, only its kind, whatever it echoes", async () => {
-		let { machine, visit, runtime, channel } = await dispatchServer();
+		let { machine, visit, runtime, channel, notices } = await dispatchServer();
 		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
@@ -675,10 +678,14 @@ describe("a Planner backend that keeps failing to start", () => {
 					expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
 				}
 			}
-			// A program it can't find says so, from the line or from how it ended.
+			// A program it can't find says so, from the line or from how it ended. That is the
+			// machine's to fix: its runner closes at once, and its Chat says why it moved.
 			await laptop.report(failing(channel.id, 2, "bash: atomic-acp: command not found"));
-			expect((await runtime.plannerStarting(channel.id))!.failure!.reason)
-				.toBe("Its program wasn't found (exit 1). The machine's log has the details");
+			expect(notices.at(-1)).toEqual([
+				channel.id,
+				"This Planner stopped before it started on its pool machine, so it moved to a new "
+				+ "machine. Its program wasn't found (exit 1). The machine's log has the details.",
+			]);
 		} finally {
 			warn.mockRestore();
 		}
@@ -695,11 +702,12 @@ describe("a Planner backend that keeps failing to start", () => {
 		// What the connector itself reports is more than this, and is what is told instead.
 		await laptop.report({
 			document: channel.id,
-			failure: { attempts: 3, how: "exit 127", reason: "not-found", at: Date.now() },
+			failure: { attempts: 3, how: "exit 2", reason: "rate-limited", at: Date.now() },
 		});
 		expect((await runtime.plannerStarting(channel.id))!.failure).toEqual({
 			attempts: 3,
-			reason: "Its program wasn't found (exit 127). The machine's log has the details",
+			reason:
+				"Its AI provider's rate limit was reached (exit 2). The machine's log has the details",
 			at: expect.any(String),
 		});
 	});
@@ -856,28 +864,40 @@ describe("a Planner backend that keeps failing to start", () => {
 		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
-		await laptop.report(failing(channel.id, 2, `\u001b[31m${"x".repeat(1_500)}\u0007\r\nend`));
+		// Each a failure the person fixes (their AI account), so the machine keeps it and says why.
+		await laptop.report(
+			failing(channel.id, 2, `\u001b[31m401 Unauthorized ${"x".repeat(1_500)}\u0007\r\nend`),
+		);
 		let reason = (await runtime.plannerStarting(channel.id))!.failure!.reason;
 		expect(reason).toBe(
-			"It stopped before it connected (exit 1). The machine's log has the details",
+			"Its AI provider refused the sign-in or key it was given (exit 1). The machine's log has "
+				+ "the details",
 		);
-		// A report that says nothing about why still says how it ended.
+		// It says how it ended, as a signal too.
 		await laptop.report({
 			document: channel.id,
-			failure: { attempts: 2, how: "signal SIGKILL", at: Date.now() },
+			failure: { attempts: 2, how: "signal SIGKILL", reason: "quota", at: Date.now() },
 		});
 		expect((await runtime.plannerStarting(channel.id))!.failure).toEqual({
 			attempts: 2,
-			reason: "It stopped before it connected (signal SIGKILL). The machine's log has the details",
+			reason: "Its AI provider's quota or usage limit was reached (signal SIGKILL). The "
+				+ "machine's log has the details",
 			at: expect.any(String),
 		});
 		// How it ended is told only as an exit code or a signal.
 		await laptop.report({
 			document: channel.id,
-			failure: { attempts: 2, how: "exit 1: Bearer gho_secretvalue1234567890", at: Date.now() },
+			failure: {
+				attempts: 2,
+				how: "exit 1: Bearer gho_secretvalue1234567890",
+				reason: "quota",
+				at: Date.now(),
+			},
 		});
 		expect((await runtime.plannerStarting(channel.id))!.failure!.reason)
-			.toBe("It stopped before it connected. The machine's log has the details");
+			.toBe(
+				"Its AI provider's quota or usage limit was reached. The machine's log has the details",
+			);
 		// Malformed ones are refused.
 		for (
 			let body of [{ document: channel.id, failure: { attempts: 0, how: "x", at: 1 } }, {

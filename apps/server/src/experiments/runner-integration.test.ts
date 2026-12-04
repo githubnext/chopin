@@ -1509,10 +1509,11 @@ function startFailed(
 	machine: { token: string },
 	doc: string,
 	attempts = PLANNER_FAILURE_SHOWN_AT,
+	reason = "other",
 ) {
 	return env.req("POST", "/api/connector/planner/failure", {
 		token: machine.token,
-		body: { document: doc, failure: { attempts, how: "exit 1", reason: "other", at: 1 } },
+		body: { document: doc, failure: { attempts, how: "exit 1", reason, at: 1 } },
 	});
 }
 
@@ -1537,13 +1538,76 @@ describe("a Planner whose backend fails to start on its runner", () => {
 				closeWhy: "start-deadline",
 			});
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner stopped before it started on its pool machine, so it moved to a new machine.",
+				"This Planner stopped before it started on its pool machine, so it moved to a new machine. "
+				+ "It stopped before it connected (exit 1). The machine's log has the details.",
 			]);
 			let m2 = await env.connectPool("pool-2");
 			await env.runtime.plannerUsed(doc, false, "U_member");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("a Planner whose start fails for its person's sake, their AI account", () => {
+	it("keeps its runner, which no other machine would fix it on, and says why from the second exit", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			for (let reason of ["auth", "quota", "rate-limited"]) {
+				expect((await startFailed(env, m1, doc, 2, reason)).status).toBe(200);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
+			}
+			expect((await env.runtime.plannerStarting(doc))?.failure?.reason).toBe(
+				"Its AI provider's rate limit was reached (exit 1). The machine's log has the details",
+			);
+			// Its deadline still closes the runner, and its Chat says why it moved.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).closeWhy).toBe("start-deadline");
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new "
+				+ "machine. Its AI provider's rate limit was reached (exit 1). The machine's log has the "
+				+ "details.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("never opens the pool's start breaker, however many people's keys are refused, and each stall says why", async () => {
+		let env = await poolServer();
+		try {
+			let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
+			let index = 0;
+			// Each document misses on 2 runners in a row, refused its key on each: 6 runners, 3 people.
+			for (let doc of docs) {
+				for (let miss = 0; miss < 2; miss++) {
+					let machine = await env.connectPool(`pool-${++index}`);
+					await env.runtime.plannerUsed(doc, false, "U_member");
+					expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+						.toEqual([doc]);
+					await startFailed(env, machine, doc, 2, "auth");
+					env.advance(POOL_RUNNER_START_DEADLINE_MS);
+					await env.req("GET", "/api/pool/demand", { login: "member" });
+					expect(env.runtime.runnerState(machine.id).closeWhy).toBe("start-deadline");
+				}
+				expect((await env.runtime.plannerStarting(doc))?.failure).toMatchObject({
+					code: "start-stalled",
+					reason: "It didn't start on 2 pool machines in a row: its AI provider refused the "
+						+ "sign-in or key it was given (exit 1). The machine's log has the details",
+				});
+			}
+			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+			expect(demand.startBreaker).toEqual({ state: "closed" });
 		} finally {
 			await env.cleanup();
 		}
@@ -1786,7 +1850,8 @@ describe("the pool's start breaker", () => {
 			await startFailed(env, machine, doc);
 		}
 		expect((await env.runtime.plannerStarting(doc))?.failure?.reason).toBe(
-			"It didn't start on 2 pool machines in a row",
+			"It didn't start on 2 pool machines in a row: it stopped before it connected (exit 1). "
+				+ "The machine's log has the details",
 		);
 	}
 

@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import {
 	checkedHow,
 	isStartFailureKind,
+	START_FAILURE_KINDS,
+	START_FAILURE_SIDE,
 	startFailureKind,
 	startFailureSaid,
 } from "./planner-start";
@@ -62,4 +64,13 @@ test("says a failed start in Chopin's words, naming how it ended and where its o
 	expect(startFailureSaid("other")).toBe(
 		"It stopped before it connected. The machine's log has the details",
 	);
+});
+
+test("says whose every kind of failed start is to fix: the machine's, or the person's own AI account", () => {
+	expect(START_FAILURE_KINDS.filter(kind => !START_FAILURE_SIDE[kind])).toEqual([]);
+	expect(START_FAILURE_KINDS.filter(kind => START_FAILURE_SIDE[kind] === "person")).toEqual([
+		"auth",
+		"rate-limited",
+		"quota",
+	]);
 });
