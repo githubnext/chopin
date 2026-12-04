@@ -513,6 +513,18 @@ type PlannerTurnRecord = {
 };
 type StartFailure = { attempts: number; reason: string; at: number; kind: StartFailureKind };
 
+/** A document's Planner's start, as `starts` keeps it. */
+type DocumentStart = {
+	/** Runners in a row it didn't start on. */
+	missed: number;
+	/** Why it last didn't, where its machine said. */
+	why?: string;
+	/** Since when it stalled, until someone asks for it again. */
+	stalledAt?: number;
+	/** Why it is starting again, until it attaches. */
+	again?: AgainReason;
+};
+
 /**
  * What Chopin saw itself of a machine starting a document's Planner, which needs nothing from its
  * connector: when it began to wait, and each time the connector asked for a credential to launch
@@ -976,10 +988,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				case "planner-started":
 					// It started: its misses so far are forgiven, and Planners start on the pool.
-					if (effect.document) {
-						startsMissed.delete(effect.document);
-						startingAgain.delete(effect.document);
-					}
+					if (effect.document) forgetStart(effect.document);
 					plannerStartedOnPool();
 					break;
 				case "released":
@@ -1168,11 +1177,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerReleased = new Set<string>();
 	/**
-	 * How many runners in a row each document's Planner didn't start on, and why it last didn't
-	 * where its machine said (`StartFailure.reason`); reset once it attaches to one, or someone asks
-	 * for it again.
+	 * Each document's Planner's start, as one record, so it all ends at once (`forgetStart`): how
+	 * many runners in a row it didn't start on, and why it last didn't where its machine said
+	 * (`StartFailure.reason`); since when it stalled for missing too often (`POOL_START_MISSES`),
+	 * until someone asks for it again; and why it is starting again
+	 * (`PlannerAttachment.again`), until it attaches.
 	 */
-	let startsMissed = new Map<string, { missed: number; why?: string }>();
+	let starts = new Map<string, DocumentStart>();
+	/**
+	 * A document's Planner's start ends: it attached, nobody has used its document for a while, its
+	 * document was deleted, or an operator reset the pool's start breaker. Every record of it goes:
+	 * its own (`starts`), and what each machine said or Chopin saw of starting it
+	 * (`forgetStartFailure`).
+	 */
+	function forgetStart(documentId: string) {
+		starts.delete(documentId);
+		forgetStartFailure(documentId);
+	}
+	/** Since when a document's Planner stalled for missing its start too often, if it did. */
+	function stalledSince(documentId: string) {
+		return starts.get(documentId)?.stalledAt;
+	}
 	/**
 	 * A document's Planner didn't start on its runner, which closes: by its deadline, or its backend
 	 * exited first (`how`). Its people are told it moved to a new machine, and why where its machine
@@ -1189,28 +1214,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!said || START_FAILURE_SIDE[said.kind] === "machine") {
 			breakerStep({ type: "miss", document: documentId, machine: machineId });
 		}
-		let missed = (startsMissed.get(documentId)?.missed ?? 0) + 1;
-		startsMissed.set(documentId, { missed, ...(said ? { why: said.reason } : {}) });
+		let missed = (starts.get(documentId)?.missed ?? 0) + 1;
+		let why = said ? { why: said.reason } : {};
 		if (missed < POOL_START_MISSES) {
-			startingAgain.set(documentId, how === "start-deadline" ? "start-moved" : "start-failed");
+			let again: AgainReason = how === "start-deadline" ? "start-moved" : "start-failed";
+			starts.set(documentId, { missed, ...why, again });
 			options.plannerNotice?.(
 				documentId,
 				NOTICES[how === "start-deadline" ? "start-moved" : how](said?.reason),
 			);
 			return;
 		}
-		startStalledAt.set(documentId, auth.clock().getTime());
-		startingAgain.delete(documentId);
+		// Stalled, it starts no more until someone asks: its status says so, not that it starts again.
+		starts.set(documentId, { missed, ...why, stalledAt: auth.clock().getTime() });
 		options.plannerNotice?.(documentId, NOTICES["start-stalled"](said?.reason));
 		options.plannerStatus?.(documentId);
 	}
-	/** Documents whose Planner missed its start deadline too often in a row, since when (`runnerStartMissed`). */
-	let startStalledAt = new Map<string, number>();
-	/**
-	 * Documents whose Planner is starting again, and why (`PlannerAttachment.again`): its last
-	 * machine didn't start it, or was lost. Forgotten once it attaches.
-	 */
-	let startingAgain = new Map<string, AgainReason>();
 	/** What the server log says as the pool's start breaker changes. */
 	const BREAKER_WORDS: Record<StartBreakerChange, string> = {
 		opened: `opened: Planners didn't start on ${POOL_START_BREAKER_MISSES} runners in a row, for `
@@ -1773,7 +1792,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Whether a document's Planner may wait in the pool's line for a machine: its document still
 	 * wants one (`wantsPoolPlanner`); it hasn't stalled for missing its start too often
-	 * (`startStalledAt`); and its runner wasn't released idle (`runnerReleased`), as open it would
+	 * (`stalledSince`); and its runner wasn't released idle (`runnerReleased`), as open it would
 	 * take a fresh runner at once and release it again. Only someone asking for it lifts either
 	 * (`plannerUsed`). Every path that puts a Planner in the line or binds it to a machine asks
 	 * this: placing it (`poolPlannerMachine`), putting it back when its machine was lost
@@ -1781,7 +1800,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * restart, puts nothing new in the line, and needn't.
 	 */
 	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
-		return !!channel && wantsPoolPlanner(channel) && !startStalledAt.has(channel.id)
+		return !!channel && wantsPoolPlanner(channel) && stalledSince(channel.id) === undefined
 			&& !runnerReleased.has(channel.id);
 	}
 	/**
@@ -2020,8 +2039,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!channel || channel.archivedAt) return;
 		// A turn asked of a Planner whose runner was released takes a fresh one, as does one that
 		// missed its start too often.
-		let unstalled = (ask || turn) && startStalledAt.delete(channel.id);
-		if (unstalled) startsMissed.delete(channel.id);
+		let unstalled = (ask || turn) && stalledSince(channel.id) !== undefined;
+		if (unstalled) forgetStart(channel.id);
 		let unreleased = (ask || turn) && runnerReleased.delete(channel.id) || unstalled;
 		let fresh = !inUse.has(channel.id) || unreleased;
 		inUse.set(channel.id, auth.clock().getTime());
@@ -2072,7 +2091,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			waiting?: number;
 			/** The machine is one of the pool's. */
 			pool?: true;
-			/** Why it is starting again, where it is (`startingAgain`). */
+			/** Why it is starting again, where it is (`DocumentStart.again`). */
 			again?: AgainReason;
 		} | undefined
 	> {
@@ -2099,7 +2118,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let said = reported
 				? { code: reported.kind, reason: reported.reason }
 				: silentReason(trail.launches, live.version);
-			let again = startingAgain.get(documentId);
+			let again = starts.get(documentId)?.again;
 			return {
 				login: live.login,
 				machineId,
@@ -2119,7 +2138,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		// Stopped for missing its start too often: why, until someone asks for it again.
-		let stalledAt = startStalledAt.get(documentId);
+		let stalledAt = stalledSince(documentId);
 		if (stalledAt !== undefined) {
 			return {
 				login: POOL_LOGIN,
@@ -2127,7 +2146,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				pool: true,
 				failure: {
 					attempts: POOL_START_MISSES,
-					reason: START_REASONS["start-stalled"](startsMissed.get(documentId)?.why),
+					reason: START_REASONS["start-stalled"](starts.get(documentId)?.why),
 					at: new Date(stalledAt).toISOString(),
 					code: "start-stalled",
 				},
@@ -2150,7 +2169,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		if (position !== undefined) {
-			let again = startingAgain.get(documentId);
+			let again = starts.get(documentId)?.again;
 			return {
 				login: POOL_LOGIN,
 				machineId: POOL_CHOICE,
@@ -2180,6 +2199,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (now - seen < PLANNER_IDLE_MS) continue;
 			inUse.delete(documentId);
 			runnerReleased.delete(documentId);
+			forgetStart(documentId);
 			yielding.delete(plannerItem(documentId));
 			let machineId = defaults.get(documentId);
 			defaults.delete(documentId);
@@ -2866,7 +2886,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (item.kind === "planner") {
 			// What its last turn changed in files, if its client said it wasn't saved, is gone with it.
 			lostUnsaved(item.documentId);
-			startingAgain.set(item.documentId, "machine-lost");
 			// Its placement goes, and the hold of its link there with it, so the machine that takes it
 			// next can attach; it waits again in the pool's line, at its place.
 			if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
@@ -2880,7 +2899,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// It needs what its document needs now, which may have changed since it was asked for. One
 			// that stalled, or whose runner was released idle, waits for someone to ask: never a runner
 			// nobody asked for.
-			if (mayQueuePlanner(channel)) poolQueue.enqueue({ ...item, needs: channel.needs ?? [] });
+			if (mayQueuePlanner(channel)) {
+				// It starts again for that: only one put back in line does.
+				starts.set(item.documentId, {
+					missed: 0,
+					...starts.get(item.documentId),
+					again: "machine-lost",
+				});
+				poolQueue.enqueue({ ...item, needs: channel.needs ?? [] });
+			}
 			return;
 		}
 		let investigation = await service.store.get(item.id);
@@ -4762,7 +4789,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * An operator's one lever after fixing what kept Planners from starting: the pool's start breaker
 	 * closes, so Planners take runners again at once, and every document's start stall
-	 * (`startStalledAt`) is cleared. A stalled document with messages waiting in its Chat's line
+	 * (`forgetStart`) is cleared. A stalled document with messages waiting in its Chat's line
 	 * for its Planner is asked for again at once, for whoever sent the first, so nobody has to send
 	 * again; any other is placed again once it is used.
 	 */
@@ -4770,10 +4797,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let who = await operator(request);
 		let stalled = await connections.locked("pool", async () => {
 			breakerStep({ type: "reset" });
-			let stalled = [...startStalledAt.keys()];
-			startStalledAt.clear();
-			// Every document's misses start over, not only the stalled ones': the fault is fixed.
-			startsMissed.clear();
+			let stalled = [...starts].filter(([, start]) => start.stalledAt !== undefined)
+				.map(([documentId]) => documentId);
+			// Every document's start starts over, not only the stalled ones': the fault is fixed.
+			for (
+				let documentId of new Set([
+					...starts.keys(),
+					...startFailures.keys(),
+					...startTrails.keys(),
+				])
+			) forgetStart(documentId);
 			return stalled;
 		});
 		let asked = 0;
@@ -6261,7 +6294,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					id => id !== channel.id,
 				);
 			}
-			forgetStartFailure(channel.id);
+			forgetStart(channel.id);
 			connections.wake(channel.repositoryId);
 		}
 	}

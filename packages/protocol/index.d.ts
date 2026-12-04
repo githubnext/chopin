@@ -321,7 +321,7 @@ export declare namespace Session {
 		 * With `planner-not-attached`, why, as a code a client reads instead of `message`
 		 * (`REFUSALS` in `@chopin/protocol/reasons`): `no-machine` (the pool has none for it),
 		 * `no-client`, `offline`, `reconnecting`, `waiting`, `still-starting`, `cant-start`,
-		 * `pool-start-paused`, `runner-moving` or `turn-unrecorded`.
+		 * `start-stalled`, `pool-start-paused`, `runner-moving` or `turn-unrecorded`.
 		 */
 		reason?: RefusalCode;
 	};

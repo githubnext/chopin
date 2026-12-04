@@ -4,6 +4,7 @@
  * failed, or it finished and opened its pull requests.
  */
 
+import { RUN_REASONS } from "@chopin/protocol/reasons";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { historyFor, progressFor } from "./lifecycle";
 
@@ -28,7 +29,7 @@ const UNFINISHED = "The build stopped before it finished.";
 
 /** What a person's Stop records as the build's error and its run's reason. */
 export function stoppedIn(login: string): string {
-	return `Stopped in Chopin by @${login}.`;
+	return RUN_REASONS["stopped-in-chopin"](login);
 }
 
 /** The first task the agent left blocked, with its title. */
