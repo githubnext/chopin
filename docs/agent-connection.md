@@ -437,7 +437,7 @@ chopin connect --planner https://chopin.example/octo-org/score/plan \
   --planner-command "my-planner --flag" --agent copilot
 ```
 
-`--planner` may repeat (or omit it to serve documents assigned to this machine in Chopin). `--planner-command` splits using POSIX quoting rules without shell expansion, or can be supplied as a JSON array in `CHOPIN_PLANNER_COMMAND`. Stdout and stderr stream line by line to the connector log with credentials and `--env` values redacted.
+`--planner` may repeat (or omit it to serve documents assigned to this machine in Chopin). `--planner-command` splits using POSIX quoting rules without shell expansion. Stdout and stderr stream line by line to the connector log with credentials and `--env` values redacted.
 
 The connector's Planner poll (`wait_for_work` with `planners`, and `leaving`: withdrawn documents whose launch here isn't gone yet) is answered with the documents to run. Two lists are sent even when the documents to run are unchanged, until they've been delivered once: `stopped` (why Chopin stopped asking for each document it no longer lists) and `yielded` (documents whose idle Planner [moved](#moving-an-idle-planner) to free the machine's room). A yielded backend still running gets time to exit by itself, then the connector stops it and removes its slot.
 
