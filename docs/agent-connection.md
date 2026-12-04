@@ -161,7 +161,7 @@ When no client is attached (including during grace periods or disconnected holds
 { "type": "flushed", "session": "", "turn": "", "flushed": false, "omitted?": [{ "reason": "", "path?": "", "bytes?": 0, "commits?": 0 }] }
 ```
 
-- **`start-failed` with `code: "session-held"`:** The session is still open on another machine (its Atomic open-session marker hasn't cleared), so the client did not start it from memory. Chopin doesn't count it against the machine: it waits 30 seconds and starts the session once more, then fails it with the client's words.
+- **`start-failed` with `code: "session-held"`:** The session is still open on another machine (its Atomic open-session marker hasn't cleared), so the client did not start it from memory. Chopin doesn't count it against the machine: it starts the session again every 30 seconds, up to three times (90 seconds, past the marker's 60), then fails it with the client's words. Answer at once rather than wait for the marker inside `start`: the 10 seconds still apply to each answer.
 - **`tools`:** Declares client-executed tool names (up to 256; cannot collide with host tool names; must be empty in `isolated` sessions) before emitting client `tool-call` parts.
 - **`host-tool-call`:** Calls a server tool with JSON string `input`. Each `toolCallId` is single-use per turn.
 - **`turn-end`:** Required once per turn. Stops any still-running host tools and withdraws their uncompleted Decisions.
@@ -173,12 +173,12 @@ Frames for ended turns/sessions are ignored (except `host-tool-call`, which rece
 
 ### Moving an idle Planner
 
-With `portable-idle`, the client sends `flushed` once per turn, after its `turn-end` (background jobs' turns too), possibly after the session's `destroy`:
+With `portable-idle`, the client sends `flushed` after each turn's `turn-end` (background jobs' turns too), possibly after the session's `destroy`. A later `flushed` for the same turn replaces an earlier one, as when a client says `flushed: false` (`background-work`) at once while the turn's background work still runs, then its final word once that work has stopped:
 
 - **`flushed: true`:** the turn's worktree snapshot (`snapshot`, Atomic's id of the session's latest capture; `null` before any) is committed to the repository's session store, and the session's Atomic session is closed.
 - **`flushed: false`:** the latest capture left something out (`omitted`, at most 32 entries: Atomic's short reason, such as `over-file-cap` or `submodule-changes`, or `uncaptured` / `not-stored`; a repository-relative `path`; its `bytes`; or how many `commits`). Nothing secret is reported.
 
-A Planner that has been idle (no turn running, no question open) for 5 minutes gives its machine's room to work waiting in the line only when its client offers the feature and its latest turn on this link was `flushed: true`. Chopin closes its link first (`refused` with `access-revoked`), then ends its copy on the machine (credentials, repository login, GitHub App tokens), and only then lets another machine take it. The machine's Planner poll is told in `yielded` (see [Planner backend commands](#planner-backend-commands)). The next turn starts a new session on whichever machine takes it, as every turn does, with the conversation in its instructions; the client there restores the worktree from the document's latest capture before it answers `started`. A client without the feature, a link that ran no turn yet, or a latest turn that wasn't saved never moves this way.
+A Planner that has been idle (no turn running, no question open) for 5 minutes gives its machine's room to work waiting in the line only when its client offers the feature and its latest turn on this link was `flushed: true`. Chopin closes its link first (`refused` with `access-revoked`), then ends its copy on the machine (credentials, repository login, GitHub App tokens), and only then lets another machine take it. The machine's Planner poll is told in `yielded` (see [Planner backend commands](#planner-backend-commands)). The next turn starts a new session on whichever machine takes it, as every turn does, with the conversation in its instructions; the client there restores the worktree from the document's latest capture before it answers `started`, within the 10 seconds a `start` allows. A client without the feature, a link that ran no turn yet, or a latest turn that wasn't saved never moves this way.
 
 If a machine stops abruptly after a turn its client said wasn't saved, Chopin says in the document's Chat: "The last turn's file changes were on a machine that stopped before they were saved; its messages are kept."
 

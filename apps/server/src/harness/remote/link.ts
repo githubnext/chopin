@@ -282,6 +282,12 @@ class SessionHeldError extends Error {}
 /** How long the server waits before starting a session the client said was still held elsewhere. */
 export const SESSION_HELD_RETRY_MS = 30_000;
 
+/**
+ * How many times a session held elsewhere is started again: 90 seconds in all, long enough for
+ * Atomic's open-session marker, which lapses 60 seconds after its process stops, to clear.
+ */
+const SESSION_HELD_RETRIES = 3;
+
 function within<T>(operation: Promise<T>, ms: number, message: string): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	return Promise.race([
@@ -2338,20 +2344,23 @@ export class AgentLink {
 			return await session.start();
 		} catch (error) {
 			await session.close(true);
-			// Held on another machine still: once more, after its marker has had time to clear.
+			// Held on another machine still: again after each wait, until its marker would have cleared.
 			if (error instanceof SessionHeldError && this.#state === "attached") {
-				await Bun.sleep(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
-				await this.#recheck();
-				let again = new RemoteSession(sessionId, planner, this.#port);
-				this.#sessions.set(sessionId, again);
-				try {
-					return await again.start();
-				} catch (retryError) {
-					await again.close(true);
-					throw retryError instanceof SessionHeldError
-						? new Error(`The machine refused the session: ${retryError.message}`)
-						: retryError;
+				let held = error;
+				for (let tries = 0; tries < SESSION_HELD_RETRIES; tries++) {
+					await Bun.sleep(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
+					await this.#recheck();
+					let again = new RemoteSession(sessionId, planner, this.#port);
+					this.#sessions.set(sessionId, again);
+					try {
+						return await again.start();
+					} catch (retryError) {
+						await again.close(true);
+						if (!(retryError instanceof SessionHeldError)) throw retryError;
+						held = retryError;
+					}
 				}
+				throw new Error(`The machine refused the session: ${held.message}`);
 			}
 			// When a client refuses `fork` (e.g. parent session evicted), fall back to `start`.
 			if (
