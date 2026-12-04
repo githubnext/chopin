@@ -61,6 +61,10 @@
 			"types": "./machine-store.ts",
 			"default": "./machine-store.ts"
 		},
+		"./machine-store.test-fixtures": {
+			"types": "./machine-store.test-fixtures.ts",
+			"default": "./machine-store.test-fixtures.ts"
+		},
 		"./document-url": {
 			"types": "./document-url.ts",
 			"default": "./document-url.ts"

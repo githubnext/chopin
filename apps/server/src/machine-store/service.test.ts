@@ -4,8 +4,10 @@ import { MachineCutoffError, Machines } from "../auth/machines";
 import { machine, owner } from "../storage/machine-contract";
 import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { machineStoreConfig } from "./config";
 import { FakeMachineStoreServer as FakeServer } from "./fake-server.test-fixtures";
-import { machineStoreName } from "./names";
+import { machineStoreName, REPOSITORY_DATABASE, REPOSITORY_LOGIN } from "./names";
+import { PostgresMachineStoreServer } from "./server";
 import { MachineStores } from "./service";
 
 const DAY = 86_400_000;
@@ -181,5 +183,48 @@ describe("people's machines' own database logins, as they are cleaned up", () =>
 		expect(await machines.revoke(laptop.id, userId)).toBe(true);
 		await stores.sweep();
 		expect(server.read).toEqual([[desk.role]]);
+	});
+});
+
+describe("what a pool machine is told of the database server", () => {
+	test("names its host, port and TLS, as an administrator set them, and a user and database that are none of the administrator's, a machine's or a repository's", async () => {
+		for (
+			let [env, administrators] of [
+				[
+					{ MACHINE_STORE_URL: "postgresql://chopin@db.internal:6432/chopin?sslmode=verify-full" },
+					["chopin"],
+				],
+				[
+					{ MACHINE_STORE_URL: "postgres://admin@db.internal/postgres", PGDATABASE: "ops" },
+					["admin", "postgres", "ops"],
+				],
+			] as const
+		) {
+			let config = machineStoreConfig(env)!;
+			let stores = new MachineStores({
+				storage: new MemoryStorage(),
+				server: new PostgresMachineStoreServer(config),
+				clock: () => new Date(),
+			});
+			try {
+				let told = new URL(stores.serverOnly().url);
+				let set = new URL(config.url);
+				expect([told.hostname, told.port, told.searchParams.get("sslmode")]).toEqual([
+					set.hostname,
+					set.port,
+					set.searchParams.get("sslmode"),
+				]);
+				for (let name of [told.username, told.pathname.slice(1)]) {
+					expect(name).toBeTruthy();
+					expect(administrators as readonly string[]).not.toContain(name);
+					expect(name).not.toMatch(/^m_/);
+					expect(name).not.toMatch(REPOSITORY_DATABASE);
+					expect(name).not.toMatch(REPOSITORY_LOGIN);
+				}
+				expect(told.password).toBe("");
+			} finally {
+				await stores.close();
+			}
+		}
 	});
 });

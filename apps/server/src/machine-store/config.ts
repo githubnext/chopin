@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 
+import { POOL_STORE_BRIDGE } from "@chopin/protocol/machine-store";
 import { REPOSITORY_DATABASE } from "./names";
 
 export type MachineStoreConfig = {
@@ -64,6 +65,13 @@ export function machineStoreConfig(
 	}
 	if (!url.hostname || !url.username) {
 		throw new Error("MACHINE_STORE_URL must name the server's host and its administrator role");
+	}
+	// The name a pool machine is told, which nothing logs in as or to (`POOL_STORE_BRIDGE`).
+	if (administratorDatabases(url, env).includes(POOL_STORE_BRIDGE)) {
+		throw new Error(
+			`MACHINE_STORE_URL can't name ${POOL_STORE_BRIDGE}, the user and database Chopin names to pool `
+				+ "machines and that nothing logs in as or to",
+		);
 	}
 	if (url.password || url.searchParams.has("password")) {
 		throw new Error(

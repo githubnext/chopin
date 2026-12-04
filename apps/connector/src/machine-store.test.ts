@@ -16,6 +16,10 @@ import { join } from "node:path";
 
 import { MACHINE_STORE_ADAPTER } from "@chopin/protocol/machine-store";
 import {
+	POOL_STORE_ANSWER,
+	REPOSITORY_STORE_ANSWER,
+} from "@chopin/protocol/machine-store.test-fixtures";
+import {
 	machineStoreLogin,
 	type RepositoryStoreCredential,
 	repositoryStoreLogin,
@@ -53,7 +57,7 @@ const LOGIN = {
 };
 
 /** The database server Chopin names for this machine's launches, which keeps no login of its own. */
-const SERVER = { url: "postgresql://db.example.com:5432/?sslmode=verify-full" };
+const SERVER = { url: POOL_STORE_ANSWER.url };
 
 let folders: string[] = [];
 function folder() {
@@ -413,7 +417,8 @@ describe("the database for agent sessions on the connector", () => {
 		});
 		try {
 			let url = `http://127.0.0.1:${server.port}`;
-			answers.push({ status: 200, body: { ...SERVER, repositoriesOnly: true } });
+			// Chopin's answer, as its own tests check its route gives it.
+			answers.push({ status: 200, body: POOL_STORE_ANSWER });
 			expect(await machineStoreLogin(url, "chopin_m_token")).toEqual(SERVER);
 			// An older Chopin's login of the machine's own: its password is never kept.
 			answers.push({ status: 200, body: { ...SERVER, password: "p" } });
@@ -678,18 +683,17 @@ describe("a launch's own login to its repository's database on the connector", (
 		});
 		try {
 			let url = `http://127.0.0.1:${server.port}`;
-			let login = `${REPOSITORY_A}_0123456789abcdef`;
-			let answer = {
-				url: `postgresql://${login}@db.example.com:5432/${REPOSITORY_A}`,
-				password: "p",
-				login,
-				expiresAt: 1,
-			};
-			answers.push({ status: 200, body: answer });
-			expect(await repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).toEqual(answer);
+			// Chopin's answer, as its own tests check its route gives one.
+			answers.push({ status: 200, body: REPOSITORY_STORE_ANSWER });
+			expect(await repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).toEqual(
+				REPOSITORY_STORE_ANSWER,
+			);
 			answers.push({ status: 404, body: { error: "not-found" } });
 			expect(await repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).toBeUndefined();
-			answers.push({ status: 200, body: { ...answer, login: `${REPOSITORY_A}_ffffffffffffffff` } });
+			answers.push({
+				status: 200,
+				body: { ...REPOSITORY_STORE_ANSWER, login: `${REPOSITORY_A}_ffffffffffffffff` },
+			});
 			await expect(repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).rejects.toThrow(
 				UNUSABLE_STORE_LOGIN,
 			);

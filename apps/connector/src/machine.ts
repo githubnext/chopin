@@ -31,9 +31,10 @@ import {
 	NO_AI_ACCOUNT_RUN,
 } from "@chopin/protocol/ai-credentials";
 import {
-	passwordlessStoreUrl,
+	type MachineStoreAnswer,
+	machineStoreAnswer,
+	repositoryStoreAnswer,
 	type RepositoryStoreLogin,
-	storeServerUrl,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
 import {
@@ -1018,16 +1019,10 @@ export async function machineStoreLogin(
 		throw error;
 	}
 	// The database server alone, where its launches ask logins of their own: the machine keeps none.
-	if (!storeServerUrl(value.url)) throw new Error(UNUSABLE_STORE_LOGIN);
-	return { url: value.url };
+	let answer = machineStoreAnswer(value);
+	if (!answer) throw new Error(UNUSABLE_STORE_LOGIN);
+	return answer;
 }
-
-/**
- * What Chopin answers a machine about its database for agent sessions: the database server alone,
- * where each launch asks a login of its own to its repository's database. A pool machine has no
- * login of its own.
- */
-export type MachineStoreAnswer = { url: string };
 
 /** What a launch shows Chopin for its login to its repository's database: its Planner credential or its run credential. */
 export type RepositoryStoreCredential = { planner: string } | { run: string };
@@ -1049,20 +1044,9 @@ export async function repositoryStoreLogin(
 		if (error instanceof ConnectorError && error.status === 404) return undefined;
 		throw error;
 	}
-	if (
-		!passwordlessStoreUrl(value.url) || typeof value.password !== "string" || !value.password
-		|| typeof value.login !== "string" || new URL(value.url).username !== value.login
-		|| typeof value.expiresAt !== "number"
-	) {
-		throw new Error(UNUSABLE_STORE_LOGIN);
-	}
-	return {
-		url: value.url,
-		password: value.password,
-		login: value.login,
-		expiresAt: value.expiresAt,
-		...typeof value.validMs === "number" ? { validMs: value.validMs } : {},
-	};
+	let login = repositoryStoreAnswer(value);
+	if (!login) throw new Error(UNUSABLE_STORE_LOGIN);
+	return login;
 }
 
 /** Ends a launch's login to its repository's database, as the launch has ended. */

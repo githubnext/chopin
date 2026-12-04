@@ -79,6 +79,26 @@ describe("MACHINE_STORE_URL", () => {
 		);
 	});
 
+	test("refuses an administrator who logs in as, or to, the name pool machines are told, which nothing does", () => {
+		for (
+			let env of [
+				{ MACHINE_STORE_URL: "postgresql://pool-store-bridge@db.example.com/postgres" },
+				{ MACHINE_STORE_URL: "postgresql://admin@db.example.com/pool-store-bridge" },
+				{
+					MACHINE_STORE_URL: "postgresql://admin@db.example.com/postgres?dbname=pool-store-bridge",
+				},
+				{
+					MACHINE_STORE_URL: "postgresql://admin@db.example.com/",
+					PGDATABASE: "pool-store-bridge",
+				},
+			]
+		) {
+			expect(() => machineStoreConfig(env), JSON.stringify(env)).toThrow(
+				"MACHINE_STORE_URL can't name pool-store-bridge",
+			);
+		}
+	});
+
 	test("takes the databases a service keeps open to every role, never one machines must not reach", () => {
 		let base = { MACHINE_STORE_URL: "postgresql://admin@db.example.com/control" };
 		expect(

@@ -1,4 +1,4 @@
-import { MACHINE_STORE_REASON_LIMIT } from "@chopin/protocol/machine-store";
+import { MACHINE_STORE_REASON_LIMIT, POOL_STORE_BRIDGE } from "@chopin/protocol/machine-store";
 import { databasesNamed, MachineStoreRefusal } from "./server";
 
 import type { StoredMachineDatabase } from "../storage/model";
@@ -35,15 +35,13 @@ export class MachineStores {
 	}
 
 	/**
-	 * The database server a pool machine's launches log in to, as a URL with no login in it: a pool
-	 * machine gets no role or database of its own, only each launch's login to its repository's,
-	 * which names this same host and port.
+	 * The database server a pool machine's launches log in to: a pool machine gets no role or
+	 * database of its own, only each launch's login to its repository's, which names this same host
+	 * and port. The user and database the URL names (`POOL_STORE_BRIDGE`) exist nowhere and are
+	 * never logged in as or to: chopin 0.0.67 takes no answer without them.
 	 */
 	serverOnly(): { url: string; repositoriesOnly: true } {
-		let url = new URL(this.#options.server.loginUrl("chopin"));
-		url.username = "";
-		url.pathname = "/";
-		return { url: url.href, repositoriesOnly: true };
+		return { url: this.#options.server.loginUrl(POOL_STORE_BRIDGE), repositoriesOnly: true };
 	}
 
 	async disable(machineId: string): Promise<void> {

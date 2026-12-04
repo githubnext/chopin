@@ -190,6 +190,7 @@ Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQ
 - Chopin revokes `PUBLIC` `CONNECT` on other databases and verifies isolation live. List cloud-managed system databases that cannot revoke `PUBLIC` in `MACHINE_STORE_OPEN_DATABASES` (never list user-data or SQL-capture databases).
 - Keep Atomic versions aligned across pool VM images sharing a repository database. Recover damaged repository sessions from PostgreSQL backups.
 - Logins drop on `POST /api/connector/repository-store/end`, Planner end, or VM revocation; expired roles sweep every 5 minutes.
+- A pool VM itself gets no login: `POST /api/connector/machine-store` names only the server's host and port, with the placeholder user and database `pool-store-bridge`, which nothing logs in as or to (chopin 0.0.67 needs them). `MACHINE_STORE_URL` can't name `pool-store-bridge` as its role or database.
 
 ### Writer lease
 
