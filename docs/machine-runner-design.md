@@ -1,19 +1,19 @@
 # Machine runner design
 
-> **Status note:** This design record tracks planned paired-machine features not yet shipped: automatic idle-gated connector updates, one-command `chopin setup`, `.chopin/blueprint.yaml` snapshots, and live VM desktop/browser views.
+> **Status note:** This design record tracks planned machine features not yet shipped: `.chopin/blueprint.yaml` snapshots and live VM desktop/browser views. Automatic idle-gated connector updates and one-command `chopin setup` were planned for people's own machines, which Chopin no longer runs: every machine is a pool machine the server owns, made from an image and replaced rather than updated (see [Run a pool machine](chopin-cli.md#run-a-pool-machine)).
 >
-> Isolation for runs and Planners has shipped on **Linux NVX microVMs** ([Agents in Linux microVMs](sessions/linux.md)) and **Windows isolation sessions via MXC** ([Agents in Windows sessions](sessions/windows.md))—see [Isolated agent sessions](sessions/README.md). User AI accounts and repository-scoped GitHub App tokens have also shipped (see [Hosted agent](hosted-agent.md#ai-credentials) and [GitHub App identity](github-app-identity.md)).
+> Isolation for runs and Planners has shipped on **Linux MXC sandboxes** ([Agents in Linux MXC sandboxes](sessions/linux.md)) and **Windows isolation sessions via MXC** ([Agents in Windows sessions](sessions/windows.md))—see [Isolated agent sessions](sessions/README.md). An earlier release ran each launch on a person's own Linux machine in an NVX microVM. User AI accounts and repository-scoped GitHub App tokens have also shipped (see [Hosted agent](hosted-agent.md#ai-credentials) and [GitHub App identity](github-app-identity.md)).
 
 ## Status at a glance
 
-| Stage | Topic                                  | Status                                                                                                                                      |
-| ----- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | Automatic idle-gated connector updates | Planned (design below)                                                                                                                      |
-| 2     | One-command `chopin setup`             | Partially shipped (`install.sh` / `install.ps1` + `connect` and `chopin windows setup`; unified `setup` subcommand planned)                 |
-| 3 & 4 | Isolated runs                          | **Shipped** via [Linux NVX microVMs](sessions/linux.md) and [Windows isolation sessions](sessions/windows.md), with no unsandboxed fallback |
-| 5     | `.chopin/blueprint.yaml` and snapshots | Planned (design below)                                                                                                                      |
-| 6     | Desktop, Chrome, live view, recordings | Planned (design below)                                                                                                                      |
-| 7     | Pool machines the server owns          | **Shipped** (design below; see [The pool](chopin-cli.md#the-pool))                                                                          |
+| Stage | Topic                                  | Status                                                                                                                                       |
+| ----- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | Automatic idle-gated connector updates | Superseded: pool machines are replaced by a new image, never updated                                                                         |
+| 2     | One-command `chopin setup`             | Superseded: an operator pairs pool machines, by key or by a VM's identity                                                                    |
+| 3 & 4 | Isolated runs                          | **Shipped** via [Linux MXC sandboxes](sessions/linux.md) and [Windows isolation sessions](sessions/windows.md), with no unsandboxed fallback |
+| 5     | `.chopin/blueprint.yaml` and snapshots | Planned (design below)                                                                                                                       |
+| 6     | Desktop, Chrome, live view, recordings | Planned (design below)                                                                                                                       |
+| 7     | Pool machines the server owns          | **Shipped** (design below; see [The pool](chopin-cli.md#the-pool))                                                                           |
 
 ## Goal
 
@@ -25,14 +25,14 @@ This roadmap builds on ideas from four reference systems reviewed in November 20
 
 - **Devin (blueprints, Outposts, computer use):** Dedicated VM per session; `.chopin/blueprint.yaml` with `initialize`, `maintenance`, `knowledge`, and `clone`; outbound-only worker connections; and VM desktop/Chrome CDP (port 29229) with live viewing and test recordings.
 - **Microsandbox and smolvm:** Early microVM runtimes evaluated before NVX (a Microsandbox 0.7.13 spike tested sub-second boot, default-deny egress, and proxy secret substitution on Ubuntu 24.04 KVM).
-- **Process sandboxes (`srt`, Landlock/`seccomp_unotify`, MXC process sandbox):** Evaluated as fallbacks where virtualization was absent. An earlier milestone shipped an OS process sandbox through MXC (`@microsoft/mxc-sdk`: Seatbelt on macOS, bubblewrap on Linux, ProcessContainer on Windows 11 24H2+) with a loopback allow-list proxy, replacing the earlier Microsandbox + `srt` + Landlock proposal; it was later replaced by NVX microVMs on Linux and Windows isolation sessions via MXC on Windows 11 26H2+.
+- **Process sandboxes (`srt`, Landlock/`seccomp_unotify`, MXC process sandbox):** Evaluated as fallbacks where virtualization was absent. An earlier milestone shipped an OS process sandbox through MXC (`@microsoft/mxc-sdk`: Seatbelt on macOS, bubblewrap on Linux, ProcessContainer on Windows 11 24H2+) with a loopback allow-list proxy, replacing the earlier Microsandbox + `srt` + Landlock proposal; it was later replaced by NVX microVMs on Linux and Windows isolation sessions via MXC on Windows 11 26H2+, and NVX in turn by MXC sandboxes on Linux pool machines.
 - **Computer-use tools and PR attachments:** `agent-browser` (Chrome CDP), `agent-desktop` (Linux AT-SPI over Xvfb + openbox), and `gh pr comment --attach` for attaching screenshots and videos.
 
 ## Baseline decisions
 
 1. **Follow Devin's environment model:** Isolated runs, repository blueprints, and optional VM desktop/browser workflows (Stages 3, 5, 6).
 2. **Use `.chopin/blueprint.yaml`:** Support `initialize`, `maintenance`, `knowledge`, and `clone`, drafted by an agent and compiled into reusable snapshots (Stage 5).
-3. **Open-source isolation backends:** Originally Microsandbox with process-sandbox fallbacks; now shipped via [Linux NVX microVMs](sessions/linux.md) and [Windows isolation sessions](sessions/windows.md) ([overview](sessions/README.md)).
+3. **Open-source isolation backends:** Originally Microsandbox with process-sandbox fallbacks; now shipped via [Linux MXC sandboxes](sessions/linux.md) and [Windows isolation sessions](sessions/windows.md) ([overview](sessions/README.md)).
 4. **Repository-scoped GitHub App tokens and proxy-only egress:** Shipped via [GitHub App identity](github-app-identity.md) and `chopin`'s allow-list proxy.
 5. **One-command setup with a short-lived pairing key:** No AI or GitHub login prompt during install, and at most one elevation prompt for OS setup.
 6. **Automatic updates enabled by default:** User-level self-updating background binary gated on idle state, verified against a signed manifest, with automatic rollback via a separate launcher binary.
@@ -42,6 +42,8 @@ This roadmap builds on ideas from four reference systems reviewed in November 20
 ## Planned stages
 
 ### Stage 1: automatic connector updates
+
+> **Superseded.** This stage was for people's own machines. Pool machines never update themselves: an image with the new release replaces them, and `chopin update` is gone.
 
 **Goal:** Every `chopin` background service updates itself to the server's recommended release within ~1 hour whenever idle. If the server raises its minimum protocol, older connectors stop claiming new work, let active work finish, and update once idle. Broken releases roll back automatically.
 
@@ -72,9 +74,11 @@ The OS service starts `chopin-launcher launch` (an untouched copy of the last ve
 3. **Probation:** `chopin-launcher` increments `starts` before spawning the new binary. The new binary updates `update.json` as it connects (`waiting-for-server`, `refused`, `connected`). Reaching `connected` ends probation and refreshes `chopin-launcher`.
 4. **Rollback:** If `starts` exceeds 3 (crash loop), or the binary stays `refused` or silent for 10 minutes while Chopin answers the launcher's own health checks, `chopin-launcher` restores `chopin.previous`, marks the bad version skipped, and reports the rollback to **Machines**. Server outages never trigger false rollbacks.
 
-`chopin update` remains available for manual updates (`--now` skips the idle gate, `--allow-downgrade` allows older versions), and `chopin status --json` exposes `update` (`current`, `waiting-for-idle`, `required`, `downloading`, `probation`, `rolled-back`, or `off`).
+The design kept `chopin update` for manual updates (`--now` skipping the idle gate, `--allow-downgrade` allowing older versions), and had `chopin status --json` expose `update` (`current`, `waiting-for-idle`, `required`, `downloading`, `probation`, `rolled-back`, or `off`).
 
 ### Stage 2: one-command install (`chopin setup`)
+
+> **Superseded.** This stage was for people's own machines. An operator pairs a pool machine with a pool pairing key or its VM's identity.
 
 **Goal:** **Add machine** generates one command carrying a 10-minute pairing key that installs `chopin`, pairs, downloads runtime assets from the signed manifest, configures the background service, and pre-builds required runtimes:
 
@@ -96,7 +100,7 @@ The early proposal kept the agent loop on the host inside a process sandbox and 
 
 What shipped instead runs each agent directly inside an isolated environment with no host-side agent execution and no unsandboxed fallback:
 
-- **Linux:** [NVX microVMs](sessions/linux.md) with read-only EROFS images, guest-local Git clones, and proxy-only networking.
+- **Linux:** [MXC sandboxes](sessions/linux.md) on pool machines, with read-only tools, launch-local Git clones, and proxy-only networking. An earlier release ran NVX microVMs with read-only EROFS images on people's own machines.
 - **Windows:** [Windows isolation sessions](sessions/windows.md) via MXC with temporary agent accounts, private desktops, read-only tools directories, ProjFS checkouts, and isolated network compartments.
 
 ### Stage 5: blueprints and snapshots

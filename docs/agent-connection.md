@@ -443,7 +443,7 @@ The connector's Planner poll (`wait_for_work` with `planners`, and `leaving`: wi
 
 ### Environment
 
-Each Planner launch (Linux microVM or Windows isolation session) receives the connector's `--env` values plus:
+Each Planner launch (Linux MXC sandbox or Windows isolation session) receives the connector's `--env` values plus:
 
 | Variable                         | Value                                                                                   |
 | -------------------------------- | --------------------------------------------------------------------------------------- |
@@ -477,7 +477,7 @@ The connector mints a 15-minute `chopin_p_` token via `POST /api/connector/plann
 2. When `CHOPIN_AI=chopin`, advertise `ai-credentials` and route model calls through the session's `ai` grants with `x-chopin-launch`.
 3. Connect to `/api/v1/agent` (`chopin.agent.v1`) and `attach` to `CHOPIN_DOCUMENT`.
 4. Negotiate `resumable-sessions` (recommended), re-read `CHOPIN_PLANNER_TOKEN_FILE` before reconnecting or after `401`, retry `503` / `retry: true`, and exit cleanly on `detach`, final `refused`, or deleted token file. On a final `refused`, close your sessions before exiting: Chopin ends the link that way when it [moves the Planner to another machine](#when-a-planner-moves-to-another-machine).
-5. Keep nothing you need only in memory or on the disk when the machine stops you. The machine's stop gives a backend no signal to act on: on Linux it ends the microVM at once, and on Windows it ends the backend's session after 5 seconds.
+5. Keep nothing you need only in memory or on the disk when the machine stops you. The machine's stop gives a backend no signal to act on: on Linux it ends the MXC sandbox at once, and on Windows it ends the backend's session after 5 seconds.
 
 The connector supervises crashed backends with exponential backoff (1 s to 5 min, resetting after 1 min uptime).
 

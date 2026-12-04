@@ -140,39 +140,38 @@ Type `#` in Chat to link other documents in the same repository, published resea
 
 Chat messages also update blank or auto-generated document titles without overwriting a title a person set. Under `copilot-sdk`, the first eligible writer to trigger a title update, Planner turn, or research task supplies the document's GitHub App token for repository tools until their session ends or the server restarts (there is no manual transfer button). Each Planner turn and background worker runs Copilot on the GitHub token—and Copilot seat—of the person who caused it. See [Hosted agent](docs/hosted-agent.md#ownership) for details.
 
-## Use your own machine
+## Run a pool machine
 
-The `chopin` CLI connects a computer or VM you control to your Chopin server. Builds, local investigations, and remote Planner sessions then run on your machine for any repository you can push to.
+Chopin runs every document's work on its server's pool, which the **Machines** page (`/machines`) shows. The `chopin` CLI runs a computer or VM as one of those pool machines: an operator mints a one-time pool pairing key for the machine, and it runs the Planners, builds, and investigations of everyone the server admits, each with its requester's own GitHub token and AI accounts.
 
-Your machine needs **Linux on x86_64 with KVM or MSHV**, or **Windows 11 26H2 or later**. You do not need to install or sign in to a coding agent on the host because `chopin` isolates every agent, Planner, and build:
+A pool machine needs **Linux on x86_64**, or **Windows 11 26H2 or later**. You do not need to install or sign in to a coding agent on the host because `chopin` isolates every agent, Planner, and build:
 
-- **Linux:** Runs each launch inside a lightweight Linux virtual machine (an [NVX](https://github.com/microsoft/nvx) microVM) with the agent pre-installed (see [Agents in Linux microVMs](docs/sessions/linux.md)).
-- **Windows:** Runs each launch in its own Windows isolation session, never a microVM (see [Agents in Windows sessions](docs/sessions/windows.md)).
+- **Linux:** Runs each launch in an MXC sandbox of its own, with the agent's tools read-only (see [Agents in Linux MXC sandboxes](docs/sessions/linux.md)).
+- **Windows:** Runs each launch in its own Windows isolation session (see [Agents in Windows sessions](docs/sessions/windows.md)).
 
-Install `chopin` and connect from any folder, pointing `CHOPIN_URL` at your server:
+Install `chopin` and connect from any folder, pointing `CHOPIN_URL` at your server and giving the pool pairing key and the pool size the machine was made for:
 
 ```bash
 curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh
-CHOPIN_URL=https://your-chopin-instance.example chopin connect --agent copilot
+CHOPIN_URL=https://your-chopin-instance.example CHOPIN_POOL_KEY=chopin_pk_… \
+  chopin connect --capability size:8 --agent copilot --install-service
 ```
 
-On the first run, `chopin connect` pairs your machine, saves the server URL, and clones repositories on demand when work arrives. Pass `--checkout <path>` to use an existing local folder instead. By default it runs in your terminal and stops when you close it; add `--install-service` on a server or VM so it keeps running after you log out.
+On the first run, `chopin connect` pairs the machine, saves the server URL, and installs the background service so it keeps running after you log out. Each launch clones its own repository with its own token, and nothing of it is kept after it ends.
 
 Pick a built-in coding agent with `--agent`:
 
-| Agent                                                                                               | In its microVMs                                | Connect with      | Tested with Chopin |
+| Agent                                                                                               | In its sandboxes                               | Connect with      | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | Yes                |
 | [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.30`, `@bastani/atomic-acp@0.0.29` | `--agent atomic`  | Yes                |
 
-For any other agent that speaks the Agent Client Protocol (ACP), pass its command after `--`, such as `chopin connect -- my-agent --acp`. If you also use Atomic directly on your own machine, install it with Atomic's standalone installer (`curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh`, or `install.ps1` on Windows) and update it with `atomic update`.
-
-Chopin runs every document's work on its server's pool, which the **Machines** page (`/machines`) shows. An operator adds machines to it; see [Run a pool machine](docs/chopin-cli.md#run-a-pool-machine) and [Use your own machine with Chopin](docs/chopin-cli.md) for Windows setup, background services, and the full CLI guide.
+For any other agent that speaks the Agent Client Protocol (ACP), pass its command after `--`, such as `chopin connect -- my-agent --acp`. See [Run a machine for Chopin's pool](docs/chopin-cli.md) for Windows setup, image builds, background services, and the full CLI guide.
 
 ## Current boundaries
 
 - **GitHub.com only.** GitHub Enterprise Server is not supported.
-- **Repository reads.** Under `copilot-sdk`, the Planner reads the repository's default branch as it stood when the session started, unless a local investigation supplies a specific commit. Code search stays inside that one repository. The Planner sees local files or uncommitted edits only under `HARNESS=atomic` or a remote Planner on a paired machine.
+- **Repository reads.** Under `copilot-sdk`, the Planner reads the repository's default branch as it stood when the session started, unless a local investigation supplies a specific commit. Code search stays inside that one repository. The Planner sees local files or uncommitted edits only under `HARNESS=atomic` or a remote Planner on a pool machine.
 - **Authentication and access.** Every browser user signs in with GitHub, must pass any server allowlist, and needs repository access through the GitHub App installation. Public repositories do not make Chopin documents public. Read access lets you view documents; push or admin access lets you create, edit, and call the Planner. External MCP callers must pass the server allowlist and authorize repositories with their own bearer token without needing an App installation. See [Authentication](docs/authentication.md) and [Repository channels](docs/channels.md).
 - **Data sent to model providers.** Document text, Chat messages, and repository excerpts selected by the Planner are sent to the active model provider (GitHub Copilot under `copilot-sdk`, the `HARNESS_AUTH` provider under `HARNESS=atomic`, or the connected client under `HARNESS=remote`). Background jobs send only the data needed for that job. Public web research sends only your submitted brief, though the search worker may refine queries.
 - **Credentials and storage.** Hosted GitHub tokens are stored encrypted in PostgreSQL using `SESSION_ENCRYPTION_KEY`, which stays outside the database. [Local device mode](docs/authentication.md#local-device-flow-sign-in) stores credentials in your OS keychain or a local file you approve. Documents, Chat history, Decisions, research data, background jobs, and sessions live in PostgreSQL. See [Storage](docs/storage.md) and [Hosted agent](docs/hosted-agent.md).
@@ -185,7 +184,7 @@ Chopin runs every document's work on its server's pool, which the **Machines** p
 
 | Topic                                      | Document                                                     |
 | ------------------------------------------ | ------------------------------------------------------------ |
-| Connect your own machine (`chopin` CLI)    | [Use your own machine with Chopin](docs/chopin-cli.md)       |
+| Run a pool machine (`chopin` CLI)          | [Run a machine for Chopin's pool](docs/chopin-cli.md)        |
 | CLI file layout, service, and JSON output  | [chopin CLI reference](docs/chopin-cli-reference.md)         |
 | Capture and settle open decisions          | [Decisions](docs/decisions.md)                               |
 | Automatic participation in Chat            | [Automatic participation](docs/conversation-initiative.md)   |
@@ -201,7 +200,7 @@ Chopin runs every document's work on its server's pool, which the **Machines** p
 | Deploy and operate a Chopin server       | [Self-hosting](docs/self-hosting.md)                    |
 | Overlap restarts with zero downtime      | [Deploys nobody can see](docs/zero-downtime-deploys.md) |
 | Configure GitHub sign-in and access      | [Authentication](docs/authentication.md)                |
-| Let paired machines push as Chopin's App | [GitHub App identity](docs/github-app-identity.md)      |
+| Pool machines push as the Chopin App bot | [GitHub App identity](docs/github-app-identity.md)      |
 
 ### Architecture and reference
 
@@ -213,7 +212,7 @@ Chopin runs every document's work on its server's pool, which the **Machines** p
 | Hosted Planner harnesses and AI credentials | [Hosted agent (Planner)](docs/hosted-agent.md)         |
 | Remote Planner WebSocket protocol           | [Agent connection](docs/agent-connection.md)           |
 | Isolated agent sessions (Linux vs. Windows) | [Isolated agent sessions](docs/sessions/README.md)     |
-| Linux microVM sandboxes and resources       | [Agents in Linux microVMs](docs/sessions/linux.md)     |
+| Linux MXC sandboxes and resources           | [Linux MXC sandboxes](docs/sessions/linux.md)          |
 | Windows isolation sessions and setup        | [Agents in Windows sessions](docs/sessions/windows.md) |
 | Planned machine runner roadmap              | [Machine runner design](docs/machine-runner-design.md) |
 | Durable background jobs and workers         | [Background jobs and workers](docs/background-jobs.md) |

@@ -1,17 +1,17 @@
-# Use your own machine with Chopin
+# Run a machine for Chopin's pool
 
-The `chopin` CLI connects a computer or VM you control to your Chopin server. Connected machines and server-owned pool machines form one pool that runs builds, codebase investigations, and remote Planners for any GitHub repository the machine's owner can push to.
+The `chopin` CLI runs a computer or VM as one of your Chopin server's pool machines. The server owns every machine that runs its work: an operator pairs the machine once, and it runs the Planners, builds, and investigations of everyone the server admits, for any GitHub repository the requester can push to. Each launch runs in a sandbox of its own, with its requester's own GitHub token and AI accounts. Nobody pairs a machine of their own.
 
-Your machine makes only outbound requests to Chopin. The Chopin server never connects inward to your machine, and the browser never reads your local files directly.
+The machine makes only outbound requests to Chopin. The Chopin server never connects inward to it, and the browser never reads its files.
 
 ## Terminal or service?
 
-Run `chopin connect` in your terminal to try it out, or install the background service so your machine stays connected after you close your terminal or SSH session.
+Run `chopin connect` in a terminal to try a machine out, or install the background service so the machine stays connected after you close your terminal or SSH session.
 
 | Mode               | How it behaves                                                                                                                                                       | Best for                    |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `chopin connect`   | Runs in the foreground and stops when you close the terminal or SSH session.                                                                                         | Trying it out locally       |
-| Background service | Runs in the background and restarts after reboots. Closing SSH does not stop it. On Linux it keeps running after logout; on Windows it runs while you are signed in. | Remote machines and servers |
+| `chopin connect`   | Runs in the foreground and stops when you close the terminal or SSH session.                                                                                         | Trying a machine out        |
+| Background service | Runs in the background and restarts after reboots. Closing SSH does not stop it. On Linux it keeps running after logout; on Windows it runs while you are signed in. | Pool machines and their VMs |
 
 `chopin service install` copies settings from your last `chopin connect`. Passing `--install-service` to `chopin connect` connects once and installs the service automatically. See [Keep it running](#keep-it-running) for OS details.
 
@@ -19,11 +19,11 @@ Run `chopin connect` in your terminal to try it out, or install the background s
 
 Chopin runs every Planner, build, and investigation on its server's pool (see [The pool](#the-pool)), so its **Machines** page shows the pool and offers no way to pair a machine of your own. An operator adds machines to the pool (see [Run a pool machine](#run-a-pool-machine)).
 
-**Supported machines:** **Linux on x86_64 with KVM or MSHV**, or **Windows 11 26H2 or later** (x64 or Arm64). You do not need to install or sign in to a coding agent on the host, because `chopin` isolates every agent, Planner, and build:
+**Supported machines:** **Linux on x86_64**, or **Windows 11 26H2 or later** (x64 or Arm64). You do not need to install or sign in to a coding agent on the host, because `chopin` isolates every agent, Planner, and build:
 
-- **Linux:** Runs each launch inside a lightweight Linux virtual machine (an [NVX microVM](sessions/linux.md)).
+- **Linux:** Runs each launch in its own [MXC sandbox](sessions/linux.md). It needs no hardware virtualization, but the machine's image needs bubblewrap and two AppArmor profiles (see [What a pool machine's image needs](sessions/linux.md#what-a-pool-machines-image-needs)).
 - **Windows:** Runs each launch in its own [Windows isolation session](sessions/windows.md) with its own temporary account, desktop, and network (requires one-time `chopin windows setup`).
-- **macOS and Linux on Arm:** Can install `chopin`, but cannot run Chopin jobs.
+- **macOS and Linux on Arm:** Can install `chopin`, but cannot run Chopin's work.
 
 See [Isolated agent sessions](sessions/README.md), [Coding agents](#coding-agents), and [Sandbox](#sandbox).
 
@@ -51,49 +51,29 @@ chopin --version
 
 ## Connect
 
-Run `chopin connect` from any folder with your server URL in `CHOPIN_URL` and your chosen agent in `--agent`:
+An operator of your Chopin server (`CHOPIN_OPERATORS`) mints a one-time pool pairing key for the machine's label. Run `chopin connect` from any folder with your server URL in `CHOPIN_URL`, the key in `CHOPIN_POOL_KEY`, the pool size the machine was made for, and your chosen agent in `--agent`:
 
 ```sh
-CHOPIN_URL=https://your-chopin-instance.example chopin connect --agent copilot
+CHOPIN_URL=https://your-chopin-instance.example CHOPIN_POOL_KEY=chopin_pk_… \
+  chopin connect --capability size:8 --agent copilot
 ```
 
-Once connected, `chopin` saves `CHOPIN_URL` so later commands reuse it automatically (defaulting to `https://chopin.githubnext.com` if unset).
+Once connected, `chopin` saves `CHOPIN_URL` so later commands reuse it automatically (defaulting to `https://chopin.githubnext.com` if unset). The key pairs the machine once and is never saved; later connects use the machine token it was given (see [Run a pool machine](#run-a-pool-machine)).
 
-On first run without a pairing key, `chopin connect` pairs through your browser:
-
-1. Open the printed link and sign in to Chopin.
-2. Confirm the 8-character code matches your terminal.
-
-Pairing lasts until you [disconnect the machine](#disconnect) and survives server restarts, deploys, and browser logouts. Running builds also survive server restarts because the connector keeps the agent running and reattaches its heartbeat when Chopin returns (see [Trouble connecting](local-experiments.md#trouble-connecting)).
+Pairing lasts until the machine is [disconnected](#disconnect) and survives server restarts and deploys. Running builds also survive server restarts because the connector keeps the agent running and reattaches its heartbeat when Chopin returns (see [Trouble connecting](local-experiments.md#trouble-connecting)).
 
 Once connected, you see:
 
 ```text
 ✓ Connected.
-  Work you start in documents of any repository you can push to runs here. Ctrl-C disconnects.
-  It clones each repository the first time work needs it.
+  Chopin places the launches of the people it admits here, each cloning its own repository. Ctrl-C disconnects.
 ```
 
-One connection serves every GitHub repository you can push to (Chopin checks push access each time work starts):
+One connection serves every GitHub repository a requester can push to (Chopin checks push access each time work starts):
 
 - Choose `--agent copilot`, `--agent atomic`, or pass any other Agent Client Protocol (ACP) agent command after `--` (such as `chopin connect -- my-agent --acp`).
-- Set `CHOPIN_DEBUG=1` to stream verbose agent logs.
 - Press `Ctrl-C` to stop active work and disconnect (press a second time to exit immediately). If something inside `chopin` fails and nothing handles it, it stops the same way, then says what failed.
-- Pass `--env KEY=VALUE` (repeatable) to set extra environment variables for your agent and Planner. Because they save in `config.json` (mode `0600`), do not put secrets in `--env`. `PATH` and `CHOPIN_*` cannot be overridden.
-
-### Your checkouts and clones
-
-By default, `chopin` clones each repository on demand into `~/.local/state/chopin/connector/repos/<owner>/<repo>` over HTTPS using a short-lived GitHub App token and fetches updates before each job.
-
-To use existing local clones instead (including their branches and dependencies), pass `--checkout` for each repository:
-
-```sh
-chopin connect --checkout ~/src/score --checkout ~/src/site --agent copilot
-```
-
-Each folder must be a `github.com` Git clone with at least one commit (one checkout per repository). A bare path like `chopin connect ~/src/score` works as shorthand for `--checkout`. Other repositories still clone on demand. Run `chopin status` to list both checkouts and clones.
-
-On servers running `AUTH_MODE=local`, Chopin issues no GitHub clone tokens, so pass `--checkout` for every repository you want to use.
+- Pass `--env KEY=VALUE` (repeatable) to set extra environment variables for every launch's agent and Planner. Because they save in `config.json` (mode `0600`) and reach every launch, do not put secrets in `--env`. `PATH` and `CHOPIN_*` cannot be overridden.
 
 ### Where a document's work runs
 
@@ -109,7 +89,7 @@ Builds waiting in the line show `"Starts when a machine has room (N ahead)"` in 
 
 `chopin` offers two built-in agents. **Connect with** shows the `--agent` flag, and **Runs** shows what starts inside each session:
 
-| Agent                                                                                               | In its microVMs                                | Connect with      | Runs                               | Tested with Chopin |
+| Agent                                                                                               | In its sandboxes                               | Connect with      | Runs                               | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
 | [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.30`, `@bastani/atomic-acp@0.0.29` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
@@ -130,10 +110,10 @@ chopin connect --install 'npm install -g my-agent' -- my-agent --acp
 ```
 
 - Each `--install` must be one complete command (trailing `\`, `&&`, `||`, or `|` is refused before building). Commands run in order and stop at the first failure.
-- On Linux, commands run in POSIX `sh` inside the image build microVM (the C/C++ toolchain `gcc`, `g++`, `binutils`, `libc6-dev`, `make`, `pkg-config` is unpacked for runtime use after `--install`, and Python is not included). On Windows, commands run in Windows PowerShell 5.1 inside a tools build session.
-- Install a custom Planner command the same way with `--planner-install`. `chopin connect` builds all required runtimes up front before reporting **Connected** (sharing one build when `--install` and `--planner-install` match).
+- On Linux, commands run in POSIX `sh` once, as `chopin`'s user, into the agent's own tools folder, with the pinned Node.js and npm. Launches use the machine's own program folders read-only, so what the image installs there (such as a C/C++ toolchain) is there for them. On Windows, commands run in Windows PowerShell 5.1 inside a tools build session.
+- Install a custom Planner command the same way with `--planner-install`. `chopin connect` builds all required tools up front before reporting **Connected** (sharing one build when `--install` and `--planner-install` match).
 
-Image and tools builds reach the network only through Chopin's proxy with no host credentials. For private packages, download or pack them on the host first and share that folder read-only at `/install-from` during the build (never mounted in running jobs):
+Tools builds get no host credentials. For private packages, download or pack them on the host first and share that folder read-only at `/install-from` during the build (never given to running jobs):
 
 ```sh
 npm pack @my-org/my-agent@1.2.3 --pack-destination ~/agent-packages
@@ -141,7 +121,7 @@ chopin connect --install-from ~/agent-packages \
   --install 'npm install -g /install-from/my-org-my-agent-1.2.3.tgz' -- my-agent --acp
 ```
 
-Changes inside `--install-from` trigger an automatic rebuild. Keep the folder on disk because the service checks it at startup (regular files and folders only; symlinks are refused). On Linux, global npm packages install under `/opt/chopin/agent/lib/node_modules/<name>` and are automatically on the guest's `PATH`.
+Changes inside `--install-from` trigger an automatic rebuild. Keep the folder on disk because the service checks it at startup (regular files and folders only; symlinks are refused). On Linux, global npm packages install into the agent's tools folder and are automatically on a launch's `PATH`.
 
 ## Keep it running
 
@@ -158,12 +138,12 @@ Or install in two steps:
 1. Run `chopin connect`, wait for `✓ Connected.`, then press `Ctrl-C`.
 2. Run `chopin service install`.
 
-Before installing the service, `chopin` builds any missing images or tools directories and runs a 10-second startup check against the agent inside its isolated session (pass `--skip-check` if a custom agent requires a terminal).
+Before installing the service, `chopin` builds any missing tools and runs a 10-second startup check against the agent inside its isolated session (pass `--skip-check` if a custom agent requires a terminal).
 
 To change service settings later, run `chopin connect` with the new options (which saves them without starting a second connection), then re-run `chopin service install`:
 
 ```sh
-chopin connect --checkout ~/src/other-project --agent copilot
+chopin connect --capability size:8 --agent atomic
 chopin service install
 ```
 
@@ -186,57 +166,44 @@ chopin status
 Example output:
 
 ```text
-chopin 0.0.67 (connector protocol 8)
+chopin 0.0.68 (connector protocol 8)
 Server:     https://your-chopin-instance.example (saved by chopin connect)
-Machine:    paired as build-box (octocat); Chopin accepts it
-Connector:  running (pid 4242, chopin 0.0.67, the service)
+Machine:    paired as pool-linux-1; Chopin accepts it
+Connector:  running (pid 4242, chopin 0.0.68, the service)
               Runs up to 2 builds at once (Auto)
+              A pool machine: it runs the work Chopin places here, for anyone it lets in
+              Can run the Planners Chopin asks for
 Service:    running (systemd, pid 4242)
-            definition: /home/me/.config/systemd/user/chopin.service
-            runs --agent copilot (/home/me/.local/bin/copilot --acp --allow-all) with checkouts /home/me/src/score, on https://your-chopin-instance.example
-Checkouts:  octo-org/score at /home/me/src/score
-Clones:     octo-org/site at /home/me/.local/state/chopin/connector/repos/octo-org/site
-Runs:       4 finished runs kept (1.2 GB), 2 running
-Planners:   /home/me/.local/state/chopin/connector/planners/octo-org/score/5f0c…e21 (octo-org/score, document 5f0c…e21)
-Log:        /home/me/.local/state/chopin/connector/chopin.log
-Base dir:   /home/me/.local/state/chopin/connector
+            definition: /home/pool/.config/systemd/user/chopin.service
+            runs --agent atomic (/usr/local/bin/atomic-acp) and the Planners Chopin asks for, on https://your-chopin-instance.example
+Agents:     Each agent in its own MXC sandbox, with its own folders and network
+Log:        /home/pool/.local/state/chopin/connector/chopin.log
+Base dir:   /home/pool/.local/state/chopin/connector
 ```
 
-**Parallel builds:** A machine runs up to its **Builds at once** setting (**Auto** by default, sized to CPU and memory limits, or `1`–`16`). Builds beyond current capacity wait in Chopin's single line and start in turn by person as eligible machines free up (see [The pool](#the-pool), [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share), and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share)). Investigations and prototypes always run alone. When multiple builds run at once, each connector terminal line starts with its document's name.
+**Parallel builds:** A machine runs as many builds at once as Chopin saved for it, or, **Auto** by default, as many as its CPU and memory limits hold. Builds beyond current capacity wait in Chopin's single line and start in turn by person as eligible machines free up (see [The pool](#the-pool), [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share), and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share)). Investigations and prototypes always run alone. When multiple builds run at once, each connector terminal line starts with its document's name.
 
-`chopin status` also checks whether Chopin still accepts your machine, flags saved `connect` settings not yet applied to the running service, and prints recent startup failures (with tokens and `--env` values redacted).
+`chopin status` also checks whether Chopin still accepts the machine, flags saved `connect` settings not yet applied to the running service, and prints recent startup failures (with tokens and `--env` values redacted).
 
-When a remote Planner fails to start twice in a row, Chat says so (**Can't connect to `<machine>`**, or **Can't start on the pool**) with fix steps while retrying. Chopin shows only the classified failure kind and how the backend ended (for example, `"Its program wasn't found (exit 127)"`). The raw line the backend printed can echo a credential, so it stays on the machine in the connector's terminal and `chopin.log`. On releases older than `0.0.23`, run `chopin update` and restart the service so failure details appear in Chopin.
+When a remote Planner fails to start twice in a row, Chat says so (**Can't connect to `<machine>`**, or **Can't start on the pool**) with fix steps while retrying. Chopin shows only the classified failure kind and how the backend ended (for example, `"Its program wasn't found (exit 127)"`). The raw line the backend printed can echo a credential, so it stays on the machine in the connector's terminal and `chopin.log`.
 
 ## Run a Planner on this machine
 
-On Chopin servers running `HARNESS=remote` (not `AUTH_MODE=local`), your machine can host document Planners. Pass `--planner-command` (and optionally one or more `--planner <url>` flags to attach specific documents immediately):
+On Chopin servers running `HARNESS=remote` (not `AUTH_MODE=local`), a pool machine can host document Planners. Pass `--planner-command`:
 
 ```sh
-chopin connect --planner-command "my-planner --flag" --agent copilot
+chopin connect --capability size:8 --planner-command "my-planner --flag" --agent copilot
 ```
 
-When Chopin places a document's Planner on your machine from the line, it asks your machine to start that Planner over the [agent connection](agent-connection.md). A Planner is placed for whoever opened or asked for it first while it had no host. See [Planner backend commands](agent-connection.md#planner-backend-commands) for the backend contract.
+When Chopin places a document's Planner on the machine from the line, it asks the machine to start that Planner over the [agent connection](agent-connection.md). A Planner is placed for whoever opened or asked for it first while it had no host. See [Planner backend commands](agent-connection.md#planner-backend-commands) for the backend contract.
 
 Chopin starts a document's Planner as soon as someone creates or opens the document and stops it after 30 minutes idle (never while replying or holding an open Decision). While starting, Chat says it is connecting and holds `@chopin` messages until ready. One machine can host Planners across many repositories at once.
-
-### Spare Planners
-
-Because booting a cold Planner takes a few seconds, `chopin connect` keeps warm spare Planners ready for recently used repositories so new documents attach in under a second (see [Invariants and measurements](sessions/linux.md#invariants-and-measurements)):
-
-- **Coverage:** Every registered `--checkout` and any repository that ran a Planner in the last 7 days.
-- **Resource cap:** Up to 4 spares total, bounded to 10% of the machine's memory limit (~300 MB each), started only while at least 1 GB stays free and no other launch waits for room (ready spares stop immediately when another launch waits).
-- **Permission check:** Verified before starting and every 10 minutes; lost push access stops the spare right away.
-- **Bursts:** Opening several documents at once scales spares up to 4 per repository and runs cold boots in parallel (2–8 at a time based on CPU cores).
-- **Clean isolation:** Spares boot with only a read-only checkout and zero document credentials until assigned to one document.
-
-Planner commands must support spare mode (`CHOPIN_PLANNER_SPARE`); unsupported commands fall back to cold starts. Pass `--no-planner-spare` (or set `CHOPIN_PLANNER_SPARE=0`) to disable spares.
 
 ### Can't connect to a machine
 
 If Chat says **Can't connect to `<machine>`** (or **Can't start on the pool** for a pool machine), the Planner command exited repeatedly before attaching. **How to fix**, under chopin's note when it can't take a message, shows the summary, **Show details** for the classified failure kind, how the backend ended, and when it was last tried, plus copyable fix steps. The raw `stderr` line stays on the machine—in the connector terminal (foreground) or `chopin.log` (background service)—so credentials never leave the host.
 
-Chopin retries automatically with backoff, so the warning clears once fixed. Run `chopin status` on the machine and check the **Log** file it prints (common causes: missing program, invalid `--env`, or missing checkout).
+Chopin retries automatically with backoff, so the warning clears once fixed. Run `chopin status` on the machine and check the **Log** file it prints (common causes: a missing program or an invalid `--env`).
 
 ## The pool
 
@@ -258,121 +225,112 @@ Chopin's server-owned pool machines run all work; people's own machines take non
 
 Every launch on a server-owned pool machine is a **guest launch**. Chopin marks each one `guest: true`, and `chopin` isolates it:
 
-- **Its own clone:** `chopin` clones from GitHub with that launch's short-lived token into `<base>/guests/<launch>/` (`0700`). The microVM reads only that clone—never your `--checkout` folders, their `.git`, or `repos/`. Host Git for guest launches ignores your Git config (headers, URL rewrites, and filters) and connector Git env variables.
-- **Its own state:** Tokens and agent state live in `<base>/guests/<launch>/`. Your `--env` values, `--sandbox-write` folders, and connector environment never reach it (built-in agent defaults like `ATOMIC_ACP_HEADLESS=1` still apply).
-- **Its own sessions:** Atomic sessions use a temporary login to that repository's database, never your machine's own database. If Chopin keeps repository databases and cannot issue a login, the launch stops and asks to retry; if Chopin keeps none, sessions stay in the launch folder and delete with it.
-- **Nothing left behind:** `<base>/guests/<launch>/` deletes when the launch ends. A guest Planner's disk (`guests/planners/<document>.disk`) deletes as soon as Chopin moves it, the machine is revoked, or `chopin` stops (its sessions remain in the repository database, with the uncommitted and unpushed work their snapshots hold; [what a move doesn't carry](agent-connection.md#when-a-planner-moves-to-another-machine) deletes with the disk). Anything left in `guests/` after a crash deletes at the next `chopin connect` before work starts. No guest run stays in your finished runs.
-- **Metadata only in your terminal and log:** `chopin` identifies guest runs and Planner documents only by ID—never by title—and never prints agent or Planner output (even with `CHOPIN_DEBUG=1`) or asks you to approve its agent's tool prompts.
+- **Its own clone:** `chopin` clones from GitHub with that launch's short-lived token into `<base>/guests/<launch>/` (`0700`). Its sandbox reads only that clone. Host Git for a launch ignores the machine's Git config (headers, URL rewrites, and filters) and the connector's Git environment variables.
+- **Its own state:** Tokens and agent state live in `<base>/guests/<launch>/`. The connector's own environment never reaches it; the operator's `--env` values and built-in agent defaults like `ATOMIC_ACP_HEADLESS=1` do.
+- **Its own sessions:** Atomic sessions use a temporary login to that repository's database; the machine has no database login of its own. If Chopin keeps repository databases and cannot issue a login, the launch stops and asks to retry; if Chopin keeps none, sessions stay in the launch folder and delete with it.
+- **Nothing left behind:** `<base>/guests/<launch>/` deletes when the launch ends. A guest Planner's disk (`guests/planners/<document>.disk`) deletes as soon as Chopin moves it, the machine is revoked, or `chopin` stops (its sessions remain in the repository database, with the uncommitted and unpushed work their snapshots hold; [what a move doesn't carry](agent-connection.md#when-a-planner-moves-to-another-machine) deletes with the disk). Anything left in `guests/` after a crash deletes at the next `chopin connect` before work starts. No finished run is kept.
+- **Metadata only in the terminal and log:** `chopin` identifies runs and Planner documents only by ID, never by title, and never prints agent or Planner output or asks anyone to approve its agent's tool prompts.
 
 ## Run a pool machine
 
-A pool machine is owned by your Chopin server rather than an individual user. It runs Planners, builds, and investigations for any admitted user, each with that person's own GitHub token and AI accounts. A server operator (`CHOPIN_OPERATORS`) mints a one-time pool pairing key for the machine's label, and the machine pairs once:
+Every machine `chopin` runs is a pool machine, owned by your Chopin server rather than an individual user. It runs Planners, builds, and investigations for any admitted user, each with that person's own GitHub token and AI accounts. A server operator (`CHOPIN_OPERATORS`) mints a one-time pool pairing key for the machine's label, and the machine pairs once:
 
 ```sh
-CHOPIN_POOL_KEY=chopin_pk_… chopin connect --pool --agent atomic --install-service
+CHOPIN_POOL_KEY=chopin_pk_… chopin connect --capability size:8 --agent atomic --install-service
 ```
 
-- **Pairing key:** `chopin` reads `CHOPIN_POOL_KEY` only from the environment (never command-line flags), sends it once with the machine's label (hostname or `--name`), and never saves it. Reconnects use the saved machine token. `chopin pair --pool` pairs without connecting; once paired as a pool machine, later `chopin connect` runs stay in pool mode.
-- **Azure VM identity (`--attest`):** On an Azure VM with a user-assigned managed identity, `--pool --attest <audience>` pairs using that identity's token for the server's configured audience, Azure Resource Manager's (fetched directly from the VM's instance metadata service without a proxy, sent once, and never stored). `--attest-client-id <client ID>` names the identity, for a VM with more than one. Chopin names the machine after the VM. Only that initial connect pairs it: a pool machine Chopin revoked or retired stops and stays stopped (including the service) and never re-pairs itself; a VM's first boot or an operator's key pairs it. Pass either `--attest` or `CHOPIN_POOL_KEY`, never both.
-- **Every launch is a guest launch:** Every launch runs isolated like [a teammate's work on your machine](#what-a-launch-gets-on-a-pool-machine), regardless of Chopin's response: private folder, clone made with its own token, and nothing kept afterward.
-- **Nothing user-owned:** `--pool` refuses `--checkout` and `--sandbox-write`, keeps no spare Planners, and uses no machine session database (each launch uses its own login to its repository's database). Operator `--env` values apply to every launch, so never store secrets in `--env`.
+`--pool`, which every connect and pair is, is still accepted and changes nothing.
+
+- **Pairing key:** `chopin` reads `CHOPIN_POOL_KEY` only from the environment (never command-line flags), sends it once with the machine's label (hostname or `--name`), and never saves it. Reconnects use the saved machine token. `chopin pair` pairs without connecting.
+- **Azure VM identity (`--attest`):** On an Azure VM with a user-assigned managed identity, `--attest <audience>` pairs using that identity's token for the server's configured audience, Azure Resource Manager's (fetched directly from the VM's instance metadata service without a proxy, sent once, and never stored). `--attest-client-id <client ID>` names the identity, for a VM with more than one. Chopin names the machine after the VM. Only that initial connect pairs it: a pool machine Chopin revoked or retired stops and stays stopped (including the service) and never re-pairs itself; a VM's first boot or an operator's key pairs it. Pass either `--attest` or `CHOPIN_POOL_KEY`, never both.
+- **Every launch is a guest launch:** Every launch runs isolated (see [What a launch gets on a pool machine](#what-a-launch-gets-on-a-pool-machine)), regardless of Chopin's response: private folder, clone made with its own token, and nothing kept afterward.
+- **Nothing of anyone's own:** a machine takes no checkout and shares no folder of its own with launches, and has no session database login of its own (each launch uses its own login to its repository's database). Operator `--env` values apply to every launch, so never store secrets in `--env`.
 - **Its size:** a pool machine names the pool size it was made for with exactly one `--capability size:<cores>` (such as `size:8`), and refuses to start without one, before it asks Chopin anything.
-- **On Linux, MXC sandboxes:** a Linux pool machine runs each launch in an MXC sandbox of its own rather than a microVM, and needs no hardware virtualization. It runs on x86_64 only. Its image needs bubblewrap, slirp4netns, uidmap and two AppArmor profiles; a pool machine that finds them missing starts nothing, and `chopin pair --pool` pairs nothing (see [On a pool machine: MXC sandboxes](sessions/linux.md#on-a-pool-machine-mxc-sandboxes)).
-- **Images:** `chopin connect --pool --prepare <settings>` stages a pool machine's image: MXC, the start check, the agents' tools and the settings, with nothing paired. Its boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>`, runs on them with the size it was made for added, and installs nothing (see [Preparing a pool machine's image](sessions/linux.md#preparing-a-pool-machines-image), and [on Windows](sessions/windows.md#pool-machines)).
+- **On Linux, MXC sandboxes:** a Linux pool machine runs each launch in an MXC sandbox of its own, and needs no hardware virtualization. It runs on x86_64 only. Its image needs bubblewrap, slirp4netns, uidmap and two AppArmor profiles; a machine that finds them missing starts nothing, and `chopin pair` pairs nothing (see [Agents in Linux MXC sandboxes](sessions/linux.md)).
+- **Images:** `chopin connect --prepare <settings>` stages a pool machine's image: MXC, the start check, the agents' tools and the settings, with nothing paired. Its boot, `chopin connect --attest <audience> --name <name> --install-service --capability size:<cores>`, runs on them with the size it was made for added, and installs nothing (see [Preparing a pool machine's image](sessions/linux.md#preparing-a-pool-machines-image), and [on Windows](sessions/windows.md#pool-machines)).
 - **Capabilities:** Pass repeatable `--capability <label>` flags (such as `--capability tool:verus`) to advertise what the machine provides. `chopin` adds its OS and architecture (`os:linux`, `arch:x64`) automatically and sends all capabilities on every request. Chopin places a document's work only on machines that cover its needs.
-- **Updates:** Drain the service before updating (`chopin service drain --wait`; see [Update](#update)).
+- **Updates:** A pool machine's `chopin` never updates itself: a machine of a new image takes its place (see [Update](#update)).
 
 `chopin status` displays `A pool machine` under its connector, and `chopin status --json` includes `pool`, `draining`, and `capabilities`.
 
 ## Where things live on this machine
 
-`chopin connect` keeps all runtime data inside its state folder (`~/.local/state/chopin/connector` by default), never inside your repository checkouts. See [Where chopin keeps its files](chopin-cli-reference.md#where-chopin-keeps-its-files) for the full list.
+`chopin connect` keeps all runtime data inside its state folder (`~/.local/state/chopin/connector` by default). See [Where chopin keeps its files](chopin-cli-reference.md#where-chopin-keeps-its-files) for the full list.
 
-| Path                                         | What it holds                                                                                                            | When it is cleaned up                                                         |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `runs/<run id>.json`, `runs/<run id>.agent/` | Job journal and per-run agent state                                                                                      | After 15 newer runs finish (`--keep-runs <n>`, or `0` to keep all)            |
-| `planners/<owner>/<repo>/<document id>.disk` | Persistent sparse disk holding a Planner's repository clone (Linux; Windows uses `C:\ProgramData\chopin-<id>\planners\`) | When archived/deleted, Planner reset, unused for 30 days, or machine unpaired |
-| `repos/<owner>/<repo>`                       | On-demand clone for a repository with no `--checkout`                                                                    | Kept across runs                                                              |
-| `guests/<launch>/`                           | A teammate's run or Planner launch: its own clone, tokens, and agent state                                               | When it ends, or on the next `chopin connect` after a crash                   |
-| `guests/planners/<document id>.disk`         | A teammate's Planner disk while it runs on this machine                                                                  | When the Planner stops running here, or on the next `chopin connect`          |
-| `images/`                                    | Built Linux microVM root images (Windows stores tools in `C:\ProgramData\chopin-<id>\tools\`)                            | Unused images pruned on connector start                                       |
-| `nvx/` (Linux) / `mxc/` (Windows)            | Pinned isolation runtime and active launch records                                                                       | Older releases pruned automatically                                           |
-| `git/<process>/`                             | Temporary copy of Git settings used by `chopin`'s own Git commands                                                       | Removed on exit or on next `chopin connect`                                   |
-| `agent-store/`                               | Machine database credentials and storage adapter for Atomic sessions (when server provides one)                          | Password deleted by `chopin unpair`                                           |
+| Path                                 | What it holds                                                                                                          | When it is cleaned up                                                |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `guests/<launch>/`                   | A run's or Planner's launch: its own clone, tokens, agent state, and run journal                                       | When it ends, or on the next `chopin connect` after a crash          |
+| `guests/planners/<document id>.disk` | A Planner's folder while it runs on this machine                                                                       | When the Planner stops running here, or on the next `chopin connect` |
+| `mxc/` (Linux)                       | The pinned MXC, the pinned Node.js, each agent's tools (`mxc/tools/`), and each run's working folder (`mxc/launches/`) | A run's folder when it ends; older MXC releases on connector start   |
+| `images/cache/`                      | Downloads the tools are built from, each checked against its SHA-256                                                   | Kept for the next build                                              |
+| `git/<process>/`                     | Temporary copy of Git settings used by `chopin`'s own Git commands                                                     | Removed on exit or on next `chopin connect`                          |
+| `agent-store/`                       | The storage adapter for Atomic sessions in repository databases (when the server provides them)                        | Kept across runs                                                     |
 
-No extra worktree folders or leftover temp directories remain in your checkouts after a run ends.
+Windows keeps its launch, Planner, and tools folders under `C:\ProgramData\chopin-<id>\` (see [Agents in Windows sessions](sessions/windows.md)).
 
 ## Sandbox
 
 `chopin` always isolates every coding agent and Planner:
 
-- **Linux:** Runs each launch in its own [NVX microVM](sessions/linux.md) over KVM or MSHV. A mistaken or malicious prompt can touch only what that single microVM was mounted; your home folder, SSH keys, other checkouts, and personal agent logins are never exposed.
+- **Linux:** Runs each launch in its own [MXC sandbox](sessions/linux.md). A mistaken or malicious prompt can touch only what that sandbox was given; the machine's home folder, `chopin`'s state, and other launches' folders are absent from it.
 - **Windows:** Runs each launch in its own [Windows isolation session](sessions/windows.md) with its own temporary account, desktop, and network compartment. `chopin` seals its launch, Planner, and tools folders under `C:\ProgramData\chopin-<id>`, while Windows' default profile ACL protects your user profile and `chopin`'s state folder (while under `%USERPROFILE%`). Other folders follow standard Windows ACLs, so keep checkouts and any custom `--base-dir` or `CHOPIN_HOME` inside `%USERPROFILE%` (see [Known limits](sessions/windows.md#known-limits)).
 
 See [Isolated agent sessions](sessions/README.md) for a side-by-side Linux-vs-Windows comparison.
 
-Isolation is mandatory with no unsandboxed fallback. On unsupported machines (macOS, Linux on Arm, Windows older than 11 26H2, or missing hypervisor permissions), `chopin` refuses to pair or connect and prints the exact fix:
+Isolation is mandatory with no unsandboxed fallback. On unsupported machines (macOS, Linux on Arm, Windows older than 11 26H2, or a Linux machine whose MXC can't hold a launch apart), `chopin` refuses to pair or connect and says why, for example:
 
 ```text
-This machine can't run Chopin's work: Chopin runs each agent apart, which needs
-Linux on x86_64 with hardware virtualization, or Windows 11 26H2 or later. Your user
-can't read and write /dev/kvm.
-Fix: sudo usermod -aG kvm $USER, then log out and back in (for the chopin service,
-restart the machine). Or have an administrator add a udev rule, such as
-KERNEL=="kvm", GROUP="kvm", MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /dev/kvm"
-(logind may drop that ACL)
+This pool machine can't run Chopin's work: Chopin runs each of its agents in an MXC sandbox of
+its own, which this machine can't make. This machine is arm64; a Linux pool machine runs on x86_64.
 ```
 
-`chopin status` shows the active isolation engine (such as `NVX on KVM` or `Windows sessions`) or the reason and fix if unavailable. If hypervisor access drops while connected on Linux, `chopin` disconnects, reports why, and reconnects automatically once access returns (polling every 30 seconds).
+`chopin status` shows the active isolation engine (`MXC sandbox` or `Windows session`) or the reason and fix if unavailable.
 
-On first connect, Linux downloads NVX (~275 MB, SHA-256 verified) and builds your EROFS images once (a minute or two; microVMs then boot in under a second). Windows downloads MXC and builds your read-only tools directories once.
+On first connect, `chopin` installs the pinned MXC and builds each agent's read-only tools once (a Linux pool machine's image does this at `--prepare`).
 
 ### What an agent can and can't do
 
-| Boundary    | Inside its isolated session                                                                                                                                                                                                                                                                                                               |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Workspace   | Its own fresh Git clone (in RAM for Linux runs, on a persistent disk/folder for Planners, or in a sealed launch folder on Windows). Pushes kept work to GitHub.                                                                                                                                                                           |
-| Writes      | **Linux:** Only inside the microVM filesystem, its per-run agent state folder, and `--sandbox-write` folders—never your checkouts or `.git`. **Windows:** Its sealed launch/Planner folder, agent state, `--sandbox-write` folders, and any host path writable by all signed-in Windows users (keep checkouts under your user profile).   |
-| Reads       | **Linux:** Only your checkout's `.git` (read-only), a Planner's checkout (read-only), and its token folder. **Windows:** Its projected checkout/tokens plus any host path readable by all signed-in Windows users (Windows' default profile ACL protects your profile, and protects `chopin`'s state folder while under `%USERPROFILE%`). |
-| Network     | Outbound HTTPS/HTTP only through `chopin`'s allow-list proxy. Direct internet egress, DNS, IPv6, and unrelated local services are blocked.                                                                                                                                                                                                |
-| Environment | Only an explicit allowlist: run tokens, `--env` values, proxy settings, and AI stand-in variables (delivered via a `0600` file on Linux rather than command-line arguments).                                                                                                                                                              |
-| Software    | Pinned Node.js 24, `git`, and the pinned agent (plus Ubuntu 26.04, `curl`, and C/C++ toolchain on Linux; Git for Windows on Windows). Host package changes never affect launches.                                                                                                                                                         |
+| Boundary    | Inside its isolated session                                                                                                                                                                                                                                                                                                      |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace   | Its own fresh Git clone, in its own working folder (a Planner's lasts between its launches on the machine). Pushes kept work to GitHub.                                                                                                                                                                                          |
+| Writes      | **Linux:** Only its working folder, its agent state folder, and its own `/tmp`. **Windows:** Its sealed launch/Planner folder, agent state, and any host path writable by all signed-in Windows users.                                                                                                                           |
+| Reads       | **Linux:** The machine's program folders, its own tools, its token folder, and its own folders. **Windows:** Its projected repository source and tokens plus any host path readable by all signed-in Windows users (Windows' default profile ACL protects the profile, and `chopin`'s state folder while under `%USERPROFILE%`). |
+| Network     | Outbound HTTPS/HTTP only through `chopin`'s allow-list proxy. Direct internet egress, DNS, IPv6, and unrelated local services are blocked.                                                                                                                                                                                       |
+| Environment | Only an explicit allowlist: run tokens, `--env` values, proxy settings, and AI stand-in variables.                                                                                                                                                                                                                               |
+| Software    | Pinned Node.js 24 and the pinned agent in read-only tools (plus the machine's own programs, read-only, on Linux; Git for Windows on Windows).                                                                                                                                                                                    |
 
 **Default allowed hosts:** Your Chopin server's origin, GitHub (including raw files, releases, and Git LFS), major AI providers (OpenAI, Anthropic, Google Gemini, GitHub Copilot, OpenRouter, Azure OpenAI), TLS certificate revocation servers, and standard public package registries and toolchain hosts for JS/TS, Python, Rust, Go, JVM, .NET, Ruby, PHP, Perl, Lua, Haskell, OCaml, Elixir, Swift, Dart, Julia, R, Zig, C/C++, Bazel, and Nix.
 
 General upload/paste sites (`storage.googleapis.com`, Azure Blob, Amazon S3, gists, paste sites) are blocked by default to reduce data-exfiltration risk. When the proxy blocks a host, `chopin` logs which host was blocked and how to allow it.
 
-Add custom hosts, writable folders, or hidden paths when connecting (then re-run `chopin service install` if using the service):
+Add custom hosts when connecting (then re-run `chopin service install` if using the service):
 
 ```sh
-chopin connect --agent atomic \
+chopin connect --capability size:8 --agent atomic \
   --sandbox-host registry.corp.example \
-  --sandbox-host '*.corp.example:8443' \
-  --sandbox-write ~/.npm
+  --sandbox-host '*.corp.example:8443'
 ```
 
 Host entries accept `host`, `*.host` (subdomains only), or `host:port` (defaulting to ports 80 and 443). Built-in public domains reach public unicast addresses only, while your Chopin origin and `--sandbox-host` entries may target private corporate networks. No entry, yours included, reaches a cloud's metadata or host service: link-local addresses (`169.254.0.0/16`, `fe80::/10`), `fd00:ec2::/32`, and Azure's `168.63.129.16`, which hand out the machine's own identity. The proxy reads every address with `ipaddr.js`, an IPv4 address mapped into IPv6 in any form as the IPv4 address it is, and checks both the addresses a name resolves to and the address each connection actually reaches.
 
-**Your loopback vs. the session's loopback:** A launch's `localhost` and `127.0.0.1` are private to that session (test servers and WebDrivers answer without hitting the proxy). The proxy refuses all loopback literals, and `--sandbox-host` rejects them. To let launches reach a service on your machine's loopback, allow it as `--sandbox-host host.chopin.internal:<port>` (see [The guest's loopback and the host's](sessions/linux.md#the-guests-loopback-and-the-hosts)).
+**The machine's loopback vs. the sandbox's loopback:** A launch's `localhost` and `127.0.0.1` are private to its sandbox (test servers and WebDrivers answer without hitting the proxy). The proxy refuses all loopback literals, and `--sandbox-host` rejects them. To let launches reach a service on the machine's loopback, allow it as `--sandbox-host host.chopin.internal:<port>` (see [The sandbox's loopback and the machine's](sessions/linux.md#the-sandboxs-loopback-and-the-machines)).
 
-| Option                        | What it does                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `--sandbox-host <host>`       | Allow outbound access to an extra host or `host:port` (repeatable).                                          |
-| `--sandbox-write <dir>`       | Share an extra host folder writable with launches, such as a package cache (never a checkout; repeatable).   |
-| `--sandbox-hide <path>`       | **Linux only:** Hide a file or subfolder inside a shared microVM mount (`--mount-deny`; ignored on Windows). |
-| `--install <command>`         | Custom command to install a non-built-in agent into its image or tools directory (repeatable).               |
-| `--planner-install <command>` | Custom command to install a Planner backend into its image or tools directory (repeatable).                  |
-| `--install-from <dir>`        | Local folder copied read-only to `/install-from` during image/tools builds (never mounted in running jobs).  |
+| Option                        | What it does                                                                                        |
+| ----------------------------- | --------------------------------------------------------------------------------------------------- |
+| `--sandbox-host <host>`       | Allow outbound access to an extra host or `host:port` (repeatable).                                 |
+| `--install <command>`         | Custom command to install a non-built-in agent into its tools (repeatable).                         |
+| `--planner-install <command>` | Custom command to install a Planner backend into its tools (repeatable).                            |
+| `--install-from <dir>`        | Local folder copied read-only to `/install-from` during tools builds (never given to running jobs). |
 
-Passing the removed `--require-sandbox` or `--no-sandbox` flags on the command line fails with `Unknown option` (existing saved `config.json` files containing them still load cleanly).
+Passing a removed flag such as `--require-sandbox`, `--no-sandbox`, `--sandbox-write`, or `--sandbox-hide` fails with `Unknown option`.
 
 ### AI accounts through Chopin
 
-Jobs run using the AI accounts that the requesting person connected in Chopin (see [AI credentials](hosted-agent.md#ai-credentials)), never the machine owner's personal keys or logins:
+Jobs run using the AI accounts that the requesting person connected in Chopin (see [AI credentials](hosted-agent.md#ai-credentials)), never keys or logins of the machine's:
 
 - **Stand-in tokens via local relay:** Provider variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `COPILOT_GITHUB_TOKEN`, `CHATGPT_ACCESS_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) hold random stand-ins pointing at `chopin`'s local loopback relay (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), reached as `host.chopin.internal`. The relay attaches the real launch secret in host memory and forwards to Chopin's AI proxy. A stand-in copied out of a launch is useless.
 - **Provider manifest (`CHOPIN_AI_PROVIDERS`):** A JSON list of all granted providers (`provider`, `baseUrl`, `apiKey`, `keyVariable`, and optional `headers`) so coding agents can call every connected provider through the relay without hard-coding URLs.
-- **Isolated agent state:** Each run gets its own private state folder (`runs/<run>.agent`, or `guests/<launch>/launch.agent` for a [teammate's](#what-a-launch-gets-on-a-pool-machine), setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. Host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are never exposed.
+- **Isolated agent state:** Each launch gets its own private state folder (`guests/<launch>/launch.agent`, see [What a launch gets](#what-a-launch-gets-on-a-pool-machine)), setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. Host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are never exposed.
 - **Fail-closed with no AI account:** If the requester has no Copilot seat or API key connected in Chopin, the job stops with `chopin needs an AI account to run this, so it didn't start. Add one, then start it again.` Host credentials are never substituted.
 - **Automatic cleanup and renewal:** Grants end when a job finishes, expires, or the machine is revoked. Long runs renew launches automatically before each deadline, swapping stand-ins inside the relay transparently with a 2-minute grace window for in-flight requests. Transient renewal errors retry with backoff (`503 launch-renewing` with `Retry-After` if the old launch lapses); permanently removing a provider ends the run only if its current launch expires before reconnection.
 
@@ -400,53 +358,44 @@ Remote Planner backends receive per-session AI grants the same way over the [age
 
 ### Agent sessions in Chopin's database
 
-When your Chopin server provides a PostgreSQL database for machine agent sessions, pairing and `chopin connect` configure it automatically:
+When your Chopin server keeps agent sessions in each repository's PostgreSQL database, `chopin connect` sets them up automatically:
 
-1. `chopin` fetches a machine database login, saves it under `agent-store/` (password at mode `0600`), and installs `@bastani/atomic-storage-postgres` (`^0.10.30`) once.
-2. Each Planner and run asks Chopin (with its own launch credential) for a temporary login to its repository's database so later Planners or builds on any machine can resume earlier sessions. It gets the adapter, its `storage-password` file, and a generated `settings.json` inside its private agent state folder (never modifying `~/.atomic`). The login renews while active and ends on stop. Servers without repository databases use the machine's own database for your launches instead; a [teammate's launch](#what-a-launch-gets-on-a-pool-machine) never gets it.
+1. `chopin` installs the storage adapter `@bastani/atomic-storage-postgres` (`^0.10.30`) once, under `agent-store/`. The machine has no database login of its own.
+2. Each Planner and run asks Chopin (with its own launch credential) for a temporary login to its repository's database so later Planners or builds on any machine can resume earlier sessions. It gets the adapter, its `storage-password` file, and a generated `settings.json` inside its private agent state folder. The login renews while active and ends on stop. If Chopin keeps repository databases and can't issue a login, the launch doesn't start.
 3. `chopin`'s proxy allows connections to that database host and port automatically.
 
-If database setup fails, `chopin` prints why, reports it to Chopin, and continues with local session storage until a later connect succeeds. `chopin unpair` deletes the saved password and disables the database login.
+If database setup fails, `chopin` prints why, reports it to Chopin, and continues with sessions kept in each launch's folder until a later connect succeeds.
 
 ### Repositories in its session
 
-Agents never modify your local host checkouts:
+Every launch clones its repository with its own token, and nothing an agent writes reaches anything of the machine's:
 
-- **Builds, investigations, and prototypes:** Clone from your checkout's read-only `.git` into guest RAM (Linux) or a sealed launch folder (Windows), check out the exact commit, and push kept work to GitHub. The workspace disappears when the launch ends.
-- **Planners:** Keep a persistent clone (`CHOPIN_WORKTREE`) on a sparse 32 GiB disk on Linux (`planners/<owner>/<repo>/<document id>.disk`) or a Planner folder on Windows (`C:\ProgramData\chopin-<id>\planners\<id>`), while exposing your checkout read-only at `CHOPIN_CHECKOUT` so they can inspect uncommitted edits.
-- **Teammate launches:** A teammate's build, investigation, or Planner clones from its own folder in `guests/<launch>/` (made with its own token and read as `CHOPIN_CHECKOUT`), never from your checkout (see [What a teammate's work gets on your machine](#what-a-launch-gets-on-a-pool-machine)).
+- **Builds, investigations, and prototypes:** Clone into the launch's own working folder, check out the exact commit, and push kept work to GitHub. The working folder disappears when the launch ends.
+- **Planners:** Keep a clone (`CHOPIN_WORKTREE`) in a folder of their document's (`guests/planners/<document id>.disk` on Linux, a Planner folder under `C:\ProgramData\chopin-<id>\planners\` on Windows), with their launch's own clone read-only at `CHOPIN_CHECKOUT`.
 
-Key effects:
-
-- Branches pushed by a build or Planner appear in your local checkout only after `git fetch`.
-- On Linux, nothing an agent writes can change your host checkout or `.git`. On Windows, keep checkouts under your user profile so standard Windows ACLs protect them from launch accounts (see [Known limits](sessions/windows.md#known-limits)).
-- Planner storage removes automatically when the document is archived, deleted, or reset, after 30 days unused, when you unpair, or when Chopin moves the idle Planner to another machine, where it continues from its sessions in its repository database (see [what a move doesn't carry](agent-connection.md#when-a-planner-moves-to-another-machine)). On archive or delete (never on reset, 30-day expiry, or unpair), `chopin` first runs `--planner-command` for up to 2 minutes with `CHOPIN_FORGOTTEN_DOCUMENT=<id>` so the backend can clean up external state.
-- On Linux, reading a large host checkout over the read-only virtio-fs mount is slower than reading the guest's local clone, so Planners work primarily inside `CHOPIN_WORKTREE`.
+Planner storage is removed when Chopin moves the idle Planner to another machine, where it continues from its sessions in its repository database (see [what a move doesn't carry](agent-connection.md#when-a-planner-moves-to-another-machine)), when the Planner stops running on the machine, or when the machine is unpaired.
 
 ### What each system needs
 
-- **Linux (x86_64):** Read/write access to `/dev/kvm` or `/dev/mshv`. Run `sudo usermod -aG kvm $USER`, then log out and back in (reboot for a lingering `systemd` user service; avoid `systemctl restart user@$(id -u).service`, which closes all active sessions). On cloud VMs, pick an instance type supporting nested virtualization. See [Agents in Linux microVMs](sessions/linux.md).
+- **Linux (x86_64):** An image with `bubblewrap`, `slirp4netns`, `uidmap`, and MXC's two AppArmor profiles, installed as root. No hardware virtualization is needed. See [What a pool machine's image needs](sessions/linux.md#what-a-pool-machines-image-needs).
 - **Windows (x64 or Arm64):** Windows 11 26H2 (build 26300.9550) or later. Run `chopin windows setup` once from your normal shell (Windows asks an administrator to approve it) to install the session helper and enable the Host Networking Service (where Windows lacks it) and the Projected File System. When Windows must restart to finish, setup says so and exits `3010`; restart, then run it again. Add `--block-ntlm` to prevent launches from writing to NTLM file shares (`chopin windows allow-ntlm` restores the setting). Re-run setup to repair; run `chopin windows uninstall` to remove. On headless machines no person signs in to, an administrator runs `chopin windows setup --for <local user>` from an elevated shell with no prompt for the non-admin local user `chopin` runs as. See [Agents in Windows sessions](sessions/windows.md).
-- **macOS and Linux on Arm:** Can install `chopin`, but cannot pair or connect to run Chopin jobs.
+- **macOS and Linux on Arm:** Can install `chopin`, but cannot pair or connect to run Chopin's work.
 
 ### Things to know
 
-- **Package caches:** Launches start without host package caches. Pass `--sandbox-write ~/.npm` (or another cache folder) to share one across runs; never share a folder writable by other local users.
-- **HTTPS Git only:** Git inside launches uses HTTPS with Chopin's short-lived token (SSH cannot leave the session). Local `file://` remotes require `--sandbox-write`.
-- **Machine resources:** A machine's agents share one pool of its CPU and memory, each agent at its own size. On Linux, the delegated `systemd` service caps all agents in one cgroup. On Windows, the session helper holds each session to its size with a Windows job object and scales launches' jobs together to hold the pool limits. Launches wait up to 10 minutes if headroom drops below ~1 GiB (warm spares stop first). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share).
-- **Busy Linux hosts:** If OpenVMM hits a transient `failed to set up io-uring` boot error under heavy load, `chopin` retries up to 3 times automatically.
-- **Credentials in `.git/config`:** Because runs read your checkout's `.git` directory, avoid storing plaintext tokens inside Git remote URLs or `.git` credential files.
+- **HTTPS Git only:** Git inside launches uses HTTPS with Chopin's short-lived token (SSH cannot leave the session).
+- **Machine resources:** A machine's agents share one pool of its CPU and memory, each agent at its own size. On Linux, the delegated `systemd` service caps all agents in one cgroup. On Windows, the session helper holds each session to its size with a Windows job object and scales launches' jobs together to hold the pool limits. Launches wait up to 10 minutes if headroom drops below ~1 GiB. See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share).
 - **Proxy-aware tools:** `git`, `npm`, `curl`, and Node's `fetch` honor the proxy automatically; tools ignoring `HTTP_PROXY`/`HTTPS_PROXY` cannot reach the network.
 
 ## Which GitHub account pushes
 
-All Git pushes and pull requests from paired machines use Chopin's GitHub App bot (`<app>[bot]`), never your personal GitHub login. Before every job or Planner starts, Chopin verifies push access for the requester (whoever started the run, or whoever first opened or asked for the Planner while it had no host) and mints a 1-hour, single-repository App token. Prototypes get a read-only token deleted before the agent starts. See [GitHub App identity](github-app-identity.md#set-it-up) for server setup.
+All Git pushes and pull requests from pool machines use Chopin's GitHub App bot (`<app>[bot]`), never anyone's personal GitHub login. Before every job or Planner starts, Chopin verifies push access for the requester (whoever started the run, or whoever first opened or asked for the Planner while it had no host) and mints a 1-hour, single-repository App token. Prototypes get a read-only token deleted before the agent starts. See [GitHub App identity](github-app-identity.md#set-it-up) for server setup.
 
 Variables provided inside each launch:
 
 | Variable                                                              | Purpose                                                                                   |
 | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `GH_CONFIG_DIR`                                                       | Isolated `gh` config holding the current token (`gh` never reads your host login).        |
+| `GH_CONFIG_DIR`                                                       | Isolated `gh` config holding the current token (`gh` never reads a host login).           |
 | `CHOPIN_GITHUB_TOKEN_FILE`                                            | Mode `0600` file holding the current GitHub token, refreshed automatically before expiry. |
 | `CHOPIN_MCP_TOKEN_FILE`                                               | File holding a scoped Chopin `/mcp` token (not a GitHub token).                           |
 | `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, and committer equivalents      | Set to the GitHub App bot identity (host Git identity and signing settings are not used). |
@@ -460,31 +409,23 @@ Personal GitHub environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_*`, `GIT_
 - **No time limit on builds:** Builds and rebuilds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes). Unlimited duration requires `chopin` 0.0.56+ with a supporting server (older `chopin` stops builds after 4 hours; older servers end builds ~1 minute after heartbeats stop). Investigations time out after 1 hour; prototypes after 20 minutes.
 - **Automatic renewal and revocation:** The connector renews GitHub tokens, MCP tokens, and AI launches before expiry throughout the run. Expired tokens delete immediately; transient renewal errors retry without ending the run, while permanent refusals (such as lost push access) end it. When a run exits, `chopin` revokes unexpired GitHub tokens (`DELETE /installation/token`), and Chopin's server revokes them on run end or machine revocation (retrying until GitHub answers or expiry). Because issued tokens live only in server memory, tokens minted before a server restart that `chopin` cannot revoke expire within 1 hour. Planner GitHub tokens are revoked on machine revocation or expire within 1 hour.
 
-If Chopin refuses a token, the job never starts and prints why (see [Refusals](github-app-identity.md#refusals)). `chopin status` checks access for every registered checkout without minting tokens:
-
-```text
-Checkouts:  octo-org/score at /work/score; Chopin's GitHub App can't write to octo-org/score; it needs Contents and Pull requests write, which an admin of the repository must grant. This machine won't use its own GitHub login, so nothing runs there.
-```
+If Chopin refuses a token, the job never starts and prints why (see [Refusals](github-app-identity.md#refusals)).
 
 ### Your Git configuration
 
-`chopin` always fetches and pushes over `https://github.com/` using Chopin's token, ignoring `url.<base>.insteadOf`, SSH remotes, and host Git credential helpers without modifying your Git config.
+`chopin` always fetches and pushes over `https://github.com/` using Chopin's token, ignoring the machine's `url.<base>.insteadOf`, SSH remotes, and Git credential helpers without modifying its Git config.
 
 ## Update
 
-```sh
-chopin update
-```
+A pool machine's `chopin` never updates itself. To update the pool, make its image again with the new `chopin` release: machines of the new image take the old ones' places. When Chopin needs a newer `chopin` than a machine runs, it refuses that machine's connection and says which release to make the image with.
 
-Installs the release recommended by your Chopin server (verifying checksums and attestations) and restarts the background service automatically if running.
-
-To update without cutting short active work, drain the service first. Draining lets running builds, investigations, and Planners finish while starting nothing new; Chopin places new work elsewhere and moves idle Planners off the machine:
+Before a machine is retired, drain it so it doesn't cut short active work. Draining lets running builds, investigations, and Planners finish while starting nothing new; Chopin places new work elsewhere and moves idle Planners off the machine:
 
 ```sh
-chopin service drain --wait 3600 && chopin update
+chopin service drain --wait 3600
 ```
 
-`--wait` exits `0` once nothing runs, or `75` if the timeout (in seconds; omitted waits indefinitely) expires while draining continues. Draining lasts until the service restarts (including via `chopin update` or `chopin service restart`). `chopin status` shows `Draining since …` along with active work.
+`--wait` exits `0` once nothing runs, or `75` if the timeout (in seconds; omitted waits indefinitely) expires while draining continues. Draining lasts until the service restarts (such as via `chopin service restart`). `chopin status` shows `Draining since …` along with active work.
 
 ## Disconnect
 
@@ -498,30 +439,25 @@ Revokes the machine in Chopin and deletes its local token. Any running `chopin c
 
 | Command                                                     | What it does                                                                                                                                                                      |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chopin connect [--key <key>] --agent <id>`                 | Connect this machine with a built-in agent (`copilot` or `atomic`), pairing first if needed.                                                                                      |
+| `chopin connect --capability size:<cores> --agent <id>`     | Connect this machine to the pool with a built-in agent (`copilot` or `atomic`), pairing first with `CHOPIN_POOL_KEY` if needed.                                                   |
 | `chopin connect … -- <command>`                             | Connect using a custom ACP agent command instead of `--agent`.                                                                                                                    |
-| `chopin connect … --checkout <path>`                        | Use an existing local checkout for its repository instead of cloning on demand (repeatable).                                                                                      |
 | `chopin connect … --name <label>`                           | Name the machine during first-time pairing.                                                                                                                                       |
+| `chopin connect … --attest <audience>`                      | Pair an Azure VM by its managed identity rather than a pool pairing key.                                                                                                          |
 | `chopin connect … --install-service`                        | Connect once, then install and start the background service with those settings.                                                                                                  |
-| `chopin connect … --keep-runs <n>`                          | Keep the last `n` finished runs (default `15`; `0` keeps all).                                                                                                                    |
-| `chopin connect … --no-planner-spare`                       | Disable [spare Planners](#spare-planners); start each Planner on demand instead.                                                                                                  |
-| `chopin connect … --install <command>`                      | Install command for a custom agent in its [sandbox](#sandbox) runtime (repeatable).                                                                                               |
-| `chopin connect … --planner-install <command>`              | Install command for a custom Planner in its sandbox runtime (repeatable).                                                                                                         |
-| `chopin connect … --install-from <dir>`                     | Local folder mounted read-only at `/install-from` during image/tools builds.                                                                                                      |
+| `chopin connect … --planner-command <command>`              | Let Chopin start the Planners of its documents on this machine.                                                                                                                   |
+| `chopin connect … --install <command>`                      | Install command for a custom agent in its [sandbox](#sandbox) tools (repeatable).                                                                                                 |
+| `chopin connect … --planner-install <command>`              | Install command for a custom Planner in its sandbox tools (repeatable).                                                                                                           |
+| `chopin connect … --install-from <dir>`                     | Local folder given read-only at `/install-from` during tools builds.                                                                                                              |
 | `chopin connect … --sandbox-host <host>`                    | Allow an extra host or `host:port` through the allow-list proxy (repeatable).                                                                                                     |
-| `chopin connect … --sandbox-write <dir>`                    | Share an extra host folder writable with launches (repeatable).                                                                                                                   |
-| `chopin connect … --sandbox-hide <path>`                    | **Linux only:** Hide a file or subfolder inside a shared microVM mount (repeatable; ignored on Windows).                                                                          |
-| `chopin pair [--label <name>] [--key <key>]`                | Pair (or re-pair) this machine without staying connected.                                                                                                                         |
-| `chopin pair --pool [--attest <audience>]`                  | Pair this machine into the server's pool using `CHOPIN_POOL_KEY` or its Azure VM identity.                                                                                        |
-| `chopin connect … --pool`                                   | Connect a [pool machine](#run-a-pool-machine), pairing with `CHOPIN_POOL_KEY` if needed.                                                                                          |
 | `chopin connect … --capability <label>`                     | Advertise a capability a document may need, such as `tool:verus` (repeatable).                                                                                                    |
-| `chopin service drain [--wait [<seconds>]]`                 | Finish active work and accept nothing new until the service restarts (such as before updating).                                                                                   |
-| `chopin status [--json]`                                    | Show server, pairing, connector, service, sandbox, checkouts, clones, and log path.                                                                                               |
+| `chopin connect … --prepare`                                | Stage a pool machine's image with the settings given, pairing nothing.                                                                                                            |
+| `chopin pair [--label <name>] [--attest <audience>]`        | Pair this machine into the pool using `CHOPIN_POOL_KEY` or its Azure VM identity, without connecting.                                                                             |
+| `chopin service drain [--wait [<seconds>]]`                 | Finish active work and accept nothing new until the service restarts (such as before retiring the machine).                                                                       |
+| `chopin status [--json]`                                    | Show server, pairing, connector, service, sandbox, and log path.                                                                                                                  |
 | `chopin service install [--allow-downgrade] [--skip-check]` | Install or update the background service using your last `chopin connect` settings.                                                                                               |
 | `chopin service status`                                     | Print `running`, `stopped`, `restart-pending`, or `not-installed`.                                                                                                                |
 | `chopin service restart`                                    | Restart the background service with its current settings.                                                                                                                         |
-| `chopin service uninstall`                                  | Remove the background service (keeps pairing, saved settings, and past runs).                                                                                                     |
-| `chopin update [version] [--allow-downgrade] [--yes]`       | Update `chopin` to the server's recommended version or a specific version.                                                                                                        |
+| `chopin service uninstall`                                  | Remove the background service (keeps pairing and saved settings).                                                                                                                 |
 | `chopin unpair`                                             | Revoke this machine in Chopin and delete its saved token.                                                                                                                         |
 | `chopin windows setup [--block-ntlm] [--for <local user>]`  | Windows: install the session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` (`--for` sets up headless non-admin user; exits `3010` when Windows must restart). |
 | `chopin windows allow-ntlm [--force]`                       | Windows: restore the pre-Chopin NTLM file-share setting.                                                                                                                          |
@@ -559,7 +495,7 @@ Other common messages:
 
 - **"CHOPIN_URL is …, but chopin connect saved …":** Run `chopin connect` with the new `CHOPIN_URL`, then run `chopin service install`.
 - **"Run chopin connect once first, then chopin service install.":** Run `chopin connect`, wait for `✓ Connected.`, press `Ctrl-C`, then run `chopin service install`.
-- **"This machine is not paired with …"** or **"GitHub no longer accepts this machine's authorization.":** Run `chopin pair` in a terminal, then reconnect.
+- **"This machine is not paired with …":** Pair it again with a new pool pairing key (`chopin pair`), then reconnect.
 - **"… didn't answer ACP initialize when started as the service would start it.":** Fix the agent startup error printed in the message, or pass `--skip-check` if your custom agent needs a terminal.
 - **"chopin can't reach your systemd user manager.":** Run `chopin` inside a real login session for that user, not through `su` or `sudo -u`.
 - **"… is already locked by a running connector.":** Only one connector runs per state folder. Stop the other process, or if `chopin status` shows nothing running, delete the `.lock` file named in the error.
