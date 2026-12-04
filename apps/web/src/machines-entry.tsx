@@ -1,16 +1,14 @@
 import { Menu } from "@base-ui/react/menu";
 import { Count } from "@chopin/editor/count";
 import { focusIsFree } from "@chopin/editor/focus-return";
-import { CloudIcon, MachineIcon, PlusIcon, ServerIcon, WarningIcon } from "@chopin/icons";
-import { Fragment, useLayoutEffect, useRef } from "react";
+import { CloudIcon, MachineIcon, PlusIcon } from "@chopin/icons";
+import { useLayoutEffect, useRef } from "react";
 
 import { ago } from "./build-model";
-import { setFavorite } from "./machine-choice";
 import {
-	allMachines,
 	machines as liveMachines,
 	machinesLabel,
-	ownerHint,
+	newestFirst,
 	summarizeLive,
 	useLiveMachines,
 } from "./machine-summary";
@@ -18,21 +16,18 @@ import {
 import { useNavigationDocument, useNavigationMenu } from "./navigation-shell";
 import "./machines-entry.css";
 
-import type { Machine, TeammateMachine } from "./machine-summary";
+import type { Machine } from "./machine-summary";
 import type { ReactNode } from "react";
 
 /** Where the Machines page's Add machine flow starts: Add a local machine, opened at once. */
 const ADD_MACHINE_PATH = "/machines?add";
-/** The radio value for no default: Chopin uses whichever machine is free. */
-const ANY = "any";
 
 /**
- * The navigation's way to the machines the person can use. In the sidebar it opens a menu first:
- * the machine their work runs on by default (their favorite, which Automatic prefers), every
- * machine of theirs and every one a teammate shares with them, with its state, Add machine, and
- * Manage machines for the full page. Until there is a machine, and on a phone's documents sheet,
- * it is a link to /machines. Either way it shows how many are connected out of all of them, with
- * a dot while any is connected, or a warning while the default is offline.
+ * The navigation's way to the person's machines. In the sidebar it opens a menu first: each of
+ * their machines with its state, Add machine, and Manage machines for the full page. Nobody picks
+ * one here: every machine takes work from the one line. Until there is a machine, and on a
+ * phone's documents sheet, it is a link to /machines. Either way it shows how many are connected
+ * out of all of them, with a dot while any is connected.
  */
 export function MachinesEntry(
 	{ current = false, placement }: { current?: boolean; placement: "sidebar" | "sheet" },
@@ -40,17 +35,13 @@ export function MachinesEntry(
 	let [open, setOpen] = useNavigationMenu();
 	let { navigationRevision } = useNavigationDocument();
 	let live = useLiveMachines();
-	let { machines: own, error } = live;
-	let list = allMachines(live);
+	let { error } = live;
+	let list = live.machines?.toSorted(newestFirst);
 	let summary = error ? undefined : summarizeLive(live);
-	let favorite = list?.find(machine => machine.favorite);
-	let warn = !!favorite && !favorite.connected;
 	let label = machinesLabel(summary);
 	let adornment = !!summary?.total && (
 		<span aria-hidden="true" className="machines-entry-count">
-			{warn
-				? <WarningIcon className="machines-entry-warning" size={12} />
-				: summary.connected > 0 && <span className="status-dot" data-state="connected" />}
+			{summary.connected > 0 && <span className="status-dot" data-state="connected" />}
 			<Count appearance="quiet" typography="metadata">
 				{summary.connected}/{summary.total}
 			</Count>
@@ -73,18 +64,6 @@ export function MachinesEntry(
 			</a>
 		);
 	}
-	let choose = async (value: string) => {
-		let id = value === ANY ? favorite?.id : value;
-		if (!id) return;
-		liveMachines.favor(value === ANY ? null : id);
-		try {
-			liveMachines.favor(await setFavorite(id, value !== ANY));
-		} catch {
-			void liveMachines.load();
-		}
-	};
-	// Automatic works on the person's own machines, and on a teammate's only once it is their favorite.
-	let uses = own?.find(machine => machine.connected)?.label;
 	return (
 		<Menu.Root
 			key={navigationRevision}
@@ -96,7 +75,7 @@ export function MachinesEntry(
 		>
 			<Menu.Trigger
 				aria-current={current ? "page" : undefined}
-				aria-label={warn ? `${label}, your default is offline` : label}
+				aria-label={label}
 				className="project-sidebar-primary-action machines-entry"
 			>
 				<MachineIcon aria-hidden="true" className="machines-entry-icon" />
@@ -111,44 +90,26 @@ export function MachinesEntry(
 					sideOffset={4}
 				>
 					<MachinesMenuPopup>
-						<Menu.RadioGroup
-							onValueChange={value => void choose(value as string)}
-							value={favorite?.id ?? ANY}
-						>
-							<Menu.GroupLabel className="app-menu-label">Default</Menu.GroupLabel>
-							<Menu.RadioItem className="app-menu-item" closeOnClick value={ANY}>
-								<span aria-hidden="true" className="machines-menu-glyph">
-									<ServerIcon />
-								</span>
-								<span className="truncate">Any connected</span>
-								<span className="app-menu-item-meta" title={uses ? `Uses ${uses}` : undefined}>
-									{uses ? `Uses ${uses}` : "None connected"}
-								</span>
-							</Menu.RadioItem>
-							{[
-								{ name: "Local", machines: list.filter(machine => !machine.service) },
-								{ name: "Cloud", machines: list.filter(machine => machine.service) },
-							].filter(group => group.machines.length).map(group => (
-								<Fragment key={group.name}>
-									<Menu.GroupLabel className="app-menu-label">{group.name}</Menu.GroupLabel>
-									{group.machines.map(machine => (
-										<Menu.RadioItem
-											className="app-menu-item"
-											closeOnClick
-											key={machine.id}
-											value={machine.id}
-										>
-											<MachineMark machine={machine} />
-											<span className="truncate" title={machine.label}>
-												{machine.label}
-												<MachineOwner machine={machine} all={list} />
-											</span>
-											<span className="app-menu-item-meta">{state(machine)}</span>
-										</Menu.RadioItem>
-									))}
-								</Fragment>
-							))}
-						</Menu.RadioGroup>
+						{[
+							{ name: "Local", machines: list.filter(machine => !machine.service) },
+							{ name: "Cloud", machines: list.filter(machine => machine.service) },
+						].filter(group => group.machines.length).map(group => (
+							<Menu.Group key={group.name}>
+								<Menu.GroupLabel className="app-menu-label">{group.name}</Menu.GroupLabel>
+								{group.machines.map(machine => (
+									<Menu.LinkItem
+										className="app-menu-item"
+										closeOnClick
+										href="/machines"
+										key={machine.id}
+									>
+										<MachineMark machine={machine} />
+										<span className="truncate" title={machine.label}>{machine.label}</span>
+										<span className="app-menu-item-meta">{state(machine)}</span>
+									</Menu.LinkItem>
+								))}
+							</Menu.Group>
+						))}
 						<Menu.Separator className="app-menu-separator" />
 						<Menu.LinkItem className="app-menu-item" closeOnClick href={ADD_MACHINE_PATH}>
 							<span aria-hidden="true" className="machines-menu-glyph">
@@ -197,23 +158,10 @@ function MachinesMenuPopup({ children }: { children: ReactNode }) {
 	);
 }
 
-/** A teammate's login after a machine name another machine has too, so the two can be told apart. */
-function MachineOwner(
-	{ machine, all }: { machine: Machine | TeammateMachine; all: readonly { label: string }[] },
-) {
-	let owner = ownerHint(machine, all);
-	return owner && (
-		<>
-			{" "}
-			<span className="machines-menu-owner">{owner}</span>
-		</>
-	);
-}
-
 /** A machine's icon with its state as a dot on the corner, as the Machines page draws it. */
-function MachineMark({ machine }: { machine: Machine | TeammateMachine }) {
+function MachineMark({ machine }: { machine: Machine }) {
 	let Icon = machine.service ? CloudIcon : MachineIcon;
-	let dot = "reauthorize" in machine && machine.reauthorize
+	let dot = machine.reauthorize
 		? "reauthorize"
 		: machine.connected
 		? "connected"
@@ -227,8 +175,8 @@ function MachineMark({ machine }: { machine: Machine | TeammateMachine }) {
 }
 
 /** A few quiet words on the row: connected, or when an offline machine was last seen. */
-function state(machine: Machine | TeammateMachine) {
-	if ("reauthorize" in machine && machine.reauthorize) return "Needs reconnecting";
+function state(machine: Machine) {
+	if (machine.reauthorize) return "Needs reconnecting";
 	if (machine.connected) return "Connected";
 	let seen = ago(new Date(machine.lastSeenAt).toISOString(), Date.now());
 	return seen ? `Last seen ${seen}` : "Offline";

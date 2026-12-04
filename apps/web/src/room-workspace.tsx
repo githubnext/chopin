@@ -66,19 +66,12 @@ import { buildRun } from "./build-model";
 import type { BuildBlocker } from "./build-blockers";
 import {
 	nextReading,
-	offlineChoice,
 	plannerLastSeen,
 	plannerMachineName,
-	showsMachineChoice,
-	useMachineChoice,
-} from "./machine-choice";
-import { switchedStatus } from "./chat/machine-switch";
-import {
-	plannerPresence,
-	plannerSentence,
-	plannerStatus,
-	plannerWithheld,
-} from "./chat/planner-status";
+	showsPlacement,
+	useMachinePlacement,
+} from "./machine-placement";
+import { plannerPresence, plannerStatus, plannerWithheld } from "./chat/planner-status";
 import { machineFix } from "./machine-fix";
 import {
 	ConnectionAnnouncement,
@@ -92,7 +85,7 @@ import {
 	plannerWordHeard,
 	useSettledPlannerStatus,
 } from "./chat/planner-settle";
-import { MachineButton, openMachinePicker } from "./machine-button";
+import { MachineButton } from "./machine-button";
 import { machines as machineStore, summarizeMachines, useLiveMachines } from "./machine-summary";
 import { useLiveBuild } from "./live-build";
 import { BuildView } from "./build-view";
@@ -798,63 +791,40 @@ export function RoomWorkspace(
 	let plannerDetached = plannerAttachment.wire === wire && !!plannerAttachment.planner
 		&& plannerAttachment.planner.state !== "attached";
 	let plannerDisconnected = plannerDetached && plannerAttachment.planner?.state === "disconnected";
-	// The machine button beside Build plan chooses where work runs; Build plan says when it is offline.
+	// The machine button beside Build plan says where the document's work runs; nobody chooses it.
 	let machinesEnabled = profile.implementation && !!effectiveCanEdit && !metadata.archivedAt;
-	let machineChoice = useMachineChoice(room, machinesEnabled);
+	let machinePlacement = useMachinePlacement(room, machinesEnabled);
 	// What is not well with the Planner, told quietly: presence on the machine button and on chopin,
 	// its story and fix-it steps in the button's menu and in a refused message's How to fix. Which
 	// machine it is on is said only once the person's machines are in, and read after the socket's
 	// last word: null says nothing until then.
 	let attachment = plannerAttachment.wire === wire ? plannerAttachment.planner : undefined;
-	// While a choice is being saved the list is the person's own guess at the answer: it still
-	// describes the Planner as it was, and must not be read as the machine of the word that comes.
-	let listCurrent = !machineChoice.saving && machineChoice.read
-			> (plannerAttachment.wire === wire ? plannerAttachment.heard ?? 0 : 0);
+	// A list read before the socket's last word describes the Planner as it was.
+	let listCurrent = machinePlacement.read
+		> (plannerAttachment.wire === wire ? plannerAttachment.heard ?? 0 : 0);
 	let machineName = plannerMachineName(
-		machineChoice.state,
+		machinePlacement.state,
 		attachment,
 		handle,
 		machinesEnabled,
 		listCurrent,
 	);
-	let lastSeen = plannerLastSeen(machineChoice.state);
+	let lastSeen = plannerLastSeen(machinePlacement.state);
 	let plannerReal = useMemo(
 		() => plannerStatus(attachment, machineName, lastSeen),
 		[attachment, machineName, lastSeen],
 	);
-	let realWithheld = plannerWithheld(attachment, machineName);
-	// A move to another machine is one state, connecting to it, from the click until the server's
-	// word after it is known; only then does the server's own status say the rest.
-	let switching = machineChoice.switching;
-	let switched = switchedStatus(switching, {
-		status: plannerReal,
-		saving: machineChoice.saving,
-		heard: plannerAttachment.wire === wire ? plannerAttachment.heard : undefined,
-		withheld: realWithheld,
-	});
-	let endSwitch = machineChoice.endSwitch;
-	useEffect(() => {
-		if (switching && switched.over) endSwitch(switching);
-	}, [switching, switched.over, endSwitch]);
-	let midSwitch = !!switching && !switched.over;
-	let switchedText = switched.status && plannerSentence(switched.status);
-	let plannerNow = useMemo(
-		() => midSwitch ? switched.status : plannerReal,
-		// oxlint-disable-next-line react-hooks/exhaustive-deps -- the switch's status is its words
-		[midSwitch, switchedText, plannerReal],
-	);
-	let plannerWithheldNow = !midSwitch && realWithheld;
+	let plannerWithheldNow = plannerWithheld(attachment, machineName);
 	let plannerNote = useSettledPlannerStatus(
-		plannerNow,
-		!midSwitch && plannerAttachment.placeholder,
+		plannerReal,
+		plannerAttachment.placeholder,
 		plannerWithheldNow,
-		machineChoice.chosen,
 	);
-	// The choice shows only while the person has a paired machine, live, or the document lists a
-	// teammate's shared one: it appears with their first and goes with their last.
-	let ownsMachine = showsMachineChoice(useLiveMachines(true).machines, machineChoice.state);
-	// Refresh the machine choice when the Planner moves to another machine.
-	let refreshMachine = machineChoice.refresh;
+	// Where it runs shows once the person has a paired machine, live, or the document's Planner runs
+	// or waits somewhere: it appears with their first.
+	let ownsMachine = showsPlacement(useLiveMachines(true).machines, machinePlacement.state);
+	// Read where it runs again when the Planner moves to another machine.
+	let refreshMachine = machinePlacement.refresh;
 	useEffect(() => {
 		refreshMachine();
 	}, [plannerAttachment.planner, refreshMachine]);
@@ -1507,11 +1477,11 @@ export function RoomWorkspace(
 	let workspaceArchivedAt = metadata.archivedAt;
 	let workspaceCanEdit = effectiveCanEdit && !workspaceArchivedAt;
 	// The machine button is drawn in the title bar beside Build plan, and in a phone's top bar
-	// unless an open child has taken that bar over; only a person with a machine choice has one.
+	// unless an open child has taken that bar over.
 	// A lost connection hides the button without changing where the Planner's state is told:
 	// the connection banner speaks for the connection meanwhile.
-	let machineSlot = ownsMachine && machineChoice.state && workspaceCanEdit
-		? machineChoice
+	let machineSlot = ownsMachine && machinePlacement.state && workspaceCanEdit
+		? machinePlacement
 		: undefined;
 	let titleBuildShown = profile.implementation
 		&& (presentation.type !== "parent-with-child" || phone);
@@ -1533,10 +1503,9 @@ export function RoomWorkspace(
 		planner: profile.chat ? plannerForBanner(plannerNote, hasMachineButton) : undefined,
 		// Only the machine's own word on this socket is a return; a status that is withheld, hidden
 		// by the machine button or from another socket is not.
-		plannerAttached: profile.chat && !midSwitch && attachment?.state === "attached",
+		plannerAttached: profile.chat && attachment?.state === "attached",
 		lostEdits: planState.lost ?? 0,
 		plannerHeld: plannerWithheldNow,
-		plannerMove: machineChoice.moves,
 		reconnect: () => wire?.reconnect(),
 	});
 	// Only the viewer's own machine is told to run something; another's owner is asked to.
@@ -1545,19 +1514,13 @@ export function RoomWorkspace(
 	// The menu lists the machines and Add machine already, so no machine at all needs no steps there.
 	let menuFix = plannerNote?.kind === "none"
 		? undefined
-		: machineFix(plannerNote, { mine: ownMachine, choose: hasMachineButton, place: "menu" });
-	let noteFix = machineFix(plannerNote, {
-		mine: ownMachine,
-		choose: hasMachineButton,
-		place: "note",
-	});
+		: machineFix(plannerNote, { mine: ownMachine });
+	let noteFix = machineFix(plannerNote, { mine: ownMachine });
 	// Where the Planner is, for the composer's model pill to wait for its models or say why it can't:
 	// read from the room's word alone, so it holds before the machine is named, and says nothing
 	// before the room's first word.
 	let plannerPlace: PlannerPlace | undefined = !agent
 		? undefined
-		: midSwitch
-		? "starting"
 		: !attachment
 		? undefined
 		: attachment.state === "attached"
@@ -1569,10 +1532,7 @@ export function RoomWorkspace(
 		: attachment.state === "disconnected"
 		? "away"
 		: "none";
-	// Mid-switch the old machine's attachment is not chopin's state: it is connecting to the new one.
-	let presence = agent
-		? plannerPresence(midSwitch ? undefined : attachment, plannerNote)
-		: undefined;
+	let presence = agent ? plannerPresence(attachment, plannerNote) : undefined;
 	useTitlingReport({
 		wire: workspaceCanEdit ? wire : undefined,
 		room,
@@ -2171,7 +2131,6 @@ export function RoomWorkspace(
 				build={build}
 				documentURL={new URL(documentPath(repository.owner, repository.name, slug), location.origin)
 					.href}
-				machineOffline={offlineChoice(machineChoice.state)}
 				canEdit={!!workspaceCanEdit && shownConnected}
 				compact={mode !== "split"}
 				hot={buildHover === "tab"}
@@ -2201,7 +2160,7 @@ export function RoomWorkspace(
 		<>
 			{!phone && machinePicker && (
 				<MachineButton
-					choice={machinePicker}
+					placement={machinePicker}
 					fix={menuFix}
 					planner={plannerNote}
 				/>
@@ -2242,11 +2201,7 @@ export function RoomWorkspace(
 								// Only while Chat is on screen: off screen it is still mounted, and the document draws
 								// the offline bar at its top, so a second one in hidden Chat would be a second bar.
 								banner={chatShowsBanner ? banner : undefined}
-								machine={{
-									presence,
-									fix: noteFix,
-									...(hasMachineButton ? { choose: openMachinePicker } : {}),
-								}}
+								machine={{ presence, fix: noteFix }}
 								plannerPlace={plannerPlace}
 								onTranscript={setTranscriptFacts}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}

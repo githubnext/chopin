@@ -2,32 +2,24 @@ import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup as renderToStaticMarkupRaw } from "react-dom/server";
 
-import { BuildPlanButton } from "./build-plan-button";
 import { PLANNER_HOW_TO_FIX, plannerSentence, plannerStatus } from "./chat/planner-status";
 import FixSteps from "./fix-steps";
-import {
-	CREATOR_DECIDES,
-	CreatorNote,
-	MachineButton,
-	MachineGlyph,
-	PlannerNote,
-} from "./machine-button";
+import { MachineButton, MachineGlyph, placementSentence, PlannerNote } from "./machine-button";
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 
 import { machineFix } from "./machine-fix";
-import type { MachineChoice } from "./machine-choice";
+import type { MachinePlacement, Placement } from "./machine-placement";
 
 /** Markup with the apostrophe React escapes in text written back, so copy reads as typed. */
 function renderToStaticMarkup(element: Parameters<typeof renderToStaticMarkupRaw>[0]): string {
 	return renderToStaticMarkupRaw(element).replaceAll("&#x27;", "'");
 }
 
-function choice(service: boolean, connected: boolean): MachineChoice {
+/** The person's build-box, which the line placed the document's Planner on. */
+function placed(service: boolean, connected: boolean): Placement {
 	return {
 		state: {
-			choice: "M_box",
-			favorite: null,
-			automatic: null,
+			planner: { state: "starting", login: null, machine: "M_box" },
 			machines: [{
 				id: "M_box",
 				label: "build-box",
@@ -40,21 +32,22 @@ function choice(service: boolean, connected: boolean): MachineChoice {
 				platform: null,
 				agent: null,
 				service,
-				planner: false,
 			}],
 		},
 		read: 1,
-		saving: false,
-		chosen: 0,
-		choose: async () => {},
 		refresh: () => {},
-		moves: 0,
-		endSwitch: () => {},
 	};
 }
 
+/** Where the line placed the Planner, as the button reads it, on no machine of the person's own. */
+function elsewhere(planner: NonNullable<MachinePlacement["planner"]>): Placement {
+	return { state: { planner, machines: [] }, read: 1, refresh: () => {} };
+}
+
 test("the button is an icon with the machine's state dot, named for where the document runs", () => {
-	let markup = renderToStaticMarkup(createElement(MachineButton, { choice: choice(true, true) }));
+	let markup = renderToStaticMarkup(
+		createElement(MachineButton, { placement: placed(true, true) }),
+	);
 	expect(markup).toContain('aria-label="Runs on build-box"');
 	expect(markup).toContain('data-tooltip="Runs on build-box"');
 	expect(markup).toContain('aria-haspopup="menu"');
@@ -62,26 +55,70 @@ test("the button is an icon with the machine's state dot, named for where the do
 	// Icon only: the name is in the accessible name and tooltip.
 	expect(markup).not.toContain(">build-box<");
 	let offline = renderToStaticMarkup(
-		createElement(MachineButton, { choice: choice(false, false), phone: true }),
+		createElement(MachineButton, { placement: placed(false, false), phone: true }),
 	);
 	expect(offline).toContain('aria-label="Runs on build-box"');
 	expect(offline).toContain('data-state="offline"');
 });
 
-test("with no explicit choice the button shows the machine Automatic uses; none is a bare laptop", () => {
-	let automatic = choice(true, true);
-	automatic.state!.choice = null;
-	automatic.state!.automatic = { id: "M_box", label: "build-box" };
-	let markup = renderToStaticMarkup(createElement(MachineButton, { choice: automatic }));
-	expect(markup).toContain('aria-label="Runs on build-box"');
-	expect(markup).toContain('data-state="connected"');
-	let none = choice(false, false);
-	none.state!.choice = null;
-	none.state!.machines = [];
-	let bare = renderToStaticMarkup(createElement(MachineButton, { choice: none }));
-	expect(bare).toContain('aria-label="Runs on: no machine connected"');
+test("a Planner on someone else's machine or the pool names it; waiting or none is a bare laptop", () => {
+	let theirs = renderToStaticMarkup(createElement(MachineButton, {
+		placement: elsewhere({ state: "starting", login: "rival", machine: null, label: "rack" }),
+	}));
+	expect(theirs).toContain('aria-label="Runs on rack"');
+	expect(theirs).toContain('data-state="connected"');
+	let pool = renderToStaticMarkup(createElement(MachineButton, {
+		placement: elsewhere({
+			state: "starting",
+			login: null,
+			machine: null,
+			label: "Chopin pool",
+			pool: true,
+		}),
+	}));
+	expect(pool).toContain('aria-label="Runs on Chopin pool"');
+	let waiting = renderToStaticMarkup(createElement(MachineButton, {
+		placement: elsewhere({ state: "waiting", login: null, machine: null, place: 2 }),
+	}));
+	expect(waiting).toContain('aria-label="Waiting for a machine"');
+	expect(waiting).not.toContain("status-dot");
+	let bare = renderToStaticMarkup(createElement(MachineButton, {
+		placement: elsewhere({ state: "none", login: null, machine: null }),
+	}));
+	expect(bare).toContain('aria-label="Runs on: no machine"');
 	expect(bare).not.toContain("status-dot");
 	expect(bare).not.toContain("machine-offline");
+});
+
+test("the menu says where the line placed the Planner, read-only, and offers no machine to pick", () => {
+	let sentences = [
+		placementSentence(placed(true, true).state),
+		placementSentence(
+			elsewhere({ state: "starting", login: "rival", machine: null, label: "rack" }).state,
+		),
+		placementSentence(
+			elsewhere({
+				state: "starting",
+				login: null,
+				machine: null,
+				label: "pool-3",
+				pool: true,
+			}).state,
+		),
+		placementSentence(elsewhere({ state: "waiting", login: null, machine: null, place: 3 }).state),
+		placementSentence(undefined),
+	];
+	expect(sentences).toEqual([
+		"Replies come from your build-box.",
+		"Replies come from @rival's rack.",
+		"Replies come from the pool's pool-3.",
+		"Replies wait for a machine, 2 ahead.",
+		"Chopin runs replies, builds and runs on any machine that can take them.",
+	]);
+	for (let sentence of sentences) expect(INTERNAL_IN_STATUS.test(sentence), sentence).toBe(false);
+	let menu = renderToStaticMarkup(createElement(MachineButton, { placement: placed(true, true) }));
+	expect(menu).not.toContain("menuitemradio");
+	expect(menu).not.toContain("aria-checked");
 });
 
 test("a service runs on the cloud icon, a computer on the laptop, no machine without a dot", () => {
@@ -101,14 +138,14 @@ test("a service runs on the cloud icon, a computer on the laptop, no machine wit
 	expect(automatic).not.toContain("status-dot");
 });
 
-test("offline looks the same everywhere: the machine button and Build plan dimmed, never worded", () => {
+test("the person's machine that went offline dims the button, never worded", () => {
 	let connected = renderToStaticMarkup(
-		createElement(MachineButton, { choice: choice(true, true) }),
+		createElement(MachineButton, { placement: placed(true, true) }),
 	);
 	expect(connected).not.toContain("machine-offline");
 	for (let phone of [false, true]) {
 		let button = renderToStaticMarkup(
-			createElement(MachineButton, { choice: choice(true, false), phone }),
+			createElement(MachineButton, { placement: placed(true, false), phone }),
 		);
 		// Still a button that opens the menu, dimmed; the state is only in its accessible name.
 		expect(button).toContain('class="machine-button machine-offline"');
@@ -116,24 +153,6 @@ test("offline looks the same everywhere: the machine button and Build plan dimme
 		expect(button.replace(/<[^>]*>/g, "")).not.toMatch(/offline/i);
 		expect(button).not.toMatch(/data-tooltip="[^"]*offline/i);
 	}
-	let build = { look: { kind: "plan" }, press: () => {} } as never;
-	let plan = renderToStaticMarkup(
-		createElement(BuildPlanButton, {
-			build,
-			canEdit: true,
-			machineOffline: "build-box is offline",
-			onHover: () => {},
-			onOpen: () => {},
-		}),
-	);
-	expect(plan).toContain('aria-disabled="true"');
-	expect(plan).not.toContain(" disabled=");
-	expect(plan).toMatch(/class="[^"]*\bbuild-plan\b[^"]*\bmachine-offline\b/);
-	expect(plan).toContain(">Build plan</button>");
-	expect(plan).not.toContain("data-tooltip");
-	// The reason is its accessible description, not text beside it.
-	let described = /aria-describedby="([^"]+)"/.exec(plan)![1];
-	expect(plan).toContain(`<span class="sr-only" id="${described}">build-box is offline</span>`);
 });
 
 const AT = "2026-11-04T18:29:00.000Z";
@@ -145,7 +164,7 @@ function button(
 ): string {
 	return renderToStaticMarkup(
 		createElement(MachineButton, {
-			choice: choice(machine.service, machine.connected),
+			placement: placed(machine.service, machine.connected),
 			phone,
 			planner: plannerStatus(planner, "build-box"),
 		}),
@@ -155,7 +174,7 @@ function button(
 test("the machine button always carries its Planner's state, in its dot and its name: Chat never draws it", () => {
 	let status = plannerStatus({ state: "disconnected", login: "mona" }, "build-box")!;
 	let markup = renderToStaticMarkup(createElement(MachineButton, {
-		choice: choice(true, true),
+		placement: placed(true, true),
 		planner: status,
 	}));
 	expect(markup).toContain(`aria-label="Runs on build-box. ${plannerSentence(status)}"`);
@@ -203,9 +222,9 @@ test("a Planner with fix-it steps is described by why, in one plain sentence", (
 			at: AT,
 		},
 	}, "build-box")!;
-	let fix = machineFix(status, { mine: true, choose: true, place: "menu" });
+	let fix = machineFix(status, { mine: true });
 	let markup = renderToStaticMarkup(createElement(MachineButton, {
-		choice: choice(true, true),
+		placement: placed(true, true),
 		fix,
 		planner: status,
 	}));
@@ -284,7 +303,7 @@ function steps(fix: ReturnType<typeof machineFix>, menu = false) {
 
 test("the fix-it steps: a title, why in a sentence, numbered steps, each command alone with Copy", () => {
 	let status = plannerStatus(FAILING, "Build box")!;
-	let markup = steps(machineFix(status, { mine: true, choose: true, place: "menu" }));
+	let markup = steps(machineFix(status, { mine: true }));
 	expect(markup).toContain('role="group"');
 	expect(markup).toContain('aria-label="Can\'t connect to Build box"');
 	expect(markup).toContain('<div class="fix-steps-title">Can\'t connect to Build box</div>');
@@ -292,7 +311,7 @@ test("the fix-it steps: a title, why in a sentence, numbered steps, each command
 		'<div class="fix-steps-why">It stops each time before it connects.</div>',
 	);
 	expect(markup).toContain('<ol class="fix-steps-list">');
-	expect(markup.match(/<li class="fix-steps-step">/g)).toHaveLength(4);
+	expect(markup.match(/<li class="fix-steps-step">/g)).toHaveLength(3);
 	expect(markup).toContain(
 		'<span>Wait a moment.</span><span class="fix-steps-hint">It connects again by itself once it\'s fixed.</span>',
 	);
@@ -318,7 +337,7 @@ test("the fix-it steps: a title, why in a sentence, numbered steps, each command
 
 test("inside the machine menu each of the steps' controls is one of its items, so the arrow keys reach them", () => {
 	let status = plannerStatus(FAILING, "Build box")!;
-	let fix = machineFix(status, { mine: true, choose: true, place: "menu" });
+	let fix = machineFix(status, { mine: true });
 	let inMenu = steps(fix, true);
 	// Copy, Show details and Learn more.
 	expect(inMenu.match(/role="menuitem"/g)).toHaveLength(3);
@@ -328,11 +347,7 @@ test("inside the machine menu each of the steps' controls is one of its items, s
 test("the steps keep a reason exactly as the machine gave it, under Show details", () => {
 	let reason = "  path ends in a slash /  ";
 	let planner = { ...FAILING, failure: { ...FAILING.failure, attempts: 2, reason } } as const;
-	let fix = machineFix(plannerStatus(planner, "Build box"), {
-		mine: true,
-		choose: false,
-		place: "menu",
-	});
+	let fix = machineFix(plannerStatus(planner, "Build box"), { mine: true });
 	// Not trimmed, and no stop added to a path that ends in a slash; when it was last tried under it.
 	expect(steps(fix)).toMatch(
 		new RegExp(`<pre class="fix-steps-output">${reason}\nLast tried at [^<]+\\.</pre>`),
@@ -351,14 +366,4 @@ test("the top of the menu tells a state with nothing to fix as one sentence", ()
 	expect(say({ state: "none" })).toContain("<div>No machine is connected.</div>");
 	expect(say({ state: "none" })).not.toContain("<a");
 	expect(say({ state: "none" })).toContain('role="separator"');
-});
-
-test("a person whose choice does not place the document's replies is told whose does, in plain words", () => {
-	let note = renderToStaticMarkup(createElement(CreatorNote));
-	expect(note).toContain(`<p>${CREATOR_DECIDES}</p>`);
-	expect(note).toContain('role="group"');
-	expect(CREATOR_DECIDES).toBe(
-		"The document's creator chose where its replies come from, so your choice runs your builds and runs.",
-	);
-	expect(INTERNAL_IN_STATUS.test(CREATOR_DECIDES)).toBe(false);
 });

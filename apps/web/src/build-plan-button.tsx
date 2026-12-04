@@ -373,7 +373,6 @@ export function BuildPlanButton(
 		compact,
 		documentURL,
 		hot,
-		machineOffline,
 		onBlockerSelect,
 		onExplain,
 		onHover,
@@ -383,11 +382,6 @@ export function BuildPlanButton(
 	}: {
 		blockers?: readonly BuildBlocker[];
 		build: BuildPlan;
-		/**
-		 * The machine the person chose is offline, named: Build plan is dimmed and starts nothing, and
-		 * this is its accessible description.
-		 */
-		machineOffline?: string;
 		canEdit: boolean;
 		/** Phone: the glyph alone; Build's headline carries the words. */
 		compact?: boolean;
@@ -488,18 +482,13 @@ export function BuildPlanButton(
 	if (look.kind === "plan") {
 		if (!canEdit) return null;
 		let blocked = look.blocked;
-		// The chosen machine is offline: dimmed, still focusable,
-		// with the reason only in its accessible description. Pressing it does nothing.
-		let offline = blocked ? undefined : machineOffline;
 		return (
 			<>
 				<button
 					aria-label="Build plan"
-					aria-describedby={blocked || offline ? reason : undefined}
-					aria-disabled={blocked || offline ? true : undefined}
-					className={`${
-						phone ? "build-status-link" : "btn btn-md btn-primary build-plan shrink-0"
-					}${offline ? " machine-offline" : ""}`}
+					aria-describedby={blocked ? reason : undefined}
+					aria-disabled={blocked ? true : undefined}
+					className={phone ? "build-status-link" : "btn btn-md btn-primary build-plan shrink-0"}
 					data-tooltip={blocked === PLANNER_OFF
 						? `${PLANNER_NAME} is off`
 						: blocked}
@@ -510,8 +499,6 @@ export function BuildPlanButton(
 							onExplain?.(blocked);
 							return;
 						}
-						// Nothing starts, not even the Planner's draft, on a machine that is offline.
-						if (offline) return;
 						pressed.current = true;
 						build.press();
 					}}
@@ -519,7 +506,7 @@ export function BuildPlanButton(
 				>
 					Build plan
 				</button>
-				{(blocked || offline) && <span className="sr-only" id={reason}>{blocked ?? offline}</span>}
+				{blocked && <span className="sr-only" id={reason}>{blocked}</span>}
 				{live}
 			</>
 		);

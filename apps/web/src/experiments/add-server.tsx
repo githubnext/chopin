@@ -33,7 +33,6 @@ type Settings = {
 	system?: SetupSystem;
 	background?: boolean;
 	autoRun?: boolean;
-	shared?: boolean;
 	name?: string;
 };
 
@@ -207,17 +206,16 @@ export function AddServerPage() {
 	let { agent, options, choose } = useAgent("server");
 	let [background, setBackground] = useState(saved.background ?? true);
 	let [autoRun, setAutoRun] = useState(saved.autoRun ?? false);
-	let [shared, setShared] = useState(saved.shared ?? false);
 	let [name, setName] = useState(saved.name ?? "");
-	let choices = { autoRun, shared };
+	let choices = { autoRun };
 	let { key: pairing, generate, reset } = usePairingKey();
 	// Without storage the page starts from its defaults after GitHub.
 	useEffect(() => {
 		safeSessionStorage.setItem(
 			SETTINGS_KEY,
-			JSON.stringify({ system, background, autoRun, shared, name }),
+			JSON.stringify({ system, background, autoRun, name }),
 		);
-	}, [system, background, autoRun, shared, name]);
+	}, [system, background, autoRun, name]);
 	let shell = shellFor(system);
 	// A setup agent's own command decides how the machine connects, service included.
 	let setup = isSetupAgent(agent) ? agent : undefined;
@@ -252,22 +250,8 @@ export function AddServerPage() {
 						}}
 						title="Build and prototype automatically"
 					>
-						Off: work runs here only when you press Build or Run. On: Chopin can also rebuild what
-						you built when its document changes, and prototype passages you write.
-					</Setting>
-					<Setting
-						checked={shared}
-						onChange={value => {
-							setShared(value);
-							if (pairing.state !== "idle") reset();
-						}}
-						title="Run teammates' work"
-					>
-						Off: nobody else's work runs here. On: teammates see this machine and can choose it for
-						a document, and that document's replies, builds and runs then happen here, apart from
-						your work, as the teammate who asked, with their own GitHub sign-in and AI accounts,
-						never yours, in repositories you can push to too. Rebuilds and prototypes Chopin starts
-						by itself stay yours.
+						Off: Chopin starts nothing here by itself. On: Chopin can also rebuild what you built
+						when its document changes, and prototype passages you write.
 					</Setting>
 				</div>
 			</li>

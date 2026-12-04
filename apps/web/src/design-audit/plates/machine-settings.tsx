@@ -2,7 +2,7 @@ import { MachineSettings } from "../../experiments/machine-settings";
 import { AuditPlate, StateLabel } from "../frame";
 
 import type { AppliedResources, HostSize, ResourceLimits } from "@chopin/protocol/connector";
-import type { Machine, TeammateMachine } from "../../machine-summary";
+import type { Machine } from "../../machine-summary";
 
 import "../../experiments/machines.css";
 
@@ -52,34 +52,11 @@ function own(host: HostSize, saved: ResourceLimits, report: AppliedResources): M
 		sandbox: { engine: "nvx", hypervisor: "kvm" },
 		service: true,
 		planner: false,
-		favorite: false,
-		shared: false,
 		resources: { host, saved, applied: report },
 	};
 }
 
-function teammates(
-	host: HostSize,
-	saved: ResourceLimits,
-	report: AppliedResources,
-): TeammateMachine {
-	return {
-		id: "audit-rack",
-		label: "rack",
-		teammate: true,
-		owner: { login: "rival", avatarUrl: "" },
-		repositories: ["octo-org/score"],
-		connected: true,
-		createdAt: 0,
-		lastSeenAt: 0,
-		version: "0.1.3",
-		service: true,
-		favorite: false,
-		resources: { host, saved, applied: report },
-	};
-}
-
-const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: string }[] = [
+const SPECIMENS: { label: string; machine: Machine; owner?: string }[] = [
 	{
 		label: "Auto, where chopin gives each agent 1 vCPU",
 		machine: own(
@@ -105,15 +82,6 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 		),
 	},
 	{
-		label: "Read by a teammate",
-		machine: teammates(
-			SIZED,
-			{ build: { processors: 1, memoryMib: 2048 } },
-			applied({ cpus: 16, memoryMib: 59_392 }, [8, 16_384], [1, 2048], { builds: 16 }),
-		),
-		owner: "rival",
-	},
-	{
 		label: "A connector from before builds at once",
 		machine: own(
 			SIZED,
@@ -134,7 +102,7 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 export function MachineSettingsPlate() {
 	return (
 		<AuditPlate
-			description="A machine's Settings: its name, its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, then how many builds run at once, Auto or chosen; a teammate reading them, and connectors from before builds at once and before sizes."
+			description="A machine's Settings: its name, its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, then how many builds run at once, Auto or chosen; and connectors from before builds at once and before sizes."
 			item="machine-settings"
 			title="Machine settings"
 		>

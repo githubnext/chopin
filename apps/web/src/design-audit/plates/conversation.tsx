@@ -226,7 +226,7 @@ let NOTES: { label: string; node: ReactNode }[] = [
 		label: "chopin couldn't take it: only visible to you, How to fix",
 		node: (
 			<QuietNote
-				fix={machineFix(plannerStatus(FAILING), { mine: false, choose: true, place: "note" })}
+				fix={machineFix(plannerStatus(FAILING), { mine: false })}
 				text="Can't connect to @mona's machine: exit 1. Try again once that is fixed."
 				ts={1_787_913_720}
 			/>
@@ -398,7 +398,7 @@ export function ConversationPlate() {
 								<PlannerNote
 									fix={planner.kind === "none"
 										? undefined
-										: machineFix(planner, { mine: true, choose: true, place: "menu" })}
+										: machineFix(planner, { mine: true })}
 									status={planner}
 								/>
 							)}
