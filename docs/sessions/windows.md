@@ -63,7 +63,7 @@ Agents never run host-installed Node.js, Git, or agent binaries. Instead, `chopi
 
 ### Its CPU and memory share
 
-A Windows machine uses the same **Machines** page resource settings as Linux (`apps/connector/src/resources.ts`, `<base>\resources.json`). Owners set **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** (**Auto** or `1`–`16`).
+A Windows machine uses the same resource settings as Linux (see [Machine resources](../self-hosting.md#machine-resources); `apps/connector/src/resources.ts`, `<base>\resources.json`). Owners set **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** (**Auto** or `1`–`16`).
 
 - **Sizing and admission:** The pool sizes and admits each launch against active limits; excess builds wait in Chopin's single line (served in turn by person across eligible machines). When headroom falls below ~1 GiB, launches wait FIFO up to 10 minutes (`ADMIT_WAIT_MS`) while warm spares stop first.
 - **Per-launch job object:** Alongside the session's network, the helper creates a **Windows job object**: a kernel container that caps memory, CPU, and process count for a group of processes.
