@@ -260,6 +260,8 @@ export class PlannerAttachments {
 	#stopping = false;
 	/** The turns handed over with the holds this process rebuilt, while it holds them. */
 	#handedTurns = new Set<HandedTurn>();
+	/** Every request waiting on a document's Planner (`#until`), each answered at once by `close`. */
+	#waiters = new Set<() => void>();
 
 	/**
 	 * Documents whose last link dropped with its latest turn's file changes unsaved
@@ -373,15 +375,16 @@ export class PlannerAttachments {
 	}
 
 	/**
-	 * Waits, while the document's Planner is in its hand-over window, for its client to resume there
-	 * or the window to run out, whichever comes first; whether one is attached then. Returns at once
-	 * outside a window.
+	 * Waits, while the document's Planner is in its hand-over window, until it is no longer waited
+	 * for there: its client resumed, its window ran out, or its hold ended; whether a client is
+	 * attached then. Returns at once outside a window.
 	 */
 	resumed(channelId: string): Promise<boolean> {
 		let hold = this.#holds.get(channelId);
 		if (!hold || !this.#inWindow(hold)) return Promise.resolve(this.attached(channelId));
-		return this.attachedWithin(
+		return this.#until(
 			channelId,
+			() => this.attached(channelId) || !this.reconnecting(channelId),
 			hold.handoverUntil!.getTime() - this.#auth.clock().getTime(),
 		);
 	}
@@ -389,16 +392,27 @@ export class PlannerAttachments {
 	/** Waits at most `ms` for a client to attach to the document; whether one is attached then. */
 	attachedWithin(channelId: string, ms: number): Promise<boolean> {
 		if (this.attached(channelId)) return Promise.resolve(true);
+		return this.#until(channelId, () => this.attached(channelId), ms);
+	}
+
+	/**
+	 * Whether a client is attached to the document once `done` says so after one of its changes, or
+	 * once `ms` pass, or once this process closes, whichever comes first.
+	 */
+	#until(channelId: string, done: () => boolean, ms: number): Promise<boolean> {
 		return new Promise(resolve => {
 			let finish = () => {
 				clearTimeout(timer);
 				unsubscribe();
+				this.#waiters.delete(finish);
 				resolve(this.attached(channelId));
 			};
 			let unsubscribe = this.onChange(id => {
-				if (id === channelId && this.attached(channelId)) finish();
+				if (id === channelId && done()) finish();
 			});
 			let timer = setTimeout(finish, ms);
+			timer.unref?.();
+			this.#waiters.add(finish);
 		});
 	}
 
@@ -440,7 +454,7 @@ export class PlannerAttachments {
 			userId: hold.userId,
 			login: hold.login,
 			...(hold.machineId !== undefined ? { machineId: hold.machineId } : {}),
-			attached: hold.link !== undefined || this.#inWindow(hold),
+			attached: this.#stateOf(hold).state === "attached",
 			disconnected: hold.link === undefined && !this.#inWindow(hold) && hold.parked !== undefined,
 		};
 	}
@@ -515,14 +529,20 @@ export class PlannerAttachments {
 	 */
 	status(channelId: string): PlannerAttachment {
 		let hold = this.#holds.get(channelId);
-		if (!hold) return { state: "none" };
+		return hold ? this.#stateOf(hold) : { state: "none" };
+	}
+
+	/**
+	 * A hold's state, the one every reading of it derives from: attached while its link is, or while
+	 * it is waited for in its hand-over window; held through its grace period; otherwise away, with
+	 * its work kept, or with a window that ran out and is still being settled (`#windowEnded`).
+	 */
+	#stateOf(hold: Hold): PlannerAttachment {
 		if (hold.link || this.#inWindow(hold)) return { state: "attached", login: hold.login };
-		if (!hold.releaseAt) {
-			return hold.parked
-				? { state: "disconnected", login: hold.login }
-				: { state: "attached", login: hold.login };
+		if (hold.releaseAt) {
+			return { state: "held", login: hold.login, until: hold.releaseAt.toISOString() };
 		}
-		return { state: "held", login: hold.login, until: hold.releaseAt.toISOString() };
+		return { state: "disconnected", login: hold.login };
 	}
 
 	/**
@@ -959,6 +979,8 @@ export class PlannerAttachments {
 			hold.parked?.terminate();
 		}
 		this.#holds.clear();
+		// Nothing waits on a document's Planner here any more: each request is answered now.
+		for (let finish of this.#waiters) finish();
 	}
 
 	async #attach(
@@ -1325,9 +1347,10 @@ export class PlannerAttachments {
 				`chopin: remote Planner miss: the hand-over window of ${hold.channelId} ran out with `
 					+ `${cause === "login" ? "its owner's sign-in not back" : "its client not back"}`,
 			);
-			if (!hold.parked) this.#startGrace(hold);
 			this.#options.missed?.(hold.channelId, cause);
-			this.#changed(hold.channelId);
+			// Announced once: as the grace period an idle Planner starts, or as disconnected.
+			if (!hold.parked) this.#startGrace(hold);
+			else this.#changed(hold.channelId);
 		});
 	}
 

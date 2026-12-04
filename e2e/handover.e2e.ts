@@ -48,6 +48,7 @@ import { HOST, ROOT } from "./servers";
 
 import type { Locator, Page } from "@playwright/test";
 import type { AgentHandlers, TurnContext } from "../packages/agent-link/src/client";
+import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 import type { Slot } from "./holding-proxy";
 import type { SocketEvent } from "./reconnect-gaps";
 
@@ -56,6 +57,13 @@ const SLOT_PORTS: Record<Slot, number> = { a: e2ePort("handover-a"), b: e2ePort(
 const ORIGIN = `http://${HOST}:${PROXY_PORT}`;
 const DATABASE = e2eDatabaseName("chopin_handover");
 const HANDLE = "mona";
+/** What a Planner on its person's AI launches offers: the models it reports as it attaches. */
+const CATALOG: CapabilityCatalog = {
+	models: {
+		available: [{ id: "acme/small", name: "Small", provider: { id: "acme", name: "Acme" } }],
+		default: { id: "acme/small" },
+	},
+};
 const MACHINE = "studio";
 /** What the server is told a window for a Planner coming back is; the design proposes 10 s. */
 const WINDOW_MS = 10_000;
@@ -719,7 +727,10 @@ async function backend(
 		onTurn?: () => void;
 		resumeAfter?: Promise<unknown>;
 		steers?: boolean;
-		/** Whether it runs each turn on its person's own AI launch (it offers `ai-credentials`). */
+		/**
+		 * Whether it runs each turn on its person's own AI launch (it offers `ai-credentials`), and
+		 * reports the models it offers (`CATALOG`) as it attaches and again once it has resumed.
+		 */
 		launches?: boolean;
 	} = {},
 ) {
@@ -824,8 +835,9 @@ async function backend(
 			lastActive = performance.now();
 		}
 	};
+	let offers = options.launches ? { capabilities: CATALOG } : {};
 	let state = {
-		client: await connectAgent({ url: ORIGIN, token, document, handlers }),
+		client: await connectAgent({ url: ORIGIN, token, document, handlers, ...offers }),
 	};
 	let watching = (async () => {
 		while (!flags.ended) {
@@ -844,6 +856,7 @@ async function backend(
 					document,
 					handlers,
 					token,
+					...offers,
 				});
 				state.client = resumed.client;
 				resumes.push({ attempts: resumed.attempts, at: performance.now() });
@@ -1041,6 +1054,9 @@ async function mcp(body: unknown, session?: string): Promise<Response> {
 	return response;
 }
 
+/** The composer's model pill. */
+const modelPill = (page: Page) => page.locator(".composer-model-pill");
+
 /**
  * A document of the signed-in person, whose Planner runs on their paired machine and is attached,
  * each turn on their own AI account: one they connected, whose models their composer lists while
@@ -1085,6 +1101,10 @@ async function arrange(
 	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}`);
 	await expect(button.locator(".machine-glyph-dot")).toHaveAttribute("data-state", "connected");
 	await expectPlannerAttached(page);
+	// The composer's model pill lists what the Planner reported, unmarked: its list, not the person's
+	// own accounts'.
+	await expect(modelPill(page)).toHaveAccessibleName(/^Model: Small/);
+	await expect(modelPill(page)).not.toHaveAttribute("data-from-accounts");
 	let connection = connector(
 		machine,
 		() => planner.stopped ? [] : [room],
@@ -1286,8 +1306,9 @@ test("messages sent before, during and after the machine's hand-over window each
 	let banner = chat(page).locator("[data-quiet-note]");
 	await Bun.sleep(1_000);
 	// Nor does the composer's model pill change: what the Planner offers isn't known here until it
-	// is back, so the page keeps what it was told, which was no list at all.
-	await expect(page.locator(".composer-model-pill")).toHaveCount(0);
+	// is back, so the page keeps the list the Planner reported, never the person's own accounts'.
+	await expect(modelPill(page)).toHaveAccessibleName(/^Model: Small/);
+	await expect(modelPill(page)).not.toHaveAttribute("data-from-accounts");
 	await expect(banner).toHaveCount(0);
 	await expect(message(page, "[m4]")).toHaveCount(1);
 	await expect(failure(page, "[m4]")).toHaveCount(0);

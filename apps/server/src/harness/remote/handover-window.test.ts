@@ -802,8 +802,34 @@ describe("a remote Planner whose link a cut closed", () => {
 		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: ["ask-1"] }] });
 		await client.next("resumed");
 		expect(await waited).toBe(true);
+		// Its resume is announced once.
+		expect(next.changes).toEqual([{ state: "attached", login: "member" }]);
 		client.send({ type: "detach" });
 		await client.closed;
+	});
+
+	it("answers a waiting request at once, not attached, when its hold ends inside the window: the owner signs out, a writer resets the Planner, or the document is archived", async () => {
+		for (let ending of ["sign-out", "reset", "archive"] as const) {
+			let d = await deploy();
+			let next = await d.cut();
+			let row = await d.storage.plannerHolds.get(d.channel.id);
+			let waited = next.attachments.resumed(d.channel.id);
+			if (ending === "sign-out") await next.attachments.sessionRevoked(row!.ownerSessionId!);
+			else if (ending === "reset") next.attachments.ownerReset(d.channel.id);
+			else await next.attachments.documentEnded(d.channel.id);
+			let answer = await Promise.race([waited, Bun.sleep(1_000).then(() => "still waiting")]);
+			expect(answer, ending).toBe(false);
+			// Its end is announced once.
+			expect(next.changes, ending).toEqual([{ state: "none" }]);
+		}
+	});
+
+	it("answers a waiting request, not attached, when its process closes inside the window", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let waited = next.attachments.resumed(d.channel.id);
+		next.attachments.close();
+		expect(await Promise.race([waited, Bun.sleep(1_000).then(() => "still waiting")])).toBe(false);
 	});
 
 	it("lets a request wait no longer than its window, and not attached when the window runs out with no resume", async () => {
@@ -850,6 +876,39 @@ describe("a hold an earlier release wrote with a session it kept only for a work
 		await until(() => next.changes.length > 0);
 		expect(next.attachments.status(d.channel.id)).toMatchObject({ state: "held", login: "member" });
 		expect(next.changes.map(change => change.state)).not.toContain("disconnected");
+	});
+
+	it("announces the end of its window once, as the grace period it starts", async () => {
+		let d = await deploy();
+		let next = await d.cut(150, {
+			frozen: async rows => {
+				rows[0]!.sessions = [RUN_ONLY];
+			},
+		});
+		await until(() => next.changes.length > 0);
+		await Bun.sleep(100);
+		expect(next.changes.map(change => change.state)).toEqual(["held"]);
+	});
+
+	it("is never shown attached once its window has run out, while its end is settled: it is away, and a request is told so", async () => {
+		let d = await deploy();
+		let next = await d.cut(WINDOW_MS, {
+			frozen: async rows => {
+				rows[0]!.sessions = [RUN_ONLY];
+			},
+		});
+		expect(next.attachments.status(d.channel.id)).toMatchObject({ state: "attached" });
+		// The clock says the window ran out; its timer, which settles it, hasn't fired yet.
+		next.at(WINDOW_MS + 1_000);
+		expect(next.attachments.reconnecting(d.channel.id)).toBe(false);
+		expect(next.attachments.status(d.channel.id)).toEqual({
+			state: "disconnected",
+			login: "member",
+		});
+		expect(next.attachments.unavailable(d.channel.id)).toBe(
+			"@member's machine is offline, so this message wasn't sent. Send it again when it's back.",
+		);
+		expect(await next.attachments.resumed(d.channel.id)).toBe(false);
 	});
 
 	it("keeps beside it only the session whose question its client waits on", async () => {

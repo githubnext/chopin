@@ -22,6 +22,7 @@ import {
 	harnessFor,
 	plannerCatalog,
 	plannerCommands,
+	plannerFirstOfferPending,
 	plannerOffered,
 	plannerOfferIncoming,
 	plannerOfferKnown,
@@ -1764,13 +1765,10 @@ const modelChoices: ModelChoiceDeps = {
  * Tell everyone in the document what its Planner can be set to run and what it is set to. It goes
  * through the same order as a choice, so it never tells the room an older choice after a newer one.
  */
-function announceModel(channelId: string): void {
+function announceModel(channelId: string, waited = false): void {
 	let room = Rooms.get(channelId);
 	if (!room || room.parentChannelId || cutting) return;
-	// While its Planner is on its way back through a hand-over window, what it offers is not known
-	// here yet: the room keeps what it was told until the Planner resumes or the window runs out,
-	// either of which announces it again.
-	if (plannerAttachments?.reconnecting(channelId)) return;
+	if (!modelKnownSoon(channelId, waited)) return;
 	void publishModelState(modelChoices, channelId, async (state, personal) => {
 		if (!server || cutting) return;
 		if (!personal) return broadcast(server, channelId, state);
@@ -1780,6 +1778,30 @@ function announceModel(channelId: string): void {
 			if (!cutting && !ws.data.closed && room.members.get(ws.data.client) === ws) tell(ws, own);
 		}
 	}).catch(err => console.error("chopin: could not announce a document's model choice -", err));
+}
+
+/** Documents whose model state waits, a bounded time, for their client's first report. */
+const awaitingOffers = new Set<string>();
+
+/**
+ * Whether the room may be told the document's model state now. While its Planner is on its way
+ * back through a hand-over window, what it offers isn't known here yet: the room keeps what it was
+ * told until the Planner resumes or the window runs out, either of which announces it again. Once
+ * attached, a client that offered its models is waited for until its first report
+ * (`catalogChanged` announces it), or for as long as a turn waits for it (`plannerOffered`), so
+ * nobody is told their own accounts' list for the moment in between. `waited` is that wait over.
+ */
+function modelKnownSoon(channelId: string, waited = false): boolean {
+	if (plannerAttachments?.reconnecting(channelId)) return false;
+	if (waited || !plannerFirstOfferPending(config.harness, channelId)) return true;
+	if (!awaitingOffers.has(channelId)) {
+		awaitingOffers.add(channelId);
+		void plannerOffered(config.harness, channelId).finally(() => {
+			awaitingOffers.delete(channelId);
+			if (plannerFirstOfferPending(config.harness, channelId)) announceModel(channelId, true);
+		});
+	}
+	return false;
 }
 
 /**
@@ -2009,9 +2031,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					let typists = opened.chat.typists;
 					if (typists && !ws.data.closed) typists.greet(ws);
 				}
-				// What the Planner can be set to run, and what it is set to, for the composer: told once its
-				// Planner is back if a hand-over window holds it (`announceModel`).
-				if (!parent && !plannerAttachments?.reconnecting(room.id)) {
+				// What the Planner can be set to run, and what it is set to, for the composer: told once it
+				// is known, if it isn't yet (`modelKnownSoon`, which announces it to the room then).
+				if (!parent && modelKnownSoon(room.id)) {
 					void publishModelState(modelChoices, room.id, async (state, personal) => {
 						let own = personal ? await personal(ws.data.principalId) : state;
 						if (!ws.data.closed && room.members.get(ws.data.client) === ws) tell(ws, own);
