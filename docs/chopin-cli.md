@@ -181,7 +181,7 @@ Log:        /home/pool/.local/state/chopin/connector/chopin.log
 Base dir:   /home/pool/.local/state/chopin/connector
 ```
 
-**Parallel builds:** A machine runs as many builds at once as Chopin saved for it, or, **Auto** by default, as many as its CPU and memory limits hold. Builds beyond current capacity wait in Chopin's single line and start in turn by person as eligible machines free up (see [The pool](#the-pool), [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share), and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share)). Investigations and prototypes always run alone. When multiple builds run at once, each connector terminal line starts with its document's name.
+**Parallel builds:** A machine runs as many builds at once as Chopin saved for it, or, **Auto** by default, as many as its CPU and memory limits hold. Builds beyond current capacity wait in Chopin's single line and start in turn by person as eligible machines free up (see [The pool](#the-pool), [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share), and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share)). Investigations always run alone. When multiple builds run at once, each connector terminal line starts with its document's name.
 
 `chopin status` also checks whether Chopin still accepts the machine, flags saved `connect` settings not yet applied to the running service, and prints recent startup failures (with tokens and `--env` values redacted).
 
@@ -370,7 +370,7 @@ If database setup fails, `chopin` prints why, reports it to Chopin, and continue
 
 Every launch clones its repository with its own token, and nothing an agent writes reaches anything of the machine's:
 
-- **Builds, investigations, and prototypes:** Clone into the launch's own working folder, check out the exact commit, and push kept work to GitHub. The working folder disappears when the launch ends.
+- **Builds and investigations:** Clone into the launch's own working folder, check out the exact commit, and push kept work to GitHub. The working folder disappears when the launch ends.
 - **Planners:** Keep a clone (`CHOPIN_WORKTREE`) in a folder of their document's (`guests/planners/<document id>.disk` on Linux, a Planner folder under `C:\ProgramData\chopin-<id>\planners\` on Windows), with their launch's own clone read-only at `CHOPIN_CHECKOUT`.
 
 Planner storage is removed when Chopin moves the idle Planner to another machine, where it continues from its sessions in its repository database (see [what a move doesn't carry](agent-connection.md#when-a-planner-moves-to-another-machine)), when the Planner stops running on the machine, or when the machine is unpaired.
@@ -389,7 +389,7 @@ Planner storage is removed when Chopin moves the idle Planner to another machine
 
 ## Which GitHub account pushes
 
-All Git pushes and pull requests from pool machines use Chopin's GitHub App bot (`<app>[bot]`), never anyone's personal GitHub login. Before every job or Planner starts, Chopin verifies push access for the requester (whoever started the run, or whoever first opened or asked for the Planner while it had no host) and mints a 1-hour, single-repository App token. Prototypes get a read-only token deleted before the agent starts. See [GitHub App identity](github-app-identity.md#set-it-up) for server setup.
+All Git pushes and pull requests from pool machines use Chopin's GitHub App bot (`<app>[bot]`), never anyone's personal GitHub login. Before every job or Planner starts, Chopin verifies push access for the requester (whoever started the run, or whoever first opened or asked for the Planner while it had no host) and mints a 1-hour, single-repository App token. See [GitHub App identity](github-app-identity.md#set-it-up) for server setup.
 
 Variables provided inside each launch:
 
@@ -406,7 +406,7 @@ Personal GitHub environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_*`, `GIT_
 **Run lifetimes and token renewal:**
 
 - **Waiting on a model provider:** On Chopin's AI accounts, an unattended Atomic agent waits out a provider rate limit for up to 10 minutes; a longer wait ends the run. Chopin receives only the classified reason, HTTP status, provider/model, and retry time. The provider's raw words stay in the connector terminal and run journal.
-- **No time limit on builds:** Builds and rebuilds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes). Unlimited duration requires `chopin` 0.0.56+ with a supporting server (older `chopin` stops builds after 4 hours; older servers end builds ~1 minute after heartbeats stop). Investigations time out after 1 hour; prototypes after 20 minutes.
+- **No time limit on builds:** Builds and rebuilds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes). Unlimited duration requires `chopin` 0.0.56+ with a supporting server (older `chopin` stops builds after 4 hours; older servers end builds ~1 minute after heartbeats stop). Investigations time out after 1 hour.
 - **Automatic renewal and revocation:** The connector renews GitHub tokens, MCP tokens, and AI launches before expiry throughout the run. Expired tokens delete immediately; transient renewal errors retry without ending the run, while permanent refusals (such as lost push access) end it. When a run exits, `chopin` revokes unexpired GitHub tokens (`DELETE /installation/token`), and Chopin's server revokes them on run end or machine revocation (retrying until GitHub answers or expiry). Because issued tokens live only in server memory, tokens minted before a server restart that `chopin` cannot revoke expire within 1 hour. Planner GitHub tokens are revoked on machine revocation or expire within 1 hour.
 
 If Chopin refuses a token, the job never starts and prints why (see [Refusals](github-app-identity.md#refusals)).

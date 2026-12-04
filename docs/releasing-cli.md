@@ -2,7 +2,7 @@
 
 The `chopin` CLI (`apps/connector`) compiles into five standalone executables (Linux x64/arm64, macOS x64/arm64, and Windows x64). Pushing a `cli-v<version>` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds the Windows session helper and checkout projection (`apps/session-helper`, bundled inside `chopin-windows-x64.exe` for `chopin windows setup`), compiles and scans all binaries, waits for human approval, and publishes them as GitHub release assets alongside the install scripts in `apps/connector/install`.
 
-For how end users install and run the CLI, see [Use your own machine with Chopin](chopin-cli.md).
+For how end users install and run the CLI, see [Run a machine for Chopin's pool](chopin-cli.md).
 
 ## One-time setup
 

@@ -75,7 +75,7 @@ Every server-owned pool machine pulls builds from one line (see [The pool](chopi
 
 - **One line, in turn:** Chopin serves waiting builds in turn by person—whoever was served longest ago goes next, with each person's own oldest build first. If the server sets `POOL_RUNS_PER_USER`, each person runs at most that many concurrent builds and investigations from the line across the pool; unset means no cap, and turns alone decide.
 - **Disconnects, revocations, and restarts:** If a pool machine drains, disconnects, or is revoked before claiming a build it took from the line, that build returns to the line at its place. If a machine stops while running a build, the build ends with `"The machine running this build stopped. Its branch may have commits; press Retry to continue."` (or after `CHOPIN_BUILD_RESUME_MS`, default 10 minutes, if it simply loses contact). After a server restart, Chopin starts no new build or investigation until earlier waiting work is back in the line, preserving order.
-- **Exclusivity with investigations and prototypes:** A machine runs an investigation or prototype only while zero build slots are occupied, and takes no new builds until it finishes.
+- **Exclusivity with investigations:** A machine runs an investigation only while zero build slots are occupied, and takes no new builds until it finishes.
 - **Running out of room:** A build a machine claimed with no room to start (`NO_ROOM`) returns to the line at its place (ahead of work asked for in the same millisecond).
 - **Wire protocol:** Connectors report concurrency in `chopin-connector-builds` (defaulting to `1` for older connectors; see [Machine resources](self-hosting.md#machine-resources)). `wait_for_work` offers a build once admitted (`{ id, kind: "implementation", documentId }`), and multi-build connectors pass that `documentId` to `claim_implementation_build`. Idempotent re-claims for an already-starting build return the same claim; an archived document ends the build and frees its slot.
 - **Guest launches and draining:** Every build or investigation on a pool machine is a **guest launch**, marked `guest: true` in the claim response. Chopin places launches only on connectors sending `chopin-connector-guests: 1` (confirming each launch is isolated from the others). A connector sending `chopin-connector-draining: 1` accepts no new builds, investigations, or Planners until draining clears: claimed runs finish, unclaimed line work returns to the line, and Planners stay only while busy.
@@ -193,7 +193,7 @@ A rebuild starts only when someone with write access clicks **Build** on a built
 
 ## When a model provider asks to wait
 
-Because builds, rebuilds, investigations, and prototypes run unattended, Atomic agents using Chopin's AI accounts wait out a provider's `Retry-After` for up to 10 minutes (`httpIdleTimeoutMs`).
+Because builds, rebuilds, and investigations run unattended, Atomic agents using Chopin's AI accounts wait out a provider's `Retry-After` for up to 10 minutes (`httpIdleTimeoutMs`).
 
 A longer wait, or any other turn failure, ends the run immediately. To prevent leaked keys or URL credentials from leaving the host, the connector sends Chopin only a reason from a fixed set—along with the HTTP status, the provider and model Chopin assigned (the Chat model if used, otherwise the launch's provider), and `retryAt` when available:
 

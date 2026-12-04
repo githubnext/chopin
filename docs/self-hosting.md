@@ -212,7 +212,7 @@ Store secrets in your platform's secret manager or a mode-`0600` environment fil
 
 ### Decisions
 
-Group turn-taking, reply checks, conversation-derived Decision cards, research offers, and living-build/prototype gates all use one classifier configured by `DECISIONS_MODEL`. Startup checks that the model exists in Atomic's registry and its provider key is set:
+Group turn-taking, reply checks, conversation-derived Decision cards, and research offers all use one classifier configured by `DECISIONS_MODEL`. Startup checks that the model exists in Atomic's registry and its provider key is set:
 
 | `DECISIONS_MODEL`                           | Required env variable(s)                         |
 | ------------------------------------------- | ------------------------------------------------ |
@@ -416,7 +416,7 @@ People's own machines each had a role and database there (`m_<machine-id-without
 On the same PostgreSQL server, Chopin also maintains one Atomic database per repository so a later Planner or build on any machine can resume earlier sessions for that repository:
 
 - **Repository database (`r_<digest>`):** Created on first use with an `atomic` schema owned by its `NOLOGIN` role (`chopin:repository-store`). No other role can connect.
-- **Per-launch login (`r_<digest>_<16 hex>`):** Each Planner, build, investigation, or prototype requests its own temporary role via `POST /api/connector/repository-store` using its launch credential. It connects only to that repository's database and runs as the repository's `NOLOGIN` role (`ALTER ROLE … SET role`) so Atomic can create and upgrade the `atomic` schema under its own locks.
+- **Per-launch login (`r_<digest>_<16 hex>`):** Each Planner, build, or investigation requests its own temporary role via `POST /api/connector/repository-store` using its launch credential. It connects only to that repository's database and runs as the repository's `NOLOGIN` role (`ALTER ROLE … SET role`) so Atomic can create and upgrade the `atomic` schema under its own locks.
 - **Shared tables and backups:** Because each launch acts as the repository's role, a launch can alter or drop that repository's Atomic tables (never another repository's or Chopin's own). Recover damaged repository sessions from your PostgreSQL cluster backups or point-in-time recovery.
 - **Keep Atomic versions aligned:** Every launch of a repository shares one `atomic` schema, and Atomic stops an older version from writing to a schema upgraded by a newer one. Keep Atomic at the same version across machines working on the same repository.
 - **Renewal and cleanup:** Logins enforce PostgreSQL `VALID UNTIL` (1 hour for runs, 30 minutes for Planners) and renew while active. They drop immediately on `POST /api/connector/repository-store/end`, Planner removal, or machine revocation; expired or orphaned roles sweep every 5 minutes (with a 10-minute post-restart grace window).
