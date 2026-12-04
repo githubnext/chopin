@@ -2093,20 +2093,30 @@ setInterval(() => {
 }, 100);
 `;
 
-/** A connector's dispatched Planners for one document of octo-org/score, run by `YIELDING_BACKEND`. */
-async function yielding(name: string) {
+/**
+ * A connector's dispatched Planners for one document of octo-org/score, run by `YIELDING_BACKEND`.
+ * With `refusedAfterMs`, Chopin refuses the launch's GitHub token, that long after it was asked.
+ */
+async function yielding(name: string, options: { refusedAfterMs?: number } = {}) {
 	const DOCUMENT = "00000000-0000-4000-8000-0000000000e1";
-	let chopin = serve({
+	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		fetch: request =>
-			new URL(request.url).pathname === "/api/connector/planner"
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/github-token" && options.refusedAfterMs !== undefined) {
+				await Bun.sleep(options.refusedAfterMs);
+				return await answerTokens(request, { "octo-org/score": "repository-forbidden" })
+					?? new Response(null, { status: 404 });
+			}
+			return await answerTokens(request) ?? (path === "/api/connector/planner"
 				? Response.json({
 					token: `chopin_p_${"P".repeat(43)}`,
 					expiresAt: Date.now() + 15 * 60_000,
 					document: { id: DOCUMENT, repository: "octo-org/score", url: "http://x/plan" },
 				})
-				: new Response(null, { status: 404 }),
+				: new Response(null, { status: 404 }));
+		},
 	});
 	let directory = await mkdtemp(join(scratch, name));
 	repository(directory);
@@ -2225,6 +2235,29 @@ test.skipIf(process.platform === "win32")(
 			await it.started(2);
 			expect(await it.exited()).toBe(0);
 			expect(planners.running()).toEqual([DOCUMENT]);
+		} finally {
+			await it.end();
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner withdrawn as it yields before its backend starts still leaves no disk of its own here",
+	async () => {
+		let it = await yielding("yield-cold-", { refusedAfterMs: 2_500 });
+		let { planners, DOCUMENT, slot } = it;
+		// Its disk from an earlier time it ran here.
+		await mkdir(dirname(slot), { recursive: true });
+		await writeFile(plannerDisk(slot), "");
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			// Its launch waits on its GitHub token, which comes refused after its time to close.
+			await until(async () => existsSync(`${slot}.tokens`), 10_000);
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			await until(async () => planners.leaving!().length === 0, 15_000);
+			expect(await it.launches()).toBe(0);
+			expect(existsSync(plannerDisk(slot))).toBe(false);
 		} finally {
 			await it.end();
 		}
