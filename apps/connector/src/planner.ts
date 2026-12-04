@@ -657,6 +657,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					}, healthyMs);
 				},
 			);
+			// The spare's slot became the document's once it was handed over, however it went.
+			if (ran.kind !== "fallback") place.slot = spare.slot;
 			if (signal.aborted && ran.kind !== "ran") return;
 			if (ran.kind === "refused") {
 				// The machine can't push there: no spare is kept for the repository either.
@@ -677,7 +679,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			if (ran.kind === "ran") {
 				handled = true;
 				({ outcome, tokens, mcp, github, launched } = ran);
-				worktree = place.slot = spare.slot;
+				worktree = spare.slot;
 			} else {
 				output.say(
 					output.style.dim(

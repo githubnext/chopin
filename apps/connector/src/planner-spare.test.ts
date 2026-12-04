@@ -17,10 +17,10 @@ import { basename, dirname, join } from "node:path";
 import { answerTokens, BOT } from "./testing/github-grant";
 import { checkouts, clonePath } from "./checkouts";
 import { createOutput } from "./output";
-import { servePlanners } from "./planner";
+import { dispatchedPlanners, servePlanners } from "./planner";
 import { type LaunchGate, launchGate } from "./launch-gate";
 import { type Memory, plannerSpares, READY_LINE, SPARE_BYTES } from "./planner-spare";
-import { git, plannerDisks, plannerSlot, type SpareState } from "./workspace";
+import { git, plannerDisk, plannerDisks, plannerSlot, type SpareState } from "./workspace";
 import { AgentStore } from "./machine-store";
 
 /**
@@ -69,7 +69,7 @@ async function until(condition: () => Promise<boolean> | boolean, withinMs: numb
  */
 function chopin(
 	options: {
-		github?: (asked: number) => Response;
+		github?: (asked: number) => Response | Promise<Response>;
 		mcpMs?: number;
 		/** Its answer to a launch asking for its login to its repository's database. */
 		store?: (request: Request) => Promise<Response>;
@@ -224,6 +224,22 @@ async function machine(options: {
 			spares,
 			...(options.gate ? { gate: options.gate } : {}),
 		});
+	/** The Planners Chopin asks this machine for, on `spares`, as `chopin connect` dispatches them. */
+	let dispatch = (spares: ReturnType<typeof start>, yieldCloseMs?: number) =>
+		dispatchedPlanners({
+			sandbox,
+			url: options.url,
+			machine: MACHINE,
+			documents: [],
+			command,
+			checkouts: checkouts({ directory, registered }),
+			directory,
+			output,
+			signal: abort.signal,
+			env,
+			spares,
+			...(yieldCloseMs === undefined ? {} : { yieldCloseMs }),
+		});
 	return {
 		root,
 		directory,
@@ -232,6 +248,7 @@ async function machine(options: {
 		abort,
 		start,
 		serve,
+		dispatch,
 		said: () => said,
 		state: (repository = REPOSITORY) =>
 			states.find(state => state.repository.toLowerCase() === repository.toLowerCase())?.state,
@@ -678,6 +695,43 @@ test.skipIf(process.platform === "win32")(
 			it.abort.abort();
 			await spares.stop();
 			await server.stop();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a spare's slot a document took goes when Chopin moves that Planner away as its GitHub token is refused",
+	async () => {
+		let refusing = chopin({
+			github: async () => {
+				await Bun.sleep(1_500);
+				return Response.json({ error: "app-cannot-push" }, { status: 403 });
+			},
+		});
+		let it = await machine({ url: refusing.url });
+		let spares = it.start();
+		let planners = it.dispatch(spares, 20_000);
+		try {
+			await until(() => it.state() === "ready", 20_000);
+			let [started] = await it.events();
+			let slot = dirname(started!.env.CHOPIN_PLANNER_TOKEN_FILE as string).slice(
+				0,
+				-".tokens".length,
+			);
+			expect(existsSync(plannerDisk(slot))).toBe(true);
+			planners.assign([{ id: "D_1", url: "http://x/D_1" }]);
+			await until(async () => (await it.events()).some(entry => entry.event === "assign"), 10_000);
+			// Chopin moves it while its GitHub token is still asked for, which then comes refused.
+			planners.assign([], undefined, undefined, ["D_1"]);
+			await until(async () => planners.leaving!().length === 0, 20_000);
+			expect(it.said()).toContain("Stopped the Planner for http://x/D_1:");
+			expect(existsSync(plannerDisk(slot))).toBe(false);
+		} finally {
+			it.abort.abort();
+			await planners.stop();
+			await spares.stop();
+			await refusing.stop();
 		}
 	},
 	60_000,
