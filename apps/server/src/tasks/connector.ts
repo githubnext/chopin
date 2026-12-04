@@ -242,6 +242,11 @@ export function implementationConnector(
 		pool?: {
 			waiting(build: BuildRequest, documentId: string): Promise<void>;
 			running(build: BuildRequest, documentId: string): Promise<void>;
+			/**
+			 * A build back from a pool machine that can no longer take it waits in the pool's line
+			 * again; or, when no pool machine has what it needs, the words it ends with.
+			 */
+			handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
 		};
 	} = {},
 ) {
@@ -480,11 +485,21 @@ export function implementationConnector(
 			if (connected && build.state === "queued" && build.machineOwner !== undefined) {
 				let held = connections.get(build.connectionId)!;
 				if (!await mayTake(held, build.user, id)) {
+					// A pool machine's goes back in the pool's line for another, never withdrawn; it ends
+					// only when no pool machine has what it needs now.
+					let refused = build.machineOwner === POOL_OWNER && options.pool
+						? await options.pool.handBack(build, id)
+						: WITHDRAWN;
+					connections.release(id, build.machineId);
+					bound.delete(id);
+					if (
+						refused === undefined
+						&& await placeBuild(plan, build.id, build.connectionId, { connectionId: POOL_CHOICE })
+					) return;
 					await reportBuild(plan, runner(build), held.id, build.id, {
 						state: "failed",
-						error: WITHDRAWN,
+						error: refused ?? WITHDRAWN,
 					});
-					connections.release(id, build.machineId);
 					forget(id);
 					return;
 				}

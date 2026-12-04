@@ -655,6 +655,9 @@ export function machineContract(name: string, factory: StorageFactory) {
 				};
 				await storage.pool.createStatusToken(token);
 				expect(await storage.pool.statusToken(token.digest)).toMatchObject({ id: token.id });
+				// A digest is one token's: another with the same one is refused.
+				await expect(storage.pool.createStatusToken({ ...token, id: id("status-again") }))
+					.rejects.toThrow();
 				expect(await storage.pool.revokeStatusToken(token.id, at)).toBe(true);
 				expect(await storage.pool.revokeStatusToken(token.id, at)).toBe(false);
 				expect(await storage.pool.statusToken(token.digest)).toBeUndefined();

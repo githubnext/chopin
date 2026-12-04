@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Connections } from "./connections";
 import { PoolQueue } from "./pool-queue";
 import type { Caps } from "./fair-share";
 import type { PoolItem } from "./pool-queue";
@@ -133,6 +134,29 @@ describe("PoolQueue", () => {
 		// Nothing gives way while what comes next fits already.
 		queue.release("planner:doc-bob-2");
 		expect(queue.yieldFor("b", queue.admittedTo("b"))).toBeUndefined();
+	});
+
+	test("turns on a Shared machine are its own: someone served there keeps their turn on the pool", () => {
+		let connections = new Connections(() => 0);
+		let s1 = connections.open(
+			{ id: "s1", owner: "alice", login: "alice", autoRun: false, shared: true },
+			"Workstation",
+			[{ repository: "org/repo", repositoryId: "repo", commit: "a".repeat(40) }],
+		).connection;
+		// Dan is served on the pool; then Cat on alice's shared machine, again and again.
+		let { queue } = pool({ a: { runs: 1, planners: 0 } });
+		queue.enqueue(run("dan", 1));
+		expect(queue.admit("a")?.id).toBe("dan-1");
+		queue.release("dan-1");
+		for (let at of [2, 3, 4]) {
+			connections.take(s1.id, `cat-s1-${at}`, at, false, "cat");
+			connections.release(`cat-s1-${at}`);
+		}
+		// On the pool Cat was never served, and Dan was: Cat's goes first.
+		queue.enqueue(run("dan", 5));
+		queue.enqueue(run("cat", 6));
+		expect(queue.position("cat-6")).toBe(1);
+		expect(queue.admit("a")?.id).toBe("cat-6");
 	});
 
 	test("caps Planners apart from runs, and fits each kind to the machine's room", () => {

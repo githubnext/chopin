@@ -13,6 +13,7 @@ import { applySelection, selectionPatchSchema } from "@chopin/experiment/selecti
 import type { ExperimentStore } from "../storage/experiments";
 import type { Lease } from "../storage/model";
 import { z } from "zod";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import * as Plan from "../plan/service";
 import { investigationDocument } from "./document";
 
@@ -260,6 +261,8 @@ export class Experiments {
 	}
 	async recover(all = false) {
 		for (let value of await this.store.active()) {
+			// One waiting in the pool's line waits on: the sweep puts it back in the line it kept.
+			if (value.state === "queued" && value.connectionId === POOL_CHOICE) continue;
 			if (all || value.state !== "queued" && value.expiresAt <= this.now()) {
 				await this.stop(
 					value.id,

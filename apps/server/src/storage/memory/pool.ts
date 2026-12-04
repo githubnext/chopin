@@ -42,7 +42,10 @@ export class MemoryPoolStore implements PoolStore {
 	}
 	async createStatusToken(token: Omit<PoolStatusToken, "revokedAt">) {
 		if (!this.userExists(token.createdBy)) throw missing(`user ${token.createdBy} does not exist`);
-		if (this.#tokens.has(token.id)) throw conflict("status token already exists");
+		if (
+			this.#tokens.has(token.id)
+			|| [...this.#tokens.values()].some(value => hex(value.digest) === hex(token.digest))
+		) throw conflict("status token already exists");
 		this.#tokens.set(token.id, structuredClone(token));
 	}
 	async revokeStatusToken(id: string, now: Date) {

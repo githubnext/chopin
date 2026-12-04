@@ -57,6 +57,7 @@ import type {
 	ResourcesReport,
 } from "@chopin/protocol/connector";
 import { chopinWords } from "@chopin/protocol/agent-failure";
+import { NO_CAPABLE } from "../tasks/build-reasons";
 import { classifyIncoming } from "../incoming-reasons";
 import { textOutput } from "../chat/activity";
 import {
@@ -1243,6 +1244,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let own = ownPlannerMachine(channel);
 		let kept = defaults.get(channel.id);
+		// A member's choice of the pool places it there, as a choice of a machine would; one attached
+		// where it runs now stays until it ends.
+		let chooser = poolChooser(channel);
+		if (chooser !== undefined) {
+			let holder = options.attachments?.()?.holding(channel.id);
+			if (kept && holder?.attached && holder.machineId === kept && readyFor(kept, channel)) {
+				return kept;
+			}
+			let pooled = poolPlannerMachine(channel, chooser);
+			if (pooled) defaults.set(channel.id, pooled);
+			else defaults.delete(channel.id);
+			return pooled;
+		}
 		if (kept && readyFor(kept, channel)) {
 			let teammates = connections.machine(kept)[0]?.owner !== channel.createdBy;
 			if (!teammates || !own || options.attachments?.()?.holding(channel.id)) return kept;
@@ -1273,6 +1287,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			|| !favoritePlannerMachine(channel) && !ownPlannerMachine(channel)
 				&& !sharedPlannerMachine(channel);
 	}
+	/** Why an investigation ended when the pool machine running it was lost. */
+	const POOL_INVESTIGATION_LOST =
+		"The pool machine running this stopped. Propose a new attempt to retry.";
 	/** Why a Planner stopped on a pool machine that was lost. */
 	const poolLostReason =
 		"The pool machine running this document's Planner stopped; another takes it.";
@@ -1281,6 +1298,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * on), by pool item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
 	 */
 	let poolIdle = new Map<string, number>();
+	/**
+	 * Whether any pool machine is paired, connected or not, as storage last said (at start, at each
+	 * sweep, and as one connects): a Planner waits in the pool's line only where there is a pool.
+	 */
+	let poolPaired = false;
+	let readPoolPaired = () =>
+		auth.storage.machines.pool().then(
+			machines => {
+				poolPaired = machines.length > 0;
+			},
+			() => {},
+		);
+	void readPoolPaired();
 	/**
 	 * The pool machine running a document's Planner for `userId`, its requester: the one the pool
 	 * admitted it to, while it can run it there. Otherwise it waits in the pool's line, asked for
@@ -1294,7 +1324,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machineId && admitted) movePoolPlanner(admitted, machineId);
 		// Nor while the copy a machine it left holds isn't ended.
 		if (poolCopies.has(id)) return undefined;
-		if (!connections.pooled().length) return undefined;
+		// It waits even while no pool machine is connected, so the pool's demand shows it.
+		if (!poolPaired && !connections.pooled().length) return undefined;
 		// It waits for whoever places it now, at the place it had.
 		let placer = poolPlacer(channel, userId);
 		let waiting = poolQueue.waiting().find(value => value.id === id);
@@ -1329,14 +1360,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Default machine.
 	 */
 	function poolPlacer(channel: ChannelRecord, userId: string) {
-		let placing = connections.choosing(POOL_CHOICE)
+		return poolChooser(channel) ?? userId;
+	}
+	/** The member whose choice of the pool places a document's Planner, if one does. */
+	function poolChooser(channel: ChannelRecord) {
+		return connections.choosing(POOL_CHOICE)
 			.filter(value => value.documentId === channel.id && placesPlanner(channel, value.owner))
 			.map(value => value.owner)
 			.sort((a, b) =>
 				Number(b === channel.createdBy) - Number(a === channel.createdBy)
 				|| (a < b ? -1 : a > b ? 1 : 0)
-			);
-		return placing[0] ?? userId;
+			)[0];
 	}
 	/**
 	 * Whether a pool machine can run a document's Planner the pool admitted to it: connected, able
@@ -2078,8 +2112,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					item;
 					item = poolQueue.admit(connection.machineId)
 				) {
-					if (await bindPool(item, connection)) admitted = true;
-					else poolQueue.release(item.id);
+					if (await bindPool(item, connection)) {
+						admitted = true;
+						// Busy now: however soon it ends, its idle time counts from then.
+						poolIdleSince.delete(connection.machineId);
+					} else poolQueue.release(item.id);
 				}
 			};
 			await admitAll();
@@ -2106,9 +2143,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Only for what admission would take next here: never for someone their cap holds back.
 		let yielded = poolQueue.yieldFor(machineId, idle);
 		if (!yielded) return false;
-		poolQueue.release(yielded.id);
-		poolIdle.delete(yielded.id);
-		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
 		await stopPlanners(
 			machineId,
 			label =>
@@ -2117,7 +2151,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId => documentId !== yielded.documentId,
 			yielded.documentId,
 		);
-		await endPoolCopy(machineId, yielded, false);
+		// Its room frees only once its copy there has ended: until then it holds the machine, and
+		// nothing new is admitted in its place.
+		try {
+			await endLaunchCopy(machineId, yielded);
+		} catch (error) {
+			console.error("chopin: could not end an idle Planner's copy on its pool machine -", error);
+			return false;
+		}
+		poolQueue.release(yielded.id);
+		poolIdle.delete(yielded.id);
+		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
 		return true;
 	}
 	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
@@ -2151,6 +2195,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * person's cap or its machine's room.
 	 */
 	async function settlePool() {
+		// What ends on a machine counts as its last work: it has been idle since then.
+		let release = (item: PoolItem) => {
+			let machineId = poolQueue.machineOf(item.id);
+			if (machineId !== undefined) poolIdleSince.delete(machineId);
+			poolQueue.release(item.id);
+		};
 		// What a machine left behind ends first, and only then may go anywhere again.
 		for (let { machineId, item, lost } of poolCopies.values()) {
 			if (!await endPoolCopy(machineId, item, lost)) continue;
@@ -2163,7 +2213,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let channel = await auth.storage.channels.get(item.documentId);
 				let machineId = poolQueue.machineOf(item.id);
 				if (!channel || !wantsPoolPlanner(channel, item.userId)) {
-					poolQueue.release(item.id);
+					release(item);
 					poolIdle.delete(item.id);
 				} else if (machineId !== undefined && !poolRunsPlanner(machineId, channel)) {
 					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
@@ -2187,7 +2237,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				: await options.implementations?.()?.poolBuild(item.documentId, item.id).then(build =>
 					!!build && (!waits || build.state === "queued" && build.connectionId === POOL_CHOICE)
 				);
-			if (!live) poolQueue.release(item.id);
+			if (!live) release(item);
 		}
 	}
 	/**
@@ -2249,6 +2299,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value.connectionId = POOL_CHOICE;
 				requeued = true;
 			});
+			// One that had started ends, saying why.
+			let now = await service.store.get(item.id);
+			if (!requeued && now && ["running", "publishing"].includes(now.state)) {
+				await service.stop(item.id, "interrupted", POOL_INVESTIGATION_LOST);
+			}
 		} else {
 			requeued = await options.implementations?.()?.lostPool(
 				item.documentId,
@@ -2578,6 +2633,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// one of its slots.
 		// The server's draining mark outlives a restart: a connection of a marked machine drains.
 		if (machine.drainingAt && !connections.drained(machine.id)) connections.drain(machine.id, true);
+		if (machineUser(machine) === undefined) poolPaired = true;
 		let { connection, token } = await connections.admitting(machine.id, async () => {
 			let opened = connections.open(
 				{
@@ -3940,13 +3996,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				&& ["queued", "running", "publishing"].includes(item.state)
 			).length;
 		let admitted = poolQueue.admittedTo(machineId);
+		// What the pool took from it whose copy there isn't ended yet still holds it.
+		let left = [...poolCopies.values()].filter(value => value.machineId === machineId)
+			.map(value => value.item);
+		let count = (kind: PoolItem["kind"]) => left.filter(item => item.kind === kind).length;
 		return {
 			planners: Math.max(
-				admitted.filter(item => item.kind === "planner").length,
+				admitted.filter(item => item.kind === "planner").length + count("planner"),
 				dispatched.get(machineId)?.size ?? 0,
 			),
 			runs: Math.max(
-				admitted.filter(item => item.kind === "run").length,
+				admitted.filter(item => item.kind === "run").length + count("run"),
 				connections.machineDocuments(machineId).length + investigations,
 			),
 		};
@@ -4008,8 +4068,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** The mark goes, as when demand returns before the machine is retired. */
 	route("DELETE", "/api/pool/machines/:id/drain", async (request, params) => {
 		await poolManager(request);
-		if (!await auth.storage.machines.drain(params.id)) fail("not-found");
-		await connections.admitting(params.id, async () => connections.drain(params.id, false));
+		let found = await connections.admitting(params.id, async () => {
+			if (!await auth.storage.machines.drain(params.id)) return false;
+			connections.drain(params.id, false);
+			return true;
+		});
+		if (!found) fail("not-found");
 		connections.wakePool();
 		return new Response(null, { status: 204 });
 	});
@@ -4038,8 +4102,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// What ended lets go of the machine first.
 			await settlePool();
 			return connections.admitting(params.id, async () => {
-				// The server's mark, kept across a restart, or its connector's word.
-				let draining = !!machine.drainingAt || connections.drained(params.id)
+				// The server's mark as stored now (undraining takes this machine's lock too), kept
+				// across a restart, or its connector's word.
+				let current = await auth.storage.machines.get(params.id);
+				let draining = !!current?.drainingAt || connections.drained(params.id)
 					|| connections.machine(params.id).some(value => value.about?.draining);
 				let running = await poolHeld(params.id);
 				if (!draining || running.planners || running.runs) return { draining, running };
@@ -4105,7 +4171,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				draining,
 				capabilities: machine.capabilities ?? [],
 				room: {
-					builds: connected && !draining
+					// An investigation there runs alone: no build slot is free beside it.
+					builds: connected && !draining && !admitted.some(item => item.alone)
 						? Math.max(0, connections.capacity(machine.id) - runs - (held?.builds ?? 0))
 						: 0,
 					plannerMemoryMib: connected && !draining && applied
@@ -4638,10 +4705,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ needs: saved.channel.needs ?? [] });
 	});
 	/**
-	 * A document's needs changed: its machines poll again, so a Planner on one that no longer has
-	 * them moves, and what its people are told of its Planner may have changed.
+	 * A document's needs changed: what of it waits in the pool's line needs them, its machines poll
+	 * again, so a Planner on one that no longer has them moves, and what its people are told of its
+	 * Planner may have changed.
 	 */
 	function needsChanged(channel: ChannelRecord) {
+		// What of it waits in the pool's line needs them from now on.
+		poolQueue.renew(channel.id, needsOnPool(channel.needs));
 		connections.wake(channel.repositoryId);
 		options.plannerStatus?.(channel.id);
 	}
@@ -4769,15 +4839,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 
 	/**
 	 * End a revoked machine's live connections, as a connector disconnecting does. A pool machine's
-	 * launches first go back in the pool's line, or end saying the machine was lost
-	 * (`poolMachineLost`), before what is left of it ends.
+	 * launches go back in the pool's line, or end saying the machine was lost (`poolMachineLost`),
+	 * and nothing else ends them.
 	 */
 	async function disconnectMachine(machineId: string, code?: string) {
 		let live = connections.machine(machineId);
 		connections.revokeMachine(machineId, code);
-		if ((await auth.storage.machines.get(machineId))?.owner.kind === "pool") {
-			await poolMachineLost(machineId);
-		}
+		let pooled = (await auth.storage.machines.get(machineId))?.owner.kind === "pool";
+		if (pooled) await poolMachineLost(machineId);
 		await stopPlanners(
 			machineId,
 			label =>
@@ -4785,6 +4854,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		// Storage forgets a revoked machine's choices with it.
 		if (code === undefined) connections.unchoose(machineId);
+		// The pool's launches were handed back or ended as lost above; one whose copy there isn't
+		// ended yet waits in `poolCopies`, never ended here as its machine gone.
+		if (pooled) return;
 		for (let connection of live) await interrupt(connection);
 		// Builds that waited for it won't start: they end now rather than after its connector's window,
 		// after any admission to it already under way, which would otherwise leave one waiting.
@@ -4850,6 +4922,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
+		// A pool machine's work is the pool's: once the machine has no connection left it goes back in
+		// line, or ends as lost (`poolMachineLost`), each only once its copy there is ended.
+		if (isPool(connection)) {
+			if (!connections.machine(connection.machineId).length) {
+				await poolMachineLost(connection.machineId);
+			}
+			return;
+		}
 		await interrupt(connection);
 	}
 	async function interrupt(connection: Connection) {
@@ -5539,6 +5619,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await readChoices().catch(() => {});
 		keys.sweep();
 		await service.recover();
+		await readPoolPaired();
 		await options.implementations?.()?.sweep();
 		let active = await service.store.active();
 		for (let id of uploads.keys()) {
@@ -5557,7 +5638,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 				continue;
 			}
-			// One waiting in the pool's line (`POOL_CHOICE`) has no connection until a machine admits it.
+			// One waiting in the pool's line (`POOL_CHOICE`) has no connection until a machine admits it,
+			// and keeps its place there, as after a restart, which forgot the line.
+			if (value.state === "queued" && value.connectionId === POOL_CHOICE) {
+				let channel = await auth.storage.channels.get(value.documentId);
+				if (channel) {
+					poolQueue.enqueue({
+						id: value.id,
+						kind: "run",
+						userId: requesterOf(value),
+						documentId: value.documentId,
+						repositoryId: channel.repositoryId,
+						at: value.createdAt,
+						needs: needsOnPool(channel.needs),
+						alone: true,
+					});
+				}
+				continue;
+			}
 			if (
 				value.connectionId && value.connectionId !== POOL_CHOICE
 				&& !connections.get(value.connectionId)
@@ -5670,6 +5768,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			/** A build the sweep finds on a pool machine counts there, as after a restart. */
 			async running(build: BuildRequest, documentId: string) {
 				if (build.machineId) poolQueue.adopt(await buildItem(build, documentId), build.machineId);
+			},
+			/**
+			 * A build a pool machine was given but can no longer take (it drains, or lacks what its
+			 * document now needs) goes back in the pool's line at its place, needing what its document
+			 * needs now; or, when no pool machine has that, it ends saying so. Called under its
+			 * document's lock, so the pool's is never waited on here.
+			 */
+			async handBack(build: BuildRequest, documentId: string) {
+				let item = await buildItem(build, documentId);
+				let machines = await auth.storage.machines.pool();
+				if (!machines.some(machine => !lacking(machine.capabilities, item.needs).length)) {
+					poolQueue.release(build.id);
+					return NO_CAPABLE;
+				}
+				poolQueue.requeue(build.id);
+				poolQueue.enqueue(item);
+				poolQueue.renew(documentId, item.needs);
+				connections.wakePool();
+				return undefined;
 			},
 			/** Where a waiting pool launch stands in the pool's line, from 1. */
 			position: (id: string) => poolQueue.position(id),
