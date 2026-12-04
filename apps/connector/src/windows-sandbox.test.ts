@@ -228,6 +228,7 @@ async function sandboxFor(
 		retryEndMs?: number;
 		/** The machine's pool, a real one; a stand-in that logs unless said. */
 		pool?: ResourcePool;
+		mxc?: { version: string; sha256: string };
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
@@ -239,7 +240,7 @@ async function sandboxFor(
 		has: () => true,
 		found: () => undefined,
 		tools: async () => ({ key: "k", root: base, path: [], environment: {}, homes: {} }),
-		keys: () => [],
+		keys: () => ["k"],
 	} as unknown as WindowsToolsStore;
 	let sandbox = await createWindowsSandbox({
 		directory,
@@ -271,6 +272,7 @@ async function sandboxFor(
 			}),
 		} as unknown as ResourcePool,
 		wxcExec: "wxc-exec.exe",
+		...options.mxc ? { mxc: options.mxc } : {},
 		download: (() => {}) as unknown as Downloader,
 		helper: fakeHelper(log, options.ended),
 		sessions: fakeSessions(log, options),
@@ -881,6 +883,12 @@ test("a launch with no repository starts in a working directory that is there", 
 		stdin: "ignore",
 	});
 	expect(log).toContain(`exec A1-B1 in ${win32.join(launches, "0000000000000001", "work")}`);
+});
+
+test("a sandbox names what it staged, its MXC and its tools by key, for --prepare to record", async () => {
+	let mxc = { version: "1.1.0", sha256: "0".repeat(64) };
+	let { sandbox } = await sandboxFor([], { mxc });
+	expect(sandbox.staged).toEqual({ mxc, tools: ["k"] });
 });
 
 test("a launch the helper found must end is ended, saying why on its stderr", async () => {

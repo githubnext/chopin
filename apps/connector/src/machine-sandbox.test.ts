@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { buildingWords, machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { createOutput } from "./output";
 import { MachineUnsupported } from "./sandbox";
+import { MXC_RELEASE, mxcDirectory } from "./windows-mxc";
 
 test("connect says each image it builds, and that the Planner's is built now so the first document's Planner starts at once", () => {
 	let recipes = (plannerInstall?: string) => [
@@ -110,6 +111,40 @@ test("a Windows chopin in the services' session is refused before anything is do
 			"Fix: Run chopin in a Windows sign-in",
 		);
 		expect(existsSync(join(directory, "mxc"))).toBe(false);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a prepared Windows pool image's boot installs no MXC: it starts nothing when the staged wxc-exec is missing or isn't the pinned one", async () => {
+	let directory = mkdtempSync(join(tmpdir(), "chopin-machine-sandbox-"));
+	let open = () =>
+		openMachineSandbox({
+			directory,
+			server: "https://chopin.example",
+			recipes: new Map(),
+			output: createOutput(new PassThrough(), new PassThrough(), {}),
+			host: { platform: "win32", arch: "x64", exists: () => false, readWrite: () => false },
+			signIn: async () => ({
+				account: "VM1\\pool",
+				computer: "VM1",
+				session: 1,
+				autoLogon: "VM1\\pool",
+			}),
+			poolMachine: true,
+			prepared: true,
+		}).then(() => undefined, (error: unknown) => error as Error);
+	let refusal =
+		`This pool machine was prepared for its image, which installs nothing as it starts, and has no MXC ${MXC_RELEASE.version}. Make the image again with chopin connect --pool --prepare.`;
+	try {
+		expect((await open())?.message).toBe(refusal);
+		expect(existsSync(join(directory, "mxc"))).toBe(false);
+		// Another program where the pinned one was staged is refused as well, and left as it is.
+		let staged = join(mxcDirectory(directory), "bin", "x64", "wxc-exec.exe");
+		mkdirSync(join(staged, ".."), { recursive: true });
+		writeFileSync(staged, "not the pinned wxc-exec");
+		expect((await open())?.message).toBe(refusal);
+		expect(readFileSync(staged, "utf8")).toBe("not the pinned wxc-exec");
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
