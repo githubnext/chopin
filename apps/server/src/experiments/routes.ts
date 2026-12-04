@@ -498,6 +498,13 @@ export const PLANNER_REPORTS_FROM = "0.0.23";
  * enough for a first start that clones a repository and builds what the backend needs.
  */
 export const PLANNER_PATIENCE_MS = 2 * 60_000;
+/**
+ * How many start deadlines in a row (`POOL_RUNNER_START_DEADLINE_MS`) a document's Planner may miss
+ * on fresh runners before it takes no new one until someone asks for it again.
+ */
+export const POOL_START_MISSES = 2;
+/** How often the server sweeps its machines' work: what the line placed, ended or left. */
+export const SWEEP_MS = 15_000;
 /** The longest reason shown, in characters. */
 const START_REASON_CHARS = 300;
 
@@ -963,7 +970,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				}
 				case "notice":
-					if (effect.document) {
+					if (!effect.document) break;
+					if (effect.notice === "start-deadline") runnerStartMissed(effect.document);
+					else {
 						options.plannerNotice?.(
 							effect.document,
 							effect.notice === "unconfirmed-dropped"
@@ -973,6 +982,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								: RUNNER_CLOSED_DROPPED,
 						);
 					}
+					break;
+				case "planner-started":
+					// It started: its misses so far are forgiven.
+					if (effect.document) startsMissed.delete(effect.document);
 					break;
 				case "released":
 					if (effect.document) runnerReleased.add(effect.document);
@@ -1152,6 +1165,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * for it (`plannerUsed`), then takes a fresh runner.
 	 */
 	let runnerReleased = new Set<string>();
+	/**
+	 * How many runners in a row each document's Planner didn't start on by its deadline; reset once
+	 * it attaches to one, or someone asks for it again.
+	 */
+	let startsMissed = new Map<string, number>();
+	/**
+	 * A document's Planner didn't start on its runner by its deadline, which closes: its people are
+	 * told it moved to a new machine; after `POOL_START_MISSES` in a row, it takes no new machine
+	 * until someone asks for it again, and its status says why, as a crash loop backs off.
+	 */
+	function runnerStartMissed(documentId: string) {
+		let missed = (startsMissed.get(documentId) ?? 0) + 1;
+		startsMissed.set(documentId, missed);
+		if (missed < POOL_START_MISSES) {
+			options.plannerNotice?.(documentId, RUNNER_START_MOVED);
+			return;
+		}
+		startStalledAt.set(documentId, auth.clock().getTime());
+		options.plannerNotice?.(documentId, RUNNER_START_STALLED);
+		options.plannerStatus?.(documentId);
+	}
+	/** Documents whose Planner missed its start deadline too often in a row, since when (`runnerStartMissed`). */
+	let startStalledAt = new Map<string, number>();
 	/**
 	 * The Planners a runner is stopping there (`endRunnerPlanner`), by line item, with the runner:
 	 * its machine isn't asked to run one again while its copy there ends.
@@ -1805,6 +1841,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** ... when, after a restart, Chopin couldn't tell whether its files were saved. */
 	const RUNNER_UNCONFIRMED_DROPPED =
 		"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.";
+	/** What a document's people are told when its Planner didn't start on its runner in time. */
+	const RUNNER_START_MOVED =
+		"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.";
+	/** What a document's people are told, and its status says, once it didn't start too often. */
+	const RUNNER_START_STALLED =
+		"This Planner didn't start on 2 pool machines in a row, within 10 minutes each. Send it a message to try again.";
 	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
 	const PLANNER_LOST_UNSAVED =
 		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
@@ -1852,6 +1894,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Nor once its runner was released, until its next turn asks for it: open, it would take a
 		// fresh runner at once, and release it again.
 		if (runnerReleased.has(channel.id)) return undefined;
+		// Nor once it missed its start too often, until someone asks for it again.
+		if (startStalledAt.has(channel.id)) return undefined;
 		if (!poolRecovery) void recoverPool().catch(() => {});
 		// It waits while some machine could take it, even while none is connected, so the pool's
 		// demand shows it.
@@ -2120,8 +2164,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			channel = await auth.storage.channels.get(channel.parentChannelId);
 		}
 		if (!channel || channel.archivedAt) return;
-		// A turn asked of a Planner whose runner was released takes a fresh one.
-		let unreleased = (ask || turn) && runnerReleased.delete(channel.id);
+		// A turn asked of a Planner whose runner was released takes a fresh one, as does one that
+		// missed its start too often.
+		let unstalled = (ask || turn) && startStalledAt.delete(channel.id);
+		if (unstalled) startsMissed.delete(channel.id);
+		let unreleased = (ask || turn) && runnerReleased.delete(channel.id) || unstalled;
 		let fresh = !inUse.has(channel.id) || unreleased;
 		inUse.set(channel.id, auth.clock().getTime());
 		let holder = options.attachments?.()?.holding(channel.id);
@@ -2207,6 +2254,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						},
 					}
 					: {}),
+			};
+		}
+		// Stopped for missing its start too often: why, until someone asks for it again.
+		let stalledAt = startStalledAt.get(documentId);
+		if (stalledAt !== undefined) {
+			return {
+				login: POOL_LOGIN,
+				machineId: POOL_CHOICE,
+				pool: true,
+				failure: {
+					attempts: POOL_START_MISSES,
+					reason: RUNNER_START_STALLED,
+					at: new Date(stalledAt).toISOString(),
+				},
 			};
 		}
 		// Waiting in the line for a machine with room: its place there.

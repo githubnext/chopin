@@ -26,9 +26,16 @@ export const POOL_RUNNER_MAXLIFE_SAVE_MS = 60 * 60_000;
 export const POOL_RUNNER_UNSAVED_MS = 4 * 60 * 60_000;
 /** How long a runner may be away before it is gone, as after a restart. */
 export const POOL_RUNNER_RECOVERY_MS = 2 * 60_000;
+/**
+ * How long a Planner dispatched to a runner may take to attach before the runner closes, its copy
+ * ends and its document takes a fresh VM: five times the patience a machine's Planner gets before
+ * its people are told it isn't answering (`PLANNER_PATIENCE_MS`), as a deployment's progress
+ * deadline is to its rollout.
+ */
+export const POOL_RUNNER_START_DEADLINE_MS = 10 * 60_000;
 
 export type RunnerVm = "spare" | "open" | "closing" | "spent";
-export type CloseWhy = "idle" | "max-life" | "os-switch" | "drain" | "gone";
+export type CloseWhy = "idle" | "max-life" | "os-switch" | "drain" | "gone" | "start-deadline";
 export type Gone = "lost" | "revoked" | "away";
 export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 
@@ -78,6 +85,11 @@ export type RunnerState = {
 	 * it stays so until a turn of it ends (unsaved then) or is flushed (saved).
 	 */
 	savedUnknown?: true;
+	/**
+	 * When the Planner dispatched here began starting (not one read back after a restart): one
+	 * that hasn't attached by `POOL_RUNNER_START_DEADLINE_MS` closes the runner.
+	 */
+	startingSince?: number;
 };
 
 export type RunnerEvent =
@@ -226,17 +238,19 @@ export type RunnerEffect =
 	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
 	| { type: "persist-placed" }
 	| { type: "hold-turn" }
-	/** What its document's people are told (`document`, filled in as the step ends). */
 	/**
 	 * What its document's people are told (`document`, filled in as the step ends): files its Planner
-	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been.
+	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been; or it
+	 * didn't start by its deadline.
 	 */
 	| {
 		type: "notice";
-		notice: "unsaved-dropped" | "unconfirmed-dropped";
+		notice: "unsaved-dropped" | "unconfirmed-dropped" | "start-deadline";
 		why?: CloseWhy;
 		document?: string;
 	}
+	/** Its document's Planner started there: it attached. */
+	| { type: "planner-started"; document?: string }
 	| { type: "requeue-or-report" }
 	/** The Planner its connector reports is adopted there, as its lease says the runner is its. */
 	| { type: "adopt-reported"; lease: RunnerLease }
@@ -592,6 +606,7 @@ export function step(
 				state.planner = "starting";
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
+				state.startingSince = now;
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -602,6 +617,7 @@ export function step(
 				state.planner = "starting";
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
+				state.startingSince = now;
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -616,6 +632,7 @@ export function step(
 		case "planner-attached":
 			if (state.planner !== "starting" || !state.connected) break;
 			delete state.restoredAt;
+			delete state.startingSince;
 			// A turn already running when it attaches, even on a closing runner, is bound as running:
 			// (g) refuses new turns, never one under way.
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
@@ -627,7 +644,7 @@ export function step(
 			}
 			state.idleSince = now;
 			state.started = true;
-			effects.push({ type: "announce" });
+			effects.push({ type: "planner-started" }, { type: "announce" });
 			break;
 		case "run-started":
 			if (state.runs === 0 || !state.connected || state.started) break;
@@ -692,6 +709,16 @@ export function step(
 				return step(state, { type: "gone", why: "away" }, now);
 			}
 			if (lifeUp()) break;
+			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
+			// copy ends and its document takes a fresh VM, saying so.
+			if (
+				state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined
+				&& now - state.startingSince >= POOL_RUNNER_START_DEADLINE_MS
+			) {
+				close("start-deadline");
+				effects.push({ type: "notice", notice: "start-deadline" });
+				break;
+			}
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
 			// so its document's next turn may start here.
 			if (
@@ -742,6 +769,7 @@ export function step(
 				delete state.savedUnknown;
 				delete state.idleSince;
 				delete state.restoredAt;
+				delete state.startingSince;
 			}
 			if (event.effect === "persist-spend") {
 				state.vm = "spent";
@@ -757,6 +785,7 @@ export function step(
 			delete state.savedUnknown;
 			delete state.idleSince;
 			delete state.restoredAt;
+			delete state.startingSince;
 			spend();
 			break;
 		case "gone":
@@ -824,7 +853,10 @@ export function step(
 				userId: state.lease.userId,
 			};
 		}
-		if (effect.type === "notice" || effect.type === "released" || effect.type === "announce") {
+		if (
+			effect.type === "notice" || effect.type === "released" || effect.type === "announce"
+			|| effect.type === "planner-started"
+		) {
 			effect.document ??= lease?.document;
 		}
 	}

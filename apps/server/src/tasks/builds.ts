@@ -35,6 +35,12 @@ import type {
 	PlanSource,
 } from "@chopin/protocol/implementation";
 
+/**
+ * How long a build stays claimable before it must be claimed again: a queued build its machine
+ * hasn't taken, or renewed while a prototype finishes there first.
+ */
+export const BUILD_CLAIM_MS = 90_000;
+
 export let checkoutSchema = z.object({
 	repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
 	branch: z.string().min(1).max(255).optional(),
@@ -336,7 +342,7 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 				...buildFields,
 				id,
 				createdAt: new Date().toISOString(),
-				expiresAt: Date.now() + 90_000,
+				expiresAt: Date.now() + BUILD_CLAIM_MS,
 				state: "queued",
 			});
 			if (plan.builds.length >= 100) throw new Error("build history is full");
@@ -516,7 +522,7 @@ export async function queueRebuild(
 			graphVersion: original.graphVersion,
 			graphRevision: original.graphRevision,
 			createdAt: new Date().toISOString(),
-			expiresAt: Date.now() + 90_000,
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
 			state: "queued",
 		});
 		let previous = { builds: plan.builds, live };
@@ -593,7 +599,7 @@ export function renewQueued(plan: Plan, id: string): Promise<void> {
 		let build = plan.builds.at(-1);
 		if (build?.id !== id || build.state !== "queued") return;
 		let previous = plan.builds;
-		plan.builds = [...previous.slice(0, -1), { ...build, expiresAt: Date.now() + 90_000 }];
+		plan.builds = [...previous.slice(0, -1), { ...build, expiresAt: Date.now() + BUILD_CLAIM_MS }];
 		try {
 			await persistExclusive(plan, true);
 		} catch (error) {
@@ -699,7 +705,7 @@ export function placeBuild(
 			connectionId: to.connectionId,
 			...(to.machineId ? { machineId: to.machineId } : {}),
 			...(owner ? { machineOwner: owner } : {}),
-			expiresAt: Date.now() + 90_000,
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
 		}];
 		try {
 			await persistExclusive(plan, true);
@@ -732,7 +738,7 @@ export function unclaimBuild(plan: Plan, id: string, from: string, to: string): 
 			connectionId: to,
 			...(to === from && machineId ? { machineId } : {}),
 			...(owner ? { machineOwner: owner } : {}),
-			expiresAt: Date.now() + 90_000,
+			expiresAt: Date.now() + BUILD_CLAIM_MS,
 		}];
 		try {
 			await persistExclusive(plan, true);
