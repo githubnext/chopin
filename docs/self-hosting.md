@@ -17,12 +17,13 @@ Use this guide to set access rules, pick an AI harness, register the GitHub App,
 
 Every browser user signs in with GitHub. Always restrict admission on internet-facing deployments and enforce HTTPS across the entire origin.
 
-Two optional environment variables control who can enter your instance:
+Three optional environment variables control who can enter your instance:
 
 - **`GITHUB_ALLOWED_USERS`:** Comma-separated GitHub usernames, checked first.
 - **`GITHUB_ALLOWED_ORGANIZATIONS`:** Comma-separated GitHub organizations whose active members and admins are admitted. Requires the App's **Organization permissions > Members: Read-only** permission, installed and accepted on each organization.
+- **`GITHUB_ALLOWED_TEAMS`:** Comma-separated GitHub teams as `org/team-slug` whose active members are admitted, without the rest of their organization. Requires the same permission on each team's organization, and `GITHUB_APP_ID` with the App's private key; each entry is bound to its team by id (see [Team admission](authentication.md#team-admission)).
 
-Matching is case-insensitive and additive; leaving both empty lets any GitHub user sign in. See [Instance admission](authentication.md#instance-admission) and [Organization admission](authentication.md#organization-admission) for setup and troubleshooting.
+Matching is case-insensitive and additive; leaving all three empty lets any GitHub user sign in. See [Instance admission](authentication.md#instance-admission) and [Organization admission](authentication.md#organization-admission) for setup and troubleshooting.
 
 Instance admission does not grant repository access:
 
@@ -125,7 +126,11 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-If using `GITHUB_ALLOWED_ORGANIZATIONS`, also grant **Organization permissions > Members: Read-only**, install the App on each allowed organization, and have an organization owner accept it; see [Organization admission](authentication.md#organization-admission).
+If using `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, also grant this organization permission, install the App on each organization they name, and have an owner of each accept it; see [Organization admission](authentication.md#organization-admission):
+
+```text
+Members:         Read-only
+```
 
 7. To let paired machines push commits and open draft PRs as the App's bot, configure `GITHUB_APP_ID` and a private key following [GitHub App identity](github-app-identity.md).
 
@@ -147,6 +152,7 @@ Store secrets in your platform's secret manager or a mode-`0600` environment fil
 | `GITHUB_APP_PRIVATE_KEY`          | empty               | Inline PEM text with `\n` line breaks (do not combine with `GITHUB_APP_PRIVATE_KEY_FILE`).                                                                                                                   |
 | `GITHUB_ALLOWED_USERS`            | empty               | Comma-separated allowed GitHub usernames, checked first (see [Instance admission](authentication.md#instance-admission)).                                                                                    |
 | `GITHUB_ALLOWED_ORGANIZATIONS`    | empty               | Comma-separated allowed GitHub organizations; requires **Members: Read-only** accepted on each organization's installation (see [Organization admission](authentication.md#organization-admission)).         |
+| `GITHUB_ALLOWED_TEAMS`            | empty               | Comma-separated allowed GitHub teams as `org/team-slug`; needs `GITHUB_APP_ID` and **Members: Read-only** on each team's organization (see [Team admission](authentication.md#team-admission)).              |
 | `SESSION_ENCRYPTION_KEY`          | required            | Exactly 64 hex characters; encrypts OAuth state and derives database encryption keys for hosted logins, AI keys, and machine stores. Keep constant across releases.                                          |
 | `MACHINE_STORE_URL`               | empty               | Passwordless `postgresql://` URL for an admin role on PostgreSQL 16+ for each machine and repository's Atomic sessions (see [Agent sessions database for machines](#agent-sessions-database-for-machines)).  |
 | `MACHINE_STORE_PASSWORD_FILE`     | empty               | Path to the machine-store admin password file (do not combine with `MACHINE_STORE_PASSWORD`).                                                                                                                |
@@ -263,6 +269,7 @@ GITHUB_APP_CLIENT_ID=<client-id>
 GITHUB_APP_CLIENT_SECRET=<client-secret>
 GITHUB_ALLOWED_USERS=<comma-separated-logins>
 GITHUB_ALLOWED_ORGANIZATIONS=
+GITHUB_ALLOWED_TEAMS=
 SESSION_ENCRYPTION_KEY=<64-hex-character-key>
 AGENT=on
 MODEL=gpt-6.1-sol
@@ -446,7 +453,7 @@ PostgreSQL holds one renewable `chopin:writer` lease (30-second TTL, renewed eve
 
 - **OAuth returns an error page:** Confirm `APP_ORIGIN`, the GitHub App callback URL, and the browser URL match verbatim (no trailing slash or hostname mismatch).
 - **No repositories appear:** Confirm the GitHub App is installed on the target repositories, the user has access, and an organization owner approved any updated permissions.
-- **Sign-in says "GitHub organization membership is temporarily unavailable":** Confirm the App has **Organization permissions > Members: Read-only**, is installed on every organization in `GITHUB_ALLOWED_ORGANIZATIONS`, and has no pending owner approval. Check the startup log's admission counts. See [Organization admission](authentication.md#organization-admission).
+- **Sign-in says "GitHub organization membership is temporarily unavailable":** Confirm the App has **Organization permissions > Members: Read-only**, is installed on every organization in `GITHUB_ALLOWED_ORGANIZATIONS` and every organization a team in `GITHUB_ALLOWED_TEAMS` belongs to, and has no pending owner approval. Check the startup log's admission counts. See [Organization admission](authentication.md#organization-admission).
 - **Second process refuses to start:** Another process holds `chopin:writer`. Never run two active writers on one database; use `HANDOVER=wait` only for overlapping deploys.
 - **Startup fails with unknown-harness or auth-mode error:** Check `HARNESS` and `HARNESS_AUTH` (`auto` is allowed only on loopback `SERVER_HOST`). See [Choose and trust a harness](#choose-and-trust-a-harness).
 - **UI returns 404 while API works:** `apps/web/dist` was not built (`bun run build`) or `CLIENT_DIR` points to the wrong folder.
