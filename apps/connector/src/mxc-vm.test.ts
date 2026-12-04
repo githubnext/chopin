@@ -164,8 +164,11 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 							// Names this launch in its own command line, for the other to look for.
 							`: proc-marker-${me}`,
 							`echo ${me} > ${GUEST_WORK}/marker`,
-							// Long enough for both to run at once.
-							"sleep 6",
+							// Midway through both, while each is running: its own processes, never the other's.
+							"sleep 3",
+							`ps -eo args | grep -c '[p]roc-marker-${other}' || true`,
+							`[ "$(ps -eo args | grep -c '[p]roc-marker-${me}')" -ge 1 ] && echo sees-itself`,
+							"sleep 3",
 							`cat ${GUEST_WORK}/marker`,
 							`cat ${join(mine, "github")}; echo`,
 							`cat ${
@@ -173,7 +176,6 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 							} 2>/dev/null || echo no-other-token`,
 							// Where its folder is, it sees its own and nothing beside it.
 							`[ "$(ls ${launches})" = "$(basename "$(readlink ${GUEST_WORK})")" ] && echo only-own-folder || ls ${launches}`,
-							`ps -eo args | grep -c '[p]roc-marker-${other}' || true`,
 						].join("; "),
 					],
 					cwd: mine,
@@ -191,11 +193,12 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 			for (let [result, me] of [[one, "launch-a"], [two, "launch-b"]] as const) {
 				expect({ code: result.code, err: result.err }).toEqual({ code: 0, err: "" });
 				expect(result.out.split("\n").filter(Boolean)).toEqual([
+					"0",
+					"sees-itself",
 					me,
 					`ghs_${me}`,
 					"no-other-token",
 					"only-own-folder",
-					"0",
 				]);
 			}
 			await Bun.sleep(200);
