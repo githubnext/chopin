@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
 	chmod,
 	mkdir,
@@ -14,7 +15,7 @@ import {
 } from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
@@ -53,11 +54,13 @@ import {
 import type { Output } from "./output";
 import {
 	checkStatePath,
+	makeStateFolder,
 	protectStateFolder,
 	type Reach,
 	type StateEntry,
 	stateEntry,
 	stateVerdicts,
+	type Verdict,
 } from "./windows-acl";
 import { configFile } from "./config";
 
@@ -212,12 +215,32 @@ export type StateAccess = {
 	 * what it holds with it; answers how far others could reach it before, and tells `before` so
 	 * before it changes it.
 	 */
-	protect(path: string, before: (reach: Reach) => void): Reach;
+	protect(path: string, before: (reach: Reach, id: string) => void): Reach;
+	/**
+	 * Makes the folder `path` where it isn't there yet, reachable by chopin's user, SYSTEM and the
+	 * Administrators alone from the call that makes it; one there already is left as it is.
+	 */
+	make(path: string): void;
 	/** What was found of `path` before it was protected, by a chopin that stopped before it acted on it. */
-	recall(path: string): Reach;
-	/** Keeps `reach` for `path`, where only chopin's user may change it, until it is `forget`-ten. */
-	remember(path: string, reach: Reach): void;
+	recall(path: string): Verdict;
+	/** Keeps `verdict` for `path`, where only chopin's user may change it, until it is `forget`-ten. */
+	remember(path: string, verdict: Verdict): void;
 	forget(path: string): void;
+	/** A new name, where chopin never reads, to move the old state folder `path` aside to. */
+	aside(path: string): string;
+	/** The identity of what is at `path`, never what a link there leads to; none where nothing is. */
+	id(path: string): string | undefined;
+	/**
+	 * Moves the folder at `path` to `to` through one handle to it, refused unless chopin's user,
+	 * SYSTEM or the Administrators own it, and made reachable by them alone before it moves; answers
+	 * its identity.
+	 */
+	move(path: string, to: string): string;
+	/**
+	 * Makes a new folder at `path`, private from the call that makes it, and answers its identity;
+	 * none where anything is there already.
+	 */
+	fresh(path: string): string | undefined;
 	/**
 	 * Whether chopin's user, SYSTEM or the Administrators own what is at `path`, never what a link
 	 * there leads to, how many names it has, whether it is a folder, and how far its own access lets
@@ -229,6 +252,7 @@ export type StateAccess = {
 const WINDOWS_STATE: StateAccess = {
 	check: checkStatePath,
 	protect: protectStateFolder,
+	make: makeStateFolder,
 	entry: stateEntry,
 	...stateVerdicts,
 };
@@ -251,25 +275,43 @@ async function stored(directory: string): Promise<Stored> {
  * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
  * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
  * profile included, where every signed-in account, a launch's among them, could read it otherwise.
- * The folder is taken as given (`StateAccess.check`), before it is made and once it is: one that is
- * a link, or is in one, or that another account could take away or replace, is refused. What is
- * directly in it that another account owns, or a file there with a second name, goes: a launch that
- * could write there before may have put it there, for chopin to write a token into or read as its
- * own. machine.json and config.json are left to `secureState`. Answers how far others could reach
- * the folder before, or a chopin that stopped before it acted on that found they could, which is
- * kept until it is (`StateAccess.remember`). Throws, saying why, where it can't.
+ * One not there yet is made with that access in the call that makes it. The folder is taken as
+ * given (`StateAccess.check`), before it is made and once it is: one that is a link, or is in one,
+ * or that another account could take away or replace, is refused. What is directly in it that
+ * another account owns, or a file there with a second name, goes: a launch that could write there
+ * before may have put it there, for chopin to write a token into or read as its own. machine.json
+ * and config.json are left to `secureState`, as is all of it where others could change it, which
+ * isn't swept. Answers what was found (`Verdict`): how far others could reach the folder before, or
+ * what a chopin that stopped before it acted on that found, kept until it is
+ * (`StateAccess.remember`). Throws, saying why, where it can't.
  */
-export async function keepStatePrivate(directory: string, access = stateAccess()): Promise<Reach> {
+export async function keepStatePrivate(
+	directory: string,
+	access = stateAccess(),
+): Promise<Verdict> {
 	access?.check(directory);
-	await mkdir(directory, { recursive: true, mode: 0o700 });
-	if (!access) return "none";
+	// Its parent as well, unless there, as a drive's root always is, which can't be made.
+	if (!existsSync(dirname(directory))) {
+		await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
+	}
+	if (!access) {
+		await mkdir(directory, { recursive: true, mode: 0o700 });
+		return { reach: "none" };
+	}
+	// A finding that others could change it, not acted on yet, is finished first (`setAside`):
+	// nothing at its path is protected or swept as chopin's own before then.
+	let kept = access.recall(directory);
+	if (kept.reach === "write") return kept;
+	access.make(directory);
 	access.check(directory);
-	let reached: Reach = "none";
+	let verdict: Verdict = kept;
 	try {
-		let kept = access.recall(directory);
-		access.protect(directory, found => {
-			reached = found === "write" || kept === "write" ? "write" : found === "read" ? "read" : kept;
-			if (reached !== "none") access.remember(directory, reached);
+		access.protect(directory, (found, id) => {
+			let reach: Reach = found === "write" ? "write" : found === "read" ? "read" : kept.reach;
+			verdict = reach === "write"
+				? { reach, old: id, aside: access.aside(directory) }
+				: { reach };
+			if (reach !== "none") access.remember(directory, verdict);
 		});
 	} catch (error) {
 		throw new Error(
@@ -279,6 +321,12 @@ export async function keepStatePrivate(directory: string, access = stateAccess()
 			{ cause: error },
 		);
 	}
+	if (verdict.reach === "write") {
+		// One that held nothing has nothing to distrust, and is now chopin's alone.
+		if ((await readdir(directory)).length) return verdict;
+		access.forget(directory);
+		return { reach: "none" };
+	}
 	for (let name of await readdir(directory)) {
 		if (name === MACHINE_FILE || name === CONFIG_FILE) continue;
 		let entry = access.entry(join(directory, name));
@@ -286,7 +334,7 @@ export async function keepStatePrivate(directory: string, access = stateAccess()
 			await removeStranger(join(directory, name));
 		}
 	}
-	return reached;
+	return verdict;
 }
 
 const CONFIG_FILE = basename(configFile("."));
@@ -316,36 +364,100 @@ async function removeStranger(path: string) {
 /**
  * Makes chopin's state folder private (`keepStatePrivate`), then checks machine.json, which holds the
  * machine tokens, and config.json, which says what chopin runs. Where others could change the
- * folder, or either file, or another account owns one, neither is trusted, whoever owns them: a
- * launch could have written in them. Both are removed and chopin stops, saying to revoke the
- * machine in Chopin and pair it again. Answers whether the tokens must be replaced (`rotate`):
- * others could read the folder, or machine.json, or it had a second name through which it could be
- * read.
+ * folder, or either file, or another account owns one, nothing in it is trusted, whoever owns it: a
+ * launch could have changed anything chopin reads or runs from it, the sessions database's adapter
+ * and the microVMs' NVX and images included (`setAside`). Answers whether the tokens must be
+ * replaced (`rotate`): others could read the folder, or machine.json, or it had a second name
+ * through which it could be read; and `settle`, to call once that is done.
  */
 async function inspectState(directory: string, access: StateAccess | undefined) {
-	let reached = await keepStatePrivate(directory, access);
+	let found = await keepStatePrivate(directory, access);
 	let settle = () => access?.forget(directory);
 	if (!access) return { rotate: false, settle };
-	let token = access.entry(machineFile(directory));
-	let config = access.entry(configFile(directory));
-	let untrusted = [[machineFile(directory), token], [configFile(directory), config]] as const;
-	if (
-		untrusted.some(([, entry]) =>
-			entry && (reached === "write" || !entry.owned || entry.reach === "write")
-		)
-	) {
-		for (let [path, entry] of untrusted) if (entry) await removeStranger(path);
-		settle();
-		throw new Error(
-			`Other Windows accounts could change ${directory}, or what chopin keeps in it, so chopin removed `
-				+ "this machine's token and settings there: a launch could have changed them. Revoke this "
-				+ `machine on Chopin's Machines page, then run \`${SELF} pair\` and connect again.`,
-		);
+	if (found.reach !== "write") {
+		let token = access.entry(machineFile(directory));
+		let config = access.entry(configFile(directory));
+		if (![token, config].some(entry => entry && (!entry.owned || entry.reach === "write"))) {
+			return {
+				rotate: !!token && (found.reach === "read" || token.reach === "read" || token.links > 1),
+				settle,
+			};
+		}
+		found = { reach: "write", old: access.id(directory), aside: access.aside(directory) };
+		access.remember(directory, found);
 	}
-	return {
-		rotate: !!token && (reached === "read" || token.reach === "read" || token.links > 1),
-		settle,
-	};
+	return setAside(directory, access, found);
+}
+
+/**
+ * Moves the state folder `directory` that others could change aside, under `found.aside`, where
+ * chopin never reads it, makes a new one, private from the start, and stops, saying to revoke the
+ * machine and pair it again. What happens is kept (`StateAccess.remember`) before it does, so a
+ * chopin that stopped halfway finishes at its next start:
+ * - The folder found (`found.old`) is moved unless the folder at `aside` is that very one; where
+ *   another is at that name, it goes to a new one. It moves through a handle that makes it chopin's
+ *   own first, and only if chopin's user owns it (`StateAccess.move`).
+ * - Then anything at the state folder's path that isn't the new folder made for this finding
+ *   (`found.fresh`) goes aside too, and a new one is made, never one there taken for it.
+ */
+async function setAside(directory: string, access: StateAccess, found: Verdict): Promise<never> {
+	let verdict = { ...found };
+	let aside = verdict.aside ?? access.aside(directory);
+	let note = () => access.remember(directory, { ...verdict, aside });
+	if (verdict.old && access.id(aside) !== verdict.old) {
+		if (access.id(aside) !== undefined) {
+			aside = access.aside(directory);
+			note();
+		}
+		if (access.id(directory) === verdict.old) access.move(directory, aside);
+	}
+	for (;;) {
+		let at = access.id(directory);
+		if (at !== undefined && at === verdict.fresh) break;
+		if (at !== undefined) access.move(directory, access.aside(directory));
+		let made = access.fresh(directory);
+		if (made) {
+			verdict.fresh = made;
+			note();
+			break;
+		}
+	}
+	let paired = existsSync(join(aside, MACHINE_FILE));
+	access.forget(directory);
+	throw new Error(
+		`Other Windows accounts could change ${directory}, so chopin trusts nothing in it: it moved it to `
+			+ `${aside}, for you to look at, and keeps its state in a new folder there. `
+			+ (paired
+				? `Revoke this machine on Chopin's Machines page, then run \`${SELF} pair\` and connect again. `
+				: "Run this command again. ")
+			+ "Its sessions database setup (agent-store), and its cached images and NVX, are set up again "
+			+ "as it connects.",
+	);
+}
+
+/**
+ * Stops a running chopin once another finds that others could change its state folder (or has
+ * moved it aside): what this one read from there is trusted no more. Checked every `everyMs`, by the
+ * finding kept for it and by the folder's identity; `stop` hears why.
+ */
+export function watchState(
+	directory: string,
+	stop: (why: string) => void,
+	access = stateAccess(),
+	everyMs = 5_000,
+) {
+	if (!access) return () => {};
+	let id = access.id(directory);
+	let timer = setInterval(() => {
+		if (access.recall(directory).reach !== "write" && access.id(directory) === id) return;
+		clearInterval(timer);
+		stop(
+			`Other Windows accounts could change ${directory}, so chopin stopped: it trusts nothing it `
+				+ `read there. Run \`${SELF} status\` to see where it went and what to do.`,
+		);
+	}, everyMs);
+	timer.unref?.();
+	return () => clearInterval(timer);
 }
 
 /**

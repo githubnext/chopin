@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { linkSync, lstatSync, symlinkSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, renameSync, symlinkSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,10 +11,14 @@ import {
 	secureState,
 	type StateAccess,
 	unpair,
+	watchState,
 } from "./machine";
-import type { Reach } from "./windows-acl";
+import type { Reach, Verdict } from "./windows-acl";
 import { createOutput } from "./output";
 import { runCli } from "./main";
+import { storeAdapter } from "./machine-store";
+import { nvxDirectory } from "./nvx";
+import { installedArtifacts } from "./sandbox";
 import { SUPPORTED_HOST } from "./testing/host-sandbox";
 
 const OLD = `chopin_m_${"O".repeat(43)}`;
@@ -35,29 +39,54 @@ async function scratch() {
  * A Windows-like state folder on this disk: `strangers` are another account's, others could reach
  * the folder as far as `reached` until it was first protected, and each of `reaches` as far as it
  * says. A link at the folder's path is refused. What was found of it before it was protected is
- * kept in `verdicts`, which a later chopin shares.
+ * kept in `verdicts`, which a later chopin shares, and old contents are moved aside into `profile`.
  */
 function access(
 	strangers: string[] = [],
 	reached: Reach = "none",
 	reaches: Record<string, Reach> = {},
-	verdicts = new Map<string, Reach>(),
+	verdicts = new Map<string, Verdict>(),
+	profile = mkdtempSync(join(tmpdir(), "chopin-profile-")),
 ): StateAccess {
+	cleanup.push(() => rm(profile, { recursive: true, force: true }));
+	let moved = 0;
+	let id = (path: string) => {
+		let found = lstatSync(path, { throwIfNoEntry: false });
+		return found && `${found.dev}:${found.ino}`;
+	};
 	return {
 		check(path: string) {
 			if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
 				throw new Error(`${path} is a link`);
 			}
 		},
-		protect(_path, before) {
+		protect(path, before) {
 			let was = reached;
-			before(was);
+			before(was, id(path)!);
 			reached = "none";
 			return was;
 		},
-		recall: path => verdicts.get(path) ?? "none",
-		remember: (path, reach) => void verdicts.set(path, reach),
+		make: path => void mkdirSync(path, { recursive: true, mode: 0o700 }),
+		recall: path => verdicts.get(path) ?? { reach: "none" },
+		remember: (path, verdict) => void verdicts.set(path, verdict),
 		forget: path => void verdicts.delete(path),
+		aside: () => join(profile, `untrusted-${++moved}`),
+		id,
+		move(path, to) {
+			if (strangers.includes(path)) throw new Error(`${path} belongs to another Windows user`);
+			let was = id(path)!;
+			renameSync(path, to);
+			return was;
+		},
+		fresh(path) {
+			try {
+				mkdirSync(path, { mode: 0o700 });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+				throw error;
+			}
+			return id(path);
+		},
 		entry(path: string) {
 			try {
 				let found = lstatSync(path);
@@ -131,6 +160,11 @@ function chopin(options: { token?: string; rotates?: boolean; unavailable?: numb
 }
 
 const quiet = { write: () => true };
+
+/** A chopin stopping at the step this stands in for. */
+function stopHere(): never {
+	throw new Error("chopin stopped");
+}
 
 async function saved(home: string) {
 	return JSON.parse(await readFile(machineFile(home), "utf8")).servers;
@@ -221,16 +255,27 @@ test("what another account put in the state folder, or a second name, goes; a fo
 	expect((error as Error).message).toContain("Remove it as an administrator");
 });
 
-test("a state folder others could change keeps no token or settings of before, whoever owns them", async () => {
+test("a state folder others could change is moved aside whole, for its owner to look at, and a new one made", async () => {
 	let home = await scratch();
+	let profile = await scratch();
 	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
 	await writeFile(join(home, "config.json"), "{}");
 	await mkdir(join(home, "runs"));
-	let error = await secureState(home, access([], "write")).catch(err => err);
-	expect((error as Error).message).toContain(`Other Windows accounts could change ${home}`);
+	let error = await secureState(home, access([], "write", {}, new Map(), profile)).catch(err =>
+		err
+	);
+	let aside = join(profile, "untrusted-1");
+	expect((error as Error).message).toContain(
+		`Other Windows accounts could change ${home}, so chopin trusts nothing in it: it moved it to ${aside}`,
+	);
 	expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
-	expect(await readdir(home)).toEqual(["runs"]);
+	expect((error as Error).message).toContain("agent-store");
+	expect(await readdir(home)).toEqual([]);
+	expect((await readdir(aside)).sort()).toEqual(["config.json", "machine.json", "runs"]);
 	await secureState(home, access());
+	// One that held nothing is kept, now private.
+	let empty = await scratch();
+	await secureState(empty, access([], "write"));
 });
 
 test("a machine.json others could read has its tokens replaced; a config.json others could change is not trusted", async () => {
@@ -253,17 +298,13 @@ test("what a chopin that stopped right after it protected the state folder found
 		let config = join(home, "config.json");
 		await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
 		await writeFile(config, "{}");
-		let verdicts = new Map<string, Reach>();
+		let verdicts = new Map<string, Verdict>();
 		let stopping = access([], found, {}, verdicts);
-		let stopped = await secureState(home, {
-			...stopping,
-			entry: () => {
-				throw new Error("chopin stopped");
-			},
-		})
-			.catch(err => err);
+		let stopped = await secureState(home, { ...stopping, entry: stopHere, move: stopHere }).catch(
+			err => err,
+		);
 		expect((stopped as Error).message).toBe("chopin stopped");
-		expect(verdicts.get(home)).toBe(found);
+		expect(verdicts.get(home)?.reach).toBe(found);
 		let next = access([], "none", {}, verdicts);
 		if (found === "write") {
 			await expect(secureState(home, next)).rejects.toThrow("Other Windows accounts could change");
@@ -276,6 +317,113 @@ test("what a chopin that stopped right after it protected the state folder found
 		}
 		expect(verdicts.size).toBe(0);
 	}
+});
+
+test("a chopin that stopped after it moved the state folder aside finishes, never moving the new one", async () => {
+	let home = await scratch();
+	let profile = await scratch();
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	let verdicts = new Map<string, Verdict>();
+	let stopping = access([], "write", {}, verdicts, profile);
+	let stopped = await secureState(home, {
+		...stopping,
+		fresh: () => {
+			throw new Error("chopin stopped");
+		},
+	})
+		.catch(err => err);
+	expect((stopped as Error).message).toBe("chopin stopped");
+	let aside = join(profile, "untrusted-1");
+	expect(await readdir(aside)).toEqual(["machine.json"]);
+	expect(lstatSync(home, { throwIfNoEntry: false })).toBeUndefined();
+	for (let again = 0; again < 2; again++) {
+		let error = await secureState(home, access([], "none", {}, verdicts, profile)).catch(err =>
+			err
+		);
+		if (again) {
+			expect(error).toBeUndefined();
+			break;
+		}
+		expect((error as Error).message).toContain(`it moved it to ${aside}`);
+		expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
+		expect(await readdir(home)).toEqual([]);
+		expect(await readdir(aside)).toEqual(["machine.json"]);
+		expect(await readdir(profile)).toEqual(["untrusted-1"]);
+	}
+	expect(verdicts.size).toBe(0);
+});
+
+test("a name another made where the old folder is to go is passed over: the old folder still goes aside, never used", async () => {
+	let home = await scratch();
+	let profile = await scratch();
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	let planted = join(profile, "untrusted-1");
+	await mkdir(planted);
+	await writeFile(join(planted, "planted"), "");
+	let error = await secureState(home, access([], "write", {}, new Map(), profile)).catch(err =>
+		err
+	);
+	let aside = join(profile, "untrusted-2");
+	expect((error as Error).message).toContain(`it moved it to ${aside}`);
+	expect(await readdir(aside)).toEqual(["machine.json"]);
+	expect(await readdir(planted)).toEqual(["planted"]);
+	expect(await readdir(home)).toEqual([]);
+});
+
+test("another account's folder at the state folder's path is never moved where chopin keeps its own", async () => {
+	let home = await scratch();
+	let profile = await scratch();
+	await writeFile(join(home, "theirs"), "");
+	let verdicts = new Map<string, Verdict>([[home, {
+		reach: "write",
+		old: "0:0",
+		aside: join(profile, "untrusted-0"),
+	}]]);
+	await expect(secureState(home, access([home], "none", {}, verdicts, profile))).rejects.toThrow(
+		"belongs to another Windows user",
+	);
+	expect(await readdir(home)).toEqual(["theirs"]);
+	expect(await readdir(profile)).toEqual([]);
+});
+
+test("a folder at the state folder's path that isn't the one made for a finding goes aside too, never taken for it", async () => {
+	let home = await scratch();
+	let profile = await scratch();
+	await mkdir(join(profile, "untrusted-0"));
+	await writeFile(
+		join(home, "config.json"),
+		JSON.stringify({ connect: { server: "https://elsewhere.test" } }),
+	);
+	let verdicts = new Map<string, Verdict>([[home, {
+		reach: "write",
+		old: lstatSync(join(profile, "untrusted-0")).dev + ":"
+			+ lstatSync(join(profile, "untrusted-0")).ino,
+		aside: join(profile, "untrusted-0"),
+		fresh: "0:0",
+	}]]);
+	await expect(secureState(home, access([], "none", {}, verdicts, profile))).rejects.toThrow(
+		"trusts nothing in it",
+	);
+	expect(await readdir(home)).toEqual([]);
+	expect(await readdir(join(profile, "untrusted-1"))).toEqual(["config.json"]);
+	expect(verdicts.size).toBe(0);
+});
+
+test("a running chopin stops once another finds others could change its state folder", async () => {
+	let home = await scratch();
+	let verdicts = new Map<string, Verdict>();
+	let state = access([], "none", {}, verdicts);
+	let stopped = Promise.withResolvers<string>();
+	let unwatch = watchState(home, why => stopped.resolve(why), state, 5);
+	cleanup.push(unwatch);
+	verdicts.set(home, { reach: "write" });
+	expect(await stopped.promise).toContain(`Other Windows accounts could change ${home}`);
+	let moved = Promise.withResolvers<string>();
+	let other = await scratch();
+	cleanup.push(watchState(other, why => moved.resolve(why), access(), 5));
+	await rm(other, { recursive: true });
+	await mkdir(other);
+	expect(await moved.promise).toContain("chopin stopped");
 });
 
 test("a state folder that is a link is refused before anything is made or read through it", async () => {
@@ -425,3 +573,51 @@ for (
 		expect(server.calls).toEqual([]);
 	});
 }
+
+test("an adapter left in agent-store/ of a state folder others could change is never loaded, but installed again", async () => {
+	let home = await scratch();
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	let adapter = join(
+		home,
+		"agent-store",
+		"npm",
+		"node_modules",
+		"@bastani",
+		"atomic-storage-postgres",
+	);
+	await mkdir(adapter, { recursive: true });
+	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.10.28" }));
+	await writeFile(join(adapter, "index.js"), "planted");
+	await expect(secureState(home, access([], "write"))).rejects.toThrow("trusts nothing in it");
+	let installs: string[] = [];
+	let root = await storeAdapter(home, async staging => {
+		installs.push(staging);
+		let fresh = join(staging, "node_modules", "@bastani", "atomic-storage-postgres");
+		await mkdir(fresh, { recursive: true });
+		await writeFile(join(fresh, "package.json"), JSON.stringify({ version: "0.10.28" }));
+	});
+	expect(installs).toHaveLength(1);
+	expect(
+		await Bun.file(join(root, "node_modules", "@bastani", "atomic-storage-postgres", "index.js"))
+			.exists(),
+	)
+		.toBe(false);
+});
+
+test("an NVX left in a state folder others could change is never run, but installed again", async () => {
+	let home = await scratch();
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	let nvx = nvxDirectory(home);
+	await mkdir(join(nvx, "bin"), { recursive: true });
+	await mkdir(join(nvx, "guest"), { recursive: true });
+	await writeFile(join(nvx, "bin", "nvx"), "planted");
+	await writeFile(join(nvx, "guest", "ubuntu-distro.erofs"), "planted");
+	await writeFile(
+		join(nvx, "guest", "ubuntu-distro.erofs.manifest.json"),
+		JSON.stringify({ uuid: "01234567-89ab-cdef-0123-456789abcdef" }),
+	);
+	await writeFile(join(nvx, ".verified"), "planted");
+	expect(installedArtifacts(home, {})?.nvx).toBe(join(nvx, "bin", "nvx"));
+	await expect(secureState(home, access([], "write"))).rejects.toThrow("trusts nothing in it");
+	expect(installedArtifacts(home, {})).toBeUndefined();
+});

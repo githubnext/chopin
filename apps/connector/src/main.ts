@@ -37,6 +37,7 @@ import {
 	type StateAccess,
 	unpair,
 	vmIdentity,
+	watchState,
 } from "./machine";
 import { createOutput } from "./output";
 import { permissionMemory } from "./permission";
@@ -933,6 +934,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let spareStatus = spareStates(directory, directory);
 	let checkouts = machineCheckouts({ directory, registered });
 	let abort = new AbortController();
+	/** Why it stopped, when another chopin found that others could change its state folder. */
+	let untrusted: string | undefined;
+	let unwatchState = watchState(directory, why => {
+		untrusted = why;
+		abort.abort();
+	}, injected.state);
 	/**
 	 * Since when the machine drains (`chopin service drain`), once asked: what runs goes on, nothing
 	 * new starts, and Chopin hears it on every request, until this connector stops.
@@ -1287,12 +1294,14 @@ export async function connect(args: string[], injected: Injected = {}) {
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
 		unwatch();
+		unwatchState();
 		closeCap?.();
 		unwatchDrain();
 		clearInterval(drainTimer);
 		await sandbox.close();
 		await release();
 	}
+	if (untrusted) throw new Error(untrusted);
 	if (install) {
 		await installCommand({
 			host: injected.host,

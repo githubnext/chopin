@@ -16,6 +16,7 @@ import {
 	checkOwnFolder,
 	checkStatePath,
 	currentUserSid,
+	folderId,
 	makePrivateFolder,
 	protectStateFolder,
 	stateEntry,
@@ -205,10 +206,12 @@ test.skipIf(!windows || !administrator())(
 		)
 			.toBe(true);
 		execFileSync(ICACLS, [machineFile(state), "/setowner", "*S-1-5-32-545", "/q"]);
-		await expect(secureState(state)).rejects.toThrow(
-			"Revoke this machine on Chopin's Machines page",
-		);
-		expect(readdirSync(state)).toEqual(["runs"]);
+		let refused = (await secureState(state).catch(error => error)) as Error;
+		expect(refused.message).toContain("Revoke this machine on Chopin's Machines page");
+		expect(readdirSync(state)).toEqual([]);
+		let aside = refused.message.match(/it moved it to (.+?), for you/)![1]!;
+		made.push(aside);
+		expect(readdirSync(aside).sort()).toEqual(["machine.json", "runs"]);
 	},
 );
 
@@ -223,8 +226,17 @@ test.skipIf(!windows)(
 		mkdirSync(join(changeable, "runs"), { recursive: true });
 		writeFileSync(machineFile(changeable), token);
 		writeFileSync(join(changeable, "config.json"), "{}");
-		await expect(secureState(changeable)).rejects.toThrow("Other Windows accounts could change");
-		expect(readdirSync(changeable)).toEqual(["runs"]);
+		let refused = (await secureState(changeable).catch(error => error)) as Error;
+		expect(refused.message).toContain(`Other Windows accounts could change ${changeable}`);
+		expect(readdirSync(changeable)).toEqual([]);
+		let aside = refused.message.match(/it moved it to (.+?), for you/)![1]!;
+		made.push(aside);
+		expect(aside.startsWith(join(process.env.LOCALAPPDATA!, "chopin", "state-verdicts"))).toBe(
+			true,
+		);
+		expect(readdirSync(aside).sort()).toEqual(["config.json", "machine.json", "runs"]);
+		expect(access(aside)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		expect(access(changeable)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
 		await secureState(changeable);
 
 		let readable = join(base(), "state");
@@ -239,7 +251,9 @@ test.skipIf(!windows)(
 			.toBe(true);
 		expect(readdirSync(readable).sort()).toEqual(["config.json", "machine.json"]);
 		execFileSync(ICACLS, [join(readable, "config.json"), "/grant", "*S-1-5-32-545:(M)", "/q"]);
-		await expect(secureState(readable)).rejects.toThrow("Other Windows accounts could change");
+		let untrusted = (await secureState(readable).catch(error => error)) as Error;
+		expect(untrusted.message).toContain("Other Windows accounts could change");
+		made.push(untrusted.message.match(/it moved it to (.+?), for you/)![1]!);
 		expect(readdirSync(readable)).toEqual([]);
 	},
 );
@@ -294,13 +308,59 @@ test.skipIf(!windows)(
 	"what was found of a state folder is kept in the profile, privately, until chopin acted on it",
 	() => {
 		let state = join(base(), "state");
-		expect(stateVerdicts.recall(state)).toBe("none");
-		stateVerdicts.remember(state, "write");
-		expect(stateVerdicts.recall(state.toUpperCase())).toBe("write");
+		expect(stateVerdicts.recall(state)).toEqual({ reach: "none" });
+		let aside = stateVerdicts.aside(state);
+		expect(aside.startsWith(join(process.env.LOCALAPPDATA!, "chopin", "state-verdicts"))).toBe(
+			true,
+		);
+		expect(stateVerdicts.aside(state)).not.toBe(aside);
+		let verdict = { reach: "write" as const, old: "1:2:3", aside, fresh: "4:5:6" };
+		stateVerdicts.remember(state, verdict);
+		expect(stateVerdicts.recall(state.toUpperCase())).toEqual(verdict);
 		let folder = join(process.env.LOCALAPPDATA!, "chopin", "state-verdicts");
 		expect(access(folder)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
 		stateVerdicts.forget(state);
-		expect(stateVerdicts.recall(state)).toBe("none");
+		expect(stateVerdicts.recall(state)).toEqual({ reach: "none" });
+	},
+);
+
+test.skipIf(!windows)(
+	"a chopin that stopped between finding a state folder others could change and protecting it moves it aside its user's alone",
+	async () => {
+		let state = join("C:\\", `chopin-state-stopped-${process.pid}`);
+		made.push(state);
+		mkdirSync(join(state, "runs"), { recursive: true });
+		writeFileSync(machineFile(state), "{}");
+		expect(access(state)).toMatch(/Authenticated Users/);
+		let aside = stateVerdicts.aside(state);
+		made.push(aside);
+		stateVerdicts.remember(state, { reach: "write", old: folderId(state)!, aside });
+		let refused = (await secureState(state).catch(error => error)) as Error;
+		expect(refused.message).toContain(`it moved it to ${aside}`);
+		expect(readdirSync(aside).sort()).toEqual(["machine.json", "runs"]);
+		expect(access(aside)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone|\(I\)/);
+		expect(access(join(aside, "machine.json"))).not.toMatch(/Authenticated Users|BUILTIN\\Users/);
+		expect(readdirSync(state)).toEqual([]);
+		expect(stateVerdicts.recall(state)).toEqual({ reach: "none" });
+	},
+);
+
+test.skipIf(!windows || !administrator())(
+	"another account's folder at the state folder's path is never moved where chopin keeps its own",
+	async () => {
+		let state = join(base(), "state");
+		mkdirSync(state);
+		writeFileSync(join(state, "theirs"), "");
+		let aside = stateVerdicts.aside(state);
+		stateVerdicts.remember(state, { reach: "write", old: folderId(state)!, aside });
+		execFileSync(ICACLS, [state, "/setowner", "*S-1-5-32-545", "/q"]);
+		try {
+			await expect(secureState(state)).rejects.toThrow("belongs to another Windows user");
+			expect(readdirSync(state)).toEqual(["theirs"]);
+			expect(folderId(aside)).toBeUndefined();
+		} finally {
+			stateVerdicts.forget(state);
+		}
 	},
 );
 

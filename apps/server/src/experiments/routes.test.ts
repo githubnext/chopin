@@ -4396,6 +4396,26 @@ test("only a machine's owner rotates its login, and the old password stops worki
 	expect(await server.accepts(role, after.password)).toBe(true);
 });
 
+test("a machine whose token is replaced has its database password replaced too", async () => {
+	let { alice, pair, request, server, clock } = await storeSetup();
+	let laptop = await pair(alice.cookie);
+	let ask = (token: string) => request("/api/connector/machine-store", {}, undefined, token);
+	let before = await (await ask(laptop.machineToken)).json();
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		laptop.machineToken,
+	)).json();
+	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+	let after = await (await ask(token)).json();
+	let role = new URL(after.url).username;
+	expect(after.password).not.toBe(before.password);
+	expect(await server.accepts(role, before.password)).toBe(false);
+	expect(await server.accepts(role, after.password)).toBe(true);
+});
+
 test("revoking or unpairing a machine turns its login off before Chopin answers", async () => {
 	let { alice, pair, request, server } = await storeSetup();
 	let laptop = await pair(alice.cookie);
