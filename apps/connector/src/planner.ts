@@ -615,6 +615,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			await makeGuestFolder(own);
 		}
 		let worktree = guest ? place.guest! : await plannerSlot(options.directory, repository, id);
+		// Known from now on: a Planner withdrawn as it yields before its backend starts leaves no disk.
+		if (!guest) place.slot = worktree;
 		// A guest Planner runs on its people's AI accounts in Chopin, never on the owner's own.
 		let managed = guest || credential.ai === true;
 		// A writer reset this Planner in Chopin since its disk was made: it starts afresh here too.
@@ -675,7 +677,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			if (ran.kind === "ran") {
 				handled = true;
 				({ outcome, tokens, mcp, github, launched } = ran);
-				worktree = spare.slot;
+				worktree = place.slot = spare.slot;
 			} else {
 				output.say(
 					output.style.dim(
@@ -886,7 +888,6 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			}
 		}
 		let { how, stderr, reason } = outcome!;
-		if (!guest) place.slot = worktree;
 		booted();
 		await releaseDisk?.();
 		await github?.stop();
