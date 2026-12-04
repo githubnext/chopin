@@ -97,6 +97,7 @@ import {
 } from "./pool-attestation";
 import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
+import { madeAt, poolLabels, sizeLabel } from "./pool-labels";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
@@ -1273,7 +1274,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
 		return !liveRunner(key) && !plannerOnPersonal(item.documentId)
-			&& !!connection.about?.capabilities?.includes(`size:${poolCores[osOf(item.needs)]}`);
+			&& madeAt(connection.about?.capabilities, osOf(item.needs), poolCores[osOf(item.needs)]);
 	}
 	/**
 	 * A pool machine takes `item`: leased as the runner of its key first where it is a spare, in
@@ -3122,6 +3123,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? 404
 						: code === "pairing-key-rate-limited"
 						? 429
+						: code === "pool-labels-invalid"
+						? 422
 						: code === "unavailable"
 						? 503
 						: 409,
@@ -3225,6 +3228,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function pooled(key: string | undefined, label: string, capabilities?: string[]) {
 		if (!auth.config.operators?.size) fail("pool-disabled");
 		if (!key?.startsWith(POOL_KEY_PREFIX)) fail("pool-key-invalid");
+		// Before its key is spent, so a machine set up wrong can pair once it is set up right.
+		poolLabelsSaid(capabilities);
 		let keyId = await auth.storage.pool.spendPairingKey(
 			options.lease(),
 			sha256(key),
@@ -3265,6 +3270,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function attested(token: string, capabilities?: string[]) {
 		let config = auth.config.poolAttestation;
 		if (!config) fail("attestation-disabled");
+		// Before its VM pairs, which it does once ever.
+		poolLabelsSaid(capabilities);
 		let keys = tenantKeys ??= options.tenantKeys ?? remoteTenantKeys();
 		let vm;
 		try {
@@ -3416,6 +3423,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!sameResources(about.resources, machine.resourceReport)) {
 			await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
 		}
+		// A pool machine is placed by what its labels say it is: one that doesn't say is refused.
+		if (machine.owner.kind === "pool") poolLabelsSaid(about.capabilities);
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
 			await auth.storage.machines.reportCapabilities(
@@ -4945,35 +4954,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open) || plannerOnPersonal(item.documentId)) continue;
 			let os = osOf(item.needs);
-			let needs = [...needsOnPool(item.needs), `size:${poolCores[os]}`].toSorted();
+			let needs = [...needsOnPool(item.needs), sizeLabel(poolCores[os])].toSorted();
 			found.set(item.documentId, { item, os, needs });
 		}
 		return [...found.values()];
 	}
-	/** Pool machines whose connector reported no OS or no size, already logged as a deploy error. */
+	/** Pool machines whose labels don't say what they are, already logged as a deploy error. */
 	let osless = new Set<string>();
 	/**
-	 * The OS a pool machine runs, as its connector reports it (`os:linux` or `os:windows`, beside the
-	 * `size:` it was made at); `none` for one that reports no OS or no size, which the deploy should
-	 * never pair, logged once as its error.
+	 * The OS a pool machine runs, as its labels say (`poolLabels`). `none` only for one stored before
+	 * its pairing and connections were refused without them, logged once as its deploy's error: the
+	 * pool's demand shows such a machine apart, and places nothing on it.
 	 */
 	function poolOs(machine: StoredMachine): "linux" | "windows" | "none" {
-		let capabilities = machine.capabilities ?? [];
-		let sized = capabilities.some(value => value.startsWith("size:"));
-		let os = !sized
-			? "none" as const
-			: capabilities.includes("os:windows")
-			? "windows" as const
-			: capabilities.includes("os:linux")
-			? "linux" as const
-			: "none" as const;
-		if (os === "none" && machine.capabilities && !osless.has(machine.id)) {
+		let found = poolLabels(machine.capabilities);
+		if (found.ok) return found.labels.os;
+		if (!osless.has(machine.id)) {
 			osless.add(machine.id);
-			console.error(
-				`pool machine ${machine.id} reports no os: or no size: capability; the deploy must set both`,
-			);
+			console.error(`chopin: pool machine ${machine.id}'s labels are wrong: ${found.problem}`);
 		}
-		return os;
+		return "none";
+	}
+	/**
+	 * Refuses a pool machine whose labels don't say what it is (`poolLabels`), as its pairing or a
+	 * connection of it asks, with what is missing or wrong: stored, it could only wait unplaced.
+	 */
+	function poolLabelsSaid(capabilities: readonly string[] | undefined) {
+		let found = poolLabels(capabilities);
+		if (!found.ok) fail("pool-labels-invalid", found.problem);
 	}
 	/**
 	 * The pool now, per OS: its runners (leased, not yet spent), its spares (connected, taking work,
@@ -5020,7 +5028,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// nothing.
 			&& [connections.newest(machine.id)].some(value =>
 				!!value && !value.about?.draining
-				&& !!value.about?.capabilities?.includes(`size:${poolCores[os]}`)
+				&& madeAt(value.about?.capabilities, os, poolCores[os])
 			);
 	}
 	/** Whether a person is one of CHOPIN_OPERATORS, as the users who signed in here hold them. */
@@ -5093,7 +5101,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// Its runner decides; the mark's end is stored before it is taken as so.
 			return await runnerEvent(params.id, {
 				type: "undrain-requested",
-				currentSize: os !== "none" && !!machine.capabilities?.includes(`size:${poolCores[os]}`),
+				currentSize: os !== "none" && madeAt(machine.capabilities, os, poolCores[os]),
 			}) !== false;
 		});
 		if (!found) fail("not-found");
@@ -5574,7 +5582,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					: !connections.machine(machine.id).length && !machine.lease && !machine.drainingAt
 						&& unspent(machine)
 						&& machine.lastSeenAt.getTime() <= machine.createdAt.getTime()
-						&& !!machine.capabilities?.includes(`size:${poolCores[os]}`)
+						&& madeAt(machine.capabilities, os, poolCores[os])
 						&& !!item && !lacking(machine.capabilities, needsOnPool(item.needs)).length
 			)
 		).length;
