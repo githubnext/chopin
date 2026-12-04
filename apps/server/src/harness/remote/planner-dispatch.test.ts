@@ -2727,6 +2727,35 @@ describe("the pool", () => {
 		}
 	});
 
+	it("tells a document's people when someone's own machine running its Planner stopped before its last turn's files were saved", async () => {
+		for (let saved of [false, true]) {
+			let { machine, visit, channel, url, server, notices } = await dispatchServer();
+			let laptop = await machine("member", "U_member", "laptop");
+			let desk = await machine("member", "U_member", "desk");
+			await visit();
+			expect(await laptop.poll([])).toEqual({
+				kind: "planners",
+				planners: [{ id: channel.id, url }],
+			});
+			let link = await ranOneTurn(server, laptop, channel.id, saved);
+			// The machine stops abruptly: its backend's link drops, then its connection.
+			link.socket.close();
+			await link.closed;
+			await laptop.disconnect();
+			expect(await desk.poll([], 300), String(saved)).toMatchObject({
+				planners: [{ id: channel.id, url }],
+			});
+			expect(notices, String(saved)).toEqual(
+				saved
+					? []
+					: [[
+						channel.id,
+						"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
+					]],
+			);
+		}
+	});
+
 	it("runs one Planner of a person's at a time on the pool where the server caps them", async () => {
 		let { first, second, visit, channel, storage, url, runtime } = await pooled({ planners: 1 });
 		let notes = await storage.channels.create({

@@ -1271,10 +1271,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A Planner the line admitted to a machine that can no longer run it (it drains and the Planner
-	 * is idle, it lacks what the document now needs, or no longer takes it for whom it was placed)
-	 * leaves it: its copy there ends (`settlePool`) before it waits in line again, for another.
+	 * is idle, it lacks what the document now needs, it is gone, or no longer takes it for whom it
+	 * was placed) leaves it: its copy there ends (`settlePool`) before it waits in line again, for
+	 * another. Where the machine is gone, what its client said wasn't saved is gone with it, and the
+	 * document's people are told, as for a pool machine lost (`poolItemLost`).
 	 */
 	function movePoolPlanner(item: PoolItem, machineId: string) {
+		if (
+			!connections.machine(machineId).length && options.attachments?.()?.unsaved(item.documentId)
+		) options.plannerNotice?.(item.documentId, PLANNER_LOST_UNSAVED);
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		yielding.delete(item.id);
@@ -5009,8 +5014,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// when the lists agree: a connector whose backend left by itself already leaves it out.
 					let reasons = stopReasons.get(connection.machineId);
 					let yielding = yieldedOn.get(connection.machineId);
-					// One placed here again since it yielded runs here as any other: nothing to tell.
-					for (let id of listed) yielding?.delete(id);
+					// One placed here again since it stopped or yielded runs here as any other: nothing to
+					// tell, then or should it stop later for no reason of its own.
+					for (let id of listed) {
+						yielding?.delete(id);
+						reasons?.delete(id);
+					}
 					let untoldStop = [...reasons?.keys() ?? []].some(id => !listed.has(id));
 					let untoldYield = [...yielding ?? []].some(id => !listed.has(id));
 					if (

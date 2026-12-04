@@ -339,6 +339,7 @@ describe("Agent connection messages", () => {
 			accountIds: AGENT_FEATURES.accountIds,
 			turnHandover: AGENT_FEATURES.turnHandover,
 			turnLaunches: AGENT_FEATURES.turnLaunches,
+			portableIdle: AGENT_FEATURES.portableIdle,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
 			restartResumeRetryMs: RESTART_RESUME_RETRY_MS,
 		});
