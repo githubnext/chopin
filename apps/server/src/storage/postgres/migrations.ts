@@ -241,8 +241,8 @@ const MIGRATIONS = [{
 	id: "073_github_refusals",
 	path: join(import.meta.dir, "migrations/073_github_refusals.sql"),
 }, {
-	id: "070_one_pool",
-	path: join(import.meta.dir, "migrations/070_one_pool.sql"),
+	id: "071_one_pool",
+	path: join(import.meta.dir, "migrations/071_one_pool.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
