@@ -2321,7 +2321,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let may = machineMayOf(stored, documentId, requester);
 		if (may && stored?.owner.kind === "pool" && documentId !== undefined) {
 			await readPoolRunners();
-			may = holds(runnerOf(stored.id), runnerKey(documentId, requester ?? ""));
+			// Where the launch's requester isn't known, as for a login a sweep finds, the runner's own
+			// stands for it, as in `machineMayOf`.
+			let runner = runnerOf(stored.id);
+			may = holds(runner, runnerKey(documentId, requester ?? runner.lease?.userId ?? ""));
 		}
 		if (!may && stored?.owner.kind === "pool") {
 			console.info(
