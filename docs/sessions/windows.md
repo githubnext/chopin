@@ -222,6 +222,8 @@ A server-owned Windows pool machine (`chopin connect --pool`) runs every launch 
 - **Account and auto-logon warnings:** On a pool machine, `chopin` warns if it runs as a non-local account (such as a domain or Microsoft account) or if Windows auto-logon is unset or signs in a different user at boot. It still keeps running because it already has an interactive sign-in, warning that a reboot would stop it.
 - **Plaintext auto-logon password warning:** `chopin` also warns if Winlogon's registry key holds a plaintext `DefaultPassword` value (readable by every local account, including agent accounts; see [What the machine needs](#what-the-machine-needs)). It checks only whether that value exists, never reading its content.
 
+A pool machine's image is prepared as on Linux (see [Preparing a pool machine's image](linux.md#preparing-a-pool-machines-image)): `chopin connect --pool --prepare` runs as the pool user, in its sign-in, after `chopin windows setup --for`. It installs MXC under `<base>\mxc`, builds every agent's tools directory and saves the settings, recording the MXC release and the tools by key. At boot, a prepared machine installs and builds nothing. It starts nothing when its `wxc-exec.exe` is missing or isn't the pinned one, or when a tools directory it needs isn't there, and says to make the image again.
+
 ### Spare Planners and bursts
 
 Windows uses the same `planner-spare.ts` and `launch-gate.ts` logic as Linux over `Sandbox.spawn`. It keeps up to 4 spares total (within 10% of the memory limit) for registered checkouts and repositories served in the last 7 days. Ready spares stop when another launch waits for room. Push access rechecks every 10 minutes, and bursts scale up to 4 spares per repository with shared `git fetch`.

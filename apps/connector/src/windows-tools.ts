@@ -26,6 +26,7 @@ import {
 } from "./images";
 import { processStart, type StartProbe } from "./workspace";
 import { background } from "./background";
+import { notPrepared } from "./mxc-tools";
 
 /** The Node.js every Windows tools directory runs its agent on: the Linux images' version, for Windows. */
 export const NODE_WINDOWS_RELEASE = {
@@ -475,6 +476,11 @@ export type WindowsToolsOptions = {
 	unpack?: Unpacker;
 	/** Ends the sessions chopins that are gone left running, before what their builds left is cleared. */
 	sweep?: () => Promise<void>;
+	/**
+	 * A pool machine prepared for its image (`--prepare`): it builds no directory, and refuses to
+	 * start when one isn't there.
+	 */
+	prepared?: boolean;
 };
 
 /** Unpacks an archive into a folder. */
@@ -811,6 +817,7 @@ async function ensureTools(
 			await writeRecord(root, key, { ...found, programs: [...found.programs, ...unchecked] });
 			return tools;
 		}
+		if (options.prepared) throw new Error(notPrepared(name));
 		options.building?.(recipes);
 		// What a build that didn't finish left: never a directory's record, so never in use. Its
 		// session may have outlived its chopin and still hold it, so such sessions end first.

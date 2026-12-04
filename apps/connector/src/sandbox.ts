@@ -161,7 +161,8 @@ export type Sandbox = {
 	allow?(entry: string): void;
 	/**
 	 * What an MXC sandbox staged on this machine: the MXC release and the SHA-256 of its program, and
-	 * the tools its launches run their programs from, by key (see `mxcTools`), for `--prepare` to record.
+	 * the tools its launches run their programs from, by key (see `mxcTools`, and `windowsToolsStore`
+	 * on Windows), for `--prepare` to record.
 	 */
 	staged?: { mxc: { version: string; sha256: string }; tools: string[] };
 	close(): Promise<void>;

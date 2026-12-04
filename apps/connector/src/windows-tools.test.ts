@@ -410,9 +410,12 @@ async function store(options: {
 	secure?: (root: string) => Promise<void>;
 	/** What an unfinished build left in the root before this store opens. */
 	left?: (root: string) => Promise<void>;
+	/** Another store's root, which this one opens as it is. */
+	root?: string;
+	prepared?: boolean;
 }) {
 	let base = await fresh("base");
-	let root = join(await fresh("chopin"), "tools");
+	let root = options.root ?? join(await fresh("chopin"), "tools");
 	let builds: ToolsBuild[] = [];
 	let downloads: string[] = [];
 	let events: string[] = [];
@@ -453,6 +456,7 @@ async function store(options: {
 		}),
 		access,
 		sweep: async () => void events.push("sweep"),
+		...options.prepared ? { prepared: true } : {},
 		systemRoot: join(root, "no-windows"),
 		// Stands in for tar: Node's archive holds one folder, Git for Windows' its tree.
 		unpack: async (archive, into) => {
@@ -602,6 +606,21 @@ describe("windowsToolsStore", () => {
 		let [one, two] = await Promise.all([tools.tools("my-agent"), tools.tools("my-agent")]);
 		expect(one).toEqual(two);
 		expect(builds).toHaveLength(1);
+	});
+
+	test("a pool machine prepared for its image builds nothing: it uses the directory staged, and refuses to start without one", async () => {
+		let staged = await store({ write: installs });
+		await staged.tools.ready();
+		let booted = await store({ root: staged.root, prepared: true });
+		expect(await booted.tools.tools("my-agent")).toEqual(await staged.tools.tools("my-agent"));
+		expect([booted.builds, booted.downloads]).toEqual([[], []]);
+		let bare = await store({ write: installs, prepared: true });
+		await expect(bare.tools.ready()).rejects.toThrow(
+			"This pool machine was prepared for its image, which installs nothing as it starts, and has no my-agent's tools. Make the image again with chopin connect --pool --prepare.",
+		);
+		expect([bare.builds, bare.downloads]).toEqual([[], []]);
+		expect(await readdir(join(bare.root, "stage"))).toEqual([]);
+		expect(await readdir(join(bare.root, "ready"))).toEqual([]);
 	});
 
 	test("downloads each pinned archive once, and checks it", async () => {

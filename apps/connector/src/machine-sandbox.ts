@@ -26,7 +26,14 @@ import {
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
 import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
-import { ensureMxc, installedMxc, MXC_RELEASE, probeMxc, systemLxcExec } from "./windows-mxc";
+import {
+	ensureMxc,
+	installedMxc,
+	installedWxcExec,
+	MXC_RELEASE,
+	probeMxc,
+	systemLxcExec,
+} from "./windows-mxc";
 import { createMxcSandbox, mxcLinuxSupport } from "./mxc-sandbox";
 import { mxcTools, notPrepared } from "./mxc-tools";
 import { createWindowsSandbox } from "./windows-sandbox";
@@ -411,14 +418,18 @@ async function openWindowsSandbox(
 	if (signIn && options.poolMachine) {
 		for (let line of poolSignInWords(signIn)) output.error(line);
 	}
-	let wxcExec = await ensureMxc(options.directory, arch, download, unpack, {
-		installing: () =>
-			output.say(
-				output.style.dim(
-					`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a Windows session of its own (about 40 MB, once).`,
+	// A prepared image's MXC is the one `--prepare` installed, the pinned one, or nothing starts.
+	let wxcExec = options.prepared
+		? installedWxcExec(options.directory, arch)
+		: await ensureMxc(options.directory, arch, download, unpack, {
+			installing: () =>
+				output.say(
+					output.style.dim(
+						`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a Windows session of its own (about 40 MB, once).`,
+					),
 				),
-			),
-	});
+		});
+	if (!wxcExec) throw new Error(notPrepared(`MXC ${MXC_RELEASE.version}`));
 	let probe = await probeMxc(wxcExec);
 	if (!probe.isolationSessions) {
 		throw unsupported(
@@ -452,6 +463,8 @@ async function openWindowsSandbox(
 		recipes,
 		pool,
 		wxcExec,
+		mxc: { version: MXC_RELEASE.version, sha256: MXC_RELEASE.wxcExec[arch] },
+		...options.prepared ? { prepared: true } : {},
 		download,
 		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes, "win32")}`)),
 		waiting: recipes =>

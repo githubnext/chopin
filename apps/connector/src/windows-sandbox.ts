@@ -285,6 +285,13 @@ export type WindowsSandboxOptions = {
 	pool: ResourcePool;
 	/** The pinned `wxc-exec.exe`. */
 	wxcExec: string;
+	/** Its MXC release and SHA-256, which `staged` names for `--prepare` to record. */
+	mxc?: { version: string; sha256: string };
+	/**
+	 * A pool machine prepared for its image (`--prepare`): it builds no tools directory, and refuses
+	 * to open without each one it needs.
+	 */
+	prepared?: boolean;
 	download: Downloader;
 	refused?: (host: string, port: number, why: string) => void;
 	building?: (recipes: ImageRecipe[]) => void;
@@ -836,6 +843,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			sweep: () => sweep(),
 			...options.building ? { building: options.building } : {},
 			...options.waiting ? { waiting: options.waiting } : {},
+			...options.prepared ? { prepared: true } : {},
 		});
 		await tools.ready();
 	} catch (error) {
@@ -947,6 +955,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	};
 	return {
 		report: { engine: "windows" },
+		...options.mxc ? { staged: { mxc: options.mxc, tools: tools.keys() } } : {},
 		spawn(launch) {
 			let program = guestProgram(launch.command[programAt(launch.command)] ?? "", "win32");
 			if (!tools.has(program)) {
