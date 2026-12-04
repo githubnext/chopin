@@ -753,29 +753,44 @@ describe("one cgroup for the pool, on Linux", () => {
 
 describe("the session helper's jobs for the pool, on Windows", () => {
 	test("the helper is told the limits, and again while chopin runs, and says what the launches use", async () => {
-		let told: Array<{ appId: string; memoryMib: number; cpus?: number }> = [];
-		let used = 0;
-		let cap = windowsCap("chopin-0a1b2c3d", {
-			helper: {
-				async pool(request) {
-					told.push(request);
-					return { memoryUsed: used, launches: 1 };
+		jest.useFakeTimers();
+		try {
+			let eight = { appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 };
+			let sixteen = { appId: "chopin-0a1b2c3d", memoryMib: 16_384 };
+			let told: Array<{ appId: string; memoryMib: number; cpus?: number }> = [];
+			let used = 0;
+			let cap = windowsCap("chopin-0a1b2c3d", {
+				helper: {
+					async pool(request) {
+						told.push(request);
+						return { memoryUsed: used, launches: 1 };
+					},
 				},
-			},
-			everyMs: 20,
-		});
-		expect(cap.used()).toBeUndefined();
-		cap.set(8 * GIB, 4);
-		await Bun.sleep(0);
-		expect(told).toEqual([{ appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 }]);
-		expect(cap.used()).toBe(0);
-		// Every processor is no CPU limit; and a helper that started again is told again.
-		used = 3 * GIB;
-		cap.set(16 * GIB);
-		await Bun.sleep(50);
-		expect(told.at(-1)).toEqual({ appId: "chopin-0a1b2c3d", memoryMib: 16_384 });
-		expect(told.length).toBeGreaterThan(2);
-		expect(cap.used()).toBe(3 * GIB);
+				everyMs: 20,
+			});
+			expect(cap.used()).toBeUndefined();
+			cap.set(8 * GIB, 4);
+			await pass(1);
+			expect(told).toEqual([eight]);
+			expect(cap.used()).toBe(0);
+			// Every processor is no CPU limit; and a helper that started again is told again.
+			used = 3 * GIB;
+			cap.set(16 * GIB);
+			await pass(1);
+			expect(told).toEqual([eight, sixteen]);
+			expect(cap.used()).toBe(3 * GIB);
+			await pass(17);
+			expect(told).toEqual([eight, sixteen]);
+			await pass(1);
+			expect(told).toEqual([eight, sixteen, sixteen]);
+			await pass(20);
+			expect(told).toEqual([eight, sixteen, sixteen, sixteen]);
+			cap.close?.();
+			await pass(40);
+			expect(told).toHaveLength(4);
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 
 	test("limits set while the helper is still being told the last ones reach it after them, the newest last", async () => {
