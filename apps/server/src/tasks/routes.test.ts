@@ -22,6 +22,7 @@ import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage, POOL_RUNNER_RELEASE_MS } from "../experiments/routes";
 import { POOL_RUNNER_RECOVERY_MS } from "../experiments/runner-machine";
 import { MACHINE_LOST, NO_CAPABLE } from "./build-reasons";
+import { RUN_REASONS } from "@chopin/protocol/reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
 import type { RepositoryStores } from "../machine-store/repositories";
 import type { GitHubApp } from "../github/app";
@@ -3650,7 +3651,12 @@ async function poolMachine(
 			...headers,
 		},
 	)).json();
-	return { id: machine.id, token: opened.token as string, connectionId: opened.connection.id };
+	return {
+		id: machine.id,
+		token: opened.token as string,
+		connectionId: opened.connection.id,
+		machineToken: token,
+	};
 }
 
 /** Wait for the document's latest build to be as `done` says, as Chopin settles it meanwhile. */
@@ -3663,6 +3669,57 @@ async function settled(
 	}
 	return context.plan.builds.at(-1)!;
 }
+
+test("an investigation given to a boot's one-shot connection before it ever asked for work waits for the VM's next connection, which takes it", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let fresh = await poolMachine(context, "pool-1");
+		// Run while the one-shot connection is there, it is given to it before it ever polls.
+		let id = await investigate(context);
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "queued",
+			connectionId: fresh.connectionId,
+		});
+		await tool(context, fresh.token, "disconnect_workspace");
+		// Waited for: the sweep leaves it, never "Workspace connection expired".
+		await context.experiments.sweep();
+		expect(await context.experiments.service.store.get(id)).toMatchObject({ state: "queued" });
+		// The service's connection takes it, on the VM never spent.
+		let service = await reconnect(context, fresh.machineToken);
+		expect(await tool(context, service.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+		expect((await (await context.call("/api/pool/demand")).json()).machines[0])
+			.toMatchObject({ leased: true, spent: false });
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a running investigation whose connection ends without a word ends as its machine lost, at once", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let first = await poolMachine(context, "pool-1");
+		let id = await investigate(context);
+		expect(await tool(context, first.token, "wait_for_work")).toMatchObject({ id });
+		await tool(context, first.token, "claim_experiment", { id });
+		// Its connection expires, as the sweep ends one whose connector stopped asking: it began
+		// there, so its machine is lost now.
+		context.experiments.connections.revoke(first.connectionId);
+		for (
+			let tries = 0;
+			tries < 100 && (await context.experiments.service.store.get(id))?.state === "running";
+			tries++
+		) await Bun.sleep(10);
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "interrupted",
+			progress: RUN_REASONS["machine-lost-investigation"](),
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
 
 test("an investigation waiting in the pool's line outlasts the sweep, and runs once a machine has room", async () => {
 	let context = await setup({ github: { commits: new Set() }, app: readerApp });
@@ -3733,10 +3790,8 @@ test("a pool machine whose connector disconnects hands back what it hadn't start
 		let built = await (await context.call(context.path, review)).json();
 		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
 		await tool(context, second.token, "claim_implementation_build", { id: built.id });
+		// Claimed, it began there: its machine leaving is lost at once.
 		await tool(context, second.token, "disconnect_workspace");
-		// Claimed but not yet running, it is waited for too: past the recovery time, lost.
-		expect(context.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "starting" });
-		await stayedAway(context);
 		expect(await settled(context, build => build.state === "failed")).toMatchObject({
 			id: built.id,
 			error: MACHINE_LOST,
@@ -4123,9 +4178,8 @@ test("a pool machine that is lost hands back the build it hadn't claimed, and en
 		let second = await poolMachine(context, "pool-2");
 		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
 		await tool(context, second.token, "claim_implementation_build", { id: built.id });
-		// Lost once it claimed it: waited for too, then it ends saying so, never silently.
+		// Lost once it claimed it, which began there: it ends saying so at once, never silently.
 		context.experiments.connections.revoke(second.connectionId);
-		await stayedAway(context);
 		let ended = await settled(context, build => build.state === "failed");
 		expect(ended).toMatchObject({ id: built.id, state: "failed", error: MACHINE_LOST });
 	} finally {

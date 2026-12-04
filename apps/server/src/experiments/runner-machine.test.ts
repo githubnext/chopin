@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
 	adoptable,
-	awaitable,
 	closingAt,
 	live,
+	nothingStarted,
 	plannerUnsaved,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
@@ -61,12 +61,12 @@ function turned(): Array<[number, RunnerEvent]> {
 describe("a pool runner", () => {
 	test("may be waited for while nothing of its document has started there, and its start deadline doesn't run while its machine is away", () => {
 		let leased = run([[0, { ...LEASE, kind: "planner" }]]).state;
-		expect(awaitable(leased)).toBe(true);
-		expect(awaitable(run([[1, { type: "planner-attached", saved: true }]], leased).state))
+		expect(nothingStarted(leased)).toBe(true);
+		expect(nothingStarted(run([[1, { type: "planner-attached", saved: true }]], leased).state))
 			.toBe(false);
 		let build = run([[0, { ...LEASE, kind: "run" }], [1, { type: "run-started" }]]).state;
-		expect(awaitable(build)).toBe(false);
-		expect(awaitable(restore({
+		expect(nothingStarted(build)).toBe(false);
+		expect(nothingStarted(restore({
 			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
 			spent: false,
 			draining: false,
@@ -359,6 +359,7 @@ describe("a pool runner", () => {
 			portable: true,
 			runs: 0,
 			runStarted: false,
+			claimed: false,
 			queued: false,
 			revoked: false,
 			drained: false,
@@ -642,6 +643,7 @@ describe("a pool runner", () => {
 			portable: false,
 			runs: 0,
 			runStarted: false,
+			claimed: false,
 			queued: false,
 			revoked: false,
 			drained: false,

@@ -73,6 +73,11 @@ export type RunnerState = {
 	/** A launch of its document has started here. */
 	started: boolean;
 	quietSince?: number;
+	/**
+	 * A launch of its document began here (`RunnerFacts.claimed`): it is never waited for once its
+	 * machine's connection ends (`nothingStarted`).
+	 */
+	claimed?: true;
 	/** When its Planner last attached here, which the server's log of its close says. */
 	attachedAt?: number;
 	/**
@@ -194,6 +199,11 @@ export type RunnerFacts = {
 	runs: number;
 	/** One of them has started there. */
 	runStarted: boolean;
+	/**
+	 * A launch of its document began here, whatever it has come to since: a build or investigation
+	 * claimed there, or a Planner whose link was held here.
+	 */
+	claimed: boolean;
 	/** Work of its document waits in line. */
 	queued: boolean;
 	/** An operator revoked its machine. */
@@ -413,13 +423,15 @@ export function launched(state: RunnerState): boolean {
 }
 
 /**
- * Whether a VM whose machine's last connection ended may be waited for: an open runner this process
- * leased (not one read back after a restart, which ran before it) where no launch of its document
- * has started yet, so nothing there can have changed. It is away until its machine connects again,
- * or gone past the recovery time.
+ * Whether nothing of its document has begun on a VM, so one whose machine's last connection ended
+ * may be waited for: an open runner this process leased (not one read back after a restart, which
+ * ran before it), where no Planner attached, nor was held, and no build or investigation was
+ * claimed, as it last observed (`claimed`). Its machine is away until it connects again, or gone
+ * past the recovery time. The one test of it the routes make, on every way a connection ends.
  */
-export function awaitable(state: RunnerState): boolean {
-	return state.vm === "open" && !state.started && !state.gone && state.loadedAt === undefined;
+export function nothingStarted(state: RunnerState): boolean {
+	return state.vm === "open" && !state.started && !state.claimed && !state.gone
+		&& state.loadedAt === undefined;
 }
 
 /**
@@ -551,6 +563,7 @@ function observe(
 	if (state.runs > 0 && !state.started && facts.runStarted) hear({ type: "run-started" });
 	hear({ type: "queue", queued: facts.queued });
 	// Only once it knows what of its document is there: whether it closes, or is gone.
+	if (facts.claimed && state.vm === "open" && !state.claimed) state = { ...state, claimed: true };
 	if (!state.gone && facts.revoked) hear({ type: "gone", why: "revoked" });
 	if (facts.drained) hear({ type: "drained" });
 	if (!facts.covered) hear({ type: "os-changed", covered: false });
