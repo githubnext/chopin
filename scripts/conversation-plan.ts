@@ -124,7 +124,11 @@ async function main(): Promise<void> {
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 
-	async function command(args: string[], label: string, timeout = 15_000, optional = false) {
+	// Docker answers when it can. Right after a large image is built, a busy daemon took more than
+	// any fixed bound to create a container, and a create killed at the bound leaves a container the
+	// run cannot tell exists. So a run's commands are held only to the run's deadline; cleaning up,
+	// once that may have passed, each command has a bound of its own.
+	async function command(args: string[], label: string, timeout?: number, optional = false) {
 		if (!cleaning && (interrupted || Date.now() >= deadline)) {
 			throw new Error("Run interrupted or deadline exceeded");
 		}
@@ -139,10 +143,15 @@ async function main(): Promise<void> {
 		creating = args[0] === "docker" && args[1] === "create"
 			? args[args.indexOf("--name") + 1]
 			: undefined;
-		let timer = setTimeout(() => {
-			if (creating) uncertainCreations.add(creating);
-			child.kill("SIGKILL");
-		}, cleaning ? timeout : Math.max(1, Math.min(timeout, deadline - Date.now())));
+		let timer = setTimeout(
+			() => {
+				if (creating) uncertainCreations.add(creating);
+				child.kill("SIGKILL");
+			},
+			cleaning
+				? timeout ?? 15_000
+				: Math.max(1, Math.min(timeout ?? LIMIT_MS, deadline - Date.now())),
+		);
 		try {
 			let [code, stdout, stderr] = await Promise.all([
 				child.exited,

@@ -1740,22 +1740,23 @@ test.skipIf(process.platform === "win32")(
 			expect(Date.now() - asked).toBeGreaterThanOrEqual(900);
 			await exited(2);
 
-			// Asked for again because a person asked: it starts at once, without the 2 s backoff.
-			asked = Date.now();
+			// Asked for again because a person asked: it starts at once, without the 2 s backoff. That
+			// it skipped the wait is what it says as it starts, not how long a busy machine took to
+			// launch it.
+			let hurried = () =>
+				said.split("Starting the Planner for D_1 again now, as someone asked.").length - 1;
 			planners.assign(D_1, undefined, ["D_1"]);
 			await until(async () => await launches() === 3, 5_000);
-			expect(Date.now() - asked).toBeLessThan(900);
+			expect(hurried()).toBe(1);
 			await exited(3);
 
 			// Already waiting out its 4 s backoff when a person asks: the wait is cut short.
 			planners.assign(D_1);
 			await Bun.sleep(300);
 			expect(await launches()).toBe(3);
-			asked = Date.now();
 			planners.assign(D_1, undefined, ["D_1"]);
 			await until(async () => await launches() === 4, 5_000);
-			expect(Date.now() - asked).toBeLessThan(900);
-			expect(said).toContain("Starting the Planner for D_1 again now, as someone asked.");
+			expect(hurried()).toBe(2);
 		} finally {
 			Math.random = random;
 			abort.abort();
