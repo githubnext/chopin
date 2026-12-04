@@ -630,4 +630,30 @@ describe("a pool runner", () => {
 		expect(step(restored, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS).state.closeWhy)
 			.toBeUndefined();
 	});
+
+	test("closes a runner at once when its dispatched Planner's backend fails to start, as its deadline would, and nothing else", () => {
+		let leased = run([[0, { ...LEASE, kind: "planner" }]]).state;
+		let failed = step(leased, { type: "start-failed" }, 1);
+		expect(failed.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline" });
+		expect(failed.effects).toContainEqual({
+			type: "notice",
+			notice: "start-deadline",
+			document: "d",
+		});
+		// One that attached, or one read back after a restart, isn't closed by a failure said of it.
+		let attached = step(leased, { type: "planner-attached", saved: true }, 1).state;
+		expect(step(attached, { type: "start-failed" }, 2)).toMatchObject({
+			state: { vm: "open" },
+			effects: [],
+		});
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 0);
+		expect(step(restored, { type: "start-failed" }, 1).state.closeWhy).toBeUndefined();
+		// A runner already closing hears it once.
+		expect(step(failed.state, { type: "start-failed" }, 2).effects).toEqual([]);
+	});
 });

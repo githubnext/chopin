@@ -143,6 +143,11 @@ export type RunnerEvent =
 	 */
 	| { type: "planner-reported" }
 	/**
+	 * Its connector says the backend of the Planner dispatched here exited before it attached: a
+	 * start that has failed, which closes the runner at once, as its start deadline would.
+	 */
+	| { type: "start-failed" }
+	/**
 	 * What the routes see of it and its document's work now, read just before: whatever of it has
 	 * changed since it last heard is told it, in order, so nothing is decided on stale facts.
 	 */
@@ -566,6 +571,14 @@ export function step(
 		) stop(false);
 		spend();
 	};
+	/** Whether the Planner dispatched here (not one read back after a restart) is still starting. */
+	let startingHere = () =>
+		state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined;
+	/** It didn't start here: the runner closes, so its copy ends and its document takes a fresh VM. */
+	let startMissed = () => {
+		close("start-deadline");
+		effects.push({ type: "notice", notice: "start-deadline" });
+	};
 	/** Its life is up by the clock: an open runner closes. */
 	let lifeUp = () => {
 		if (state.vm !== "open" || !state.lease || now - state.lease.at < POOL_RUNNER_MAX_LIFE_MS) {
@@ -711,12 +724,8 @@ export function step(
 			if (lifeUp()) break;
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
 			// copy ends and its document takes a fresh VM, saying so.
-			if (
-				state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined
-				&& now - state.startingSince >= POOL_RUNNER_START_DEADLINE_MS
-			) {
-				close("start-deadline");
-				effects.push({ type: "notice", notice: "start-deadline" });
+			if (startingHere() && now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS) {
+				startMissed();
 				break;
 			}
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
@@ -833,6 +842,9 @@ export function step(
 			break;
 		case "observed":
 			return observe(state, event.facts, now);
+		case "start-failed":
+			if (startingHere()) startMissed();
+			break;
 		case "planner-reported": {
 			let lease = runnerLease(state);
 			if (lease && adoptable(state)) effects.push({ type: "adopt-reported", lease });

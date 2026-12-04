@@ -23,6 +23,16 @@ export type PoolGroup = {
 	sizes: { linux: number; windows: number };
 	operator?: true;
 	counts: PoolCount[];
+	/**
+	 * Whether the pool starts sessions now (`closed`), or waits after they kept failing to start on
+	 * its machines (`open`) until it tries one again (`half-open`, from `retryAt`).
+	 */
+	startBreaker?: {
+		state: "closed" | "open" | "half-open";
+		openedAt?: string;
+		retryAt?: string;
+		probing?: true;
+	};
 };
 
 /** The server's pool, as `GET /api/connector/machines` gives it; none where the server runs none. */
