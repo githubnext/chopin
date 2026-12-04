@@ -24,7 +24,7 @@ test("timeline collision lanes measure subtitles at their rendered role", () => 
 test("Gantt section headings reserve their full catalog width before the time axis", () => {
 	let section = "Background indexing worker group";
 	let result = renderGantt({ tasks: [{ label: "Job", section, start: 0, days: 1 }] });
-	let axis = Number(/class="ax-grid"[^>]*x1="([\d.-]+)"/.exec(result.body)![1]);
+	let axis = Number(/class="ax-grid"[^>]*x1="([\d.-]+)"/.exec(result.body!)![1]);
 	expect(axis).toBeGreaterThan(textWidth(section, DIAGRAM_TYPE.tag));
 });
 
@@ -35,10 +35,10 @@ test("journey subtitles wrap within their stage and reserve room above the curve
 		steps: ["Step"],
 	}];
 	let result = renderJourney({ stages });
-	let subtitles = [...result.body.matchAll(/class="n-sub"[^>]*y="([\d.-]+)"/g)];
+	let subtitles = [...result.body!.matchAll(/class="n-sub"[^>]*y="([\d.-]+)"/g)];
 	expect(subtitles.length).toBeGreaterThan(2);
 	let lastBaseline = Number(subtitles.at(-1)![1]);
-	let dot = Number(/class="jr-dot"[^>]*cy="([\d.-]+)"/.exec(result.body)![1]);
+	let dot = Number(/class="jr-dot"[^>]*cy="([\d.-]+)"/.exec(result.body!)![1]);
 	expect(dot - 75).toBeGreaterThanOrEqual(lastBaseline + DIAGRAM_TYPE.sub.lineHeight);
 });
 
