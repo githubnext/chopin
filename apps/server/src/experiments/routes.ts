@@ -1311,6 +1311,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 	}
 	/**
+	 * GitHub, asked fresh, just said a machine's owner can't push to a repository: what was held of
+	 * that goes, so the line places no one else's work of it there and a Planner of someone else's
+	 * leaves at the machine's next poll, which is woken (G7).
+	 */
+	function ownerLostPush(machineId: string, repositoryId: string) {
+		reach.set(reachKey(machineId, repositoryId), {
+			ok: false,
+			until: auth.clock().getTime() + SHARED_RETRY_MS,
+		});
+		connections.wakeMachine(machineId);
+	}
+	/** As `ownerLostPush`, for a repository GitHub named by owner and name. */
+	function ownerLostPushTo(machineId: string, owner: string, name: string) {
+		let prefix = `${machineId}\n`;
+		for (let [key, known] of reach) {
+			let repository = known.repository;
+			if (
+				key.startsWith(prefix) && repository
+				&& repository.owner.toLowerCase() === owner.toLowerCase()
+				&& repository.name.toLowerCase() === name.toLowerCase()
+			) ownerLostPush(machineId, repository.id);
+		}
+	}
+	/**
 	 * Whether a machine's owner can push to a repository, as GitHub last said with the machine's own
 	 * token.
 	 */
@@ -3182,6 +3206,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					...(appTokens ? { issued: appTokens } : {}),
 					planner: plannerHolder,
 					admitted: stillAdmitted,
+					ownerCannotPush: ownerLostPushTo,
 				},
 				machine,
 				{
@@ -4512,6 +4537,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (error instanceof ExperimentError && error.code.startsWith("machine-")) {
 				await disconnectMachine(machine.id, error.code);
 			}
+			if (
+				repositoryId && error instanceof ExperimentError && error.code === "repository-forbidden"
+			) ownerLostPush(machine.id, repositoryId);
 			// Without push access the machine's owner can no longer run its Planners there.
 			if (
 				repositoryId && error instanceof ExperimentError && error.code === "repository-forbidden"
@@ -4533,8 +4561,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (repository.id !== single.repositoryId) fail("repository-forbidden");
 		}
 		if (found.grant.run) {
-			await target(caller, found.connection, found.grant.run.documentId)
-				.catch(error => refused(error));
+			let documentId = found.grant.run.documentId;
+			await target(caller, found.connection, documentId)
+				.catch(async error =>
+					refused(error, (await auth.storage.channels.get(documentId))?.repositoryId)
+				);
 		} else if (!single && !isPool(found.connection)) {
 			// Its authorization is still renewed and its owner still admitted, as a repository check
 			// would, without asking GitHub about any repository. A pool machine has neither.
@@ -4943,6 +4974,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// machine's slot, offered first, forever.
 					if (error.code === "repository-forbidden" && id) {
 						let gone = await auth.storage.channels.get(documentId);
+						if (gone) ownerLostPush(connection.machineId, gone.repositoryId);
 						let why = chopinWords(
 							gone
 								? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`

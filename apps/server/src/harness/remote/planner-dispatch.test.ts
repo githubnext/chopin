@@ -1632,6 +1632,34 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		}
 	});
 
+	it("withdraws a teammate's Planner at once when a token renewal finds its machine's owner can no longer push", async () => {
+		let { app } = teamApp();
+		let { machine, visit, channel, send, auth } = await dispatchServer({ app });
+		let box = await machine("rival", "U_rival", "build-box");
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners", planners: [{ id: channel.id }] });
+		await box.credential();
+		let token = () =>
+			send("/api/connector/github-token", {
+				bearer: box.token,
+				headers: CONNECTOR,
+				body: { repository: "octo-org/score", purpose: "planner", document: channel.id },
+			});
+		expect((await token()).status).toBe(200);
+		// rival loses push access; GitHub says so to the renewal, well within the time a pass is held.
+		let github = auth.github;
+		let asked = github.repository!.bind(github);
+		github.repository = async (token, owner, name) => {
+			let found = await asked(token, owner, name);
+			return token.startsWith("rival-machine") && found
+				? { ...found, permissions: { ...found.permissions, push: false } }
+				: found;
+		};
+		expect(await (await token()).json()).toMatchObject({ error: "repository-forbidden" });
+		// The machine's next poll no longer runs it.
+		expect(await box.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
+	});
+
 	it("gives no credential for a teammate's Planner withdrawn before its connector asked for one, rival's least of all", async () => {
 		let { machine, visit, channel, send } = await dispatchServer();
 		let headers: Record<string, string> = {};
