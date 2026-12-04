@@ -23,13 +23,13 @@ let agentArguments = (agent: CodingAgent) => ["--agent", agent.id];
 let name = (agent: CodingAgent) => `[${agent.name}](${agent.docs})`;
 let tested = (agent: CodingAgent) => agent.testedWithChopin ? "Yes" : "No";
 
-/** What each agent's microVMs install, at the versions this release pins. */
+/** What each agent's sandboxes install, at the versions this release pins. */
 let image = (agent: CodingAgent) => agent.image.map(spec => code([spec])).join(", ");
 
-/** The table docs/chopin-cli.md shows, from the agent list the Machines page uses. */
+/** The table docs/chopin-cli.md shows, from the agent list. */
 function guideTable(): string {
 	return table(
-		["Agent", "In its microVMs", "Connect with", "Runs", "Tested with Chopin"],
+		["Agent", "In its sandboxes", "Connect with", "Runs", "Tested with Chopin"],
 		AGENTS.map(agent => [
 			name(agent),
 			image(agent),
@@ -43,7 +43,7 @@ function guideTable(): string {
 /** The README's shorter table. */
 function readmeTable(): string {
 	return table(
-		["Agent", "In its microVMs", "Connect with", "Tested with Chopin"],
+		["Agent", "In its sandboxes", "Connect with", "Tested with Chopin"],
 		AGENTS.map(agent => [name(agent), image(agent), code(agentArguments(agent)), tested(agent)]),
 	);
 }

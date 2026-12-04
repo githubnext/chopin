@@ -53,18 +53,18 @@ A repository administrator sets up the environment once in **Settings > Environm
 
 ### Protocol compatibility and rollout order
 
-If a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` and update the accepted range `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts`. A server rejects connectors outside its range and tells the user to run `chopin update <version>`.
+If a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` and update the accepted range `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts`. A server rejects connectors outside its range and names the release to make the pool machine's image again with.
 
-| Protocol | What changed                                                                                                                                                                           | Rollout order                                    |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| 2        | One-time machine pairing with a stored machine token (incompatible with protocol 1 clients)                                                                                            | Release CLI (`cli-v0.0.1`+) before server deploy |
-| 4        | Planner polling (`wait_for_work`) for `--planner-command`; older servers reject it                                                                                                     | Deploy server first, then release CLI            |
-| 5        | Connects the whole machine rather than one checkout (works across any pushable repository)                                                                                             | Deploy server first, then release CLI            |
-| 6        | Claimed document ID sent on build renewals and status reports; older servers reject the field                                                                                          | Deploy server first, then release CLI            |
-| 7        | Repository-scoped GitHub App installation tokens with bot/starter attribution (fails closed if missing)                                                                                | Configure App key + deploy server, then CLI      |
-| 8        | Mandatory agent isolation (`chopin-connector-sandbox: nvx` on Linux or `windows` on Windows; see [Isolated agent sessions](sessions/README.md)); older connectors are refused new work | Release CLI (`cli-v0.0.32`+) before server       |
+| Protocol | What changed                                                                                                                                                                                         | Rollout order                                    |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| 2        | One-time machine pairing with a stored machine token (incompatible with protocol 1 clients)                                                                                                          | Release CLI (`cli-v0.0.1`+) before server deploy |
+| 4        | Planner polling (`wait_for_work`) for `--planner-command`; older servers reject it                                                                                                                   | Deploy server first, then release CLI            |
+| 5        | Connects the whole machine rather than one checkout (works across any pushable repository)                                                                                                           | Deploy server first, then release CLI            |
+| 6        | Claimed document ID sent on build renewals and status reports; older servers reject the field                                                                                                        | Deploy server first, then release CLI            |
+| 7        | Repository-scoped GitHub App installation tokens with bot/starter attribution (fails closed if missing)                                                                                              | Configure App key + deploy server, then CLI      |
+| 8        | Mandatory agent isolation (`chopin-connector-sandbox: nvx`, later `mxc`, on Linux or `windows` on Windows; see [Isolated agent sessions](sessions/README.md)); older connectors are refused new work | Release CLI (`cli-v0.0.32`+) before server       |
 
-A running server recommends the CLI version listed in its own `apps/connector/package.json` (unless `CONNECTOR_VERSION` overrides it), and `chopin update` installs that recommended version. Publish a new CLI release before deploying a server whose `package.json` points to it, or set `CONNECTOR_VERSION` to an already published release in the meantime.
+A running server recommends the CLI version listed in its own `apps/connector/package.json` (unless `CONNECTOR_VERSION` overrides it), and names it when it refuses a connector. Publish a new CLI release before deploying a server whose `package.json` points to it, or set `CONNECTOR_VERSION` to an already published release in the meantime.
 
 ### Release steps
 

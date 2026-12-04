@@ -4,13 +4,13 @@ Chopin can delegate codebase investigations to a coding agent running on a paire
 
 ## Connect a machine
 
-Connect your machine with the `chopin` CLI as described in [Use your own machine with Chopin](chopin-cli.md). One connection handles documents across every repository you can push to, using either local folders named with `--checkout` or on-demand clones.
+Work runs on your Chopin server's pool machines, which an operator connects with the `chopin` CLI as described in [Run a machine for Chopin's pool](chopin-cli.md). One connection handles documents across every repository a requester can push to, each launch cloning its own repository with its own token.
 
 Chopin communicates with coding agents using the standard Agent Client Protocol (ACP) rather than vendor-specific SDKs. Built-in `--agent copilot` and `--agent atomic` (`atomic@0.10.30` + `@bastani/atomic-acp@0.0.29` pre-installed in each isolated runtime) work out of the box. Any custom agent passed after `--` must speak ACP over standard I/O and accept MCP tool servers over HTTP or standard I/O.
 
 Under `AUTH_MODE=local`, Chopin has no client secret to issue separate machine authorizations, so connector requests rely on your active browser sign-in and pause while you are signed out.
 
-Every Chopin server also serves a single-file script at `GET /connector.js` if you prefer to run without installing the binary. Contributors working inside a Chopin checkout can also run `bun run connector connect --agent copilot`.
+Every Chopin server also serves a single-file script at `GET /connector.js` if you prefer to run without installing the binary. Contributors working inside a Chopin checkout can also run `CHOPIN_POOL_KEY=chopin_pk_… bun run connector connect --capability size:8 --agent copilot`.
 
 ## Run chopin as a service
 
@@ -55,13 +55,11 @@ Card and access rules:
 
 **Common errors and fixes:**
 
-- **"This machine is no longer paired" (`machine-revoked`).** The machine was disconnected in Chopin or unpaired. The connector deletes the stale token automatically; run `chopin connect` (or `chopin pair` then `chopin connect`) in a terminal to pair again.
+- **"This machine is no longer paired" (`machine-revoked`).** The machine was revoked or retired in Chopin, or unpaired. The connector deletes the stale token automatically and stays stopped; pair it again with a new pool pairing key, or let a machine of the pool's image take its place.
 - **`script not found: connector`.** `bun run connector` only works inside a Chopin source checkout. From any other folder, use `chopin connect` or the `/connector.js` command in [Run without installing](chopin-cli-reference.md#run-without-installing).
 - **"Your local agent isn't connected" (HTTP 409 `no-workspace`).** The server has no pool machine that could take the work, or the GitHub App can't read the repository for you. Ask an operator to add pool machines or install the App on the repository, then click **Run** or **Build plan** again.
-- **Wrong repository, not a Git checkout, or missing commit.** Every `--checkout` folder must have a `github.com` `origin` remote. If a recorded commit is missing locally, the connector fetches it from `origin`; push or fetch it manually if that fails. Repositories without a `--checkout` are cloned on demand into `repos/<owner>/<repo>`, which requires a GitHub App machine token (otherwise it fails with `This machine has no checkout of <owner>/<repo>`).
-- **Connector version mismatch after a deploy.** Run `chopin update` (or re-download `/connector.js` if running without the installed binary).
+- **Connector version mismatch after a deploy.** Make the pool machine's image again with the `chopin` release the refusal names (or re-download `/connector.js` if running without the installed binary).
 - **Stale lock after a crash.** The connector keeps a `.lock` file in its state folder recording both PID and process start time, so locks from dead processes are cleaned up automatically. If you still see _is already locked by a running connector_, confirm no `chopin` process is running and delete the `.lock` file named in the error.
-- **Permission prompts.** Each prompt shows the tool kind and target command or file. Choose "always allow" for that session, or pass your agent's auto-approval flag after `--` (such as Copilot's `--allow-all`).
 
 ## Development verification
 

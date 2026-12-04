@@ -95,24 +95,6 @@ Signed-in users in the browser use Checks and Commit statuses as well, and Issue
 
 Startup checks only the format of the key and does not call GitHub, so step 5's fingerprint check is the fastest way to catch a mismatched key.
 
-**From a paired machine.** On a paired machine that has a checkout registered with `chopin connect --checkout <path>`, run:
-
-```bash
-chopin status --json
-```
-
-Confirm that plain `chopin status` prints `connector protocol 7` or later on its first line (older connectors do not run this check). In the JSON output, inspect the `github` field, which shows whether Chopin can mint a token for each registered repository:
-
-```json
-"github": { "octo-org/score": "ok" }
-```
-
-| Result    | Meaning                                                                                                                                     |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ok`      | Chopin can issue a GitHub App token for this repository. No token was minted during the check.                                              |
-| A refusal | One of the codes under [Refusals](#refusals). Plain `chopin status` also prints a sentence explaining the problem next to that checkout.    |
-| `unknown` | Chopin could not verify access: the machine is unpaired or rejected, the server is unreachable or outdated, or GitHub rejected the App key. |
-
 **In the server log.** Every token issued writes one log line without exposing the token value:
 
 ```text
@@ -121,7 +103,7 @@ chopin: GitHub App token (run build) for machine <machine-id> in octo-org/score,
 
 ## Guest launches
 
-A **guest launch** is any Planner, build, or investigation whose requester is not the machine's owner—a teammate's work on your machine, or any launch on a server-owned pool machine. It runs under the requester's identity and never lends yours:
+A **guest launch** is any Planner, build, or investigation on a server-owned pool machine, which is every launch. It runs under the requester's identity and never lends the machine's:
 
 - **Token credits the requester:** For a build or investigation, the requester is whoever pressed **Build plan**, **Build**, **Retry**, or **Run**. For a Planner, it is whoever first opened or asked for it while it had no host.
 - **Rechecked on every mint and renewal:** The requester must still be admitted to Chopin and able to push to the repository (checked with the App). No machine reads GitHub with an authorization of its own, and a person's own machine gets no token at all: Chopin runs no work there.
