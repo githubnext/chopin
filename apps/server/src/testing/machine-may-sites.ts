@@ -55,7 +55,8 @@ export type MachineSite = {
 	gated: boolean;
 };
 
-type Scope = { name: string; gate: boolean; calls: Set<string> };
+/** A named function: whether it passes `machineMay`, what it calls, and whether a call names it. */
+type Scope = { name: string; gate: boolean; calls: Set<string>; byCall?: boolean };
 
 function children(node: Node): Array<[string, Node]> {
 	let found: Array<[string, Node]> = [];
@@ -134,8 +135,17 @@ export function machineSites(
 		let scopes: Scope[] = [];
 		let found: Array<Omit<MachineSite, "gated"> & { in: Scope }> = [];
 		let top: Scope = { name: "top level", gate: false, calls: new Set() };
-		/** The name a function goes by, as `MachineSite.scope` says; undefined for one that has none. */
-		let named = (node: Node, parent: Node | undefined, key: string, owner = "class") => {
+		/**
+		 * The name a function goes by, as `MachineSite.scope` says, in `scope`; undefined for one that
+		 * has none.
+		 */
+		let named = (
+			node: Node,
+			parent: Node | undefined,
+			key: string,
+			scope: Scope,
+			owner = "class",
+		) => {
 			if (node.type === "FunctionDeclaration") return asCalled(keyName(node.id as Node));
 			if (node.type === "ClassMethod" || node.type === "ClassPrivateMethod") {
 				return asCalled(`${owner}.${keyName(node.key as Node)}`);
@@ -156,9 +166,10 @@ export function machineSites(
 				&& key === "arguments"
 			) {
 				let words = (parent.arguments as Node[]).filter(value => value.type === "StringLiteral");
-				if (words.length) {
-					return `${source(parent.callee as Node)}(${words.map(source).join(", ")})`;
-				}
+				if (!words.length) return undefined;
+				let call = `${source(parent.callee as Node)}(${words.map(source).join(", ")})`;
+				// One handed to a call inside another named so, as a route's handler, is named within it.
+				return scope.byCall ? `${scope.name} › ${call}` : call;
 			}
 			return undefined;
 		};
@@ -174,9 +185,11 @@ export function machineSites(
 				owner = keyName(node.id as Node | undefined) ?? owner;
 			}
 			if (FUNCTIONS.has(node.type)) {
-				let name = named(node, parent, key, owner);
+				let name = named(node, parent, key, scope, owner);
 				if (name !== undefined) {
-					scope = { name, gate: false, calls: new Set() };
+					let byCall = parent?.type === "CallExpression"
+						|| parent?.type === "OptionalCallExpression";
+					scope = { name, gate: false, calls: new Set(), byCall };
 					scopes.push(scope);
 				}
 			}

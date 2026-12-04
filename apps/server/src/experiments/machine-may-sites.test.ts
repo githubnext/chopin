@@ -62,8 +62,12 @@ const EXCUSED = new Map([
 		"a read Chopin makes itself, of the repository a launch is in; it reaches no machine",
 	],
 	[
-		"experiments/routes.ts, takers(): machine.spentAt",
-		"which pool machines may take a build or investigation, which hands nothing out",
+		"experiments/routes.ts, unspent(): machine.spentAt",
+		"whether a pool machine may serve again, for the line and what the pool shows; it hands nothing out",
+	],
+	[
+		'experiments/routes.ts, route("DELETE", "/api/pool/machines/:id/drain") › connections.locked("pool"): machine.revokedAt',
+		"takes back a pool machine's drain mark, which hands nothing out",
 	],
 	[
 		"experiments/routes.ts, settleRunners(): (await auth.storage.machines.get(machineId))?.revokedAt",
@@ -114,10 +118,6 @@ const EXCUSED = new Map([
 	[
 		'experiments/routes.ts, route("GET", "/api/pool/demand"): machine.spentAt',
 		"tells the scaler what the pool needs, which hands nothing out",
-	],
-	[
-		"experiments/routes.ts, runnerStatus(): machine.spentAt",
-		"says how far a document's runner is, which hands nothing out",
 	],
 	[
 		"harness/remote/endpoint.ts, admitAgent(): planners?.redeem",
@@ -204,12 +204,14 @@ test("a site passes machineMay through its own function, or one of the same file
 		route("POST", "/api/x", async request => { let { revokedAt } = request.machine; });
 		function later() { return machineMay("M", "mcp-token", "D"); }
 		function nested(machine) { let inner = () => machineMay("M"); return machine.revokedAt; }
+		route("GET", "/api/y", async () => locked("pool", async m => m.spentAt));
 	`)).toEqual({
 		unexcused: [
 			"a.ts:2: sources.tokens.mint (mcp-token, in mint())",
 			"a.ts:3: machine?.spentAt (spentAt, in ended())",
 			'a.ts:4: revokedAt (revokedAt, in route("POST", "/api/x"))',
 			"a.ts:6: machine.revokedAt (revokedAt, in nested())",
+			'a.ts:7: m.spentAt (spentAt, in route("GET", "/api/y") › locked("pool"))',
 		],
 		unused: [],
 		ambiguous: [],
