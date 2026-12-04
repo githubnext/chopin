@@ -225,9 +225,11 @@ test("a permission request shows the tool kind and the actual command, paths or 
 		.toEqual(["tool: Fetch", '{"url":"https://x.test"}']);
 });
 
+/** The line a permission question too long to show ends with, saying `what` isn't shown. */
+const marker = (what: string) =>
+	`… ${what}. All of what the agent asks is in /q/1.txt: read it before you answer.`;
+
 test("a permission question shows all of what the agent asks when it fits, else whole lines, or the first line cut short, and says truly what isn't shown and where all of it is", () => {
-	let marker = (what: string) =>
-		`… ${what}. All of what the agent asks is in /q/1.txt: read it before you answer.`;
 	let fits = ["Allow execute: ls?", "  $ ls", "1. Allow once"];
 	expect(promptLines(fits, "/q/1.txt")).toBe(fits);
 	// Characters are counted as the terminal shows them, so an emoji is one.
