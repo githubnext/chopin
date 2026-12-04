@@ -115,6 +115,7 @@ import {
 	spare,
 	spareRunner,
 	spent,
+	startingDispatched,
 	step,
 } from "./runner-machine";
 import type {
@@ -949,8 +950,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				case "notice":
 					if (!effect.document) break;
-					if (effect.notice === "start-deadline") runnerStartMissed(effect.document, machineId);
-					else {
+					if (effect.notice === "start-deadline" || effect.notice === "start-failed") {
+						runnerStartMissed(effect.document, machineId, effect.notice);
+					} else {
 						options.plannerNotice?.(
 							effect.document,
 							effect.notice === "unconfirmed-dropped"
@@ -986,6 +988,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					await adoptPlanner(machineId, effect.lease);
 					break;
 			}
+		}
+		// A Planner that stopped starting here without attaching or missing (its runner went, or
+		// closed for its document's sake): if it was the start breaker's try, another may try. One
+		// that attached or missed has already told the breaker so.
+		let starting = runnerDocument(from);
+		if (starting !== undefined && startingDispatched(from) && !startingDispatched(state)) {
+			breakerStep({ type: "probe-ended", document: starting });
 		}
 		return effects;
 	}
@@ -1145,21 +1154,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerReleased = new Set<string>();
 	/**
-	 * How many runners in a row each document's Planner didn't start on by its deadline; reset once
-	 * it attaches to one, or someone asks for it again.
+	 * How many runners in a row each document's Planner didn't start on; reset once it attaches to
+	 * one, or someone asks for it again.
 	 */
 	let startsMissed = new Map<string, number>();
 	/**
-	 * A document's Planner didn't start on its runner by its deadline, which closes: its people are
-	 * told it moved to a new machine; after `POOL_START_MISSES` in a row, it takes no new machine
-	 * until someone asks for it again, and its status says why, as a crash loop backs off.
+	 * A document's Planner didn't start on its runner, which closes: by its deadline, or its backend
+	 * exited first (`how`). Its people are told it moved to a new machine; after `POOL_START_MISSES`
+	 * in a row, it takes no new machine until someone asks for it again, and its status says why, as
+	 * a crash loop backs off.
 	 */
-	function runnerStartMissed(documentId: string, machineId: string) {
-		startBreakerMissed(documentId, machineId);
+	function runnerStartMissed(
+		documentId: string,
+		machineId: string,
+		how: "start-deadline" | "start-failed",
+	) {
+		breakerStep({ type: "miss", document: documentId, machine: machineId });
 		let missed = (startsMissed.get(documentId) ?? 0) + 1;
 		startsMissed.set(documentId, missed);
 		if (missed < POOL_START_MISSES) {
-			options.plannerNotice?.(documentId, RUNNER_START_MOVED);
+			options.plannerNotice?.(
+				documentId,
+				how === "start-failed" ? RUNNER_START_FAILED_MOVED : RUNNER_START_MOVED,
+			);
 			return;
 		}
 		startStalledAt.set(documentId, auth.clock().getTime());
@@ -1174,12 +1191,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			`opened: ${POOL_START_BREAKER_MISSES} Planners in a row didn't start, each on a runner of `
 			+ "its own; no Planner takes a runner until it tries one again",
 		reopened: "stays open: its try failed too, so it waits twice as long before the next",
+		rearmed:
+			"stays open: its try ended without starting or failing, so it waits again before the next",
 		"half-open": "is half-open: one Planner may try a runner",
+		trying: "is trying one Planner on a runner; the rest wait for how it goes",
 		closed: "closed: Planners take runners again",
 	};
 	/** The pool's start breaker (`start-breaker.ts`): the routes feed it and read it. */
 	let startBreaker: StartBreaker = CLOSED_BREAKER;
-	/** Steps the start breaker, telling what changed. */
+	/**
+	 * Steps the start breaker, telling what changed. Only a settle tells it the time
+	 * (`probe-due`), so what reads it changes nothing.
+	 */
 	function breakerStep(event: StartBreakerEvent) {
 		let { state, change } = stepBreaker(startBreaker, event, auth.clock().getTime());
 		startBreaker = state;
@@ -1187,27 +1210,38 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		console.warn(`chopin: the pool's start breaker ${BREAKER_WORDS[change]}`);
 		startBreakerChanged();
 	}
-	/** The breaker as it stands now: an open one whose wait is up is half-open. */
-	function startBreakerNow() {
-		breakerStep({ type: "probe-due" });
-		return startBreaker;
-	}
 	/** Whether a document's Planner may take a runner now (`leasable`). */
 	function plannerLeasable(documentId: string) {
-		return breakerLeasable(startBreakerNow(), documentId);
+		return breakerLeasable(startBreaker, documentId);
 	}
-	/** A Planner didn't start on its runner: the breaker counts it. */
-	function startBreakerMissed(documentId: string, machineId: string) {
-		breakerStep({ type: "miss", document: documentId, machine: machineId });
+	/**
+	 * Whether the start breaker holds a document's Planner back now: it waits in line for a runner,
+	 * none is open for it, and the breaker lets it ask for none (`runnerWaits`): while open, every
+	 * Planner; while half-open, every one but its try.
+	 */
+	function breakerHolds(documentId: string) {
+		if (startBreaker.phase === "closed" || startBreaker.probe === documentId) return false;
+		let item = poolQueue.waiting().find(value =>
+			value.kind === "planner" && value.documentId === documentId
+		);
+		if (!item) return false;
+		let open = liveRunner(runnerKey(documentId, item.userId));
+		if (open && !closing(open)) return false;
+		return !runnerWaits().some(value => value.item.documentId === documentId);
 	}
 	/** A Planner attached on the pool: Planners start there, and the breaker closes. */
 	function plannerStartedOnPool() {
 		breakerStep({ type: "attach" });
 	}
-	/** Every document whose Planner waits hears where it stands now, and the line looks again. */
+	/**
+	 * Every document whose Planner waits hears where it stands now, its runner's status with it,
+	 * and the line looks again.
+	 */
 	function startBreakerChanged() {
 		for (let item of poolQueue.waiting()) {
-			if (item.kind === "planner") options.plannerStatus?.(item.documentId);
+			if (item.kind !== "planner") continue;
+			options.plannerStatus?.(item.documentId);
+			options.runnerChanged?.(item.documentId);
 		}
 		connections.wakePool();
 	}
@@ -1280,6 +1314,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!admits(runnerOf(machineId)) || !runnerOfKey(runnerOf(machineId), key)) return false;
 			return await runnerEvent(machineId, { type: "admit", kind: item.kind }) !== false;
 		}
+		// While the pool's start breaker holds Planners back, none leases a fresh runner, whoever asks.
+		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
 		let leased = await runnerEvent(machineId, {
 			type: "lease",
 			key,
@@ -1723,12 +1759,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** What a document's people are told when its Planner didn't start on its runner in time. */
 	const RUNNER_START_MOVED =
 		"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.";
+	/** What a document's people are told when its Planner's backend exited before it started there. */
+	const RUNNER_START_FAILED_MOVED =
+		"This Planner stopped before it started on its pool machine, so it moved to a new machine.";
 	/** What a document's people are told once it didn't start too often. */
 	const RUNNER_START_STALLED =
-		"This Planner didn't start on 2 pool machines in a row, within 10 minutes each. Send it a message to try again.";
+		"This Planner didn't start on 2 pool machines in a row. Send it a message to try again.";
 	/** Why its status says it can't start, then. */
-	const RUNNER_START_STALLED_REASON =
-		"It didn't start on 2 pool machines in a row, within 10 minutes each";
+	const RUNNER_START_STALLED_REASON = "It didn't start on 2 pool machines in a row";
 	/** Why a Planner the pool's start breaker holds back takes no machine now. */
 	const POOL_START_BREAKER_REASON =
 		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again";
@@ -2085,8 +2123,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Waiting in the line for a machine with room: its place there, or, while the pool's start
 		// breaker holds it back, why it takes none.
 		let position = poolQueue.position(plannerItem(documentId));
-		let breaker = startBreakerNow();
-		if (position !== undefined && breaker.phase !== "closed" && !plannerLeasable(documentId)) {
+		if (position !== undefined && startBreaker.phase !== "closed" && breakerHolds(documentId)) {
 			return {
 				login: POOL_LOGIN,
 				machineId: POOL_CHOICE,
@@ -2094,7 +2131,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				failure: {
 					attempts: POOL_START_BREAKER_MISSES,
 					reason: POOL_START_BREAKER_REASON,
-					at: new Date(breaker.openedAt).toISOString(),
+					at: new Date(startBreaker.openedAt).toISOString(),
 				},
 			};
 		}
@@ -2524,6 +2561,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Storage's runners first, so what a machine ran before this process started is kept or
 		// ended knowing which documents have one.
 		await readPoolRunners();
+		// The start breaker hears the time: once its wait is up, one Planner may try a runner.
+		breakerStep({ type: "probe-due" });
 		await claimPool();
 		// What ends on a machine counts as its last work: it has been idle since then.
 		let release = (item: PoolItem) => {
@@ -3315,10 +3354,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// The time is the server's own: a connector's clock is its own.
 			known.set(machine.id, { attempts: failure.attempts, reason, at: now });
 			startFailures.set(documentId, known);
-			// On its pool runner, a start that failed is one that missed: the runner closes now, as
-			// its start deadline would, rather than holding a VM until then.
-			if (runnerDocument(runnerOf(machine.id)) === documentId) {
-				await connections.locked("pool", () => runnerEvent(machine.id, { type: "start-failed" }));
+			// On its pool runner, a start that failed again, as its connector's next try did too, is
+			// one that missed: the runner closes now, as its start deadline would, rather than holding
+			// a VM until then. One exit alone may be a blip that the next try gets past.
+			if (machine.owner.kind === "pool" && failure.attempts >= PLANNER_FAILURE_SHOWN_AT) {
+				await connections.locked("pool", async () => {
+					await readPoolRunners();
+					if (runnerDocument(runnerOf(machine.id)) !== documentId) return;
+					await runnerEvent(machine.id, { type: "start-failed" });
+				});
 			}
 		}
 		options.plannerStatus?.(documentId);
@@ -4014,7 +4058,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						made: poolMade(pool, os),
 					})),
 				// Whether the pool starts Planners now, or waits to try again (`startBreaker`).
-				startBreaker: breakerView(startBreakerNow()),
+				startBreaker: breakerView(startBreaker),
 			},
 		});
 	});
@@ -4300,12 +4344,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function runnerWaits() {
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
+		// Whether a Planner already asks for a VM as the half-open start breaker's one try.
+		let trying = false;
 		for (let item of poolQueue.admissionOrder()) {
 			if (found.has(item.documentId)) continue;
-			// A Planner the start breaker holds back asks for no VM.
-			if (item.kind === "planner" && !plannerLeasable(item.documentId)) continue;
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open)) continue;
+			// A Planner the start breaker holds back asks for no VM: while it is open, none does, and
+			// once it is half-open, only one, the first in line, until one tries.
+			if (item.kind === "planner" && startBreaker.phase !== "closed") {
+				if (!plannerLeasable(item.documentId) || trying) continue;
+				trying = true;
+			}
 			let os = osOf(item.needs);
 			let needs = [...needsOnPool(item.needs), sizeLabel(poolCores[os])].toSorted();
 			found.set(item.documentId, { item, os, needs });
@@ -4635,7 +4685,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			queued: poolQueue.waiting().length,
 			sizes: { ...poolCores },
 			counts: poolCounts(machines),
-			startBreaker: breakerView(startBreakerNow()),
+			startBreaker: breakerView(startBreaker),
 		});
 	});
 	/** The size new pool VMs of each OS are made at, in cores. */
@@ -4851,7 +4901,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			os: "linux" | "windows";
 			phase?: "waiting" | "starting" | "connecting" | "ready";
 			position?: number;
-			reason?: "no-machine-for-os";
+			reason?: "no-machine-for-os" | "pool-start-paused";
 		}
 		| undefined
 	> {
@@ -4903,6 +4953,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			place,
 			coming,
 		);
+		// Its Planner waits, held back by the pool's start breaker: it asks for no VM, so has no place.
+		if (phase === "none" && breakerHolds(documentId)) {
+			return { os, phase: "waiting", reason: "pool-start-paused" };
+		}
 		if (phase === "none") return { os };
 		if (phase !== "waiting") return { os, phase };
 		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made.

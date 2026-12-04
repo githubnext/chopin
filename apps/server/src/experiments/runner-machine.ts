@@ -246,11 +246,11 @@ export type RunnerEffect =
 	/**
 	 * What its document's people are told (`document`, filled in as the step ends): files its Planner
 	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been; or it
-	 * didn't start by its deadline.
+	 * didn't start: by its deadline, or its backend exited first (`start-failed`).
 	 */
 	| {
 		type: "notice";
-		notice: "unsaved-dropped" | "unconfirmed-dropped" | "start-deadline";
+		notice: "unsaved-dropped" | "unconfirmed-dropped" | "start-deadline" | "start-failed";
 		why?: CloseWhy;
 		document?: string;
 	}
@@ -262,6 +262,14 @@ export type RunnerEffect =
 	| { type: "released"; document?: string }
 	| { type: "announce"; document?: string }
 	| { type: "answer"; status: 204 | 409; error?: "machine-leased" | "machine-not-drained" };
+
+/**
+ * Whether the Planner dispatched to an open runner (not one read back after a restart) is still
+ * starting there: its start deadline runs.
+ */
+export function startingDispatched(state: RunnerState) {
+	return state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined;
+}
 
 /** A VM paired as a spare: connected or not, it serves nobody yet. */
 export function spareRunner(connected = false): RunnerState {
@@ -571,13 +579,14 @@ export function step(
 		) stop(false);
 		spend();
 	};
-	/** Whether the Planner dispatched here (not one read back after a restart) is still starting. */
-	let startingHere = () =>
-		state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined;
-	/** It didn't start here: the runner closes, so its copy ends and its document takes a fresh VM. */
-	let startMissed = () => {
+	let startingHere = () => startingDispatched(state);
+	/**
+	 * It didn't start here, by its deadline or as its backend exited first: the runner closes, so
+	 * its copy ends and its document takes a fresh VM.
+	 */
+	let startMissed = (notice: "start-deadline" | "start-failed") => {
 		close("start-deadline");
-		effects.push({ type: "notice", notice: "start-deadline" });
+		effects.push({ type: "notice", notice });
 	};
 	/** Its life is up by the clock: an open runner closes. */
 	let lifeUp = () => {
@@ -725,7 +734,7 @@ export function step(
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
 			// copy ends and its document takes a fresh VM, saying so.
 			if (startingHere() && now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS) {
-				startMissed();
+				startMissed("start-deadline");
 				break;
 			}
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
@@ -843,7 +852,7 @@ export function step(
 		case "observed":
 			return observe(state, event.facts, now);
 		case "start-failed":
-			if (startingHere()) startMissed();
+			if (startingHere()) startMissed("start-failed");
 			break;
 		case "planner-reported": {
 			let lease = runnerLease(state);

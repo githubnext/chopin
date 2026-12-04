@@ -8,7 +8,11 @@ import {
 } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
-import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
+import {
+	PLANNER_FAILURE_SHOWN_AT,
+	POOL_RUNNER_MAX_LIFE_MS,
+	POOL_RUNNER_RELEASE_MS,
+} from "./routes";
 import { POOL_START_BREAKER_BACKOFF_MS } from "./start-breaker";
 import {
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
@@ -1464,7 +1468,7 @@ describe("a Planner that never starts on its runner", () => {
 				pool: true,
 				failure: {
 					attempts: 2,
-					reason: "It didn't start on 2 pool machines in a row, within 10 minutes each",
+					reason: "It didn't start on 2 pool machines in a row",
 				},
 			});
 			// Where it is placed says it can't start on the pool, never that it waits for a machine.
@@ -1502,15 +1506,16 @@ function startFailed(
 	env: Awaited<ReturnType<typeof poolServer>>,
 	machine: { token: string },
 	doc: string,
+	attempts = PLANNER_FAILURE_SHOWN_AT,
 ) {
 	return env.req("POST", "/api/connector/planner/failure", {
 		token: machine.token,
-		body: { document: doc, failure: { attempts: 1, how: "exit 1", reason: "other", at: 1 } },
+		body: { document: doc, failure: { attempts, how: "exit 1", reason: "other", at: 1 } },
 	});
 }
 
 describe("a Planner whose backend fails to start on its runner", () => {
-	it("closes the runner at once, as its start deadline would, and a spare's next poll takes its document", async () => {
+	it("closes the runner at once once it failed twice in a row, as its start deadline would, and a spare's next poll takes its document", async () => {
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
@@ -1519,14 +1524,18 @@ describe("a Planner whose backend fails to start on its runner", () => {
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
-			expect((await startFailed(env, m1, doc)).status).toBe(200);
+			// One exit may be a blip its connector's next try gets past: the runner stays.
+			expect((await startFailed(env, m1, doc, 1)).status).toBe(200);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
+			expect((await startFailed(env, m1, doc, 2)).status).toBe(200);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({
 				vm: "spent",
 				closeWhy: "start-deadline",
 			});
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.",
+				"This Planner stopped before it started on its pool machine, so it moved to a new machine.",
 			]);
 			let m2 = await env.connectPool("pool-2");
 			await env.runtime.plannerUsed(doc, false, "U_member");
@@ -1645,6 +1654,94 @@ describe("the pool's start breaker", () => {
 			await env.cleanup();
 		}
 	});
+
+	it("asks the scaler for one VM once half-open, for one Planner however many wait; the rest say they're held back, and hear again once one tries", async () => {
+		let { env, docs } = await opened();
+		try {
+			let more = [await document(env, "Four"), await document(env, "Five")];
+			for (let doc of more) await env.runtime.plannerUsed(doc, false, "U_member");
+			let waiting = [...docs, ...more];
+			// Each waits in line, as its room's status places it.
+			for (let doc of waiting) await env.runtime.plannerStarting(doc);
+			let demand =
+				async () => (await (await env.req("GET", "/api/pool/demand", { login: "member" })).json());
+			let paused = { os: "linux", phase: "waiting", reason: "pool-start-paused" } as const;
+			expect((await demand()).unplaceable).toEqual([]);
+			for (let doc of waiting) expect(await env.runtime.runnerStatus(doc)).toEqual(paused);
+			// Its wait is up: the settle that tells it so tells every waiting document too.
+			env.runnerEvents.length = 0;
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			let half = await demand();
+			for (let doc of waiting) expect(env.runnerEvents).toContain(doc);
+			expect(half.startBreaker).toEqual(expect.objectContaining({ state: "half-open" }));
+			expect(half.startBreaker.probing).toBeUndefined();
+			expect(half.unplaceable).toEqual([expect.objectContaining({ count: 1 })]);
+			expect(half.counts.find((value: { os: string }) => value.os === "linux").waiting).toBe(1);
+			// One asks for a VM, first in line; every other says the pool holds it back.
+			let statuses = await Promise.all(waiting.map(doc => env.runtime.runnerStatus(doc)));
+			expect(statuses.filter(value => Bun.deepEquals(value, paused))).toHaveLength(4);
+			let asking = waiting[statuses.findIndex(value => !Bun.deepEquals(value, paused))]!;
+			expect(await env.runtime.plannerStarting(asking)).toMatchObject({ waiting: 1 });
+			// It tries: none asks for a VM now, and the others hear they're still held back.
+			env.runnerEvents.length = 0;
+			let spare = await env.connectPool("pool-4");
+			let tried = (await spare.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			expect(tried).toEqual([asking]);
+			let trying = await demand();
+			expect(trying.startBreaker).toMatchObject({ state: "half-open", probing: true });
+			expect(trying.unplaceable).toEqual([]);
+			for (let doc of waiting.filter(value => value !== asking)) {
+				expect(env.runnerEvents).toContain(doc);
+				expect(await env.runtime.runnerStatus(doc)).toEqual(paused);
+			}
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	for (
+		let [how, leave] of [
+			[
+				"its runner is lost",
+				async (
+					_env: Awaited<ReturnType<typeof poolServer>>,
+					spare: { disconnect(): Promise<void> },
+				) => await spare.disconnect(),
+			],
+			[
+				"its document moves to another OS",
+				async (env: Awaited<ReturnType<typeof poolServer>>, _spare: unknown, doc: string) =>
+					void await env.req("PUT", `/api/documents/${doc}/needs`, {
+						login: "member",
+						body: { os: "windows" },
+					}),
+			],
+		] as const
+	) {
+		it(`gives its try up when ${how} before it starts, waits as long again, and then tries the next`, async () => {
+			let { env } = await opened();
+			try {
+				let four = await document(env, "Four");
+				await env.runtime.plannerUsed(four, false, "U_member");
+				env.advance(POOL_START_BREAKER_BACKOFF_MS);
+				let spare = await env.connectPool("pool-4");
+				let [tried] = (await spare.poll([])).planners!.map((planner: { id: string }) => planner.id);
+				expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+				await leave(env, spare, tried!);
+				await Bun.sleep(20);
+				let state = await breaker(env);
+				expect(state).toMatchObject({ state: "open" });
+				// Nothing failed, so the wait isn't doubled.
+				expect(Date.parse(state.retryAt) - env.now()).toBe(POOL_START_BREAKER_BACKOFF_MS);
+				env.advance(POOL_START_BREAKER_BACKOFF_MS);
+				let next = await env.connectPool("pool-5");
+				expect((await next.poll([])).planners).toHaveLength(1);
+				expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+			} finally {
+				await env.cleanup();
+			}
+		});
+	}
 
 	it("waits twice as long when its try fails too, and an operator can close it at once", async () => {
 		let { env } = await opened();

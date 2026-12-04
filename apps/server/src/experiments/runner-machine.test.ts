@@ -635,9 +635,10 @@ describe("a pool runner", () => {
 		let leased = run([[0, { ...LEASE, kind: "planner" }]]).state;
 		let failed = step(leased, { type: "start-failed" }, 1);
 		expect(failed.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline" });
+		// Its people are told it failed, not that it waited out its deadline.
 		expect(failed.effects).toContainEqual({
 			type: "notice",
-			notice: "start-deadline",
+			notice: "start-failed",
 			document: "d",
 		});
 		// One that attached, or one read back after a restart, isn't closed by a failure said of it.

@@ -795,11 +795,11 @@ describe("a Planner backend that keeps failing to start", () => {
 			expect(
 				startingMessage({
 					attempts,
-					reason: "It didn't start on 2 pool machines in a row, within 10 minutes each",
+					reason: "It didn't start on 2 pool machines in a row",
 					at: "2026-11-04T02:00:00.000Z",
 				}),
 			).toBe(
-				"Can't start on the pool: It didn't start on 2 pool machines in a row, within 10 minutes each. Send a message to try again.",
+				"Can't start on the pool: It didn't start on 2 pool machines in a row. Send a message to try again.",
 			);
 		}
 	});
