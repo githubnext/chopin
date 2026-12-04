@@ -1164,6 +1164,46 @@ describe("a document's Planner, placed by the line", () => {
 		expect(await runtime.plannerStarting(channel.id)).toBeUndefined();
 	});
 
+	it("after a restart, starts a Planner nowhere else until the machine that ran it keeps it or its copy has ended", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("member", "U_member", "laptop");
+		let desk = await machine("member", "U_member", "desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		// Its backend holds a live credential there.
+		await laptop.credential();
+		// The server starts again; the desk connects and polls first.
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// The laptop comes back: it keeps it.
+		await laptop.reconnect();
+		expect(await laptop.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Again, and this time it never comes back: once its time is up, its copy there is ended (its
+		// credential goes), and only then does the desk start it.
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		expect(await desk.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
+		expect(
+			await storage.plannerCredentials.forDocument(
+				laptop.id,
+				channel.id,
+				new Date(Date.now() + skew.ms),
+			),
+		).toEqual([]);
+	});
+
 	it("keeps naming the machine whose backend holds the Planner, and listing it connected, while a new process has yet to hear from its connector", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, choice, channel, url, listing } = dispatch;

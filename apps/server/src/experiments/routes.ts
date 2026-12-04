@@ -65,7 +65,11 @@ import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
 import { attachedLink } from "../harness/remote/registry";
-import { PLANNER_CREDENTIAL_KEPT_MS, signedOut } from "../harness/remote/machine-planners";
+import {
+	PLANNER_CREDENTIAL_KEPT_MS,
+	PLANNER_CREDENTIAL_MS,
+	signedOut,
+} from "../harness/remote/machine-planners";
 import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
@@ -1885,29 +1889,42 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let poolCopies = new Map<string, { machineId: string; item: PoolItem; after: "lost" | "move" }>();
 	/**
-	 * Planners a pool machine held before this process started, by pool item, whose machine hasn't
-	 * connected since to keep them: each is admitted nowhere meanwhile. Once its machine connects,
-	 * it is adopted there, where it runs; past POOL_RECOVERY_MS its copy there is ended
-	 * (`poolCopies`) before it waits in line again, so no other machine starts it while that copy
-	 * holds live credentials. Found once, from the Planner credentials and holds storage keeps.
+	 * Planners a machine (anyone's, or the pool's) held before this process started, by line item,
+	 * whose machine hasn't connected since to keep them: each is admitted nowhere meanwhile. Once its
+	 * machine connects, it is adopted there, where it runs; past POOL_RECOVERY_MS its copy there is
+	 * ended (`poolCopies`) before it waits in line again, so no other machine starts it while that
+	 * copy holds live credentials. Found once, from the Planner credentials and holds storage keeps.
 	 */
 	let poolUnclaimed = new Map<string, { machineId: string; item: PoolItem; until: number }>();
 	let poolRecovery: Promise<void> | undefined;
+	/** When this process started: what an earlier one left is what was issued before it. */
+	let started = auth.clock().getTime();
 	function recoverPool() {
 		poolRecovery ??= (async () => {
 			let now = auth.clock();
-			let pool = new Set((await auth.storage.machines.pool()).map(machine => machine.id));
-			if (!pool.size) return;
+			let pool = (await auth.storage.machines.pool()).map(machine => machine.id);
 			// Expired ones too, while what their launch was given may still last.
-			let found = (await auth.storage.plannerCredentials.live(
+			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
-			))
-				.filter(value => pool.has(value.machineId) && value.requester !== undefined)
-				.map(value => ({
-					machineId: value.machineId,
-					documentId: value.channelId,
-					requester: value.requester!,
-				}));
+			);
+			// Whom each one ran for: its requester, else, on someone's own machine, its owner.
+			let owners = new Map<string, string | undefined>();
+			let found: Array<{ machineId: string; documentId: string; requester: string }> = [];
+			for (let value of credentials) {
+				// Only one an earlier process issued: what this one gave out it knows the place of.
+				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS >= started) continue;
+				if (!owners.has(value.machineId)) {
+					let machine = await auth.storage.machines.get(value.machineId);
+					owners.set(
+						value.machineId,
+						machine && !machine.revokedAt ? machineUser(machine) : undefined,
+					);
+				}
+				let requester = value.requester ?? owners.get(value.machineId);
+				if (requester === undefined) continue;
+				found.push({ machineId: value.machineId, documentId: value.channelId, requester });
+			}
+			// And a pool machine's holds, restored or kept for it.
 			for (let machineId of pool) {
 				for (let documentId of options.attachments?.()?.parkedForMachine(machineId) ?? []) {
 					let holder = options.attachments?.()?.holding(documentId);
@@ -1943,13 +1960,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * The Planners found at start (`poolUnclaimed`): adopted where their machine is connected again,
-	 * or, past their time, sent to have their copy there ended before they wait in line again.
+	 * whoever's it is, or, past their time, sent to have their copy there ended before they wait in
+	 * line again.
 	 */
 	async function claimPool() {
 		await recoverPool();
 		let now = auth.clock().getTime();
 		for (let [id, { machineId, item, until }] of poolUnclaimed) {
-			if (connections.machine(machineId).some(isPool)) {
+			if (connections.machine(machineId).length) {
 				poolUnclaimed.delete(id);
 				poolQueue.adopt(item, machineId);
 				defaults.set(item.documentId, machineId);
