@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 
 import { SQL } from "bun";
 
+import { GITHUB_APP_ENV } from "../../e2e/github-app";
 import { startHoldingProxy } from "../../e2e/holding-proxy";
+import { OPERATOR } from "./planner";
 import { composeSlots, run, slotPorts, startProxy, text, until } from "../overlap";
 
 import type { ChildProcess } from "node:child_process";
@@ -61,6 +63,9 @@ export function serverEnvironment(
 		GITHUB_APP_CLIENT_SECRET: "e2e",
 		GITHUB_ALLOWED_USERS: "",
 		GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
+		...GITHUB_APP_ENV,
+		// Who mints the pool machines' pairing keys (see `OPERATOR`).
+		CHOPIN_OPERATORS: OPERATOR,
 		SESSION_ENCRYPTION_KEY: KEY,
 		AGENT: "on",
 		HARNESS: "remote",
@@ -168,6 +173,8 @@ async function processEnvironment(options: EnvironmentOptions): Promise<Environm
 				"./e2e/github.ts",
 				"--preload",
 				"./e2e/jev.ts",
+				"--preload",
+				"./e2e/ai-providers.ts",
 				"apps/server/src/main.ts",
 			], {
 				cwd: ROOT,

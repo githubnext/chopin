@@ -129,7 +129,7 @@ Keep three operational constraints in mind:
 
 ## A remote Planner and its machine
 
-Under `HARNESS=remote`, external Planner clients and paired machines also survive overlapping restarts cleanly:
+Under `HARNESS=remote`, external Planner clients and pool machines also survive overlapping restarts cleanly:
 
 - **Persisted holds:** At the cut, the old server saves each active remote Planner's sessions, open questions, and unacknowledged answers to `planner_link_holds` with a handover window of `HANDOVER_PLANNER_WINDOW_MS`. The new server starts counting that window only once it loads the hold. While the client is reconnecting inside the window, the document still displays the machine as connected. A Chat message, `invoke_planner` call or Retry sent right then waits for the client to resume and then goes ahead; it is refused only if the window runs out without the client coming back, and the draft is kept. The composer's model picker also stays as it was: the new server tells the room what the Planner offers only once the client is back and has reported its models (or the window has run out), never a person's own account list in between.
 - **Fast client reconnect (`restart-notice`):** Clients that advertise `restart-notice` receive a `restarting` frame with `reconnectWithinMs` before the `1012` close, reconnect immediately, and retry `resume` every 250 ms on `retry` responses. If the client beats the owner's browser tab back to the new server, the server holds `resume` until the browser cookie restores the session. See [Agent connection](agent-connection.md#when-the-server-is-restarting).
@@ -185,7 +185,7 @@ Key behaviors verified by the browser test:
 
 ## Deploy under load
 
-`scripts/deploy-under-load.ts` (also runnable via the manual `.github/workflows/deploy-under-load.yml` workflow) stress-tests repeated overlapping deploys with concurrent editors, MCP clients, a paired machine running a build, and continuous Planner requests:
+`scripts/deploy-under-load.ts` (also runnable via the manual `.github/workflows/deploy-under-load.yml` workflow) stress-tests repeated overlapping deploys with concurrent editors, MCP clients, a pool machine running a build, a pool machine per document running its Planner, and continuous Planner requests:
 
 ```bash
 # Against two local host processes with Caddy in Docker:

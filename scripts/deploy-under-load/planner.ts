@@ -1,16 +1,20 @@
 /**
- * A paired machine and the Planner backends it runs, as `chopin connect` does it but scripted: the
- * machine is paired with a key, polls for the Planners Chopin asks it to run and opens its
- * connection again when a new process does not know it; each backend attaches one document over
- * the agent link with a credential Chopin issued, answers each message once in the words
- * `Reply <tag>`, and after a restart does what `docs/agent-connection.md` asks of a backend:
- * connects again at once and retries a `resume` the server refuses with `retry`.
+ * Pool machines and the Planner backends they run, as `chopin connect` does it but scripted: each
+ * machine is paired with a pool pairing key the operator mints, polls for the Planners Chopin asks
+ * it to run and opens its connection again when a new process does not know it; each backend
+ * attaches one document over the agent link with a credential Chopin issued, answers each message
+ * once in the words `Reply <tag>`, and after a restart does what `docs/agent-connection.md` asks of
+ * a backend: connects again at once and retries a `resume` the server refuses with `retry`.
  */
 import { connectAgent } from "../../packages/agent-link/src/client";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
+	CONNECTOR_POOL_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
+	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_VERSION_HEADER,
 } from "../../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../../apps/connector/src/version";
@@ -21,7 +25,16 @@ import { Calls } from "./session";
 import type { AgentClient, AgentHandlers, TurnContext } from "../../packages/agent-link/src/client";
 import type { Prompt } from "./analysis";
 
-const CHECKOUT = { repository: "octo-org/score", commit: "a".repeat(40) };
+/** Who manages the run's pool: mints each machine's pairing key. */
+export const OPERATOR = "pool-operator";
+
+/** What a Linux pool machine of size 8 says of itself on every request. */
+const POOL_MACHINE = {
+	[CONNECTOR_SANDBOX_HEADER]: "mxc",
+	[CONNECTOR_GUESTS_HEADER]: "1",
+	[CONNECTOR_POOL_HEADER]: "1",
+	[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
+};
 
 export type Machine = {
 	credential(document: string): Promise<string | undefined>;
@@ -30,60 +43,28 @@ export type Machine = {
 	disconnect(): Promise<unknown>;
 };
 
-/**
- * A pairing key for the person who owns `cookie`'s session, as the machines page mints one after
- * the machine is authorized with GitHub, which the fake GitHub returns from at once.
- */
-export async function mintPairingKey(
-	origin: string,
-	cookie: string,
-	handle: string,
-): Promise<string> {
-	let started = await fetch(`${origin}/auth/github/connector?key`, {
-		headers: { cookie },
-		redirect: "manual",
-	});
-	let authorize = new URL(started.headers.get("location")!);
-	let back = new URL(authorize.searchParams.get("redirect_uri")!);
-	back.searchParams.set("code", `e2e-${handle}`);
-	back.searchParams.set("state", authorize.searchParams.get("state")!);
-	let jar = [
-		cookie,
-		...(started.headers as Headers & { getSetCookie(): string[] }).getSetCookie().map(value =>
-			value.split(";", 1)[0]!
-		),
-	].join("; ");
-	let callback = await fetch(back, { headers: { cookie: jar }, redirect: "manual" });
-	if (callback.status !== 302 && callback.status !== 303) {
-		throw new Error(`authorizing the machine failed: ${callback.status}`);
-	}
-	let known = new Map(jar.split("; ").map(pair => pair.split(/=(.*)/s, 2) as [string, string]));
-	for (let value of (callback.headers as Headers & { getSetCookie(): string[] }).getSetCookie()) {
-		let [name, content] = value.split(";", 1)[0]!.split(/=(.*)/s, 2);
-		known.set(name!, content!);
-	}
-	let session = [...known].map(([name, content]) => `${name}=${content}`).join("; ");
-	let minted = await fetch(`${origin}/api/connector/pairing-keys`, {
+/** A one-time pool pairing key for a machine labelled `label`, which the operator signed in as `cookie` mints. */
+export async function mintPoolKey(origin: string, cookie: string, label: string): Promise<string> {
+	let minted = await fetch(`${origin}/api/pool/pairing-keys`, {
 		method: "POST",
-		headers: { cookie: session, origin, "content-type": "application/json" },
-		body: "{}",
+		headers: { cookie, origin, "content-type": "application/json" },
+		body: JSON.stringify({ label }),
 	});
-	if (!minted.ok) throw new Error(`no pairing key: ${minted.status} ${await minted.text()}`);
+	if (!minted.ok) throw new Error(`no pool pairing key: ${minted.status} ${await minted.text()}`);
 	return ((await minted.json()) as { key: string }).key;
 }
 
 /**
- * Pairs a machine for the person who owns `cookie`'s session, through the pairing key the machines
- * page mints, and connects it. `calls` tallies every request to the connector API.
+ * Pairs a pool machine labelled `label` with a key the operator signed in as `cookie` mints, and
+ * connects it. `calls` tallies every request to the connector API.
  */
 export async function pairMachine(
 	origin: string,
 	cookie: string,
-	handle: string,
 	label: string,
 	calls: Calls,
 ): Promise<Machine> {
-	let key = await mintPairingKey(origin, cookie, handle);
+	let key = await mintPoolKey(origin, cookie, label);
 	let post = (
 		what: string,
 		path: string,
@@ -97,15 +78,16 @@ export async function pairMachine(
 				"content-type": "application/json",
 				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
 				[CONNECTOR_VERSION_HEADER]: RELEASE,
+				...POOL_MACHINE,
 				...extra,
 			},
 			body: JSON.stringify(body),
 		}, expected);
-	let paired = await (await post("pair", "/api/connector/pairings", { ...CHECKOUT, label, key }))
+	let paired = await (await post("pair", "/api/connector/pairings", { pool: true, key, label }))
 		?.json() as { token: string };
 	let token = "";
 	let open = async () => {
-		let opened = await post("connect", "/api/connector/connections", { ...CHECKOUT, label }, {
+		let opened = await post("connect", "/api/connector/connections", { label, checkouts: [] }, {
 			[CONNECTOR_PLATFORM_HEADER]: "linux x64",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			authorization: `Bearer ${paired.token}`,
@@ -193,6 +175,8 @@ export async function startBackend(
 		held = Promise.withResolvers<void>();
 	};
 	let handlers: AgentHandlers = {
+		// A Planner on the pool runs each turn on its own person's AI accounts; these turns call no model.
+		ai() {},
 		// A message given to the turn this backend is running, which is quoted once, as a turn's prompt is.
 		steer(message) {
 			prompts.push({ document, tag: [...message.prompt.matchAll(TAG)].at(-1)?.[1], steered: true });
