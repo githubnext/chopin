@@ -215,7 +215,7 @@ export function windowsSetupWords(
 				: "off, so a Planner can't read your checkout. Run `chopin windows setup`."
 		}`,
 		`NTLM sign-ins to file shares: ${ntlm}`,
-		`Teammates' launches: ${WINDOWS_GUESTS}`,
+		`Teammates' launches: ${machine.pool ? WINDOWS_POOL_GUESTS : WINDOWS_GUESTS}`,
 		...machine.pool && report.signIn
 			? [
 				`Sign-in: ${
@@ -233,6 +233,13 @@ export function windowsSetupWords(
  */
 export const WINDOWS_GUESTS =
 	"not taken here. On Windows, a launch's account can read and write the folders this machine lets every signed-in account reach (C:\\ gives every account Modify on each folder made at its top), so a teammate's launch could reach yours. Teammates' work runs on their own machines, or on a Linux one; your own launches here run as before.";
+
+/**
+ * Why a pool machine takes them, as its `chopin status` says it (`runsGuestLaunches`): it holds no
+ * one's folders, and each launch's are lent to its own account alone.
+ */
+export const WINDOWS_POOL_GUESTS =
+	"taken here, each in a Windows session of its own: this pool machine runs one document's launches, holds no one's folders, and lends each launch's folders to that launch's account alone.";
 
 /**
  * A local account's name, as `--for` takes one: `<name>`, `.\<name>` or `<computer>\<name>`, the

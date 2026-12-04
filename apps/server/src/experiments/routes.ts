@@ -81,9 +81,9 @@ import {
 	NVX_RELEASE,
 	POOL_LOGIN,
 	POOL_OWNER,
+	refusesGuests,
 	serves,
 	takesGuests,
-	windows,
 } from "./connections";
 import type { Caps } from "./fair-share";
 import type { JWTVerifyGetKey } from "jose";
@@ -1151,7 +1151,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			).length
 			&& (value.owner === user
 				// A draining machine keeps a busy guest Planner, so its draining doesn't count here.
-				|| !!value.about?.guests && !windows(value)
+				|| !!value.about?.guests && !refusesGuests(value)
 					&& (isPool(value) || reaches(reachKey(machineId, channel.repositoryId))))
 		);
 	}
@@ -1206,7 +1206,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function forfeited(machineId: string, userId: string, channel: ChannelRecord) {
 		let connection = connections.newest(machineId);
 		if (!connection || connection.owner === userId || isPool(connection)) return false;
-		if (!connection.about?.guests || windows(connection)) return true;
+		if (!connection.about?.guests || refusesGuests(connection)) return true;
 		let known = reach.get(reachKey(machineId, channel.repositoryId));
 		return !!known && !known.ok && known.until > auth.clock().getTime();
 	}
@@ -1503,7 +1503,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * when asked again (P1).
 	 */
 	async function guestMay(connection: Connection, channel: ChannelRecord) {
-		return !!connection.about?.guests && !windows(connection) && (isPool(connection)
+		return !!connection.about?.guests && !refusesGuests(connection) && (isPool(connection)
 			|| await ownerReaches(connection.machineId, {
 				id: channel.repositoryId,
 				owner: channel.repositoryOwner,
@@ -3754,7 +3754,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function tooOld(machineId: string) {
 		let live = connections.machine(machineId);
 		return live.length > 0 && !live.some(value => value.about?.guests)
-			&& !live.some(value => windows(value));
+			&& !live.some(value => refusesGuests(value));
 	}
 	/**
 	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds

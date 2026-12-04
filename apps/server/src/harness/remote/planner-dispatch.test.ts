@@ -2983,6 +2983,34 @@ describe("a teammate's machine, taking builds and investigations from the line",
 		expect((await runtime.service.store.get(id))?.connectionId).toBeUndefined();
 	});
 
+	it("runs a Windows document's Planner and investigations on a Windows pool machine whose connector runs them apart", async () => {
+		let { machine, send, visit, storage, channel, url, runtime } = await dispatchServer({
+			app: teamApp().app,
+		});
+		await storage.channels.setNeeds({ id: channel.id, needs: ["os:windows"] });
+		let headers = {
+			...WINDOWS_SESSIONS,
+			[CONNECTOR_GUESTS_HEADER]: "1",
+			[CONNECTOR_CAPABILITIES_HEADER]: "os:windows,arch:x64,size:8",
+		};
+		// A person's own Windows machine takes none of it, whatever its connector says.
+		let box = await machine("rival", "U_rival", "win-box", { bare: true, headers });
+		await visit();
+		expect(await box.poll([])).toEqual({ waiting: true });
+		// A Windows pool machine, which holds no one's folders, does.
+		let pool = await machine("operator", "U_operator", "win-pool-1", {
+			bare: true,
+			pool: true,
+			headers,
+		});
+		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		expect((await runtime.plannerStarting(channel.id))?.machineId).toBe(pool.id);
+		let { id, started } = await investigate(send as never, channel.id, "member");
+		expect(started.status).toBe(200);
+		expect(await pool.call("wait_for_work")).toMatchObject({ id, kind: "experiment" });
+		expect(await box.call("wait_for_work")).toMatchObject({ waiting: true });
+	});
+
 	it("hands back what the line gave someone's machine that it hadn't started when it drains or disconnects", async () => {
 		for (let how of ["drains", "disconnects"] as const) {
 			let { machine, send, channel, runtime } = await dispatchServer();

@@ -3,6 +3,7 @@ import {
 	parseWindowsCommand,
 	saidWords,
 	WINDOWS_GUESTS,
+	WINDOWS_POOL_GUESTS,
 	WINDOWS_USAGE,
 	windowsCommand,
 	windowsSetupWords,
@@ -81,6 +82,14 @@ test("a pool machine's status says whether chopin's sign-in is an auto-logon one
 	let { autoLogon: _, ...manual } = report.signIn;
 	expect(windowsSetupWords({ ...report, signIn: manual }, { pool: true }).at(-1)).toBe(
 		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
+	);
+	// A pool machine takes the launches of the document it runs; a person's own Windows machine none.
+	expect(
+		windowsSetupWords(report, { pool: true }).find(line => line.startsWith("Teammates' launches")),
+	).toBe(`Teammates' launches: ${WINDOWS_POOL_GUESTS}`);
+	expect(WINDOWS_POOL_GUESTS).toStartWith("taken here");
+	expect(windowsSetupWords(report).find(line => line.startsWith("Teammates' launches"))).toBe(
+		`Teammates' launches: ${WINDOWS_GUESTS}`,
 	);
 	// A machine of a person's own says nothing of it: they sign in themselves.
 	expect(
