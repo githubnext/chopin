@@ -463,3 +463,11 @@ test("a token replaced since it was authenticated is issued no new one", async (
 	expect(machine.pendingToken).toBeUndefined();
 	expect("token" in await machines.issueToken(machine)).toBe(true);
 });
+
+test("a machine revoked while a token is issued to it is refused as revoked", async () => {
+	let { machines, paired, advance } = await setup();
+	advance(30_000);
+	let machine = await machines.authenticate(paired.token);
+	expect(await machines.revoke(paired.machine.id, "alice")).toBe(true);
+	expect(await failure(machines.issueToken(machine))).toBe("machine-revoked");
+});

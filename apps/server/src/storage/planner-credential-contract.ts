@@ -99,8 +99,17 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.find(b.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.find(c.digest, AT)).toEqual(c);
 
+				let token = new Uint8Array(32).fill(5);
+				let replaced = credential(later(900), { machineTokenHash: new Uint8Array(32).fill(6) });
+				let current = credential(later(900), { machineTokenHash: token });
+				for (let stored of [replaced, current]) await storage.plannerCredentials.put(stored);
+				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
+				expect(await storage.plannerCredentials.deleteReplaced(machineId, token)).toBe(2);
+				expect(await storage.plannerCredentials.find(replaced.digest, AT)).toBeUndefined();
+				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
+
 				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(1);
-				expect(await storage.plannerCredentials.find(c.digest, AT)).toBeUndefined();
+				expect(await storage.plannerCredentials.find(current.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(0);
 			} finally {
 				await storage.close();

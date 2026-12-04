@@ -78,6 +78,7 @@ export type AgentAi = {
 		input: {
 			userId: string;
 			machineId?: string;
+			machineTokenHash?: Uint8Array;
 			channelId: string;
 			sessionId: string;
 			accounts?: true;
@@ -88,6 +89,7 @@ export type AgentAi = {
 		input: {
 			userId: string;
 			machineId?: string;
+			machineTokenHash?: Uint8Array;
 			channelId: string;
 			linkId: string;
 			accounts?: true;
@@ -386,7 +388,9 @@ export function agentLink(
 	// each provider's account. A session's launch is for the person who caused its turn instead.
 	let launchedFor = {
 		userId,
-		...(machineId ? { machineId } : {}),
+		...(machine
+			? { machineId: machine.machine.id, machineTokenHash: machine.machine.tokenHash }
+			: {}),
 		...(features?.includes(AGENT_FEATURES.accountIds) ? { accounts: true as const } : {}),
 	};
 	link = new AgentLink(socket, {

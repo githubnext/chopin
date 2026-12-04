@@ -728,6 +728,11 @@ export interface PlannerCredentialStore {
 	delete(digest: Uint8Array): Promise<boolean>;
 	/** One machine's credentials, for one document or for every document; returns how many. */
 	deleteForMachine(machineId: string, channelId?: string): Promise<number>;
+	/**
+	 * One machine's credentials handed out under a token other than `tokenHash`, as replacing its
+	 * token ends them; returns how many.
+	 */
+	deleteReplaced(machineId: string, tokenHash: Uint8Array): Promise<number>;
 	deleteExpired(now: Date): Promise<number>;
 }
 
@@ -866,6 +871,11 @@ export interface AiPlaceholderStore {
 	deleteHeldLaunch(lease: Lease, launchDigest: Uint8Array, machineId: string): Promise<number>;
 	/** Every launch on a machine, as revoking it does; returns how many placeholders went. */
 	deleteForMachine(lease: Lease, machineId: string): Promise<number>;
+	/**
+	 * A machine's placeholders handed out under a token other than `tokenHash`, as replacing its
+	 * token ends them; returns how many went.
+	 */
+	deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array): Promise<number>;
 	deleteExpired(now: Date): Promise<number>;
 	/**
 	 * How many writes this process has committed that end a placeholder's authority before it

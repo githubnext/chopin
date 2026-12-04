@@ -5,7 +5,7 @@ import type { Investigation, InvestigationProvenance } from "@chopin/experiment/
 import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
-import { MachineCutoffError, MachineError } from "../auth/machines";
+import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { GitHubTokenGrant, Repository } from "../github/client";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
@@ -2596,6 +2596,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					owner: connectionOwner(machine),
 					login: owner === undefined ? POOL_LOGIN : user?.login ?? owner,
 					autoRun: machine.autoRun,
+					tokenHash: machine.tokenHash,
 					version: releaseVersion(request),
 					protocol,
 				},
@@ -2875,6 +2876,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}),
 		})
 		: undefined;
+	// What a machine's replaced token opened here ends now; elsewhere, as it is next used.
+	auth.machines.onReplaced(machine => {
+		for (let connection of connections.machine(machine.id)) {
+			if (!sameToken(machine, connection.tokenHash)) connections.revoke(connection.id);
+		}
+	});
 	// However a machine ends (its owner or the machine itself disconnects it, Chopin revokes it as
 	// its owner is no longer admitted, or its authorization is gone), its tokens are revoked at once
 	// and every build of it ends, as one whose connection a blip had already ended would not. A pool
@@ -3003,6 +3010,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			handed = await handOut(credentials, {
 				userId: live.userId,
 				machineId: machine.id,
+				machineTokenHash: machine.tokenHash,
 				channelId: live.documentId,
 				expiresAt: new Date(expiresAt),
 				owner: `run:${live.runId}`,
@@ -3049,6 +3057,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (error instanceof MachineError) return undefined;
 			throw error;
 		}
+		let minted = launch.machineToken
+			? new Uint8Array(Buffer.from(launch.machineToken, "base64url"))
+			: undefined;
+		if (!sameToken(machine, minted)) return undefined;
 		let channel = await auth.storage.channels.get(launch.documentId);
 		// A run's call is its starter's. A Planner's is made as the person whose live launch the
 		// session that made it holds, on this machine and for this document: a turn's own person,
@@ -3353,9 +3365,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** `chopin unpair`: the machine revokes itself with its own token. */
 	route("POST", "/api/connector/machine/revoke", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let machine = await auth.storage.machines.byToken(
-			new Uint8Array(createHash("sha256").update(bearer(request)).digest()),
-		);
+		let machine = await auth.machines.revoker(bearer(request));
 		if (!machine) fail("machine-revoked");
 		let owner = machineUser(machine);
 		let revoked = owner === undefined
@@ -4670,6 +4680,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				await disconnectMachine(found.connection.machineId, error.code);
 			}
 			throw error;
+		}
+		// Opened with a machine token replaced since, as another process that replaced it may not have
+		// told this one: it ends, and the connector registers again with the token it has.
+		if (!sameToken(machine, found.connection.tokenHash)) {
+			connections.revoke(found.connection.id);
+			fail("connection-unavailable");
 		}
 		let caller = await machineCaller(machine);
 		let refused = async (error: unknown, repositoryId?: string): Promise<never> => {

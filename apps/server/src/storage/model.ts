@@ -1423,6 +1423,11 @@ export type PlannerCredential = {
 	 * the machine's owner's own Planner.
 	 */
 	requester?: string;
+	/**
+	 * The hash of the machine token it was handed out under: once the machine's token is replaced it
+	 * works no more. None on one handed out before machine tokens were replaced.
+	 */
+	machineTokenHash?: Uint8Array;
 };
 
 /**
@@ -1492,6 +1497,11 @@ export type AiPlaceholder = {
 	provider: import("@chopin/protocol/ai-credentials").AiProvider;
 	/** The paired machine the launch runs on, whose revocation ends it. */
 	machineId?: string;
+	/**
+	 * The hash of the machine token it was handed out under: once the machine's token is replaced it
+	 * works no more. None on one handed out before machine tokens were replaced.
+	 */
+	machineTokenHash?: Uint8Array;
 	/** The document the launch works on, whose archiving or deletion ends it. */
 	channelId?: string;
 	/**

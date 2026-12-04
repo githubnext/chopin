@@ -1,5 +1,6 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 /**
  * Folders the connector keeps on Windows, made and checked without following links: a folder is
@@ -39,6 +40,7 @@ function open() {
 			returns: FFIType.ptr,
 		},
 		GetFileInformationByHandle: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		GetFileAttributesW: { args: [FFIType.ptr], returns: FFIType.u32 },
 		GetLastError: { args: [], returns: FFIType.u32 },
 		GetCurrentProcess: { args: [], returns: FFIType.ptr },
 		CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
@@ -388,20 +390,34 @@ export function takeSid(path: string, sid: string) {
 }
 
 /**
- * Whether the access of what `handle` opens lets anyone in but chopin's user, SYSTEM and the
- * Administrators, into it or into what it holds: an entry letting another in, inherited or not, or
- * none at all. An entry of a kind this doesn't read counts as letting another in.
+ * What changes a folder or a file, or what is in a folder: FILE_WRITE_DATA (adding a file),
+ * FILE_APPEND_DATA (adding a folder), FILE_DELETE_CHILD, DELETE, WRITE_DAC, WRITE_OWNER,
+ * GENERIC_ALL and GENERIC_WRITE.
  */
-function reachedByOthers(handle: number, path: string) {
+const WRITES = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
+
+/** How far others may reach a folder or a file, or what a folder holds: not at all, to read, or to change. */
+export type Reach = "none" | "read" | "write";
+
+/**
+ * The owner and the access of what `handle` opens, for as long as `f` runs: the owner's SID as
+ * text, and the address of its access list, 0 for none at all.
+ */
+function withSecurity<T>(
+	handle: number,
+	path: string,
+	f: (owner: string | undefined, acl: number) => T,
+) {
 	let k = api();
+	let owner = new BigUint64Array(1);
 	let acl = new BigUint64Array(1);
 	let descriptor = new BigUint64Array(1);
-	// SE_FILE_OBJECT, DACL_SECURITY_INFORMATION.
+	// SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
 	let error = k.GetSecurityInfo(
 		handle as never,
 		1,
-		0x4,
-		null,
+		0x1 | 0x4,
+		ptr(owner),
 		null,
 		ptr(acl),
 		null,
@@ -409,27 +425,154 @@ function reachedByOthers(handle: number, path: string) {
 	);
 	if (error) throw new Error(`Couldn't read ${path}'s access (Windows error ${error}).`);
 	try {
-		if (!acl[0]) return true;
-		let list = Number(acl[0]);
-		let own = new Set([currentUserSid(), ...TRUSTED, ...OWNERS]);
-		// ACL: its revision, a byte, its size, then how many entries it holds.
-		for (let index = 0; index < read.u16(list as never, 4); index++) {
-			let entry = new BigUint64Array(1);
-			if (!k.GetAce(list as never, index, ptr(entry))) {
-				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
-			}
-			let ace = Number(entry[0]);
-			// ACCESS_DENIED_ACE lets no one in; ACCESS_ALLOWED_ACE, its header, its mask, its SID, lets
-			// that SID in.
-			let type = read.u8(ace as never, 0);
-			if (type === 1) continue;
-			if (type !== 0) return true;
-			let sid = sidText(ace + 8);
-			if (!sid || !own.has(sid)) return true;
-		}
-		return false;
+		return f(sidText(Number(owner[0])), Number(acl[0]));
 	} finally {
 		k.LocalFree(Number(descriptor[0]) as never);
+	}
+}
+
+/**
+ * Each entry of the access list at `acl`, in order: its kind (ACCESS_ALLOWED_ACE 0,
+ * ACCESS_DENIED_ACE 1, others), its flags, its mask, and, for those two kinds, its SID as text.
+ */
+function* entries(acl: number, path: string) {
+	let k = api();
+	// ACL: its revision, a byte, its size, then how many entries it holds.
+	for (let index = 0; index < read.u16(acl as never, 4); index++) {
+		let entry = new BigUint64Array(1);
+		if (!k.GetAce(acl as never, index, ptr(entry))) {
+			throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+		}
+		let ace = Number(entry[0]);
+		// Its header (kind, flags, size), its mask, then its SID.
+		let type = read.u8(ace as never, 0);
+		yield {
+			type,
+			flags: read.u8(ace as never, 1),
+			mask: read.u32(ace as never, 4),
+			sid: type === 0 || type === 1 ? sidText(ace + 8) : undefined,
+		};
+	}
+}
+
+/**
+ * How far the access of what `handle` opens lets anyone but chopin's user, SYSTEM and the
+ * Administrators reach it, or what it holds: an entry letting another in, inherited or not, to
+ * change it (`WRITES`) or else to read it, or no access list at all. An entry of a kind this
+ * doesn't read counts as letting another change it.
+ */
+function othersReach(handle: number, path: string): Reach {
+	let own = new Set([currentUserSid(), ...TRUSTED, ...OWNERS]);
+	return withSecurity(handle, path, (_owner, acl) => {
+		if (!acl) return "write";
+		let reach: Reach = "none";
+		for (let entry of entries(acl, path)) {
+			if (entry.type === 1) continue;
+			if (entry.type !== 0) return "write";
+			if (entry.sid && own.has(entry.sid)) continue;
+			if (entry.mask & WRITES) return "write";
+			reach = "read";
+		}
+		return reach;
+	});
+}
+
+let mine: Set<string> | undefined;
+
+/** The SIDs this process acts as: its user's, and its token's enabled groups'. */
+function mySids(): Set<string> {
+	if (mine) return mine;
+	let k = api();
+	let token = new BigUint64Array(1);
+	// TOKEN_QUERY.
+	if (!k.OpenProcessToken(k.GetCurrentProcess(), 0x8, ptr(token))) {
+		throw new Error(`Couldn't read which Windows groups chopin runs in (${k.GetLastError()}).`);
+	}
+	try {
+		let size = new Uint32Array(1);
+		// TokenGroups.
+		k.GetTokenInformation(Number(token[0]) as never, 2, null, 0, ptr(size));
+		let groups = new BigUint64Array(Math.ceil(size[0]! / 8));
+		if (
+			!k.GetTokenInformation(
+				Number(token[0]) as never,
+				2,
+				ptr(groups),
+				groups.byteLength,
+				ptr(size),
+			)
+		) {
+			throw new Error(`Couldn't read which Windows groups chopin runs in (${k.GetLastError()}).`);
+		}
+		let sids = new Set([currentUserSid()]);
+		// TOKEN_GROUPS: how many, then each group's SID_AND_ATTRIBUTES, its SID's address and its
+		// attributes, from the eighth byte.
+		let at = ptr(groups);
+		for (let index = 0; index < read.u32(at, 0); index++) {
+			let attributes = read.u32(at, 8 + index * 16 + 8);
+			// SE_GROUP_ENABLED, and not SE_GROUP_USE_FOR_DENY_ONLY.
+			if (!(attributes & 0x4) || attributes & 0x10) continue;
+			let sid = sidText(read.ptr(at, 8 + index * 16));
+			if (sid) sids.add(sid);
+		}
+		return mine = sids;
+	} finally {
+		k.CloseHandle(Number(token[0]) as never);
+	}
+}
+
+/**
+ * Whether this process may change the folder `path`, or what it holds: it owns it, so may change
+ * its access, or its access lets this process's user or one of its groups change it. A folder it
+ * can't read the access of is not.
+ */
+function changeable(path: string) {
+	let k = api();
+	let name = wide(path);
+	// READ_CONTROL; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+	// FILE_FLAG_OPEN_REPARSE_POINT.
+	let handle = k.CreateFileW(ptr(name), 0x20000, 0x7, null, 3, 0x02000000 | 0x00200000, null);
+	if (!valid(handle)) return false;
+	try {
+		let sids = mySids();
+		return withSecurity(handle as number, path, (owner, acl) => {
+			if (!acl || owner && sids.has(owner)) return true;
+			for (let entry of entries(acl, path)) {
+				// INHERIT_ONLY_ACE applies to what the folder holds, not to it.
+				if (entry.flags & 0x8 || !(entry.mask & WRITES)) continue;
+				if (entry.type !== 0 && entry.type !== 1) return true;
+				if (entry.type === 0 && entry.sid && sids.has(entry.sid)) return true;
+			}
+			return false;
+		});
+	} finally {
+		k.CloseHandle(handle);
+	}
+}
+
+/**
+ * Refuses chopin's state folder `path`, as given, where it, or a folder it is in that this process
+ * may change, is a link (a junction or a symbolic link): protecting it, and keeping the token in
+ * it, would land in what the link leads to. A link where this process may change nothing, as
+ * Windows' own are, is followed.
+ */
+export function checkStatePath(path: string) {
+	let k = api();
+	for (let at = resolve(path), first = true;; first = false) {
+		let parent = dirname(at);
+		let attributes = k.GetFileAttributesW(ptr(wide(at)));
+		// INVALID_FILE_ATTRIBUTES for what isn't there yet; FILE_ATTRIBUTE_REPARSE_POINT.
+		if (
+			attributes !== 0xffffffff && attributes & 0x400
+			&& (first || parent === at || changeable(parent))
+		) {
+			throw new Error(
+				`${at} is a link, which chopin never follows to keep this machine's token. Give a folder `
+					+ "of your own with --base-dir or CHOPIN_HOME.",
+			);
+		}
+		if (parent === at) return;
+		at = parent;
 	}
 }
 
@@ -439,10 +582,10 @@ function reachedByOthers(handle: number, path: string) {
  * of where it is reaches it (outside the profile, C:\'s every signed-in user's Modify, every launch's
  * account among them). Made where it isn't there yet. Set through a handle to the folder itself,
  * never what a link in its place leads to; Windows carries the change to what is inside, which
- * keeps its own entries (what chopin lends there). Answers whether anyone else could reach it, or
- * what it holds, before.
+ * keeps its own entries (what chopin lends there). Answers how far others could reach it, or what
+ * it holds, before (`Reach`).
  */
-export function protectStateFolder(path: string) {
+export function protectStateFolder(path: string): Reach {
 	let k = api();
 	try {
 		mkdirSync(path, { recursive: true });
@@ -458,7 +601,7 @@ export function protectStateFolder(path: string) {
 		// READ_CONTROL | WRITE_DAC; SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
 		// PROTECTED_DACL_SECURITY_INFORMATION, carried to what is inside.
 		return asOwnFolder(path, 0x20000 | 0x40000, handle => {
-			let reached = reachedByOthers(handle, path);
+			let reached = othersReach(handle, path);
 			let error = k.SetSecurityInfo(
 				handle as never,
 				1,
@@ -474,14 +617,16 @@ export function protectStateFolder(path: string) {
 	});
 }
 
+/** What is at a path in chopin's state folder (`stateEntry`). */
+export type StateEntry = { owned: boolean; links: number; folder: boolean; reach: Reach };
+
 /**
  * What is at `path`, read through a handle to it, never what a link there leads to: whether
- * chopin's user, SYSTEM or the Administrators own it, how many names it has, and whether it is a
- * folder. None where nothing is; one whose owner chopin may not read is another's.
+ * chopin's user, SYSTEM or the Administrators own it, how many names it has, whether it is a
+ * folder, and how far its own access lets others reach it. None where nothing is; one whose owner
+ * chopin may not read is another's.
  */
-export function stateEntry(
-	path: string,
-): { owned: boolean; links: number; folder: boolean } | undefined {
+export function stateEntry(path: string): StateEntry | undefined {
 	let k = api();
 	let name = wide(path);
 	// READ_CONTROL | FILE_READ_ATTRIBUTES; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
@@ -499,7 +644,7 @@ export function stateEntry(
 		let error = k.GetLastError();
 		// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND; ERROR_ACCESS_DENIED.
 		if (error === 2 || error === 3) return undefined;
-		if (error === 5) return { owned: false, links: 1, folder: false };
+		if (error === 5) return { owned: false, links: 1, folder: false, reach: "write" };
 		throw new Error(`Couldn't open ${path} (Windows error ${error}).`);
 	}
 	try {
@@ -508,22 +653,13 @@ export function stateEntry(
 		if (!k.GetFileInformationByHandle(handle, ptr(info))) {
 			throw new Error(`Couldn't read what ${path} is (Windows error ${k.GetLastError()}).`);
 		}
-		let owner = new BigUint64Array(1);
-		let descriptor = new BigUint64Array(1);
-		// SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION.
-		let error = k.GetSecurityInfo(handle, 1, 0x1, ptr(owner), null, null, null, ptr(descriptor));
-		if (error) throw new Error(`Couldn't read who owns ${path} (Windows error ${error}).`);
-		let sid: string | undefined;
-		try {
-			sid = sidText(Number(owner[0]));
-		} finally {
-			k.LocalFree(Number(descriptor[0]) as never);
-		}
+		let sid = withSecurity(handle as number, path, owner => owner);
 		return {
 			owned: !!sid && [currentUserSid(), ...TRUSTED].includes(sid),
 			links: info[10]!,
 			// FILE_ATTRIBUTE_DIRECTORY.
 			folder: !!(info[0]! & 0x10),
+			reach: othersReach(handle as number, path),
 		};
 	} finally {
 		k.CloseHandle(handle);

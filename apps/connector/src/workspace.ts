@@ -12,7 +12,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, sep, win32 } from "node:path";
+import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import type { RunInput } from "@chopin/experiment";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -83,17 +83,18 @@ export async function workspace(path: string) {
 /**
  * Where the machine token, locks and worktrees live: `--base-dir`, CHOPIN_HOME, or the default, where
  * it really is. A link in its path (a home folder whose `~/.local` is a link to another disk) is
- * followed, so every path under it, which its microVMs are given, is one they have.
+ * followed, so every path under it, which its microVMs are given, is one they have. On Windows it is
+ * taken as given, never followed: there a link in it is refused (`secureState`), as one another
+ * account made could lead chopin's token into a folder of its choosing.
  */
 export function stateDirectory() {
-	return realFolder(
-		process.env.CHOPIN_HOME || process.env.CHOPIN_CONNECTOR_STATE_DIR
-			|| join(
-				process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
-				"chopin",
-				"connector",
-			),
-	);
+	let given = process.env.CHOPIN_HOME || process.env.CHOPIN_CONNECTOR_STATE_DIR
+		|| join(
+			process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
+			"chopin",
+			"connector",
+		);
+	return process.platform === "win32" ? resolve(given) : realFolder(given);
 }
 
 /** `path` where it really is: the links among the folders of it that exist followed. */

@@ -347,9 +347,23 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiPlaceholders.find(second.digest, AT)).toBeUndefined();
 				expect(await storage.aiPlaceholders.find(elsewhere.digest, AT)).toEqual(elsewhere);
 
+				let token = bytes(32);
+				let replaced = placeholder({ launchId: id("launch"), machineTokenHash: bytes(32) });
+				let older = placeholder({ launchId: id("launch") });
+				let current = placeholder({ launchId: id("launch"), machineTokenHash: token });
+				for (let stored of [replaced, older, current]) await storage.aiPlaceholders.put([stored]);
+				expect(await storage.aiPlaceholders.find(current.digest, AT)).toEqual(current);
+				let before = storage.aiPlaceholders.cutoffs();
+				expect(await storage.aiPlaceholders.deleteReplaced(lease, machineId, token)).toBe(2);
+				expect(storage.aiPlaceholders.cutoffs()).toBe(before + 1);
+				expect(await storage.aiPlaceholders.find(replaced.digest, AT)).toBeUndefined();
+				expect(await storage.aiPlaceholders.find(older.digest, AT)).toBeUndefined();
+				expect(await storage.aiPlaceholders.find(current.digest, AT)).toEqual(current);
+				expect(await storage.aiPlaceholders.find(elsewhere.digest, AT)).toEqual(elsewhere);
+
 				let onMachine = placeholder({ launchId: id("launch") });
 				await storage.aiPlaceholders.put([onMachine]);
-				expect(await storage.aiPlaceholders.deleteForMachine(lease, machineId)).toBe(1);
+				expect(await storage.aiPlaceholders.deleteForMachine(lease, machineId)).toBe(2);
 				expect(await storage.aiPlaceholders.find(onMachine.digest, AT)).toBeUndefined();
 				expect(await storage.aiPlaceholders.find(elsewhere.digest, AT)).toEqual(elsewhere);
 			} finally {

@@ -34,6 +34,7 @@ import {
 	runAgentsIn,
 	secureState,
 	SELF,
+	type StateAccess,
 	unpair,
 	vmIdentity,
 } from "./machine";
@@ -153,7 +154,19 @@ export type Injected = {
 	openSandbox?: typeof openMachineSandbox;
 	/** How often a machine that can't run microVMs any more checks whether it can again. */
 	runsAgainMs?: number;
+	/** What stands in for Windows' access to the state folder (`StateAccess`). */
+	state?: StateAccess;
 };
+
+/**
+ * The state folder, made private and what it keeps checked (`secureState`), which every command
+ * does before it reads or writes anything there, config.json and the log included.
+ */
+async function securedState(injected: Injected) {
+	let directory = stateDirectory();
+	await secureState(directory, injected.state);
+	return directory;
+}
 
 /** How often a machine that can't run microVMs any more checks whether it can again. */
 const RUNS_AGAIN_MS = 30_000;
@@ -162,8 +175,8 @@ const RUNS_AGAIN_MS = 30_000;
 async function statusCommand(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, { flags: ["json"] });
 	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} status [--json]`);
+	let directory = await securedState(injected);
 	let chosen = await chosenServer();
-	let directory = stateDirectory();
 	let report = await collectStatus({
 		directory,
 		server: chosen.origin,
@@ -237,6 +250,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let run = interruptible();
 	try {
 		runAgentsIn(support);
+		await securedState(injected);
 		let url = await server();
 		let token = await pair({
 			url,
@@ -317,9 +331,10 @@ function sayStore(output: ReturnType<typeof createOutput>, outcome: MachineStore
 }
 
 /** `unpair`: revoke this machine's token on the server and delete it here. */
-async function unpairCommand(args: string[]) {
+async function unpairCommand(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args);
 	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} unpair`);
+	await securedState(injected);
 	let url = await server();
 	let result = await unpair(url, stateDirectory());
 	forgetMachineStore(stateDirectory());
@@ -531,7 +546,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 		],
 	});
 	let service = parsed.flags.has("service");
-	let directory = stateDirectory();
+	// Its state folder, which holds this machine's token, is its user's alone, and what it keeps
+	// there checked, before anything there is read: the service's settings, the log, the checkouts.
+	let directory = await securedState(injected);
 	let saved = service ? (await readConfig(directory)).service?.settings : undefined;
 	if (
 		service
@@ -746,9 +763,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
-		// Its state folder, which holds this machine's token, is its user's alone before anything runs,
-		// and a token in it that may have been read is replaced before it is used.
-		await secureState(directory);
 		// One connector runs for a base dir: it is the machine, serving every repository. It holds the
 		// base dir before it opens the microVMs, whose images it builds and prunes there.
 		release = await lockWorkspace(directory, directory, {
@@ -1418,7 +1432,7 @@ async function serviceCommand(args: string[], injected: Injected = {}) {
 		return;
 	}
 	if (parsed.positional.length || parsed.rest) throw new Error(SERVICE_USAGE);
-	let directory = stateDirectory();
+	let directory = await securedState(injected);
 	let host = injected.host ?? systemHost();
 	let output = createOutput();
 	let lines = (notes: string[]) => notes.map(note => output.style.dim(`  ${note}`));
@@ -1578,6 +1592,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 			if (parsed.positional.length > 1 || parsed.rest) {
 				throw new Error(`Usage: ${SELF} update [version] [--allow-downgrade] [--yes]`);
 			}
+			await securedState(injected);
 			await update({
 				version: parsed.positional[0],
 				allowDowngrade: parsed.flags.has("allow-downgrade"),
@@ -1589,7 +1604,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		else if (mode === "service") await serviceCommand(args, injected);
 		else if (mode === "status") await statusCommand(args, injected);
 		else if (mode === "pair") await pairCommand(args, injected);
-		else if (mode === "unpair") await unpairCommand(args);
+		else if (mode === "unpair") await unpairCommand(args, injected);
 		else if (mode === "windows") await windowsCommand(args);
 		else if (mode === "version" || mode === "--version" || mode === "-v") {
 			console.log(`chopin ${VERSION}`);

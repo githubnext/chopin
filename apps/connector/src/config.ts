@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SandboxSettings } from "./sandbox-policy";
@@ -83,13 +84,28 @@ export async function readConfig(directory: string): Promise<Config> {
 	}
 }
 
-/** Read, change and write config.json whole, through a temporary file and a rename. */
+/**
+ * Read, change and write config.json whole, through a temporary file and a rename. The file is
+ * made, never opened: one already at its random name, as a launch could have put there, is passed
+ * over for another name.
+ */
 export async function updateConfig(directory: string, change: (value: Config) => void) {
 	await mkdir(directory, { recursive: true, mode: 0o700 });
 	let value = await readConfig(directory);
 	change(value);
 	let path = configFile(directory);
-	let temporary = `${path}.${process.pid}.tmp`;
-	await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", { mode: 0o600 });
-	await rename(temporary, path);
+	for (;;) {
+		let temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+		try {
+			await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", {
+				mode: 0o600,
+				flag: "wx",
+			});
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+			throw error;
+		}
+		await rename(temporary, path);
+		return;
+	}
 }

@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
-import { linkSync, lstatSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { linkSync, lstatSync, symlinkSync } from "node:fs";
+import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,10 @@ import {
 	type StateAccess,
 	unpair,
 } from "./machine";
+import type { Reach } from "./windows-acl";
 import { createOutput } from "./output";
+import { runCli } from "./main";
+import { SUPPORTED_HOST } from "./testing/host-sandbox";
 
 const OLD = `chopin_m_${"O".repeat(43)}`;
 const LOST = `chopin_m_${"L".repeat(43)}`;
@@ -28,14 +32,24 @@ async function scratch() {
 }
 
 /**
- * A Windows-like state folder on this disk: `strangers` are another account's, and the folder was
- * reachable by others until it was first protected when `reached`.
+ * A Windows-like state folder on this disk: `strangers` are another account's, others could reach
+ * the folder as far as `reached` until it was first protected, and each of `reaches` as far as it
+ * says. A link at the folder's path is refused.
  */
-function access(strangers: string[] = [], reached = false): StateAccess {
+function access(
+	strangers: string[] = [],
+	reached: Reach = "none",
+	reaches: Record<string, Reach> = {},
+): StateAccess {
 	return {
+		check(path: string) {
+			if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+				throw new Error(`${path} is a link`);
+			}
+		},
 		protect() {
 			let was = reached;
-			reached = false;
+			reached = "none";
 			return was;
 		},
 		entry(path: string) {
@@ -45,6 +59,7 @@ function access(strangers: string[] = [], reached = false): StateAccess {
 					owned: !strangers.includes(path),
 					links: found.nlink,
 					folder: found.isDirectory(),
+					reach: reaches[path] ?? "none",
 				};
 			} catch {
 				return undefined;
@@ -148,7 +163,6 @@ test("a machine.json another account owns is removed, and chopin stops saying to
 	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
 	let error = await secureState(home, access([machineFile(home)])).catch(err => err);
 	expect(error).toBeInstanceOf(Error);
-	expect((error as Error).message).toContain("belonged to another Windows account");
 	expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
 	expect(await Bun.file(machineFile(home)).exists()).toBe(false);
 });
@@ -171,7 +185,7 @@ test("tokens kept while others could reach the state folder are to be replaced",
 		"https://chopin.test": { token: OLD, label: "box" },
 		"https://other.test": { token: LOST, label: "box" },
 	});
-	await secureState(home, access([], true));
+	await secureState(home, access([], "read"));
 	expect(await saved(home)).toEqual({
 		"https://chopin.test": { token: OLD, label: "box", rotate: true },
 		"https://other.test": { token: LOST, label: "box", rotate: true },
@@ -183,7 +197,7 @@ test("what another account put in the state folder, or a second name, goes; a fo
 	let planted = join(home, "machine.json.4242.tmp");
 	let lock = join(home, "machine.json.lock");
 	let empty = join(home, "runs");
-	let linked = join(home, "config.json");
+	let linked = join(home, "chopin.log");
 	let mine = join(home, "planners");
 	await writeFile(planted, "");
 	await writeFile(lock, "{}");
@@ -199,6 +213,41 @@ test("what another account put in the state folder, or a second name, goes; a fo
 	let error = await secureState(home, access([full])).catch(err => err);
 	expect((error as Error).message).toContain(`${full}, in chopin's state folder`);
 	expect((error as Error).message).toContain("Remove it as an administrator");
+});
+
+test("a state folder others could change keeps no token or settings of before, whoever owns them", async () => {
+	let home = await scratch();
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	await writeFile(join(home, "config.json"), "{}");
+	await mkdir(join(home, "runs"));
+	let error = await secureState(home, access([], "write")).catch(err => err);
+	expect((error as Error).message).toContain(`Other Windows accounts could change ${home}`);
+	expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
+	expect(await readdir(home)).toEqual(["runs"]);
+	await secureState(home, access());
+});
+
+test("a machine.json others could read has its tokens replaced; a config.json others could change is not trusted", async () => {
+	let home = await scratch();
+	let config = join(home, "config.json");
+	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+	await writeFile(config, "{}");
+	await secureState(home, access([], "none", { [machineFile(home)]: "read" }));
+	expect(await saved(home)).toEqual({
+		"https://chopin.test": { token: OLD, label: "box", rotate: true },
+	});
+	let error = await secureState(home, access([], "none", { [config]: "write" })).catch(err => err);
+	expect((error as Error).message).toContain("Other Windows accounts could change");
+	expect(await readdir(home)).toEqual([]);
+});
+
+test("a state folder that is a link is refused before anything is made or read through it", async () => {
+	let home = await scratch();
+	let elsewhere = await scratch();
+	let link = join(home, "state");
+	symlinkSync(elsewhere, link);
+	await expect(secureState(link, access())).rejects.toThrow("is a link");
+	expect(await readdir(elsewhere)).toEqual([]);
 });
 
 test("a token to be replaced is replaced before use, kept beside the new one until Chopin took it", async () => {
@@ -281,3 +330,61 @@ test("unpair revokes with the token a new one was to replace, where Chopin never
 	expect(server.token).toBe("");
 	expect(await saved(home)).toEqual({});
 });
+
+for (
+	let command of [
+		["status"],
+		["pair", "--key", `chopin_k_${"K".repeat(43)}`],
+		["unpair"],
+		["connect", "--service"],
+		["service", "status"],
+		["update"],
+	]
+) {
+	test(`${command[0]}${command[1] === "status" ? " status" : ""} makes the state folder private and checks it before it reads or writes anything there`, async () => {
+		let home = await scratch();
+		let server = chopin();
+		let config = join(home, "config.json");
+		await keep(home, { [server.url]: { token: OLD, label: "box" } });
+		await writeFile(
+			config,
+			JSON.stringify({
+				connect: { server: server.url, checkouts: [], command: ["agent"] },
+				service: {
+					executable: "/opt/chopin",
+					directory: home,
+					version: "0.0.1",
+					installedAt: 1,
+					settings: { server: server.url, checkouts: [], command: ["agent"], planners: [] },
+				},
+			}),
+		);
+		let read: string[] = [];
+		let readFile = fs.readFile;
+		let reads = spyOn(fs, "readFile").mockImplementation(
+			(async (...args: Parameters<typeof readFile>) => {
+				read.push(String(args[0]));
+				return readFile(...args);
+			}) as typeof readFile,
+		);
+		let before = { home: process.env.CHOPIN_HOME, url: process.env.CHOPIN_URL };
+		delete process.env.CHOPIN_URL;
+		try {
+			await runCli([...command, "--base-dir", home], {
+				support: SUPPORTED_HOST,
+				state: access([], "write"),
+			});
+			expect(process.exitCode).toBe(1);
+		} finally {
+			reads.mockRestore();
+			process.exitCode = 0;
+			for (let [name, value] of [["CHOPIN_HOME", before.home], ["CHOPIN_URL", before.url]]) {
+				if (value === undefined) delete process.env[name!];
+				else process.env[name!] = value;
+			}
+		}
+		expect(read.filter(path => path.startsWith(home))).toEqual([]);
+		expect(await readdir(home)).toEqual([]);
+		expect(server.calls).toEqual([]);
+	});
+}

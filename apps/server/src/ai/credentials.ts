@@ -6,6 +6,7 @@ import {
 	isSubscriptionProvider,
 } from "@chopin/protocol/ai-credentials";
 
+import { sameToken } from "../auth/machines";
 import { decrypted, encrypted, imported } from "../auth/session";
 import {
 	COPILOT_ANSWER_MS,
@@ -345,6 +346,8 @@ export type AiLaunch = {
 	userId: string;
 	/** The paired machine the launch runs on; revoking it ends the launch. */
 	machineId?: string;
+	/** The hash of the machine token it was asked for with; replacing that token ends the launch. */
+	machineTokenHash?: Uint8Array;
 	/** The document the launch works on; archiving or deleting it ends the launch. */
 	channelId?: string;
 	expiresAt: Date;
@@ -1124,7 +1127,10 @@ export class AiCredentials {
 			input.channelId ? this.#storage.aiPlaceholders.generation(input.channelId) : undefined,
 			Promise.all(rows.map(row => this.#storage.aiPlaceholders.find(row.digest, now))),
 		]);
-		if (input.machineId && (!machine || machine.revokedAt)) return false;
+		if (
+			input.machineId
+			&& (!machine || machine.revokedAt || !sameToken(machine, input.machineTokenHash))
+		) return false;
 		if (stored.some(row => !row)) return false;
 		return open === generation;
 	}
@@ -1229,6 +1235,9 @@ export class AiCredentials {
 			userId: input.userId,
 			provider: grant.provider,
 			...(input.machineId ? { machineId: input.machineId } : {}),
+			...(input.machineId && input.machineTokenHash
+				? { machineTokenHash: input.machineTokenHash }
+				: {}),
 			...(input.channelId ? { channelId: input.channelId, generation } : {}),
 			...(input.owner ? { owner: input.owner } : {}),
 			account: grant.account,
@@ -1421,6 +1430,11 @@ export class AiCredentials {
 	/** Ends every launch on a machine, as revoking it does. */
 	async machineEnded(machineId: string): Promise<void> {
 		await this.#storage.aiPlaceholders.deleteForMachine(this.#lease(), machineId);
+	}
+
+	/** Ends every launch on a machine asked for with a token other than `tokenHash`, its own now. */
+	async machineTokenReplaced(machineId: string, tokenHash: Uint8Array): Promise<void> {
+		await this.#storage.aiPlaceholders.deleteReplaced(this.#lease(), machineId, tokenHash);
 	}
 
 	/**
@@ -1776,7 +1790,10 @@ export class AiCredentials {
 			placeholder.channelId ? this.#storage.channels.get(placeholder.channelId) : undefined,
 			placeholder.owner ? this.#ownerLive(placeholder) : true,
 		]);
-		if (placeholder.machineId && (!machine || machine.revokedAt)) return false;
+		if (
+			placeholder.machineId
+			&& (!machine || machine.revokedAt || !sameToken(machine, placeholder.machineTokenHash))
+		) return false;
 		if (placeholder.channelId && (!channel || channel.archivedAt)) return false;
 		return owned;
 	}

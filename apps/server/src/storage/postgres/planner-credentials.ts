@@ -8,10 +8,11 @@ type CredentialRow = {
 	channelId: string;
 	expiresAt: Date | string;
 	requester: string | null;
+	machineTokenHash: Uint8Array | null;
 };
 
 const COLUMNS = `digest, machine_id AS "machineId", channel_id AS "channelId",
-	expires_at AS "expiresAt", requester_id AS "requester"`;
+	expires_at AS "expiresAt", requester_id AS "requester", machine_token_hash AS "machineTokenHash"`;
 
 function credential(row: CredentialRow): PlannerCredential {
 	return {
@@ -20,6 +21,7 @@ function credential(row: CredentialRow): PlannerCredential {
 		channelId: row.channelId,
 		expiresAt: new Date(row.expiresAt),
 		...(row.requester === null ? {} : { requester: row.requester }),
+		...(row.machineTokenHash ? { machineTokenHash: new Uint8Array(row.machineTokenHash) } : {}),
 	};
 }
 
@@ -31,10 +33,13 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	put(credential: PlannerCredential) {
 		return this.run("save a Planner credential", async () => {
 			await this.sql`
-				INSERT INTO planner_credentials (digest, machine_id, channel_id, expires_at, requester_id)
+				INSERT INTO planner_credentials (
+					digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash
+				)
 				VALUES (
 					${credential.digest}, ${credential.machineId}, ${credential.channelId},
-					${credential.expiresAt}, ${credential.requester ?? null}
+					${credential.expiresAt}, ${credential.requester ?? null},
+					${credential.machineTokenHash ?? null}
 				)
 			`;
 		});
@@ -79,6 +84,16 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				DELETE FROM planner_credentials
 				WHERE machine_id = ${machineId}
 					${channelId === undefined ? this.sql`` : this.sql`AND channel_id = ${channelId}`}
+				RETURNING machine_id AS "machineId"
+			`;
+			return removed.length;
+		});
+	}
+	deleteReplaced(machineId: string, tokenHash: Uint8Array) {
+		return this.run("remove a machine's Planner credentials of a replaced token", async () => {
+			let removed = await this.sql<{ machineId: string }[]>`
+				DELETE FROM planner_credentials
+				WHERE machine_id = ${machineId} AND machine_token_hash IS DISTINCT FROM ${tokenHash}
 				RETURNING machine_id AS "machineId"
 			`;
 			return removed.length;
