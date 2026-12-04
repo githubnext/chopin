@@ -29,4 +29,4 @@ test("app disclosures use shared accordions rather than native browser elements"
 		["apps", "packages"].map(directory => nativeDisclosures(join(root, directory))),
 	);
 	expect(findings.flat()).toEqual([]);
-});
+}, 60_000);

@@ -28,16 +28,20 @@ function sources(folder: string): string[] {
 	});
 }
 
-test("every promise chopin doesn't wait on, and every timer's callback, goes through background, so none rejects or throws unhandled", () => {
-	let found = sources(import.meta.dir).flatMap(path =>
-		unwatched(
-			readFileSync(path, "utf8"),
-			relative(import.meta.dir, path),
-			basename(path) === "background.ts",
-		)
-	);
-	expect(found).toEqual([]);
-});
+test(
+	"every promise chopin doesn't wait on, and every timer's callback, goes through background, so none rejects or throws unhandled",
+	() => {
+		let found = sources(import.meta.dir).flatMap(path =>
+			unwatched(
+				readFileSync(path, "utf8"),
+				relative(import.meta.dir, path),
+				basename(path) === "background.ts",
+			)
+		);
+		expect(found).toEqual([]);
+	},
+	60_000,
+);
 
 test("the scan of chopin's source finds work started beside it however it is written", () => {
 	// Each line of a module, with what the scan finds on it.

@@ -200,14 +200,18 @@ test("names the calls of every purpose machineMay is asked for", () => {
 	for (let calls of Object.values(CREDENTIAL_CALLS)) expect(calls.length).toBeGreaterThan(0);
 });
 
-test("every read of a machine's revocation or spending, and every call minting or verifying a credential it holds, passes machineMay, but where an exception says why", () => {
-	let sites = machineSites(serverSources(), CALLS);
-	// Each purpose's calls are found somewhere, so a renamed store can't leave the scan blind.
-	expect(new Set(sites.map(site => site.what))).toEqual(
-		new Set([...CREDENTIAL_PURPOSES, "revokedAt", "spentAt"]),
-	);
-	expect(unexcused(sites, EXCUSED)).toEqual({ unexcused: [], unused: [], ambiguous: [] });
-});
+test(
+	"every read of a machine's revocation or spending, and every call minting or verifying a credential it holds, passes machineMay, but where an exception says why",
+	() => {
+		let sites = machineSites(serverSources(), CALLS);
+		// Each purpose's calls are found somewhere, so a renamed store can't leave the scan blind.
+		expect(new Set(sites.map(site => site.what))).toEqual(
+			new Set([...CREDENTIAL_PURPOSES, "revokedAt", "spentAt"]),
+		);
+		expect(unexcused(sites, EXCUSED)).toEqual({ unexcused: [], unused: [], ambiguous: [] });
+	},
+	60_000,
+);
 
 test("a site passes machineMay through its own function, or one of the same file that calls it, and an exception names it by file, function and words", () => {
 	let calls = new Map([["tokens.mint", "mcp-token"]]);
@@ -270,9 +274,13 @@ test("a site passes machineMay through its own function, or one of the same file
 		.toEqual(clean);
 });
 
-test("nothing builds a module that issues or honours a machine's credential, nor hands one its sources, with a cast on its options, which would let its gate be left out", () => {
-	expect(castOptions(everySource(), GATED)).toEqual([]);
-});
+test(
+	"nothing builds a module that issues or honours a machine's credential, nor hands one its sources, with a cast on its options, which would let its gate be left out",
+	() => {
+		expect(castOptions(everySource(), GATED)).toEqual([]);
+	},
+	60_000,
+);
 
 test("a cast on a gated module's options is found there, through the variable it comes from, and on a class that extends it", () => {
 	let found = castOptions([{

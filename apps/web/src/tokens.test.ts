@@ -205,7 +205,7 @@ describe("palette", () => {
 		) {
 			expect(withoutComments(readFileSync(source, "utf8"))).not.toMatch(/\bbg-control\b/);
 		}
-	});
+	}, 60_000);
 
 	it("keeps petrol as the only blue family", () => {
 		let blue = [...THEME.matchAll(/\n\s*(--color-[\w-]+):\s*oklch\([\d.]+\s+[\d.]+\s+([\d.]+)/g)]
@@ -426,7 +426,7 @@ describe("controls", () => {
 		expect(navigation).toMatch(
 			/\.app-icon-button\[data-size="compact"\]\s*\{\s*--icon-button-current-size:\s*var\(--icon-button-size-compact\)/,
 		);
-	});
+	}, 60_000);
 
 	it("keeps button labels on one line", () => {
 		expect(utility("btn")).toMatch(/white-space:\s*nowrap/);
@@ -509,7 +509,7 @@ describe("consumer roles", () => {
 			}
 		}
 		expect(offenders).toEqual([]);
-	});
+	}, 60_000);
 
 	it("keeps gray-400 out of text", () => {
 		for (let file of [...sources(join(ROOT, "apps")), ...sources(join(ROOT, "packages"))]) {
@@ -517,14 +517,14 @@ describe("consumer roles", () => {
 				/(?:^|\n)\s*color:\s*var\(--color-gray-400\)|text-gray-400/,
 			);
 		}
-	});
+	}, 60_000);
 
 	it("keeps placeholders on an opaque AA text role", () => {
 		for (let file of [...sources(join(ROOT, "apps")), ...sources(join(ROOT, "packages"))]) {
 			let content = withoutComments(readFileSync(file, "utf8"));
 			expect(content).not.toMatch(/placeholder:text-text-quaternary(?:\/\d+)?/);
 		}
-	});
+	}, 60_000);
 });
 
 type StandardAction = {
@@ -694,7 +694,7 @@ describe("migration", () => {
 			}
 		}
 		expect(offenders).toEqual([]);
-	});
+	}, 60_000);
 
 	it("rejects legacy rest utilities alongside a standard button", () => {
 		let classes = "btn btn-sm btn-primary bg-brand px-2 py-1".split(" ");

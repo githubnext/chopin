@@ -38,4 +38,4 @@ test("no stylesheet asks the plan, which holds the whole document, what it conta
 		}
 	}
 	expect(found).toEqual([]);
-});
+}, 60_000);

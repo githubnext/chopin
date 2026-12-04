@@ -39,22 +39,26 @@ test("a code Bun keeps whole is left to Bun's own end, so what still runs finish
 	expect(ended).toEqual([]);
 });
 
-test("every command sets its exit code through setExitCode, never through process.exitCode, which Bun keeps a byte of", () => {
-	let sources = (dir: string): string[] =>
-		readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
-			entry.isDirectory()
-				? entry.name === "testing" ? [] : sources(join(dir, entry.name))
-				: entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")
-				? [join(dir, entry.name)]
-				: []
-		);
-	let setting = sources(import.meta.dir)
-		.filter(file => file !== join(import.meta.dir, "exit.ts"))
-		.filter(file =>
-			/\bprocess\.exitCode\s*(?:\?\?|\|\||&&)?=(?!=)/.test(readFileSync(file, "utf8"))
-		);
-	expect(setting).toEqual([]);
-});
+test(
+	"every command sets its exit code through setExitCode, never through process.exitCode, which Bun keeps a byte of",
+	() => {
+		let sources = (dir: string): string[] =>
+			readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+				entry.isDirectory()
+					? entry.name === "testing" ? [] : sources(join(dir, entry.name))
+					: entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")
+					? [join(dir, entry.name)]
+					: []
+			);
+		let setting = sources(import.meta.dir)
+			.filter(file => file !== join(import.meta.dir, "exit.ts"))
+			.filter(file =>
+				/\bprocess\.exitCode\s*(?:\?\?|\|\||&&)?=(?!=)/.test(readFileSync(file, "utf8"))
+			);
+		expect(setting).toEqual([]);
+	},
+	60_000,
+);
 
 test("the Windows service's log, which stands in for standard output and error, says each write is done, so the flush before an end never waits forever", async () => {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-exit-"));

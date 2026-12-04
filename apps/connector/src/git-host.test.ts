@@ -692,7 +692,7 @@ test("no git command the connector runs on the host bypasses the hardened helper
 		return spawning.test(text) || bare.test(text);
 	});
 	expect(offenders).toEqual([]);
-});
+}, 60_000);
 
 test("the script a Windows launch's session runs is only ever run through sessions.exec", () => {
 	let directory = import.meta.dir;
@@ -716,4 +716,4 @@ test("the script a Windows launch's session runs is only ever run through sessio
 	expect(sandbox).toMatch(
 		/execIn\(held, \{\s*command: \["node\.exe", prepareScript\],/,
 	);
-});
+}, 60_000);

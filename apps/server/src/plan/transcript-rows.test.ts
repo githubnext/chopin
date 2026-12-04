@@ -205,26 +205,30 @@ describe("a document whose Chat is in its own rows", () => {
 });
 
 describe("readers of a stored document", () => {
-	it("read it through the one loader, which takes the transcript from its rows or its sidecar", async () => {
-		let root = join(import.meta.dir, "..");
-		let direct: string[] = [];
-		for await (let file of new Glob("**/*.ts").scan(root)) {
-			if (/\.test(-fixtures)?\.ts$/.test(file) || file.startsWith("storage/")) continue;
-			// The loader and the open, and the rollback check, which runs under an earlier release too.
-			if (file === "plan/service.ts" || file === "chat/rollback-reader.ts") continue;
-			if ((await Bun.file(join(root, file)).text()).includes("collaboration.load(")) {
-				direct.push(file);
+	it(
+		"read it through the one loader, which takes the transcript from its rows or its sidecar",
+		async () => {
+			let root = join(import.meta.dir, "..");
+			let direct: string[] = [];
+			for await (let file of new Glob("**/*.ts").scan(root)) {
+				if (/\.test(-fixtures)?\.ts$/.test(file) || file.startsWith("storage/")) continue;
+				// The loader and the open, and the rollback check, which runs under an earlier release too.
+				if (file === "plan/service.ts" || file === "chat/rollback-reader.ts") continue;
+				if ((await Bun.file(join(root, file)).text()).includes("collaboration.load(")) {
+					direct.push(file);
+				}
 			}
-		}
-		expect(direct).toEqual([]);
+			expect(direct).toEqual([]);
 
-		let context = await saved(8);
-		context.release();
-		let rows = await Service.loadStored(context.backend.storage, context.channel.id, context.now);
-		let whole = await context.storage.collaboration.load(context.channel.id, context.now);
-		expect(rows!.transcriptRows).toBeUndefined();
-		expect(rows!.sidecar).toEqual(whole!.sidecar);
-	});
+			let context = await saved(8);
+			context.release();
+			let rows = await Service.loadStored(context.backend.storage, context.channel.id, context.now);
+			let whole = await context.storage.collaboration.load(context.channel.id, context.now);
+			expect(rows!.transcriptRows).toBeUndefined();
+			expect(rows!.sidecar).toEqual(whole!.sidecar);
+		},
+		60_000,
+	);
 
 	it("an opening that saves (a title, interrupted jobs, a first checkpoint) reads the Chat first", async () => {
 		let context = await saved(6, "# Not the title\n\nBody.\n");

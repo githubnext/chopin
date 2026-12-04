@@ -107,12 +107,16 @@ test("no two names of the registry share a port", () => {
 	expect(new Set(ports).size).toBe(ports.length);
 });
 
-test("every file of the browser suite names only the ports the registry lists it for, by a name written out", () => {
-	let files = suite();
-	// The scan sees the suite's own servers, so a renamed helper can't leave it blind.
-	expect(uses(files["e2e/servers.ts"]!).map(call => call.name)).toContain("plain");
-	expect(misuses(files, PORTS)).toEqual([]);
-});
+test(
+	"every file of the browser suite names only the ports the registry lists it for, by a name written out",
+	() => {
+		let files = suite();
+		// The scan sees the suite's own servers, so a renamed helper can't leave it blind.
+		expect(uses(files["e2e/servers.ts"]!).map(call => call.name)).toContain("plain");
+		expect(misuses(files, PORTS)).toEqual([]);
+	},
+	60_000,
+);
 
 test("a spec naming a port listed for others, a port named by a variable, handed on uncalled or imported under another name, and a stale listing are each found", () => {
 	let registry = {

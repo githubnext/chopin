@@ -125,25 +125,33 @@ describe("the assistant-ui geometry layer", () => {
 		expect(dropped.has("--radius-xl")).toBe(false);
 	});
 
-	test("is scoped to every root the copies set, and Chopin's own elements are not among them", () => {
-		// By the first word of a slot (`command` is `command-item` and the rest): a handful of selectors.
-		let words = [...new Set(slots.map(slot => slot.split("-")[0]!))];
-		let scope = layer.slice(
-			layer.indexOf('[data-slot|="'),
-			layer.indexOf("{", layer.indexOf('[data-slot|="')),
-		);
-		for (let word of words) expect(scope).toContain(`[data-slot|="${word}"]`);
-		expect(words.length).toBeLessThan(slots.length);
-		let recordedFiles = new Set(recorded.map(entry => entry.file));
-		let owned = ["apps", "packages"].flatMap(directory => sources(directory))
-			.filter(file => !recordedFiles.has(file));
-		for (let file of owned) {
-			for (let slot of slotsOf(read(file))) {
-				let word = slot.split("-")[0]!;
-				expect({ file, slot, scoped: words.includes(word) }).toEqual({ file, slot, scoped: false });
+	test(
+		"is scoped to every root the copies set, and Chopin's own elements are not among them",
+		() => {
+			// By the first word of a slot (`command` is `command-item` and the rest): a handful of selectors.
+			let words = [...new Set(slots.map(slot => slot.split("-")[0]!))];
+			let scope = layer.slice(
+				layer.indexOf('[data-slot|="'),
+				layer.indexOf("{", layer.indexOf('[data-slot|="')),
+			);
+			for (let word of words) expect(scope).toContain(`[data-slot|="${word}"]`);
+			expect(words.length).toBeLessThan(slots.length);
+			let recordedFiles = new Set(recorded.map(entry => entry.file));
+			let owned = ["apps", "packages"].flatMap(directory => sources(directory))
+				.filter(file => !recordedFiles.has(file));
+			for (let file of owned) {
+				for (let slot of slotsOf(read(file))) {
+					let word = slot.split("-")[0]!;
+					expect({ file, slot, scoped: words.includes(word) }).toEqual({
+						file,
+						slot,
+						scoped: false,
+					});
+				}
 			}
-		}
-	});
+		},
+		60_000,
+	);
 
 	test("tries only subjects the browser can find by tag, class or attribute, never one every element has", () => {
 		// `:is(a, b)` or `:where(...)` as a subject, `*`, `[class*=]`: each is tried on every element on

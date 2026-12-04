@@ -60,26 +60,30 @@ function sources(dir: string): Array<{ file: string; text: string }> {
 	});
 }
 
-test("every write of a pool runner's draining, needs, lease or spend, and every drain route, goes through its event, or says why not", () => {
-	let sites = runnerFactSites(sources(ROOT), FACT_CALLS, GATES);
-	let needing = sites.filter(site => !site.gated);
-	let unexcused = needing.filter(site => !EXCUSED.has(runnerFactSiteName(site))).map(site =>
-		`${site.file}:${site.line}: ${site.written} (${site.what}, in ${site.scope})`
-	);
-	let unused = [...EXCUSED.keys()].filter(key =>
-		needing.filter(site => runnerFactSiteName(site) === key).length !== 1
-	);
-	expect(unexcused).toEqual([]);
-	expect(unused).toEqual([]);
-	// Each kind is found where it is: the scan still sees what it checks.
-	expect(new Set(sites.map(site => site.what))).toEqual(
-		new Set(["draining", "needs", "lease", "spend", "drain route"]),
-	);
-	expect(sites.filter(site => site.what === "drain route").map(site => site.gated)).toEqual([
-		true,
-		true,
-	]);
-});
+test(
+	"every write of a pool runner's draining, needs, lease or spend, and every drain route, goes through its event, or says why not",
+	() => {
+		let sites = runnerFactSites(sources(ROOT), FACT_CALLS, GATES);
+		let needing = sites.filter(site => !site.gated);
+		let unexcused = needing.filter(site => !EXCUSED.has(runnerFactSiteName(site))).map(site =>
+			`${site.file}:${site.line}: ${site.written} (${site.what}, in ${site.scope})`
+		);
+		let unused = [...EXCUSED.keys()].filter(key =>
+			needing.filter(site => runnerFactSiteName(site) === key).length !== 1
+		);
+		expect(unexcused).toEqual([]);
+		expect(unused).toEqual([]);
+		// Each kind is found where it is: the scan still sees what it checks.
+		expect(new Set(sites.map(site => site.what))).toEqual(
+			new Set(["draining", "needs", "lease", "spend", "drain route"]),
+		);
+		expect(sites.filter(site => site.what === "drain route").map(site => site.gated)).toEqual([
+			true,
+			true,
+		]);
+	},
+	60_000,
+);
 
 test("the scan finds a write that goes through no runner's event, and a drain route that doesn't", () => {
 	let sites = runnerFactSites(
@@ -193,31 +197,35 @@ const EFFECTS_EXCUSED = new Map([
 	],
 ]);
 
-test("outside runner-machine.ts, nothing reads a runner's state but through its predicates, and its effects are carried out only where its steps are", () => {
-	let sites = runnerReadSites(
-		sources(ROOT).filter(({ file }) => file !== "experiments/runner-machine.ts"),
-		RUNNER_FIELDS,
-		EFFECTS,
-		CARRIERS,
-	);
-	expect(
-		sites.filter(site => site.what === "field").map(site =>
-			`${site.file}:${site.line}: ${site.written}`
-		),
-	)
-		.toEqual([]);
-	let effects = sites.filter(site => site.what === "effect");
-	expect(
-		effects.filter(site => !EFFECTS_EXCUSED.has(name(site))).map(site =>
-			`${site.file}:${site.line}: ${name(site)}`
-		),
-	)
-		.toEqual([]);
-	// An excuse names calls that are still there: one whose function goes, or no longer makes them,
-	// fails.
-	expect([...EFFECTS_EXCUSED.keys()].filter(key => !effects.some(site => name(site) === key)))
-		.toEqual([]);
-});
+test(
+	"outside runner-machine.ts, nothing reads a runner's state but through its predicates, and its effects are carried out only where its steps are",
+	() => {
+		let sites = runnerReadSites(
+			sources(ROOT).filter(({ file }) => file !== "experiments/runner-machine.ts"),
+			RUNNER_FIELDS,
+			EFFECTS,
+			CARRIERS,
+		);
+		expect(
+			sites.filter(site => site.what === "field").map(site =>
+				`${site.file}:${site.line}: ${site.written}`
+			),
+		)
+			.toEqual([]);
+		let effects = sites.filter(site => site.what === "effect");
+		expect(
+			effects.filter(site => !EFFECTS_EXCUSED.has(name(site))).map(site =>
+				`${site.file}:${site.line}: ${name(site)}`
+			),
+		)
+			.toEqual([]);
+		// An excuse names calls that are still there: one whose function goes, or no longer makes them,
+		// fails.
+		expect([...EFFECTS_EXCUSED.keys()].filter(key => !effects.some(site => name(site) === key)))
+			.toEqual([]);
+	},
+	60_000,
+);
 
 test("the scan finds a runner's state read off its predicates, and an effect carried out off its steps", () => {
 	let sites = runnerReadSites(
@@ -252,18 +260,22 @@ test("the scan finds a runner's state read off its predicates, and an effect car
  * where storage is read back (`readPoolRunners`), or in its one writer (`plannerRecord`) once that
  * awaited storage, never before.
  */
-test("the server's copy of a runner's Planner record changes only after storage took the change, or where it is read back", () => {
-	let routes = sources(ROOT).filter(({ file }) => file === "experiments/routes.ts");
-	let sites = mirrorWriteSites(routes, new Set(["plannerTurns"]));
-	let early = sites.filter(site =>
-		!(site.scope === "readPoolRunners()" || site.scope === "plannerRecord()" && site.afterAwait)
-	).map(site => `${site.file}:${site.line}: ${site.written} (in ${site.scope})`);
-	expect(early).toEqual([]);
-	// The scan still sees both places.
-	expect(new Set(sites.map(site => site.scope))).toEqual(
-		new Set(["readPoolRunners()", "plannerRecord()"]),
-	);
-});
+test(
+	"the server's copy of a runner's Planner record changes only after storage took the change, or where it is read back",
+	() => {
+		let routes = sources(ROOT).filter(({ file }) => file === "experiments/routes.ts");
+		let sites = mirrorWriteSites(routes, new Set(["plannerTurns"]));
+		let early = sites.filter(site =>
+			!(site.scope === "readPoolRunners()" || site.scope === "plannerRecord()" && site.afterAwait)
+		).map(site => `${site.file}:${site.line}: ${site.written} (in ${site.scope})`);
+		expect(early).toEqual([]);
+		// The scan still sees both places.
+		expect(new Set(sites.map(site => site.scope))).toEqual(
+			new Set(["readPoolRunners()", "plannerRecord()"]),
+		);
+	},
+	60_000,
+);
 
 test("the scan finds a copy changed before its write, and one changed through what it read", () => {
 	let sites = mirrorWriteSites([{

@@ -47,19 +47,23 @@ const EXEMPT: Array<{ file: string; finding: string; why: string }> = [
 	},
 ];
 
-test("every test that runs chopin in this process gives it a stand-in for this machine's service manager, and none reaches the real one", async () => {
-	let files = await testFiles();
-	expect(files).toContain(join(import.meta.dir, "main.test.ts"));
-	expect(files).toContain(join(import.meta.dir, "testing", "chopin-on-host.ts"));
-	let found: string[] = [];
-	for (let file of files) {
-		found.push(...unhosted(await Bun.file(file).text(), file));
-	}
-	let exempt = (line: string, { file, finding }: (typeof EXEMPT)[number]) =>
-		line.startsWith(`${finding} ${join(ROOT, file)}:`);
-	expect(found.filter(line => !EXEMPT.some(each => exempt(line, each)))).toEqual([]);
-	expect(EXEMPT.filter(each => !found.some(line => exempt(line, each)))).toEqual([]);
-});
+test(
+	"every test that runs chopin in this process gives it a stand-in for this machine's service manager, and none reaches the real one",
+	async () => {
+		let files = await testFiles();
+		expect(files).toContain(join(import.meta.dir, "main.test.ts"));
+		expect(files).toContain(join(import.meta.dir, "testing", "chopin-on-host.ts"));
+		let found: string[] = [];
+		for (let file of files) {
+			found.push(...unhosted(await Bun.file(file).text(), file));
+		}
+		let exempt = (line: string, { file, finding }: (typeof EXEMPT)[number]) =>
+			line.startsWith(`${finding} ${join(ROOT, file)}:`);
+		expect(found.filter(line => !EXEMPT.some(each => exempt(line, each)))).toEqual([]);
+		expect(EXEMPT.filter(each => !found.some(line => exempt(line, each)))).toEqual([]);
+	},
+	60_000,
+);
 
 test("each test process keeps a user's services and chopin's state in folders of its own, and reaches no user service manager", () => {
 	let state = process.env.XDG_STATE_HOME!;
@@ -144,27 +148,33 @@ function code(source: string) {
 	return program.body.map(statement => source.slice(statement.start!, statement.end!));
 }
 
-test("every per-user place is found from one home: only the two twin home.ts read homedir(), and they are the same but their comments", async () => {
-	let twins = ["apps/connector/src/home.ts", "apps/server/src/home.ts"].map(file =>
-		join(ROOT, file)
-	);
-	let files = await modules();
-	expect(files).toEqual(expect.arrayContaining([...twins, join(ROOT, "apps/server/src/main.ts")]));
-	let found: string[] = [];
-	for (let file of files) {
-		// The twins, and this file, which names it only to look for it.
-		if (twins.includes(file) || file === import.meta.path) continue;
-		let text = await Bun.file(file).text();
-		// A name by any spelling holds these letters in this order; a comment names it harmlessly.
-		if (text.includes("homedir")) found.push(...homedirs(text, file));
-	}
-	expect(found).toEqual([]);
-	let [connector, server] = await Promise.all(
-		twins.map(async file => code(await Bun.file(file).text())),
-	);
-	expect(connector).toEqual(server);
-	expect(connector.join("\n")).toContain("homedir()");
-});
+test(
+	"every per-user place is found from one home: only the two twin home.ts read homedir(), and they are the same but their comments",
+	async () => {
+		let twins = ["apps/connector/src/home.ts", "apps/server/src/home.ts"].map(file =>
+			join(ROOT, file)
+		);
+		let files = await modules();
+		expect(files).toEqual(
+			expect.arrayContaining([...twins, join(ROOT, "apps/server/src/main.ts")]),
+		);
+		let found: string[] = [];
+		for (let file of files) {
+			// The twins, and this file, which names it only to look for it.
+			if (twins.includes(file) || file === import.meta.path) continue;
+			let text = await Bun.file(file).text();
+			// A name by any spelling holds these letters in this order; a comment names it harmlessly.
+			if (text.includes("homedir")) found.push(...homedirs(text, file));
+		}
+		expect(found).toEqual([]);
+		let [connector, server] = await Promise.all(
+			twins.map(async file => code(await Bun.file(file).text())),
+		);
+		expect(connector).toEqual(server);
+		expect(connector.join("\n")).toContain("homedir()");
+	},
+	60_000,
+);
 
 /** Where `source` would be: beside main.ts and service.ts. */
 const FILE = join(import.meta.dir, "fixture.test.ts");

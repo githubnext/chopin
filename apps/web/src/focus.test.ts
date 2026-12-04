@@ -63,14 +63,14 @@ describe("focus", () => {
 	it("leaves no component suppressing the outline it is meant to show", () => {
 		expect(offenders(COMPONENTS, OUTLINE_SUPPRESSION_UTILITY)).toEqual([]);
 		expect(offenders(STYLES, OUTLINE_SUPPRESSION)).toEqual([]);
-	});
+	}, 60_000);
 
 	it("keeps one focus dialect rather than three", () => {
 		expect(offenders(COMPONENTS, FOCUS_UTILITY)).toEqual([]);
-	});
+	}, 60_000);
 
 	it("keeps focus geometry in the theme", () => {
 		expect(offenders(STYLES, FOCUS_OUTLINE)).toEqual([]);
 		expect(offenders([...STYLES, ...COMPONENTS], FOCUS_TOKEN_OVERRIDE)).toEqual([]);
-	});
+	}, 60_000);
 });

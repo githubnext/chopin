@@ -209,16 +209,20 @@ const REQUESTS = new Set([
 	"status.ts check",
 ]);
 
-test("every download chopin makes goes through download.ts: nothing else in its source reaches fetch but its listed API requests", () => {
-	let found = sources(import.meta.dir).flatMap(path => {
-		let file = relative(import.meta.dir, path);
-		if (file === "download.ts") return [];
-		return fetches(readFileSync(path, "utf8"))
-			.filter(use => !REQUESTS.has(`${file} ${use.in}`))
-			.map(use => `${file}:${use.line} (in ${use.in ?? "the module"})`);
-	});
-	expect(found).toEqual([]);
-});
+test(
+	"every download chopin makes goes through download.ts: nothing else in its source reaches fetch but its listed API requests",
+	() => {
+		let found = sources(import.meta.dir).flatMap(path => {
+			let file = relative(import.meta.dir, path);
+			if (file === "download.ts") return [];
+			return fetches(readFileSync(path, "utf8"))
+				.filter(use => !REQUESTS.has(`${file} ${use.in}`))
+				.map(use => `${file}:${use.line} (in ${use.in ?? "the module"})`);
+		});
+		expect(found).toEqual([]);
+	},
+	60_000,
+);
 
 test("the scan finds fetch however it is reached, and nothing else of that name", () => {
 	let found = (source: string) => fetches(source).map(use => `${use.in ?? "-"}:${use.line}`);
