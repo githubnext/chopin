@@ -677,11 +677,12 @@
 /*
  * A chosen row's check, the same in every composer menu: Chopin's 16px check in the icon ink at the
  * row's end, as the copied Model selector draws its chosen model's. The OS chip's rows hand their
- * icons the row's ink (`.app-menu-item`), so its check names the icon ink itself; the copy stays
- * unmodified, so its check is reached by its place, the row's last child.
+ * icons the row's ink (`.app-menu-item`), so its check names the icon ink itself. The copy stays
+ * unmodified, so its check is reached as the glyph in the row's absolutely placed span: the row also
+ * ends in a hidden check of the command list's own, after its children.
  */
 .composer-menu-check,
-.composer-model-selector [data-slot="model-selector-item"] > :last-child > [data-nucleo-icon] {
+[data-slot="model-selector-item"] > span.absolute > [data-nucleo-icon] {
 	color: var(--color-neutral-icon);
 }
 /*
