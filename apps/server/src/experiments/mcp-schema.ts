@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { resultSchema } from "@chopin/experiment";
 import { spikeSubmissionSchema } from "./spikes";
+import { launchLines } from "../launch-lines";
 
 export function connectorSchemas(
 	runScoped: boolean,
@@ -35,6 +36,11 @@ export function connectorSchemas(
 		read_experiment: z.object(claim).strict(),
 		submit_experiment_result: z.object({ ...claim, result: resultSchema }).strict(),
 		complete_experiment: z.object(claim).strict(),
-		fail_experiment: z.object({ ...claim, error: z.string().max(2000) }).strict(),
+		fail_experiment: z.object({
+			...claim,
+			error: z.string().max(2000),
+			/** Where its agent never started: what it last printed, for the server's log alone. */
+			lines: launchLines.optional(),
+		}).strict(),
 	};
 }

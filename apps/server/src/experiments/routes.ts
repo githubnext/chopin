@@ -47,6 +47,7 @@ import { chopinWords } from "@chopin/protocol/agent-failure";
 import { NO_CAPABLE } from "../tasks/build-reasons";
 import { classifyIncoming } from "../incoming-reasons";
 import { textOutput } from "../chat/activity";
+import { launchLines, logLaunchLines } from "../launch-lines";
 import {
 	checkedHow,
 	isStartFailureKind,
@@ -3285,9 +3286,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// connector starts its backend with nothing of the owner's agent setup. `reset` is when a
 		// writer last reset the Planner: a disk made before it goes, so the Planner starts afresh.
 		// `guest` says it is someone's on a machine they don't own: the connector runs it apart.
+		// `takesLines`: its start-failure report may carry what the backend last printed.
 		return json({
 			...issued,
 			guest: true,
+			takesLines: true,
 			document: {
 				id: channel.id,
 				url,
@@ -3344,6 +3347,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				attempts: z.number().int().min(1).max(1_000_000),
 				how: z.string().max(2000),
 				reason: z.string().max(2000).optional(),
+				/** What the backend and its launcher last printed: for the server's log alone. */
+				lines: launchLines.optional(),
 				at: z.number().int().positive(),
 			}).strict().optional(),
 		}).strict().parse(await body(request));
@@ -3358,9 +3363,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!failure) forgetStartFailure(documentId, machine.id);
 		else {
 			let now = auth.clock().getTime();
-			// Only a kind from a fixed set and how it ended, in a checked shape: the line the backend
-			// printed can echo a provider's refusal with its key, and stays on the machine. A
-			// connector before 0.0.63 sends that line itself, which is told only by its kind.
+			// Its people are told only a kind from a fixed set and how it ended, in a checked shape:
+			// what the backend printed can echo a provider's refusal with its key, so its lines go to
+			// the server's log alone, masked. A connector before 0.0.63 sends its last line as the
+			// reason, which is told only by its kind.
 			let kind = isStartFailureKind(failure.reason)
 				? failure.reason
 				: startFailureKind(failure.how, failure.reason);
@@ -3371,6 +3377,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			}
 			let reason = startFailureSaid(kind, checkedHow(failure.how));
+			logLaunchLines(
+				`the Planner of document ${documentId} on machine ${machine.id}`,
+				failure.lines,
+			);
 			let known = startFailures.get(documentId) ?? new Map<string, StartFailure>();
 			// The time is the server's own: a connector's clock is its own.
 			known.set(machine.id, { attempts: failure.attempts, reason, at: now, kind });
@@ -5960,6 +5970,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					return {
 						input: claimed.input,
 						generation: claimed.generation,
+						// Its failed report may carry what its agent last printed, where it never started.
+						takesLines: true,
 						...(claimed.spike ? { spike: true, passage: claimed.spike.passage } : {}),
 						...(channel.title ? { title: channel.title } : {}),
 						// Started by someone other than the machine's owner: its connector runs it apart from
@@ -5992,6 +6004,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					value = await service.complete(id, connection.id, generation);
 					appTokens?.ended(id);
 				} else if (name === "fail_experiment") {
+					logLaunchLines(
+						`investigation ${id} of document ${current.documentId} on machine ${connection.machineId}`,
+						launchLines.optional().parse(args.lines),
+					);
 					// Checked inside the write, so a report retried after a lost answer lands once and a
 					// report delayed past a retry is refused rather than failing the next attempt.
 					// Kept only where it is exactly a reason Chopin writes; an older connector's agent's

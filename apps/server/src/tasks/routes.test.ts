@@ -676,6 +676,59 @@ test("a build that failed on its model provider's wait keeps when it can run aga
 	}
 });
 
+test("a build whose agent never started may say what it last printed, which goes to the server's log alone, never to the build or its Chat", async () => {
+	let context = await setup();
+	let warned = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		let { connection, built, claim } = await running(context);
+		// The claim says this Chopin takes them; an older one refuses a report with lines.
+		expect(claim.takesLines).toBe(true);
+		let lines = [
+			{ source: "launcher", text: "bwrap: Can't find source path /work/agent: No such file" },
+			{ source: "backend", text: `token ghp_${"A".repeat(36)} was refused` },
+		];
+		// Only a failed build has them, and only in their shape and bounds.
+		for (
+			let refused of [
+				{ state: "stopped", lines },
+				{
+					state: "failed",
+					error: "Local work failed. Inspect the connector terminal.",
+					lines: [{ source: "stderr", text: "x" }],
+				},
+			]
+		) {
+			expect(
+				(await tool(context, connection.token, "report_implementation_build", {
+					id: built.id,
+					...refused,
+				})).isError,
+			).toBe(true);
+		}
+		let error = "Local work failed. Inspect the connector terminal.";
+		let ended = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error,
+			lines,
+		});
+		expect(ended).toEqual({ accepted: true, ending: { kind: "failed", error } });
+		let snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.build).toMatchObject({ state: "failed", error });
+		let shown = JSON.stringify([snapshot, buildNotices(context.plan)]);
+		expect(shown).not.toContain("bwrap");
+		expect(shown).not.toContain("refused");
+		let logged = warned.mock.calls.map(call => call.join(" ")).join("\n");
+		expect(logged).toContain(`build ${built.id} of document ${context.plan.id}`);
+		expect(logged).toContain("launcher: bwrap: Can't find source path /work/agent: No such file");
+		expect(logged).toContain("backend: token [redacted] was refused");
+		expect(logged).not.toContain("ghp_");
+	} finally {
+		warned.mockRestore();
+		await Plan.close(context.plan);
+	}
+});
+
 test("a connector that reports its agent's words, as one before 0.0.63 can, leaves Chopin only their kind, wherever the build's end shows", async () => {
 	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
 		let context = await setup();
