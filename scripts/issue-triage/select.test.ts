@@ -2,7 +2,23 @@ import { expect, test } from "bun:test";
 import { routingLabels, selectIssues } from "./select.mjs";
 
 let repository = "githubnext/chopin";
-let external = {
+
+/** An issue as GitHub's REST API gives it, as far as selecting one reads it. */
+type Issue = {
+	number: number;
+	title: string;
+	body: string;
+	state: string;
+	locked: boolean;
+	created_at: string;
+	updated_at?: string;
+	author_association: string;
+	user: { login: string; type: string };
+	labels: { name: string }[];
+	pull_request?: object;
+};
+
+let external: Issue = {
 	number: 149,
 	title: "Add a contributing guide",
 	body: "Clarify contribution expectations",
@@ -14,7 +30,7 @@ let external = {
 	labels: [],
 };
 
-function fixture(issues = [external], comments: Record<number, unknown[]> = {}) {
+function fixture(issues: Issue[] = [external], comments: Record<number, unknown[]> = {}) {
 	let reads: string[] = [];
 	let gh = (path: string) => {
 		reads.push(path);

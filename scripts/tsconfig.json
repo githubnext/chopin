@@ -1,0 +1,19 @@
+{
+	"extends": [
+		"../tsconfig.json"
+	],
+	"include": [
+		"."
+	],
+	"compilerOptions": {
+		"target": "esnext",
+		"lib": ["esnext", "dom", "dom.iterable"],
+		"types": ["bun"],
+		// The .mjs scripts load as written, unbuilt: their types are read from them, not checked.
+		"allowJs": true,
+		"checkJs": false,
+
+		"noUnusedLocals": true,
+		"noUnusedParameters": true
+	}
+}

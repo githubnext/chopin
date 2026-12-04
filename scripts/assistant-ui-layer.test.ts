@@ -69,7 +69,7 @@ describe("the assistant-ui geometry layer", () => {
 		for (let [name, value] of scoped) {
 			// Only a colour is Chopin's: a shadow is Tailwind's at the same opacity, tinted.
 			expect(value).toBe(
-				/shadow/.test(name) ? tinted(tailwindOwn.get(name)!) : tailwindOwn.get(name),
+				/shadow/.test(name) ? tinted(tailwindOwn.get(name)!) : tailwindOwn.get(name)!,
 			);
 		}
 	});
