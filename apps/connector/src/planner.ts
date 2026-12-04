@@ -176,8 +176,10 @@ function named(backend: { url: string; guest?: string }) {
  * without waiting out its backoff, and one that is running is left as it is.
  *
  * A Planner Chopin withdraws as it yields (`yielded`) has `YIELD_CLOSE_MS` to exit by itself before
- * it is stopped, and its slot goes once it has (see `servePlanner`). `leaving` names each withdrawn
- * document until its launch here has gone; a document placed here again meanwhile starts after it.
+ * it is stopped, and its slot goes once it has (see `servePlanner`). `leaving` names each yielded
+ * document until its launch here has gone; only a Chopin that sends `yielded` takes `leaving` in the
+ * poll, which an earlier one refuses. Any withdrawn document placed here again before its last launch
+ * here has gone starts after it.
  * `changed` has the Planner poll asked again at once when a backend exits by itself or a withdrawn
  * one has gone, so Chopin hears it without waiting out the poll.
  */
@@ -237,7 +239,7 @@ export function dispatchedPlanners(options: {
 	 * among them, which a drain waits for.
 	 */
 	let serving = new Set<Promise<void>>();
-	/** Withdrawn backends whose launch hasn't gone yet, by document id: what the poll's `leaving` names. */
+	/** Withdrawn backends whose launch hasn't gone yet, by document id; the yielded ones are `leaving`. */
 	let departing = new Map<string, Backend>();
 	let changes = new AbortController();
 	/** The Planner poll is asked again at once (see `changed`). */
@@ -284,7 +286,7 @@ export function dispatchedPlanners(options: {
 		);
 	return {
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
-		leaving: () => [...departing.keys()],
+		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
 		changed: () => changes.signal,
 		assign(
 			planners: PlannerAssignment[],

@@ -2052,6 +2052,8 @@ test.skipIf(process.platform === "win32")(
 			planners.assign([], {
 				[DOCUMENT]: "ana deleted this document, so Build box stopped running its Planner.",
 			});
+			// Only a yielded Planner is named as leaving, which a Chopin that never yields one refuses.
+			expect(planners.leaving!()).toEqual([]);
 			expect(said).toContain(
 				"Stopped the Planner for http://x/plan: ana deleted this document, so Build box stopped "
 					+ "running its Planner.",
