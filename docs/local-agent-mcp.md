@@ -237,15 +237,15 @@ Arguments:
 
 Success responses:
 
-- `{ "status": "started", "build": { ... } }`: a new build holds a slot on its machine; the machine's connector claims it next.
-- `{ "status": "queued", "build": { ... }, "position": 2, "machine": "Laptop" }`: the build waits in line for a free slot under that machine's **Builds at once** limit (owner's first, then teammates in turn) and starts automatically (`position: 1` is next).
+- `{ "status": "started", "build": { ... } }`: a new build holds a slot on a machine; its connector claims it next.
+- `{ "status": "queued", "build": { ... }, "position": 2, "machine": "Chopin pool" }`: the build waits in Chopin's single line for an eligible machine with room (`position: 1` is next; builds start in turn by person as machines free up).
 - `{ "status": "already-building", "build": { ... } }`: an active build already exists for this caller and revision (includes `position` and `machine` if still queued).
 - `{ "status": "drafting", "planRevision": 4 }`: the Planner started drafting tasks and will queue the build automatically once saved.
 - `{ "status": "rebuilding", "build": { ... } }`: queued an incremental rebuild.
 
-Plans marked draft, or edited after being marked ready, return `not-ready` with reasons in `blockers`. Unmarked plans build normally.
+Plans marked draft, or edited after being marked ready, return `not-ready` with reasons in `blockers`. Unmarked plans build normally. With the GitHub App configured, if the plan's commit is not on GitHub, `build_plan` refuses with `plan-source-unavailable` (`"Push it, or rebuild the plan."`) instead of falling back to the branch head.
 
-Refusal codes (`isError: true`): `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `machine-offline`, `machine-unavailable`, `machine-choice-unavailable`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
+Refusal codes (`isError: true`): `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `no-capable-machine`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
 
 ## Marking the plan draft or ready with `set_plan_state`
 
@@ -285,7 +285,7 @@ Common refusal codes (`isError: true`):
 
 ## Saying what a document needs with `set_document_needs`
 
-`set_document_needs` sets the capability labels a machine must have to run a document's work on a teammate's shared machine or on the pool (see [The pool](chopin-cli.md#the-pool)). It requires push or admin access to the repository; a Planner's launch token may set them only for its own document.
+`set_document_needs` sets the capability labels a machine must have to run a document's work from Chopin's single line (see [The pool](chopin-cli.md#the-pool)). It requires push or admin access to the repository; a Planner's launch token may set them only for its own document.
 
 ```json
 { "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
@@ -308,7 +308,7 @@ Pass `id` (the umbrella document's UUID or URL), `operation`, and that operation
 - `decisions`: read decisions across all or selected (`targets`) created documents, with optional `status` (default `"all"`) and `origin` filters. Read access is enough.
 - `answer`: settle one decision on a created `target` document (`target`, `decisionId`, `revision`, `idempotencyKey`, plus answer fields) using the same rules as `answer_decision`.
 - `instruct`: send an `instruction` (up to 64 KiB) to all or selected (`targets`) created documents as the person's message. An idle or stopped Planner starts immediately, and any running non-human turn stops like **Stop** so the instruction runs next (`interrupted: true`). A human request or an earlier instruction from the same document finishes first while the new instruction waits behind it (`queued: true`). If a stopped turn has not ended within 30 seconds, the instruction stays in place to start once it ends (`pending: true`, `reason: "interrupt-pending"`). Instructions are never steered into a running turn.
-- `build`: start builds for all or selected (`targets`) created documents (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`), returning per-document status (`started`, `queued` with `position` and `machine`, `drafting`, `already-building`, `rebuilding`, or `refused`, `not-ready` with `blockers` for a document whose plan is a draft) and refreshing any existing index table. Builds on one machine run up to its **Builds at once** together; the rest wait in line and start by themselves, so building many documents never needs a retry.
+- `build`: start builds for all or selected (`targets`) created documents (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`), returning per-document status (`started`, `queued` with `position` and `machine`, `drafting`, `already-building`, `rebuilding`, or `refused`, `not-ready` with `blockers` for a document whose plan is a draft) and refreshing any existing index table. Eligible machines take builds from Chopin's single line up to each machine's **Builds at once** limit; the rest wait in line and start automatically, so building many documents never needs a retry.
 - `index`: create or update the `## Documents created from this one` summary table inside the umbrella document. It gains a Plan column once any created document's plan was marked draft or ready.
 
 ```json

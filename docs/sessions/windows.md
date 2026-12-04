@@ -56,7 +56,7 @@ Agents never run host-installed Node.js, Git, or agent binaries. Instead, `chopi
 
 A Windows machine uses the same **Machines** page resource settings as Linux (`apps/connector/src/resources.ts`, `<base>\resources.json`). Owners set **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** (**Auto** or `1`–`16`).
 
-- **Sizing and admission:** The pool sizes and admits each launch against active limits; excess builds queue on the machine (owner's first, then teammates in turn). When headroom falls below ~1 GiB, launches wait FIFO up to 10 minutes (`ADMIT_WAIT_MS`) while warm spares stop first.
+- **Sizing and admission:** The pool sizes and admits each launch against active limits; excess builds wait in Chopin's single line (served in turn by person across eligible machines). When headroom falls below ~1 GiB, launches wait FIFO up to 10 minutes (`ADMIT_WAIT_MS`) while warm spares stop first.
 - **Per-launch job object:** Alongside the session's network, the helper creates a **Windows job object**: a kernel container that caps memory, CPU, and process count for a group of processes.
   - **Memory cap:** Matches the launch's memory share. A program exceeding what remains gets an out-of-memory error while the rest of the launch keeps running.
   - **Hard CPU cap:** Holds the launch to its processor share of the machine (2 of 16 processors is 12.5% of machine time, regardless of thread count).
@@ -197,7 +197,7 @@ Windows launches enforce the same credential boundary as Linux. Each launch rece
 
 ### Guest launches
 
-A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)). Windows machines do not accept guest launches yet (`chopin-connector-guests: 1` is not sent), because a launch account can still reach folders Windows opens to every account. Until that closes, teammates' work stays off Windows machines.
+A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)). Windows machines do not accept guest launches yet (`chopin-connector-guests: 1` is not sent, and Chopin's server refuses guest launches on Windows machines whatever their connector sends), because a launch account can still reach folders Windows opens to every account. Until that closes, someone else's work stays off Windows machines.
 
 How Windows prepares and cleans up a guest launch once enabled:
 
