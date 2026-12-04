@@ -32,6 +32,7 @@ import { git, stateDirectory } from "./workspace";
 
 const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
 const PAIRING_KEY = `chopin_k_${"K".repeat(43)}`;
+const POOL_KEY = `chopin_pk_${"P".repeat(43)}`;
 const MAIN = join(import.meta.dir, "testing", "chopin-on-host.ts");
 
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
@@ -60,7 +61,7 @@ async function checkout() {
 /**
  * A Chopin server that pairs, registers checkouts and serves wait_for_work, recording calls. It
  * refuses any machine token but the one it paired with `stale`, machine-revoked by default. It
- * takes PAIRING_KEY once.
+ * takes PAIRING_KEY once, and POOL_KEY, for a pool machine, once.
  */
 function fakeChopin(
 	options: { connections?: () => Response; stale?: string; store?: () => Response } = {},
@@ -71,6 +72,8 @@ function fakeChopin(
 	let stores: string[] = [];
 	/** The setup problems a machine reported on the machine-store route, with its token. */
 	let reports: Array<{ bearer: string; problem: unknown }> = [];
+	/** What each registration said of where its launches run, and whether they are anyone's. */
+	let registered: Array<Record<string, string>> = [];
 	let waited = Promise.withResolvers<void>();
 	let spent = false;
 	let server = Bun.serve({
@@ -102,9 +105,9 @@ function fakeChopin(
 				calls.push({ path, bearer, body, ...(Object.keys(about).length ? { about } : {}) });
 			}
 			if (path === "/api/connector/pairings") {
-				let key = (calls.at(-1)!.body as { key?: string }).key;
+				let { key, pool } = calls.at(-1)!.body as { key?: string; pool?: boolean };
 				if (key !== undefined) {
-					if (key !== PAIRING_KEY || spent) {
+					if (key !== (pool ? POOL_KEY : PAIRING_KEY) || spent) {
 						return Response.json({ error: "pairing-key-invalid" }, { status: 403 });
 					}
 					spent = true;
@@ -121,6 +124,11 @@ function fakeChopin(
 				return Response.json({ token: MACHINE_TOKEN });
 			}
 			if (path === "/api/connector/connections") {
+				registered.push(Object.fromEntries(
+					[...request.headers].filter(([name]) =>
+						/^chopin-connector-(guests|pool|sandbox)$/.test(name)
+					),
+				));
 				if (bearer !== MACHINE_TOKEN) {
 					return Response.json({ error: options.stale ?? "machine-revoked" }, { status: 401 });
 				}
@@ -153,7 +161,14 @@ function fakeChopin(
 		},
 	});
 	cleanup.push(() => server.stop(true));
-	return { url: `http://127.0.0.1:${server.port}`, calls, stores, reports, waited: waited.promise };
+	return {
+		url: `http://127.0.0.1:${server.port}`,
+		calls,
+		stores,
+		reports,
+		registered,
+		waited: waited.promise,
+	};
 }
 
 /** Agents the connects below name; chopin finds them before it pairs, and they never run. */
@@ -355,6 +370,39 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	// A person's machine isn't.
 	await quietPair(url, "laptop", home);
 	expect(await pairedAsPool(home, url)).toBe(false);
+});
+
+test("the test harness pairs and connects as a pool machine, saying it runs guest launches apart in MXC sandboxes, as a Linux pool machine does", async () => {
+	let home = await scratch("chopin-home-");
+	let chopin = fakeChopin();
+	let connected = cli(
+		["connect", "--pool", "--capability", "size:8", "--", "agent"],
+		home,
+		chopin.url,
+		{ CHOPIN_POOL_KEY: POOL_KEY },
+	);
+	await chopin.waited;
+	connected.child.kill("SIGINT");
+	await connected.exited;
+	expect(chopin.calls.find(call => call.path === "/api/connector/pairings")?.body).toMatchObject({
+		pool: true,
+		key: POOL_KEY,
+	});
+	expect(chopin.registered[0]).toEqual({
+		"chopin-connector-guests": "1",
+		"chopin-connector-pool": "1",
+		"chopin-connector-sandbox": "mxc",
+	});
+	// A person's machine says neither.
+	let laptop = await scratch("chopin-home-");
+	let personal = fakeChopin();
+	let owned = cli(["connect", await checkout(), "--", "agent"], laptop, personal.url, {
+		CHOPIN_PAIRING_KEY: PAIRING_KEY,
+	});
+	await personal.waited;
+	owned.child.kill("SIGINT");
+	await owned.exited;
+	expect(personal.registered[0]).toEqual({ "chopin-connector-sandbox": "nvx" });
 });
 
 test("an Azure VM pairs into the pool with its managed identity's token from its metadata service, which is kept nowhere", async () => {
