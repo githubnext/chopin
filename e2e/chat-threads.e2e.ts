@@ -249,22 +249,36 @@ test("balances Chat, Thread and Document at 1600, collapses Document cleanly at 
 		page.locator(".chat-split-thread").boundingBox(),
 		docPanel.boundingBox(),
 	]);
-	expect(mainBox1600!.width).toBeGreaterThanOrEqual(420);
-	expect(threadBox1600!.width).toBeGreaterThanOrEqual(360);
-	expect(threadBox1600!.width).toBeLessThanOrEqual(560);
-	expect(docBox1600!.width).toBeGreaterThanOrEqual(480);
+	// Widths are laid out in fractions of a pixel: 360 can be 359.9999.
+	expect(Math.round(mainBox1600!.width)).toBeGreaterThanOrEqual(420);
+	expect(Math.round(threadBox1600!.width)).toBeGreaterThanOrEqual(360);
+	expect(Math.round(threadBox1600!.width)).toBeLessThanOrEqual(560);
+	expect(Math.round(docBox1600!.width)).toBeGreaterThanOrEqual(480);
 
 	// Drag the thread divider (`Resize thread`) left to widen the thread (at 1760px where there is headroom).
 	await page.setViewportSize({ width: 1760, height: 900 });
 	let handle = page.getByRole("separator", { name: "Resize thread" });
-	let beforeThread = (await page.locator(".chat-split-thread").boundingBox())!.width;
+	let threadWidth = async () => (await page.locator(".chat-split-thread").boundingBox())!.width;
+	let beforeThread = await threadWidth();
+	// The split takes the wider window once it has measured it; dragged before, the thread is held
+	// at the narrower window's widest.
+	await expect.poll(async () => Number(await handle.getAttribute("aria-valuemax")))
+		.toBeGreaterThan(beforeThread + 40);
+	// And the panes have moved to the wider window: pressed while they still move, the divider is no
+	// longer where it was read.
+	await page.evaluate(() =>
+		Promise.all(
+			document.getAnimations()
+				.filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity)
+				.map(animation => animation.finished.catch(() => {})),
+		)
+	);
 	let handleBox = (await handle.boundingBox())!;
 	await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
 	await page.mouse.down();
 	await page.mouse.move(handleBox.x - 70, handleBox.y + handleBox.height / 2, { steps: 5 });
 	await page.mouse.up();
-	let afterThread = (await page.locator(".chat-split-thread").boundingBox())!.width;
-	expect(afterThread).toBeGreaterThan(beforeThread + 40);
+	await expect.poll(threadWidth).toBeGreaterThan(beforeThread + 40);
 
 	// Reset custom thread width and resize to 1280x900: Document collapses to its top bar and Chat/Thread split ~60/40.
 	await page.evaluate(() => localStorage.removeItem("chopin:pane:thread"));
@@ -285,8 +299,8 @@ test("balances Chat, Thread and Document at 1600, collapses Document cleanly at 
 		mainColumn(page).boundingBox(),
 		page.locator(".chat-split-thread").boundingBox(),
 	]);
-	expect(mainBox1280!.width).toBeGreaterThanOrEqual(420);
-	expect(threadBox1280!.width).toBeGreaterThanOrEqual(360);
+	expect(Math.round(mainBox1280!.width)).toBeGreaterThanOrEqual(420);
+	expect(Math.round(threadBox1280!.width)).toBeGreaterThanOrEqual(360);
 	let ratio = threadBox1280!.width / (mainBox1280!.width + threadBox1280!.width);
 	expect(ratio).toBeGreaterThan(0.35);
 	expect(ratio).toBeLessThan(0.45);

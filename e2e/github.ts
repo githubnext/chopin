@@ -64,10 +64,11 @@ const SCORE_READER = "score-reader-";
 const SCORE_OUTSIDER = "score-outsider-";
 // An administrator of octo-org/score, who may delete anyone's document in it.
 const SCORE_ADMIN = "score-admin-";
-// Someone who shares a machine in a test sees one repository, a private one of their own, so the
-// machine is listed to nobody else on the server: a shared machine serves every repository its
-// owner can push to, and a teammate sees it wherever they can push to one too.
-const MACHINE_SHARER = "machine-sharer-";
+// Everyone whose handle starts `own-<key>-` sees, beside what everyone sees, the private
+// octo-org/own-<key>, and may push to it, unless the handle goes on `reader-`, who may only read
+// it. A test that reads or counts a whole project has that project to itself, whatever other tests
+// and other runs of it do beside it (`ownProject` in e2e/database.ts).
+const OWN_PROJECT = /^own-([0-9a-f]{8})-(reader-)?/;
 // Someone Copilot says can't use Copilot: no Copilot subscription. Everyone else has Copilot.
 const NO_COPILOT = "no-copilot-";
 // An OpenAI key the fake OpenAI accepts; any other is refused.
@@ -138,8 +139,8 @@ const MODEL_CATALOG = {
 	},
 };
 
-function sharerRepository(handle: string) {
-	let name = `relay-${handle.slice(MACHINE_SHARER.length)}`;
+function ownRepository(key: string, push = true) {
+	let name = `own-${key}`;
 	return {
 		node_id: `R_${name}`,
 		owner: { login: "octo-org", avatar_url: "https://example.invalid/octo-org.png" },
@@ -148,7 +149,7 @@ function sharerRepository(handle: string) {
 		private: true,
 		html_url: `https://github.com/octo-org/${name}`,
 		default_branch: "main",
-		permissions: { pull: true, push: true, admin: false },
+		permissions: { pull: true, push, admin: false },
 	};
 }
 
@@ -360,7 +361,8 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				? [{ ...repository, permissions: { ...repository.permissions, push: true } }]
 				: [repository];
 		});
-		if (handle.startsWith(MACHINE_SHARER)) accessibleRepositories = [sharerRepository(handle)];
+		let own = OWN_PROJECT.exec(handle);
+		if (own) accessibleRepositories.push(ownRepository(own[1]!, !own[2]));
 		let tagged = (value: unknown, etag: string, responseInit: ResponseInit = {}) => {
 			let headers = new Headers(responseInit.headers);
 			headers.set("etag", etag);
@@ -454,8 +456,9 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				? json({ message: `No commit found for SHA: ${commit}` }, { status: 422 })
 				: json({ sha: commit });
 		}
-		// The files of octo-org/score, which a message can mention.
-		if (url.pathname === "/repos/octo-org/score/git/trees/main") {
+		// The files of octo-org/score, which a message can mention; a project of a test's own has the
+		// same files.
+		if (/^\/repos\/octo-org\/(?:score|own-[0-9a-f]{8})\/git\/trees\/main$/.test(url.pathname)) {
 			return json({
 				truncated: false,
 				tree: [
@@ -536,9 +539,10 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 	// What a read-only token reads for a teammate's launch: the repository, and its commits.
 	let repository = /^\/repos\/octo-org\/([\w.-]+)$/.exec(url.pathname)?.[1];
 	if (repository) {
-		let found = repositories.find(value =>
-			value.owner.login === "octo-org" && value.name === repository
-		);
+		let key = /^own-([0-9a-f]{8})$/.exec(repository)?.[1];
+		let found = key
+			? ownRepository(key)
+			: repositories.find(value => value.owner.login === "octo-org" && value.name === repository);
 		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
 	}
 	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
@@ -567,7 +571,7 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 	if (permission) {
 		let login = decodeURIComponent(permission[2]!);
 		let push = !login.startsWith(SCORE_READER) && !login.startsWith(SCORE_OUTSIDER)
-			&& login !== "readonly";
+			&& login !== "readonly" && !OWN_PROJECT.exec(login)?.[2];
 		return json({
 			permission: push ? "write" : "read",
 			user: { login, node_id: `U_${login}`, permissions: { pull: true, push, admin: false } },

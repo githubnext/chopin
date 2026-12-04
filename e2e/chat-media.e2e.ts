@@ -12,7 +12,7 @@ import { chatInput, fillChat } from "./chat-input";
 import { seedChannelImage } from "./database";
 import { expect, test } from "./room";
 
-import type { Locator, Page } from "@playwright/test";
+import type { Locator, Page, Request } from "@playwright/test";
 import type { Chat } from "../packages/protocol/index";
 
 const PHONE = {
@@ -597,7 +597,11 @@ test("an image that cannot load is Slack's placeholder in the box the image woul
 	expect((loading.width - 2) / (loading.height - 2)).toBeCloseTo(2, 1);
 	release();
 	await expect(gone).toHaveAttribute("data-load", "broken");
-	expect(await inMessage()).toEqual(loading);
+	// Laid out in fractions of a pixel, the same box can read a hundred-thousandth apart.
+	let broken = await inMessage();
+	for (let side of ["x", "y", "width", "height"] as const) {
+		expect(broken[side], side).toBeCloseTo(loading[side], 2);
+	}
 	let placeholder = gone.getByRole("img", {
 		name: "Couldn’t load image: Floor plan of the ground floor",
 		exact: true,
@@ -721,20 +725,21 @@ test("a 20 MB photo 12000 pixels wide is sent and shown from its thumbnails, nev
 	let page = await join("ana");
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await openChat(page);
-	let uploads: number[] = [];
-	// The browser hands a request's body to the test only while its requests are routed, so the
-	// uploads are routed, and go on as they were.
-	await page.route("**/attachments?**", route => route.continue());
+	let uploads = 0;
+	let upload = (request: Request) =>
+		request.method() === "POST" && request.url().includes("/attachments?");
 	page.on("request", request => {
-		if (request.method() === "POST" && request.url().includes("/attachments?")) {
-			uploads.push(request.postDataBuffer()?.byteLength ?? 0);
-		}
+		if (upload(request)) uploads++;
 	});
+	// How much was sent is what Chopin says it received: the browser sends the shrunk picture as a
+	// Blob, whose bytes it doesn't always hand a test.
+	let answered = page.waitForResponse(response => upload(response.request()));
 	await choose(page, { name: "full-res.jpg", mimeType: "image/jpeg", buffer: photo });
 	let tile = chip(page, "full-res.jpg");
 	await expect(tile).toHaveAttribute("data-state", "done", { timeout: 60_000 });
-	expect(uploads).toHaveLength(1);
-	expect(uploads[0]).toBeLessThanOrEqual(1_048_576);
+	let { attachment } = await (await answered).json() as { attachment: { size: number } };
+	expect(uploads).toBe(1);
+	expect(attachment.size).toBeLessThanOrEqual(1_048_576);
 	let input = chatInput(chat(page));
 	await fillChat(input, "Straight off the camera");
 	await input.press("Enter");
@@ -775,7 +780,7 @@ test("a 20 MB photo 12000 pixels wide is sent and shown from its thumbnails, nev
 			parts => Buffer.concat(parts),
 		),
 	)).toBe(0);
-	expect((await stored.body()).byteLength).toBe(uploads[0]);
+	expect((await stored.body()).byteLength).toBe(attachment.size);
 });
 
 test("on a phone the images, the grid, the files and the viewer fit the screen", async ({ baseURL, join, room, seed }) => {

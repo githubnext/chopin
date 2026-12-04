@@ -13,7 +13,8 @@
  */
 
 import { chatInput } from "./chat-input";
-import { expect, test } from "./room";
+import { authenticate, expect, ready, test } from "./room";
+import { createChannel, documentPath, ownProject, seedChannel } from "./database";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
 import type { Chat } from "../packages/protocol/index";
@@ -46,8 +47,32 @@ function chatOf(page: Page): Locator {
 	return page.getByRole("complementary", { name: "Chat", exact: true });
 }
 
+const SOURCE = "# Long Chat\n\nThe rollout goes team by team.\n";
+
 function opened(seed: (source: string, state?: SeedState) => Promise<void>) {
-	return seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript() });
+	return seed(SOURCE, { transcript: transcript() });
+}
+
+/**
+ * Opens the long Chat as its document's only reader, in a project of the test's own: the sidebar
+ * beside it lists that one document. Beside the shared project's, every other test's documents, a
+ * busy server's late answer for that list restyled several hundred elements inside a trace.
+ */
+async function openedAlone(page: Page, baseURL: string): Promise<void> {
+	let { repository, writer } = ownProject();
+	let port = Number(new URL(baseURL).port);
+	let id = crypto.randomUUID();
+	await createChannel(port, id, repository);
+	await seedChannel(port, id, SOURCE, { transcript: transcript() });
+	await authenticate(page, writer("ana"), baseURL);
+	// In the sidebar from the first, rather than once the visit has added it.
+	let added = await page.request.post("/api/navigation/projects", {
+		data: { owner: repository.owner, repository: repository.name },
+		headers: { origin: baseURL },
+	});
+	expect(added.status()).toBe(201);
+	await page.goto(documentPath(repository, id));
+	await ready(page);
 }
 
 /** Two frames, so that anything the last event scheduled for the next frame has happened. */
@@ -81,14 +106,39 @@ async function sidebarReady(page: Page) {
 	await expect(page.locator(".project-sidebar-documents")).toBeVisible();
 }
 
-test("the pointer crossing a long Chat's messages restyles them, not the whole transcript", async ({ join, page, seed }) => {
-	await opened(seed);
+/**
+ * The browser keeps its copy of the document once the document has been quiet for two seconds, and
+ * keeping it draws the document's first screen, which reads the page's layout and styles a copy of
+ * the page. A trace of Chat's own work starts once the copy is kept, however slow the runner.
+ */
+function documentKept(page: Page) {
+	return expect.poll(() =>
+		page.evaluate(async () => {
+			let names = await indexedDB.databases();
+			if (!names.some(item => item.name === "chopin-documents")) return false;
+			return new Promise<boolean>(resolve => {
+				let request = indexedDB.open("chopin-documents");
+				request.addEventListener("error", () => resolve(false));
+				request.addEventListener("success", () => {
+					let db = request.result;
+					let all = db.transaction("states").objectStore("states").count();
+					all.addEventListener("success", () => {
+						db.close();
+						resolve(all.result > 0);
+					});
+				});
+			});
+		}), { timeout: 15_000 }).toBe(true);
+}
+
+test("the pointer crossing a long Chat's messages restyles them, not the whole transcript", async ({ baseURL, page }) => {
 	await page.routeWebSocket("**/ws/sidebar", () => {});
-	await join("ana");
+	await openedAlone(page, baseURL!);
 	let chat = chatOf(page);
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
 	await complete(chat);
 	await sidebarReady(page);
+	await documentKept(page);
 	await settle(page);
 	let elements = await chat.evaluate(element => element.querySelectorAll("*").length);
 	let box = (await chat.locator("[data-chat-scroll]").boundingBox())!;
@@ -116,16 +166,15 @@ test("the pointer crossing a long Chat's messages restyles them, not the whole t
 	expect(Math.max(...restyled)).toBeLessThan(elements / 4);
 });
 
-test("scrolling a long Chat under the pointer and sweeping it forces no layout and restyles only the rows the pointer crosses", async ({ join, page, seed }) => {
-	await opened(seed);
-	// Parallel workers share the repository and push sidebar:catalogue updates over /ws/sidebar; keep
-	// the initial HTTP sidebar list on screen without mid-trace cross-test pushes.
+test("scrolling a long Chat under the pointer and sweeping it forces no layout and restyles only the rows the pointer crosses", async ({ baseURL, page }) => {
+	// The sidebar's socket would bring the list again whenever any document changes.
 	await page.routeWebSocket("**/ws/sidebar", () => {});
-	await join("ana");
+	await openedAlone(page, baseURL!);
 	let chat = chatOf(page);
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
 	await complete(chat);
 	await sidebarReady(page);
+	await documentKept(page);
 	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
 	// A row is drawn the first time the reader comes near it (`content-visibility: auto`), which styles
 	// and lays it out once. What is counted is a scroll over rows the reader has already been near.

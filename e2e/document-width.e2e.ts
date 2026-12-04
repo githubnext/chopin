@@ -52,6 +52,14 @@ function fullWidth(page: Page) {
 }
 
 async function expectAccessible(page: Page, selector: string): Promise<void> {
+	// Read once it has arrived: a menu still fading in has its words at a part of their contrast.
+	await page.evaluate(() =>
+		Promise.all(
+			document.getAnimations()
+				.filter(animation => animation.effect?.getComputedTiming().endTime !== Infinity)
+				.map(animation => animation.finished.catch(() => {})),
+		)
+	);
 	let result = await new AxeBuilder({ page }).include(selector).analyze();
 	expect(
 		result.violations.map(violation =>

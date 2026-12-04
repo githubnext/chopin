@@ -261,7 +261,7 @@ test("a long outage is one thin bar over the transcript after ten seconds, keeps
 	await snap(page, "banner-resumed-desktop");
 
 	// A screen reader heard each phase once, as it began, and that it was over.
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	await expect(spoken(page)).toHaveText("", { timeout: 8_000 });
 	// The bar came in once and went; it never came in twice.
 	let entered = await entrances(page);
@@ -301,7 +301,7 @@ test("with reduced motion the banner comes and goes at once, with no entrance", 
 	// Nothing between: no animation, and never a frame that was not fully there.
 	expect(entered[0]!.animation).toBe("none");
 	expect(entered[0]!.opacity.every(opacity => opacity === 1)).toBe(true);
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 });
 
 test("Reconnect asks again at once, and the bar goes when the connection returns", async ({ join, page }) => {
@@ -517,7 +517,7 @@ test("on a phone, Chat shows the bar over its transcript, and Reconnect after re
 		await expect(banners(page)).toHaveCount(0);
 		await expectNoHorizontalOverflow(page);
 		await snap(page, "banner-resumed-phone");
-		expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+		await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	} finally {
 		// A routed socket that is still open holds its context open.
 		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
@@ -1051,7 +1051,7 @@ test("on a phone, the bar takes its own room at the top of Document and rests ov
 		let after = await content(page).locator("h1").first().boundingBox();
 		expect(after!.y).toBeGreaterThan(bar!.y + bar!.height);
 		expect(after!.y).toBeLessThan(alert!.y + alert!.height);
-		expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+		await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 	} finally {
 		await Promise.all(wire?.sockets.map(socket => socket.close()) ?? []);
 		await context.close();
@@ -1099,5 +1099,6 @@ test("in a compact window, the bar rests over Chat's transcript and is at the to
 	await expectCatchingUp(page);
 	wire.release();
 	await expect(banners(page)).toHaveCount(0, RESUMED);
-	expect(phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
+	// Back online is said as the bar goes, not before: what was heard is read until it has been.
+	await expect.poll(async () => phases(await heard(page))).toEqual([LOST, CATCHING_UP, BACK]);
 });

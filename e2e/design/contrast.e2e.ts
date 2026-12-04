@@ -45,6 +45,10 @@ for (let mode of ["light", "dark"] as const) {
 		await plate(page, "emoji").getByRole("button", { name: "Show the emoji picker" }).click();
 		let picker = plate(page, "emoji").locator("[data-audit-picker]");
 		await picker.scrollIntoViewIfNeeded();
+		// The picker reads its emoji once it is open: it is walked when they are drawn, not while it
+		// says it is loading them.
+		await expect(picker.locator("[data-emoji]").first()).toBeVisible();
+		await expect(picker.getByText("Loading emoji")).toHaveCount(0);
 		let opened = await contrastWalk(page, '[data-audit-item="emoji"]');
 		expect(opened.length).toBeGreaterThan(50);
 		expect(failures(opened)).toEqual([]);

@@ -1,6 +1,7 @@
 import { chatCaret, chatInput, expectChatValue } from "./chat-input";
 import { expectInsideViewport, expectNoHorizontalOverflow } from "./responsive";
-import { expect, test } from "./room";
+import { authenticate, expect, ready, test } from "./room";
+import { createChannel, documentPath, ownProject } from "./database";
 
 import type { Chat } from "../packages/protocol/index";
 import type { Page } from "@playwright/test";
@@ -207,10 +208,18 @@ test("the @ picker stays inside a narrow Chat panel", async ({ join, page }) => 
 	expect(box!.x + box!.width).toBeLessThanOrEqual(panel!.x + panel!.width);
 });
 
-test("# and Mention docs list the document's parts and files, and @ never does", async ({ join, page }) => {
+test("# and Mention docs list the document's parts and files, and @ never does", async ({ baseURL, page }) => {
 	await enablePlanner(page);
 	await stubAvatars(page);
-	let ana = await join("ana");
+	// The document is alone in a project of the test's own: `#` lists the project's documents too,
+	// and another test's document whose name has "comp" in it would be listed beside the file.
+	let { repository, writer } = ownProject();
+	let room = crypto.randomUUID();
+	await createChannel(Number(new URL(baseURL!).port), room, repository);
+	await authenticate(page, writer("ana"), baseURL!);
+	await page.goto(documentPath(repository, room));
+	await ready(page);
+	let ana = page;
 	let chat = chatPane(ana);
 	let draft = chatInput(chat);
 	let documents = chat.getByRole("listbox", { name: "Document references" });
@@ -275,12 +284,25 @@ test("the @ picker closes when focus leaves the composer", async ({ join, page }
 	await expectChatValue(draft, "Ask @c");
 });
 
-test("without a Planner a manually addressed message gets a local notice", async ({ join }) => {
-	let page = await join("ana");
+test("without a Planner a manually addressed message gets a local notice", async ({ baseURL, page }) => {
+	// The document is in a project of the test's own, made by the one person here, so it has no
+	// reader `@` could offer: a test document's maker is otherwise `e2e`, whom `@` offers once the
+	// document's readers have been read.
+	let { repository, writer } = ownProject();
+	let room = crypto.randomUUID();
+	await createChannel(Number(new URL(baseURL!).port), room, repository, writer("ana"));
+	await authenticate(page, writer("ana"), baseURL!);
+	await page.goto(documentPath(repository, room));
+	await ready(page);
 	let chat = chatPane(page);
 	let input = chatInput(chat);
 	await expect(chat.getByText("Replies are off on this server.", { exact: true })).toBeVisible();
+	let readers = page.waitForResponse(response =>
+		new URL(response.url()).pathname === `/api/channels/${room}/people`
+	);
 	await input.fill("@");
+	// Nobody is offered once the readers are known, not only before they are.
+	await readers;
 	await expect(chat.getByRole("listbox", { name: "Mentions" })).toHaveCount(0);
 	await input.fill("@chopin are you there?");
 	await chat.getByRole("button", { name: "Send message" }).click();

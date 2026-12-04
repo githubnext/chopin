@@ -3,7 +3,7 @@ import { chatInput, expectChatValue } from "./chat-input";
 import { expectInsideViewport, expectNoHorizontalOverflow, RESPONSIVE_SOURCE } from "./responsive";
 import { installVisualViewport, setVisualViewport } from "./visual-viewport";
 
-import type { Browser, Page } from "@playwright/test";
+import type { Browser, Locator, Page } from "@playwright/test";
 
 async function emulatedVisualViewportPage(
 	browser: Browser,
@@ -241,6 +241,53 @@ test(
 	},
 );
 
+/**
+ * Watches the layers of `stack` from now on, as each change lands: how many it shows at once, how
+ * many of those are exposed to assistive technology, whether one was leaving, and whether any was
+ * made inert. `layersSeen` reads what was watched.
+ */
+function watchLayers(stack: Locator): Promise<void> {
+	return stack.evaluate(element => {
+		let range = () => ({ most: 0, fewest: Number.POSITIVE_INFINITY });
+		let seen = { shown: range(), exposed: range(), outgoing: false, inert: false };
+		let count = (into: { most: number; fewest: number }, value: number) => {
+			into.most = Math.max(into.most, value);
+			into.fewest = Math.min(into.fewest, value);
+		};
+		let look = () => {
+			let layers = [...element.querySelectorAll<HTMLElement>(":scope > [data-content-swap-state]")];
+			let shown = layers.filter(layer => layer.dataset.contentSwapState !== "closed");
+			count(seen.shown, shown.length);
+			count(seen.exposed, shown.filter(layer => !layer.hasAttribute("aria-hidden")).length);
+			seen.outgoing ||= shown.some(layer => layer.dataset.contentSwapState === "outgoing");
+			seen.inert ||= layers.some(layer => layer.hasAttribute("inert"));
+		};
+		let watched = element as HTMLElement & { watching?: MutationObserver; seen?: typeof seen };
+		watched.watching?.disconnect();
+		watched.seen = seen;
+		watched.watching = new MutationObserver(look);
+		watched.watching.observe(element, {
+			attributeFilter: ["data-content-swap-state", "aria-hidden", "inert"],
+			childList: true,
+			subtree: true,
+		});
+		look();
+	});
+}
+
+function layersSeen(stack: Locator) {
+	return stack.evaluate(element =>
+		(element as HTMLElement & {
+			seen: {
+				shown: { most: number; fewest: number };
+				exposed: { most: number; fewest: number };
+				outgoing: boolean;
+				inert: boolean;
+			};
+		}).seen
+	);
+}
+
 test("content swaps retain one interactive destination across pointer and immediate paths", async ({ join, seed }) => {
 	await seed(RESPONSIVE_SOURCE);
 	let page = await join("ana", { hasTouch: true, viewport: { width: 390, height: 844 } });
@@ -254,33 +301,21 @@ test("content swaps retain one interactive destination across pointer and immedi
 	let decisions = nav.getByRole("button", { name: /^Decisions/ });
 	let document = nav.getByRole("button", { name: "Document", exact: true });
 
+	// A switch's middle lasts a few hundred milliseconds, so what the stack shows is watched as it
+	// changes, not read after it, which a busy runner can do once the switch is over.
+	await watchLayers(stack);
 	await decisions.click();
-	await expect(visible).toHaveCount(2);
-	await expect(
-		stack.locator(
-			':scope > [data-content-swap-state]:not([data-content-swap-state="closed"], [aria-hidden])',
-		),
-	).toHaveCount(1);
-	await expect(outgoing).toHaveCount(1);
-	await expect(outgoing).toHaveAttribute("aria-hidden", "true");
-	// No view is made inert: making a large one inert restyled all of it on each switch. The leaving view
-	// takes no pointer and is hidden from assistive technology, and once closed it is skipped.
-	await expect(stack.locator(":scope > [inert]")).toHaveCount(0);
-	let sampledCounts = await stack.evaluate(async element => {
-		let counts: number[] = [];
-		for (let sample = 0; sample < 5; sample += 1) {
-			await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-			counts.push(
-				element.querySelectorAll(
-					':scope > [data-content-swap-state]:not([data-content-swap-state="closed"])',
-				).length,
-			);
-		}
-		return counts;
-	});
-	expect(sampledCounts).not.toContain(0);
 	await expect(page.getByRole("heading", { name: "Decisions", exact: true })).toBeFocused();
 	await expect(visible).toHaveCount(1);
+	// The leaving view showed beside the coming one, never neither, and only the coming one was
+	// exposed: the leaving one takes no pointer and is hidden from assistive technology. No view is
+	// made inert: making a large one inert restyled all of it on each switch.
+	expect(await layersSeen(stack)).toEqual({
+		shown: { most: 2, fewest: 1 },
+		exposed: { most: 1, fewest: 1 },
+		outgoing: true,
+		inert: false,
+	});
 
 	await document.focus();
 	await page.keyboard.press("Enter");
@@ -292,19 +327,25 @@ test("content swaps retain one interactive destination across pointer and immedi
 	await expect(visible).toHaveCount(1);
 	await expect(outgoing).toHaveCount(0);
 
+	// The page's clock stands still, so the switch is still under way when motion is reduced, and
+	// only reducing it can end the switch: its own timer never runs.
 	await page.emulateMedia({ reducedMotion: "no-preference" });
+	await page.clock.install();
+	await page.clock.pauseAt(Date.now());
 	await document.click();
 	await expect(visible).toHaveCount(2);
 	await page.emulateMedia({ reducedMotion: "reduce" });
-	await expect(visible).toHaveCount(1, { timeout: 100 });
+	await expect(visible).toHaveCount(1);
+	await page.clock.resume();
 
+	await watchLayers(stack);
 	await page.emulateMedia({ reducedMotion: "no-preference" });
 	await decisions.click();
-	await expect(visible).toHaveCount(2);
+	await expect(page.getByRole("heading", { name: "Decisions", exact: true })).toBeFocused();
 	await document.click();
-	await expect(visible).toHaveCount(2);
 	await expect(visible).toHaveCount(1);
 	await expect(page.locator('[data-document-view="plan"]')).toBeVisible();
+	expect((await layersSeen(stack)).shown.most).toBe(2);
 });
 
 test("a pointer-dismissed Projects drawer becomes inert while it exits", async ({ join, seed }) => {
