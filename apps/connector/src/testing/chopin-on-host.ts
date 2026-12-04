@@ -1,4 +1,4 @@
-import { CONNECTOR_GUESTS_HEADER } from "@chopin/protocol/connector";
+import { CONNECTOR_GUESTS_HEADER, CONNECTOR_POOL_HEADER } from "@chopin/protocol/connector";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -13,10 +13,13 @@ import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
  * around agents. `CHOPIN_TEST_KVM=denied` makes it a Linux machine whose user can't open
  * `/dev/kvm`, for tests of a machine that can't run microVMs. `CHOPIN_TEST_KVM_LOST=<file>` makes
  * it one whose user loses `/dev/kvm` while the file is there, as when logind takes back a login's
- * access: each launch then fails as its microVM would, and says so. It takes only its owner's work:
- * it never says it runs guest launches apart, so the one line every machine takes from gives it no
- * one else's, and a test's machine takes no other test's. `CHOPIN_TEST_GUESTS=1` makes it say so,
- * as its NVX stand-in would, for tests of someone else's work on it. `CHOPIN_TEST_TIMER_FAILS=<file>`
+ * access: each launch then fails as its microVM would, and says so. A person's machine takes only its
+ * owner's work: it never says it runs guest launches apart, so the one line every machine takes from
+ * gives it no one else's, and a test's machine takes no other test's. `CHOPIN_TEST_GUESTS=1` makes it
+ * say so, as its NVX stand-in would, for tests of someone else's work on it. A pool machine
+ * (`connect --pool --capability size:<cores>` with CHOPIN_POOL_KEY, or one paired as `pair --pool`)
+ * says so always, as a Linux pool machine does, its launches in MXC sandboxes, which its stand-in
+ * reports. `CHOPIN_TEST_TIMER_FAILS=<file>`
  * makes a timer of its own throw, uncaught, once the file is there, as any of chopin's could. Never
  * built into a `chopin`, which reads the machine itself and starts agents only in NVX.
  */
@@ -26,6 +29,8 @@ if (process.env.CHOPIN_TEST_GUESTS !== "1") {
 		(input: string | URL | Request, init?: RequestInit) => {
 			if (!init?.headers) return send(input, init);
 			let headers = new Headers(init.headers);
+			// A pool machine's every launch is a guest launch.
+			if (headers.get(CONNECTOR_POOL_HEADER) === "1") return send(input, init);
 			headers.delete(CONNECTOR_GUESTS_HEADER);
 			return send(input, { ...init, headers });
 		},
@@ -53,7 +58,10 @@ await runCli(process.argv.slice(2), {
 	checkPool: async () => {},
 	// Its guests' repositories are in `work` in the state directory, where tests find them.
 	openSandbox: async options => {
-		let sandbox = hostSandbox({ work: join(options.directory, "work") });
+		let sandbox = hostSandbox({
+			work: join(options.directory, "work"),
+			...options.poolMachine ? { report: { engine: "mxc" } } : {},
+		});
 		return {
 			...sandbox,
 			spawn(launch) {
