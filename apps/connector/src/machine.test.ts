@@ -1,6 +1,6 @@
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { availableParallelism, hostname, tmpdir, totalmem } from "node:os";
 import { delimiter, join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -516,6 +516,25 @@ test("connect reuses a stored machine token without pairing again", async () => 
 		"chopin-connector-agent-sizes": expect.stringMatching(/^(\d,\d+),\1$/),
 	});
 	expect(chopin.calls.map(call => call.path)).toContain("tool:wait_for_work");
+});
+
+test("a connector whose timer fails, uncaught, stops as when asked to: it disconnects and lets go of its state folder, then says why", async () => {
+	let home = await scratch("chopin-home-");
+	let root = await checkout();
+	let chopin = fakeChopin();
+	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
+	let fails = join(home, "timer-fails");
+	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url, {
+		CHOPIN_TEST_TIMER_FAILS: fails,
+	});
+	await Promise.race([chopin.waited, connected.exited]);
+	await writeFile(fails, "");
+	expect(await connected.exited, await connected.output).toBe(1);
+	expect(await connected.output).toContain("A timer of chopin's failed.");
+	expect(chopin.calls.map(call => call.path)).toContain("tool:disconnect_workspace");
+	// Its lock on the state folder is gone.
+	expect((await readdir(home, { recursive: true })).filter(name => name.endsWith(".lock")))
+		.toEqual([]);
 });
 
 test("connect names the agent it learned of at an earlier check or job, and the service", async () => {

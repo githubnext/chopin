@@ -16,8 +16,9 @@ import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
  * access: each launch then fails as its microVM would, and says so. It takes only its owner's work:
  * it never says it runs guest launches apart, so the one line every machine takes from gives it no
  * one else's, and a test's machine takes no other test's. `CHOPIN_TEST_GUESTS=1` makes it say so,
- * as its NVX stand-in would, for tests of someone else's work on it. Never built into a `chopin`,
- * which reads the machine itself and starts agents only in NVX.
+ * as its NVX stand-in would, for tests of someone else's work on it. `CHOPIN_TEST_TIMER_FAILS=<file>`
+ * makes a timer of its own throw, uncaught, once the file is there, as any of chopin's could. Never
+ * built into a `chopin`, which reads the machine itself and starts agents only in NVX.
  */
 if (process.env.CHOPIN_TEST_GUESTS !== "1") {
 	let send = globalThis.fetch;
@@ -30,6 +31,15 @@ if (process.env.CHOPIN_TEST_GUESTS !== "1") {
 		},
 		{ preconnect: send.preconnect },
 	);
+}
+let failsFile = process.env.CHOPIN_TEST_TIMER_FAILS;
+if (failsFile) {
+	let failing = setInterval(() => {
+		if (!existsSync(failsFile)) return;
+		clearInterval(failing);
+		throw new Error("A timer of chopin's failed.");
+	}, 20);
+	failing.unref();
 }
 let denied = process.env.CHOPIN_TEST_KVM === "denied";
 let lostFile = process.env.CHOPIN_TEST_KVM_LOST;

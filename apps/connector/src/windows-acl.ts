@@ -1,16 +1,9 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
-import {
-	closeSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	rmSync,
-	writeSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
+import { writeWhole } from "./whole-file";
 
 /**
  * Folders the connector keeps on Windows, made and checked without following links: a folder is
@@ -721,26 +714,8 @@ export type Verdict = { reach: Reach; old?: string; aside?: string; fresh?: stri
  * when they are on its volume.
  */
 export const stateVerdicts = {
-	recall(path: string): Verdict {
-		let kept: string;
-		try {
-			kept = readFileSync(verdictFile(path), "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { reach: "none" };
-			throw error;
-		}
-		let parsed = JSON.parse(kept) as Verdict;
-		return parsed.reach === "read" ? { reach: "read" } : { ...parsed, reach: "write" };
-	},
-	remember(path: string, verdict: Verdict) {
-		let file = openSync(verdictFile(path), "w", 0o600);
-		try {
-			writeSync(file, JSON.stringify(verdict));
-			fsyncSync(file);
-		} finally {
-			closeSync(file);
-		}
-	},
+	recall: (path: string) => readVerdict(verdictFile(path)),
+	remember: (path: string, verdict: Verdict) => writeVerdict(verdictFile(path), verdict),
 	forget(path: string) {
 		rmSync(verdictFile(path), { force: true });
 	},
@@ -759,6 +734,39 @@ export const stateVerdicts = {
 	move: moveStateAside,
 	fresh: makeFreshStateFolder,
 };
+
+/**
+ * The verdict kept in `file`, none where there is none. One that can't be read, or isn't one, as
+ * one a crash left empty or half written, says others could change the folder: nothing in it is
+ * trusted, rather than chopin failing at every start.
+ */
+export function readVerdict(file: string): Verdict {
+	let kept: unknown;
+	try {
+		kept = JSON.parse(readFileSync(file, "utf8"));
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT"
+			? { reach: "none" }
+			: { reach: "write" };
+	}
+	if (!kept || typeof kept !== "object" || Array.isArray(kept)) return { reach: "write" };
+	let { reach, old, aside, fresh } = kept as Record<string, unknown>;
+	if (
+		[old, aside, fresh].some(value => value !== undefined && typeof value !== "string")
+	) return { reach: "write" };
+	if (reach === "read") return { reach: "read" };
+	return {
+		reach: "write",
+		...typeof old === "string" ? { old } : {},
+		...typeof aside === "string" ? { aside } : {},
+		...typeof fresh === "string" ? { fresh } : {},
+	};
+}
+
+/** Keeps `verdict` in `file`, whole (`writeWhole`), so a crash never leaves it half written. */
+export function writeVerdict(file: string, verdict: Verdict) {
+	writeWhole(file, JSON.stringify(verdict));
+}
 
 function verdictFile(path: string) {
 	let folder = join(
@@ -827,8 +835,9 @@ export function folderId(path: string): string | undefined {
  * refused unless chopin's user, SYSTEM or the Administrators own it, and given the state folder's
  * access, which Windows carries to what is inside, before it moves, so it lands where it goes
  * reachable by them alone, whatever was done to `path` meanwhile. Windows carries an access only
- * through a handle that can't delete, so the move goes through a second one, made only while it
- * opens that very folder. Answers the identity of the folder it moved.
+ * through a handle that can't delete, so the move goes through a second one, opened as the first
+ * (never a link, even one the folder was made into since) and only while it is that very folder.
+ * Answers the identity of the folder it moved.
  */
 export function moveStateAside(path: string, to: string): string {
 	let k = api();
@@ -836,22 +845,10 @@ export function moveStateAside(path: string, to: string): string {
 	return asOwnFolder(path, 0x20000 | 0x40000 | 0x80, handle => {
 		let id = identity(handle, path);
 		makeStateOwn(handle, path);
-		// DELETE | FILE_READ_ATTRIBUTES; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
-		// FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
-		let mover = k.CreateFileW(
-			ptr(wide(path)),
-			0x10000 | 0x80,
-			0x7,
-			null,
-			3,
-			0x02000000 | 0x00200000,
-			null,
-		);
-		if (!valid(mover)) {
-			throw new Error(`Couldn't open ${path} to move it (Windows error ${k.GetLastError()}).`);
-		}
-		try {
-			if (identity(mover as number, path) !== id) {
+		// DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES, opened as the first: refused unless it is a
+		// folder of theirs, never a link, as one made of it since would be.
+		asOwnFolder(path, 0x10000 | 0x20000 | 0x80, mover => {
+			if (identity(mover, path) !== id) {
 				throw new Error(`${path} changed while chopin moved it aside, so it moved nothing.`);
 			}
 			// FILE_RENAME_INFO: its flags (not replacing), its root folder (none), the new name's
@@ -861,12 +858,10 @@ export function moveStateAside(path: string, to: string): string {
 			info.writeUInt32LE(name.length, 16);
 			name.copy(info, 20);
 			// FileRenameInfo.
-			if (!k.SetFileInformationByHandle(mover, 3, ptr(info), info.length)) {
+			if (!k.SetFileInformationByHandle(mover as never, 3, ptr(info), info.length)) {
 				throw new Error(`Couldn't move ${path} to ${to} (Windows error ${k.GetLastError()}).`);
 			}
-		} finally {
-			k.CloseHandle(mover);
-		}
+		});
 		return id;
 	});
 }

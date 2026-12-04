@@ -273,9 +273,20 @@ test("a state folder others could change is moved aside whole, for its owner to 
 	expect(await readdir(home)).toEqual([]);
 	expect((await readdir(aside)).sort()).toEqual(["config.json", "machine.json", "runs"]);
 	await secureState(home, access());
-	// One that held nothing is kept, now private.
-	let empty = await scratch();
-	await secureState(empty, access([], "write"));
+});
+
+test("a state folder others could change is moved aside even when it holds nothing, as another account may hold it open", async () => {
+	let home = await scratch();
+	let profile = await scratch();
+	let error = await secureState(home, access([], "write", {}, new Map(), profile)).catch(err =>
+		err
+	);
+	let aside = join(profile, "untrusted-1");
+	expect((error as Error).message).toContain(`it moved it to ${aside}`);
+	expect((error as Error).message).toContain("Run this command again.");
+	expect(await readdir(aside)).toEqual([]);
+	expect(await readdir(home)).toEqual([]);
+	await secureState(home, access());
 });
 
 test("a machine.json others could read has its tokens replaced; a config.json others could change is not trusted", async () => {
@@ -425,6 +436,24 @@ test("a running chopin stops once another finds others could change its state fo
 	cleanup.push(() => rm(`${other}.moved`, { recursive: true, force: true }));
 	await mkdir(other);
 	expect(await moved.promise).toContain("chopin stopped");
+});
+
+test("a running chopin whose check of its state folder fails stops, saying why, never as an uncaught exception", async () => {
+	let home = await scratch();
+	let state = access();
+	let stopped = Promise.withResolvers<string>();
+	let checks = 0;
+	let unwatch = watchState(home, why => stopped.resolve(why), {
+		...state,
+		id(path) {
+			if (++checks > 1) throw new Error("Couldn't open it (Windows error 5).");
+			return state.id(path);
+		},
+	}, 5);
+	cleanup.push(unwatch);
+	let why = await stopped.promise;
+	expect(why).toContain(`chopin couldn't check ${home}`);
+	expect(why).toContain("Windows error 5");
 });
 
 test("a state folder that is a link is refused before anything is made or read through it", async () => {

@@ -1,18 +1,5 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import {
-	chmod,
-	mkdir,
-	open,
-	readdir,
-	readFile,
-	rename,
-	rm,
-	rmdir,
-	stat,
-	unlink,
-	writeFile,
-} from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, rmdir, stat, unlink } from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -62,6 +49,7 @@ import {
 	stateVerdicts,
 	type Verdict,
 } from "./windows-acl";
+import { writeWhole } from "./whole-file";
 import { configFile } from "./config";
 
 /**
@@ -321,12 +309,8 @@ export async function keepStatePrivate(
 			{ cause: error },
 		);
 	}
-	if (verdict.reach === "write") {
-		// One that held nothing has nothing to distrust, and is now chopin's alone.
-		if ((await readdir(directory)).length) return verdict;
-		access.forget(directory);
-		return { reach: "none" };
-	}
+	// Even one that holds nothing: another account may hold it open, to write in it later.
+	if (verdict.reach === "write") return verdict;
 	for (let name of await readdir(directory)) {
 		if (name === MACHINE_FILE || name === CONFIG_FILE) continue;
 		let entry = access.entry(join(directory, name));
@@ -438,7 +422,7 @@ async function setAside(directory: string, access: StateAccess, found: Verdict):
 /**
  * Stops a running chopin once another finds that others could change its state folder (or has
  * moved it aside): what this one read from there is trusted no more. Checked every `everyMs`, by the
- * finding kept for it and by the folder's identity; `stop` hears why.
+ * finding kept for it and by the folder's identity; `stop` hears why, as it does when it can't check.
  */
 export function watchState(
 	directory: string,
@@ -449,12 +433,19 @@ export function watchState(
 	if (!access) return () => {};
 	let id = access.id(directory);
 	let timer = setInterval(() => {
-		if (access.recall(directory).reach !== "write" && access.id(directory) === id) return;
+		let why: string;
+		try {
+			if (access.recall(directory).reach !== "write" && access.id(directory) === id) return;
+			why =
+				`Other Windows accounts could change ${directory}, so chopin stopped: it trusts nothing `
+				+ `it read there. Run \`${SELF} status\` to see where it went and what to do.`;
+		} catch (error) {
+			why = `chopin couldn't check ${directory} (${
+				error instanceof Error ? error.message : String(error)
+			}), so it stopped: it trusts nothing it read there until it can. Run \`${SELF} status\`.`;
+		}
 		clearInterval(timer);
-		stop(
-			`Other Windows accounts could change ${directory}, so chopin stopped: it trusts nothing it `
-				+ `read there. Run \`${SELF} status\` to see where it went and what to do.`,
-		);
+		stop(why);
 	}, everyMs);
 	timer.unref?.();
 	return () => clearInterval(timer);
@@ -472,27 +463,11 @@ export async function secureState(directory: string, access = stateAccess()) {
 }
 
 /**
- * Written to a new private file and renamed over machine.json, so the token is never readable by
- * others even for a moment. The file is made, never opened: one already at its random name, as a
- * launch could have put there to read what is written into it, is passed over for another name.
+ * Written whole (`writeWhole`), through a new private file renamed over machine.json, so the token
+ * is never readable by others even for a moment, and a crash never leaves it half written.
  */
 async function save(directory: string, value: Stored) {
-	let path = machineFile(directory);
-	for (;;) {
-		let temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-		try {
-			await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", {
-				mode: 0o600,
-				flag: "wx",
-			});
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-			throw error;
-		}
-		await chmod(temporary, 0o600);
-		await rename(temporary, path);
-		return;
-	}
+	writeWhole(machineFile(directory), JSON.stringify(value, null, "\t") + "\n");
 }
 
 const LOCK_WAIT_MS = 10_000;

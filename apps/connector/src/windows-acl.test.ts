@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
 	linkSync,
 	mkdirSync,
@@ -20,8 +21,10 @@ import {
 	makePrivateFolder,
 	makeStateFolder,
 	protectStateFolder,
+	readVerdict,
 	stateEntry,
 	stateVerdicts,
+	writeVerdict,
 } from "./windows-acl";
 import { machineFile, secureState } from "./machine";
 import { icaclsFolders } from "./windows-sandbox";
@@ -288,7 +291,7 @@ test.skipIf(!windows)(
 );
 
 test.skipIf(!windows)(
-	"a state folder in one every account may change, as one under C:\\tools, is refused, and one at C:\\'s top is not",
+	"a state folder in one every account may change, as one under C:\\tools, is refused, and one at C:\\'s top is moved aside, empty as it is, and made again",
 	async () => {
 		let tools = join("C:\\", `chopin-tools-${process.pid}`);
 		made.push(tools);
@@ -300,10 +303,55 @@ test.skipIf(!windows)(
 		);
 		expect(readdirSync(tools)).toEqual([]);
 		expect(() => checkStatePath(join(tools, "state"))).toThrow("may rename or replace");
-		await secureState(tools);
+		// Others could change it, so another account may hold it open, to write in it later.
+		let moved = (await secureState(tools).catch(error => error)) as Error;
+		let aside = /it moved it to (.+?), for you to look at/.exec(moved.message)?.[1];
+		if (aside) made.push(aside);
+		expect(moved.message).toContain(`Other Windows accounts could change ${tools}`);
+		expect(aside && readdirSync(aside)).toEqual([]);
 		expect(access(tools)).not.toMatch(/Authenticated Users/);
+		await secureState(tools);
 	},
 );
+
+test("a verdict a crash left empty or half written, or not one at all, says others could change the folder, and never throws", () => {
+	let file = join(base(), "verdict");
+	expect(readVerdict(file)).toEqual({ reach: "none" });
+	for (let kept of ["", '{"reach":"re', "null", "[]", '"read"', '{"reach":"read","old":5}']) {
+		writeFileSync(file, kept);
+		expect(readVerdict(file)).toEqual({ reach: "write" });
+	}
+	writeFileSync(file, '{"reach":"read"}');
+	expect(readVerdict(file)).toEqual({ reach: "read" });
+	let found = {
+		reach: "write" as const,
+		old: "1:2:3",
+		aside: "C:\\state.untrusted-1",
+		fresh: "1:2:4",
+	};
+	writeFileSync(file, JSON.stringify({ ...found, more: true }));
+	expect(readVerdict(file)).toEqual(found);
+	rmSync(file);
+	mkdirSync(file);
+	expect(readVerdict(file)).toEqual({ reach: "write" });
+});
+
+test("a verdict being written as chopin stops, between making its file and writing it, leaves the one kept before", () => {
+	let file = join(base(), "verdict");
+	writeVerdict(file, { reach: "read" });
+	let writes = spyOn(fs, "writeSync").mockImplementation(() => {
+		throw new Error("chopin stopped");
+	});
+	try {
+		expect(() => writeVerdict(file, { reach: "write", old: "1:2:3" })).toThrow("chopin stopped");
+	} finally {
+		writes.mockRestore();
+	}
+	expect(readVerdict(file)).toEqual({ reach: "read" });
+	writeVerdict(file, { reach: "write", old: "1:2:3" });
+	expect(readVerdict(file)).toEqual({ reach: "write", old: "1:2:3" });
+	expect(readdirSync(join(file, ".."))).toEqual(["verdict"]);
+});
 
 test.skipIf(!windows)(
 	"what was found of a state folder is kept in the profile, privately, until chopin acted on it",

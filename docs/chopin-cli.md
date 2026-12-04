@@ -128,7 +128,7 @@ One connection serves every GitHub repository you can push to (Chopin checks pus
 
 - Choose `--agent copilot`, `--agent atomic`, or pass any other Agent Client Protocol (ACP) agent command after `--` (such as `chopin connect -- my-agent --acp`).
 - Set `CHOPIN_DEBUG=1` to stream verbose agent logs.
-- Press `Ctrl-C` to stop active work and disconnect (press a second time to exit immediately).
+- Press `Ctrl-C` to stop active work and disconnect (press a second time to exit immediately). If something inside `chopin` fails and nothing handles it, it stops the same way, then says what failed.
 - Pass `--env KEY=VALUE` (repeatable) to set extra environment variables for your agent and Planner. Because they save in `config.json` (mode `0600`), do not put secrets in `--env`. `PATH` and `CHOPIN_*` cannot be overridden.
 
 ### Your checkouts and clones
