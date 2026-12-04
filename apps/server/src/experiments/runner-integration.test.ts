@@ -9,6 +9,7 @@ import {
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
+import { POOL_RUNNER_MAXLIFE_SAVE_MS, POOL_RUNNER_SWITCH_SAVE_MS } from "./runner-machine";
 import { runnerKey } from "./runner-key";
 
 /**
@@ -374,6 +375,12 @@ describe("a runner decides on what is so now, and every request of it is its own
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "drain" });
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
+			// Past its save bound, its files known unsaved are dropped, saying so.
+			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+			]);
 		} finally {
 			await env.cleanup();
 		}
@@ -509,6 +516,191 @@ describe("a runner decides on what is so now, and every request of it is its own
 					.status,
 			).toBe(204);
 			expect(env.runtime.runnerState(spare.id).draining).toBe(false);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("what a restart and a connector's drain leave a runner (round 3 delta)", () => {
+	/**
+	 * A runner whose attached Planner ran one turn and said `flushed` of it (or nothing, as a crash
+	 * right after it ended leaves), then a crash, the document's OS switched, and the Planner attached
+	 * again on a fresh link.
+	 */
+	async function crashAfterTurn(env: Awaited<ReturnType<typeof poolServer>>, flushed?: boolean) {
+		let { m1, link, session } = await unsavedTurn(env);
+		let turn = session.doPromptTurn({
+			prompt: "edit files",
+			skills: [],
+			tools: [],
+			emit: () => {},
+		});
+		let { turn: id } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+		await turn;
+		if (flushed !== undefined) {
+			link.send({ type: "flushed", session: "s1", turn: id, flushed, snapshot: null, omitted: [] });
+		}
+		await Bun.sleep(20);
+		await env.restart("crash");
+		await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
+			login: "member",
+			body: { os: "windows" },
+		});
+		await m1.reconnect();
+		await m1.poll([env.channel.id]);
+		let again = await m1.backend(AGENT_FEATURES.portableIdle);
+		await again.next("attached");
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		return m1;
+	}
+
+	it("F1. a Planner whose turn ended not saved keeps its files across a crash to its save bound, then drops them, saying so", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await crashAfterTurn(env, false);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				closeWhy: "os-switch",
+				planner: "idle",
+				saved: false,
+			});
+			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
+			expect(env.notices).toEqual([]);
+			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("F1. a crash after a turn ended and before its client said whether it saved keeps its files to the save bound, then says it couldn't confirm them", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await crashAfterTurn(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				saved: false,
+			});
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
+			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("F1. a Planner whose turn its client said was saved is saved after a crash: its closing runner stops it at once, dropping nothing", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await crashAfterTurn(env, true);
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBe(true);
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("F1. a Planner whose turn its client said was saved is released after a crash at the usual 10 minutes idle, not held for hours", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let turn = session.doPromptTurn({
+				prompt: "edit files",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: id } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.restart("crash");
+			await m1.reconnect();
+			await m1.poll([env.channel.id]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				planner: "idle",
+				saved: true,
+			});
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).vm).not.toBe("open");
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("F2. a spare whose connector still drains after the server's mark is lifted is no VM coming for a document", async () => {
+		let env = await poolServer();
+		try {
+			let spare = await env.connectPool("pool-spare");
+			expect(
+				(await env.req("POST", `/api/pool/machines/${spare.id}/drain`, {
+					login: "member",
+					body: {},
+				}))
+					.status,
+			).toBe(204);
+			let reconnected = await env.req("POST", "/api/connector/connections", {
+				token: spare.token,
+				body: { label: "pool-spare", checkouts: [] },
+				headers: poolHeaders(true),
+			});
+			expect(reconnected.status).toBe(200);
+			expect(
+				(await env.req("DELETE", `/api/pool/machines/${spare.id}/drain`, { login: "member" }))
+					.status,
+			)
+				.toBe(204);
+			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			await env.runtime.sweep();
+			expect(await env.runtime.runnerStatus(env.channel.id)).toEqual({
+				os: "linux",
+				phase: "waiting",
+				position: 1,
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("F3. a build waiting for a runner is starting while a spare that will take it is connected, whether or not the App's reach for its requester was known", async () => {
+		let env = await poolServer();
+		try {
+			await env.connectPool("pool-spare");
+			let build = {
+				id: "b1",
+				user: "U_member",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			};
+			await env.runtime.pool.asked(build as never, env.channel.id);
+			expect(await env.runtime.runnerStatus(env.channel.id)).toEqual({
+				os: "linux",
+				phase: "starting",
+			});
 		} finally {
 			await env.cleanup();
 		}

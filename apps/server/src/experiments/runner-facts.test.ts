@@ -4,7 +4,7 @@ import { join, relative } from "node:path";
 
 import { runnerFactSiteName, runnerFactSites, runnerReadSites } from "../testing/runner-fact-sites";
 import type { RunnerReadSite } from "../testing/runner-fact-sites";
-import { spareRunner } from "./runner-machine";
+import type { RunnerState } from "./runner-machine";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -100,19 +100,35 @@ test("the scan finds a write that goes through no runner's event, and a drain ro
 	]);
 });
 
-/** A runner's state, as `runner-machine.ts` keeps it: what only its predicates read. */
-const RUNNER_FIELDS = new Set(Object.keys({
-	...spareRunner(),
-	lease: undefined,
-	closeWhy: undefined,
-	gone: undefined,
-	awaySince: undefined,
-	turnEndedAt: undefined,
-	idleSince: undefined,
-	quietSince: undefined,
-	restoredAt: undefined,
-	loadedAt: undefined,
-}));
+/**
+ * A runner's state, as `runner-machine.ts` keeps it: what only its predicates read. Every field,
+ * as its type says, so a field added there is scanned for here too, or this doesn't compile.
+ */
+const STATE_FIELDS: Record<keyof RunnerState, true> = {
+	vm: true,
+	lease: true,
+	closeWhy: true,
+	gone: true,
+	connected: true,
+	awaySince: true,
+	draining: true,
+	planner: true,
+	saved: true,
+	turnAsked: true,
+	turnEndedAt: true,
+	idleSince: true,
+	pending: true,
+	copies: true,
+	stopping: true,
+	runs: true,
+	queued: true,
+	started: true,
+	quietSince: true,
+	restoredAt: true,
+	loadedAt: true,
+	savedUnknown: true,
+};
+const RUNNER_FIELDS = new Set(Object.keys(STATE_FIELDS));
 
 /** What carries out a pool effect: a copy's end, a Planner's move, and storage's spend, lease and drain. */
 const EFFECTS = new Set([

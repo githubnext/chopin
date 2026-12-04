@@ -899,6 +899,15 @@ export function machineContract(name: string, factory: StorageFactory) {
 				// One live runner per key.
 				expect(await storage.machines.lease(lease, second.id, runner, at)).toBe(false);
 				expect((await storage.machines.get(second.id))?.lease).toBeUndefined();
+				// Whether its Planner's last turn is saved: true, false, or not known.
+				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
+				await storage.machines.plannerSaved(first.id, false);
+				expect((await storage.machines.get(first.id))?.plannerSaved).toBe(false);
+				await storage.machines.plannerSaved(first.id, true);
+				expect((await storage.machines.pool()).find(value => value.id === first.id)?.plannerSaved)
+					.toBe(true);
+				await storage.machines.plannerSaved(first.id, undefined);
+				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
 				// Spent once, final; then the key may have a new runner.
 				let spent = new Date("2026-01-05T04:00:00.000Z");
 				expect(await storage.machines.spend(first.id, spent)).toBe(true);

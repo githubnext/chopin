@@ -1604,6 +1604,10 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 const RUNNER_MOVING =
 	"Still connecting to a fresh pool machine, so this message wasn't sent. Send it again in a moment.";
 
+/** What a turn is told where Chopin couldn't record its start with its pool runner. */
+const TURN_UNRECORDED =
+	"Chopin couldn't reach its database to record this turn, so it wasn't sent. Send it again in a moment.";
+
 /**
  * What a Planner request is told while the document has no Planner attached: that a machine is
  * still starting it, or how to get one.
@@ -2922,8 +2926,16 @@ function listen(): Server<SocketData> {
 						attachments: plannerAttachments,
 						unavailable: channelId => deletingChannels.has(channelId),
 						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
-						turnHeld: async channelId =>
-							await experiments?.runnerTurnHeld(channelId) ? RUNNER_MOVING : undefined,
+						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
+						turnHeld: async channelId => {
+							let said = await experiments?.runnerTurnStart(channelId);
+							return said === "held"
+								? RUNNER_MOVING
+								: said === "unrecorded"
+								? TURN_UNRECORDED
+								: undefined;
+						},
+						flushed: (channelId, flushed) => void experiments?.runnerFlushed(channelId, flushed),
 						pingEveryMs: config.agentConnectionPingMs,
 						pongTimeoutMs: config.agentConnectionTimeoutMs,
 						maxSilenceMs: config.agentConnectionMaxSilenceMs,
