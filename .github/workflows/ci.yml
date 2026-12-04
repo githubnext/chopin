@@ -1,10 +1,11 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
-# and nothing queues behind unrelated work. Static checks, three unit shards, the
-# PostgreSQL contract, thirty-two browser shards, eight design shards and the
-# diagram suite, the container, six shards of the sealed conversation-plan suite,
-# the microVM suite, the CLI and the session helper all start together. Two small
-# gates keep the required check names, `format, lint, types, tests` and `e2e`, over
-# the jobs they summarise.
+# and nothing queues behind unrelated work. Static checks, three unit shards,
+# eight design shards and the diagram suite, the container, the microVM suite,
+# the CLI and the session helper all start together, as does `container images`;
+# the jobs that run containers (the PostgreSQL contract, thirty-two browser
+# shards and six shards of the sealed conversation-plan suite) start once it has
+# the images they run saved for them. Two small gates keep the required check
+# names, `format, lint, types, tests` and `e2e`, over the jobs they summarise.
 name: ci
 
 on:
@@ -33,8 +34,40 @@ env:
   E2E_SHARDS: 32
   DESIGN_SHARDS: 8
   CONVERSATION_PLAN_SHARDS: 6
+  # The container images the jobs below run, each pinned by its digest. `container images` pulls
+  # each once and saves it in the Actions cache, which every other job loads it from
+  # (.github/actions/pinned-image), so no job but that one pulls from a registry: forty jobs
+  # pulling at once had Google's mirror of Docker Hub answer 429 Too Many Requests. Keep the Bun
+  # image's tag in step with BUN_VERSION.
+  POSTGRES_ALPINE_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+  POSTGRES_IMAGE: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+  BUN_IMAGE: oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
 
 jobs:
+  # Pulls each pinned image once per digest, from Google's mirror of Docker Hub or else Docker Hub,
+  # trying again a little later each time, and saves it for every job of this run and the next.
+  # Once saved, it pulls nothing.
+  images:
+    name: container images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          save: "true"
+
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.POSTGRES_IMAGE }}
+          save: "true"
+
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.BUN_IMAGE }}
+          save: "true"
+
   static:
     name: format, lint, and types
     runs-on: ubuntu-latest
@@ -105,23 +138,33 @@ jobs:
   # unit command leaves this one skipped so it stays usable without Docker.
   postgres:
     name: PostgreSQL contract
+    needs: images
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: mirror.gcr.io/library/postgres:17-alpine
-        env:
-          POSTGRES_DB: chopin
-          POSTGRES_USER: chopin
-          POSTGRES_PASSWORD: chopin
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U chopin -d chopin"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 15
     steps:
       - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+
+      # As a service container it would be pulled before any step could load it.
+      - name: Start PostgreSQL
+        id: database
+        background: true
+        run: |
+          docker run --detach --name postgres --publish 5432:5432 \
+            --env POSTGRES_DB=chopin --env POSTGRES_USER=chopin --env POSTGRES_PASSWORD=chopin \
+            --health-cmd "pg_isready -U chopin -d chopin" --health-interval 2s \
+            --health-timeout 3s --health-retries 15 postgres:17-alpine
+          for second in $(seq 60); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' postgres)
+            [ "$health" = healthy ] && exit 0
+            [ "$health" = unhealthy ] && break
+            sleep 1
+          done
+          echo "PostgreSQL wasn't ready within a minute ($health)." >&2
+          docker logs postgres >&2
+          exit 1
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -132,6 +175,9 @@ jobs:
           node-version: '24'
 
       - run: bun install --frozen-lockfile
+
+      - name: Wait for PostgreSQL
+        wait: [database]
 
       - run: bun run test:postgres
 
@@ -156,6 +202,7 @@ jobs:
 
   browser-integration:
     name: e2e (shard ${{ matrix.shard }}/32)
+    needs: images
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -170,16 +217,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Restore PostgreSQL's image
+        id: postgres-image
+        uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          load: "false"
+
       # Docker needs nothing from Bun, so the databases come up while the rest
       # installs: healthy and empty, and `bun run e2e` migrates them as usual.
       - name: Start the four PostgreSQL databases
         id: databases
         background: true
         run: |
-          docker pull --quiet mirror.gcr.io/library/postgres:17-alpine
-          docker tag mirror.gcr.io/library/postgres:17-alpine postgres:17-alpine
-          docker compose -f compose.yaml -f compose.local.yaml up -d --wait \
+          docker load --quiet --input "$IMAGE_ARCHIVE"
+          docker compose -f compose.yaml -f compose.local.yaml up -d --wait --pull never \
             db-e2e db-e2e-fixtures db-e2e-harness db-e2e-local
+        env:
+          IMAGE_ARCHIVE: ${{ steps.postgres-image.outputs.archive }}
 
       # The client is a function of these sources, the lockfile, Bun and the
       # motion toggle, so a client built from the same ones is reused instead of
@@ -722,6 +777,7 @@ jobs:
   # Playwright base image would crowd the application image out of the repository's.
   conversation-plan:
     name: conversation plan (${{ matrix.shard }}/6)
+    needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -731,12 +787,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Fetch PostgreSQL 17
-        id: postgres
-        background: true
-        run: |
-          docker pull --quiet mirror.gcr.io/library/postgres:17
-          docker tag mirror.gcr.io/library/postgres:17 postgres:17
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.POSTGRES_IMAGE }}
+
+      - uses: ./.github/actions/pinned-image
+        with:
+          image: ${{ env.BUN_IMAGE }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -744,18 +801,13 @@ jobs:
 
       # Built by the runner's own Docker, straight into its image store: a builder of its own would
       # spend most of the build exporting the image as a tarball and loading it back. Bun's image
-      # comes through Google's mirror of Docker Hub, as the PostgreSQL one does. The image's build
-      # stamp must name the commit checked out here.
+      # is the one loaded above, as PostgreSQL's is. The image's build stamp must name the commit
+      # checked out here.
       - name: Build the sealed image
         run: |
-          docker pull --quiet mirror.gcr.io/oven/bun:${{ env.BUN_VERSION }}
-          docker tag mirror.gcr.io/oven/bun:${{ env.BUN_VERSION }} oven/bun:${{ env.BUN_VERSION }}
           docker build --file e2e/conversation-plan.Dockerfile \
             --build-arg CHOPIN_SOURCE_COMMIT="$(git rev-parse HEAD)" \
             --tag chopin-conversation-plan:ci .
-
-      - name: Wait for PostgreSQL
-        wait: [postgres]
 
       - name: Run the conversation-plan suite
         run: >-

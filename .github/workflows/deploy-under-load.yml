@@ -37,7 +37,8 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: mirror.gcr.io/library/postgres:17-alpine
+        # The image ci.yml pins (POSTGRES_ALPINE_IMAGE), by its digest.
+        image: mirror.gcr.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
         env:
           POSTGRES_DB: chopin
           POSTGRES_USER: chopin
