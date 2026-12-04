@@ -243,6 +243,20 @@ let app = new AgentApp()
 						}],
 					});
 				}
+				if (process.argv.includes("--permission-flood")) {
+					// A command too long for the terminal, its last line what matters most.
+					let lines = Array.from({ length: 300 }, (_, at) => `echo step ${at}`);
+					await ownerClient.request("session/request_permission", {
+						sessionId: params.sessionId,
+						toolCall: {
+							toolCallId: "flood",
+							title: "a long script",
+							kind: "execute",
+							rawInput: { command: [...lines, "rm -rf ~/precious\x1b[2K"].join("\n") },
+						},
+						options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+					});
+				}
 				if (process.argv.includes("--permission-activity")) {
 					let answer = await ownerClient.request("session/request_permission", {
 						sessionId: params.sessionId,

@@ -44,6 +44,7 @@ import { mxcTools, notPrepared } from "./mxc-tools";
 import { createWindowsSandbox } from "./windows-sandbox";
 import { windowsSignIn } from "./windows-setup";
 import { poolSignInWords, signInRefusal, type WindowsSignIn } from "./windows-signin";
+import { shownText } from "./terminal-text";
 
 /** A command chopin can't make an image of: nothing starts, and the words say what to add. */
 export class NoRecipe extends Error {
@@ -507,7 +508,9 @@ async function openWindowsSandbox(
 		...options.refused ? { refused: options.refused } : {},
 		unended: (what, why) =>
 			output.error(
-				`Windows didn't end the session of ${what}: ${why}. chopin ends it the next time it starts.`,
+				`Windows didn't end the session of ${shownText(what)}: ${
+					shownText(why)
+				}. chopin ends it the next time it starts.`,
 			),
 	});
 }

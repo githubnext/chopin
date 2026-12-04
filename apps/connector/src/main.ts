@@ -1100,7 +1100,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	 */
 	let failed: { error: unknown } | undefined;
 	let uncaught = (error: unknown) => {
-		if (failed) console.error(error);
+		if (failed) console.error(errorLine(error));
 		failed ??= { error };
 		abort.abort();
 	};
@@ -1887,8 +1887,12 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		await command.run(args, injected);
 	} catch (error) {
 		if (!(error instanceof Error && error.name === "AbortError")) {
+			// Its words can quote Chopin's or an agent's, and a command's usage is lines of its own.
 			createOutput().error(
-				connectorMessage(error) ?? (error instanceof Error ? error.message : "Connector failed"),
+				connectorMessage(error)
+					?? (error instanceof Error
+						? error.message.split("\n").map(line => shownText(line, { limit: Infinity })).join("\n")
+						: "Connector failed"),
 			);
 			process.exitCode = error instanceof UsageError ? 2 : 1;
 		}
