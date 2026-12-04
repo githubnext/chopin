@@ -1,5 +1,7 @@
 import { runnerKey } from "./runner-key";
 
+import { spending } from "./runner-machine";
+
 import type { RunnerState } from "./runner-machine";
 
 /** What deciding whether a machine holds a launch reads of it. */
@@ -29,9 +31,12 @@ export function runnerHoldsOf(
 
 /**
  * Whether a pool VM, as its runner state machine has it, holds the launches keyed `key`
- * (`runnerKey`): leased under that key, open or closing, and not gone (lost, revoked or away). A
- * spare, a spent VM, a gone one and another document's runner hold nothing.
+ * (`runnerKey`): leased under that key, open or closing, not gone (lost, revoked or away), and not
+ * being spent (`spending`: from the step that owes its spend, while its credentials are revoked and
+ * its spend is written, however long either takes). A spare, a spent VM, one being spent, a gone
+ * one and another document's runner hold nothing.
  */
 export function holds(state: RunnerState, key: string): boolean {
-	return state.lease?.key === key && (state.vm === "open" || state.vm === "closing") && !state.gone;
+	return state.lease?.key === key && (state.vm === "open" || state.vm === "closing") && !state.gone
+		&& !spending(state);
 }

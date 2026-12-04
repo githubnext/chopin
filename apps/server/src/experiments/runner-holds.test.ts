@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 
 import { holds, runnerHoldsOf } from "./runner-holds";
 import { runnerKey } from "./runner-key";
-import { spareRunner } from "./runner-machine";
+import { PLANNER_COPY, spareRunner, VM_CREDENTIALS } from "./runner-machine";
 
-import type { RunnerState } from "./runner-machine";
+import type { PendingEffect, RunnerState } from "./runner-machine";
 
 /** A pool machine as `runnerHoldsOf` reads it: unrevoked, unspent and unleased, but where `over` says. */
 function pool(over: Partial<{ revoked: boolean; spent: boolean; leaseKey: string }> = {}) {
@@ -60,24 +60,35 @@ describe("whether a machine holds a launch's credentials", () => {
 describe("the credential gate's decisions, case by case as proved", () => {
 	let key = runnerKey("d1", "u1");
 
-	it("holds a launch on a pool VM leased under its key, open or closing, and not gone", () => {
+	it("holds a launch on a pool VM leased under its key, open or closing, not gone, and not being spent", () => {
+		let owed: PendingEffect[][] = [
+			[],
+			[{ type: "end-planner-copy", withdraw: PLANNER_COPY }],
+			[{ type: "revoke-credentials", withdraw: VM_CREDENTIALS }, { type: "persist-spend" }],
+			[{ type: "persist-spend" }],
+		];
 		let cases = 0;
 		for (let vm of ["spare", "open", "closing", "spent"] as const) {
 			for (let gone of [undefined, "lost", "revoked", "away"] as const) {
 				for (let lease of [undefined, key, runnerKey("d2", "u1")]) {
-					let state: RunnerState = {
-						...spareRunner(true),
-						vm,
-						...gone ? { gone } : {},
-						...lease ? { lease: { key: lease, document: "d", userId: "u1", at: 0 } } : {},
-					};
-					let proved = lease === key && (vm === "open" || vm === "closing") && gone === undefined;
-					expect(holds(state, key)).toBe(proved);
-					cases++;
+					for (let pending of owed) {
+						let state: RunnerState = {
+							...spareRunner(true),
+							vm,
+							pending,
+							...gone ? { gone } : {},
+							...lease ? { lease: { key: lease, document: "d", userId: "u1", at: 0 } } : {},
+						};
+						let spendOwed = pending.some(effect => effect.type === "persist-spend");
+						let proved = lease === key && (vm === "open" || vm === "closing") && gone === undefined
+							&& !spendOwed;
+						expect(holds(state, key)).toBe(proved);
+						cases++;
+					}
 				}
 			}
 		}
-		expect(cases).toBe(48);
+		expect(cases).toBe(192);
 	});
 
 	it("leaves a person's machine to its own checks, and holds on a pool one exactly while unrevoked, unspent and leased under the key", () => {
