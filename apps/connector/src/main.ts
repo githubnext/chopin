@@ -13,7 +13,7 @@ import { ConnectorStopped, redacted, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
 import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
 import { runsGuestLaunches, sweepGuests } from "./guests";
-import { checkCapabilities, machineCapabilities } from "./capabilities";
+import { checkCapabilities, checkPoolSize, machineCapabilities } from "./capabilities";
 import { parseArgs, useBaseDir } from "./args";
 import {
 	connectorMessage,
@@ -684,6 +684,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 				+ "person's, so it takes no --checkout or --sandbox-write. Connect it without them.",
 		);
 	}
+	// A pool machine names the one size it was made for, whatever ran it: a connect or its service.
+	if (poolMachine) checkPoolSize(capabilities);
 	// A pool machine keeps no spare Planners: a spare boots for a repository before anyone's launch
 	// asks.
 	if (poolMachine) spareOff = true;
@@ -1023,7 +1025,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		let reported = machineCapabilities(capabilities).join(",");
 		reportOnRequests(() => ({
 			...pool.headers(),
-			...runsGuestLaunches(report) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
+			...runsGuestLaunches(report, { pool: poolMachine }) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
 			[CONNECTOR_CAPABILITIES_HEADER]: reported,
 			...poolMachine ? { [CONNECTOR_POOL_HEADER]: "1" } : {},
 			...drainingSince === undefined ? {} : { [CONNECTOR_DRAINING_HEADER]: "1" },

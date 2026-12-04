@@ -117,11 +117,16 @@ export async function sweepGuests(
 
 /**
  * Whether this machine's sandbox runs guest launches apart, so its connector says so to Chopin
- * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here: NVX microVMs. Never a Windows
- * session: its account reaches whatever the machine lets every signed-in account reach, the owner's
- * folders such as C:\src among them (`WINDOWS_GUESTS`), so no teammate's Planner, build or
- * investigation runs on a Windows machine.
+ * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here.
+ *
+ * A pool machine (`pool`) serves one document's launches, each in a sandbox of its own (an MXC
+ * sandbox, a Windows session or an NVX microVM), on a machine that holds nothing of any person's.
+ * A person's machine runs a teammate's launch only in an NVX microVM. Never in a Windows session
+ * there: its account reaches whatever the machine lets every signed-in account reach, the owner's
+ * folders such as C:\src among them (`WINDOWS_GUESTS`).
  */
-export function runsGuestLaunches(report: SandboxReport) {
-	return report.engine === "nvx";
+export function runsGuestLaunches(report: SandboxReport, options: { pool: boolean }) {
+	return options.pool
+		? report.engine === "mxc" || report.engine === "windows" || report.engine === "nvx"
+		: report.engine === "nvx";
 }

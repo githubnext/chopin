@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { checkCapabilities, machineCapabilities, ownCapabilities } from "./capabilities";
+import {
+	checkCapabilities,
+	checkPoolSize,
+	machineCapabilities,
+	ownCapabilities,
+} from "./capabilities";
 
 test("a machine names its own OS and architecture, and each capability given once", () => {
 	expect(ownCapabilities("linux", "x64")).toEqual(["os:linux", "arch:x64"]);
@@ -24,6 +29,15 @@ test("--capability takes only labels, never the OS or architecture, and at most 
 	let many = Array.from({ length: 63 }, (_, index) => `tool:t${index}`);
 	expect(() => checkCapabilities(many)).toThrow("at most 64 capabilities");
 	expect(checkCapabilities(many.slice(0, 62))).toHaveLength(62);
+});
+
+test("a pool machine names exactly one size it was made for", () => {
+	expect(checkPoolSize(["size:8", "tool:verus"])).toEqual(["size:8", "tool:verus"]);
+	expect(() => checkPoolSize(["tool:verus"])).toThrow("it was given none");
+	expect(() => checkPoolSize(["size:8", "size:16"])).toThrow("it was given size:8, size:16");
+	for (let label of ["size:0", "size:08", "size:big"]) {
+		expect(() => checkPoolSize([label]), label).toThrow(`it was given ${label}`);
+	}
 });
 
 // GitHub's Windows runners are x64: what a Windows chopin there says of itself, by default.

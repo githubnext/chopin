@@ -47,3 +47,24 @@ export function machineCapabilities(
 ): string[] {
 	return [...new Set([...ownCapabilities(platform, arch), ...given])];
 }
+
+/** A pool machine's size: the cores of the pool-wide preset it was made for, as `size:<cores>`. */
+const SIZE_LABEL = /^size:[1-9][0-9]*$/;
+
+/**
+ * Refuses a pool machine whose capabilities don't name exactly one size (`size:<cores>`): Chopin
+ * leases a spare to a document by the pool's current size, so a pool machine without one, or with
+ * two, could take a lease it wasn't made for, or none.
+ */
+export function checkPoolSize(given: string[]) {
+	let sizes = given.filter(label => label.startsWith("size:"));
+	if (sizes.length !== 1 || !SIZE_LABEL.test(sizes[0]!)) {
+		throw new Error(
+			`A pool machine names the size it was made for with exactly one --capability size:<cores>, `
+				+ `such as size:8; ${
+					sizes.length ? `it was given ${sizes.join(", ")}` : "it was given none"
+				}.`,
+		);
+	}
+	return given;
+}
