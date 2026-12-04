@@ -403,13 +403,16 @@ const LOGON_NOTE = "It runs only while you are logged on to Windows. To start it
 	+ 'see "Run chopin as a service" in docs/local-experiments.md.';
 
 /**
- * Why this process runs under `bun test`, or was started by it, if it was: `bun test` sets NODE_ENV
- * to test unless it is set already, and gives each `--parallel` worker BUN_TEST_WORKER_ID, and a
- * process a test starts with its environment has both.
+ * Why this process runs under `bun test`, or was started by one, if it was: the test preload sets
+ * CHOPIN_TEST_NO_REAL_SERVICE (testing/test-environment.ts), whatever NODE_ENV says; `bun test`
+ * gives each `--parallel` worker BUN_TEST_WORKER_ID; and it sets NODE_ENV to test unless it is set
+ * already, which counts only for chopin run from source, never the installed binary, whose person
+ * may have NODE_ENV=test for something else. A process a test starts with its environment has them.
  */
 export function underTest(env: Env = process.env) {
-	if (env.NODE_ENV === "test") return "NODE_ENV is test";
+	if (env.CHOPIN_TEST_NO_REAL_SERVICE) return "CHOPIN_TEST_NO_REAL_SERVICE is set";
 	if (env.BUN_TEST_WORKER_ID !== undefined) return "BUN_TEST_WORKER_ID is set";
+	if (!Bun.isStandaloneExecutable && env.NODE_ENV === "test") return "NODE_ENV is test";
 	return undefined;
 }
 
