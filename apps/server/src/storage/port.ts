@@ -773,6 +773,19 @@ export interface AiCredentialStore {
 	version(userId: string): number;
 }
 
+/**
+ * The people whose authorization of the GitHub App GitHub refused (it answered a refreshed token
+ * of a sign-in of theirs with 401, or ended its refresh token): Chopin vouches for nobody's work
+ * through the App for them until they sign in again.
+ */
+export interface GitHubRefusalStore {
+	refuse(userId: string, at: Date): Promise<void>;
+	/** When GitHub refused them, while they haven't signed in since. */
+	refusedAt(userId: string): Promise<Date | undefined>;
+	/** They signed in again: GitHub authorized them anew. */
+	clear(userId: string): Promise<void>;
+}
+
 /** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
 export interface AllowedTeamStore {
 	list(): Promise<AllowedTeamRecord[]>;
@@ -981,6 +994,7 @@ export interface StorageAdapter {
 	readonly aiPlaceholders: AiPlaceholderStore;
 	readonly copilotAnswers: CopilotAnswerStore;
 	readonly allowedTeams: AllowedTeamStore;
+	readonly githubRefusals: GitHubRefusalStore;
 	readonly aiUsage: AiUsageStore;
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;

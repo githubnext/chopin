@@ -126,6 +126,11 @@ export type McpTokenSources = {
 	run(id: string, documentId: string): Promise<
 		{ starter: string; documentId?: string; machineId?: string } | undefined
 	>;
+	/**
+	 * Throws unless Chopin still vouches for `userId`, whom a run's token or a teammate's Planner's
+	 * would act as; a machine's owner's own Planner rests on the machine instead.
+	 */
+	vouch?(userId: string): Promise<void>;
 };
 
 /**
@@ -152,6 +157,9 @@ export async function mintMcpToken(
 		if (userId === undefined) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
+		// A teammate's Planner, or a pool machine's, rests on Chopin still vouching for whom it acts
+		// as; a machine's owner's own Planner rests on the machine.
+		if (userId !== machineUser(machine)) await sources.vouch?.(userId);
 		let token = sources.tokens.mint({
 			kind: "planner",
 			machineId: machine.id,
@@ -163,6 +171,7 @@ export async function mintMcpToken(
 		return { token, expiresAt };
 	}
 	let run = await liveRun(sources, machine, from.run);
+	await sources.vouch?.(run.userId);
 	let expiresAt = now + RUN_MCP_TOKEN_MS;
 	let token = sources.tokens.mint({ kind: "run", machineId: machine.id, ...run, expiresAt });
 	return { token, expiresAt };

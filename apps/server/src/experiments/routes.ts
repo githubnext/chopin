@@ -92,7 +92,7 @@ import { launchRepository, withRepositoryReader } from "./launch-reader";
 import { checkedNeeds, lacking, poolNeeds } from "./needs";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
-import { launchGitHubToken, machineGitHubToken } from "./machine-github";
+import { launchGitHubToken, machineGitHubToken, refuseUnadmitted } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { credentialDigest, liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
@@ -440,6 +440,11 @@ const SHARED_RETRY_MS = 60_000;
 const SHARED_CHECKED_AT_ONCE = 8;
 /** How long the Machines page remembers the repositories a person can push to. */
 const SHARED_VIEWER_MS = 60_000;
+/**
+ * How long Chopin relies on having vouched for whom a launch acts as before its MCP calls and
+ * tokens ask again, as a sign-in's admission is relied on.
+ */
+const VOUCHED_MS = 30_000;
 /** The pages of installations, and of repositories in each, a list of what someone can push to reads. */
 const LISTED_PAGES = 100;
 /** Why a machine that is no longer shared stopped a teammate's Planner, told to its connector. */
@@ -3131,6 +3136,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		},
 		run: (id: string, documentId: string) => launchRun(id, documentId),
+		async vouch(userId: string) {
+			let user = await auth.storage.users.get(userId);
+			if (!user) fail("starter-cannot-push", "Chopin doesn't know whom this launch is for.");
+			refuseUnadmitted(await stillAdmitted(user), user.login, "a token for Chopin's tools");
+		},
 	};
 	/**
 	 * An MCP token for one launch on this machine, minted from the credential the launch holds: a
@@ -3246,6 +3256,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let guest = launch.userId !== machineUser(machine);
 		let requester = guest ? await auth.storage.users.get(launch.userId) : undefined;
 		if (!channel || !user || guest && !requester) return undefined;
+		// A run's call, or a teammate's Planner's, rests on Chopin still vouching for whom it acts as;
+		// a machine's owner's own Planner rests on the machine, whose grant its reads use.
+		if (launch.kind === "run" || guest) {
+			let actsFor = requester ?? await auth.storage.users.get(launch.userId);
+			if (!actsFor || await vouched(actsFor) !== "admitted") return undefined;
+		}
 		if (launch.kind === "planner" && paying !== launch.userId) {
 			console.info(
 				`chopin: an MCP call of the Planner of document ${launch.documentId} on machine `
@@ -3370,14 +3386,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether Chopin still admits the person a launch is for. A sign-in of theirs here is rechecked
-	 * as every sign-in is. Without one, a list of people says it, and an allowed organization or team
-	 * through the App where it may read the organization's members; where neither can, Chopin can't
-	 * confirm it, and they are asked to sign in again.
+	 * as every sign-in is, and GitHub refusing their authorization there, now or since they last
+	 * signed in, refuses them whatever else would admit them. Otherwise a sign-in, an open Chopin or
+	 * a list of people says it, and without one an allowed organization or team through the App where
+	 * it may read the organization's members; where neither can, Chopin can't confirm it, and they
+	 * are asked to sign in again.
 	 */
 	async function stillAdmitted(user: { id: string; login: string }): Promise<Admitted> {
-		if (!auth.admission.restricted) return "admitted";
+		let signedIn = await auth.sessions.forUser(user.id);
+		if (await auth.storage.githubRefusals.refusedAt(user.id)) return "refused";
+		if (!auth.admission.restricted || signedIn) return "admitted";
 		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return "admitted";
-		if (await auth.sessions.forUser(user.id)) return "admitted";
 		let asks = [
 			...[...auth.config.allowedOrganizations ?? []].map(organization => async () =>
 				options.app?.memberOf(organization, user.login)
@@ -3395,6 +3414,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (member === undefined) unconfirmed = true;
 		}
 		return unconfirmed ? "unconfirmed" : "removed";
+	}
+	/** Who `stillAdmitted` said is admitted, by user ID, and until when: each MCP call asks. */
+	let admittedUntil = new Map<string, number>();
+	/** `stillAdmitted`, relying on a yes for `VOUCHED_MS`; any other answer is asked again. */
+	async function vouched(user: { id: string; login: string }): Promise<Admitted> {
+		let now = auth.clock().getTime();
+		if ((admittedUntil.get(user.id) ?? 0) > now) return "admitted";
+		admittedUntil.delete(user.id);
+		let admitted = await stillAdmitted(user);
+		if (admitted === "admitted") admittedUntil.set(user.id, now + VOUCHED_MS);
+		return admitted;
 	}
 	/**
 	 * A GitHub token for a paired machine's Planner or run. A connector that says what it is for
@@ -5911,6 +5941,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		},
 		/** The caller a launch's MCP token names at `/mcp`, while the launch lasts. */
 		mcpCaller,
+		/**
+		 * A person Chopin no longer vouches for, as GitHub refused their authorization or they are no
+		 * longer admitted: the App tokens minted on their word are revoked at once, and their launches'
+		 * next MCP call or token asks again.
+		 */
+		userEnded: (userId: string) => {
+			admittedUntil.delete(userId);
+			appTokens?.userEnded(userId);
+		},
 		/** The GitHub identity of a person a launch token was last issued for, to credit them. */
 		identity: (userId: string) => identities.get(userId),
 		/**

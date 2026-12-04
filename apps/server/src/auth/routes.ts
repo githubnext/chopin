@@ -13,6 +13,7 @@ import { MACHINES_PATH } from "../http/machines-path";
 
 import type { SetupAgent } from "@chopin/protocol/agents";
 import type { AuthConfig } from "./config";
+import type { SessionEnd } from "./session";
 import type { GitHubApp } from "../github/app";
 import type { GitHub, GitHubConditional, GitHubTokenGrant } from "../github/client";
 import type { Router } from "../http/router";
@@ -38,7 +39,7 @@ type Dependencies = {
 	device?: DeviceAuthorization;
 	credentials?: LocalCredentials;
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
-	onSessionRevoked?: (sessionId: string) => Promise<void>;
+	onSessionRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -214,11 +215,12 @@ export function registerAuthRoutes(
 				refreshToken,
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
-		// Signing out, expiring, or losing admission all end a sign-in here.
-		onRevoked: async id => {
+		// Signing out, expiring, losing admission or GitHub refusing the authorization all end a
+		// sign-in here.
+		onRevoked: async (id, ended) => {
 			context.pairings.ended?.(id);
 			await local?.revoked(id);
-			await dependencies.onSessionRevoked?.(id);
+			await dependencies.onSessionRevoked?.(id, ended);
 		},
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)

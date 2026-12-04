@@ -24,7 +24,7 @@ import { AllowedTeams } from "../auth/teams";
 import type { AllowedTeam } from "../auth/config";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
-import { GitHubTokenError } from "../github/client";
+import { GitHubError, GitHubTokenError } from "../github/client";
 import { attachLink } from "../harness/remote/registry";
 import type { AgentLink } from "../harness/remote/link";
 import type { GitHub, GitHubTeamIds } from "../github/client";
@@ -98,6 +98,11 @@ async function setup(
 		allowed?: { users?: string[]; organizations?: string[]; teams?: AllowedTeam[] };
 		/** The GitHub logins of the pool's operators (CHOPIN_OPERATORS); none unless said. */
 		operators?: string[];
+		/**
+		 * The people whose authorization GitHub refuses: their sign-ins' tokens are answered with 401,
+		 * refreshed or not.
+		 */
+		refusing?: Set<string>;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -119,7 +124,26 @@ async function setup(
 	let documentId = await document();
 	let lease = (shared?.lease as Awaited<ReturnType<typeof storage.leases.acquire>>)
 		?? (await storage.leases.acquire("writer", "test", 60_000))!;
-	let sessions = new Sessions(storage, true);
+	let refusing = extra.refusing;
+	let sessions = new Sessions(
+		storage,
+		true,
+		undefined,
+		refusing
+			? {
+				authorize: async user => {
+					if (refusing.has(user.id)) throw new GitHubError("Bad credentials", 401);
+					return true;
+				},
+				refresh: async () => ({
+					accessToken: "token",
+					accessExpiresIn: 3600,
+					refreshToken: "refresh",
+					refreshExpiresIn: 7200,
+				}),
+			}
+			: {},
+	);
 	let grant = {
 		accessToken: "token",
 		accessExpiresIn: 3600,
@@ -173,7 +197,7 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, operators, ...rest } = extra;
+	let { allowed, operators, refusing: _refusing, ...rest } = extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -3211,6 +3235,125 @@ test("a signed-out teammate's run gets a token only while an allowed team still 
 	members.set("bob", true);
 	expect(await token()).toMatchObject({ starter: { login: "bob" } });
 	expect(asked).toContainEqual(["org", "bob", { organizationId: 1001, teamId: 2001 }]);
+});
+
+/** bob's investigation, claimed by alice's machine, which she shares; what her machine asks with. */
+async function bobsRunOnAlicesMachine(world: Awaited<ReturnType<typeof setup>>) {
+	let { alice, bob, documentId, request, tool, pair } = world;
+	let connection = await pair(alice.cookie);
+	await request(
+		`/api/connector/machines/${connection.machine}/shared`,
+		{ shared: true },
+		alice.cookie,
+	);
+	await request(
+		`/api/documents/${documentId}/machine`,
+		{ machine: connection.machine },
+		bob.cookie,
+	);
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, bob.cookie);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, bob.cookie);
+	let claim = text(await tool(connection.token, "claim_experiment", { id }));
+	let machine = (path: string, body: unknown) =>
+		request(path, body, undefined, connection.machineToken).then(response => response.json());
+	return { id, claim, machine };
+}
+
+test("a person Chopin no longer vouches for has the App tokens minted on their word revoked at once", async () => {
+	let { app, revoked } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, { app });
+	let { id, machine } = await bobsRunOnAlicesMachine(world);
+	let { token } = await machine("/api/connector/github-token", {
+		repository: "org/repo",
+		purpose: "run",
+		run: id,
+	});
+	expect(token).toStartWith("ghs_");
+	world.runtime.userEnded("alice");
+	await Bun.sleep(10);
+	expect(revoked).toEqual([]);
+	world.runtime.userEnded("bob");
+	expect(await revokedSoon(revoked, [token])).toEqual([token]);
+});
+
+/**
+ * No token is minted for a person whose authorization of the App GitHub revoked, until they sign
+ * in again (review M-C2), whatever else would admit them: not a run's GitHub token, not its MCP
+ * token, and no MCP call on a token minted before, once the 30 seconds an MCP call relies on
+ * having vouched for him are over. bob's investigation runs on alice's shared machine; each row is
+ * how bob stands with GitHub, how this Chopin admits people, and what is minted. Otherwise a
+ * sign-in, an open Chopin, the list, or an organization the App says he is in vouches for him, and
+ * nothing else does.
+ */
+test("no token is minted for a person whose authorization GitHub revoked, until they sign in again", async () => {
+	const HISTORIES = ["signed in", "signed out", "refused", "refused, then signed in"] as const;
+	const ADMISSIONS = ["everyone", "listed", "member", "unsure", "removed"] as const;
+	const MINTS = ["GitHub token", "MCP token", "MCP call"] as const;
+	let rows = 0;
+	for (let history of HISTORIES) {
+		for (let admission of ADMISSIONS) {
+			for (let mint of MINTS) {
+				let refusing = new Set<string>();
+				let { app } = fakeApp(new Set(["bob"]));
+				app.memberOf = async () =>
+					admission === "member" ? true : admission === "removed" ? false : undefined;
+				let world = await setup(undefined, {
+					app,
+					refusing,
+					...(admission === "everyone" ? {} : {
+						allowed: admission === "listed"
+							? { users: ["alice", "bob"] }
+							: { users: ["alice"], organizations: ["org"] },
+					}),
+				});
+				let { bob, runtime, auth, sessions } = world;
+				let { id, claim, machine } = await bobsRunOnAlicesMachine(world);
+				let early = await machine("/api/connector/mcp-token", { run: claim.runToken });
+				expect(early.token).toStartWith("chopin_mcp_");
+
+				if (history === "signed out") await sessions.end(bob.id);
+				if (history.startsWith("refused")) refusing.add("bob");
+				if (history === "refused, then signed in") {
+					expect(await sessions.forUser("bob")).toBeUndefined();
+					expect(await auth.storage.githubRefusals.refusedAt("bob")).toBeDefined();
+					refusing.delete("bob");
+					await sessions.issue("bob", {
+						accessToken: "token",
+						accessExpiresIn: 3600,
+						refreshToken: "refresh",
+						refreshExpiresIn: 7200,
+					});
+				}
+
+				let minted: boolean;
+				if (mint === "GitHub token") {
+					let answer = await machine("/api/connector/github-token", {
+						repository: "org/repo",
+						purpose: "run",
+						run: id,
+					});
+					minted = typeof answer.token === "string";
+				} else if (mint === "MCP token") {
+					minted = typeof (await machine("/api/connector/mcp-token", { run: claim.runToken }))
+						.token === "string";
+				} else {
+					world.clock.offset += 30_000;
+					minted = await runtime.mcpCaller(early.token) !== undefined;
+				}
+				let vouched = admission === "everyone" || admission === "listed" || admission === "member"
+					|| history === "signed in" || history === "refused, then signed in";
+				expect({ history, admission, mint, minted }).toEqual({
+					history,
+					admission,
+					mint,
+					minted: history !== "refused" && vouched,
+				});
+				rows++;
+			}
+		}
+	}
+	expect(rows).toBe(60);
 });
 
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */

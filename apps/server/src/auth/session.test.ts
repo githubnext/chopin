@@ -354,6 +354,63 @@ describe("hosted login sessions", () => {
 		expect(revoked).toEqual([issued.id]);
 	});
 
+	it("records GitHub refusing a person's authorization until they sign in again, and says why each login ended", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let refusing = { token: false, refresh: false };
+		let allowed = true;
+		let ended: unknown[] = [];
+		let sessions = new Sessions(storage, false, () => now, {
+			refresh: async () => {
+				if (refusing.refresh) {
+					throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+				}
+				return grant("ghu_refreshed", "ghr_refreshed");
+			},
+			authorize: async () => {
+				if (refusing.token) throw new GitHubError("Bad credentials", 401);
+				return allowed;
+			},
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+
+		// GitHub answers the token with 401, and ends its refresh token: the person revoked the App.
+		let refused = await sessions.issue("U_test", grant("ghu_first"));
+		refusing = { token: true, refresh: true };
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+
+		// Signing in again is GitHub authorizing them anew. A token refreshed fine that GitHub still
+		// answers with 401 is refused all the same.
+		refusing = { token: false, refresh: false };
+		let again = await sessions.issue("U_test", grant("ghu_second"));
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		let calls = 0;
+		await expect(sessions.use((await sessions.forUser("U_test"))!, async () => {
+			calls++;
+			throw new GitHubError("Bad credentials", 401);
+		})).rejects.toMatchObject({ status: 401 });
+		expect(calls).toBe(2);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+
+		// Losing admission, or signing out, isn't GitHub refusing anything.
+		let denied = await sessions.issue("U_test", grant("ghu_third"));
+		allowed = false;
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		allowed = true;
+		let signedOut = await sessions.issue("U_test", grant("ghu_fourth"));
+		await sessions.end(signedOut.id);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+
+		expect(ended).toEqual([
+			{ id: refused.id, userId: "U_test", because: "refused" },
+			{ id: again.id, userId: "U_test", because: "refused" },
+			{ id: denied.id, userId: "U_test", because: "not-admitted" },
+			{ id: signedOut.id, userId: "U_test" },
+		]);
+	});
+
 	it("retains a session when external admission is temporarily unavailable", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");

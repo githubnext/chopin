@@ -68,6 +68,7 @@ import { registerImageRoutes } from "./images/routes";
 import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
+import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
 import * as Chat from "./chat/service";
@@ -4059,9 +4060,12 @@ async function commitCurrentSummary(
 	});
 }
 
-async function sessionRevoked(sessionId: string): Promise<void> {
+async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<void> {
 	// First, so nothing the rest of the revocation announces reaches the ended login.
 	sessionSockets.revoke(sessionId);
+	// GitHub refused their authorization, or Chopin no longer admits them: what was minted on their
+	// word for work on machines ends with it, as signing out alone does not.
+	if (ended?.because) experiments?.userEnded(ended.userId);
 	let jobs = jobRunner?.ownerRevoked(sessionId);
 	ownerBindings?.revokeSession(sessionId);
 	await Promise.all([

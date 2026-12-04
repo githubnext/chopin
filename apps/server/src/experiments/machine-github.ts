@@ -128,10 +128,35 @@ export type PlannerHolder = { kind: "owner" } | { kind: "guest"; requester: stri
 };
 
 /**
- * Whether Chopin still admits a person: yes, no (they were removed), or it can't confirm it now
- * without their sign-in.
+ * Whether Chopin still admits a person: yes, no (they were removed), it can't confirm it now
+ * without their sign-in, or GitHub refused their authorization of the App, which nothing of theirs
+ * is vouched for through until they sign in again.
  */
-export type Admitted = "admitted" | "removed" | "unconfirmed";
+export type Admitted = "admitted" | "removed" | "unconfirmed" | "refused";
+
+/** Refuses what would be `what` for `login` unless Chopin still admits them. */
+export function refuseUnadmitted(admitted: Admitted, login: string, what: string): void {
+	if (admitted === "removed") {
+		fail(
+			"starter-cannot-push",
+			`${login} is no longer admitted to this Chopin, so nothing of theirs gets ${what}.`,
+		);
+	}
+	if (admitted === "unconfirmed") {
+		fail(
+			"starter-cannot-push",
+			`Chopin can't confirm ${login} is still admitted, so nothing of theirs gets ${what}. They `
+				+ "can sign in to Chopin again, then try again.",
+		);
+	}
+	if (admitted === "refused") {
+		fail(
+			"starter-cannot-push",
+			`GitHub refused ${login}'s authorization of Chopin, so nothing of theirs gets ${what} until `
+				+ "they sign in to Chopin again.",
+		);
+	}
+}
 
 const RUN_WRITE: AppPermissions = { contents: "write", pull_requests: "write", metadata: "read" };
 /** A prototype never pushes: its token only fetches the commit it starts from. */
@@ -276,20 +301,8 @@ export async function launchGitHubToken(
 				: `${login} can't push to ${repository}, so this machine gets no token for it.`,
 		);
 	}
-	let admitted = (run || guest) && deps.admitted ? await deps.admitted(starter) : "admitted";
-	if (admitted === "removed") {
-		fail(
-			"starter-cannot-push",
-			`${login} is no longer admitted to this Chopin, so nothing of theirs gets a token for `
-				+ `${repository}.`,
-		);
-	}
-	if (admitted === "unconfirmed") {
-		fail(
-			"starter-cannot-push",
-			`Chopin can't confirm ${login} is still admitted, so nothing of theirs gets a token for `
-				+ `${repository}. They can sign in to Chopin again, then try again.`,
-		);
+	if ((run || guest) && deps.admitted) {
+		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 	}
 	if (guest && machineOwner !== undefined) {
 		// The machine's owner, asked with their own grant, and fresh: never an answer GitHub gave a
@@ -341,6 +354,7 @@ export async function launchGitHubToken(
 		...(run && request.document ? { document: request.document } : {}),
 		...(!run && request.document ? { planner: request.document } : {}),
 		...(!run && guest ? { requester: starterId } : {}),
+		...(run || guest ? { user: starterId } : {}),
 	});
 	try {
 		// Who a launch is for, unless it is the owner's own Planner, is asked with the App.

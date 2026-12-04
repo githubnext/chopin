@@ -21,6 +21,7 @@ import { MemoryRepositoryLoginStore } from "./repository-logins";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
 import { MemoryAllowedTeamStore } from "./allowed-teams";
+import { MemoryGitHubRefusalStore } from "./github-refusals";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { MemoryChatThreadStore } from "./chat-threads";
@@ -85,6 +86,7 @@ import type {
 	DecisionInboxStore,
 	DeferredTurnStore,
 	DocumentVersionStore,
+	GitHubRefusalStore,
 	ImageStore,
 	LeaseStore,
 	MachineDatabaseStore,
@@ -332,6 +334,9 @@ export class MemoryStorage implements StorageAdapter {
 	});
 	readonly allowedTeams: AllowedTeamStore = new MemoryAllowedTeamStore({
 		assertLease: held => this.#assertLease(held),
+	});
+	readonly githubRefusals: GitHubRefusalStore = new MemoryGitHubRefusalStore({
+		userExists: id => this.#users.has(id),
 	});
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),

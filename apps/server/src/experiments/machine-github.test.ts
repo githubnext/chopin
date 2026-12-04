@@ -430,7 +430,7 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(asked).toEqual(["M_1 D_1", "M_1 D_1"]);
 		expect(grant).toMatchObject({ starter: { login: "alice" } });
 		expect(github.calls).toContain("canPush ghs_1 octo-org/score alice");
-		expect(kept).toMatchObject([{ planner: "D_1", requester: "alice" }]);
+		expect(kept).toMatchObject([{ planner: "D_1", requester: "alice", user: "alice" }]);
 		// The requester can't push: no token, whatever the owner can do.
 		let error = await refused(launchGitHubToken(
 			{ ...guest, app: app(undefined, new Set()) },
@@ -668,6 +668,7 @@ describe("an App installation token for a launch on a machine", () => {
 			machineId: "M_1",
 			run: "run-1",
 			document: "D_1",
+			user: "alice",
 		}]);
 		expect(revoked).toEqual(["ghs_1"]);
 	});
