@@ -2298,17 +2298,13 @@ describe("the pool", () => {
 		expect(await first.poll([channel.id], 300)).toEqual({ waiting: true });
 		// Once that runner is lost, its copy there ends, and only then may another machine start it.
 		await first.disconnect();
+		let copies = () =>
+			storage.plannerCredentials.forDocument(first.id, channel.id, new Date(Date.now() + skew.ms));
+		for (let tries = 0; tries < 50 && (await copies()).length; tries++) await Bun.sleep(10);
+		expect(await copies()).toEqual([]);
 		await second.reconnect();
 		await visit();
 		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
-		expect(
-			await storage.plannerCredentials.forDocument(
-				first.id,
-				channel.id,
-				new Date(Date.now() + skew.ms),
-			),
-		)
-			.toEqual([]);
 	});
 
 	it("after a restart, never drains a document's runner that may come back; once it is lost, it is spent, drained and retired", async () => {
