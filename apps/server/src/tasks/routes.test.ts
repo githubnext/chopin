@@ -394,6 +394,7 @@ async function setup(
 			takers: current.takers,
 			mayTake: current.mayTake,
 			pool: current.pool,
+			launchRead: current.launchRead,
 			sourceFor: options.github ? current.sourceFor : async (_connection, documentId, plan) => {
 				// No GitHub here: work starts from a commit standing in for the default branch's head.
 				let channel = await context.storage.channels.get(documentId);
@@ -2721,8 +2722,6 @@ test("a rebuild never pushes to a pull request a person closed, and names the do
 			asked.push(number);
 			return { kind: "pull", number, state: "closed" };
 		};
-		// The machine's own GitHub sign-in reads it; this test's machines hold none.
-		context.auth.machines.use = async (_machine, read) => read("test") as never;
 		let read = await tool(context, rebuild.runToken, "read_rebuild");
 		expect(asked).toEqual([7]);
 		expect(read.pullRequests).toEqual([]);

@@ -22,11 +22,11 @@ describe("whether a machine holds a launch's credentials", () => {
 		expect(runnerHoldsOf(undefined, "d1", "u1")).toBe(false);
 	});
 
-	it("leaves a person's machine to its own checks", () => {
+	it("is no on a person's own machine, which Chopin runs nothing on", () => {
 		expect(
 			runnerHoldsOf({ pool: false, revoked: false, spent: false, leaseKey: undefined }, "d1", "u1"),
 		)
-			.toBe(true);
+			.toBe(false);
 	});
 
 	it("is no for a spare", () => {
@@ -91,7 +91,7 @@ describe("the credential gate's decisions, case by case as proved", () => {
 		expect(cases).toBe(192);
 	});
 
-	it("leaves a person's machine to its own checks, and holds on a pool one exactly while unrevoked, unspent and leased under the key", () => {
+	it("is no on a person's own machine, and holds on a pool one exactly while unrevoked, unspent and leased under the key", () => {
 		expect(runnerHoldsOf(undefined, "d1", "u1")).toBe(false);
 		let cases = 1;
 		for (let pool of [false, true]) {
@@ -99,7 +99,7 @@ describe("the credential gate's decisions, case by case as proved", () => {
 				for (let spent of [false, true]) {
 					for (let leaseKey of [undefined, key, runnerKey("d2", "u1")]) {
 						for (let user of ["u1", "u2"]) {
-							let proved = !pool || (!revoked && !spent && leaseKey === key);
+							let proved = pool && !revoked && !spent && leaseKey === key;
 							expect(runnerHoldsOf({ pool, revoked, spent, leaseKey }, "d1", user)).toBe(proved);
 							cases++;
 						}

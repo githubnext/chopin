@@ -230,7 +230,7 @@ test("a message to a machine whose link dropped is refused saying it was not sen
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "@member's machine is offline, so this message wasn't sent. "
+		message: "This document's pool machine is offline, so this message wasn't sent. "
 			+ "Send it again when it's back.",
 	});
 	expect(String(refused?.message)).not.toMatch(/kept|picks up/);
@@ -255,13 +255,13 @@ test("a message sent in the hand-over window before the machine resumes is refus
 	context.plannerNotAttached = async () =>
 		await next.confirmed(channel.id)
 			? undefined
-			: next.unavailable(channel.id) ?? disconnectedMessage(next.holder(channel.id));
+			: next.unavailable(channel.id) ?? disconnectedMessage();
 	expect(next.status(channel.id)).toEqual({ state: "attached", login: "member" });
 	let refused = await room.send("@chopin outline the plan");
 	expect(refused).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "Still connecting to @member's machine, so this message wasn't sent. "
+		message: "Still connecting to the pool, so this message wasn't sent. "
 			+ "Send it again in a moment.",
 	});
 	expect(context.chat.entries).toEqual([]);
@@ -821,7 +821,8 @@ test("a dropped link's grace period only leases ownership: a Stop that ends a qu
 	await until(() => server.attachments.status(down.channel.id).state === "held");
 	// The machine stepped away: a message to it is refused as one to a machine that is offline.
 	expect(await context.plannerNotAttached!()).toBe(
-		"@member's machine is offline, so this message wasn't sent. Send it again when it's back.",
+		"This document's pool machine is offline, so this message wasn't sent. Send it again when "
+			+ "it's back.",
 	);
 	await clock.pass(GRACE_MS - 1);
 	expect(server.attachments.status(down.channel.id)).toMatchObject({ state: "held" });

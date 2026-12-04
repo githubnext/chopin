@@ -113,7 +113,7 @@ Attaching requires write (`push` or `admin`) access to the document's repository
 
 ### Without an attached Planner
 
-When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. Inside a deploy's handover window they wait for the client to resume instead, and fail only if the window runs out first. If a paired machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to @<login>'s machine. Try again in a moment."` Repeated startup failures report only the classified failure kind and how the backend ended (exit code or signal), never its raw output line, which stays in the machine's log.
+When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. Inside a deploy's handover window they wait for the client to resume instead, and fail only if the window runs out first. If a pool machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to the pool. Try again in a moment."` Repeated startup failures report only the classified failure kind and how the backend ended (exit code or signal), never its raw output line, which stays in the machine's log.
 
 ## Server to client
 
@@ -430,7 +430,7 @@ With `turn-handover` (alongside `resumable-sessions`), turns still running when 
 
 ## Planner backend commands
 
-Paired machines run `--planner-command "<cmd>"` per document and hand it a `chopin_p_` credential; the backend attaches over `/api/v1/agent` like any client:
+Pool machines run `--planner-command "<cmd>"` per document Chopin places on them and hand it a `chopin_p_` credential; the backend attaches over `/api/v1/agent` like any client. Chopin issues a credential only for a document it placed on the machine, named by its id, for whoever's request placed it there; a person's own machine gets none:
 
 ```sh
 chopin connect --planner https://chopin.example/octo-org/score/plan \

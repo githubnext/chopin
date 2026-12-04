@@ -4,7 +4,6 @@
  * started the work (`launchGitHubToken`). No machine ever gets its owner's own token.
  */
 
-import { GitHubError } from "../github/client";
 import { fail } from "./service";
 
 import { MachineError, sameToken } from "../auth/machines";
@@ -12,15 +11,8 @@ import type { Machines } from "../auth/machines";
 import type { IssuedTokens } from "./issued-tokens";
 import type { MachineMay } from "./machine-may";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
-import type { GitHub } from "../github/client";
 import { machineUser } from "../storage/model";
 import type { StoredMachine } from "../storage/model";
-
-export type MachineGitHub = {
-	machines: Pick<Machines, "access" | "use" | "current">;
-	github: Pick<GitHub, "installedRepository"> & Partial<Pick<GitHub, "repository">>;
-	clock?: () => Date;
-};
 
 /** What a paired machine asks a token for: a run it claimed, its Planner, or only whether it could. */
 export type LaunchRequest = {
@@ -53,11 +45,12 @@ export type LaunchGrant = {
 	permissions: Record<string, string>;
 	/** The App's bot, which commits, pushes and opens pull requests with the token. */
 	identity: GitHubIdentity;
-	/** Who started the run, or the machine's owner for its Planner: credited, never the author. */
+	/** Who started the run, or whose request placed the Planner: credited, never the author. */
 	starter: GitHubIdentity;
 };
 
-export type LaunchGitHub = MachineGitHub & {
+export type LaunchGitHub = {
+	machines: Pick<Machines, "current">;
 	/** The App acting as itself; without it no installation token can be minted. */
 	app?: GitHubApp;
 	/** The App's slug, whose bot `<slug>[bot]` the tokens act as. */
@@ -81,12 +74,11 @@ export type LaunchGitHub = MachineGitHub & {
 };
 
 /**
- * Who a document's Planner on a machine runs for: the machine's owner, a teammate whose request
- * placed it there (a guest launch), or nobody, where Chopin doesn't run it there now.
+ * Who a document's Planner on a machine runs for: the person whose request placed it there (a
+ * guest launch, as every launch on a pool machine is), or nobody, where Chopin doesn't run it there
+ * now.
  */
-export type PlannerHolder = { kind: "owner" } | { kind: "guest"; requester: string } | {
-	kind: "none";
-};
+export type PlannerHolder = { kind: "guest"; requester: string } | { kind: "none" };
 
 /**
  * Whether Chopin still admits a person: yes, no (they were removed), it can't confirm it now
@@ -176,10 +168,11 @@ function bot(app: GitHubApp, token: string, slug: string) {
  * A token of this server's GitHub App for one launch on a paired machine, limited to `repository`
  * and to what the launch does: a build, rebuild or investigation and a Planner may push and open
  * pull requests, and read their CI where the installation lets them (`launchPermissions`); a
- * prototype only reads. It acts as the App's bot. Before one goes out, GitHub is asked each time
- * whether the person it is for can push there: whoever started the run, or the machine's owner for
- * its Planner. `check` asks the same and mints nothing. Every refusal names the repository;
- * anything GitHub doesn't answer is thrown.
+ * prototype only reads. It acts as the App's bot. Before one goes out, GitHub is asked each time,
+ * with the App, whether the person it is for can push there: whoever started the run, or whose
+ * request placed the Planner. `check` asks only whether the App could mint one, and mints nothing;
+ * Chopin runs nothing on a person's own machine, so it gets no token, nor is told it would. Every
+ * refusal names the repository; anything GitHub doesn't answer is thrown.
  *
  * Each token is kept in `issued` the moment GitHub mints it, so its run's end, or its machine's,
  * revokes it; a run that ended, or a machine disconnected from Chopin, while it was minted gets
@@ -210,7 +203,7 @@ export async function launchGitHubToken(
 		) fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}
 	// A Planner's token is for whoever Chopin runs it for on this machine now, and for nobody once
-	// it no longer runs there, as when a renewal races its withdrawal: never its owner in their place.
+	// it no longer runs there, as when a renewal races its withdrawal: never anyone in their place.
 	function notPlaced(): never {
 		fail(
 			"run-unknown",
@@ -237,21 +230,22 @@ export async function launchGitHubToken(
 					+ "write).",
 		);
 	}
-	// A pool machine has no owner: its check asks nothing of anyone but the App, and every launch on
-	// it is someone's guest launch.
-	let machineOwner = machineUser(machine);
-	if (machineOwner === undefined && request.purpose === "check") return { ok: true };
-	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machineOwner);
+	if (request.purpose === "check") {
+		if (machineUser(machine) !== undefined) {
+			fail(
+				"repository-forbidden",
+				`Chopin runs no work on a person's own machine, so it gets no token for ${repository}.`,
+			);
+		}
+		return { ok: true };
+	}
+	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : undefined);
 	if (starterId === undefined) fail("invalid-request");
 	let documentId = run ? run.documentId : request.document;
 	if (!await deps.machineMay(machine.id, "github-token", documentId, starterId)) {
 		if (!run) notPlaced();
 		fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}
-	// A guest launch: one whose requester isn't the machine's owner. Nothing of the owner's goes to
-	// it, and it goes to a machine only where its owner could push too: the owner controls the
-	// host, so it never holds a repository they can't reach.
-	let guest = starterId !== machineOwner;
 	let starter = await deps.user(starterId);
 	if (!starter) {
 		fail("starter-cannot-push", `Chopin doesn't know who started this in ${repository}.`);
@@ -262,50 +256,12 @@ export async function launchGitHubToken(
 			"starter-cannot-push",
 			run
 				? `${login} can't push to ${repository}, so their run there gets no token.`
-				: guest
-				? `${login} can't push to ${repository}, so their Planner there gets no token.`
-				: `${login} can't push to ${repository}, so this machine gets no token for it.`,
+				: `${login} can't push to ${repository}, so their Planner there gets no token.`,
 		);
 	}
-	if ((run || guest) && deps.admitted) {
+	if (deps.admitted) {
 		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 	}
-	if (guest && machineOwner !== undefined) {
-		// The machine's owner, asked with their own grant, and fresh: never an answer GitHub gave a
-		// while ago.
-		let ownerLogin = (await deps.user(machineOwner))?.login ?? "The machine's owner";
-		let read = deps.github.repository?.bind(deps.github);
-		if (!read) fail("app-cannot-push", `Chopin can't check ${repository}.`);
-		let found = await deps.machines.use(machine, token => read(token, owner, name)).catch(
-			(error: unknown) => {
-				if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) {
-					return undefined;
-				}
-				throw error;
-			},
-		);
-		if (!found) fail("repository-forbidden", `${ownerLogin} can't see ${repository}.`);
-		if (!found.permissions.push && !found.permissions.admin) {
-			fail(
-				"repository-forbidden",
-				`${ownerLogin}, whose machine this is, can't push to ${repository}, so it runs no one `
-					+ "else's work there.",
-			);
-		}
-	} else if (!run && machineOwner !== undefined) {
-		// The machine's owner, asked with their own grant as the machine's other GitHub calls are.
-		let installedRepository = deps.github.installedRepository?.bind(deps.github);
-		if (!installedRepository) fail("app-cannot-push", `Chopin can't check ${repository}.`);
-		let installed = await deps.machines.use(
-			machine,
-			token => installedRepository(token, owner, name),
-		);
-		if (!installed) fail("repository-forbidden", `${login} can't see ${repository}.`);
-		if (!installed.repository.permissions.push && !installed.repository.permissions.admin) {
-			cannotPush();
-		}
-	}
-	if (request.purpose === "check") return { ok: true };
 	let minted = await app.token(
 		installation.id,
 		name,
@@ -320,14 +276,11 @@ export async function launchGitHubToken(
 		...(run ? { run: request.run! } : {}),
 		...(run && request.document ? { document: request.document } : {}),
 		...(!run && request.document ? { planner: request.document } : {}),
-		...(!run && guest ? { requester: starterId } : {}),
-		...(run || guest ? { user: starterId } : {}),
+		...(!run ? { requester: starterId } : {}),
+		user: starterId,
 	});
 	try {
-		// Who a launch is for, unless it is the owner's own Planner, is asked with the App.
-		if ((run || guest) && !await app.canPush(minted.token, owner, name, starter.login)) {
-			cannotPush();
-		}
+		if (!await app.canPush(minted.token, owner, name, starter.login)) cannotPush();
 		let account = await app.account(minted.token, starter.login);
 		// A login can change hands; the stored GitHub node ID is who started it.
 		if (!account || account.nodeId !== starter.id) cannotPush();
@@ -342,9 +295,7 @@ export async function launchGitHubToken(
 		}
 		if (holder) {
 			let now = await deps.planner!(machine.id, request.document!, repository);
-			if (now.kind !== holder.kind || (now.kind === "guest" && now.requester !== starterId)) {
-				notPlaced();
-			}
+			if (now.kind !== "guest" || now.requester !== starterId) notPlaced();
 		}
 		// Nor does one whose machine's token was replaced meanwhile: the token it asked with is gone.
 		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {

@@ -3,7 +3,6 @@ import { hkdfSync } from "node:crypto";
 import { decrypted, encrypted, imported } from "../auth/session";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
-import { StorageError } from "../storage/errors";
 
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { MachineMay } from "../experiments/machine-may";
@@ -15,13 +14,11 @@ const CONTEXT = "chopin:repository-login:v1";
 
 /**
  * How long a login lets new connections in without being asked for again: a run's an hour, as its
- * tools' token; a Planner's and a spare's half that, as a Planner's credential is renewed every few
- * minutes. A launch asks again well before, so it keeps its login for as long as it runs.
+ * tools' token; a Planner's half that, as a Planner's credential is renewed every few minutes. A launch asks again well before, so it keeps its login for as long as it runs.
  */
 export const REPOSITORY_LOGIN_MS: Record<RepositoryLoginSlot["kind"], number> = {
 	run: 60 * 60_000,
 	planner: 30 * 60_000,
-	spare: 30 * 60_000,
 };
 
 /**
@@ -38,12 +35,6 @@ export const STALE_LOGIN_MS = 7 * 86_400_000;
  * its sessions still open.
  */
 export const LAPSE_GRACE_MS = 10 * 60_000;
-
-/**
- * At most this many spare Planners' logins a machine holds at once, twice what a connector keeps
- * spares: a spare names itself, so this is what bounds the logins a machine can have made.
- */
-export const SPARE_LOGINS = 8;
 
 /**
  * One launch on a machine, in its document's repository. `current` checks the credential it was
@@ -75,20 +66,14 @@ type Options = {
 	machineMay: MachineMay;
 };
 
-/** The document a slot's launch is of; none for a spare, which serves no document yet. */
-function slotDocument(slot: RepositoryLoginSlot): string | undefined {
-	return slot.kind === "spare" ? undefined : slot.documentId;
-}
-
 export function slotKey(machineId: string, slot: RepositoryLoginSlot): string {
 	if (slot.kind === "run") return `run:${slot.runId}`;
-	if (slot.kind === "planner") return `planner:${machineId}:${slot.documentId}`;
-	return `spare:${machineId}:${slot.spareId}`;
+	return `planner:${machineId}:${slot.documentId}`;
 }
 
 /**
  * Each launch's login to its repository's database, for Atomic's sessions: one role per launch (a
- * Planner of one document on one machine, a run, or a repository's spare Planner), which reaches
+ * Planner of one document on one machine, or a run), which reaches
  * that repository's database alone and acts there as the repository's role, so a launch of the same
  * repository on any machine finds the sessions an earlier one kept. A machine running launches of
  * several repositories holds one login for each launch, never one for the machine.
@@ -119,20 +104,6 @@ export class RepositoryStores {
 	open(launch: RepositoryLaunch): Promise<RepositoryStoreLogin> {
 		let key = slotKey(launch.machineId, launch.slot);
 		return this.#serial(key, () => this.#open(launch, key));
-	}
-
-	/**
-	 * A spare's login, for the document its Planner now serves: the same role and password, the
-	 * slot the document's. A login the document's Planner held on this machine before is dropped.
-	 */
-	bind(role: string, launch: RepositoryLaunch & { slot: { kind: "planner" } }) {
-		return this.#serial(slotKey(launch.machineId, launch.slot), () => this.#bind(role, launch));
-	}
-
-	/** The repository a slot's login on this machine is for, when one is kept. */
-	async held(machineId: string, slot: RepositoryLoginSlot): Promise<string | undefined> {
-		let record = await this.#options.storage.repositoryLogins.bySlot(slotKey(machineId, slot));
-		return record?.machineId === machineId ? record.repositoryId : undefined;
 	}
 
 	/** Ends the login a slot of this machine holds, if any. */
@@ -284,7 +255,7 @@ export class RepositoryStores {
 		let machine = await this.#options.storage.machines.get(record.machineId);
 		// One that must be authorized again holds no launch's login meanwhile, as no other credential.
 		if (!machine || machine.reauthorizeAt) return true;
-		if (!await this.#machineMay(machine, "repository-login", slotDocument(record.slot))) {
+		if (!await this.#machineMay(machine, "repository-login", record.slot.documentId)) {
 			return true;
 		}
 		if (record.expiresAt.getTime() + STALE_LOGIN_MS <= now) return true;
@@ -323,16 +294,6 @@ export class RepositoryStores {
 		let storage = this.#options.storage.repositoryLogins;
 		let kept = await storage.bySlot(key);
 		if (kept) return kept;
-		if (launch.slot.kind === "spare") {
-			let spares = (await storage.list()).filter(record =>
-				record.machineId === launch.machineId && record.slot.kind === "spare"
-			);
-			if (spares.length >= SPARE_LOGINS) {
-				throw new MachineStoreRefusal(
-					`this machine already holds ${SPARE_LOGINS} spare Planners' database logins`,
-				);
-			}
-		}
 		let database = repositoryStoreName(launch.repositoryId);
 		let role = repositoryLoginName(database);
 		let password = newStorePassword();
@@ -414,7 +375,7 @@ export class RepositoryStores {
 	}
 
 	async #login(record: StoredRepositoryLogin): Promise<RepositoryStoreLogin> {
-		if (!await this.#machineMay(record.machineId, "repository-login", slotDocument(record.slot))) {
+		if (!await this.#machineMay(record.machineId, "repository-login", record.slot.documentId)) {
 			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 		}
 		let password = await this.#password(record);
@@ -453,40 +414,6 @@ export class RepositoryStores {
 			expiresAt: expiresAt.getTime(),
 			validMs: Math.max(expiresAt.getTime() - this.#options.clock().getTime(), 0),
 		};
-	}
-
-	async #bind(
-		role: string,
-		launch: RepositoryLaunch & { slot: { kind: "planner" } },
-	): Promise<RepositoryStoreLogin> {
-		let storage = this.#options.storage.repositoryLogins;
-		let key = slotKey(launch.machineId, launch.slot);
-		for (let attempt = 0; attempt < 4; attempt++) {
-			let record = await storage.get(role);
-			if (!record || record.machineId !== launch.machineId) {
-				throw new MachineStoreRefusal("this machine holds no such database login");
-			}
-			if (record.repositoryId !== launch.repositoryId) {
-				throw new MachineStoreRefusal("that database login is another repository's");
-			}
-			if (record.key !== key) {
-				if (record.slot.kind !== "spare") {
-					throw new MachineStoreRefusal("only a spare Planner's database login can be handed on");
-				}
-				let held = await storage.bySlot(key);
-				if (held) await this.#serial(held.role, () => this.#dropKept(held.role));
-			}
-			await this.#returning(record, launch);
-			let renewed: StoredRepositoryLogin | undefined;
-			try {
-				renewed = await this.#renewed(record, launch.slot, key);
-			} catch (error) {
-				// The document's Planner here took a login of its own meanwhile: dropped on the next try.
-				if (!(error instanceof StorageError && error.failure === "conflict")) throw error;
-			}
-			if (renewed) return await this.#login(renewed);
-		}
-		throw new MachineStoreRefusal("this launch's database login kept changing; try again");
 	}
 
 	async #dropKept(role: string) {

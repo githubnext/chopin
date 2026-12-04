@@ -20,6 +20,7 @@ import { AiCredentialError, AiCredentials, launchSteps } from "./credentials";
 import { aiProxy, aiTransport } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
 import { storedMachineMay } from "../testing/machine-may";
+import { runnerKey } from "../experiments/runner-key";
 
 import type {
 	AiCredentialList,
@@ -239,6 +240,21 @@ async function setup() {
 		createdBy: "U_mona",
 		now,
 	});
+	/** Each document's runner now, which the next one leased for it replaces. */
+	let runners = new Map<string, string>();
+	/**
+	 * A pool machine leased as `document`'s runner for mona, as the line leases one for her request;
+	 * the runner it had before is spent first, as the line spends it before leasing another.
+	 */
+	let leased = async (label: string, document = channel.id) => {
+		let before = runners.get(document);
+		if (before) await storage.machines.spend(before, now);
+		let paired = await machines.pairPool(label);
+		let runner = { key: runnerKey(document, "U_mona"), document, userId: "U_mona" };
+		expect(await storage.machines.lease(lease, paired.machine.id, runner, now)).toBe(true);
+		runners.set(document, paired.machine.id);
+		return paired;
+	};
 	let api = (path: string, cookie: string, init: RequestInit = {}) =>
 		router.handle(
 			new Request(`${ORIGIN}${path}`, {
@@ -283,6 +299,7 @@ async function setup() {
 		router,
 		credentials,
 		machines,
+		leased,
 		upstreams,
 		refusedKeys,
 		keyChecks,
@@ -959,15 +976,9 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 
 	it("never answers a sign-in with what GitHub said of the same token connected instead, and shows it the seat a launch on its machine confirmed", async () => {
 		let world = await setup();
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
+		let { machine } = await world.leased("studio");
 		// Mona connects her sign-in's own token while her account has no seat, then removes it.
-		for (let token of ["ghu_mona_signed_in", "ghu_machine"]) world.entitled.set(token, 403);
+		world.entitled.set("ghu_mona_signed_in", 403);
 		let pasted = await world.connect(world.mona, "github-copilot", {
 			kind: "api-key",
 			secret: "ghu_mona_signed_in",
@@ -978,11 +989,13 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		});
 		expect(removed.status).toBe(204);
 
-		// Her seat arrives, and a launch on her machine gets Copilot through its own token.
-		for (let token of ["ghu_mona_signed_in", "ghu_machine"]) world.entitled.delete(token);
+		// Her seat arrives, and a launch on her document's pool machine gets Copilot through her
+		// sign-in.
+		world.entitled.delete("ghu_mona_signed_in");
 		let onMachine = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		});
 		expect(onMachine.grants.map(grant => grant.provider)).toEqual(["github-copilot"]);
@@ -1419,20 +1432,14 @@ describe("the AI credential proxy", () => {
 	it("ends a launch on a revoked machine or an archived document", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (input: { machineId?: string; channelId?: string }) =>
 			world.credentials.launch({
 				userId: "U_mona",
 				...input,
 				expiresAt: new Date(world.now().getTime() + 3_600_000),
 			}).then(launched => launched.grants.find(isOpenai)!);
-		let onMachine = await launch({ machineId: machine.id });
+		let onMachine = await launch({ machineId: machine.id, channelId: world.channel.id });
 		let onDocument = await launch({ channelId: world.channel.id });
 		let status = async (grant: AiProviderGrant) =>
 			(await world.call(grant, "/models", {
@@ -1441,7 +1448,7 @@ describe("the AI credential proxy", () => {
 		expect(await status(onMachine)).toBe(200);
 		expect(await status(onDocument)).toBe(200);
 
-		await world.storage.machines.revoke(world.lease, machine.id, "U_mona", world.now());
+		await world.storage.machines.revokePool(world.lease, machine.id, world.now());
 		await world.storage.channels.archive({
 			id: world.channel.id,
 			now: world.now(),
@@ -1457,16 +1464,8 @@ describe("the AI credential proxy", () => {
 	it("ends a launch for the machine that holds its credential, in a process started since, and for no other machine", async () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let pair = (label: string) =>
-			world.machines.pair({
-				userId: "U_mona",
-				label,
-				repositories: [],
-				autoRun: false,
-				grant: grant(`ghu_${label}`),
-			}).then(paired => paired.machine);
-		let machine = await pair("studio");
-		let other = await pair("laptop");
+		let machine = (await world.leased("studio")).machine;
+		let other = (await world.machines.pairPool("laptop")).machine;
 		let launched = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
@@ -1504,17 +1503,11 @@ describe("the AI credential proxy", () => {
 			kind: "api-key",
 			secret: "github_pat_hubot_0123456789",
 		});
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (userId: string, machineId?: string) =>
 			world.credentials.launch({
 				userId,
-				...(machineId ? { machineId } : {}),
+				...(machineId ? { machineId, channelId: world.channel.id } : {}),
 				expiresAt: new Date(world.now().getTime() + 86_400_000),
 			}).then(launched => launched.grants[0]!);
 		let browser = await launch("U_mona");
@@ -2080,30 +2073,25 @@ describe("what a launch is given", () => {
 		expect(asked()).toBe(1);
 	});
 
-	it("holds what Copilot says of its person's sign-in, asked as a Planner on their machine starts, for the catalog launch it asks for once attached", async () => {
+	it("holds what Copilot says of its person's sign-in, asked as their Planner starts on its machine, for the catalog launch it asks for once attached", async () => {
 		let world = await setup();
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine", 3_600),
-		});
+		let { machine } = await world.leased("studio");
 		let asked = (token: string) => world.checks(token);
 		expect(await world.credentials.available("U_mona", machine.id)).toEqual({
 			providers: ["github-copilot"],
 			withheld: [],
 		});
-		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([0, 1]);
+		expect(asked("ghu_mona_signed_in")).toBe(1);
 		let steps = launchSteps();
 		let launched = await world.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 			owner: `${CATALOG_OWNER}link-studio`,
 		}, steps);
 		expect(providers(launched)).toEqual(["github-copilot"]);
-		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([0, 1]);
+		expect(asked("ghu_mona_signed_in")).toBe(1);
 		expect(steps.copilotAsked).toBe(false);
 	});
 
@@ -2532,13 +2520,7 @@ describe("which providers a launch is given while they change", () => {
 	it("gives nothing and keeps nothing for a launch whose machine was revoked after its final read of the machine and before its final read of the person's accounts", async () => {
 		let { world, credentials, launch, rows } = await changing();
 		await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let accounts = world.storage.aiCredentials;
 		let machines = world.storage.machines;
 		let list = accounts.list.bind(accounts);
@@ -2562,7 +2544,7 @@ describe("which providers a launch is given while they change", () => {
 		};
 		let pending = launch({ machineId: machine.id });
 		await Promise.all([machineRead.promise, accountsHeld.promise]);
-		expect(await world.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await world.machines.revokePool(machine.id)).toBe(true);
 		release.resolve();
 		expect((await pending).grants).toEqual([]);
 		expect(await rows()).toBe(0);
@@ -2950,13 +2932,7 @@ describe("which launch presents a placeholder", () => {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
 		await world.connect(world.hubot, "openai", { kind: "api-key", secret: OTHER_OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let launch = (userId: string) =>
 			world.credentials.launch({
 				userId,
@@ -3402,7 +3378,7 @@ describe("Copilot tokens that expire", () => {
 		});
 		let cutoffs: Array<(launch: { launchId: string; machineId: string }) => Promise<unknown>> = [
 			launch => credentials.end(launch.launchId),
-			launch => world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+			launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 			() =>
 				world.storage.channels.archive({
 					id: world.channel.id,
@@ -3412,13 +3388,7 @@ describe("Copilot tokens that expire", () => {
 		];
 		for (let cutoff of cutoffs) {
 			renewal = undefined;
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
+			let { machine } = await world.leased("studio");
 			let launched = await launch({ machineId: machine.id, channelId: world.channel.id });
 			let paused = pausedBody();
 			let pending = call(launched.grants[0]!, { body: paused.body, duplex: "half" } as RequestInit);
@@ -3695,7 +3665,7 @@ describe("the proxy's final handoff", () => {
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
 		let cutoffs: Array<(launch: { launchId: string; machineId: string }) => Promise<unknown>> = [
 			launch => world.credentials.end(launch.launchId),
-			launch => world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+			launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 			() =>
 				world.storage.channels.archive({
 					id: world.channel.id,
@@ -3704,13 +3674,7 @@ describe("the proxy's final handoff", () => {
 				}),
 		];
 		for (let cutoff of cutoffs) {
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
+			let { machine } = await world.leased("studio");
 			let launched = await world.credentials.launch({
 				userId: "U_mona",
 				machineId: machine.id,
@@ -3760,8 +3724,7 @@ describe("the proxy's final handoff", () => {
 		> = [
 			[launch => world.credentials.end(launch.launchId), 401, "launch-ended"],
 			[
-				launch =>
-					world.storage.machines.revoke(world.lease, launch.machineId, "U_mona", world.now()),
+				launch => world.storage.machines.revokePool(world.lease, launch.machineId, world.now()),
 				401,
 				"launch-ended",
 			],
@@ -3784,13 +3747,6 @@ describe("the proxy's final handoff", () => {
 		];
 		for (let [cutoff, status, refusal] of cutoffs) {
 			await connect(OPENAI_KEY);
-			let { machine } = await world.machines.pair({
-				userId: "U_mona",
-				label: "studio",
-				repositories: [],
-				autoRun: false,
-				grant: grant("ghu_machine"),
-			});
 			let channel = await world.storage.channels.create({
 				id: crypto.randomUUID(),
 				repositoryId: "R_score",
@@ -3800,6 +3756,7 @@ describe("the proxy's final handoff", () => {
 				createdBy: "U_mona",
 				now: world.now(),
 			});
+			let { machine } = await world.leased("studio", channel.id);
 			let launched = await world.credentials.launch({
 				userId: "U_mona",
 				machineId: machine.id,
@@ -3971,13 +3928,7 @@ describe("a request pending while its server hands the database over", () => {
 	async function servers(ttlMs: number) {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let held = (await world.storage.leases.acquire("chopin:writer", "former", ttlMs))!;
 		let lease = new WriterLease(world.storage.leases, {
 			ttlMs,
@@ -4009,6 +3960,7 @@ describe("a request pending while its server hands the database over", () => {
 		let openai = (await former.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		})).grants.find(isOpenai)!;
 		let responses = (body: BodyInit) => {
@@ -4051,7 +4003,7 @@ describe("a request pending while its server hands the database over", () => {
 		let succeed = async () => {
 			let successor = await world.storage.leases.acquire("chopin:writer", "successor", 30_000);
 			expect(successor).toBeDefined();
-			expect(await world.storage.machines.revoke(successor!, machine.id, "U_mona", world.now()))
+			expect(await world.storage.machines.revokePool(successor!, machine.id, world.now()))
 				.toBe(true);
 			await world.credentials.machineEnded(machine.id);
 		};
@@ -4100,13 +4052,7 @@ describe("cutoffs on either side of a hand-over", () => {
 	async function handedOver() {
 		let world = await setup();
 		await world.connect(world.mona, "openai", { kind: "api-key", secret: OPENAI_KEY });
-		let { machine } = await world.machines.pair({
-			userId: "U_mona",
-			label: "studio",
-			repositories: [],
-			autoRun: false,
-			grant: grant("ghu_machine"),
-		});
+		let { machine } = await world.leased("studio");
 		let server = async (owner: string, storage: StorageAdapter) => {
 			let held = (await world.storage.leases.acquire("chopin:writer", owner, 30_000))!;
 			let lease = new WriterLease(world.storage.leases, {
@@ -4149,6 +4095,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		let openai = (await former.credentials.launch({
 			userId: "U_mona",
 			machineId: machine.id,
+			channelId: world.channel.id,
 			expiresAt: new Date(world.now().getTime() + 3_600_000),
 		})).grants.find(isOpenai)!;
 		await former.lease.stop();
@@ -4204,7 +4151,7 @@ describe("cutoffs on either side of a hand-over", () => {
 	it("refuses a revocation the former server makes once its successor holds the writer lease, so the successor's pending send follows no acknowledged revocation", async () => {
 		let { world, machine, former, successor, model, heldAtMachineRead } = await handedOver();
 		let pending = await heldAtMachineRead(2, () => model(successor));
-		let revoked = await former.machines.revoke(machine.id, "U_mona").then(
+		let revoked = await former.machines.revokePool(machine.id).then(
 			done => ({ done }),
 			(err: unknown) => ({ err }),
 		);
@@ -4220,7 +4167,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		let { world, machine, successor, model, heldAtMachineRead } = await handedOver();
 		expect((await model(successor)).status).toBe(200);
 		let pending = await heldAtMachineRead(2, () => model(successor));
-		expect(await successor.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await successor.machines.revokePool(machine.id)).toBe(true);
 		expect((await world.storage.machines.get(machine.id))!.revokedAt).toBeDefined();
 		pending.release();
 		let refused = await pending.answered;
@@ -4242,7 +4189,7 @@ describe("cutoffs on either side of a hand-over", () => {
 		expect(stale.status).toBe(503);
 
 		let pending = await heldAtMachineRead(1, () => catalog(successor));
-		expect(await successor.machines.revoke(machine.id, "U_mona")).toBe(true);
+		expect(await successor.machines.revokePool(machine.id)).toBe(true);
 		pending.release();
 		let ended = await pending.answered;
 		expect(ended.status).toBe(401);

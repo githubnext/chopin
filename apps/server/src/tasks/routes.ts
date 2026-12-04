@@ -58,12 +58,10 @@ type Options = {
 		requester?: string,
 	) => Promise<Source>;
 	/**
-	 * One GitHub read for a launch on a machine: with the machine's own grant for its owner's, with
-	 * the App's reader for a teammate's, never the owner's grant. Without it, the machine's own grant.
+	 * One GitHub read of `owner/name` for a launch, with the App's reader: no machine holds a GitHub
+	 * authorization of its own. Without it, nothing is read.
 	 */
 	launchRead?: <T>(
-		machineId: string,
-		requester: string,
 		owner: string,
 		name: string,
 		operation: (token: string) => Promise<T>,
@@ -134,8 +132,7 @@ async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 }
 
 /**
- * The state on GitHub of each of `urls` in the build's repository, read as the build may: with the
- * access of the machine that runs it for its owner's, never the owner's for a teammate's
+ * The state on GitHub of each of `urls` in the build's repository, read with the App's reader
  * (`launchRead`). A pull request whose state can't be read is left out: unknown.
  */
 async function pullRequestStates(
@@ -146,8 +143,7 @@ async function pullRequestStates(
 ): Promise<ReadonlyMap<string, PullRequestState>> {
 	let states = new Map<string, PullRequestState>();
 	let github = auth.github as Partial<GitHubReferenceSource>;
-	let machine = build.machineId ? await auth.storage.machines.get(build.machineId) : undefined;
-	if (!github.pullRequest || !machine) return states;
+	if (!github.pullRequest || !launchRead) return states;
 	let [owner, name] = build.checkout.repository.split("/");
 	let prefix = `https://github.com/${build.checkout.repository}/pull/`.toLowerCase();
 	await Promise.all(urls.map(async url => {
@@ -155,9 +151,7 @@ async function pullRequestStates(
 		if (!owner || !name || !Number.isSafeInteger(number) || number <= 0) return;
 		try {
 			let read = (token: string) => github.pullRequest!(token, owner!, name!, number);
-			let found = launchRead
-				? await launchRead(machine!.id, build.user, owner!, name!, read)
-				: await auth.machines.use(machine!, read);
+			let found = await launchRead(owner!, name!, read);
 			if (found && "state" in found) states.set(url, found.state);
 		} catch {
 			// Unknown: the agent checks the pull request itself before it pushes.

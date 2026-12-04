@@ -17,7 +17,6 @@
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 
 import { fail } from "./service";
-import { machineUser } from "../storage/model";
 import type { MachineOwner } from "../storage/model";
 import type { CredentialPurpose, MachineMay } from "./machine-may";
 
@@ -144,10 +143,7 @@ export type McpTokenSources = {
 	run(id: string, documentId: string): Promise<
 		{ starter: string; documentId?: string; machineId?: string } | undefined
 	>;
-	/**
-	 * Throws unless Chopin still vouches for `userId`, whom a run's token or a teammate's Planner's
-	 * would act as; a machine's owner's own Planner rests on the machine instead.
-	 */
+	/** Throws unless Chopin still vouches for `userId`, whom a run's or a Planner's token acts as. */
 	vouch?(userId: string): Promise<void>;
 	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
 	machineMay: MachineMay;
@@ -173,17 +169,16 @@ export async function mintMcpToken(
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
 		let expiresAt = issued.expiresAt.getTime();
-		// A pool machine has no owner: its Planners are always someone's.
-		let userId = issued.requester ?? machineUser(machine);
+		// A Planner is always someone's: whose request placed it on its pool machine.
+		let userId = issued.requester;
 		if (userId === undefined) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
 		if (!await sources.machineMay(machine.id, "mcp-token", issued.channelId, userId)) {
 			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		}
-		// A teammate's Planner, or a pool machine's, rests on Chopin still vouching for whom it acts
-		// as; a machine's owner's own Planner rests on the machine.
-		if (userId !== machineUser(machine)) await sources.vouch?.(userId);
+		// It rests on Chopin still vouching for whom it acts as.
+		await sources.vouch?.(userId);
 		let token = sources.tokens.mint({
 			kind: "planner",
 			machineId: machine.id,

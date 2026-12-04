@@ -5,6 +5,7 @@ import { PlannerAttachments } from "../../harness/remote/attachments";
 import { contractId } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 import { holdsMachineMay } from "../../testing/machine-may";
+import { runnerKey } from "../../experiments/runner-key";
 
 import type { PlannerAttachment, PlannerAttachmentOptions } from "../../harness/remote/attachments";
 
@@ -148,9 +149,10 @@ if (url) {
 				now,
 			});
 			let machineId = contractId("machine");
+			// A pool machine, leased as the document's runner for mona's Planner.
 			await first.machines.create({
 				id: machineId,
-				owner: { kind: "user", userId },
+				owner: { kind: "pool" },
 				label: "laptop",
 				tokenHash: crypto.getRandomValues(new Uint8Array(32)),
 				repositories: [],
@@ -169,6 +171,8 @@ if (url) {
 			});
 			await first.channels.claimAgentOwner(channelId, delegated, now);
 			let leaseA = (await first.leases.acquire(name, "first", 60_000))!;
+			let runner = { key: runnerKey(channelId, userId), document: channelId, userId };
+			expect(await first.machines.lease(leaseA, machineId, runner, now)).toBe(true);
 			await first.plannerHolds.put(leaseA, {
 				channelId,
 				userId,

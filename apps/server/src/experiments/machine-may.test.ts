@@ -22,9 +22,9 @@ describe("whether a machine may hold a launch's credential", () => {
 		expect(machineMayOf(runner("D_1", { revokedAt: NOW }), "D_1", "U_1")).toBe(false);
 	});
 
-	it("leaves a person's machine to its own checks, with or without a document", () => {
-		expect(machineMayOf(person, "D_1", "U_1")).toBe(true);
-		expect(machineMayOf(person)).toBe(true);
+	it("is no on a person's own machine, which Chopin runs nothing on, with or without a document", () => {
+		expect(machineMayOf(person, "D_1", "U_1")).toBe(false);
+		expect(machineMayOf(person)).toBe(false);
 	});
 
 	it("is yes on a pool machine for a launch of the document it is the runner of, whoever asked", () => {
