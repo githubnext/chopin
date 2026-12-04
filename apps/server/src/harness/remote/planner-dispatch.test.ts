@@ -5,7 +5,7 @@ import {
 	PROVIDER_SECRETS,
 	providerWordsWithSecrets,
 } from "../../chat/provider-secrets.test-fixtures";
-import { AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
+import { AGENT_FEATURES, AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_DRAINING_HEADER,
@@ -52,6 +52,7 @@ import type { Caps } from "../../experiments/fair-share";
 import type { GitHubApp } from "../../github/app";
 import type { RepositoryStores } from "../../machine-store/repositories";
 import type { RemotePlanner } from "./registry";
+import type { AgentLink } from "./link";
 import type { AuthenticatedSession } from "../../auth/session";
 import type { NewDocumentDeps } from "../../agent/new-documents";
 
@@ -109,6 +110,8 @@ async function dispatchServer(
 	let open = new Set<string>();
 	/** The documents whose Planner status was announced to their rooms, in order. */
 	let announced: string[] = [];
+	/** What was said in documents' Chats about their Planners, by document. */
+	let notices: Array<[string, string]> = [];
 	let skew = { ms: 0 };
 	let clock = () => new Date(Date.now() + skew.ms);
 	let machines!: Machines;
@@ -167,6 +170,7 @@ async function dispatchServer(
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
+				plannerNotice: (id, text) => notices.push([id, text]),
 				// No builds wait anywhere; only the Planner poll is exercised.
 				implementations: () =>
 					({
@@ -386,6 +390,7 @@ async function dispatchServer(
 		restart,
 		open,
 		announced,
+		notices,
 		skew,
 		send,
 		machine,
@@ -940,6 +945,29 @@ describe("a document's Planner on the machine the line placed it on", () => {
 			}],
 		});
 		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
+	});
+
+	it("tells a machine why it stopped running a Planner even after its backend left by itself", async () => {
+		let { machine, visit, channel, url } = await dispatchServer();
+		let headers: Record<string, string> = {};
+		let laptop = await machine("member", "U_member", "laptop", { headers });
+		let desk = await machine("member", "U_member", "desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		// The laptop drains, and its idle Planner moves; its backend exits before the answer lands, so
+		// its next poll already leaves the document out.
+		headers[CONNECTOR_DRAINING_HEADER] = "1";
+		await desk.poll([]);
+		expect(await laptop.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [],
+			stopped: { [channel.id]: "Chopin moved this document's Planner off laptop." },
+		});
+		// Told once.
+		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
 	});
 
 	it("never takes over a Planner another account holds", async () => {
@@ -1958,6 +1986,50 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 	});
 });
 
+/**
+ * `box`'s backend for a document, offering `portable-idle`, once it has run one turn to its end and
+ * said whether what the turn left is saved (`saved`): idle, and portable only when saved.
+ */
+async function ranOneTurn(
+	server: { links: AgentLink[] },
+	box: {
+		backend(feature?: string, document?: string): Promise<Awaited<ReturnType<typeof rawLink>>>;
+	},
+	document: string,
+	saved: boolean,
+) {
+	let link = await box.backend(AGENT_FEATURES.portableIdle, document);
+	await link.next("attached");
+	let started = link.next("start").then(start => {
+		link.send({ type: "started", session: start.session });
+	});
+	let session = await server.links.at(-1)!.startSession("planner-session", {
+		channelId: document,
+		isolated: false,
+	});
+	cleanups.push(() => session.doDestroy?.());
+	await started;
+	let turn = session.doPromptTurn({
+		prompt: "outline the plan",
+		skills: [],
+		tools: [],
+		emit: () => {},
+	});
+	let { turn: id } = await link.next("turn");
+	link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+	await turn;
+	link.send({
+		type: "flushed",
+		session: "planner-session",
+		turn: id,
+		flushed: saved,
+		...(saved ? { snapshot: null } : { omitted: [{ reason: "uncaptured" }] }),
+	});
+	// The frame lands before what follows asks about it.
+	await Bun.sleep(50);
+	return link;
+}
+
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
 	async function pooled(caps?: Caps) {
@@ -2121,7 +2193,7 @@ describe("the pool", () => {
 
 	it("gives an idle Planner's room to what waits only once its copy there has ended", async () => {
 		let reachable = false;
-		let { machine, visit, channel, storage, url, skew, runtime } = await dispatchServer({
+		let { machine, visit, channel, storage, url, skew, runtime, server } = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
 			repositoryStores: {
@@ -2160,6 +2232,8 @@ describe("the pool", () => {
 		});
 		await visit();
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Its Planner ran a turn, and what the turn left is saved: it may move.
+		await ranOneTurn(server, pool, channel.id, true);
 		await visit(notes.id);
 		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
 		// Idle from now on.
@@ -2169,9 +2243,100 @@ describe("the pool", () => {
 		let asked = await pool.poll([channel.id], 50);
 		expect(JSON.stringify(asked)).not.toContain(notes.id);
 		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
-		// Once it can be, the one that waited takes its room.
+		// Once it can be, the one that waited takes its room, and the connector hears the first yielded.
 		reachable = true;
-		expect(await pool.poll([channel.id], 300)).toMatchObject({ planners: [{ id: notes.id, url }] });
+		expect(await pool.poll([channel.id], 300)).toMatchObject({
+			planners: [{ id: notes.id, url }],
+			yielded: [channel.id],
+		});
+		// Told once.
+		expect(await pool.poll([notes.id], 50)).toEqual({ waiting: true });
+	});
+
+	it("moves an idle, saved Planner off someone's own machine too, to make room for what waits", async () => {
+		let { machine, visit, channel, storage, url, skew, server } = await dispatchServer();
+		// member's laptop, with room for one Planner.
+		let laptop = await machine("member", "U_member", "laptop", {
+			headers: resourcesHeaders({
+				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+				applied: {
+					cpus: 8,
+					memoryMib: 20_480,
+					capped: true,
+					agentProcessors: 4,
+					agentMemoryMib: 16_384,
+				},
+			}),
+		});
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		let link = await ranOneTurn(server, laptop, channel.id, true);
+		await visit(notes.id);
+		expect(await laptop.poll([channel.id], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
+		// Its link closes first; the connector then hears it yielded, and runs the one that waited.
+		expect(await laptop.poll([channel.id], 300)).toMatchObject({
+			planners: [{ id: notes.id, url }],
+			yielded: [channel.id],
+		});
+		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
+	});
+
+	it("never moves an idle Planner whose last turn isn't saved, or whose client can't say, to make room", async () => {
+		for (let how of ["unsaved", "unsaid"] as const) {
+			let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+			let { machine, visit, channel, storage, url, skew, runtime, server } = dispatch;
+			let pool = await machine("operator", "U_operator", "pool-1", {
+				bare: true,
+				pool: true,
+				headers: {
+					[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64",
+					...resourcesHeaders({
+						host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+						applied: {
+							cpus: 8,
+							memoryMib: 20_480,
+							capped: true,
+							agentProcessors: 4,
+							agentMemoryMib: 16_384,
+						},
+					}),
+				},
+			});
+			let notes = await storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: channel.repositoryId,
+				repositoryOwner: channel.repositoryOwner,
+				repositoryName: channel.repositoryName,
+				title: "Notes document",
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			await visit();
+			expect(await pool.poll([])).toEqual({
+				kind: "planners",
+				planners: [{ id: channel.id, url }],
+			});
+			if (how === "unsaved") await ranOneTurn(server, pool, channel.id, false);
+			else await (await pool.backend(undefined, channel.id)).next("attached");
+			await visit(notes.id);
+			await pool.poll([channel.id], 50);
+			skew.ms += POOL_PLANNER_YIELD_MS + 60_000;
+			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
+			expect((await runtime.plannerStarting(notes.id))?.waiting, how).toBe(1);
+		}
 	});
 
 	it("counts the room of a Planner that moved off a pool machine until its copy there has ended", async () => {
@@ -2256,6 +2421,31 @@ describe("the pool", () => {
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 		});
+	});
+
+	it("tells a document's people when its Planner's machine stopped before its last turn's files were saved", async () => {
+		for (let saved of [false, true]) {
+			let { first, second, visit, channel, url, server, notices } = await pooled();
+			await visit();
+			expect(await first.poll([])).toEqual({
+				kind: "planners",
+				planners: [{ id: channel.id, url }],
+			});
+			let link = await ranOneTurn(server, first, channel.id, saved);
+			// The machine stops abruptly: its backend's link drops, then its connection.
+			link.socket.close();
+			await link.closed;
+			await first.disconnect();
+			await second.poll([], 300);
+			expect(notices, String(saved)).toEqual(
+				saved
+					? []
+					: [[
+						channel.id,
+						"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
+					]],
+			);
+		}
 	});
 
 	it("runs one Planner of a person's at a time on the pool where the server caps them", async () => {

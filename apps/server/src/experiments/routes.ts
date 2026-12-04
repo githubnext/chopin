@@ -169,6 +169,8 @@ type Options = {
 	attachments?: () => PlannerAttachments | undefined;
 	/** Whether someone has a document open in Chopin now, or one of its children. */
 	documentOpen?: (documentId: string) => boolean;
+	/** Says something in a document's Chat about its Planner, such as what a lost machine took with it. */
+	plannerNotice?: (documentId: string, text: string) => void;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
 	/** What one person may run at once on a machine that isn't theirs; no cap unless set. */
@@ -1198,6 +1200,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !channel.archivedAt && !channel.parentChannelId
 			&& (inUse.has(channel.id) || !!options.attachments?.()?.keeping(channel.id));
 	}
+	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
+	const PLANNER_LOST_UNSAVED =
+		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
 	/** Why an investigation ended when the machine running it was lost. */
 	const POOL_INVESTIGATION_LOST =
 		"The machine running this stopped. Propose a new attempt to retry.";
@@ -1816,8 +1821,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let machineId = connection.machineId;
 		let now = auth.clock().getTime();
 		let here = poolQueue.admittedTo(machineId);
+		// Only one whose client said its last turn is saved where another machine resumes it
+		// (`portable-idle`), or one that began to yield already: any other would lose what it left on
+		// this machine.
 		let idle = here.filter(item =>
 			item.kind === "planner" && now - (poolIdle.get(item.id) ?? now) >= POOL_PLANNER_YIELD_MS
+			&& (yielding.has(item.id) || !!options.attachments?.()?.portable(item.documentId))
 		);
 		if (!idle.length) return false;
 		// Only for what admission would take next here: never for someone their cap holds back.
@@ -1829,6 +1838,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolIdle.delete(yielded.id);
 			return false;
 		}
+		// Its link closes first, then its copy ends, which a later poll tries again should storage fail.
+		yielding.add(yielded.id);
 		await stopPlanners(
 			machineId,
 			label =>
@@ -1847,9 +1858,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		poolQueue.release(yielded.id);
 		poolIdle.delete(yielded.id);
+		yielding.delete(yielded.id);
 		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
+		// Its connector hears it yielded, so it removes what the Planner kept there.
+		let told = yieldedOn.get(machineId) ?? new Set<string>();
+		told.add(yielded.documentId);
+		yieldedOn.set(machineId, told);
+		connections.wakeMachine(machineId);
 		return true;
 	}
+	/**
+	 * The documents whose Planner yielded a machine (`yieldIdlePlanner`), by machine, until its
+	 * connector's Planner poll is told so in `yielded`. Forgotten with a restart.
+	 */
+	let yieldedOn = new Map<string, Set<string>>();
+	/** Planners whose yield began (their link closed) and whose copy hasn't ended yet, by line item. */
+	let yielding = new Set<string>();
 	/** Bind an item the line admitted to a machine's connection; false when it no longer waits. */
 	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
 		if (item.kind === "planner") {
@@ -2079,6 +2103,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function poolItemLost(machineId: string, item: PoolItem) {
 		if (item.kind === "planner") {
+			// What its last turn changed in files, if its client said it wasn't saved, is gone with it.
+			if (options.attachments?.()?.unsaved(item.documentId)) {
+				options.plannerNotice?.(item.documentId, PLANNER_LOST_UNSAVED);
+			}
 			// Its placement goes, and the hold of its link there with it, so the machine that takes it
 			// next can attach; it waits again in the pool's line, at its place.
 			if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
@@ -4930,25 +4958,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					for (let value of planners) if (!told.has(value.id)) told.set(value.id, value.url);
 					let asked = takeRetries(connection.machineId, new Set(planners.map(value => value.id)));
 					let retry = asked.length ? { retry: asked } : {};
+					let listed = new Set(planners.map(value => value.id));
+					// Why each it no longer lists stopped, and which yielded, are told until they are, even
+					// when the lists agree: a connector whose backend left by itself already leaves it out.
+					let reasons = stopReasons.get(connection.machineId);
+					let yielding = yieldedOn.get(connection.machineId);
+					// One placed here again since it yielded runs here as any other: nothing to tell.
+					for (let id of listed) yielding?.delete(id);
+					let untoldStop = [...reasons?.keys() ?? []].some(id => !listed.has(id));
+					let untoldYield = [...yielding ?? []].some(id => !listed.has(id));
 					if (
-						!moved && planners.length === running.size
+						!moved && !untoldStop && !untoldYield && planners.length === running.size
 						&& planners.every(value => running.has(value.id))
 					) {
 						return asked.length ? { kind: "planners", planners, ...retry } : undefined;
 					}
 					toldUrls.set(connection.id, new Map(planners.map(value => [value.id, value.url])));
-					let listed = new Set(planners.map(value => value.id));
-					let reasons = stopReasons.get(connection.machineId);
 					let stopped: Record<string, string> = {};
-					for (let id of running) {
-						let reason = reasons?.get(id);
-						if (listed.has(id) || !reason) continue;
+					for (let [id, reason] of reasons ?? []) {
+						if (listed.has(id)) continue;
 						stopped[id] = reason;
 						reasons!.delete(id);
 					}
-					return Object.keys(stopped).length
-						? { kind: "planners", planners, stopped, ...retry }
-						: { kind: "planners", planners, ...retry };
+					let yielded = [...yielding ?? []].filter(id => !listed.has(id));
+					for (let id of yielded) yielding!.delete(id);
+					return {
+						kind: "planners",
+						planners,
+						...Object.keys(stopped).length ? { stopped } : {},
+						...yielded.length ? { yielded } : {},
+						...retry,
+					};
 				};
 				// Limits saved since this connection's last answer are an answer of their own.
 				let control = await changed();

@@ -1252,6 +1252,50 @@ describe("Agent connection protocol", () => {
 		expect(destroyed).toEqual(["refused", "silent"]);
 	});
 
+	it("starts a session still held on another machine again once, after a wait, rather than fail it", async () => {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 300, undefined, undefined, undefined, undefined, {
+			sessionHeldRetryMs: 50,
+		});
+		cleanups.push(server.stop);
+		let script = scriptedPlanner();
+		let starts = 0;
+		// How many starts the session is still open where it ran before.
+		let heldFor = 1;
+		let client = await attach(server.url, channel.id, {
+			...script.handlers,
+			async start() {
+				if (++starts <= heldFor) {
+					throw Object.assign(new Error("The Planner's session is still open on another machine"), {
+						code: "session-held",
+					});
+				}
+			},
+		});
+		cleanups.push(() => client.detach());
+		let harness = adapterFor(server, { channelId: channel.id, isolated: false });
+		let session = await harness.doStart({
+			sessionId: "moved",
+			sandboxSession,
+			sessionWorkDir: "/tmp",
+		});
+		cleanups.push(() => session.doDestroy());
+		expect(starts).toBe(2);
+		// Held still after the wait: then it fails, saying so.
+		starts = 0;
+		heldFor = Infinity;
+		let refused = await harness.doStart({
+			sessionId: "stuck",
+			sandboxSession,
+			sessionWorkDir: "/tmp",
+		})
+			.then(() => undefined, (error: Error) => error.message);
+		expect(refused).toBe(
+			"The machine refused the session: The Planner's session is still open on another machine",
+		);
+		expect(starts).toBe(2);
+	});
+
 	it("rechecks the caller's access before every session and detaches one that lost it", async () => {
 		let { server, channel, auth } = await setup({});
 		let planner: RemotePlanner = { channelId: channel.id, isolated: false };

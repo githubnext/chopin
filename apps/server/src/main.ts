@@ -4146,6 +4146,11 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	attachments: () => plannerAttachments,
 	documentOpen: id => Rooms.all().some(room => room.id === id || room.parentChannelId === id),
 	plannerStatus: announcePlanner,
+	plannerNotice: (id, text) =>
+		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
+			error =>
+				console.error("chopin: could not say what a lost machine took with a Planner -", error),
+		),
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
 	caps: config.caps,
