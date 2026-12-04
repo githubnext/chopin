@@ -49,6 +49,8 @@ await runCli(process.argv.slice(2), {
 		? { ...SUPPORTED_HOST, readWrite: () => false }
 		: { ...SUPPORTED_HOST, readWrite: path => !lost() && SUPPORTED_HOST.readWrite(path) },
 	recipes: hostRecipes,
+	// Its agents start on the host, so there is no MXC to ask.
+	checkPool: async () => {},
 	// Its guests' repositories are in `work` in the state directory, where tests find them.
 	openSandbox: async options => {
 		let sandbox = hostSandbox({ work: join(options.directory, "work") });

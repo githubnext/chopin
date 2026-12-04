@@ -263,7 +263,14 @@ export type AgentImage = {
 };
 
 /** The guest's own PATH, after the image's directories. */
-const GUEST_PATH = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+export const GUEST_PATH = [
+	"/usr/local/sbin",
+	"/usr/local/bin",
+	"/usr/sbin",
+	"/usr/bin",
+	"/sbin",
+	"/bin",
+];
 
 /**
  * The variables only Windows sets, upper-cased: they name nothing a Linux guest has, and a guest is

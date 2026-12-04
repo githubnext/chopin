@@ -1,14 +1,15 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
 import { guestBridge } from "./bridge";
 import { shellWord } from "./images";
 import {
+	GUEST_PATH,
 	GUEST_WORK,
 	guestProgram,
 	hostLoopbackInGuest,
@@ -161,6 +162,15 @@ export async function mxcLinuxSupport(
 		"--config-base64",
 		Buffer.from(JSON.stringify(NESTED_USERNS_PROBE)).toString("base64"),
 	]);
+	// It exits 2 or 3 when unshare is missing or couldn't run in its sandbox: nothing is known then.
+	if (probe.code === 2 || probe.code === 3) {
+		return {
+			supported: false,
+			reason:
+				"MXC can't tell here whether a launch could make a user namespace of its own: unshare is missing in its sandbox, or couldn't run.",
+			fix: "Install util-linux, whose unshare this check runs, then try again.",
+		};
+	}
 	if (probe.code !== 0 || !probe.stdout.includes(NESTED_REFUSED)) {
 		return {
 			supported: false,
@@ -175,14 +185,16 @@ export async function mxcLinuxSupport(
 const NESTED_REFUSED = "nested-userns-refused";
 
 /** One sandbox, held to a proxy nobody listens on, that says whether `unshare -Ur` was refused. */
-const NESTED_USERNS_PROBE = {
+export const NESTED_USERNS_PROBE = {
 	version: "1.0.0",
 	containment: "bubblewrap",
 	filesystem: {},
 	network: { egress: { default: "deny" }, ingress: { default: "deny", hostLoopback: "deny" } },
 	runtimeConfig: { networkProxy: "http://127.0.0.1:9" },
 	process: {
-		commandLine: `unshare -Ur true 2>/dev/null || echo ${NESTED_REFUSED}`,
+		// Refused, not missing or not runnable (126 and 127), which says nothing of the machine.
+		commandLine: `command -v unshare >/dev/null || exit 2; unshare -Ur true 2>/dev/null; s=$?; `
+			+ `[ "$s" -eq 0 ] && exit 0; [ "$s" -ge 126 ] && exit 3; echo ${NESTED_REFUSED}`,
 		timeout: 60_000,
 	},
 };
@@ -217,6 +229,11 @@ export type MxcSandboxOptions = {
 		stdin: "pipe" | "ignore",
 		procs?: string,
 	) => ChildProcess;
+	/**
+	 * False for a check beside the running connector (`service install`), whose launches' folders
+	 * it leaves as they are; the connector that holds the base dir removes what one that died left.
+	 */
+	prune?: boolean;
 };
 
 /**
@@ -229,26 +246,29 @@ export type MxcSandboxOptions = {
  */
 export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sandbox> {
 	let settings = options.settings ?? {};
-	let { directory, pool } = options;
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	chmodSync(directory, statSync(directory).mode & 0o700);
+	let { pool } = options;
+	let prune = options.prune !== false;
+	mkdirSync(options.directory, { recursive: true, mode: 0o700 });
+	chmodSync(options.directory, statSync(options.directory).mode & 0o700);
+	// Every path a launch is given is named as it really is: its sandbox sees each at that path.
+	let directory = realpathSync(options.directory);
+	let real = (path: string) => existsSync(path) ? realpathSync(path) : path;
 	let launches = join(directory, "mxc", "launches");
 	// What a connector that died left of its launches' folders goes before anything runs.
-	await rm(launches, { recursive: true, force: true });
+	if (prune) await rm(launches, { recursive: true, force: true });
 	await mkdir(launches, { recursive: true, mode: 0o700 });
-	let bridge = await guestBridge(directory);
+	let bridge = real(await guestBridge(directory));
 	let aiRelay = startAiRelay({ reachedAs: HOST_NAME });
 	let hosts = [...allowedHosts(options.server, settings.hosts), aiRelay.host];
 	let proxy: Proxy = await startProxy({
 		hosts,
 		refused: (name, port, why) => options.refused?.(name, port, why),
 	});
-	let { path, reads } = options.tools;
-	// A launch finds its program in the tools first, then where the machine's own programs are.
+	let path = options.tools.path.map(real);
+	let reads = options.tools.reads.map(real);
+	// A launch finds its program in the tools first, then where its sandbox has the machine's own.
 	let found = (program: string) =>
-		[...path, ...(process.env.PATH ?? "").split(delimiter)].some(folder =>
-			folder && existsSync(join(folder, program))
-		);
+		[...path, ...GUEST_PATH].some(folder => existsSync(join(folder, program)));
 	let start = options.start ?? startLxcExec;
 	let report: SandboxReport = { engine: "mxc" };
 	return {
@@ -260,10 +280,11 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					`Not run: ${program || "this command"} isn't installed on this machine.`,
 				);
 			}
-			// A Planner's folder lasts between its launches; a run's goes at its end.
-			let lasting = given.disk;
+			// A Planner's folder lasts between its launches; a run's is made once it is let in, and goes
+			// at its end.
+			if (given.disk) mkdirSync(given.disk, { recursive: true, mode: 0o700 });
+			let lasting = given.disk ? realpathSync(given.disk) : undefined;
 			let work = lasting ?? join(launches, randomBytes(8).toString("hex"));
-			mkdirSync(work, { recursive: true, mode: 0o700 });
 			// Its repositories and scratch are its own to write; there is no disk.
 			let launch: Launch = { ...given, writable: [...given.writable ?? [], work] };
 			delete launch.disk;
@@ -288,28 +309,33 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			let run = (admission: Admission) => {
 				mkdirSync(join(work, ".tmp"), { recursive: true, mode: 0o700 });
 				// The request names the launch's environment, its tokens among them: it is never on a
-				// command line, and goes as soon as lxc-exec has read it.
+				// command line, is the connector's alone (0600), and goes when the launch ends.
 				let file = join(launches, `${randomBytes(8).toString("hex")}.json`);
 				writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+				/** Lets go of what the launch holds, once, however it ends. */
+				let finished = false;
+				let finish = () => {
+					if (finished) return;
+					finished = true;
+					admission.ended();
+					background("remove a launch's request", rm(file, { force: true }));
+					if (!lasting) {
+						background("remove a run's folder", rm(work, { recursive: true, force: true }));
+					}
+				};
 				let child: ChildProcess;
 				try {
 					child = start(options.lxcExec, [file], launch.stdin, pool.join?.procs);
 				} catch (error) {
-					admission.ended();
-					background("remove a launch's request", rm(file, { force: true }));
+					finish();
 					throw error;
 				}
 				child.once("spawn", () => {
 					admission.booted();
 					child.emit("workload");
 				});
-				child.once("close", () => {
-					admission.ended();
-					background("remove a launch's request", rm(file, { force: true }));
-					if (!lasting) {
-						background("remove a run's folder", rm(work, { recursive: true, force: true }));
-					}
-				});
+				child.once("close", finish);
+				child.once("error", finish);
 				return child as Spawned;
 			};
 			let admitted = pool.admitNow(kind, what);
@@ -335,7 +361,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 		close: async () => {
 			await proxy.close();
 			await aiRelay.close();
-			await rm(launches, { recursive: true, force: true });
+			if (prune) await rm(launches, { recursive: true, force: true });
 		},
 	};
 }

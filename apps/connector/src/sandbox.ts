@@ -1539,12 +1539,19 @@ export function installedArtifacts(
  * What `chopin status` and Chopin hear of where this machine's agents run: NVX on its hypervisor,
  * or why it can't, with the fix.
  */
-export function machineReport(host: SupportHost = systemSupportHost()): SandboxReport {
-	let support = machineSupport(host);
+export function machineReport(
+	host: SupportHost = systemSupportHost(),
+	options: { pool?: boolean } = {},
+): SandboxReport {
+	let support = machineSupport(host, options);
 	return support.supported
 		? support.report
 		: { engine: "none", reason: support.reason, ...support.fix ? { fix: support.fix } : {} };
 }
+
+/** What a Linux pool machine that can't run Chopin's work says first. */
+export const MXC_POOL_LEAD =
+	"This pool machine can't run Chopin's work: Chopin runs each of its agents in an MXC sandbox of its own, which this machine can't make.";
 
 /** What every refusal of a Windows machine that can't run Chopin's work starts with. */
 export const WINDOWS_UNSUPPORTED_LEAD =
@@ -1566,7 +1573,14 @@ export function machineSupport(
 	// A Linux pool machine runs each launch in an MXC sandbox, which needs no hypervisor; whether this
 	// machine's MXC can hold launches apart is asked of it as its sandbox opens.
 	if (options.pool && host.platform === "linux") {
-		return { supported: true, report: { engine: "mxc" } };
+		// Its agents' tools run on the pinned Node.js, which is x86_64's.
+		return host.arch === "x64"
+			? { supported: true, report: { engine: "mxc" } }
+			: {
+				supported: false,
+				lead: MXC_POOL_LEAD,
+				reason: `This machine is ${host.arch}; a Linux pool machine runs on x86_64.`,
+			};
 	}
 	if (host.platform === "win32") {
 		return host.arch === "x64" || host.arch === "arm64"
