@@ -358,12 +358,21 @@ function timerModule(source: Node | undefined) {
  *   re-exported or imported as it runs (but its types), or a module imported by a name only known
  *   as it runs;
  * - `.finally(`, anywhere;
- * - a `.then(`, `.catch(` or `.finally(` chain whose value is thrown away: a statement, a side of
- *   `&&`, a branch of a condition, an expression of a sequence (`dropped`), but `.catch(() => {})`,
- *   which only marks a promise awaited later as read;
+ * - a `.then(`, `.catch(` or `.finally(` chain whose value is thrown away or only tested: a
+ *   statement, a side of `&&`, a branch of a condition, an expression of a sequence (`dropped`), an
+ *   `if`, `while`, `do … while` or `for` test, but `.catch(() => {})`, which only marks a promise
+ *   awaited later as read;
  * - an async function handed to `on`, `once`, `addEventListener` and the like, there, by any name
  *   in scope that may hold one, or as a method or field of the class `this` is (`mayBeAsync`).
  * `helper` is `background.ts`, which makes the timers and reads the promises.
+ *
+ * What it doesn't see, by design: it reads one module's syntax, never types or other modules.
+ * - A global reached through another name first (`let g = globalThis; g[name](…)`) and read by a
+ *   key only known as the program runs.
+ * - An async handler that is a property of an object literal, or of an object made elsewhere
+ *   (`emitter.on("x", handlers.onData)`, an imported function).
+ * - It counts a key only known as the program runs, destructured from any object, as a timer,
+ *   whatever the object is.
  */
 export function unwatched(source: string, file: string, helper = false): string[] {
 	let program = parse(source, { sourceType: "module", plugins: ["typescript"] })
@@ -395,9 +404,13 @@ export function unwatched(source: string, file: string, helper = false): string[
 				let name = keyName(node.key as Node, !!node.computed);
 				if (name === undefined || TIMERS.has(name)) say("timer");
 			}
+			// Types alone, as the declaration says or each name it brings in or out does.
+			let specifiers = (node.specifiers ?? []) as Node[];
 			let typeOnly = node.importKind === "type" || node.exportKind === "type"
-				|| node.type === "ImportDeclaration" && (node.specifiers as Node[]).length > 0
-					&& (node.specifiers as Node[]).every(specifier => specifier.importKind === "type");
+				|| specifiers.length > 0
+					&& specifiers.every(specifier =>
+						specifier.importKind === "type" || specifier.exportKind === "type"
+					);
 			if (
 				["ImportDeclaration", "ExportAllDeclaration", "ExportNamedDeclaration"].includes(node.type)
 				&& node.source && !typeOnly && timerModule(node.source as Node)
@@ -431,9 +444,11 @@ export function unwatched(source: string, file: string, helper = false): string[
 			let thrownAway = node.type === "ExpressionStatement"
 				? [node.expression as Node]
 				: node.type === "ForStatement"
-				? [node.init, node.update].filter((part): part is Node =>
+				? [node.init, node.test, node.update].filter((part): part is Node =>
 					!!part && (part as Node).type !== "VariableDeclaration"
 				)
+				: ["IfStatement", "WhileStatement", "DoWhileStatement"].includes(node.type)
+				? [node.test as Node]
 				: node.type === "SequenceExpression"
 				? (node.expressions as Node[]).slice(0, -1)
 				: [];
