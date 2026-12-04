@@ -54,6 +54,8 @@ async function run(
 		modelChoice?: { model?: string; thinkingLevel?: string } | undefined;
 		/** As a Chopin that takes a failed build's `retryAt` claims one. */
 		takesRetryAt?: true;
+		/** As a Chopin that takes the `lines` of a build whose agent failed to start claims one. */
+		takesLines?: true;
 	},
 	flags: string[],
 	respond: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => unknown =
@@ -100,6 +102,7 @@ async function run(
 				? build.modelChoice ? { modelChoice: build.modelChoice } : {}
 				: { modelChoice: {} }),
 			...(build.takesRetryAt ? { takesRetryAt: true } : {}),
+			...(build.takesLines ? { takesLines: true } : {}),
 		}, {
 			sandbox: HOST_SANDBOX,
 			checkouts: localCheckouts({ "org/repo": root }),
@@ -156,9 +159,9 @@ test("the controller keeps the claimed document on every rebuild renewal and sta
 	for (let [, args] of sent) expect(args.documentId).toBe(documentId);
 });
 
-test("a build its machine's pool had no room for in time tells Chopin so, in the sentence Chopin puts it back in line for, never naming what the machine runs", async () => {
+test("a build its machine's pool had no room for in time tells Chopin so, in the sentence Chopin puts it back in line for, never naming what the machine runs, even to a Chopin that takes a failed start's lines", async () => {
 	let refusal =
-		"Not run: for 10 minutes this machine had no room for another agent: 2 agents (the build x, the Planner of y) use 8 GiB of its 8 GiB memory limit.";
+		"Not run: for 10 minutes this machine had no room for another agent: 2 agents (the build run-of-another, the Planner of another-document) use 8 GiB of its 8 GiB memory limit.";
 	// The agent's launch waits for room, and ends once it has waited too long.
 	let full = hostSandbox({
 		spawn: () =>
@@ -166,13 +169,29 @@ test("a build its machine's pool had no room for in time tells Chopin so, in the
 				throw new NoRoom(refusal);
 			}),
 	});
-	let { id, calls } = await run({}, [], () => ({}), undefined, { sandbox: full });
-	expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
-		"report_implementation_build",
-		{ id, state: "failed", error: NO_ROOM },
-	]);
-	expect<string>(NO_ROOM).toBe(NO_ROOM_RUN);
-	expect(JSON.stringify(calls)).not.toContain("the Planner of y");
+	let base = await mkdtemp(join(tmpdir(), "chopin-run-no-room-"));
+	let release = await lockWorkspace(base, base);
+	try {
+		let failures = startFailures(base, base);
+		let { id, calls } = await run({ takesLines: true }, [], () => ({}), undefined, {
+			sandbox: full,
+			failures,
+		});
+		expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+			"report_implementation_build",
+			{ id, state: "failed", error: NO_ROOM },
+		]);
+		expect<string>(NO_ROOM).toBe(NO_ROOM_RUN);
+		let kept = JSON.stringify((await connectors(base))[0]?.failures ?? []);
+		for (let [where, text] of Object.entries({ calls: JSON.stringify(calls), kept })) {
+			for (let other of ["run-of-another", "another-document"]) {
+				expect({ where, other, told: text.includes(other) }).toEqual({ where, other, told: false });
+			}
+		}
+	} finally {
+		await release();
+		await rm(base, { recursive: true, force: true });
+	}
 });
 
 test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
@@ -1583,7 +1602,7 @@ test("a build that goes beside others names itself, by its id, on each of its li
 	expect(terminal.out()).not.toContain(url);
 });
 
-test("a build whose agent fails to start is kept by its run, until an agent of a later run starts", async () => {
+test("a build whose agent fails to start is kept by its run, with what its launch printed, scrubbed, which only a Chopin that takes it is told, until an agent of a later run starts", async () => {
 	let base = await mkdtemp(join(tmpdir(), "chopin-run-failures-"));
 	let release = await lockWorkspace(base, base);
 	try {
@@ -1591,6 +1610,20 @@ test("a build whose agent fails to start is kept by its run, until an agent of a
 		let failed = await run({}, ["--fail-start"], () => ({}), undefined, { failures });
 		let kept = (await connectors(base))[0]?.failures;
 		expect(kept).toEqual([expect.objectContaining({ kind: "agent", run: failed.id })]);
+		// What its launch printed, scrubbed; and Chopin, which takes none, is told none of it.
+		expect(kept![0]!.lines).toEqual([
+			{ source: "backend", text: "cannot start: the key [redacted] was refused" },
+		]);
+		expect(JSON.stringify(failed.calls)).not.toContain("cannot start");
+		let told = await run({ takesLines: true }, ["--fail-start"], () => ({}), undefined, {
+			failures,
+		});
+		expect(told.calls.findLast(([name]) => name === "report_implementation_build")?.[1])
+			.toMatchObject({
+				state: "failed",
+				lines: [{ source: "backend", text: "cannot start: the key [redacted] was refused" }],
+			});
+		expect(JSON.stringify(told.calls)).not.toContain("ghp_");
 		await run({}, ["--end-turn"], () => ({}), undefined, { failures });
 		expect((await connectors(base))[0]?.failures).toBeUndefined();
 	} finally {

@@ -13,7 +13,10 @@ function remoteUrl(cwd: string, ...args: string[]) {
 	return asked.status === 0 ? asked.stdout.trim() : null;
 }
 
-if (process.argv.includes("--fail-start")) process.exit(1);
+if (process.argv.includes("--fail-start")) {
+	process.stderr.write(`cannot start: the key ghp_${"A".repeat(36)} was refused\n`);
+	process.exit(1);
+}
 
 /**
  * One call to its model, as an agent finishing its turn makes. A refused call fails its turn, as

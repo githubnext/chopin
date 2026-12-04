@@ -147,7 +147,7 @@ Nobody owns a pool machine, so every launch on it is a **guest launch** (`apps/c
 - **Repository sessions only:** a launch uses only its own login to its repository's database. If Chopin keeps repository databases and can't issue one, the launch doesn't start.
 - **A Planner's folder:** kept at `<base>/guests/planners/<document>.disk` while the Planner runs here, and removed once it moves, is withdrawn, the machine is revoked, or it stops. The repository's session store keeps its history, so it resumes on any pool machine.
 - **Startup and revoke sweep:** `chopin connect` removes all of `<base>/guests` once it holds the state lock and its sandbox has ended what a connector that died left running, before it takes any work. Revoking the machine sweeps it once its launches stop.
-- **Metadata-only logs:** the terminal and `chopin.log` name launches by ID only, never a title, URL, brief, or agent or Planner output, and record no stderr line of a failure. Chopin still receives the failure's kind.
+- **Metadata-only logs:** the terminal and `chopin.log` name launches by ID only, never a title, URL, brief, or agent or Planner output, and record no stderr line of a failure. A launch that fails to start keeps its last stderr lines, the launcher's own first, scrubbed of its secrets, in the failures `chopin status` reads, and Chopin receives the failure's kind and, where it takes them, those lines.
 
 ## Where the code is
 

@@ -1,5 +1,7 @@
 import { afterAll, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
+import { awaitingStart, NoRoom } from "./sandbox";
+import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -624,7 +626,10 @@ test.skipIf(process.platform === "win32")(
 	40_000,
 );
 
-/** A backend whose first launch can't find its interpreter, as `#!/usr/bin/env node` can't. */
+/**
+ * A backend whose first launch can't find its interpreter, as `#!/usr/bin/env node` can't, and then
+ * says more on its standard output, as a backend's log is.
+ */
 const FAILING_BACKEND = `
 import { appendFileSync, readFileSync } from "node:fs";
 let log = process.argv[2];
@@ -634,15 +639,19 @@ appendFileSync(log, process.pid + "\\n");
 if (launches === 0) {
 	process.stderr.write("\\n/usr/bin/env: 'node': No such file or directory (ghp_${
 	"A".repeat(20)
-})\\nmore\\n");
-	process.exit(127);
+})\\n");
+	setTimeout(() => {
+		process.stdout.write("more\\n");
+		process.exit(127);
+	}, 100);
+} else {
+	process.on("SIGTERM", () => process.exit(0));
+	setInterval(() => {}, 1000);
 }
-process.on("SIGTERM", () => process.exit(0));
-setInterval(() => {}, 1000);
 `;
 
 test.skipIf(process.platform === "win32")(
-	"chopin status shows a Planner backend that exits early, by how it ended and never what it printed, until one stays up",
+	"chopin status shows a Planner backend that exits early, by how it ended and the last lines it printed on either stream, scrubbed, until one stays up",
 	async () => {
 		let chopin = serve({
 			hostname: "127.0.0.1",
@@ -693,14 +702,21 @@ test.skipIf(process.platform === "win32")(
 				kind: "planner",
 				document: "D_1",
 				how: "exit 127",
+				lines: [
+					{
+						source: "backend",
+						text: "/usr/bin/env: 'node': No such file or directory ([redacted])",
+					},
+					{ source: "backend", text: "more" },
+				],
 				at: expect.any(String),
 				retryAt: expect.any(String),
 			});
 			expect(formatStatus(report, Date.parse(failure!.retryAt!) - 22_000)).toContain(
-				"              Planner for D_1: failing (exit 127), retrying in 22s",
+				"              Planner for D_1: failing (exit 127: more), retrying in 22s",
 			);
-			// What the requester's backend printed stays out of the machine's records.
-			expect(JSON.stringify(report)).not.toContain("No such file");
+			// Never a credential it printed.
+			expect(JSON.stringify(report)).not.toContain("ghp_");
 			// The next launch stays up, so the failure goes.
 			await until(async () => !(await status()).connectors[0]?.failures, 10_000);
 			expect(formatStatus(await status()).join("\n")).not.toContain("Planner for D_1");
@@ -777,7 +793,10 @@ test.skipIf(process.platform === "win32")(
 			abort.abort();
 			await serving;
 			let report = await status();
-			expect(report.connectors[0]!.failures![0]!.stderr).toBeUndefined();
+			// What it printed is kept, with neither in it.
+			expect(report.connectors[0]!.failures![0]!.lines).toEqual([
+				{ source: "backend", text: "CHOPIN_PLANNER_TOKEN=[redacted] OPAQUE_API_KEY=[redacted]" },
+			]);
 			let failures = await readFile(
 				join(
 					directory,
@@ -831,66 +850,159 @@ process.on("SIGTERM", () => process.exit(0));
 setInterval(() => {}, 1000);
 `;
 
+for (let takesLines of [false, true]) {
+	test.skipIf(process.platform === "win32")(
+		takesLines
+			? "a Planner backend that keeps exiting early reports to a Chopin that takes them how it ended, the kind of failure and the last lines it printed, scrubbed, and clears it once one stays up"
+			: "a Planner backend that keeps exiting early reports to an older Chopin how it ended and the kind of failure, never the lines it printed, and clears it once one stays up",
+		async () => {
+			let reports: Array<{ authorization: string | null; body: any }> = [];
+			let chopin = serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request): Promise<Response> {
+					if (new URL(request.url).pathname === "/api/connector/planner/failure") {
+						reports.push({
+							authorization: request.headers.get("authorization"),
+							body: await request.json(),
+						});
+						return Response.json({ recorded: true });
+					}
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+						...takesLines ? { takesLines: true } : {},
+					});
+				},
+			});
+			let directory = await mkdtemp(join(scratch, "reported-"));
+			// The repository its launches clone, as GitHub has it.
+			repository(directory);
+			let script = join(directory, "backend.ts");
+			await writeFile(script, REFUSING_BACKEND);
+			let release = await lockWorkspace(directory, directory, { plannerCommand: true });
+			let abort = new AbortController();
+			let quiet = { write: () => true };
+			let serving = servePlanners({
+				sandbox: HOST_SANDBOX,
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: MACHINE,
+				// Started by its address, as Chopin tells a connector; its reports name it by id.
+				documents: ["https://chopin.example/octo-org/score/plan"],
+				command: [process.execPath, script, join(directory, "launches.log"), userHome()],
+				checkouts: localCheckouts({ "octo-org/score": directory }),
+				directory,
+				output: createOutput(quiet, quiet, {}),
+				signal: abort.signal,
+				healthyMs: 1000,
+			});
+			try {
+				await until(async () => reports.length >= 3, 15_000);
+				let [first, second, cleared] = reports;
+				// How it ended and the kind of failure its last line tells; and, where Chopin takes them,
+				// the last lines it printed, scrubbed of what can be a credential.
+				let failure = (attempts: number) => ({
+					attempts,
+					how: "exit 1",
+					reason: "other",
+					...takesLines
+						? {
+							lines: [
+								"2026-11-04T02:05:16.714Z Attaching the document.",
+								`2026-11-04T02:05:16.715Z Stopped attaching: unsafe-checkout: ${userHome()}/src/score has a credential helper ([redacted])`,
+								"2026-11-04T02:05:16.716Z Exiting with code 1; starting again with a fresh credential.",
+							].map(text => ({ source: "backend", text })),
+						}
+						: {},
+					at: expect.any(Number),
+				});
+				expect(first!.authorization).toBe(`Bearer ${MACHINE}`);
+				expect(first!.body).toEqual({ document: "D_1", failure: failure(1) });
+				expect(second!.body).toEqual({ document: "D_1", failure: failure(2) });
+				// The third launch stays up, so what was reported goes.
+				expect(cleared!.body).toEqual({ document: "D_1" });
+				expect(JSON.stringify(reports)).not.toContain("ghp_");
+			} finally {
+				abort.abort();
+				await serving;
+				await release();
+				await chopin.stop(true);
+			}
+		},
+		30_000,
+	);
+}
+
 test.skipIf(process.platform === "win32")(
-	"a Planner backend that keeps exiting early reports to Chopin how it ended and the kind of failure, never the line it printed, and clears it once one stays up",
+	"a Planner the machine's pool had no room for tells neither Chopin nor the machine's records of the other launches the connector named",
 	async () => {
-		let reports: Array<{ authorization: string | null; body: any }> = [];
+		let reports: unknown[] = [];
 		let chopin = serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			async fetch(request): Promise<Response> {
 				if (new URL(request.url).pathname === "/api/connector/planner/failure") {
-					reports.push({
-						authorization: request.headers.get("authorization"),
-						body: await request.json(),
-					});
+					reports.push(await request.json());
 					return Response.json({ recorded: true });
 				}
 				return Response.json({
 					token: `chopin_p_${"P".repeat(43)}`,
 					expiresAt: Date.now() + 15 * 60_000,
 					document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+					takesLines: true,
 				});
 			},
 		});
-		let directory = await mkdtemp(join(scratch, "reported-"));
-		// The repository its launches clone, as GitHub has it.
+		let directory = await mkdtemp(join(scratch, "no-room-"));
 		repository(directory);
-		let script = join(directory, "backend.ts");
-		await writeFile(script, REFUSING_BACKEND);
 		let release = await lockWorkspace(directory, directory, { plannerCommand: true });
+		// Two other launches hold the machine; the connector's refusal names them.
+		let others = ["the build run-of-another", "the Planner of another-document"];
+		let full = hostSandbox({
+			spawn: () =>
+				awaitingStart("ignore", async () => {
+					throw new NoRoom(
+						roomRefusal(10, `2 agents (${others.join(", ")}) use 8 GiB of its 8 GiB memory limit`),
+					);
+				}),
+		});
 		let abort = new AbortController();
 		let quiet = { write: () => true };
+		let failures = startFailures(directory, directory);
 		let serving = servePlanners({
-			sandbox: HOST_SANDBOX,
+			sandbox: full,
 			url: `http://127.0.0.1:${chopin.port}`,
 			machine: MACHINE,
-			// Started by its address, as Chopin tells a connector; its reports name it by id.
-			documents: ["https://chopin.example/octo-org/score/plan"],
-			command: [process.execPath, script, join(directory, "launches.log"), userHome()],
+			documents: ["D_1"],
+			command: [process.execPath, "--version"],
 			checkouts: localCheckouts({ "octo-org/score": directory }),
 			directory,
 			output: createOutput(quiet, quiet, {}),
 			signal: abort.signal,
+			failures,
 			healthyMs: 1000,
 		});
 		try {
-			await until(async () => reports.length >= 3, 15_000);
-			let [first, second, cleared] = reports;
-			// Chopin hears only how it ended and the kind of failure its last line tells: the line,
-			// which can echo a credential, stays in this terminal and the log.
-			let failure = (attempts: number) => ({
-				attempts,
-				how: "exit 1",
-				reason: "other",
-				at: expect.any(Number),
-			});
-			expect(first!.authorization).toBe(`Bearer ${MACHINE}`);
-			expect(first!.body).toEqual({ document: "D_1", failure: failure(1) });
-			expect(second!.body).toEqual({ document: "D_1", failure: failure(2) });
-			// The third launch stays up, so what was reported goes.
-			expect(cleared!.body).toEqual({ document: "D_1" });
-			expect(JSON.stringify(reports)).not.toContain("ghp_");
+			await until(async () => reports.length >= 1, 15_000);
+			let kept = await readFile(
+				join(
+					directory,
+					`${new Bun.CryptoHasher("sha256").update(directory).digest("hex")}.failures.json`,
+				),
+				"utf8",
+			);
+			for (let [where, text] of Object.entries({ reports: JSON.stringify(reports), kept })) {
+				for (let other of ["run-of-another", "another-document", "no room"]) {
+					expect({ where, other, told: text.includes(other) }).toEqual({
+						where,
+						other,
+						told: false,
+					});
+				}
+			}
+			expect(reports[0]).toMatchObject({ document: "D_1", failure: { attempts: 1 } });
+			expect((reports[0] as { failure: object }).failure).not.toHaveProperty("lines");
 		} finally {
 			abort.abort();
 			await serving;

@@ -1,4 +1,5 @@
 import { requestSchema } from "@chopin/experiment";
+import type { LaunchLine } from "@chopin/protocol/launch-lines";
 import { activityText } from "@chopin/protocol/activity";
 import { clockTime } from "@chopin/protocol/provider-wait";
 import type { BuildRequest } from "@chopin/protocol/implementation";
@@ -191,6 +192,8 @@ export async function runWork(
 		modelChoice?: Chat.ModelChoice;
 		/** This Chopin takes a failed build's `retryAt`, which it shows on each reader's own clock. */
 		takesRetryAt?: true;
+		/** This Chopin takes the `lines` of a run whose agent failed to start, which an older one refuses. */
+		takesLines?: true;
 		/**
 		 * Its requester isn't the machine's owner: a teammate's build or investigation on a Shared
 		 * machine. A Chopin from before says nothing.
@@ -235,6 +238,8 @@ export async function runWork(
 	let forgotten = false;
 	/** A person stopped the build in Chopin, which says who in its own words: a stop, not a failure. */
 	let stoppedInChopin: string | undefined;
+	/** What its agent's launch last printed, where it failed to start, scrubbed (see `launchLines`). */
+	let startLines: LaunchLine[] = [];
 	/**
 	 * Chopin answered that this rebuild's report landed: it stopped the build, which is done, and its
 	 * agent is only finishing its turn.
@@ -412,6 +417,7 @@ export async function runWork(
 	/** Where its agent keeps its Atomic sessions: a login of the run's own to its repository's database. */
 	let sessions: SessionStore | undefined;
 	let secrets = () => [
+		claim.runToken,
 		...Object.values(options.env ?? {}),
 		...github?.secrets() ?? [],
 		...mcp?.secrets() ?? [],
@@ -601,23 +607,25 @@ export async function runWork(
 				...(github ? githubEnvironment(github, repository) : {}),
 				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
 			},
-			onStart: failure =>
+			onStart: failure => {
+				startLines = failure?.heard?.lines(text => redacted(text, secrets())) ?? [];
 				background(
 					"record how a run's agent started",
 					() =>
 						failure
 							? options.failures?.failed(
-								// Its agent's own words stay out of the machine's records.
 								{
 									kind: "agent",
 									how: failure.how,
 									run: input.id,
+									...(startLines.length ? { lines: startLines } : {}),
 									at: Date.now(),
 								},
 								secrets(),
 							)
 							: options.failures?.ran(starting),
-				),
+				);
+			},
 			prompt: rebuild
 				? rebuildPrompt(worktrees)
 				: implementation
@@ -806,6 +814,8 @@ export async function runWork(
 				...(implementation ? { state: "failed", idempotencyKey: crypto.randomUUID() } : {}),
 				error: (redacted(told, secrets()) + when).slice(0, 2000),
 				...(timed ? { retryAt } : {}),
+				// Why its agent failed to start, where this Chopin takes it.
+				...(claim.takesLines && startLines.length ? { lines: startLines } : {}),
 			}).catch(() => {});
 		}
 		// Retrying cannot reach a server that forgot this connection, so the connector stops too.
