@@ -179,8 +179,6 @@ export type ImplementationSnapshot = {
 	 * build stored before machines were recorded, or whose machine record is gone, has no entry.
 	 */
 	buildMachines?: Record<string, BuildMachine>;
-	/** Whether the viewer has a connected local agent for this repository; it may be busy. */
-	localAgent: boolean;
 	blockers: string[];
 	/** Required investigations, with concrete reasons; completion still needs evidence review. */
 	buildInvestigations?: Array<{ id: string; brief: string; reason: string }>;

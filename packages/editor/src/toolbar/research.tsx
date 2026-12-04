@@ -89,7 +89,7 @@ const KINDS = {
 		place: "Place investigation",
 		composer: {
 			label: "Investigation brief",
-			placeholder: "What should your local agent investigate?",
+			placeholder: "What should it investigate?",
 			submitLabel: "Propose investigation",
 			discard: "Discard investigation",
 			discardLabel: "Discard investigation brief",

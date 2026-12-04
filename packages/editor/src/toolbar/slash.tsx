@@ -425,7 +425,7 @@ const COMMANDS: SlashCommand[] = [
 	{
 		id: "investigate",
 		label: "Investigate",
-		hint: "Ask your local agent to try it in code",
+		hint: "Have a machine try it in code",
 		icon: InvestigationIcon,
 		group: "Research",
 		keywords: ["investigate", "investigation", "experiment", "spike"],

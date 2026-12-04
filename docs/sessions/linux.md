@@ -196,7 +196,7 @@ Files under `/opt/chopin` use `umask 022` (read-only to the agent), while `/work
 
 ### Its CPU and memory share
 
-A machine's agents share one resource pool its owner configures (see [Machine resources](../self-hosting.md#machine-resources); `apps/connector/src/resources.ts`, persisted in `<base>/resources.json`):
+A machine's agents share one resource pool (see [Machine resources](../self-hosting.md#machine-resources); `apps/connector/src/resources.ts`, persisted in `<base>/resources.json`):
 
 - **Pool limits:**
   - **CPU limit:** `1` up to all host logical processors (default all).
@@ -231,7 +231,7 @@ A machine's agents share one resource pool its owner configures (see [Machine re
 
   If you joined `kvm` after your login or `systemd` user session started, `chopin` detects it via `id -G`. It tells you to log out and back in, or reboot for the service. It never recommends `systemctl restart user@$(id -u)`, which kills all user sessions.
 - **Server enforcement (protocol 8):** Chopin servers issue work, credentials, tokens, AI launches, and database logins only to protocol 8 connectors reporting `chopin-connector-sandbox: nvx`, `mxc` (a Linux pool machine) or `windows`. Older connectors receive `connector-update-required` recommending `chopin update` (at least `0.0.32`), while still allowing pairing and update checks.
-- **Capability reporting and runtime loss:** If a paired machine cannot run microVMs, `chopin connect` reports why to `POST /api/connector/capability` (`machines.vm_problem`, migration 051), shown on **Machines** until cleared. If `/dev/kvm` or `/dev/mshv` access drops while connected (for instance after a desktop `logind` session change), OpenVMM logs `Permission denied`. `chopin` then reports the error, stops Planners, disconnects once active runs finish, and polls every 30 seconds until access returns before reconnecting.
+- **Capability reporting and runtime loss:** If a paired machine cannot run microVMs, `chopin connect` reports why to `POST /api/connector/capability` (`machines.vm_problem`, migration 051), kept with the machine until cleared. If `/dev/kvm` or `/dev/mshv` access drops while connected (for instance after a desktop `logind` session change), OpenVMM logs `Permission denied`. `chopin` then reports the error, stops Planners, disconnects once active runs finish, and polls every 30 seconds until access returns before reconnecting.
 
 ## One-time setup
 

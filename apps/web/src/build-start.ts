@@ -19,27 +19,24 @@ export async function implementationResponse<T>(result: Response): Promise<T> {
 	return value;
 }
 
-/**
- * The planned `no-workspace` 409: no local agent is connected. A connected agent that is still
- * prototyping takes the build once it finishes, so busy is not offline.
- */
-function offline(error: unknown): boolean {
+/** The planned `no-workspace` 409: no machine of the server's pool could ever take the build. */
+function noMachine(error: unknown): boolean {
 	return error instanceof ApiError && error.status === 409 && error.message === "no-workspace";
 }
 
 /**
- * Approve the snapshot's tasks and start building them on the viewer's local agent.
+ * Approve the snapshot's tasks and start building them on the server's pool.
  *
- * The one place the browser starts a build. `needs-agent` means no connected
- * agent could take it; any other refusal throws.
+ * The one place the browser starts a build. `no-machine` means no machine could take it; any
+ * other refusal throws.
  */
 export async function startBuild(
 	room: string,
 	snapshot: ImplementationSnapshot,
-): Promise<"started" | "needs-agent"> {
+): Promise<"started" | "no-machine"> {
 	let graph = snapshot.graph;
 	if (!graph) throw new ApiError("There are no tasks to build", 409);
-	// The server picks the clicker's own connection; a snapshot can predate connecting.
+	// The server puts it in the pool's line.
 	try {
 		await implementationResponse(
 			await fetch(implementationEndpoint(room), {
@@ -55,7 +52,7 @@ export async function startBuild(
 		);
 		return "started";
 	} catch (error) {
-		if (offline(error)) return "needs-agent";
+		if (noMachine(error)) return "no-machine";
 		throw error;
 	}
 }

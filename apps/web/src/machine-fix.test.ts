@@ -10,102 +10,73 @@ import type { StartFailureKind } from "@chopin/protocol/planner-start";
 import type { MachineFix } from "./machine-fix";
 
 const AT = "2026-11-04T18:29:00.000Z";
+const POOL_MACHINES =
+	"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines";
 
+/** A Planner the pool can't start, as the room says it. */
 function failing(
 	attempts = 3,
 	reason = "Its program wasn't found (exit 127). The machine's log has the details",
 ) {
-	return { state: "starting", login: "mona", failure: { attempts, reason, at: AT } } as const;
+	return {
+		state: "starting",
+		login: "Chopin pool",
+		pool: true,
+		failure: { attempts, reason, at: AT },
+	} as const;
 }
 
-const MINE = { mine: true } as const;
-const THEIRS = { mine: false } as const;
-
 test("nothing to fix while the machine is attached, connecting, or stepped away", () => {
-	expect(machineFix(undefined, MINE)).toBeUndefined();
-	expect(machineFix(plannerStatus({ state: "starting", login: "mona" }, "studio"), MINE))
+	expect(machineFix(undefined)).toBeUndefined();
+	expect(machineFix(plannerStatus({ state: "starting", login: "mona", pool: true })))
 		.toBeUndefined();
-	expect(
-		machineFix(plannerStatus({ state: "held", login: "mona", until: AT }, "studio"), MINE),
-	).toBeUndefined();
+	expect(machineFix(plannerStatus({ state: "held", login: "mona", until: AT }, "the pool")))
+		.toBeUndefined();
 });
 
-test("a machine of the viewer's own that can't start: why in words, then numbered single actions with the command alone", () => {
-	let fix = machineFix(plannerStatus(failing(), "studio"), MINE)!;
+test("a Planner the pool can't start: why in words, then sending again, and who to tell if it keeps stopping", () => {
+	let fix = machineFix(plannerStatus(failing()))!;
 	expect(fix).toEqual({
 		kind: "cant-start",
-		title: "Can't connect to studio",
+		title: "Can't connect to the pool",
 		why: "A program it needs can't be found on it.",
 		steps: [
-			{ text: "On studio, see why it stops:", command: "chopin status" },
-			{ text: "Fix what it names, such as a program that isn't installed." },
-			{ text: "Wait a moment.", hint: "It connects again by itself once it's fixed." },
+			{ text: "Send the message again.", hint: "Chopin starts it on a fresh machine of the pool." },
+			{ text: "If it keeps stopping, tell whoever runs this Chopin server what the details say." },
 		],
 		// What Chopin was told of it, and when it was last tried, for Show details; how often is
-		// never said. The line it printed stays in its log, which `chopin status` names.
+		// never said. The line it printed stays in the machine's log.
 		details: [
 			"Its program wasn't found (exit 127). The machine's log has the details",
 			expect.stringMatching(/^Last tried at .+\.$/),
 		],
 		learnMore: PLANNER_HOW_TO_FIX,
 	});
-});
-
-test("someone else's machine asks its owner, by login, and never tells the viewer to run anything on it", () => {
-	let fix = machineFix(plannerStatus(failing()), THEIRS)!;
-	expect(fix.title).toBe("Can't connect to @mona's machine");
-	expect(fix.steps).toEqual([
-		{ text: "Ask @mona to run this on their machine:", command: "chopin status" },
-	]);
-	let away = machineFix(plannerStatus({ state: "disconnected", login: "mona" }), THEIRS)!;
-	expect(away.steps).toEqual([{ text: "Ask @mona to bring their machine back online." }]);
-});
-
-test("a release that can't say why is told to update, and one that hasn't answered to check it is on", () => {
-	let older = machineFix(
-		plannerStatus(
-			failing(
-				2,
-				"It started and stopped again before it connected. It runs chopin 0.0.20, which can't say why: run `chopin update` on it",
-			),
-			"studio",
-		),
-		MINE,
-	)!;
-	expect(older.why).toBe("It runs an older chopin that can't say why it stops.");
-	expect(older.steps.slice(0, 1)).toEqual([
-		{ text: "On studio, update chopin:", command: "chopin update" },
-	]);
-	let silent = machineFix(plannerStatus(failing(0, "It hasn't answered yet"), "studio"), MINE)!;
+	let silent = machineFix(plannerStatus(failing(0, "It hasn't answered yet")))!;
 	expect(silent.why).toBe("It hasn't answered yet.");
-	expect(silent.steps.map(step => step.command)).toEqual([undefined, "chopin status", undefined]);
 	expect(silent.details![1]).toMatch(/^Waiting since [^.]+\.$/);
 });
 
-test("an offline machine says when it was last seen and that the work is kept, then how to start it again", () => {
+test("an offline machine says when it was last seen and that the work is kept, and that it moves", () => {
 	let seen = new Date().toISOString();
-	let fix = machineFix(
-		plannerStatus({ state: "disconnected", login: "mona" }, "studio", seen),
-		MINE,
-	)!;
+	let fix = machineFix(plannerStatus({ state: "disconnected", login: "mona" }, "the pool", seen))!;
 	expect(fix.kind).toBe("offline");
-	expect(fix.title).toBe("studio is offline");
+	expect(fix.title).toBe("the pool is offline");
 	expect(fix.why).toMatch(/^It was last seen at .+\. Your work is kept\.$/);
-	expect(fix.steps).toEqual([
-		{ text: "Check that studio is awake and online." },
-		{ text: "Start chopin on it again:", command: "chopin connect" },
-	]);
+	expect(fix.steps).toEqual([{
+		text: "Send the message again in a moment.",
+		hint: "Chopin moves the work to another machine of the pool.",
+	}]);
 	expect(fix.details).toBeUndefined();
+	expect(fix.learnMore).toBe(POOL_MACHINES);
 });
 
 test("no machine at all is fixed by whoever runs the server adding one to its pool", () => {
-	let fix = machineFix(plannerStatus({ state: "none" }), THEIRS)!;
+	let fix = machineFix(plannerStatus({ state: "none" }))!;
 	expect(fix.title).toBe("No machine is connected");
 	expect(fix.steps).toEqual([{ text: ADD_TO_POOL }]);
 	expect(ADD_TO_POOL).toBe("Ask whoever runs this Chopin server to add machines to its pool.");
-	expect(fix.learnMore).toBe(
-		"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines",
-	);
+	expect(fix.learnMore).toBe(POOL_MACHINES);
 });
 
 test("the why is a plain sentence for each kind of failure Chopin was told, and unknown causes stay general", () => {
@@ -117,30 +88,29 @@ test("the why is a plain sentence for each kind of failure Chopin was told, and 
 	expect(why("other")).toBe("It stops each time before it connects.");
 });
 
-test("every word of the steps is plain: none of Chopin's own terms, one action per step, commands never in a sentence", () => {
+test("every word of the steps is plain: none of Chopin's own terms, one action per step, no command to run", () => {
 	let fixes: MachineFix[] = [
-		machineFix(plannerStatus(failing(), "studio"), MINE)!,
-		machineFix(plannerStatus(failing()), THEIRS)!,
-		machineFix(plannerStatus({ state: "disconnected", login: "mona" }, "studio"), MINE)!,
-		machineFix(plannerStatus({ state: "none" }), MINE)!,
+		machineFix(plannerStatus(failing()))!,
+		machineFix(plannerStatus({ state: "disconnected", login: "mona" }, "the pool"))!,
+		machineFix(plannerStatus({ state: "none" }))!,
 	];
 	for (let fix of fixes) {
 		for (let words of [fix.title, fix.why, ...fix.steps.map(step => step.text)]) {
 			expect(INTERNAL_IN_STATUS.test(words), words).toBe(false);
 			expect(words, words).not.toMatch(/`|chopin (status|update|connect)/);
 		}
-		for (let step of fix.steps) expect(step.text.split(/[.:] /).length, step.text).toBe(1);
+		for (let step of fix.steps) {
+			expect(step.text.split(/[.:] /).length, step.text).toBe(1);
+			expect(step.command, step.text).toBeUndefined();
+		}
 	}
 });
 
 test("chopin's row says a refused message's cause in one sentence, the steps' own title, never the machine's raw line", () => {
-	let fix = machineFix(plannerStatus(failing()), THEIRS)!;
-	expect(refusedSentence(fix)).toBe(
-		"Can't connect to @mona's machine, so this message wasn't sent.",
+	expect(refusedSentence(machineFix(plannerStatus(failing()))!)).toBe(
+		"Can't connect to the pool, so this message wasn't sent.",
 	);
-	let away = machineFix(plannerStatus({ state: "disconnected", login: "mona" }), THEIRS)!;
-	expect(refusedSentence(away)).toBe("@mona's machine is offline, so this message wasn't sent.");
-	expect(refusedSentence(machineFix(plannerStatus({ state: "none" }), MINE)!)).toBe(
+	expect(refusedSentence(machineFix(plannerStatus({ state: "none" }))!)).toBe(
 		"No machine is connected, so this message wasn't sent.",
 	);
 });

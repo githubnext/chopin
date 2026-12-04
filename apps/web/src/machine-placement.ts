@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { machines as liveMachines } from "./machine-summary";
 import { sameJson } from "./same-json";
 
-import type { Machine } from "./machine-summary";
 import type { Session } from "@chopin/protocol";
 
 /** One of the person's own machines, as a document's placement lists it. */
@@ -131,13 +129,6 @@ async function answer(response: Response): Promise<MachinePlacement> {
 /** How often the placement is read again while the document is open, so states stay current. */
 const REFRESH_MS = 15_000;
 
-/** What of the person's machines a document's placement depends on: which are paired and online. */
-export function presence(list: readonly Machine[] | undefined): string | undefined {
-	return list
-		&& list.map(machine => `${machine.id}:${machine.connected}:${machine.reauthorize}`).sort()
-			.join(" ");
-}
-
 let readings = 0;
 
 /**
@@ -176,11 +167,7 @@ export type Placement = {
 	refresh: () => void;
 };
 
-/**
- * Where a document's work runs, read on open, on focus and every 15 seconds while visible, and
- * again as soon as the page's live machine list, asked every few seconds while the document is
- * open, sees one of the person's machines go offline, come back or need pairing again.
- */
+/** Where a document's work runs, read on open, on focus and every 15 seconds while visible. */
 export function useMachinePlacement(room: string, enabled: boolean): Placement {
 	let [{ state, read }, setHeld] = useState<Held>({ read: 0 });
 	let generation = useRef(0);
@@ -215,22 +202,5 @@ export function useMachinePlacement(room: string, enabled: boolean): Placement {
 			document.removeEventListener("visibilitychange", refresh);
 		};
 	}, [refresh]);
-	// A machine going offline or coming back changes where the Planner can run.
-	useEffect(() => {
-		if (!enabled) return;
-		let seen = presence(liveMachines.snapshot().machines);
-		let unwatch = liveMachines.watch(() => {
-			let now = presence(liveMachines.snapshot().machines);
-			if (now === undefined || now === seen) return;
-			let changed = seen !== undefined;
-			seen = now;
-			if (changed) refresh();
-		});
-		let stop = liveMachines.poll();
-		return () => {
-			stop();
-			unwatch();
-		};
-	}, [enabled, refresh]);
 	return { state, read, refresh };
 }

@@ -986,7 +986,6 @@ test("a paired workspace claims a browser build once and reports through run-sco
 	let context = await setup();
 	let connection = await paired(context);
 	let snapshot = await (await context.call(context.path)).json();
-	expect(snapshot.localAgent).toBe(true);
 	expect(JSON.stringify(snapshot)).not.toContain("Laptop");
 	let review = {
 		planRevision: 0,
@@ -1364,7 +1363,6 @@ test("a build is refused while no machine could take it, runs where the line pla
 	let refused = await context.call(context.path, review);
 	expect(refused.status).toBe(409);
 	expect((await refused.json()).error).toBe("no-workspace");
-	expect((await (await context.call(context.path)).json()).localAgent).toBe(false);
 	expect(context.plan.builds).toEqual([]);
 	expect(context.plan.graph?.versions[0].state).toBe("draft");
 	let pool = await paired(context);

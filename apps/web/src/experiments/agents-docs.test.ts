@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
-import { agentArguments, SETUP_GUIDE, SETUP_GUIDE_TROUBLESHOOTING } from "./setup-commands";
 
 import type { CodingAgent } from "@chopin/protocol/agents";
 
@@ -19,6 +18,8 @@ function table(head: string[], rows: string[][]): string {
 }
 
 let code = (words: string[]) => `\`${words.join(" ")}\``;
+/** What follows `chopin connect` for an agent: `--agent` and its id. */
+let agentArguments = (agent: CodingAgent) => ["--agent", agent.id];
 let name = (agent: CodingAgent) => `[${agent.name}](${agent.docs})`;
 let tested = (agent: CodingAgent) => agent.testedWithChopin ? "Yes" : "No";
 
@@ -63,18 +64,4 @@ test("the setup guide's agent table matches the agent list", async () => {
 
 test("the README's agent table matches the agent list", async () => {
 	expect(await documented("README.md")).toBe(readmeTable());
-});
-
-/** The anchors GitHub gives a Markdown file's headings: lower case, punctuation gone, dashes. */
-async function anchors(path: string): Promise<string[]> {
-	let text = await readFile(join(ROOT, path), "utf8");
-	return [...text.matchAll(/^#{1,6} (.+)$/gm)].map(([, heading]) =>
-		heading!.trim().toLowerCase().replace(/[^\w\- ]/g, "").replaceAll(" ", "-")
-	);
-}
-
-test("the setup guide section the Machines page links to is a heading in the guide", async () => {
-	let [page, anchor] = SETUP_GUIDE_TROUBLESHOOTING.split("#");
-	expect(page).toBe(SETUP_GUIDE);
-	expect(await anchors("docs/chopin-cli.md")).toContain(anchor!);
 });

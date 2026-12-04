@@ -6794,14 +6794,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 			/** Every connected machine takes what it can from the line now. */
 			admitNow,
-			/**
-			 * Whether a connected machine may take a person's work in a repository now: one of their own,
-			 * or, with the App, anyone else's that runs guest launches.
-			 */
-			connected: (userId: string, repositoryId: string) =>
-				connections.list(repositoryId).some(value =>
-					!value.about?.draining && (value.owner === userId || !!options.app && takesGuests(value))
-				),
 			/** Where a waiting pool launch stands in the pool's line, from 1. */
 			position: (id: string) => poolQueue.position(id),
 		},

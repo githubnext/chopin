@@ -33,7 +33,6 @@ import {
 	plural,
 	pullRequestCommits,
 	pullRequestNumber,
-	retryAction,
 	taskRowName,
 	taskStartsOpen,
 	unfinishedReason,
@@ -46,7 +45,6 @@ import {
 } from "./build-start";
 import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
-import { LocalAgentNote } from "./local-agent-note";
 import { MachineGlyph } from "./machine-glyph";
 import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
@@ -371,7 +369,7 @@ export function BuildView(
 				detail: builtDetail(snapshot),
 			};
 		}
-		if (look.kind === "stopped" || look.kind === "failed" || look.kind === "agent") {
+		if (look.kind === "stopped" || look.kind === "failed") {
 			return {
 				...base,
 				title: look.kind === "failed" && phase.kind === "live"
@@ -382,11 +380,9 @@ export function BuildView(
 						<WarningIcon aria-hidden="true" className="build-glyph-warning" />
 					</span>
 				),
-				// The note below says how to start the agent; a blocked row shows the blocker.
-				detail: look.kind === "agent"
-					? undefined
-					: look.kind === "failed" && phase.kind === "live"
-							&& phase.sync.kind === "needs-attention"
+				// A blocked row shows the blocker.
+				detail: look.kind === "failed" && phase.kind === "live"
+						&& phase.sync.kind === "needs-attention"
 					? attentionHint(snapshot, true) ?? look.tip
 					: look.tip,
 			};
@@ -592,11 +588,6 @@ export function BuildView(
 						)}
 					/>
 				)}
-				{(build.needsAgent || snapshot?.localAgent === false && look.kind === "stopped") && (
-					<div className="mt-3">
-						<LocalAgentNote action={retryAction(look)} />
-					</div>
-				)}
 				{phase.kind === "stopped" && returning && (
 					<form
 						className="build-return"
@@ -636,13 +627,7 @@ export function BuildView(
 					</form>
 				)}
 				{build.rebuildError && (look.kind === "stale" || look.kind === "failed") && (
-					build.rebuildNeedsAgent
-						? (
-							<div className="mt-3">
-								<LocalAgentNote action={look.kind === "failed" ? "Retry" : "Build"} />
-							</div>
-						)
-						: <p className="m-0 mt-2 text-sm text-destructive-ink">{build.rebuildError}</p>
+					<p className="m-0 mt-2 text-sm text-destructive-ink">{build.rebuildError}</p>
 				)}
 				{actionError && (
 					<p className="m-0 mt-2 text-sm text-destructive-ink" role="alert">{actionError}</p>

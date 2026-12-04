@@ -83,7 +83,6 @@ type Options = {
 		running(build: BuildRequest, documentId: string): Promise<void>;
 		handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
 		admitNow?(): Promise<void>;
-		connected?(userId: string, repositoryId: string): boolean;
 		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
 		requeue(buildId: string): void;
 		position(id: string): number | undefined;
@@ -256,11 +255,6 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		safe(async (request, _url, { id }) => {
 			let { session, channel } = await browser(request, id);
 			connector.track(id);
-			// Cheap on purpose: whether one is free is decided when Build is pressed.
-			// A connected machine of the person's may take it, or one of anyone's that takes their work,
-			// the line deciding which.
-			let localAgent = options.pool?.connected?.(session.user.id, channel.repositoryId)
-				?? options.connections.list(channel.repositoryId, session.user.id).length > 0;
 			// Read before the plan lock; the experiment store has its own.
 			let queued = await options.withPlan(id, async plan => plan.builds.at(-1));
 			let pooled = queued?.state === "queued" && queued.connectionId === POOL_CHOICE
@@ -297,7 +291,6 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						}),
 						blockers: ready.blockers,
 						buildInvestigations: ready.investigations,
-						localAgent,
 						buildReady: ready.ok,
 						...(waiting ? { waitingForPrototype: true as const } : {}),
 						...(behind

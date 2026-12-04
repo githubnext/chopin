@@ -1,4 +1,4 @@
-/* /machines: the server's pool, and the pairing confirmation. */
+/* /machines: the server's pool, as everyone reads it and an operator sizes it. */
 
 /* Inside the navigation, the page fills the workspace and scrolls on its own. */
 .machines-page {
@@ -38,13 +38,6 @@
 }
 
 .machines-title {
-	display: flex;
-	align-items: flex-start;
-	justify-content: space-between;
-	gap: calc(var(--spacing) * 4);
-}
-
-.machines-title h1 {
 	text-wrap: balance;
 }
 
@@ -63,41 +56,6 @@
 	&:hover {
 		text-decoration-color: currentColor;
 	}
-}
-
-/* The pairing confirmation sits on the page surface, raised off the ground. */
-.machines-card {
-	display: flex;
-	flex-direction: column;
-	gap: calc(var(--spacing) * 4);
-	border-radius: var(--radius-lg);
-	background: var(--color-page);
-	box-shadow: var(--shadow-resting);
-	outline: var(--edge-width) solid var(--color-edge);
-	outline-offset: calc(-1 * var(--edge-width));
-	padding: calc(var(--spacing) * 6);
-	font-size: var(--text-sm);
-}
-
-/* The approval page's tick as the machine connects. */
-.machines-handshake-check {
-	--color-icon: var(--color-success-icon);
-}
-
-.machines-detail {
-	margin: 0;
-	color: var(--color-text-secondary);
-	font-size: var(--text-xs);
-	line-height: var(--text-xs--line-height);
-	text-wrap: pretty;
-}
-
-/* The machine's name breaks only where it has to, never mid-word. */
-.machines-name {
-	min-width: 0;
-	color: var(--color-text-primary);
-	font-weight: 600;
-	overflow-wrap: break-word;
 }
 
 /*
@@ -329,143 +287,6 @@
 	justify-content: flex-end;
 }
 
-/* The pairing card: the machine's name, its checkout and who approves it, on one line. */
-.machines-pairing-label {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: calc(var(--spacing) * 1) calc(var(--spacing) * 2);
-	font-size: var(--text-base);
-}
-
-.machines-approver {
-	margin-inline-start: auto;
-	color: var(--color-text-secondary);
-	font-size: var(--text-xs);
-	line-height: var(--text-xs--line-height);
-}
-
-/* The code as the terminal prints it, in a well like the setup commands, so it is easy to compare. */
-.machines-code-check {
-	display: flex;
-	flex-direction: column;
-	gap: calc(var(--spacing) * 2);
-}
-
-.machines-code {
-	align-self: flex-start;
-	border: var(--edge-width) solid var(--color-edge);
-	border-radius: var(--radius-md);
-	background: var(--color-inset);
-	padding: calc(var(--spacing) * 2) calc(var(--spacing) * 4);
-	color: var(--color-text-primary);
-	font-family: var(--font-mono);
-	font-size: var(--text-xl);
-	font-weight: 600;
-	letter-spacing: 0.16em;
-	line-height: var(--text-xl--line-height);
-}
-
-/* The automatic-work choice, and what each answer means, lined up under its words. */
-.machines-auto {
-	display: flex;
-	flex-direction: column;
-	gap: calc(var(--spacing) * 1);
-}
-
-.machines-auto-label {
-	display: flex;
-	align-items: flex-start;
-	gap: calc(var(--spacing) * 2);
-
-	& input {
-		translate: 0 calc(0.5lh - 50%);
-	}
-}
-
-.machines-auto-help {
-	max-width: 65ch;
-	padding-inline-start: calc(var(--spacing) * 6);
-}
-
-.machines-pairing-actions {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: calc(var(--spacing) * 2);
-}
-
-.machines-authorize-note {
-	margin: 0 0 0 calc(var(--spacing) * 1);
-	color: var(--color-text-secondary);
-	font-size: var(--text-xs);
-	line-height: var(--text-xs--line-height);
-}
-
-.machines-paired {
-	display: flex;
-	align-items: center;
-	gap: calc(var(--spacing) * 2);
-	margin: 0;
-	color: var(--color-success-ink);
-	font-weight: 500;
-}
-
-.machines-skeleton-card {
-	gap: calc(var(--spacing) * 5);
-}
-
-.machines-skeleton-bar {
-	display: block;
-	height: calc(var(--spacing) * 3);
-	border-radius: var(--radius-sm);
-	background: var(--color-selected);
-	animation: machines-skeleton calc(var(--duration-linger) * 2.5) var(--ease-out) infinite
-		alternate;
-
-	&[data-width="name"] {
-		width: min(14rem, 60%);
-	}
-
-	&[data-width="detail"] {
-		width: min(20rem, 80%);
-	}
-
-	&[data-width="code"] {
-		width: 9rem;
-		height: calc(var(--spacing) * 10);
-		border-radius: var(--radius-md);
-	}
-
-	&[data-width="button"] {
-		width: 6rem;
-		height: calc(var(--spacing) * 8);
-		border-radius: var(--radius-md);
-	}
-}
-
-@keyframes machines-skeleton {
-	to {
-		opacity: var(--opacity-quiet);
-	}
-}
-
-/* On touch, the automatic-work choice answers a 44px press without changing its look. */
-:root[data-plan-coarse-pointer] .machines-auto-label {
-	min-height: var(--control-target-coarse);
-	align-items: center;
-
-	& input {
-		translate: none;
-	}
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.machines-skeleton-bar {
-		animation: none;
-	}
-}
-
 @media (max-width: 40rem) {
 	.machines-main {
 		gap: calc(var(--spacing) * 6);
@@ -476,9 +297,5 @@
 	.machines-title {
 		flex-direction: column;
 		align-items: stretch;
-	}
-
-	.machines-card {
-		padding: calc(var(--spacing) * 4);
 	}
 }

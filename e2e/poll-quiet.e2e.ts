@@ -2,30 +2,14 @@ import { expect, test } from "./room";
 
 import type { Page } from "@playwright/test";
 
-/** What `GET /api/connector/machines` answers: one machine of the person's own. */
-function listed(connected: boolean) {
+/** What `GET /api/connector/machines` answers: the server's pool, with `waiting` documents in line. */
+function listed(waiting: number) {
 	return {
-		machines: [{
-			id: "M_box",
-			label: "build-box",
-			teammate: false,
-			favorite: false,
-			repositories: ["octo-org/score"],
-			autoRun: false,
-			shared: false,
-			finishing: 0,
-			createdAt: 1_000,
-			lastSeenAt: 2_000,
-			connected,
-			version: null,
-			hostname: null,
-			platform: null,
-			agent: null,
-			sandbox: null,
-			service: false,
-			planner: false,
-			reauthorize: false,
-		}],
+		machines: [],
+		pool: {
+			sizes: { linux: 8, windows: 8 },
+			counts: [{ os: "linux", runners: 1, spares: 1, waiting }],
+		},
 	};
 }
 
@@ -99,48 +83,48 @@ async function hearOwnDocumentOnly(page: Page, room: string) {
 	});
 }
 
-test("a poll of the person's machines that answers what the page holds renders nothing; a change does", async ({ join, page, room, seed }) => {
+test("a poll of the server's pool that answers what the page holds renders nothing; a change does", async ({ join, page, room, seed }) => {
 	await seed("# Quiet polls\n\nOne paragraph, so the page has something to draw.\n");
 	await countCommits(page);
 	await hearOwnDocumentOnly(page, room);
-	let online = true;
+	let waiting = 0;
 	let answered = 0;
 	await page.route("**/api/connector/machines", async route => {
 		answered++;
-		await route.fulfill({ json: listed(online) });
+		await route.fulfill({ json: listed(waiting) });
 	});
-	let choice = 0;
+	let placement = 0;
 	await page.route("**/api/documents/*/machine", async route => {
 		if (route.request().method() !== "GET") return route.fallback();
 		await route.fulfill({
-			json: { choice: null, favorite: null, automatic: null, machines: [] },
+			json: { planner: null, machines: [] },
 		});
 		// Counted once the page has the answer, not when it asked.
-		choice++;
+		placement++;
 	});
 	await join("quiet-polls");
-	// The first answers are news: the list and the choice arrive.
+	// The first answers are news: the pool and the document's placement arrive.
 	await expect.poll(() => answered).toBeGreaterThan(0);
-	await expect.poll(() => choice).toBeGreaterThan(0);
+	await expect.poll(() => placement).toBeGreaterThan(0);
 	await quiet(page);
 
 	// The page asks again whenever its window regains focus, as it does every few seconds. Each
 	// answer repeats the last one. A round starts once the page has taken in the last one's answer,
-	// as the next poll does seconds later: a choice read that another overtakes before its answer is
-	// acted on is not the read the page follows, and that the page draws.
+	// as the next poll does seconds later: a placement read that another overtakes before its answer
+	// is acted on is not the read the page follows, and that the page draws.
 	let before = await commits(page);
 	for (let round = 0; round < 3; round++) {
-		let asked = { machines: answered, choice };
+		let asked = { pool: answered, placement };
 		await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-		await expect.poll(() => answered).toBeGreaterThan(asked.machines);
-		await expect.poll(() => choice).toBeGreaterThan(asked.choice);
+		await expect.poll(() => answered).toBeGreaterThan(asked.pool);
+		await expect.poll(() => placement).toBeGreaterThan(asked.placement);
 		await settled(page);
 	}
 	await page.waitForTimeout(300);
 	expect(await commits(page)).toBe(before);
 
-	// A machine going offline is news, so the same probe sees the page render.
-	online = false;
+	// A document joining the pool's line is news, so the same probe sees the page render.
+	waiting = 1;
 	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
 	await expect.poll(() => commits(page)).toBeGreaterThan(before);
 });

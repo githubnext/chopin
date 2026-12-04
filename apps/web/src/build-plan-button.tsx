@@ -18,13 +18,11 @@ import {
 	buildPhase,
 	buildRefusalCopy,
 	buildTabReady,
-	CONNECT_MACHINE_TO_BUILD,
 	draftRefusalCopy,
 	firstBuildStep,
 	hasBuilt,
 	PLANNER_OFF,
 } from "./build-model";
-import { ApiError } from "./api";
 import { cancelBuildRequest, rebuildChanges, startBuild } from "./build-start";
 import { useImplementationSnapshot } from "./implementation-snapshot";
 import { useNowUntil } from "./now-until";
@@ -50,9 +48,6 @@ const EDIT_RELOAD_MS = 1000;
 let BuildBlockerPopover = lazy(() =>
 	import("./build-blocker-popover").then(module => ({ default: module.BuildBlockerPopover }))
 );
-let BuildConnectionPopover = lazy(() =>
-	import("./build-connection-popover").then(module => ({ default: module.BuildConnectionPopover }))
-);
 
 /** The document's build, shared by the header capsule, the Build tab and the Build view. */
 export type BuildPlan = {
@@ -61,8 +56,6 @@ export type BuildPlan = {
 	look: BuildLook;
 	/** Build has something to show: a build, or a press under way. */
 	tabReady: boolean;
-	/** The last start found no local agent; Build says how to start one. */
-	needsAgent: boolean;
 	/** A press is drafting or starting the build, so another press would do nothing. */
 	busy: boolean;
 	/** Build plan, or Retry after a first build stopped. */
@@ -71,15 +64,13 @@ export type BuildPlan = {
 	rebuild: () => void;
 	/** Why the last Build or Retry of changes was refused. */
 	rebuildError?: string;
-	/** The last Build or Retry of changes found no local agent; Build says how to start one. */
-	rebuildNeedsAgent: boolean;
 	rebuilding: boolean;
 	reload: () => void;
 };
 
 /**
  * Read the document's build and run Build plan's one press: ask the Planner for
- * tasks, then start them on the viewer's local agent. Nothing else sends
+ * tasks, then start them on the server's pool. Nothing else sends
  * `implementation:draft`, so opening Build never spends a Planner turn.
  */
 export function useBuildPlan(
@@ -119,7 +110,6 @@ export function useBuildPlan(
 	let [state, dispatch] = useReducer(advanceFirstBuild, { stage: "idle" } as FirstBuild);
 	let [rebuilding, setRebuilding] = useState(false);
 	let [rebuildError, setRebuildError] = useState<string>();
-	let [rebuildNeedsAgent, setRebuildNeedsAgent] = useState(false);
 	let draftId = useRef<string>(undefined);
 
 	useEffect(() => {
@@ -211,11 +201,11 @@ export function useBuildPlan(
 				reload();
 				return;
 			}
-			dispatch({ type: "start-refused", agent: true });
+			dispatch({ type: "start-refused", noMachine: true });
 		}, error => {
 			dispatch({
 				type: "start-refused",
-				agent: false,
+				noMachine: false,
 				message: error instanceof Error ? buildRefusalCopy(error.message) : undefined,
 			});
 		});
@@ -240,7 +230,6 @@ export function useBuildPlan(
 	useEffect(() => {
 		if (look.kind === "rebuilding" || look.kind === "built") {
 			setRebuildError(undefined);
-			setRebuildNeedsAgent(false);
 		}
 	}, [look.kind]);
 	return {
@@ -248,7 +237,6 @@ export function useBuildPlan(
 		loadError,
 		look,
 		tabReady: enabled && buildTabReady(snapshot, look),
-		needsAgent: state.stage === "failed" && !!state.agent,
 		busy: state.stage === "drafting" || state.stage === "starting",
 		press() {
 			// The press drafts or starts against the latest revision, never a stale read.
@@ -258,13 +246,9 @@ export function useBuildPlan(
 			if (rebuilding) return;
 			setRebuilding(true);
 			setRebuildError(undefined);
-			setRebuildNeedsAgent(false);
 			rebuildChanges(room).then(reload, error => {
-				setRebuildNeedsAgent(error instanceof ApiError && error.message === "no-workspace");
 				setRebuildError(
-					error instanceof ApiError && error.message === "no-workspace"
-						? "Start your local agent, then build"
-						: error instanceof Error
+					error instanceof Error
 						? buildRefusalCopy(error.message)
 						: "Chopin couldn’t start the build",
 				);
@@ -272,7 +256,6 @@ export function useBuildPlan(
 			}).finally(() => setRebuilding(false));
 		},
 		rebuildError,
-		rebuildNeedsAgent,
 		rebuilding,
 		reload,
 	};
@@ -300,7 +283,7 @@ export function BuildGlyph(
 		? <span className="build-glyph-dot" data-tone="success" />
 		: look.kind === "stale"
 		? <span className="build-glyph-dot" data-tone="warning" />
-		: look.kind === "stopped" || look.kind === "failed" || look.kind === "agent"
+		: look.kind === "stopped" || look.kind === "failed"
 		? <WarningIcon aria-hidden="true" className="build-glyph-warning" />
 		: undefined;
 	if (!inner) return null;
@@ -357,8 +340,8 @@ function handOff(from: HTMLElement) {
 
 /**
  * The header's build slot, beside the people here. Named blockers replace Build
- * plan with a capsule; missing connections offer setup. After the press the
- * same slot names the build's state and opens Build, including while Build is open.
+ * plan with a capsule. After the press the same slot names the build's state and
+ * opens Build, including while Build is open.
  */
 export function BuildPlanButton(
 	{
@@ -366,7 +349,6 @@ export function BuildPlanButton(
 		build,
 		canEdit,
 		compact,
-		documentURL,
 		hot,
 		onBlockerSelect,
 		onExplain,
@@ -380,7 +362,6 @@ export function BuildPlanButton(
 		canEdit: boolean;
 		/** Phone: the glyph alone; Build's headline carries the words. */
 		compact?: boolean;
-		documentURL?: string;
 		/** The Build tab is hovered. */
 		hot?: boolean;
 		onHover: (on: boolean) => void;
@@ -462,18 +443,6 @@ export function BuildPlanButton(
 			</span>
 		);
 	}
-	let connectionReason = ("blocked" in look ? look.blocked : undefined)
-		?? ("tip" in look ? look.tip : undefined);
-	if (canEdit && documentURL && connectionReason?.startsWith(CONNECT_MACHINE_TO_BUILD)) {
-		return (
-			<>
-				<Suspense fallback={<span className="text-sm text-text-secondary">Connect a machine</span>}>
-					<BuildConnectionPopover documentURL={documentURL} kind="planner" phone={phone} />
-				</Suspense>
-				{live}
-			</>
-		);
-	}
 	if (look.kind === "plan") {
 		if (!canEdit) return null;
 		let blocked = look.blocked;
@@ -506,11 +475,9 @@ export function BuildPlanButton(
 			</>
 		);
 	}
-	let connectAgent = canEdit && documentURL
-		&& (look.kind === "agent" || build.needsAgent || build.rebuildNeedsAgent);
-	let label = connectAgent && look.kind === "agent" ? "Agent offline" : buildLabel(look);
+	let label = buildLabel(look);
 	let blocked = look.kind === "stale" || look.kind === "failed" ? look.blocked : undefined;
-	let action = (look.kind === "stopped" || look.kind === "agent") && look.retry && canEdit
+	let action = look.kind === "stopped" && look.retry && canEdit
 		? { name: "Retry", run: build.press }
 		: look.kind === "failed" && look.retry && canEdit
 		? { name: "Retry", run: build.rebuild }
@@ -524,7 +491,6 @@ export function BuildPlanButton(
 		<>
 			<span
 				className={phone ? "build-status" : "build-capsule-row"}
-				data-agent-offline={connectAgent || undefined}
 				key="capsule"
 			>
 				<button
@@ -533,11 +499,7 @@ export function BuildPlanButton(
 					className={phone ? "build-status-link" : "build-capsule"}
 					data-compact={compact || undefined}
 					data-hot={hot || undefined}
-					data-tooltip={connectAgent
-						? "Local agent disconnected"
-						: compact
-						? `${label}. ${look.tip}`
-						: look.tip}
+					data-tooltip={compact ? `${label}. ${look.tip}` : look.tip}
 					data-tooltip-detail=""
 					data-tooltip-verbatim=""
 					onBlur={() => onHover(false)}
@@ -564,49 +526,32 @@ export function BuildPlanButton(
 					)}
 				</button>
 				{look.tip && <span className="sr-only" id={reason}>{look.tip}</span>}
-				{connectAgent
-					? (
-						<Suspense
-							fallback={
-								<span className="build-connection-trigger text-sm text-text-secondary">
-									Connect agent
-								</span>
-							}
+				{action && (
+					<>
+						{/* Stays focusable while blocked or busy; aria-disabled and aria-busy say why. */}
+						<button
+							aria-busy={busy || undefined}
+							aria-describedby={blocked ? actionReason : undefined}
+							aria-disabled={blocked || busy ? true : undefined}
+							className={phone
+								? "build-status-link build-capsule-action"
+								: "btn btn-xs btn-outline build-capsule-action"}
+							data-tooltip={blocked}
+							data-tooltip-detail={blocked ? "" : undefined}
+							data-tooltip-verbatim={blocked ? "" : undefined}
+							onClick={() => {
+								if (blocked) onExplain?.(blocked);
+								else if (!busy) action.run();
+							}}
+							type="button"
 						>
-							<BuildConnectionPopover
-								documentURL={documentURL!}
-								kind="agent"
-								outline
-								phone={phone}
-							/>
-						</Suspense>
-					)
-					: action && (
-						<>
-							{/* Stays focusable while blocked or busy; aria-disabled and aria-busy say why. */}
-							<button
-								aria-busy={busy || undefined}
-								aria-describedby={blocked ? actionReason : undefined}
-								aria-disabled={blocked || busy ? true : undefined}
-								className={phone
-									? "build-status-link build-capsule-action"
-									: "btn btn-xs btn-outline build-capsule-action"}
-								data-tooltip={blocked}
-								data-tooltip-detail={blocked ? "" : undefined}
-								data-tooltip-verbatim={blocked ? "" : undefined}
-								onClick={() => {
-									if (blocked) onExplain?.(blocked);
-									else if (!busy) action.run();
-								}}
-								type="button"
-							>
-								{action.name}
-							</button>
-							{blocked && <span className="sr-only" id={actionReason}>{blocked}</span>}
-						</>
-					)}
+							{action.name}
+						</button>
+						{blocked && <span className="sr-only" id={actionReason}>{blocked}</span>}
+					</>
+				)}
 				{/* On a phone the refusal is read in Build's headline, which opens with it. */}
-				{refused && !connectAgent && (
+				{refused && (
 					<span className={compact ? "sr-only" : "build-capsule-refusal"} role="alert">
 						{refused}
 					</span>

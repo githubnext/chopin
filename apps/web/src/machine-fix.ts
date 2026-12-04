@@ -1,24 +1,21 @@
 /**
  * The machine fix-it steps, as plain decisions: what to do when the document's machine can't be
  * connected to, is offline, or there is none, as the "How to fix" of a refused `@chopin` draws them
- * (`fix-steps.tsx`).
+ * (`fix-steps.tsx`). Every machine is one of the server's pool, so a person never runs anything on
+ * one: they send the message again, or ask whoever runs the server.
  *
- * A short title, one plain sentence of why, then numbered steps of one action each, a command
- * standing alone in its own block so it can be copied whole. What the machine reported, word for
- * word, is kept for "Show details", with when it was last tried; how often is never said. Only
- * the owner's login names someone else's machine (`planner-status.ts`); the viewer's own is named
- * plainly, and only the viewer's own machine is told to run something.
+ * A short title, one plain sentence of why, then numbered steps of one action each. What the
+ * machine reported, word for word, is kept for "Show details", with when it was last tried; how
+ * often is never said.
  */
 
 import { PLANNER_HOW_TO_FIX } from "./chat/planner-status";
 import type { PlannerStatus } from "./chat/planner-status";
 
-const DOCS = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md";
-const KEEP_RUNNING = `${DOCS}#keep-it-running`;
 const POOL_MACHINES =
 	"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines";
 
-/** What a person does where no machine is connected: machines come from the server's pool. */
+/** What a person does where the server's pool has no machine for them. */
 export const ADD_TO_POOL = "Ask whoever runs this Chopin server to add machines to its pool.";
 
 export type FixStep = {
@@ -66,65 +63,47 @@ export function startWhy(reason: string): string {
 
 /**
  * The steps for the Planner's status, or nothing where there is nothing to fix: it is attached,
- * connecting, or stepped away and coming back by itself. `mine` is the viewer's own machine, the
- * only one they can run a command on.
+ * connecting, or stepped away and coming back by itself.
  */
-export function machineFix(
-	status: PlannerStatus | undefined,
-	{ mine }: { mine: boolean },
-): MachineFix | undefined {
+export function machineFix(status: PlannerStatus | undefined): MachineFix | undefined {
 	if (!status) return undefined;
 	if (status.kind === "cant-start") {
-		let older = /chopin update/.test(status.reason);
-		let silent = status.attempts === 0;
-		let steps: FixStep[] = !mine
-			? [{ text: `Ask @${status.login} to run this on their machine:`, command: "chopin status" }]
-			: older
-			? [{ text: `On ${status.where}, update chopin:`, command: "chopin update" }]
-			: silent
-			? [
-				{ text: `Check that ${status.where} is on and online.` },
-				{ text: "On it, check that chopin is connected:", command: "chopin status" },
-			]
-			: [
-				{ text: `On ${status.where}, see why it stops:`, command: "chopin status" },
-				{ text: "Fix what it names, such as a program that isn't installed." },
-			];
-		// Chopin keeps trying, so the last thing to do is nothing: it connects by itself.
-		let wait: FixStep[] = mine
-			? [{ text: "Wait a moment.", hint: "It connects again by itself once it's fixed." }]
-			: [];
 		return {
 			kind: "cant-start",
 			title: status.title,
 			why: startWhy(status.reason),
-			steps: [...steps, ...wait],
+			steps: [
+				{
+					text: "Send the message again.",
+					hint: "Chopin starts it on a fresh machine of the pool.",
+				},
+				{
+					text: "If it keeps stopping, tell whoever runs this Chopin server what the details say.",
+				},
+			],
 			details: [status.reason, status.detail],
 			learnMore: PLANNER_HOW_TO_FIX,
 		};
 	}
 	if (status.kind === "disconnected") {
-		let steps: FixStep[] = mine
-			? [
-				{ text: `Check that ${status.where} is awake and online.` },
-				{ text: "Start chopin on it again:", command: "chopin connect" },
-			]
-			: [{ text: `Ask @${status.login} to bring their machine back online.` }];
 		return {
 			kind: "offline",
 			title: `${status.where} is offline`,
 			why: status.seen
 				? `It was last seen at ${status.seen}. Your work is kept.`
 				: "Your work is kept until it's back.",
-			steps,
-			learnMore: KEEP_RUNNING,
+			steps: [{
+				text: "Send the message again in a moment.",
+				hint: "Chopin moves the work to another machine of the pool.",
+			}],
+			learnMore: POOL_MACHINES,
 		};
 	}
 	if (status.kind === "none") {
 		return {
 			kind: "none",
 			title: "No machine is connected",
-			why: "Replies come from a machine connected to this document.",
+			why: "Replies come from a machine of this Chopin server's pool.",
 			steps: [{ text: ADD_TO_POOL }],
 			learnMore: POOL_MACHINES,
 		};
