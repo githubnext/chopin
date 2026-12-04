@@ -1389,6 +1389,28 @@ test("chopin windows sets up no machine under bun test, whatever stands in for i
 	}
 });
 
+test("an unknown command is named as the terminal shows it, before the help as it is laid out", async () => {
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	try {
+		let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
+		await runCli(["no-such\x1b[2J"], { host });
+		expect(calls).toEqual([]);
+		expect(process.exitCode).toBe(1);
+		expect(said).toStartWith("Unknown command: no-such\n\nUsage:");
+		expect(said).not.toContain("\x1b[2J");
+		// The help keeps its indentation.
+		expect(said).toMatch(/\n {2}\S/);
+	} finally {
+		process.stderr.write = write;
+		process.exitCode = 0;
+	}
+});
+
 test("service install on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
 	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
