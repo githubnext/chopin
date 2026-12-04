@@ -46,7 +46,9 @@ export type MachineFix = {
  * printed stays in its log, which `chopin status` names.
  */
 export function startWhy(reason: string): string {
-	if (/chopin update/.test(reason)) return "It runs an older chopin that can't say why it stops.";
+	if (/which can't say why/.test(reason)) {
+		return "It runs an older chopin that can't say why it stops.";
+	}
 	if (/hasn't answered yet/.test(reason)) return "It hasn't answered yet.";
 	if (reason.startsWith("Its program wasn't found")) {
 		return "A program it needs can't be found on it.";
