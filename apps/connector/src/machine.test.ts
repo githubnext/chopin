@@ -26,6 +26,7 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { ConnectorError } from "./mcp";
+import { POOL_STORE_ANSWER } from "@chopin/protocol/machine-store.test-fixtures";
 
 const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
 const POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
@@ -219,12 +220,6 @@ test("connect stores the machine token it pairs with at 0600 beside its server, 
 	});
 });
 
-/** The database server Chopin names for a pool machine's launches, with no login of the machine's. */
-const STORE_SERVER = {
-	url: "postgresql://db.example.com:5432/?sslmode=verify-full",
-	repositoriesOnly: true,
-};
-
 async function installedAdapter(home: string) {
 	let adapter = join(
 		home,
@@ -241,7 +236,8 @@ async function installedAdapter(home: string) {
 test("connecting sets up the database for agent sessions as it pairs, keeping no login of the machine's", async () => {
 	let home = await scratch("chopin-home-");
 	await installedAdapter(home);
-	let chopin = fakeChopin({ store: () => Response.json(STORE_SERVER) });
+	// The database server Chopin names for a pool machine's launches, as its own tests check it does.
+	let chopin = fakeChopin({ store: () => Response.json(POOL_STORE_ANSWER) });
 	let output = await connectOnce(home, chopin.url, chopin, "build-box");
 	expect(output).toContain(
 		"Agents here keep their sessions in their repository's database at db.example.com:5432.",

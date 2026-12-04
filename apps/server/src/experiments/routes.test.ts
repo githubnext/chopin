@@ -1,6 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
-import { storeServerUrl } from "@chopin/protocol/machine-store";
+import { machineStoreAnswer, repositoryStoreAnswer } from "@chopin/protocol/machine-store";
+import {
+	POOL_STORE_ANSWER,
+	READ_BY_0_0_67,
+	REPOSITORY_STORE_ANSWER,
+} from "@chopin/protocol/machine-store.test-fixtures";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -4375,19 +4380,18 @@ async function storeSetup(origin?: string) {
 	return { ...context, server, machineStores };
 }
 
-test("a pool machine gets no database of its own, only the server its launches' logins name", async () => {
+test("a pool machine gets no database of its own, only the server its launches' logins name, as every connector the pool runs reads it", async () => {
 	let { auth, request, server } = await storeSetup();
 	let { token } = await auth.machines.pairPool("pool-linux-1");
 	let answer = await request("/api/connector/machine-store", {}, undefined, token);
 	expect(answer.status).toBe(200);
 	let said = await answer.json();
-	expect(said).toEqual({
-		url: "postgresql://db.example.com:5432/?sslmode=verify-full",
-		repositoriesOnly: true,
-	});
+	// The answer the connector's tests are served.
+	expect(said).toEqual(POOL_STORE_ANSWER);
 	expect(server.passwords.size).toBe(0);
-	// The server a connector takes as one: what it checks Chopin's answer with.
-	expect(storeServerUrl(said.url)).toBe(true);
+	// Read as this release's connector reads it, and as 0.0.67's, which pool images still run.
+	expect(machineStoreAnswer(said)).toEqual({ url: said.url });
+	expect(READ_BY_0_0_67.machineStore(said)).toBe(true);
 });
 
 test("retiring a drained pool machine whose launches' logins stay on says so, and asking again finishes it", async () => {
@@ -4582,6 +4586,11 @@ test("a launch gets a login of its own to its repository's database, shown its o
 	expect(first.status).toBe(200);
 	expect(first.headers.get("cache-control")).toBe("no-store");
 	let login = await first.json();
+	// Every field the connector's tests are served, read whole as this release's connector reads it
+	// and as 0.0.67's, which pool images still run.
+	expect(Object.keys(login).sort()).toEqual(Object.keys(REPOSITORY_STORE_ANSWER).sort());
+	expect(repositoryStoreAnswer(login)).toEqual(login);
+	expect(READ_BY_0_0_67.repositoryStore(login)).toBe(true);
 	let database = repositoryStoreName("repo");
 	expect(login.login).toStartWith(`${database}_`);
 	expect(login.url).toBe(
