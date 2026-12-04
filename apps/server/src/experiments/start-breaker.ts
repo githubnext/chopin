@@ -8,10 +8,16 @@ import { POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
  */
 
 /**
- * How many Planners in a row must fail to start, each on a runner of its own for a document of its
- * own, with none attaching anywhere between, before the breaker opens.
+ * How many runners in a row Planners must fail to start on, with none attaching anywhere between,
+ * before the breaker opens: each a runner of its own, for at least
+ * `POOL_START_BREAKER_DOCUMENTS` documents.
  */
 export const POOL_START_BREAKER_MISSES = 3;
+/**
+ * How many documents those misses must span: one document failing alone, however often, is its own
+ * fault, which its 2-miss stall bounds, and never holds anyone else back.
+ */
+export const POOL_START_BREAKER_DOCUMENTS = 2;
 /** How long the breaker first waits, once open, before it tries one Planner again. */
 export const POOL_START_BREAKER_BACKOFF_MS = 5 * 60_000;
 /** The longest it waits between tries, the wait doubling after each try that fails too. */
@@ -26,7 +32,10 @@ export type StartBreaker =
 	| {
 		/** Planners start on the pool: a Planner may take a runner. */
 		phase: "closed";
-		/** The documents and runners of the Planners that failed in a row since one last attached. */
+		/**
+		 * The documents and runners of the Planners that failed in a row since one last attached,
+		 * each held only up to the count that opens the breaker.
+		 */
 		documents: readonly string[];
 		machines: readonly string[];
 	}
@@ -116,10 +125,11 @@ export function step(
 			}
 			// Each held only up to the count that opens it, so one document failing on runner after
 			// runner adds nothing more.
-			let documents = counted(state.documents, event.document);
-			let machines = counted(state.machines, event.machine);
+			let documents = counted(state.documents, event.document, POOL_START_BREAKER_DOCUMENTS);
+			let machines = counted(state.machines, event.machine, POOL_START_BREAKER_MISSES);
 			if (
-				documents.length < POOL_START_BREAKER_MISSES || machines.length < POOL_START_BREAKER_MISSES
+				documents.length < POOL_START_BREAKER_DOCUMENTS
+				|| machines.length < POOL_START_BREAKER_MISSES
 			) {
 				return { state: { phase: "closed", documents, machines } };
 			}
@@ -136,11 +146,9 @@ export function step(
 	}
 }
 
-/** `values` with `value`, if it isn't among them yet and they are fewer than open the breaker. */
-function counted(values: readonly string[], value: string): readonly string[] {
-	return values.includes(value) || values.length >= POOL_START_BREAKER_MISSES
-		? values
-		: [...values, value];
+/** `values` with `value`, if it isn't among them yet and they are fewer than `opens`. */
+function counted(values: readonly string[], value: string, opens: number): readonly string[] {
+	return values.includes(value) || values.length >= opens ? values : [...values, value];
 }
 
 /**
