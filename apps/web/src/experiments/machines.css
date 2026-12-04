@@ -173,11 +173,13 @@
 	background: var(--color-page);
 }
 
+/* The label and the figures share a row; where both don't fit, the figures go under the label. */
 .runner-size-top {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: baseline;
 	justify-content: space-between;
-	gap: calc(var(--spacing) * 4);
+	gap: calc(var(--spacing) * 2) calc(var(--spacing) * 4);
 }
 
 .runner-size-label {
