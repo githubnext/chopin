@@ -207,6 +207,35 @@ describe("a pool machine's attestation", () => {
 		expect(attested).toEqual(members.map(member => member.toLowerCase()));
 	});
 
+	it("pairs a Windows pool VM exactly as a Linux one: each scale set's VMs by their own resource IDs, whatever their OS", async () => {
+		let { keys } = jwks();
+		let set = (os: string) =>
+			`${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool-${os}`;
+		let identity = (os: string) =>
+			`${RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/pool-${os}`;
+		let oid = { linux: OID, windows: "aaaaaaaa-0000-0000-0000-000000000009" };
+		let config = {
+			...CONFIG,
+			resources: [set("linux").toLowerCase(), set("windows").toLowerCase()],
+			principals: new Set(Object.values(oid)),
+			identities: new Set([identity("linux").toLowerCase(), identity("windows").toLowerCase()]),
+		};
+		let attested = [];
+		for (let os of ["linux", "windows"] as const) {
+			for (let suffix of ["0a1b2c3d", "4e5f6a7b"]) {
+				let vm = `${RG}/providers/Microsoft.Compute/virtualMachines/pool-${os}_${suffix}`;
+				let claims = { xms_az_rid: vm, xms_mirid: identity(os), oid: oid[os], sub: oid[os] };
+				attested.push((await attestedMachine(config, keys, await token(claims), NOW)).name);
+			}
+		}
+		expect(attested).toEqual([
+			"pool-linux_0a1b2c3d",
+			"pool-linux_4e5f6a7b",
+			"pool-windows_0a1b2c3d",
+			"pool-windows_4e5f6a7b",
+		]);
+	});
+
 	it("reads the tenant's keys again after a read that failed, which is no refusal, and takes no key the tenant publishes for encryption", async () => {
 		let failing = true;
 		let { keys, reads } = jwks(() =>
