@@ -30,6 +30,7 @@ import {
 	POOL_RUNNER_RELEASE_MS,
 	registerExperimentRoutes,
 } from "../../experiments/routes";
+import { runnerKey } from "../../experiments/runner-key";
 import { Router } from "../../http/router";
 import {
 	linkAuth,
@@ -143,6 +144,8 @@ async function dispatchServer(
 			storage,
 			github: auth.github,
 			config: auth.config,
+			// As main.ts wires it: a pool machine's Planner attaches only while it is the runner.
+			runner: (machineId, documentId, userId) => runtime.runnerHolds(machineId, documentId, userId),
 		});
 		server = linkServer(
 			auth,
@@ -2227,6 +2230,113 @@ describe("the pool", () => {
 		expect((await runtime.plannerStarting(channel.id))?.machineId).toBe(first.id);
 		// The other is never told to run it while the first can.
 		expect(await second.poll([])).toEqual({ waiting: true });
+	});
+
+	/** What a pool machine's connector asks for its document's Planner, as `machine`. */
+	function asks(send: Awaited<ReturnType<typeof pooled>>["send"], document: string) {
+		let ask = (machine: { token: string }, path: string, body: unknown) =>
+			send(path, { bearer: machine.token, headers: CONNECTOR, body });
+		return {
+			planner: (machine: { token: string }) => ask(machine, "/api/connector/planner", { document }),
+			github: (machine: { token: string }) =>
+				ask(machine, "/api/connector/github-token", {
+					repository: "octo-org/score",
+					purpose: "planner",
+					document,
+				}),
+		};
+	}
+
+	it("gives a pool machine's launches credentials only while it is their document's runner, and none once it is spent", async () => {
+		let { first, second, visit, channel, url, storage, send, server, runtime } = await pooled();
+		await visit();
+		// The line leases the machine that polls first as the document's runner, and places its
+		// Planner there.
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		expect((await runtime.leasedRunner(first.id))?.key).toBe(runnerKey(channel.id, "U_member"));
+		let { planner, github } = asks(send, channel.id);
+		let credential = await first.credential();
+		expect((await github(first)).status).toBe(200);
+		// The other is a spare: nothing of the document's.
+		expect((await planner(second)).status).toBe(409);
+		expect((await github(second)).status).toBe(409);
+		// Spent, whatever else is left of its copy there: nothing more, not even a re-attach.
+		expect(await storage.machines.spend(first.id, new Date())).toBe(true);
+		let refused = await planner(first);
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("run-unknown");
+		expect((await github(first)).status).toBe(409);
+		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+	});
+
+	it("refuses a closing runner's stopped Planner copy everything, before its document's next runner is leased", async () => {
+		let { machine, visit, channel, url, send, server, storage, runtime } = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+		});
+		let spare = (capabilities: string) => ({
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: capabilities },
+		} as const);
+		let pool = await machine("operator", "U_operator", "pool-1", spare("os:linux,arch:x64,size:8"));
+		await visit();
+		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let { planner, github } = asks(send, channel.id);
+		let credential = await pool.credential();
+		expect((await github(pool)).status).toBe(200);
+		// Its document now needs what this runner lacks: it closes, and its Planner stops there.
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
+		let verus = await machine(
+			"operator",
+			"U_operator",
+			"pool-verus",
+			spare("os:linux,arch:x64,size:8,tool:verus"),
+		);
+		await visit();
+		expect(JSON.stringify(await pool.poll([channel.id], 300))).not.toContain(`"planners":[{`);
+		// Before the document has another runner, its stopped copy gets nothing, and can't attach again.
+		expect(await runtime.leasedRunner(verus.id)).toBeUndefined();
+		expect((await planner(pool)).status).toBe(409);
+		expect((await github(pool)).status).toBe(409);
+		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+		// The document's next Planner leases the one that has what it needs; the old copy still gets
+		// nothing.
+		await visit();
+		expect(await verus.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect((await planner(pool)).status).toBe(409);
+		expect((await github(pool)).status).toBe(409);
+	});
+
+	it("refuses a released runner's Planner copy everything, before its document's next runner is leased", async () => {
+		let { first, second, visit, channel, url, send, server, skew, runtime } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let { planner, github } = asks(send, channel.id);
+		let credential = await first.credential();
+		expect((await github(first)).status).toBe(200);
+		// Its Planner ran a turn and saved it, then sat idle long enough: it stops there and the runner
+		// is spent, in the same step.
+		await ranOneTurn(server, first, channel.id, true);
+		await first.poll([channel.id], 50);
+		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
+		// Before the document has another runner, its old copy gets nothing, and can't attach again.
+		expect(await runtime.leasedRunner(second.id)).toBeUndefined();
+		expect((await planner(first)).status).toBe(409);
+		expect((await github(first)).status).toBe(409);
+		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+		// The document's next turn leases the other for its Planner; the spent one still gets nothing.
+		await runtime.plannerUsed(channel.id, true, "U_member");
+		expect(await second.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect((await planner(first)).status).toBe(409);
+		expect((await github(first)).status).toBe(409);
 	});
 
 	it("runs the Planner for whoever asked for it first, never as the document's creator", async () => {

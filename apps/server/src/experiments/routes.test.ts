@@ -38,6 +38,7 @@ import { createLocalJWKSet, SignJWT } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest } from "./mcp-token";
+import { runnerKey } from "./runner-key";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
@@ -5186,8 +5187,76 @@ async function repositoryStoreSetup() {
 		context.request("/api/connector/repository-store", body, undefined, token, headers);
 	let end = (token: string, login: string) =>
 		context.request("/api/connector/repository-store/end", { login }, undefined, token);
-	return { ...context, server, repositoryStores, planner, ask, end, app };
+	return { ...context, lease, server, repositoryStores, planner, ask, end, app };
 }
+
+test("a pool machine's Planner gets an MCP token and a repository login only while the machine is its document's runner", async () => {
+	let { auth, documentId, document, request, storage, lease, ask, runtime } =
+		await repositoryStoreSetup();
+	let { machine, token } = await auth.machines.pairPool("pool-linux-1");
+	// The Planner the line placed there for alice, as its credential names her.
+	let credential = "chopin_p_" + "p".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: machine.id,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let mcp = () => request("/api/connector/mcp-token", { planner: credential }, undefined, token);
+	let login = () => ask(token, { planner: credential });
+	let refused = async (answer: Response) => {
+		expect(answer.status).toBe(409);
+		expect((await answer.json()).error).toBe("run-unknown");
+	};
+	// A spare, the runner of no document: nothing.
+	await refused(await mcp());
+	await refused(await login());
+	// Leased as another document's runner: still nothing for this one.
+	let runner = (id: string) =>
+		storage.machines.lease(lease, machine.id, {
+			key: runnerKey(id, "alice"),
+			document: id,
+			userId: "alice",
+		}, new Date());
+	expect(await runner(await document("elsewhere"))).toBe(true);
+	await refused(await mcp());
+	await refused(await login());
+	// The runner of its document: both.
+	let other = await auth.machines.pairPool("pool-linux-2");
+	expect(
+		await storage.machines.lease(lease, other.machine.id, {
+			key: runnerKey(documentId, "alice"),
+			document: documentId,
+			userId: "alice",
+		}, new Date()),
+	).toBe(true);
+	let ownCredential = "chopin_p_" + "q".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(ownCredential),
+		machineId: other.machine.id,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let minted = await request(
+		"/api/connector/mcp-token",
+		{ planner: ownCredential },
+		undefined,
+		other.token,
+	);
+	expect(minted.status).toBe(200);
+	let mcpToken = (await minted.json()).token as string;
+	expect(await runtime.mcpCaller(mcpToken)).toBeDefined();
+	expect((await ask(other.token, { planner: ownCredential })).status).toBe(200);
+	// Spent: what it was given stops, and nothing more comes.
+	expect(await storage.machines.spend(other.machine.id, new Date())).toBe(true);
+	expect(await runtime.mcpCaller(mcpToken)).toBeUndefined();
+	await refused(
+		await request("/api/connector/mcp-token", { planner: ownCredential }, undefined, other.token),
+	);
+	await refused(await ask(other.token, { planner: ownCredential }));
+});
 
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
 	let { alice, bob, documentId, document, pair, planner, ask, end, server } =

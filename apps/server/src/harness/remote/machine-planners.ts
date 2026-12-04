@@ -42,7 +42,14 @@ const TOKEN = /^chopin_p_[A-Za-z0-9_-]{43}$/;
 
 export type MachinePlannerAuth =
 	& Pick<HostedAuth, "config" | "machines" | "sessions" | "storage" | "github">
-	& { clock?: () => Date };
+	& {
+		clock?: () => Date;
+		/**
+		 * Whether a machine may hold `userId`'s Planner of `documentId` now: a pool machine only while
+		 * it is leased as that document's runner, never once it is spent. Without it, every machine may.
+		 */
+		runner?: (machineId: string, documentId: string, userId: string) => Promise<boolean>;
+	};
 
 /**
  * What a redeemed credential lets a link do: be `machine`'s Planner for one document, held by its
@@ -163,6 +170,12 @@ export class MachinePlanners {
 			} as StoredMachine,
 			...requester,
 		});
+		// A copy Chopin stopped, on a machine no longer that document's runner, never attaches again.
+		let userId = issued.requester ?? machineUser(machine);
+		let runs = this.#auth.runner;
+		if (runs && (userId === undefined || !await runs(machine.id, issued.channelId, userId))) {
+			return undefined;
+		}
 		return { machine, channelId: issued.channelId, ...requester };
 	}
 

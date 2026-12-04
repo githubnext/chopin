@@ -122,6 +122,38 @@ describe("a launch's MCP token", () => {
 		expect(await liveMcpLaunch(value, run)).toBeUndefined();
 	});
 
+	it("goes only to a launch of the document its pool machine is the runner of, and stops once it isn't", async () => {
+		// The machine's lease: the document whose runner it is, and whose launch asks.
+		let runner = { holds: true };
+		let asked: string[] = [];
+		let { value } = sources({
+			runner: async (machineId, documentId, userId) => {
+				asked.push(`${machineId} ${documentId} ${userId}`);
+				return runner.holds;
+			},
+		});
+		let pooled = sources({
+			plannerCredential: async digest => {
+				let issued = await value.plannerCredential(digest);
+				return issued && { ...issued, requester: "U_bob" };
+			},
+			runner: value.runner!,
+		}).value;
+		let pool = { ...MACHINE, owner: { kind: "pool" as const } };
+		let planner = (await mintMcpToken(pooled, pool, { planner: "chopin_p_live" })).token;
+		let run = (await mintMcpToken(pooled, pool, { run: "run-credential" })).token;
+		expect(asked).toEqual(["M_1 D_1 U_bob", "M_1 D_1 U_alice"]);
+		expect(await liveMcpLaunch(pooled, planner)).toMatchObject({ userId: "U_bob" });
+		// Spent, or leased to another document: nothing more, and what it was given stops.
+		runner.holds = false;
+		expect(await liveMcpLaunch(pooled, planner)).toBeUndefined();
+		expect(await liveMcpLaunch(pooled, run)).toBeUndefined();
+		expect((await refused(mintMcpToken(pooled, pool, { planner: "chopin_p_live" }))).code)
+			.toBe("run-unknown");
+		expect((await refused(mintMcpToken(pooled, pool, { run: "run-credential" }))).code)
+			.toBe("run-unknown");
+	});
+
 	it("stops once it expires, and when it was changed or signed by another deployment", async () => {
 		let { value, state } = sources();
 		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
