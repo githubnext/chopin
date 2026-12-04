@@ -1,4 +1,3 @@
-import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 
@@ -6,8 +5,6 @@ import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
-	MachineChoice,
-	MachineFavorite,
 	MachineRepository,
 	MachineVmProblem,
 	StoredMachine,
@@ -27,13 +24,8 @@ export class MemoryMachineStore implements MachineStore {
 	#attestations = new Map<string, { machineId?: string }>();
 	#machines = new Map<string, StoredMachine>();
 	#tokens = new Map<string, string>();
-	/** Keyed by document and person. */
-	#choices = new Map<string, MachineChoice>();
-	/** Each person's favorite machine, by person. */
-	#favorites = new Map<string, string>();
 	constructor(
 		private userExists: (id: string) => boolean,
-		private channelExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
 		private assertLease: (lease: Lease) => void,
 		/** Told once a machine is revoked, before its caller hears so. */
@@ -50,9 +42,7 @@ export class MemoryMachineStore implements MachineStore {
 		if (input.resourceId !== undefined && this.#attestations.has(input.resourceId)) {
 			throw conflict(`${input.resourceId} paired or was fenced already`);
 		}
-		let stored = copy(input);
-		if (!stored.shared) delete stored.shared;
-		this.#machines.set(input.id, stored);
+		this.#machines.set(input.id, copy(input));
 		this.#tokens.set(hex(input.tokenHash), input.id);
 		if (input.resourceId !== undefined) {
 			this.#attestations.set(input.resourceId, { machineId: input.id });
@@ -81,12 +71,6 @@ export class MemoryMachineStore implements MachineStore {
 	async list(userId: string) {
 		return [...this.#machines.values()]
 			.filter(value => machineUser(value) === userId && !value.revokedAt)
-			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-			.map(copy);
-	}
-	async shared() {
-		return [...this.#machines.values()]
-			.filter(value => value.shared && !value.revokedAt)
 			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 			.map(copy);
 	}
@@ -152,16 +136,6 @@ export class MemoryMachineStore implements MachineStore {
 		if (capabilities) found.capabilities = [...capabilities];
 		else delete found.capabilities;
 	}
-	async share(id: string, userId: string, shared: boolean) {
-		let found = this.#machines.get(id);
-		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
-		if (shared) found.shared = true;
-		else {
-			delete found.shared;
-			this.#unfavor(id, userId);
-		}
-		return true;
-	}
 	async pool() {
 		return [...this.#machines.values()]
 			.filter(value => value.owner.kind === "pool" && !value.revokedAt)
@@ -181,73 +155,15 @@ export class MemoryMachineStore implements MachineStore {
 		return this.#revoke(found, now);
 	}
 	#revoke(found: StoredMachine, now: Date) {
-		let id = found.id;
 		delete found.credentials;
 		found.revokedAt = new Date(now);
-		for (let [key, choice] of this.#choices) if (choice.machineId === id) this.#choices.delete(key);
-		this.#unfavor(id);
 		this.revoked();
 		return true;
-	}
-	/** Forget everyone's favorite of a machine, except `keep`'s: its owner's own stays. */
-	#unfavor(machineId: string, keep?: string) {
-		for (let [userId, favorite] of this.#favorites) {
-			if (favorite === machineId && userId !== keep) this.#favorites.delete(userId);
-		}
 	}
 	async serve(id: string, repository: MachineRepository) {
 		let found = this.#machines.get(id);
 		if (!found || found.revokedAt) return;
 		if (found.repositories.some(value => value.repositoryId === repository.repositoryId)) return;
 		found.repositories.push(structuredClone(repository));
-	}
-	/** A deleted document takes its choices with it, as the database's cascade does. */
-	deleteChannel(channelId: string) {
-		for (let [key, choice] of this.#choices) {
-			if (choice.channelId === channelId) this.#choices.delete(key);
-		}
-	}
-	async choices() {
-		return [...this.#choices.values()].filter(value => this.channelExists(value.channelId))
-			.map(value => ({ ...value }));
-	}
-	async choose(choice: Omit<MachineChoice, "machineId"> & { machineId?: string }) {
-		let key = `${choice.channelId}\n${choice.userId}`;
-		if (!choice.machineId) {
-			this.#choices.delete(key);
-			return;
-		}
-		let found = this.#machines.get(choice.machineId);
-		if (
-			choice.machineId !== POOL_CHOICE
-			&& (!found || found.revokedAt || machineUser(found) !== choice.userId && !found.shared)
-		) {
-			throw missing(`machine ${choice.machineId} is not the person's`);
-		}
-		if (!this.channelExists(choice.channelId)) {
-			throw missing(`channel ${choice.channelId} is missing`);
-		}
-		this.#choices.set(key, {
-			channelId: choice.channelId,
-			userId: choice.userId,
-			machineId: choice.machineId,
-		});
-	}
-	async favorites() {
-		return [...this.#favorites].map(([userId, machineId]) => ({ userId, machineId }));
-	}
-	async favor(favorite: Omit<MachineFavorite, "machineId"> & { machineId?: string }) {
-		if (!favorite.machineId) {
-			this.#favorites.delete(favorite.userId);
-			return;
-		}
-		let found = this.#machines.get(favorite.machineId);
-		if (
-			favorite.machineId !== POOL_CHOICE
-			&& (!found || found.revokedAt || machineUser(found) !== favorite.userId && !found.shared)
-		) {
-			throw missing(`machine ${favorite.machineId} is not the person's`);
-		}
-		this.#favorites.set(favorite.userId, favorite.machineId);
 	}
 }

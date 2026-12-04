@@ -6,13 +6,7 @@ import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError } from "../auth/machines";
-import type {
-	GitHubInstallation,
-	GitHubTokenGrant,
-	InstallationPage,
-	Repository,
-	RepositoryPage,
-} from "../github/client";
+import type { GitHubTokenGrant, Repository } from "../github/client";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
 import type { AuthenticatedSession } from "../auth/session";
@@ -86,7 +80,6 @@ import {
 	serves,
 	takesGuests,
 } from "./connections";
-import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import {
@@ -169,8 +162,6 @@ type Options = {
 	app?: GitHubApp;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
 	attachments?: () => PlannerAttachments | undefined;
-	/** A person chose a machine for a document, or went back to automatic. */
-	chosen?: (documentId: string, userId: string) => void;
 	/** Whether someone has a document open in Chopin now, or one of its children. */
 	documentOpen?: (documentId: string) => boolean;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
@@ -209,7 +200,7 @@ type HeldResources = { held?: { builds?: number; planners?: number; memoryMib?: 
 export function noCapableMessage(needs: readonly string[], missing: readonly string[]) {
 	let named = (labels: readonly string[]) => labels.join(" and ");
 	let extra = needs.filter(need => !missing.includes(need));
-	return `No pool machine has ${named(missing)}${extra.length ? ` for ${named(extra)}` : ""}. `
+	return `No machine has ${named(missing)}${extra.length ? ` for ${named(extra)}` : ""}. `
 		+ "Remove what this document doesn't need from its needs, or ask an operator for a machine "
 		+ "that has it.";
 }
@@ -227,38 +218,6 @@ function sha256(value: string): Uint8Array {
 export function requesterOf(value: Pick<Investigation, "input" | "requester">) {
 	return value.input?.authorizer ?? value.requester;
 }
-
-/** What a person is told when the machine they chose for a document cannot take its work. */
-export function offlineMessage(label = "The machine you chose") {
-	return `${label} is offline. Start chopin connect on it, or choose another machine.`;
-}
-
-/**
- * What a person is told when the teammate's shared machine they chose for a document no longer
- * takes their builds, runs or investigations: its owner stopped sharing it or can't push to the
- * repository.
- */
-export function unavailableMessage(label: string) {
-	return `${label} no longer takes this work: its owner stopped sharing it or can't push to this `
-		+ "repository. Choose another machine.";
-}
-
-/**
- * What a person is told when the teammate's shared machine they chose is connected but takes no
- * teammate's work now: its chopin is older than guest launches, or it is draining.
- */
-export function guestsRefusedMessage(label: string, draining: boolean) {
-	return draining
-		? `${label} is finishing its work and takes nothing new now. Choose another machine.`
-		: `${label} needs a newer chopin to run teammates' work apart from its owner's. Ask its owner `
-			+ "to update it, or choose another machine.";
-}
-
-/** What a person is told while their machine choices cannot be read; their work is refused. */
-export const CHOICE_UNAVAILABLE = "Can't read your machine choice right now. Try again.";
-/** Reads of the stored machine choices one request makes before refusing, and their spacing. */
-const CHOICE_READS = 3;
-const CHOICE_RETRY_MS = 100;
 
 const OSES = new Set(["linux", "darwin", "win32"]);
 const ARCHES = new Set(["x64", "arm64"]);
@@ -397,9 +356,17 @@ const connectionSchema = z.union([
 /** A repository as GitHub names it, for the checks of whether someone can push to it. */
 type ReachRepository = { id: string; owner: string; name: string };
 
-/** The key of a held push check: who was asked, a machine or `viewer:` and a person, and what. */
+/**
+ * The key of a held access check: who was asked, a machine, `viewer:` and a person, or the App for
+ * a person (`appReader`), and what.
+ */
 function reachKey(who: string, repositoryId: string) {
 	return `${who}\n${repositoryId}`;
+}
+
+/** Who a held check of what the App reads for a person was asked as. */
+function appReader(userId: string) {
+	return `app:${userId}`;
 }
 
 /** The repository as GitHub names it when `access` lets its account push to it, else none. */
@@ -408,12 +375,6 @@ function pushing(access: Repository | undefined, repository: ReachRepository) {
 			&& (access.permissions.push || access.permissions.admin)
 		? { id: access.id, owner: access.owner, name: access.name }
 		: undefined;
-}
-
-/** The repository a checkout names as `owner/name`, with its id; none when it names no owner. */
-function named(repository: string, id: string): ReachRepository[] {
-	let [owner, name] = repository.split("/");
-	return owner && name ? [{ id, owner, name }] : [];
 }
 
 /** Whoever a GitHub repository check runs for: a browser login or a paired machine. */
@@ -432,8 +393,8 @@ export const SPIKE_DEADLINE_MS = 20 * 60_000;
 /** Screenshots an investigation may upload; distinct images, so a repeated upload is free. */
 export const MAX_INVESTIGATION_IMAGES = 3;
 /**
- * A document on Default machine has its Planner run on its creator's machine while someone uses
- * it: it is open in Chopin, its Planner waits on a question, or either was so within this long.
+ * A document has its Planner run on a machine the line places it on while someone uses it: it is
+ * open in Chopin, its Planner waits on a question, or either was so within this long.
  */
 export const PLANNER_IDLE_MS = 30 * 60_000;
 /**
@@ -447,32 +408,20 @@ export const POOL_PLANNER_YIELD_MS = 5 * 60_000;
  */
 export const POOL_RECOVERY_MS = 2 * 60_000;
 /**
- * How long a check that a shared machine's owner can push to a document's repository holds: a
- * pass for this long, a refusal for a minute, before Default machine asks GitHub again.
+ * How long a check that a machine's owner can push to a document's repository holds: a pass for
+ * this long, a refusal for a minute, before the line asks GitHub again.
  */
 export const SHARED_REACH_MS = 10 * 60_000;
 const SHARED_RETRY_MS = 60_000;
-/** How many of a machine's checkouts the Machines page checks with GitHub at once. */
-const SHARED_CHECKED_AT_ONCE = 8;
-/** How long the Machines page remembers the repositories a person can push to. */
-const SHARED_VIEWER_MS = 60_000;
 /**
  * How long Chopin relies on having vouched for whom a launch acts as before its MCP calls and
  * tokens ask again, as a sign-in's admission is relied on.
  */
 const VOUCHED_MS = 30_000;
-/** The pages of installations, and of repositories in each, a list of what someone can push to reads. */
-const LISTED_PAGES = 100;
-/** Why a machine that is no longer shared stopped a teammate's Planner, told to its connector. */
-function stoppedSharing(login: string) {
-	return (label: string) =>
-		`${login} stopped sharing ${label} with teammates, so it stopped running this document's Planner.`;
-}
 /**
  * The connector protocols this server speaks; a connector outside them must update first.
  * Protocol 2 pairs a machine once and connects checkouts with its stored token. Protocol 4 polls
- * `wait_for_work` with the Planners it runs, and is answered with the ones its owner chose it for
- * and those Default machine gives it.
+ * `wait_for_work` with the Planners it runs, and is answered with the ones the line placed on it.
  * Protocol 5 connects the machine rather than one checkout: it takes work in any repository its
  * owner can push to. An older connector still connects, for its one checkout's repository.
  * Protocol 6 keeps the claimed document ID on build renewals and reports after assignment cleanup.
@@ -726,21 +675,81 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		expiresAt: Number.MAX_SAFE_INTEGER,
 		about: { guests: true },
 	};
-	/** Every pool machine's Planners, builds and investigations in one line (`PoolQueue`). */
+	/**
+	 * Every Planner, build and investigation people ask for, in one line every machine takes from
+	 * (`PoolQueue`): per-person round-robin, each person's oldest first, whoever owns the machine.
+	 */
 	let poolQueue = new PoolQueue({
 		room: (machineId, item, admitted) => poolRoom(machineId, item, admitted),
-		live: machineId =>
-			connections.machine(machineId).some(value => isPool(value) && takesGuests(value)),
-		capabilities: machineId => connections.newest(machineId)?.about?.capabilities,
+		live: machineId => connections.machine(machineId).some(value => !value.about?.draining),
+		takes: (machineId, item) => lineTakes(machineId, item),
 	}, userId => poolCaps.get(userId) ?? connections.caps);
 	/**
-	 * Whether a pool machine has room for `item` beside what it was admitted, as its connector
-	 * reports its own pool, less what it holds that Chopin didn't place there (`held`): an
-	 * investigation runs alone; a build takes one of its build slots; and every launch takes its
-	 * agent's memory and the reserve beside it within the machine's memory limit. The connector's
-	 * own admission still decides last.
+	 * Whether a machine may take an item from the line: its connection serves the repository, has
+	 * every capability the item's document needs (a pool machine adding its default OS), and runs
+	 * Planners where the item is one; and the item is its owner's own, or the machine runs a guest
+	 * launch apart from its owner's (the guests header, P3, which no Windows connector sends, P2)
+	 * and is a pool machine or one whose owner can push to the repository, as GitHub last said (P1,
+	 * asked before admission: `knowReach`). A build or investigation goes to someone else's machine
+	 * only where the App reads the repository for its requester, as it starts from what the App read
+	 * (`sourceFor`, `appReaches`).
+	 */
+	function lineTakes(machineId: string, item: PoolItem) {
+		let connection = connections.newest(machineId);
+		if (!connection || connection.about?.draining || !serves(connection, item.repositoryId)) {
+			return false;
+		}
+		let needs = isPool(connection) ? needsOnPool(item.needs) : item.needs;
+		if (lacking(connection.about?.capabilities, needs).length) return false;
+		if (item.kind === "planner" && !runsPlanners(connection)) return false;
+		if (connection.owner === item.userId) return true;
+		if (
+			item.kind === "run" && !reach.get(reachKey(appReader(item.userId), item.repositoryId))?.ok
+		) {
+			return false;
+		}
+		return takesGuests(connection)
+			&& (isPool(connection) || !!reach.get(reachKey(machineId, item.repositoryId))?.ok);
+	}
+	/**
+	 * Ask GitHub, with a machine's own token, whether its owner can push to the repositories of the
+	 * items waiting in the line or admitted to it that are someone else's (P1), once each while the
+	 * answer is held, so the line can tell what the machine may take and keep; and with the App,
+	 * whether it reads each repository
+	 * for the person a build or investigation waits for (`appReaches`). A pool machine need not ask
+	 * the first, and one whose connector runs no guest launch neither.
+	 */
+	async function knowReach(connection: Connection) {
+		if (!takesGuests(connection)) return;
+		let asked = new Set<string>();
+		// What it runs already too: someone's work stays only while it may still take it.
+		for (let item of [...poolQueue.admittedTo(connection.machineId), ...poolQueue.waiting()]) {
+			if (item.userId === connection.owner) continue;
+			let key = `${item.kind === "run" ? item.userId : ""}\n${item.repositoryId}`;
+			if (asked.has(key)) continue;
+			asked.add(key);
+			let channel = await auth.storage.channels.get(item.documentId);
+			if (!channel) continue;
+			let repository = {
+				id: channel.repositoryId,
+				owner: channel.repositoryOwner,
+				name: channel.repositoryName,
+			};
+			if (item.kind === "run") await appReaches(item.userId, repository);
+			if (!isPool(connection)) await ownerReaches(connection.machineId, repository);
+		}
+	}
+	/**
+	 * Whether a machine has room for `item` beside what it was admitted, within the limits its owner
+	 * (or the operator) set and its connector reports, less what it holds that Chopin didn't place
+	 * there (`held`) and what Chopin started there by itself: an investigation runs alone; a build
+	 * takes one of its build slots; and every launch takes its agent's memory and the reserve beside
+	 * it within the machine's memory limit. The connector's own admission still decides last.
 	 */
 	function poolRoom(machineId: string, item: PoolItem, placed: readonly PoolItem[]) {
+		// Until a starting process has put back the builds an earlier one left in the line, no build
+		// or investigation starts, so none asked for since goes ahead of them.
+		if (item.kind === "run" && connections.restoring) return false;
 		// A copy the pool took from this machine but couldn't end yet still holds its room there.
 		let admitted = [
 			...placed,
@@ -750,14 +759,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let applied = connections.newest(machineId)?.about?.resources?.applied;
 		let held = (applied as HeldResources | undefined)?.held;
 		let runs = admitted.filter(value => value.kind === "run");
+		// What holds its build slots, builds Chopin started there by itself included.
+		let slots = Math.max(
+			runs.filter(value => !value.alone).length,
+			connections.machineHeld(machineId),
+		);
+		let alone = runs.some(value => value.alone) || !!machineAlone.get(machineId);
 		if (item.kind === "run") {
-			if (item.alone ? runs.length > 0 : runs.some(value => value.alone)) return false;
-			if (!item.alone && runs.length + (held?.builds ?? 0) >= connections.capacity(machineId)) {
+			if (item.alone ? slots > 0 || alone : alone) return false;
+			if (!item.alone && slots + (held?.builds ?? 0) >= connections.capacity(machineId)) {
 				return false;
 			}
 		}
-		// A connector from before resources sizes nothing: one Planner and its build slots.
-		if (!applied) return item.kind === "run" || !admitted.some(value => value.kind === "planner");
+		// A connector from before resources sizes nothing: on a pool machine, one Planner and its build
+		// slots; on someone's own machine, its build slots and every Planner, as before the line.
+		if (!applied) {
+			return item.kind === "run" || !isPool(connections.newest(machineId) ?? poolPlace)
+				|| !admitted.some(value => value.kind === "planner");
+		}
 		let memory = (value: PoolItem) =>
 			(value.kind === "planner" ? applied.sizes?.planner : applied.sizes?.build)?.memoryMib
 				?? applied.agentMemoryMib;
@@ -765,7 +784,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return used + (held?.memoryMib ?? 0) + memory(item) + AGENT_MEMORY_RESERVE_MIB
 			<= applied.memoryMib;
 	}
-	/** A build of a document as the pool's line holds it. */
+	/**
+	 * The machines running work that runs alone that the line didn't place there (a prototype Chopin
+	 * started by itself), as their poll last found: nothing else is admitted beside it.
+	 */
+	let machineAlone = new Map<string, boolean>();
+	/** A build of a document as the line holds it. */
 	async function buildItem(build: BuildRequest, documentId: string): Promise<PoolItem> {
 		let channel = await auth.storage.channels.get(documentId);
 		return {
@@ -775,67 +799,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId,
 			repositoryId: build.repositoryId,
 			at: Date.parse(build.createdAt),
-			needs: needsOnPool(channel?.needs),
+			needs: channel?.needs ?? [],
 		};
 	}
 	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
-	/**
-	 * The stored machine choices, read before any work is routed. A read that fails is retried a
-	 * few times, then refuses the work with `machine-choice-unavailable`; it is never taken to mean
-	 * nobody chose a machine. The next request, connection or sweep reads again.
-	 */
-	let reading: Promise<void> | undefined;
-	function readChoices(): Promise<void> {
-		if (connections.choicesRead) return Promise.resolve();
-		reading ??= (async () => {
-			for (let attempt = 1;; attempt++) {
-				try {
-					connections.restore(
-						await auth.storage.machines.choices(),
-						await auth.storage.machines.favorites(),
-					);
-					return;
-				} catch (error) {
-					if (attempt >= CHOICE_READS) {
-						console.error("chopin: could not read machine choices -", error);
-						fail("machine-choice-unavailable", CHOICE_UNAVAILABLE);
-					}
-					await Bun.sleep(CHOICE_RETRY_MS * attempt);
-				}
-			}
-		})().finally(() => {
-			reading = undefined;
-		});
-		return reading;
-	}
-	connections.unread();
-	void readChoices().catch(() => {});
-	/**
-	 * Changes to a machine's favorites run one at a time per machine: setting or clearing one,
-	 * stopping sharing the machine and revoking it. Each is stored and then published to
-	 * `connections` without another in between, so the favorite a request stored cannot be
-	 * published after the unshare or revoke that cleared it, and memory never outlives storage.
-	 */
-	let favoriteChanges = new Map<string, Promise<void>>();
-	function changingFavorites<T>(machineId: string, change: () => Promise<T>): Promise<T> {
-		let result = (favoriteChanges.get(machineId) ?? Promise.resolve()).then(change);
-		let settled = result.then(() => {}, () => {});
-		favoriteChanges.set(machineId, settled);
-		void settled.then(() => {
-			if (favoriteChanges.get(machineId) === settled) favoriteChanges.delete(machineId);
-		});
-		return result;
-	}
-	/** Revoke a machine, and forget everyone's favorite of it with the revocation. */
+	/** Revoke one of a person's machines. */
 	function revokeMachine(machineId: string, userId: string) {
-		return changingFavorites(machineId, async () => {
-			let revoked = await auth.machines.revoke(machineId, userId).catch((error: unknown) => {
-				if (error instanceof MachineCutoffError) return error;
-				throw error;
-			});
-			if (revoked) connections.unfavor(machineId);
-			return revoked;
+		return auth.machines.revoke(machineId, userId).catch((error: unknown) => {
+			if (error instanceof MachineCutoffError) return error;
+			throw error;
 		});
 	}
 	function cutoffIncomplete(error: MachineCutoffError, again: string) {
@@ -920,8 +893,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return repository;
 	}
 	/**
-	 * Whether a machine its owner shares may take a document's work: its owner can push to the
-	 * repository, as Default machine requires.
+	 * Whether a machine's owner can push to a document's repository, as GitHub last said with the
+	 * machine's own token: someone else's launch goes only to such a machine, which keeps a
+	 * repository's code and tokens off the hosts of people who can't already reach it (P1).
 	 */
 	async function sharedReaches(machineId: string, documentId: string) {
 		let channel = await auth.storage.channels.get(documentId);
@@ -932,21 +906,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 	}
 	/**
-	 * Whether a connection may take `person`'s work on a document now: one of their own machines,
-	 * or the teammate's shared machine they chose, or made their favorite where they chose none,
-	 * while its owner still shares it and can push, its connector takes guest launches, and it has
-	 * every capability the document needs.
+	 * Whether a connection may take `person`'s work on a document now: it takes new work (it isn't
+	 * draining) and has every capability the document needs; and it is one of their own machines, a
+	 * pool machine, or someone else's whose owner can push to the repository (P1), whose connector
+	 * runs a guest launch apart from its owner's (the guests header, P3, which no Windows connector
+	 * sends, P2).
 	 */
 	async function mayTake(connection: Connection, person: string, documentId: string) {
+		if (connection.about?.draining || !await covers(connection, documentId)) return false;
 		if (connection.owner === person) return true;
-		// A pool machine takes the work the pool admitted to it, while it takes guest launches and
-		// has what the work needs.
-		if (isPool(connection)) return takesGuests(connection) && await covers(connection, documentId);
-		return !!connection.shared && takesGuests(connection)
-			&& (connections.chosen(documentId, person) ?? connections.favorite(person))
-				=== connection.machineId
-			&& await covers(connection, documentId)
-			&& await sharedReaches(connection.machineId, documentId);
+		return takesGuests(connection)
+			&& (isPool(connection) || await sharedReaches(connection.machineId, documentId));
 	}
 	/** Whether a connection's machine has every capability a document needs. */
 	async function covers(connection: Connection, documentId: string) {
@@ -959,104 +929,52 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return poolNeeds(needs, options.poolDefaultNeeds);
 	}
 	/**
-	 * Whether the work `owner` asks for on a document goes to the pool: they chose the pool for it,
-	 * or made the pool their favorite and chose no machine, or they chose none and have no machine
-	 * connected that takes it, of their own or the teammate's they favor (D2).
-	 */
-	function toPool(owner: string, repositoryId: string, documentId: string) {
-		let chosen = connections.chosen(documentId, owner);
-		if (chosen) return chosen === POOL_CHOICE;
-		if (connections.favorite(owner) === POOL_CHOICE) return true;
-		return !connections.candidates(repositoryId, owner, documentId).length
-			&& !connections.favoriteShared(repositoryId, owner, documentId).length;
-	}
-	/**
-	 * The pool for a document's launch, when a pool machine that is paired has every capability it
-	 * needs, connected or not, so it waits there for one; else refused up front with
-	 * `no-capable-machine`, naming what no pool machine has. None where there is no pool at all and
-	 * the person didn't ask for it (`quiet`): they have no machine anywhere.
-	 */
-	async function poolFor(documentId: string, quiet: boolean): Promise<Connection[]> {
-		let machines = await auth.storage.machines.pool();
-		if (!machines.length && quiet) return [];
-		let channel = await auth.storage.channels.get(documentId);
-		if (!channel) fail("not-found");
-		let needs = needsOnPool(channel.needs);
-		if (machines.some(machine => !lacking(machine.capabilities, needs).length)) return [poolPlace];
-		let missing = needs.filter(need =>
-			!machines.some(machine => machine.capabilities?.includes(need))
-		);
-		fail("no-capable-machine", noCapableMessage(needs, missing.length ? missing : needs));
-	}
-	/**
-	 * The live connections that may take the work `owner` asks for on a document: their own, and the
-	 * teammate's shared machine they chose or favor. Work Chopin starts by itself never reaches a
-	 * teammate's machine.
+	 * Where `owner`'s build or investigation of a document waits: the line every machine takes from
+	 * (`poolPlace`), while some machine could ever take it. That is a machine of theirs, or with the
+	 * App, a paired pool machine or a connected one of someone else's whose owner can push to the
+	 * repository, any of them with every capability the document needs; connected or not, so it
+	 * waits there for one. Refused up front otherwise: `no-capable-machine`, naming what none has,
+	 * when only the document's needs stand in the way, else `no-workspace`.
 	 */
 	async function takers(owner: string, repositoryId: string, documentId: string) {
-		if (toPool(owner, repositoryId, documentId)) {
-			let chosen = connections.chosen(documentId, owner) ?? connections.favorite(owner);
-			let pool = await poolFor(documentId, chosen !== POOL_CHOICE);
-			if (pool.length) return pool;
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel) fail("not-found");
+		// Someone else's machine runs a build or investigation only from what the App read for them.
+		let guests = !!options.app;
+		let pool = (guests ? await auth.storage.machines.pool() : []).map(machine => ({
+			capabilities: machine.capabilities,
+			needs: needsOnPool(channel.needs),
+		}));
+		let own = (await auth.machines.list(owner)).map(machine => ({
+			capabilities: connections.newest(machine.id)?.about?.capabilities ?? machine.capabilities,
+			needs: channel.needs ?? [],
+		}));
+		let others: Array<{ capabilities: string[] | undefined; needs: readonly string[] }> = [];
+		for (let connection of connections.list(repositoryId)) {
+			if (isPool(connection)) continue;
+			// Their own connected machines count whether or not storage keeps machines.
+			if (connection.owner === owner) {
+				own.push({ capabilities: connection.about?.capabilities, needs: channel.needs ?? [] });
+				continue;
+			}
+			if (
+				!guests || !takesGuests(connection)
+				|| !await sharedReaches(connection.machineId, documentId)
+			) continue;
+			others.push({ capabilities: connection.about?.capabilities, needs: channel.needs ?? [] });
 		}
-		let found: Connection[] = [];
-		for (let connection of connections.requested(repositoryId, owner, documentId)) {
-			if (await mayTake(connection, owner, documentId)) found.push(connection);
-		}
-		return found;
+		let able = [...pool, ...own, ...others];
+		if (!able.length) return [];
+		if (able.some(value => !lacking(value.capabilities, value.needs).length)) return [poolPlace];
+		let needs = needsOnPool(channel.needs);
+		let missing = needs.filter(need => !able.some(value => value.capabilities?.includes(need)));
+		fail("no-capable-machine", noCapableMessage(needs, missing.length ? missing : needs));
 	}
-	/** Work only ever runs on a live connection of the machine the clicker chose, or their own. */
-	async function busy(connection: Connection) {
-		return (await service.store.active()).some(item =>
-			item.connectionId === connection.id && ["running", "publishing"].includes(item.state)
-		) || !!await options.implementations?.()?.busy(connection);
-	}
-	/**
-	 * The clicker's idle connection, preferring the one last used for this document. When every
-	 * connection is busy the work queues behind the first.
-	 */
+	/** Where `owner`'s work on a document waits, or `no-workspace` when nothing could take it. */
 	async function choose(owner: string, repositoryId: string, documentId: string) {
-		await readChoices();
-		let live = await takers(owner, repositoryId, documentId);
-		if (!live.length) await refuseOffline(owner, documentId);
-		for (let connection of live) if (!await busy(connection)) return connection;
-		return live[0];
-	}
-	/**
-	 * Nothing can take the work: `machine-offline`, naming the machine, when the person chose one,
-	 * `machine-unavailable` when it is a teammate's that is online but no longer takes their work,
-	 * or one, theirs or chosen, that drains, else `no-workspace`; `machine-choice-unavailable` while
-	 * their choice cannot be read. A chosen machine is never silently replaced by another.
-	 */
-	async function refuseOffline(owner: string, documentId: string): Promise<never> {
-		await readChoices();
-		let chosen = connections.chosen(documentId, owner);
-		if (!chosen) {
-			// Their own machines are all draining: say which, rather than that they have none.
-			let channel = await auth.storage.channels.get(documentId);
-			let draining = channel
-				&& connections.list(channel.repositoryId, owner).find(value => value.about?.draining);
-			if (draining) {
-				let label = (await auth.storage.machines.get(draining.machineId))?.label ?? draining.label;
-				fail("machine-unavailable", guestsRefusedMessage(label, true));
-			}
-			fail("no-workspace");
-		}
-		let machine = await auth.storage.machines.get(chosen);
-		let live = machine ? connections.machine(machine.id) : [];
-		if (machine && live.length && live.every(value => value.about?.draining)) {
-			fail("machine-unavailable", guestsRefusedMessage(machine.label, true));
-		}
-		if (machine && machineUser(machine) !== owner && live.length) {
-			if (machine.shared && !live.some(takesGuests)) {
-				fail(
-					"machine-unavailable",
-					guestsRefusedMessage(machine.label, live.some(value => value.about?.draining)),
-				);
-			}
-			fail("machine-unavailable", unavailableMessage(machine.label));
-		}
-		fail("machine-offline", offlineMessage(machine?.label));
+		let [place] = await takers(owner, repositoryId, documentId);
+		if (!place) fail("no-workspace");
+		return place;
 	}
 	/**
 	 * The documents whose Planner each paired machine was told to run, by machine id, each with its
@@ -1119,14 +1037,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Documents someone uses, by id, with when they last were seen in use: open in Chopin, their
-	 * Planner asked for, or their Planner waiting on a question. On Default machine
-	 * their creator's machine runs their Planner until one goes PLANNER_IDLE_MS unused. Forgotten
-	 * with a restart.
+	 * Planner asked for, or their Planner waiting on a question. A machine the line placed it on
+	 * runs their Planner until one goes PLANNER_IDLE_MS unused. Forgotten with a restart.
 	 */
 	let inUse = new Map<string, number>();
 	/**
-	 * The machine Default machine gave each document's Planner to, kept while that machine can run
-	 * it, so a working Planner never moves just because another machine came online.
+	 * The machine the line gave each document's Planner to, kept while that machine can run it, so a
+	 * working Planner never moves just because another machine came online.
 	 */
 	let defaults = new Map<string, string>();
 	/**
@@ -1178,54 +1095,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether someone can push to a repository, by who was asked and the repository id, as GitHub
-	 * last said: each shared machine's owner, with the machine's own token (a machine shared with
-	 * teammates runs only the Planners of documents its owner could work on themselves), and a
-	 * person the Machines page asks about with their own login, with the repository's name.
+	 * last said: each machine's owner, with the machine's own token (someone else's work runs on a
+	 * machine only for a repository its owner could work on themselves, P1); and, as `appReader`,
+	 * whether the App reads a repository for a person.
 	 */
 	let reach = new Map<string, { ok: boolean; until: number; repository?: ReachRepository }>();
 	let reaching = new Map<string, Promise<ReachRepository | undefined>>();
 	/**
-	 * Machines whose owner stopped sharing them while teammates' Planners on them were mid-work, by
-	 * machine id: who stopped, and those documents. Each keeps its Planner there until its work
-	 * finishes (a reply, an open question, a live run), then stops; no new teammate document
-	 * comes to the machine meanwhile. Forgotten with a restart, which ends every Planner anyway.
+	 * Whether a machine can run a document's Planner for `user` now: connected for its repository,
+	 * able to run Planners, with every capability the document needs, and taking new work (or
+	 * draining while it keeps a busy one there). Someone else's machine runs it only as a guest
+	 * launch: a pool machine, or one whose owner can push to the repository as GitHub last said
+	 * (P1), whose connector runs guest launches apart (P2, P3).
 	 */
-	let finishing = new Map<string, { login: string; documents: Set<string> }>();
-	/** The creator's own machine that can run the document's Planner now: the one builds would use. */
-	function ownPlannerMachine(channel: ChannelRecord) {
-		return connections.candidates(channel.repositoryId, channel.createdBy, channel.id, null)
-			.find(runsPlanners)?.machineId;
-	}
-	/** A teammate's shared machine that can run the document's Planner now, and whose owner can push. */
-	function sharedPlannerMachine(channel: ChannelRecord) {
-		return connections.shared(channel.repositoryId, channel.createdBy).find(value =>
-			runsPlanners(value) && reach.get(reachKey(value.machineId, channel.repositoryId))?.ok
-		)?.machineId;
-	}
-	/** The teammate's shared machine the creator favors, when it can run the document's Planner now and its owner can push. */
-	function favoritePlannerMachine(channel: ChannelRecord) {
-		let favorite = connections.favorite(channel.createdBy);
-		return connections.shared(channel.repositoryId, channel.createdBy).find(value =>
-			value.machineId === favorite && runsPlanners(value)
-			&& reach.get(reachKey(value.machineId, channel.repositoryId))?.ok
-		)?.machineId;
-	}
-	/**
-	 * Whether a machine can run a document's Planner for `user` (its creator unless said): their
-	 * own, one shared with them whose connector takes guest launches, or one that stopped being
-	 * shared while finishing this document's work.
-	 */
-	function readyFor(machineId: string, channel: ChannelRecord, user = channel.createdBy) {
-		let finishes = !!finishing.get(machineId)?.documents.has(channel.id);
+	function readyFor(machineId: string, channel: ChannelRecord, user: string) {
 		return connections.machine(machineId).some(value =>
 			serves(value, channel.repositoryId) && runsPlanners(value)
-			// A machine that drains takes no Planner, and keeps one only while it is busy there.
 			&& (!value.about?.draining || drainingKeeps(machineId, channel.id))
-			&& (value.owner === user || finishes
-				|| isPool(value) && poolQueue.machineOf(plannerItem(channel.id)) === machineId
-					&& poolRunsPlanner(machineId, channel)
-				|| !!value.shared && !!value.about?.guests
-					&& !!reach.get(reachKey(machineId, channel.repositoryId))?.ok)
+			&& !lacking(
+				value.about?.capabilities,
+				isPool(value) ? needsOnPool(channel.needs) : channel.needs ?? [],
+			).length
+			&& (value.owner === user
+				|| !!value.about?.guests
+					&& (isPool(value) || !!reach.get(reachKey(machineId, channel.repositoryId))?.ok))
 		);
 	}
 	/**
@@ -1237,107 +1130,56 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return attached?.holding(documentId)?.machineId === machineId && !!attached.busy(documentId);
 	}
 	/**
-	 * Stop the teammates' Planners a machine that is no longer shared kept while they were mid-work,
-	 * once each has finished or no longer runs there.
+	 * Whom a document's Planner is placed for: whoever's open or turn first asked for it while it had
+	 * no host (`plannerUsed`), by document. Kept while it stays where it was placed; forgotten once
+	 * nobody uses the document.
 	 */
-	async function finishShared() {
-		for (let [machineId, { login, documents }] of finishing) {
-			for (let documentId of documents) {
-				let runsThere = defaults.get(documentId) === machineId;
-				if (runsThere && options.attachments?.()?.busy(documentId)) continue;
-				documents.delete(documentId);
-				let channel = runsThere ? await auth.storage.channels.get(documentId) : undefined;
-				if (channel) await redefault(channel, stoppedSharing(login));
-			}
-			if (!documents.size) finishing.delete(machineId);
-		}
-	}
+	let askedBy = new Map<string, string>();
 	/**
-	 * The machine Default machine runs a document's Planner on, while someone uses it and its
-	 * creator chose no machine for it: the machine it already runs on while that one can, else the
-	 * machine the creator's builds would go to (their favorite, then the one last used for the
-	 * document, then any of theirs), counting only machines that can run Planners; a teammate's
-	 * shared machine the creator favors comes before all of them while it can run it. A creator
-	 * with none gets a teammate's machine shared with teammates, its owner's favorite first. Once
-	 * the creator has a machine of their own, a Planner on a teammate's machine other than their
-	 * favorite moves to it unless it is attached there. None while a member's stored choice places
-	 * it on a machine that can run it now (see placesElsewhere()).
+	 * The machine a document's Planner runs on while someone uses it: the one whose connection
+	 * dropped with its work kept, however long that machine is away, as another machine taking the
+	 * document over would end that work; else the one the line admitted it to, while that machine can
+	 * run it for whom it was placed. Otherwise it waits in the line and none runs it yet. None for a
+	 * document nobody uses, or archived, or a child's.
 	 */
 	function defaultMachine(channel: ChannelRecord): string | undefined {
-		if (
-			!inUse.has(channel.id) || channel.archivedAt || channel.parentChannelId
-			|| !connections.choicesRead || connections.chosen(channel.id, channel.createdBy)
-			|| placesElsewhere(channel)
-		) {
+		if (!inUse.has(channel.id) || channel.archivedAt || channel.parentChannelId) {
 			defaults.delete(channel.id);
 			return undefined;
 		}
-		// A Planner whose connection dropped with its work kept stays on its machine, however long
-		// that machine is away: another machine taking the document over would end that work.
-		let disconnected = options.attachments?.()?.holding(channel.id);
-		if (disconnected?.disconnected && disconnected.machineId) {
-			defaults.set(channel.id, disconnected.machineId);
-			return disconnected.machineId;
+		let held = options.attachments?.()?.holding(channel.id);
+		if (held?.disconnected && held.machineId) {
+			defaults.set(channel.id, held.machineId);
+			return held.machineId;
 		}
-		let own = ownPlannerMachine(channel);
-		let kept = defaults.get(channel.id);
-		// A member's choice of the pool places it there, as a choice of a machine would; one attached
-		// where it runs now stays until it ends.
-		let chooser = poolChooser(channel);
-		if (chooser !== undefined) {
-			let holder = options.attachments?.()?.holding(channel.id);
-			if (kept && holder?.attached && holder.machineId === kept && readyFor(kept, channel)) {
-				return kept;
-			}
-			let pooled = poolPlannerMachine(channel, chooser);
-			if (pooled) defaults.set(channel.id, pooled);
-			else defaults.delete(channel.id);
-			return pooled;
-		}
-		if (kept && readyFor(kept, channel)) {
-			let teammates = connections.machine(kept)[0]?.owner !== channel.createdBy;
-			if (!teammates || !own || options.attachments?.()?.holding(channel.id)) return kept;
-		}
-		// A creator who favors the pool, or has no machine that can run it, has it on the pool.
-		let favorsPool = connections.favorite(channel.createdBy) === POOL_CHOICE;
-		let next = favorsPool
-			? poolPlannerMachine(channel, channel.createdBy)
-			: favoritePlannerMachine(channel) ?? own ?? sharedPlannerMachine(channel)
-				?? poolPlannerMachine(channel, channel.createdBy);
+		let next = poolPlannerMachine(channel);
 		if (next) defaults.set(channel.id, next);
 		else defaults.delete(channel.id);
 		return next;
 	}
-	/**
-	 * Whether a document's Planner runs on the pool for `userId`: they chose the pool for it, and
-	 * their choice places it; or it is in use on Default machine and its creator favors the pool, or
-	 * has no machine, of their own or a teammate's, that can run it.
-	 */
-	function wantsPoolPlanner(channel: ChannelRecord, userId: string) {
-		if (channel.archivedAt || channel.parentChannelId) return false;
-		let chosen = connections.chosen(channel.id, userId);
-		if (chosen) return chosen === POOL_CHOICE && placesPlanner(channel, userId);
-		if (userId !== channel.createdBy || !inUse.has(channel.id) || placesElsewhere(channel)) {
-			return false;
-		}
-		return connections.favorite(userId) === POOL_CHOICE
-			|| !favoritePlannerMachine(channel) && !ownPlannerMachine(channel)
-				&& !sharedPlannerMachine(channel);
+	/** Whether a machine's connection dropped with a document's Planner work kept for it there. */
+	function keptOn(machineId: string, documentId: string) {
+		let held = options.attachments?.()?.holding(documentId);
+		return !!held?.disconnected && held.machineId === machineId;
 	}
-	/** Why an investigation ended when the pool machine running it was lost. */
+	/** Whether a document's Planner is wanted on some machine: someone uses it, and it's a top one. */
+	function wantsPoolPlanner(channel: ChannelRecord) {
+		return !channel.archivedAt && !channel.parentChannelId && inUse.has(channel.id);
+	}
+	/** Why an investigation ended when the machine running it was lost. */
 	const POOL_INVESTIGATION_LOST =
-		"The pool machine running this stopped. Propose a new attempt to retry.";
-	/** Why a Planner stopped on a pool machine that was lost. */
-	const poolLostReason =
-		"The pool machine running this document's Planner stopped; another takes it.";
+		"The machine running this stopped. Propose a new attempt to retry.";
+	/** Why a Planner stopped on a machine that was lost. */
+	const poolLostReason = "The machine running this document's Planner stopped; another takes it.";
 	/**
-	 * Since when each Planner the pool placed has been idle (no turn running, no question it waits
-	 * on), by pool item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
+	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
+	 * on), by line item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
 	 */
 	let poolIdle = new Map<string, number>();
 	/**
 	 * Whether any pool machine is paired, connected or not, as storage last said (at start, at each
-	 * sweep, and as one connects): a Planner waits in the pool's line only where there is a pool.
+	 * sweep, and as one connects): a Planner waits in the line while some machine could take it, a
+	 * connected one or the pool.
 	 */
 	let poolPaired = false;
 	let readPoolPaired = () =>
@@ -1349,24 +1191,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 	void readPoolPaired();
 	/**
-	 * The pool machine running a document's Planner for `userId`, its requester: the one the pool
-	 * admitted it to, while it can run it there. Otherwise it waits in the pool's line, asked for
-	 * now, where there are pool machines, for the next pool machine with room, and none runs it yet.
+	 * The machine running a document's Planner: the one the line admitted it to, while it can run it
+	 * there for whom it was placed. Otherwise it waits in the line, asked for now, for whoever asked
+	 * for it first, and none runs it yet.
 	 */
-	function poolPlannerMachine(channel: ChannelRecord, userId: string): string | undefined {
+	function poolPlannerMachine(channel: ChannelRecord): string | undefined {
 		let id = plannerItem(channel.id);
 		let machineId = poolQueue.machineOf(id);
-		if (machineId && poolRunsPlanner(machineId, channel)) return machineId;
 		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
+		if (machineId && admitted && readyFor(machineId, channel, admitted.userId)) return machineId;
 		if (machineId && admitted) movePoolPlanner(admitted, machineId);
 		// Nor while the copy a machine it left holds isn't ended, or while a machine that held it
 		// before a start may still come back (`recoverPool`, which nothing is admitted before).
 		if (poolCopies.has(id) || poolUnclaimed.has(id)) return undefined;
 		if (!poolRecovery) void recoverPool().catch(() => {});
-		// It waits even while no pool machine is connected, so the pool's demand shows it.
-		if (!poolPaired && !connections.pooled().length) return undefined;
-		// It waits for whoever places it now, at the place it had.
-		let placer = poolPlacer(channel, userId);
+		// It waits while some machine could take it, even while none is connected, so the pool's
+		// demand shows it.
+		if (!poolPaired && !connections.any()) return undefined;
+		let placer = askedBy.get(channel.id) ?? channel.createdBy;
 		let waiting = poolQueue.waiting().find(value => value.id === id);
 		if (waiting && waiting.userId !== placer) poolQueue.cancel(id);
 		poolQueue.enqueue({
@@ -1376,15 +1218,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId: channel.id,
 			repositoryId: channel.repositoryId,
 			at: waiting?.at ?? auth.clock().getTime(),
-			needs: needsOnPool(channel.needs),
+			needs: channel.needs ?? [],
 		});
 		connections.wakePool();
 		return undefined;
 	}
 	/**
-	 * A Planner the pool admitted to a machine that can no longer run it (it drains and the Planner
-	 * is idle, it lacks what the document now needs, or takes no guest launches) leaves it: its
-	 * copy there ends (`settlePool`) before it waits in line again, for another machine.
+	 * A Planner the line admitted to a machine that can no longer run it (it drains and the Planner
+	 * is idle, it lacks what the document now needs, or no longer takes it for whom it was placed)
+	 * leaves it: its copy there ends (`settlePool`) before it waits in line again, for another.
 	 */
 	function movePoolPlanner(item: PoolItem, machineId: string) {
 		poolQueue.release(item.id);
@@ -1392,36 +1234,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
 		poolCopies.set(item.id, { machineId, item, after: "move" });
 		connections.wakePool();
-	}
-	/**
-	 * Whom a document's Planner on the pool runs for: the member whose choice of the pool places it
-	 * (`placesPlanner`; its creator, else the first by user id), else `userId`, who has it there by
-	 * Default machine.
-	 */
-	function poolPlacer(channel: ChannelRecord, userId: string) {
-		return poolChooser(channel) ?? userId;
-	}
-	/** The member whose choice of the pool places a document's Planner, if one does. */
-	function poolChooser(channel: ChannelRecord) {
-		return connections.choosing(POOL_CHOICE)
-			.filter(value => value.documentId === channel.id && placesPlanner(channel, value.owner))
-			.map(value => value.owner)
-			.sort((a, b) =>
-				Number(b === channel.createdBy) - Number(a === channel.createdBy)
-				|| (a < b ? -1 : a > b ? 1 : 0)
-			)[0];
-	}
-	/**
-	 * Whether a pool machine can run a document's Planner the pool admitted to it: connected, able
-	 * to run Planners, taking guest launches (or draining, while it keeps a busy one), and with every
-	 * capability the document needs.
-	 */
-	function poolRunsPlanner(machineId: string, channel: ChannelRecord) {
-		return connections.machine(machineId).some(value =>
-			isPool(value) && runsPlanners(value) && !!value.about?.guests
-			&& (!value.about.draining || drainingKeeps(machineId, channel.id))
-			&& !lacking(value.about.capabilities, needsOnPool(channel.needs)).length
-		);
 	}
 	/**
 	 * What GitHub last said of `key`'s push check (the repository as it names it, when they can),
@@ -1449,8 +1261,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return asked;
 	}
 	/**
-	 * Whether a shared machine's owner can push to a repository, as GitHub last said with the
-	 * machine's own token.
+	 * Whether the App reads a repository for a person, as GitHub last said: a build or investigation
+	 * of theirs runs on someone else's machine only then. None without the App.
+	 */
+	async function appReaches(userId: string, repository: ReachRepository): Promise<boolean> {
+		let app = options.app;
+		if (!app) return false;
+		return !!await reached(reachKey(appReader(userId), repository.id), async () => {
+			let person = await auth.storage.users.get(userId);
+			if (!person) return undefined;
+			try {
+				let found = await launchRepository(app, repository.owner, repository.name, {
+					login: person.login,
+					nodeId: person.id,
+				});
+				return found?.id === repository.id && found.permissions.pull
+					? { id: found.id, owner: found.owner, name: found.name }
+					: undefined;
+			} catch (error) {
+				console.error("chopin: could not check what the App reads for a person -", error);
+				return undefined;
+			}
+		});
+	}
+	/**
+	 * Whether a machine's owner can push to a repository, as GitHub last said with the machine's own
+	 * token.
 	 */
 	async function ownerReaches(
 		machineId: string,
@@ -1467,215 +1303,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			} catch (error) {
 				if (!(error instanceof ExperimentError || error instanceof MachineError)) {
-					console.error("chopin: could not check a shared machine's repository access -", error);
+					console.error("chopin: could not check a machine owner's repository access -", error);
 				}
 				return undefined;
 			}
 		});
 	}
 	/**
-	 * Ask GitHub, with each shared machine's own token, whether its owner can push to a document's
-	 * repository, for a document whose creator has no machine of their own that can run its
-	 * Planner, and for a machine someone chose for it or its creator favors. Whether any answer
-	 * changed.
-	 */
-	async function reachShared(channel: ChannelRecord): Promise<boolean> {
-		if (!options.planners || !auth.machines.durable || channel.parentChannelId) return false;
-		let chosen = new Set(connections.chosenFor(channel.id));
-		let favorite = connections.favorite(channel.createdBy);
-		let own = !!ownPlannerMachine(channel);
-		let changed = false;
-		let asked = new Set<string>();
-		for (let connection of connections.shared(channel.repositoryId, channel.createdBy)) {
-			if (!runsPlanners(connection) || asked.has(connection.machineId)) continue;
-			if (own && !chosen.has(connection.machineId) && connection.machineId !== favorite) continue;
-			asked.add(connection.machineId);
-			let known = reach.get(reachKey(connection.machineId, channel.repositoryId));
-			let ok = await ownerReaches(connection.machineId, {
-				id: channel.repositoryId,
-				owner: channel.repositoryOwner,
-				name: channel.repositoryName,
-			});
-			if (ok !== known?.ok) changed = true;
-		}
-		return changed;
-	}
-	/**
-	 * The machines their owners share with teammates that are not `viewer`'s: those a person may
-	 * see and choose, for their builds and runs wherever Chopin has machines, and for their Planner
-	 * where it runs Planners on them. Checking a repository takes the machine's own token, which a
-	 * machine borrows from its owner's live login under AUTH_MODE=local, so one that needs its
-	 * GitHub authorization renewed is none of them.
-	 */
-	async function sharedByOthers(viewer: string) {
-		return (await auth.machines.shared()).filter(machine =>
-			machineUser(machine) !== viewer && !machine.reauthorizeAt
-		);
-	}
-	/**
-	 * Which of `machines` serve work, and where: one that is connected serves the repositories its
-	 * connections say (every repository, from connector protocol 5 on, whatever checkouts it has or
-	 * none), one that is not may serve any, and its owner must be able to push to the repository,
-	 * as Default machine requires. A repository `candidates` names for a machine is checked with
-	 * GitHub, SHARED_CHECKED_AT_ONCE at a time: `viewer`, when given, must be able to push there
-	 * too and gives the repository's name. A machine that serves every repository also serves those
-	 * `together` names, which both can push to already.
-	 */
-	async function sharedServing(
-		machines: StoredMachine[],
-		candidates: (machine: StoredMachine) => Promise<ReachRepository[]>,
-		viewer?: (repository: ReachRepository) => Promise<ReachRepository | undefined>,
-		together?: (machine: StoredMachine) => Promise<ReachRepository[]>,
-	) {
-		let found: Array<{ machine: StoredMachine; repositories: string[] }> = [];
-		for (let machine of machines) {
-			let live = connections.machine(machine.id);
-			let names: string[] = [];
-			let looked = await candidates(machine);
-			for (let first = 0; first < looked.length; first += SHARED_CHECKED_AT_ONCE) {
-				let checked = await Promise.all(
-					looked.slice(first, first + SHARED_CHECKED_AT_ONCE).map(async candidate => {
-						let repository = viewer ? await viewer(candidate) : candidate;
-						if (!repository || live.length && !live.some(value => serves(value, repository.id))) {
-							return undefined;
-						}
-						return await ownerReaches(machine.id, repository)
-							? `${repository.owner}/${repository.name}`
-							: undefined;
-					}),
-				);
-				names.push(...checked.filter(name => name !== undefined));
-			}
-			if (together && (!live.length || live.some(value => value.anyRepository))) {
-				names = [
-					...new Set([
-						...names,
-						...(await together(machine)).map(value => `${value.owner}/${value.name}`),
-					]),
-				];
-			}
-			if (names.length) found.push({ machine, repositories: names });
-		}
-		return found;
-	}
-	/**
-	 * What a teammate may know of a machine shared with them: its name, its owner, when it was
-	 * paired (the order machines are listed in), its release and whether it is a server. Not its
-	 * host, system or agent, nor anything its owner alone sets.
-	 */
-	async function teammateFacts(machine: StoredMachine) {
-		let live = connections.machine(machine.id);
-		let ownerId = connectionOwner(machine);
-		let owner = await auth.storage.users.get(ownerId);
-		return {
-			id: machine.id,
-			label: machine.label,
-			teammate: true as const,
-			owner: { login: owner?.login ?? ownerId, avatarUrl: owner?.avatarUrl ?? "" },
-			createdAt: machine.createdAt.getTime(),
-			lastSeenAt: machine.lastSeenAt.getTime(),
-			version: live.find(value => value.version)?.version ?? null,
-			// An offline machine keeps its server or computer icon.
-			service: live.length
-				? live.some(value => value.about?.service)
-				: !!connections.about(machine.id)?.service,
-		};
-	}
-	/**
-	 * Whether a member's own choice places a document's Planner. A document has one Planner, so its
-	 * creator's choice decides where it runs: another member's choice counts only while the creator
-	 * chose no machine, and never keeps the Planner from a machine its creator chose.
-	 */
-	function placesPlanner(channel: ChannelRecord, userId: string) {
-		return userId === channel.createdBy || !connections.chosen(channel.id, channel.createdBy);
-	}
-	/** The machines some member chose for a document that may run its Planner for them now. */
-	function ableChoices(channel: ChannelRecord) {
-		return [...new Set(connections.chosenFor(channel.id))].filter(machineId =>
-			connections.choosing(machineId).some(value =>
-				value.documentId === channel.id && readyFor(machineId, channel, value.owner)
-			)
-		);
-	}
-	/** Those of them that place a document's Planner: the creator's choice, else any member's. */
-	function placedChoices(channel: ChannelRecord) {
-		let creators = connections.chosen(channel.id, channel.createdBy);
-		return ableChoices(channel).filter(machineId => !creators || machineId === creators);
-	}
-	/**
-	 * Whether a member's stored choice places a document's Planner, while its creator chose no
-	 * machine, on a machine that can run it now: Default machine is then asked for none, so the
-	 * choice, which survives a restart, decides it however the machines connect afterwards. The
-	 * exception is a Planner already attached (or kept with its work) on another machine: it
-	 * stays there and is never interrupted by a machine that merely became able; the chosen one is
-	 * asked once it ends.
-	 */
-	function placesElsewhere(channel: ChannelRecord) {
-		let placed = placedChoices(channel);
-		if (!placed.length) return false;
-		let holder = options.attachments?.()?.holding(channel.id);
-		return !(holder?.machineId && !placed.includes(holder.machineId));
-	}
-	/** The machine that runs a document's Planner for `userId`: the one they chose, else Default's. */
-	function plannerMachine(channel: ChannelRecord, userId: string) {
-		if (!placesPlanner(channel, userId)) return undefined;
-		let chosen = connections.chosen(channel.id, userId);
-		// The pool, chosen, runs it on whichever pool machine admitted it.
-		if (chosen === POOL_CHOICE) {
-			let machineId = poolPlannerMachine(channel, userId);
-			if (machineId) defaults.set(channel.id, machineId);
-			return machineId;
-		}
-		return chosen ?? (userId === channel.createdBy ? defaultMachine(channel) : undefined);
-	}
-	/**
-	 * The documents whose Planner waits on a machine because a cap holds its person back there, by
-	 * document: the machine, and its place among that person's that wait there.
-	 */
-	let plannerWaiting = new Map<string, { machineId: string; place: number }>();
-	/**
 	 * The person a document's Planner on a machine runs for, its requester: whoever holds it there
-	 * now, else whoever the pool admitted it to a pool machine for, else the member whose stored
-	 * choice of the machine places it (see `placesPlanner`), else its creator when Default machine
-	 * gave it the machine. Undefined when the machine isn't asked to
+	 * now, else whoever the line admitted it there for. Undefined when the machine isn't asked to
 	 * run it. A requester who isn't the machine's owner makes it a guest launch.
 	 */
 	function plannerRequester(machineId: string, channel: ChannelRecord): string | undefined {
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder?.machineId === machineId) return holder.userId;
-		// On a pool machine, whoever the pool admitted it there for: its choices are the pool's.
-		let pooled = poolQueue.admittedTo(machineId).find(value =>
-			value.id === plannerItem(channel.id)
-		);
-		if (pooled) return pooled.userId;
-		// Of the members whose choice of the machine places it and who it may run it for, the
-		// creator, else the machine's owner, else the first by user id: the same one every time.
-		let owner = connections.machine(machineId)[0]?.owner;
-		let placing = connections.choosing(machineId)
-			.filter(value =>
-				value.documentId === channel.id && placesPlanner(channel, value.owner)
-				&& readyFor(machineId, channel, value.owner)
-			)
-			.map(value => value.owner)
-			.sort((a, b) =>
-				Number(b === channel.createdBy) - Number(a === channel.createdBy)
-				|| Number(b === owner) - Number(a === owner) || (a < b ? -1 : a > b ? 1 : 0)
-			);
-		if (placing.length) return placing[0];
-		return defaults.get(channel.id) === machineId ? channel.createdBy : undefined;
+		return poolQueue.admittedTo(machineId).find(value => value.id === plannerItem(channel.id))
+			?.userId;
 	}
 	/**
-	 * The documents whose Planner a connection should run, in the repositories it serves: those its
-	 * owner chose its machine for, and those Default machine gives it (its owner's, or a teammate's
-	 * when its owner shares it), except one whose Planner another account holds, which is never
-	 * taken over, and a teammate's past their `caps.planners` there, where that is set.
+	 * The documents whose Planner a connection should run, in the repositories it serves: those the
+	 * line placed on its machine, each for whom it was placed, and those held for the machine, each
+	 * for whom it is held. Never one whose Planner another machine holds.
 	 */
 	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
 		if (!runsPlanners(connection)) return [];
-		await readChoices();
 		let documents: Array<PlannerAssignment & { repositoryId: string; requester: string }> = [];
 		let seen = new Set<string>();
-		/** Ask for a document's Planner, placed here for `requester`: whose choice or Default it is. */
+		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (channel: ChannelRecord, requester: string) => {
 			if (seen.has(channel.id)) return;
 			seen.add(channel.id);
@@ -1687,105 +1341,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				requester: plannerRequester(connection.machineId, channel) ?? requester,
 			});
 		};
-		for (let { documentId, owner } of connections.choosing(connection.machineId)) {
-			let channel = await auth.storage.channels.get(documentId);
-			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
-			// A teammate's choice of this machine counts only while its owner shares it and can push.
-			if (owner !== connection.owner && !readyFor(connection.machineId, channel, owner)) continue;
-			// A member's choice yields to the creator's, which keeps its own machine asked instead.
-			if (!placesPlanner(channel, owner)) continue;
-			// It runs for whoever chose the machine: another account holding it is never taken over.
-			let holder = options.attachments?.()?.holding(documentId);
-			if (holder && holder.userId !== owner) continue;
-			// Nor one whose Planner dropped with its work kept on another machine, until it is back.
-			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
-			await add(channel, owner);
-		}
 		for (let documentId of inUse.keys()) {
 			let channel = await auth.storage.channels.get(documentId);
 			if (
 				!channel || !serves(connection, channel.repositoryId)
 				|| defaultMachine(channel) !== connection.machineId
 			) continue;
-			// It runs for the creator: nor one another account holds, or the creator's Planner is
-			// attached to elsewhere, until that one lets go.
+			let requester = plannerRequester(connection.machineId, channel);
+			if (requester === undefined) continue;
+			// Never one another account holds, which is never taken over; nor one another machine
+			// holds: its Planner attached, or dropped with its work kept there.
 			let holder = options.attachments?.()?.holding(documentId);
 			if (
-				holder
-				&& (holder.userId !== channel.createdBy
-					|| (holder.attached || holder.disconnected)
-						&& holder.machineId !== connection.machineId)
+				holder && (holder.userId !== requester
+					|| (holder.attached || holder.disconnected) && holder.machineId !== connection.machineId)
 			) continue;
-			await add(channel, channel.createdBy);
-		}
-		// A pool machine runs the Planners the pool admitted to it, for whoever placed each.
-		for (let item of isPool(connection) ? poolQueue.admittedTo(connection.machineId) : []) {
-			if (item.kind !== "planner") continue;
-			let channel = await auth.storage.channels.get(item.documentId);
-			if (!channel || plannerMachine(channel, item.userId) !== connection.machineId) continue;
-			let holder = options.attachments?.()?.holding(item.documentId);
-			if (holder && (holder.userId !== item.userId || holder.machineId !== connection.machineId)) {
-				continue;
-			}
-			await add(channel, item.userId);
+			await add(channel, requester);
 		}
 		for (let documentId of options.attachments?.()?.parkedForMachine(connection.machineId) ?? []) {
 			if (seen.has(documentId)) continue;
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
-			// Held for this machine by its owner, or by the teammate it runs for there.
 			let holder = options.attachments?.()?.holding(documentId);
-			if (
-				holder && holder.userId !== connection.owner && holder.machineId !== connection.machineId
-			) {
-				continue;
-			}
-			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
-			// A teammate's Planner held for the machine goes back to it only while it takes guests.
-			let owners = channel.createdBy === connection.owner
-				|| connections.chosen(documentId, connection.owner) === connection.machineId;
-			if (!owners && !takesGuests(connection)) continue;
-			await add(channel, holder?.userId ?? channel.createdBy);
+			if (holder && holder.machineId !== connection.machineId) continue;
+			let requester = holder?.userId ?? channel.createdBy;
+			// Someone else's Planner held for the machine goes back to it only while it takes guests.
+			if (requester !== connection.owner && !takesGuests(connection)) continue;
+			await add(channel, requester);
 		}
 		// A machine that drains starts no Planner, and keeps one only while it is busy there.
 		if (connection.about?.draining) {
 			documents = documents.filter(document => drainingKeeps(connection.machineId, document.id));
 		}
 		let told = new Map(dispatched.get(connection.machineId));
-		// Where `caps.planners` is set, a teammate runs at most that many Planners on a machine that
-		// isn't theirs: those it runs already keep running, and another waits, told its place among
-		// theirs (`plannerWaiting`), until one of theirs stops.
-		let placed = new Map<string, number>();
-		let held = new Map<string, number>();
-		let capped = new Map<string, number>();
-		for (
-			let document of documents.toSorted((a, b) => Number(told.has(b.id)) - Number(told.has(a.id)))
-		) {
-			if (document.requester === connection.owner) continue;
-			let count = placed.get(document.requester) ?? 0;
-			if (under(connections.caps.planners, count)) {
-				placed.set(document.requester, count + 1);
-				continue;
-			}
-			// Its place among that person's that wait here.
-			let place = (held.get(document.requester) ?? 0) + 1;
-			held.set(document.requester, place);
-			capped.set(document.id, place);
-		}
-		// Those whose place in line changed are told so.
-		for (let [documentId, waiting] of plannerWaiting) {
-			if (waiting.machineId !== connection.machineId || capped.has(documentId)) continue;
-			plannerWaiting.delete(documentId);
-			options.plannerStatus?.(documentId);
-		}
-		for (let [documentId, place] of capped) {
-			let was = plannerWaiting.get(documentId);
-			if (was?.machineId === connection.machineId && was.place === place) continue;
-			plannerWaiting.set(documentId, { machineId: connection.machineId, place });
-			options.plannerStatus?.(documentId);
-		}
-		documents = documents.filter(document => !capped.has(document.id));
-		// Whether each goes to this machine as a teammate's, so that withdrawing it before its first
+		// Whether each goes to this machine as someone else's, so that withdrawing it before its first
 		// credential still keeps the owner from being given one for it.
 		for (let document of documents) {
 			let key = `${connection.machineId}\u0000${document.id}`;
@@ -1806,12 +1395,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return documents.map(({ id, url }) => ({ id, url }));
 	}
 	/**
-	 * Someone uses a document: they opened it, or asked its Planner for something. On Default
-	 * machine its creator's machine is asked to run its Planner, if none is yet. A child's Planner
-	 * is its root's. `ask` asks the machines again even if this document is already in use, which
-	 * is what a person pressing for a Planner that is not there is owed.
+	 * Someone uses a document: they opened it, or asked its Planner for something. Its Planner waits
+	 * in the line for a machine, if none runs it yet, placed for whoever asked first while it had no
+	 * host (`by`, else its creator). A child's Planner is its root's. `ask` asks the machines again
+	 * even if this document is already in use, which is what a person pressing for a Planner that is
+	 * not there is owed. One placed for someone who can no longer run it (no live sign-in here) is
+	 * placed again for whoever asks now.
 	 */
-	async function plannerUsed(documentId: string, ask = false) {
+	async function plannerUsed(documentId: string, ask = false, by?: string) {
 		if (!options.planners || !auth.machines.durable) return;
 		let channel = await auth.storage.channels.get(documentId);
 		if (channel?.parentChannelId) {
@@ -1820,10 +1411,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!channel || channel.archivedAt) return;
 		let fresh = !inUse.has(channel.id);
 		inUse.set(channel.id, auth.clock().getTime());
-		await readChoices().catch(() => {});
-		// A creator with no machine of their own may get a teammate's shared one, checked anew here.
-		let reached = await reachShared(channel);
-		if (!fresh && !reached && !ask) return;
+		let holder = options.attachments?.()?.holding(channel.id);
+		if (by !== undefined && !holder) {
+			let placed = askedBy.get(channel.id);
+			if (placed === undefined) askedBy.set(channel.id, by);
+			else if (placed !== by && !await auth.sessions.forUser(placed)) {
+				// Placed for someone with no sign-in here now: whoever asks takes it over.
+				askedBy.set(channel.id, by);
+				let id = plannerItem(channel.id);
+				let machineId = poolQueue.machineOf(id);
+				let item = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
+				if (machineId && item) movePoolPlanner(item, machineId);
+				else poolQueue.cancel(id);
+			}
+		}
+		if (!fresh && !ask) return;
 		if (ask) {
 			// Whoever asked is owed an attempt now: the machine that will start it hears so, and its
 			// connector cuts the wait of a backend that exited. Nothing is said for a Planner that is
@@ -1839,13 +1441,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		options.plannerStatus?.(channel.id);
 	}
 	/**
-	 * Whose machine is about to run a document's Planner, when nothing holds it yet: one chosen for
-	 * it, or Default machine's, that can run Planners now, which launch it waits on once one has
-	 * exited before attaching (`attempt`, one more than the launches in a row that did), and why its
-	 * backend keeps failing to start once it has more than once in a row; or, while a cap holds its
-	 * person back there (`caps.planners`), its place among theirs that wait there (`waiting`), and
-	 * nothing of launches, as none is tried; or, while it waits in the pool's line for a pool machine
-	 * with room, the pool (`POOL_CHOICE`) and its place in that line. Undefined when no machine will.
+	 * Whose machine is about to run a document's Planner, when nothing holds it yet: the one the
+	 * line placed it on, which launch it waits on once one has exited before attaching (`attempt`,
+	 * one more than the launches in a row that did), and why its backend keeps failing to start once
+	 * it has more than once in a row; or, while it waits in the line for a machine with room, the
+	 * line (`POOL_CHOICE`) and its place there (`waiting`). Undefined when no machine will.
 	 */
 	async function plannerStarting(
 		documentId: string,
@@ -1862,18 +1462,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (options.attachments?.()?.holding(documentId)) return undefined;
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel || channel.archivedAt) return undefined;
-		await readChoices().catch(() => {});
-		let fallback = defaultMachine(channel);
-		// A machine chosen for it starts it for whoever chose it, if that machine may run it for them.
-		for (let machineId of [...placedChoices(channel), ...fallback ? [fallback] : []]) {
+		let placed = defaultMachine(channel);
+		for (let machineId of placed ? [placed] : []) {
 			let live = connections.machine(machineId).find(value =>
 				serves(value, channel.repositoryId) && runsPlanners(value)
 			);
 			if (!live) continue;
-			let waiting = plannerWaiting.get(documentId);
-			if (waiting?.machineId === machineId) {
-				return { login: live.login, machineId, waiting: waiting.place };
-			}
 			// What the connector said, else what Chopin saw: the launches that ended without attaching,
 			// and the time that has passed, which a connector that never answers cannot report.
 			let trail = startTrail(documentId, machineId);
@@ -1897,7 +1491,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					: {}),
 			};
 		}
-		// Waiting in the pool's line for a pool machine with room: its place there.
+		// Waiting in the line for a machine with room: its place there.
 		let position = poolQueue.position(plannerItem(documentId));
 		if (position !== undefined) {
 			return { login: POOL_LOGIN, machineId: POOL_CHOICE, waiting: position };
@@ -1906,9 +1500,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A document stops being used once nobody has had it open, and its Planner has been replying
-	 * to nobody and waiting on no question, for PLANNER_IDLE_MS: the machine
-	 * Default machine gave its Planner stops running it. Work under way and a question never
-	 * time out by this route, however long they take.
+	 * to nobody and waiting on no question, for PLANNER_IDLE_MS: the machine the line gave its
+	 * Planner stops running it. Work under way and a question never time out by this route, however
+	 * long they take.
 	 */
 	async function plannersIdle() {
 		let now = auth.clock().getTime();
@@ -1934,72 +1528,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					} minutes, so ${label} stopped running its Planner.`,
 				id => id !== documentId,
 				documentId,
-			);
-		}
-	}
-	/**
-	 * Ask a document's Planner of Default machine again, after its creator's favorite or choice
-	 * changed: where it ran stops, unless that is where it runs now.
-	 */
-	async function redefault(channel: ChannelRecord, message: (label: string) => string) {
-		let before = defaults.get(channel.id);
-		defaults.delete(channel.id);
-		let after = plannerMachine(channel, channel.createdBy);
-		if (before && before !== after) {
-			await stopPlanners(before, message, id => id !== channel.id, channel.id);
-		}
-		connections.wake(channel.repositoryId);
-		options.plannerStatus?.(channel.id);
-	}
-	/** The documents in use whose Planner `owner`'s machines may run on Default machine. */
-	async function created(owner: string) {
-		let found: ChannelRecord[] = [];
-		for (let documentId of inUse.keys()) {
-			let channel = await auth.storage.channels.get(documentId);
-			if (channel?.createdBy === owner) found.push(channel);
-		}
-		return found;
-	}
-	/**
-	 * The machines, other than `keep`, that run a document's Planner, were asked to, or were
-	 * `placing` it by a member's choice before `by` chose where it runs: the choices other members
-	 * made of them go, so none takes it back, even one whose connector had not been asked yet.
-	 * Those machines, to be stopped.
-	 */
-	async function displaced(
-		channel: ChannelRecord,
-		by: string,
-		keep: Array<string | undefined>,
-		placing: string[],
-	) {
-		let holder = options.attachments?.()?.holding(channel.id);
-		let found = new Set([
-			...dispatched.entries().filter(([, told]) => told.has(channel.id)).map(([id]) => id),
-			...holder?.machineId ? [holder.machineId] : [],
-			...placing,
-		]);
-		for (let machineId of keep) if (machineId) found.delete(machineId);
-		for (let machineId of found) {
-			for (let chooser of connections.choosing(machineId)) {
-				if (chooser.documentId !== channel.id || chooser.owner === by) continue;
-				await auth.storage.machines.choose(
-					{ channelId: channel.id, userId: chooser.owner },
-					auth.clock(),
-				);
-				connections.choose(channel.id, chooser.owner, undefined);
-				options.chosen?.(channel.id, chooser.owner);
-			}
-		}
-		return found;
-	}
-	/** Stop a document's Planner on `machines`, saying who chose otherwise: `chose` names them. */
-	async function stopDisplaced(channel: ChannelRecord, machines: Iterable<string>, chose: string) {
-		for (let machineId of machines) {
-			await stopPlanners(
-				machineId,
-				label => `${chose} for this document, so ${label} stopped running its Planner.`,
-				documentId => documentId !== channel.id,
-				channel.id,
 			);
 		}
 	}
@@ -2087,32 +1615,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (refused) throw refused.reason;
 	}
 	/**
-	 * One of `owner`'s machines connected, disconnected, or was shared or no longer: the documents
-	 * it may run the Planner of, chosen for it or on Default machine (any in use when it is
-	 * `shared`), are asked again and say who starts their Planner now.
+	 * A machine connected or disconnected: the line may place on it what waits, or must place
+	 * elsewhere what ran there, so every machine polls again, and each document whose Planner it ran
+	 * says who starts it now.
 	 */
-	async function plannersMoved(machineId: string, owner: string, shared = false) {
-		let documents = new Set(
-			connections.choosing(machineId).map(value => value.documentId),
-		);
-		for (let channel of await created(owner)) documents.add(channel.id);
-		if (shared) {
-			for (let documentId of inUse.keys()) {
-				let channel = await auth.storage.channels.get(documentId);
-				if (!channel || channel.createdBy === owner) continue;
-				await reachShared(channel);
-				documents.add(channel.id);
-			}
-		}
-		for (let documentId of documents) {
-			let channel = await auth.storage.channels.get(documentId);
-			if (channel) connections.wake(channel.repositoryId);
-			options.plannerStatus?.(documentId);
-		}
+	async function plannersMoved(machineId: string) {
+		let documents = new Set([
+			...dispatched.get(machineId)?.keys() ?? [],
+			...poolQueue.admittedTo(machineId).filter(item => item.kind === "planner")
+				.map(item => item.documentId),
+		]);
+		connections.wakePool();
+		for (let documentId of documents) options.plannerStatus?.(documentId);
 	}
 	/**
 	 * A connection ended: its machine's Planners stop in each repository it served that none of the
-	 * machine's other connections able to run Planners serves, and Default machine's move on.
+	 * machine's other connections able to run Planners serves, and the line places them again.
 	 */
 	connections.onEnded = connection => {
 		toldUrls.delete(connection.id);
@@ -2124,27 +1642,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			(documentId, repositoryId) =>
 				!serves(connection, repositoryId) || others.some(value => serves(value, repositoryId))
 				|| !!options.attachments?.()?.keeping(documentId),
-		).then(() => plannersMoved(connection.machineId, connection.owner, !!connection.shared)).catch(
+		).then(() => plannersMoved(connection.machineId)).catch(
 			error => console.error("chopin: could not stop a disconnected machine's Planner -", error),
 		);
-		// A pool machine with no connection left is lost: what the pool admitted there goes back in
-		// its line, or ends saying so.
-		if (isPool(connection) && !connections.machine(connection.machineId).length) {
-			void poolMachineLost(connection.machineId).catch(error =>
-				console.error("chopin: could not hand back a lost pool machine's work -", error)
-			);
-		}
+		if (connections.machine(connection.machineId).length) return;
+		// A pool machine with no connection left is lost: what the line admitted there goes back in
+		// it, or ends saying so. Someone's own machine may come back and carry on what it started,
+		// within its window (`CHOPIN_BUILD_RESUME_MS`), so only what it hadn't started goes back.
+		void (isPool(connection) ? poolMachineLost : poolDrained)(connection.machineId).catch(error =>
+			console.error("chopin: could not hand back a lost machine's work -", error)
+		);
 	};
 	/**
-	 * Admit to a pool machine what it can take now from the pool's line, one item at a time under
-	 * the pool's lock, each bound to it in storage before the next is admitted: a build or an
-	 * investigation moves from the pool to this connection. What no longer waits is let go.
+	 * Admit to a machine what it can take now from the line, one item at a time under the line's
+	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
+	 * moves from the line to this connection. What no longer waits is let go.
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
-		if (!isPool(connection) || !takesGuests(connection)) return false;
+		// A machine that drains takes nothing new, but what it let go of still ends there now.
+		if (connection.about?.draining) {
+			await connections.locked("pool", () => settlePool());
+			return false;
+		}
+		await knowReach(connection);
+		// A prototype Chopin started here by itself runs alone, as an investigation does.
+		machineAlone.set(
+			connection.machineId,
+			(await machineWork(connection, ["running", "publishing"])).some(item =>
+				poolQueue.machineOf(item.id) !== connection.machineId
+			),
+		);
 		let admitted = false;
 		await connections.locked("pool", async () => {
 			await settlePool();
+			await givenBack(connection);
 			let admitAll = async () => {
 				for (
 					let item = poolQueue.admit(connection.machineId);
@@ -2163,6 +1694,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (await yieldIdlePlanner(connection)) await admitAll();
 		});
 		return admitted;
+	}
+	/**
+	 * Builds the line gave a machine that no longer hold one of its slots, as when it said it runs
+	 * fewer builds at once before claiming them, go back in the line at their place, for any machine
+	 * with room. Under the line's lock.
+	 */
+	async function givenBack(connection: Connection) {
+		for (let item of poolQueue.admittedTo(connection.machineId)) {
+			if (
+				item.kind !== "run" || item.alone || connections.holding(connection.id, item.documentId)
+			) {
+				continue;
+			}
+			if (await service.store.get(item.id)) continue;
+			let back = await options.implementations?.()?.lostPool(
+				item.documentId,
+				item.id,
+				connection.machineId,
+				true,
+			);
+			if (back === "requeued") poolQueue.requeue(item.id);
+		}
+	}
+	/**
+	 * Every connected machine takes what it can from the line now, as its next poll would: one at a
+	 * time, in the order they connected, each under the line's lock.
+	 */
+	async function admitNow() {
+		let seen = new Set<string>();
+		for (let connection of connections.all()) {
+			if (seen.has(connection.machineId)) continue;
+			seen.add(connection.machineId);
+			let newest = connections.newest(connection.machineId);
+			if (newest) await admitPool(newest);
+		}
 	}
 	/**
 	 * Stop one Planner the pool placed on this machine that has been idle `POOL_PLANNER_YIELD_MS`,
@@ -2209,11 +1775,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
 		return true;
 	}
-	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
+	/** Bind an item the line admitted to a machine's connection; false when it no longer waits. */
 	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
 		if (item.kind === "planner") {
 			let channel = await auth.storage.channels.get(item.documentId);
-			if (!channel || !wantsPoolPlanner(channel, item.userId)) return false;
+			if (!channel || !wantsPoolPlanner(channel)) return false;
 			// Placed here, before the machine's next Planner poll asks for it.
 			defaults.set(channel.id, connection.machineId);
 			poolIdle.delete(item.id);
@@ -2259,10 +1825,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (item.kind === "planner") {
 				let channel = await auth.storage.channels.get(item.documentId);
 				let machineId = poolQueue.machineOf(item.id);
-				if (!channel || !wantsPoolPlanner(channel, item.userId)) {
+				if (!channel || !wantsPoolPlanner(channel)) {
 					release(item);
 					poolIdle.delete(item.id);
-				} else if (machineId !== undefined && !poolRunsPlanner(machineId, channel)) {
+				} else if (
+					machineId !== undefined && !readyFor(machineId, channel, item.userId)
+					// One whose machine went quiet with its work kept waits for that machine, however long.
+					&& !keptOn(machineId, item.documentId)
+				) {
 					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
 					// it never holds that machine, and its room, for nothing.
 					movePoolPlanner(item, machineId);
@@ -2360,7 +1930,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						documentId,
 						repositoryId: channel.repositoryId,
 						at: now.getTime(),
-						needs: needsOnPool(channel.needs),
+						needs: channel.needs ?? [],
 					},
 					until: now.getTime() + POOL_RECOVERY_MS,
 				});
@@ -2417,7 +1987,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
 			poolIdle.delete(item.id);
 			let channel = await auth.storage.channels.get(item.documentId);
-			if (channel && wantsPoolPlanner(channel, item.userId)) poolQueue.enqueue(item);
+			if (channel && wantsPoolPlanner(channel)) poolQueue.enqueue(item);
 			return;
 		}
 		let investigation = await service.store.get(item.id);
@@ -2506,9 +2076,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							: {}),
 						...(code === CONNECTOR_UPDATE_REQUIRED ? versions : {}),
 					},
-					code === "authentication-required"
-						|| code.startsWith("machine-") && code !== "machine-offline"
-							&& code !== "machine-unavailable" && code !== "machine-choice-unavailable"
+					code === "authentication-required" || code.startsWith("machine-")
 						? 401
 						: code.includes("forbidden") || code === "pairing-key-invalid"
 								|| code === "pool-key-invalid" || code === "operator-required"
@@ -2518,7 +2086,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? 404
 						: code === "pairing-key-rate-limited"
 						? 429
-						: code === "unavailable" || code === "machine-choice-unavailable"
+						: code === "unavailable"
 						? 503
 						: 409,
 				);
@@ -2553,16 +2121,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * key also carries the person's choice of automatic work, as the pairing card's checkbox does.
 	 */
 	route("POST", "/api/connector/pairing-keys", async request => {
-		let { autoRun, shared } = z.object({
-			autoRun: z.boolean().optional(),
-			shared: z.boolean().optional(),
-		}).strict().parse(await body(request));
+		let { autoRun } = z.object({ autoRun: z.boolean().optional() }).strict().parse(
+			await body(request),
+		);
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
 		if (auth.machines.durable && !keys.authorized(session.user.id, session.session.id)) {
 			return json({ authorize: "/auth/github/connector?key" });
 		}
-		return json(keys.mint(session.user.id, session.session.id, autoRun, shared));
+		return json(keys.mint(session.user.id, session.session.id, autoRun));
 	});
 	/**
 	 * Pair a machine with a key: approved at once as the key's owner, with automatic work as they
@@ -2602,7 +2169,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}]
 				: [],
 			autoRun: spent.autoRun,
-			...(spent.shared ? { shared: true } : {}),
 			...(spent.grant && auth.machines.durable ? { grant: spent.grant } : {}),
 		});
 		return { token };
@@ -2726,7 +2292,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}]
 					: [],
 				autoRun: approval.autoRun,
-				...(approval.shared ? { shared: true } : {}),
 				...(grant ? { grant } : {}),
 			});
 			connections.paired(id, machine.id, token);
@@ -2735,11 +2300,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	auth.pairings.complete = complete;
 	route("POST", "/api/connector/pairings/:id/approve", async (request, params) => {
-		// Automatic work and sharing are opt-in, as the machine is paired; both off unless asked for.
-		let { autoRun, shared } = z.object({
-			autoRun: z.boolean().optional(),
-			shared: z.boolean().optional(),
-		}).strict().parse(await body(request));
+		// Automatic work is opt-in, as the machine is paired; off unless asked for.
+		let { autoRun } = z.object({ autoRun: z.boolean().optional() }).strict().parse(
+			await body(request),
+		);
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
 		let pending = connections.pending(params.id);
@@ -2750,7 +2314,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			owner: session.user.id,
 			login: session.user.login,
 			autoRun: autoRun ?? false,
-			...(shared ? { shared: true } : {}),
 			...(repository ? { repositoryId: repository.id } : {}),
 		});
 		// GitHub refresh tokens are single-use, so the machine needs its own authorization.
@@ -2848,7 +2411,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					owner: connectionOwner(machine),
 					login: owner === undefined ? POOL_LOGIN : user?.login ?? owner,
 					autoRun: machine.autoRun,
-					...(machine.shared ? { shared: true } : {}),
 					version: releaseVersion(request),
 					protocol,
 				},
@@ -2885,9 +2447,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				...(checkout.branch ? { branch: checkout.branch } : {}),
 			});
 		}
-		// A connection is a good moment to read choices that could not be read before; its work
-		// waits for them either way.
-		await readChoices().catch(() => {});
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
 		// opens whatever happens to them, and the sweep tries again.
 		try {
@@ -2899,12 +2458,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (owner !== undefined) {
 			options.connected?.(anyRepository ? undefined : checkouts[0]!.repositoryId, owner);
 		}
-		// A machine that can run Planners may be the one to start a document's now.
-		if (runsPlanners(connection)) {
-			void plannersMoved(machine.id, connection.owner, !!machine.shared).catch(error =>
-				console.error("chopin: could not ask a connected machine for Planners -", error)
-			);
-		}
+		// What waits in the line may go to it now.
+		void plannersMoved(machine.id).catch(error =>
+			console.error("chopin: could not ask a connected machine for Planners -", error)
+		);
 		return json({
 			token,
 			connection: {
@@ -3841,154 +3398,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return json({ rotated: true });
 		});
 	});
-	/**
-	 * Add the repositories a token can push to among its GitHub App installations to `into`, as
-	 * the repository picker lists them, every one of them.
-	 */
-	async function listPushable(token: string, into: ReachRepository[]) {
-		let installations: GitHubInstallation[] = [];
-		for (let page: number | undefined = 1, pages = 0; page && pages < LISTED_PAGES; pages++) {
-			let listing: InstallationPage = await auth.github.installations(token, page);
-			installations.push(...listing.installations);
-			page = listing.nextPage;
-		}
-		for (let installation of installations) {
-			if (installation.suspended || !installation.permissions.contents) continue;
-			for (let page: number | undefined = 1, pages = 0; page && pages < LISTED_PAGES; pages++) {
-				let listing: RepositoryPage = await auth.github.installationRepositories(
-					token,
-					installation.id,
-					page,
-				);
-				for (let value of listing.repositories) {
-					if (value.permissions.pull && (value.permissions.push || value.permissions.admin)) {
-						into.push({ id: value.id, owner: value.owner, name: value.name });
-					}
-				}
-				page = listing.nextPage;
-			}
-		}
-	}
-	/**
-	 * What someone can push to among their installations, whoever's list it is: a person's own held
-	 * a minute, a machine owner's, listed with the token of the machine that asked first, as long
-	 * as a pass of a check is, and either a minute after a failure; asked once however many ask at
-	 * once. Evicted as it runs out, as a listing begins.
-	 */
-	let pushable = new Map<string, { until: number; found: Promise<ReachRepository[]> }>();
-	function pushableRepositories(who: string, held: number, caller: () => Caller | Promise<Caller>) {
-		let now = auth.clock().getTime();
-		for (let [key, entry] of pushable) if (entry.until <= now) pushable.delete(key);
-		let known = pushable.get(who);
-		if (known) return known.found;
-		let entry = { until: Infinity, found: Promise.resolve<ReachRepository[]>([]) };
-		entry.found = (async () => {
-			let repositories: ReachRepository[] = [];
-			let listed = false;
-			try {
-				await (await caller()).use(token => listPushable(token, repositories));
-				listed = true;
-			} catch (error) {
-				if (!(error instanceof ExperimentError || error instanceof MachineError)) {
-					console.error("chopin: could not list the repositories someone can push to -", error);
-				}
-			}
-			// What GitHub said of a list it could not finish stands, and it is asked again soon.
-			entry.until = auth.clock().getTime() + (listed ? held : SHARED_RETRY_MS);
-			return repositories;
-		})();
-		pushable.set(who, entry);
-		return entry.found;
-	}
-	function viewerRepositories(session: AuthenticatedSession) {
-		return pushableRepositories(
-			`viewer:${session.user.id}`,
-			SHARED_VIEWER_MS,
-			() => browser(session),
-		);
-	}
-	function ownerRepositories(machine: StoredMachine) {
-		return pushableRepositories(
-			`owner:${connectionOwner(machine)}`,
-			SHARED_REACH_MS,
-			() => machineCaller(machine),
-		);
-	}
-	/**
-	 * Whether a person can push to a repository, by its id with GitHub's name for it: from those
-	 * they can push to among their installations, else asked with their own login, which `reach`
-	 * holds like a machine owner's answer, whichever listing asks. A repository GitHub can't vouch
-	 * for is left out. Answers that have run out are forgotten as a person's check begins.
-	 */
-	function viewerPushes(session: AuthenticatedSession) {
-		let who = `viewer:${session.user.id}`;
-		let now = auth.clock().getTime();
-		for (let [key, value] of reach) {
-			if (key.startsWith("viewer:") && value.until <= now) reach.delete(key);
-		}
-		return async (repository: ReachRepository) => {
-			let listed = (await viewerRepositories(session)).find(value => value.id === repository.id);
-			return listed ?? await reached(reachKey(who, repository.id), async () => {
-				try {
-					return pushing(
-						await browser(session).use(token =>
-							auth.github.repositoryAccess(token, repository.owner, repository.name)
-						),
-						repository,
-					);
-				} catch {
-					return undefined;
-				}
-			});
-		};
-	}
-	/**
-	 * The repositories a machine says it has checkouts of: those it was paired with and those it
-	 * connected, which the Machines page asks about one at a time.
-	 */
-	async function checkedOutOf(machine: StoredMachine): Promise<ReachRepository[]> {
-		let candidates = [
-			...machine.repositories.flatMap(value => named(value.repository, value.repositoryId)),
-			...connections.machine(machine.id).flatMap(value =>
-				value.checkouts.flatMap(checkout => named(checkout.repository, checkout.repositoryId))
-			),
-		];
-		return [...new Map(candidates.map(value => [value.id, value])).values()];
-	}
-	/**
-	 * The repositories both a person and a machine's owner can push to, from the two lists of what
-	 * each can push to: no check of a repository, however many either can push to. A person who
-	 * can push to none leaves the owner's list unasked.
-	 */
-	async function pushableTogether(session: AuthenticatedSession, machine: StoredMachine) {
-		let mine = await viewerRepositories(session);
-		if (!mine.length) return [];
-		let theirs = new Set((await ownerRepositories(machine)).map(value => value.id));
-		return mine.filter(value => theirs.has(value.id));
-	}
-	/**
-	 * Which of `machines`, teammates' shared ones, the Machines page lists to a person, with the
-	 * repositories each serves them: those both they and its owner can push to.
-	 */
-	function listedTo(session: AuthenticatedSession, machines: StoredMachine[]) {
-		return sharedServing(
-			machines,
-			checkedOutOf,
-			viewerPushes(session),
-			machine => pushableTogether(session, machine),
-		);
-	}
 	route("GET", "/api/connector/machines", async request => {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
 		let machines = await auth.machines.list(session.user.id);
 		let stores = await options.machineStores?.statuses(machines.map(machine => machine.id));
-		// Teammates' machines shared with them, in the repositories both can push to.
-		let others = await sharedByOthers(session.user.id);
-		let teammates = others.length ? await listedTo(session, others) : [];
-		// The star shows only once the favorite is known; the list itself never waits on it.
-		await readChoices().catch(() => {});
-		let favorite = connections.choicesRead ? connections.favorite(session.user.id) : undefined;
 		let pool = await auth.storage.machines.pool();
 		return json({
 			// The server's pool, which every admitted person may use: how big it is, and what of the
@@ -3999,58 +3413,51 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						label: POOL_LOGIN,
 						machines: pool.length,
 						connected: pool.filter(machine => connections.machine(machine.id).length).length,
-						favorite: favorite === POOL_CHOICE,
 						work: await poolWorkOf(session.user.id),
 					},
 				}
 				: {},
-			machines: [
-				...await Promise.all(machines.map(async machine => ({
-					id: machine.id,
-					label: machine.label,
-					teammate: false,
-					favorite: machine.id === favorite,
-					// The checkouts it said it has; it serves every repository its owner can push to.
-					repositories: [
-						...new Set([
-							...machine.repositories.map(value => value.repository),
-							...connections.machine(machine.id).flatMap(value =>
-								value.checkouts.map(checkout => checkout.repository)
-							),
-						]),
-					],
-					autoRun: machine.autoRun,
-					shared: !!machine.shared,
-					// Shared, but its chopin is from before guest launches: teammates' work won't run
-					// there until its owner updates it.
-					...(machine.shared && connections.machine(machine.id).length
-							&& !connections.machine(machine.id).some(value => value.about?.guests)
-						? { guestsUpdate: true }
-						: {}),
-					// Teammates' documents it still runs the Planner of until their work finishes.
-					finishing: finishing.get(machine.id)?.documents.size ?? 0,
-					createdAt: machine.createdAt.getTime(),
-					lastSeenAt: machine.lastSeenAt.getTime(),
-					connected: connections.machine(machine.id).length > 0 || backed(machine.id),
-					version: connections.machine(machine.id).find(value => value.version)?.version ?? null,
-					...described(connections.machine(machine.id), machine),
-					reauthorize: !!machine.reauthorizeAt,
-					store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
-					resources: resourcesShown(machine),
-					work: await workOn(machine.id, machineUser(machine)),
-				}))),
-				...await Promise.all(teammates.map(async ({ machine, repositories }) => ({
-					...await teammateFacts(machine),
-					repositories,
-					// Only the viewer's own favorite, never its owner's.
-					favorite: machine.id === favorite,
-					connected: connections.machine(machine.id).length > 0 || backed(machine.id),
-					// The resources their work gets there, which only its owner changes.
-					resources: resourcesShown(machine),
-				}))),
-			],
+			machines: await Promise.all(machines.map(async machine => ({
+				id: machine.id,
+				label: machine.label,
+				// The checkouts it said it has; it serves every repository its owner can push to.
+				repositories: [
+					...new Set([
+						...machine.repositories.map(value => value.repository),
+						...connections.machine(machine.id).flatMap(value =>
+							value.checkouts.map(checkout => checkout.repository)
+						),
+					]),
+				],
+				autoRun: machine.autoRun,
+				// Its chopin is from before guest launches, so it takes none of the team's work
+				// until its owner updates it (a Windows one takes none yet whatever its release).
+				...(tooOld(machine.id) ? { guestsUpdate: true } : {}),
+				createdAt: machine.createdAt.getTime(),
+				lastSeenAt: machine.lastSeenAt.getTime(),
+				connected: connections.machine(machine.id).length > 0 || backed(machine.id),
+				version: connections.machine(machine.id).find(value => value.version)?.version ?? null,
+				...described(connections.machine(machine.id), machine),
+				reauthorize: !!machine.reauthorizeAt,
+				store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
+				resources: resourcesShown(machine),
+				work: await workOn(machine.id, machineUser(machine)),
+			}))),
 		});
 	});
+	/**
+	 * Whether a connected machine's chopin is too old to take the team's work: none of its live
+	 * connections runs a guest launch apart (P3). A Windows machine takes none yet, whatever its
+	 * release (P2), so it is never told to update for that.
+	 */
+	function tooOld(machineId: string) {
+		let live = connections.machine(machineId);
+		return live.length > 0 && !live.some(value => value.about?.guests)
+			&& !live.some(value =>
+				value.about?.sandbox?.engine === "windows"
+				|| !!value.about?.capabilities?.includes("os:windows")
+			);
+	}
 	/**
 	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
 	 * holding its slots or waiting for one (with their place in line), the investigations bound to
@@ -4085,7 +3492,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			user: requesterOf(item),
 			queued: item.state === "queued",
 		}));
-		let waiting = connections.fairly(machineId, investigations.filter(item => item.queued));
+		let waiting = investigations.filter(item => item.queued);
 		for (let item of investigations) {
 			found.push({
 				kind: "investigation",
@@ -4536,13 +3943,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			reason: "no-room" | "no-capable-connected";
 		}>();
 		for (let item of poolQueue.waiting()) {
+			// What a pool machine needs to take it: the document's needs and the pool's default OS.
+			let needs = needsOnPool(item.needs).toSorted();
 			let capable = shown.filter(machine =>
-				machine.connected && !machine.draining && !lacking(machine.capabilities, item.needs).length
+				machine.connected && !machine.draining && !lacking(machine.capabilities, needs).length
 			);
 			if (capable.some(machine => poolRoom(machine.id, item, poolQueue.admittedTo(machine.id)))) {
 				continue;
 			}
-			let needs = item.needs.toSorted();
 			let reason = capable.length ? "no-room" as const : "no-capable-connected" as const;
 			let key = `${item.kind}\n${needs.join(",")}\n${reason}`;
 			let group = groups.get(key) ?? { needs, kind: item.kind, count: 0, oldestWaitMs: 0, reason };
@@ -4629,119 +4037,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		connections.wakeMachine(machine.id);
 		return json({ resources: resourcesShown({ ...machine, resourceLimits: saved }) });
 	});
-	/**
-	 * A person sets one of their machines, or a teammate's machine listed to them (shared, its owner
-	 * and they able to push to a repository), as their favorite, which Automatic prefers, or clears
-	 * it. Only one machine is a person's favorite.
-	 */
-	route("POST", "/api/connector/machines/:id/favorite", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let { favorite } = z.object({ favorite: z.boolean() }).strict().parse(await body(request));
-		let userId = session.user.id;
-		// Replacing the favorite needs the stored one known first.
-		await readChoices();
-		let own = (await auth.machines.list(userId)).some(machine => machine.id === params.id);
-		// The pool, `POOL_CHOICE`, may be anyone's favorite while it has machines.
-		let pool = params.id === POOL_CHOICE
-			&& (!favorite || (await auth.storage.machines.pool()).length > 0);
-		let listed = own || pool || (favorite
-			? (await listedTo(
-				session,
-				(await sharedByOthers(userId)).filter(machine => machine.id === params.id),
-			)).length > 0
-			: connections.favorite(userId) === params.id);
-		if (!listed) fail("not-found");
-		if (favorite || connections.favorite(userId) === params.id) {
-			let machineId = favorite ? params.id : undefined;
-			let changed = await changingFavorites(params.id, async () => {
-				let changed = connections.favorite(userId) !== machineId;
-				await auth.storage.machines.favor(
-					{ userId, ...(machineId ? { machineId } : {}) },
-					auth.clock(),
-				);
-				connections.favor(userId, machineId);
-				return changed;
-			});
-			// Default machine's Planners of the person's documents follow the new favorite.
-			for (let channel of changed ? await created(userId) : []) {
-				await reachShared(channel);
-				await redefault(
-					channel,
-					label =>
-						`${session.user.login} changed their favorite machine, so ${label} stopped running `
-						+ "this document's Planner.",
-				);
-			}
-		}
-		return json({ favorite: connections.favorite(userId) ?? null });
-	});
-	/**
-	 * The owner shares a machine with teammates, or stops. Shared, teammates can see and choose it,
-	 * and it may run the Planner of a document on Default machine whose creator has no machine of
-	 * their own that can, in a repository its owner can push to. Stopping takes no new teammate
-	 * documents, clears the teammates' choices of it, and ends the Planners it runs for them: at
-	 * once where idle, else once their current work finishes.
-	 */
-	route("POST", "/api/connector/machines/:id/shared", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let { shared } = z.object({ shared: z.boolean() }).strict().parse(await body(request));
-		let userId = session.user.id;
-		await readChoices();
-		let found = await changingFavorites(params.id, async () => {
-			let found = await auth.machines.share(params.id, userId, shared);
-			// Storage forgot teammates' favorites of it with the sharing.
-			if (found && !shared) connections.unfavor(params.id, userId);
-			return found;
-		});
-		if (!found) fail("not-found");
-		finishing.delete(params.id);
-		let teammates: ChannelRecord[] = [];
-		if (!shared) {
-			// A teammate's choice of the machine ends with the sharing, so it never holds back their
-			// own work; the Planner it placed there finishes and stops as Default machine's does.
-			// Only a document the machine ran, was asked to run or was placing the Planner of, or
-			// that someone uses, is then given to Default machine; any other just loses the choice.
-			for (let { documentId, owner } of connections.choosing(params.id)) {
-				if (owner === userId) continue;
-				let channel = await auth.storage.channels.get(documentId);
-				let ran = !!channel && (
-					options.attachments?.()?.holding(documentId)?.machineId === params.id
-					|| !!dispatched.get(params.id)?.has(documentId)
-					|| placedChoices(channel).includes(params.id)
-				);
-				await auth.storage.machines.choose({ channelId: documentId, userId: owner }, auth.clock());
-				connections.choose(documentId, owner, undefined);
-				options.chosen?.(documentId, owner);
-				if (!ran && !inUse.has(documentId)) continue;
-				defaults.set(documentId, params.id);
-				inUse.set(documentId, auth.clock().getTime());
-			}
-			for (let [documentId, machineId] of defaults) {
-				if (machineId !== params.id) continue;
-				let channel = await auth.storage.channels.get(documentId);
-				if (channel && channel.createdBy !== userId) teammates.push(channel);
-			}
-			// A teammate mid-reply, mid-question or mid-run keeps the Planner until it finishes;
-			// recorded before sharing ends, so no poll in between moves it.
-			let busy = new Set(
-				teammates.filter(channel => options.attachments?.()?.busy(channel.id)).map(value =>
-					value.id
-				),
-			);
-			if (busy.size) finishing.set(params.id, { login: session.user.login, documents: busy });
-			for (let key of reach.keys()) if (key.startsWith(`${params.id}\n`)) reach.delete(key);
-		}
-		connections.share(params.id, shared);
-		for (let channel of teammates) {
-			if (!finishing.get(params.id)?.documents.has(channel.id)) {
-				await redefault(channel, stoppedSharing(session.user.login));
-			}
-		}
-		await plannersMoved(params.id, userId, shared);
-		return json({ shared });
-	});
 	route("POST", "/api/connector/machines/:id/revoke", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
@@ -4759,125 +4054,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !!options.attachments?.()?.machineBacked(machineId);
 	}
 	/**
-	 * The caller's own machines, whatever repositories they have checkouts of, and the machines
-	 * teammates share that serve the document's repository while their owners can push to it (for
-	 * a caller who can push to it too); the one they chose for a document (null for automatic), and
-	 * the machine automatic would use now. A machine is connected for the document when one of its
-	 * live connections serves its repository.
+	 * Where a document's work runs, as a person sees it beside the document, read-only: what it needs
+	 * of a machine, who runs its Planner and where (`plannerState`), and the person's own machines,
+	 * by which a page names one of them ("your machine"). Nobody chooses: the line places it.
 	 */
-	async function machineChoice(userId: string, channel: ChannelRecord, canPush: boolean) {
-		let { id: documentId, repositoryId } = channel;
-		await readChoices();
-		let pool = await poolShown(channel);
-		let serving = await auth.machines.list(userId);
-		let chosen = connections.chosen(documentId, userId);
-		let others = canPush ? await sharedByOthers(userId) : [];
-		let teammates = others.length
-			? await sharedServing(others, async () => [{
-				id: repositoryId,
-				owner: channel.repositoryOwner,
-				name: channel.repositoryName,
-			}])
-			: [];
-		let favorite = connections.favorite(userId);
-		// What Automatic would use now, shown beside it even while a machine is chosen: the
-		// favorite where it is a teammate's machine listed here, else the person's own.
-		let automatic: Connection | undefined;
-		let live = [
-			...connections.shared(repositoryId, userId).filter(value =>
-				value.machineId === favorite && teammates.some(({ machine }) => machine.id === favorite)
-			),
-			...connections.candidates(repositoryId, userId, documentId, null),
-		];
-		for (let connection of live) {
-			if (!await busy(connection)) {
-				automatic = connection;
-				break;
-			}
-		}
-		automatic ??= live[0];
-		// With no connection of its own yet in this process (a deploy just replaced the last), a
-		// machine whose backend holds the document's Planner is still the machine it runs on.
-		let carried = options.attachments?.()?.holding(documentId);
-		let automaticId = automatic?.machineId
-			?? (carried?.attached && carried.userId === userId ? carried.machineId : undefined);
-		let label = (id: string) =>
-			serving.find(machine => machine.id === id)?.label
-				?? teammates.find(({ machine }) => machine.id === id)?.machine.label ?? null;
-		let capable = (machineId: string) => {
-			let live = connections.machine(machineId);
-			return live.length
-				? live.some(value => serves(value, repositoryId) && runsPlanners(value))
-				: !!options.planners && auth.machines.durable
-					&& !!connections.about(machineId)?.plannerCommand;
-		};
+	async function placement(userId: string, channel: ChannelRecord) {
+		let own = await auth.machines.list(userId);
 		return {
-			choice: chosen ?? null,
-			/** What a machine must have to take a teammate's or pool launch of the document. */
 			needs: channel.needs ?? [],
-			/**
-			 * The pool, which takes the document's work for someone with no machine of their own, or
-			 * who chose it: how many of its machines have what the document needs, and how many of
-			 * those are connected now. Null where there is no pool, or none of its machines would do.
-			 */
-			pool,
-			/** The caller's favorite machine, theirs or a teammate's, which Automatic prefers where it serves the repository. */
-			favorite: favorite ?? null,
-			planner: plannerState(userId, channel, serving),
-			// Where its Planner runs is the creator's choice, once they made one: another person's
-			// choice runs only their own builds and runs.
-			...(userId !== channel.createdBy && connections.chosen(documentId, channel.createdBy)
-				? { creatorDecides: true as const }
-				: {}),
-			// Automatic is the pool for someone who favors it, or has no machine that takes the work.
-			automatic: (favorite === POOL_CHOICE || !automaticId) && await poolShown(channel)
-				? { id: POOL_CHOICE, label: POOL_LOGIN, favorite: favorite === POOL_CHOICE }
-				: automaticId
-				? { id: automaticId, label: label(automaticId), favorite: automaticId === favorite }
-				: null,
-			machines: [
-				...serving.map(machine => {
-					let live = connections.machine(machine.id);
-					return {
-						id: machine.id,
-						label: machine.label,
-						teammate: false,
-						connected: live.some(value => serves(value, repositoryId)) || backed(machine.id),
-						reauthorize: !!machine.reauthorizeAt,
-						createdAt: machine.createdAt.getTime(),
-						lastSeenAt: machine.lastSeenAt.getTime(),
-						version: live.find(value => value.version)?.version ?? null,
-						...described(live),
-						// An offline machine keeps its server or computer icon.
-						service: live.length
-							? live.some(value => value.about?.service)
-							: !!connections.about(machine.id)?.service,
-						// Whether it can run the document's Planner when chosen: it has a Planner command.
-						runsPlanners: capable(machine.id),
-					};
-				}),
-				...await Promise.all(teammates.map(async ({ machine }) => ({
-					...await teammateFacts(machine),
-					connected: connections.machine(machine.id).some(value => serves(value, repositoryId))
-						|| backed(machine.id),
-					runsPlanners: capable(machine.id),
-				}))),
-				// The pool, chosen as a whole: any of its machines that has what the document needs.
-				...pool
-					? [{
-						id: POOL_CHOICE,
-						label: pool.label,
-						teammate: false,
-						pool: true,
-						connected: pool.connected > 0,
-						createdAt: 0,
-						lastSeenAt: 0,
-						version: null,
-						service: true,
-						runsPlanners: !!options.planners && auth.machines.durable,
-					}]
-					: [],
-			],
+			planner: await plannerState(userId, channel, own),
+			// The person's own machines, so the one a Planner of theirs runs on is drawn as it stands.
+			machines: own.map(machine => {
+				let live = connections.machine(machine.id);
+				return {
+					id: machine.id,
+					label: machine.label,
+					connected: live.some(value => serves(value, channel.repositoryId)) || backed(machine.id),
+					reauthorize: !!machine.reauthorizeAt,
+					createdAt: machine.createdAt.getTime(),
+					lastSeenAt: machine.lastSeenAt.getTime(),
+					version: live.find(value => value.version)?.version ?? null,
+					...described(live),
+					// An offline machine keeps its server or computer icon.
+					service: live.length
+						? live.some(value => value.about?.service)
+						: !!connections.about(machine.id)?.service,
+				};
+			}),
 		};
 	}
 	/**
@@ -4910,128 +4113,66 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		return found;
 	}
-	/** The pool as a document's machine menu shows it: its machines that would do, connected or not. */
-	async function poolShown(channel: ChannelRecord) {
-		let needs = needsOnPool(channel.needs);
-		let capable = (await auth.storage.machines.pool()).filter(machine =>
-			!lacking(machine.capabilities, needs).length
-		);
-		if (!capable.length) return null;
-		return {
-			label: POOL_LOGIN,
-			machines: capable.length,
-			connected:
-				capable.filter(machine => connections.machine(machine.id).some(takesGuests)).length,
-		};
-	}
 	/**
-	 * Who runs the document's Planner, as its chooser sees it, or null when Chopin does not run
-	 * Planners on machines: `held` by another account (named), `attached` through the caller's own
-	 * account (with which of their machines, if one), `disconnected` when that account's Planner
-	 * dropped with its work kept for it, `starting` while the machine chosen for it, or Default
-	 * machine's for its creator, has yet to attach, else `none`.
+	 * Who runs the document's Planner, as a person sees it, or null when Chopin does not run Planners
+	 * on machines: `held` by another account (named), `attached` through the person's own account
+	 * (with which of their machines, if one), `disconnected` when that account's Planner dropped with
+	 * its work kept for it, `starting` while the machine the line placed it on has yet to attach,
+	 * `waiting` while it waits in the line for a machine, else `none`. The machine is named by its
+	 * id where it is the person's own, else by its label and its owner's login, or as the pool.
 	 */
-	function plannerState(userId: string, channel: ChannelRecord, serving: Array<{ id: string }>) {
+	async function plannerState(userId: string, channel: ChannelRecord, own: Array<{ id: string }>) {
 		if (!options.planners || !auth.machines.durable) return null;
+		let mine = (id: string | undefined) => !!id && own.some(value => value.id === id);
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder && holder.userId !== userId) {
 			return { state: "held" as const, login: holder.login, machine: null };
 		}
 		if (holder?.attached) {
-			let machine = serving.some(value => value.id === holder.machineId) ? holder.machineId! : null;
-			return { state: "attached" as const, login: holder.login, machine };
+			return {
+				state: "attached" as const,
+				login: holder.login,
+				machine: mine(holder.machineId) ? holder.machineId! : null,
+			};
 		}
 		if (holder?.disconnected) {
-			let machine = serving.some(value => value.id === holder.machineId) ? holder.machineId! : null;
-			return { state: "disconnected" as const, login: holder.login, machine };
+			return {
+				state: "disconnected" as const,
+				login: holder.login,
+				machine: mine(holder.machineId) ? holder.machineId! : null,
+			};
 		}
-		// Its creator is told where a member's choice that can run it places it, as Default would.
-		let machine = plannerMachine(channel, userId)
-			?? (userId === channel.createdBy ? placedChoices(channel)[0] : undefined);
-		if (machine && readyFor(machine, channel, userId)) {
-			// A teammate's shared machine says whose it is; the caller's own is named by its id.
-			let teammate = connections.machine(machine).find(value => value.owner !== userId);
-			return { state: "starting" as const, login: teammate?.login ?? null, machine };
+		let starting = await plannerStarting(channel.id);
+		if (starting?.machineId === POOL_CHOICE) {
+			return {
+				state: "waiting" as const,
+				login: null,
+				machine: null,
+				...(starting.waiting ? { place: starting.waiting } : {}),
+			};
+		}
+		if (starting) {
+			let machine = await auth.storage.machines.get(starting.machineId);
+			return {
+				state: "starting" as const,
+				login: mine(starting.machineId) ? null : starting.login,
+				machine: mine(starting.machineId) ? starting.machineId : null,
+				...(!mine(starting.machineId) && machine
+					? { label: machine.owner.kind === "pool" ? POOL_LOGIN : machine.label }
+					: {}),
+				...(machine?.owner.kind === "pool" ? { pool: true as const } : {}),
+			};
 		}
 		return { state: "none" as const, login: null, machine: null };
 	}
+	/** Where a document's work runs, read-only. */
 	route("GET", "/api/documents/:id/machine", async (request, params) => {
-		let { session, channel, repository } = await access(
+		let { session, channel } = await access(
 			await auth.sessions.authenticate(request),
 			params.id,
 			false,
 		);
-		return json(
-			await machineChoice(
-				session.user.id,
-				channel,
-				repository.permissions.push || repository.permissions.admin,
-			),
-		);
-	});
-	/** Choose one of the caller's machines for a document's work, or null for automatic. */
-	route("POST", "/api/documents/:id/machine", async (request, params) => {
-		let { session, channel } = await access(
-			await auth.sessions.authenticate(request),
-			params.id,
-			true,
-		);
-		let { machine } = z.object({ machine: z.string().min(1).max(100).nullable() }).strict().parse(
-			await body(request),
-		);
-		let userId = session.user.id;
-		// Choosing replaces a stored choice, so the stored ones must be known first.
-		await readChoices();
-		if (machine !== null) {
-			let current = await machineChoice(userId, channel, true);
-			if (
-				machine === POOL_CHOICE
-					? !current.pool
-					: !current.machines.some(value => value.id === machine)
-			) {
-				let owned = (await auth.machines.list(userId)).some(value => value.id === machine);
-				fail(owned ? "repository-unserved" : "not-found");
-			}
-		}
-		await auth.storage.machines.choose(
-			{ channelId: channel.id, userId, ...(machine ? { machineId: machine } : {}) },
-			auth.clock(),
-		);
-		// Where the person's Planner of the document runs now, chosen or Default machine's; and the
-		// machines members' choices place it on, while its creator chose none.
-		let previous = plannerMachine(channel, userId);
-		let placing = connections.chosen(channel.id, channel.createdBy) ? [] : ableChoices(channel);
-		connections.choose(channel.id, userId, machine ?? undefined);
-		// Default machine picks again for its creator, as for any change of choice.
-		if (userId === channel.createdBy) defaults.delete(channel.id);
-		let next = plannerMachine(channel, userId);
-		// The machines that stop: the one that ran it, unless it is the one that runs it now.
-		let stops = new Set(previous && previous !== next ? [previous] : []);
-		// A choice that places the Planner also ends it on every other machine that runs it, was
-		// asked to, or was placing it, and the other members' choices of those machines with it, so
-		// none takes it back. The creator's always places it. A member's does only where its machine
-		// can run it for them now; one that cannot (a machine without a Planner command, an offline
-		// one, one whose owner can't push) is stored and stops nothing else: the Planner keeps
-		// running where it is, a reply under way included, and the machine takes it once it can and
-		// the Planner there has ended.
-		let places = userId === channel.createdBy
-			|| machine !== null && placesPlanner(channel, userId)
-				&& placedChoices(channel).includes(machine);
-		if (places) {
-			for (let machineId of await displaced(channel, userId, [next, previous], placing)) {
-				stops.add(machineId);
-			}
-		}
-		// The new machine starts.
-		await stopDisplaced(
-			channel,
-			stops,
-			`${session.user.login} chose ${machine ? "another machine" : "Default machine"}`,
-		);
-		connections.wake(channel.repositoryId);
-		options.chosen?.(channel.id, userId);
-		options.plannerStatus?.(channel.id);
-		return json(await machineChoice(userId, channel, true));
+		return json(await placement(session.user.id, channel));
 	});
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
@@ -5055,8 +4196,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Planner may have changed.
 	 */
 	function needsChanged(channel: ChannelRecord) {
-		// What of it waits in the pool's line needs them from now on.
-		poolQueue.renew(channel.id, needsOnPool(channel.needs));
+		// What of it waits in the line needs them from now on (a pool machine adding its default OS).
+		poolQueue.renew(channel.id, channel.needs ?? []);
 		connections.wake(channel.repositoryId);
 		options.plannerStatus?.(channel.id);
 	}
@@ -5142,8 +4283,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				?? await sourceFor(connection, channel.id, undefined, session.user.id),
 			context: `Document revision ${context.revision}\n${context.source}`,
 		});
-		// On the pool it waits in the pool's line until a pool machine admits it.
+		// It waits in the line until a machine admits it: a new attempt anew, wherever an earlier
+		// attempt of it was admitted.
 		if (connection === poolPlace) {
+			poolQueue.release(result.id);
 			poolQueue.enqueue({
 				id: result.id,
 				kind: "run",
@@ -5151,11 +4294,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				documentId: params.id,
 				repositoryId: channel.repositoryId,
 				at: Date.now(),
-				needs: needsOnPool(channel.needs),
+				needs: channel.needs ?? [],
 				alone: true,
 			});
-			connections.wakePool();
-		} else connections.use(params.id, connection.id);
+			// A machine with room takes it now, as its next poll would.
+			await admitNow();
+			return json(publicInvestigation(await service.store.get(result.id) ?? result));
+		}
+		connections.use(params.id, connection.id);
 		return json(publicInvestigation(result));
 	});
 	route("POST", "/api/documents/:id/experiments/:experiment/retry", async (request, params) => {
@@ -5191,14 +4337,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let live = connections.machine(machineId);
 		connections.revokeMachine(machineId, code);
 		let pooled = (await auth.storage.machines.get(machineId))?.owner.kind === "pool";
-		if (pooled) await poolMachineLost(machineId);
+		// What the line gave it and it hadn't started goes back in the line; a pool machine's started
+		// launches end as lost too.
+		await (pooled ? poolMachineLost : poolDrained)(machineId);
 		await stopPlanners(
 			machineId,
 			label =>
 				`${label} was disconnected from Chopin, so it stopped running this document's Planner.`,
 		);
-		// Storage forgets a revoked machine's choices with it.
-		if (code === undefined) connections.unchoose(machineId);
 		// The pool's launches were handed back or ended as lost above; one whose copy there isn't
 		// ended yet waits in `poolCopies`, never ended here as its machine gone.
 		if (pooled) return;
@@ -5373,6 +4519,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * it can't find there refuses the work with `plan-source-unavailable`. A teammate's work there
 	 * (`requester` isn't the machine's owner) never starts from the owner's own checkout, and reads
 	 * GitHub as the requester may, with the App's reader for the repository.
+	 *
+	 * Work asked for in the line (`poolPlace`) may run on any machine that takes it, so it starts
+	 * from GitHub, read as the requester with the App's reader. Without the App, or where it can't
+	 * read the repository, it starts as it would on the requester's own connected machine, and only
+	 * their own machines take it (`appReaches`).
 	 */
 	async function sourceFor(
 		connection: Connection,
@@ -5382,6 +4533,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<Source> {
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel) fail("not-found");
+		if (connection === poolPlace) {
+			// Of their own, one with a checkout of the repository first.
+			let mine = connections.list(channel.repositoryId, requester);
+			let own = mine.find(value => !!checkoutOf(value, channel.repositoryId)) ?? mine[0];
+			if (!own) return sourceAs(connection, channel, plan, requester);
+			if (options.app) {
+				try {
+					return await sourceAs(connection, channel, plan, requester);
+				} catch (error) {
+					if (!(error instanceof ExperimentError) || error.code !== "repository-forbidden") {
+						throw error;
+					}
+				}
+			}
+			return sourceAs(own, channel, plan, requester);
+		}
+		return sourceAs(connection, channel, plan, requester);
+	}
+	async function sourceAs(
+		connection: Connection,
+		channel: ChannelRecord,
+		plan: PlanSource | undefined,
+		requester: string,
+	): Promise<Source> {
 		let repository = {
 			id: channel.repositoryId,
 			owner: channel.repositoryOwner,
@@ -5423,7 +4598,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				fail(
 					"plan-source-unavailable",
 					`The plan's commit ${plan.commit.slice(0, 7)} on ${plan.branch} isn't in `
-						+ `${found.fullName} on GitHub.`,
+						+ `${found.fullName} on GitHub. Push it, or rebuild the plan.`,
 				);
 			}
 			return {
@@ -5672,17 +4847,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (poll.busy || (await machineWork(connection, ["running", "publishing"])).length) {
 						return;
 					}
-					// A machine that drains starts nothing new. Its owner's first, then everyone else's in
-					// turn, each under their cap and while the machine may still take it.
+					// A machine that drains starts nothing new. What the line gave it, oldest first, while
+					// it may still take it.
 					if (connection.about?.draining) return;
-					let waiting = (await work(connection, ["queued"])).map(item => ({
-						id: item.id,
-						user: requesterOf(item),
-						documentId: item.documentId,
-					}));
-					for (let item of connections.fairly(connection.machineId, waiting)) {
-						if (!connections.underCap(connection.machineId, item.user)) continue;
-						if (await mayTake(connection, item.user, item.documentId)) {
+					let waiting = (await work(connection, ["queued"])).toSorted((a, b) =>
+						a.createdAt - b.createdAt
+					);
+					for (let item of waiting) {
+						if (await mayTake(connection, requesterOf(item), item.documentId)) {
 							return { id: item.id, kind: "experiment" };
 						}
 					}
@@ -5763,7 +4935,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							await service.stop(
 								id,
 								"interrupted",
-								"This machine no longer takes your work. Choose another machine and run it again.",
+								"This machine no longer takes your work. Run it again for another machine to take it.",
 							);
 							fail("invalid-state");
 						}
@@ -5786,10 +4958,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						fail("invalid-state");
 					}
 					let claimed = await service.claim(id, connection.id);
-					// A claim repeated after its answer was lost was its turn already.
-					if (offered.state === "queued") {
-						connections.served(connection.machineId, requesterOf(claimed));
-					}
 					return {
 						input: claimed.input,
 						generation: claimed.generation,
@@ -5954,14 +5122,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// GitHub tokens revoked too, whatever the rest of the sweep meets.
 		await appTokens?.check();
 		announceStalled();
-		await finishShared().catch(error =>
-			console.error("chopin: could not stop a machine's finished teammate Planners -", error)
-		);
 		await plannersIdle().catch(error =>
 			console.error("chopin: could not stop an unused document's Planner -", error)
 		);
 		// Automatic work (rebuilds, prototypes) resumes once the stored choices can be read.
-		await readChoices().catch(() => {});
 		keys.sweep();
 		await service.recover();
 		await readPoolPaired();
@@ -5995,7 +5159,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						documentId: value.documentId,
 						repositoryId: channel.repositoryId,
 						at: value.createdAt,
-						needs: needsOnPool(channel.needs),
+						needs: channel.needs ?? [],
 						alone: true,
 					});
 				}
@@ -6055,10 +5219,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		body,
 		json,
 		sweep,
-		refuseOffline,
 		takers,
 		mayTake,
-		machineChoices: readChoices,
 		plannerChanged,
 		plannerUsed,
 		plannerStarting,
@@ -6121,15 +5283,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (build.machineId) poolQueue.adopt(await buildItem(build, documentId), build.machineId);
 			},
 			/**
-			 * A build a pool machine was given but can no longer take (it drains, or lacks what its
-			 * document now needs) goes back in the pool's line at its place, needing what its document
-			 * needs now; or, when no pool machine has that, it ends saying so. Called under its
-			 * document's lock, so the pool's is never waited on here.
+			 * A build a machine was given but can no longer take (it drains, or lacks what its document
+			 * now needs) goes back in the line at its place, needing what its document needs now; or,
+			 * when no machine that could take it has that, it ends saying so. Called under its
+			 * document's lock, so the line's is never waited on here.
 			 */
 			async handBack(build: BuildRequest, documentId: string) {
 				let item = await buildItem(build, documentId);
-				let machines = await auth.storage.machines.pool();
-				if (!machines.some(machine => !lacking(machine.capabilities, item.needs).length)) {
+				try {
+					await takers(build.user, build.repositoryId, documentId);
+				} catch (error) {
+					if (!(error instanceof ExperimentError) || error.code !== "no-capable-machine") {
+						throw error;
+					}
 					poolQueue.release(build.id);
 					return NO_CAPABLE;
 				}
@@ -6156,6 +5322,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				poolQueue.requeue(buildId);
 				connections.wakePool();
 			},
+			/** Every connected machine takes what it can from the line now. */
+			admitNow,
+			/**
+			 * Whether a connected machine may take a person's work in a repository now: one of their own,
+			 * or, with the App, anyone else's that runs guest launches.
+			 */
+			connected: (userId: string, repositoryId: string) =>
+				connections.list(repositoryId).some(value =>
+					!value.about?.draining && (value.owner === userId || !!options.app && takesGuests(value))
+				),
 			/** Where a waiting pool launch stands in the pool's line, from 1. */
 			position: (id: string) => poolQueue.position(id),
 		},

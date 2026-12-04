@@ -76,8 +76,6 @@ export type PairMachine = {
 	label: string;
 	repositories: MachineRepository[];
 	autoRun: boolean;
-	/** Whether teammates may choose this machine for their documents' Planners, builds and runs. */
-	shared?: boolean;
 	/** The machine's own GitHub authorization; GitHub refresh tokens are single-use, never shared. */
 	grant?: GitHubTokenGrant;
 };
@@ -124,7 +122,6 @@ export class Machines {
 			label: input.label,
 			repositories: input.repositories,
 			autoRun: input.autoRun,
-			...(input.shared ? { shared: true } : {}),
 			tokenHash: digest(token),
 			createdAt: now,
 			lastSeenAt: now,
@@ -196,18 +193,9 @@ export class Machines {
 		return this.#storage.machines.list(userId);
 	}
 
-	/** Every live machine its owner shares with teammates. */
-	shared(): Promise<StoredMachine[]> {
-		return this.#storage.machines.shared();
-	}
-
 	/** Rename the owner's live machine; false for another person's or a revoked one. */
 	rename(id: string, userId: string, label: string): Promise<boolean> {
 		return this.#storage.machines.rename(id, userId, label);
-	}
-
-	share(id: string, userId: string, shared: boolean): Promise<boolean> {
-		return this.#storage.machines.share(id, userId, shared);
 	}
 
 	async revoke(id: string, userId: string): Promise<boolean> {

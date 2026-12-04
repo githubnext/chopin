@@ -1,7 +1,7 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Source } from "@chopin/experiment";
 import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
-import { admit, DEFAULT_CAPS, fairOrder, Turns, under } from "./fair-share";
+import { DEFAULT_CAPS, fairOrder, Turns } from "./fair-share";
 import type { Caps, Turn } from "./fair-share";
 import { fail, fingerprint } from "./service";
 import { machineUser } from "../storage/model";
@@ -32,12 +32,6 @@ export type Connection = {
 	 * Stored with the machine, so a reconnect keeps it.
 	 */
 	autoRun?: boolean;
-	/**
-	 * Its owner shares the machine with teammates, who may choose it for a document's work; Default
-	 * machine may also run the Planner of a document whose creator has no machine that can. Stored
-	 * with the machine.
-	 */
-	shared?: boolean;
 	/** The chopin release that opened it, when it said; known only while it is connected. */
 	version?: string;
 	/**
@@ -78,7 +72,6 @@ export type Approval = {
 	owner: string;
 	login: string;
 	autoRun: boolean;
-	shared?: boolean;
 	repositoryId?: string;
 };
 type Pending = {
@@ -236,14 +229,11 @@ export class Connections {
 	 * Which of the machine's connections a build is bound to is the build's own `connectionId`.
 	 */
 	#slots = new Map<string, { held: Held[]; waiting: Waiting[] }>();
-	/**
-	 * Whose turn it is on each machine that takes several people's builds, by machine: its owner's
-	 * go first, and everyone else's in turn.
-	 */
+	/** Whose turn it is on each machine that takes several people's builds, by machine. */
 	#turns = new Map<string, Turns>();
 	/**
-	 * How many builds one person may have holding slots at once on a machine that isn't theirs, and
-	 * how many Planners there; the operator sets them.
+	 * How many Planners, and builds and investigations together, one person may run at once from the
+	 * line every machine takes from, unless the operator set theirs; the operator sets them.
 	 */
 	caps: Caps = DEFAULT_CAPS;
 	/**
@@ -252,12 +242,6 @@ export class Connections {
 	 */
 	#recovering = false;
 	#used = new Map<string, string>();
-	/** Each person's machine for a document, keyed by document and person; none is automatic. */
-	#choices = new Map<string, string>();
-	/** Each person's favorite machine, which Automatic prefers, by person. */
-	#favorites = new Map<string, string>();
-	/** False from unread() until restore(): the stored choices could not be read yet. */
-	#choicesRead = true;
 	#locks = new Map<string, Promise<unknown>>();
 	/** What each machine's newest connection said about it, kept once it disconnects. */
 	#about = new Map<string, About>();
@@ -374,7 +358,6 @@ export class Connections {
 			owner: string;
 			login: string;
 			autoRun: boolean;
-			shared?: boolean;
 			version?: string;
 			protocol?: number;
 		},
@@ -404,7 +387,6 @@ export class Connections {
 			anyRepository,
 			expiresAt: this.now() + CONNECTION_MS,
 			autoRun: machine.autoRun,
-			...(machine.shared ? { shared: true } : {}),
 			...(machine.version ? { version: machine.version } : {}),
 			...(machine.protocol !== undefined ? { protocol: machine.protocol } : {}),
 			about: this.#drained.has(machine.id) ? { ...about, draining: true } : about,
@@ -418,26 +400,13 @@ export class Connections {
 		this.#tokens.set(fingerprint(token), { connectionId: connection.id });
 		return { connection, token };
 	}
-	/** Its owner shared a machine with teammates or stopped: its live connections follow at once. */
-	share(machineId: string, shared: boolean) {
-		for (let connection of this.machine(machineId)) {
-			if (shared) connection.shared = true;
-			else delete connection.shared;
-		}
+	/** Whether any machine is connected now. */
+	any() {
+		return this.all().length > 0;
 	}
-	/**
-	 * Live connections of machines their owners share with teammates, other than `owner`'s, that
-	 * serve a repository and take guest launches: each owner's favorite first, then the most
-	 * recently heard from.
-	 */
-	shared(repositoryId: string, owner: string) {
-		return this.list(repositoryId).filter(value =>
-			value.shared && value.owner !== owner && takesGuests(value)
-		)
-			.sort((a, b) =>
-				Number(this.#favorites.get(b.owner) === b.machineId)
-				- Number(this.#favorites.get(a.owner) === a.machineId)
-			);
+	/** Every live connection, in the order they opened. */
+	all() {
+		return [...this.#connections.values()].filter(value => value.expiresAt > this.now());
 	}
 	/** Live connections of pool machines. */
 	pooled() {
@@ -523,58 +492,21 @@ export class Connections {
 			: this.#order(machineId).map(waiting => waiting.documentId);
 	}
 	/**
-	 * The builds waiting on a machine in the order they start, as admission takes them: its owner's
-	 * first, in line, then the others' in turn (`fairOrder`); and after all of those, a person's
-	 * that their cap holds back until one of theirs ends.
+	 * The builds waiting on a machine in the order they start: in turn by person (`fairOrder`), its
+	 * owner's like anyone's. The line every machine takes from holds people to their caps.
 	 */
 	#order(machineId: string) {
 		let turns = this.#turnsOn(machineId);
-		let owner = this.newest(machineId)?.owner;
-		let fair = fairOrder(
+		return fairOrder(
 			this.#slots.get(machineId)?.waiting ?? [],
-			owner,
 			user => turns.last(user),
 			waiting => waiting.user,
 		);
-		let free = admit(fair, owner, Infinity, (user, more) => this.#underCap(machineId, user, more));
-		return [...free, ...fair.filter(entry => !free.includes(entry))];
-	}
-	/** Whether `user` may hold `more` slots on a machine beside those they hold now. */
-	#underCap(machineId: string, user: string, more: number) {
-		return under(this.caps.runs, this.#working(machineId, user) + more);
 	}
 	#turnsOn(machineId: string) {
 		let turns = this.#turns.get(machineId) ?? new Turns();
 		this.#turns.set(machineId, turns);
 		return turns;
-	}
-	/** How many builds `user` asked for hold slots on a machine. */
-	#working(machineId: string, user: string) {
-		return (this.#slots.get(machineId)?.held ?? []).filter(held => held.user === user).length;
-	}
-	/**
-	 * Other work waiting on a machine (its investigations), in the order it starts there: its
-	 * owner's first, then everyone else's in the same turns as its builds.
-	 */
-	fairly<T extends { user: string }>(machineId: string, waiting: readonly T[]): T[] {
-		let turns = this.#turnsOn(machineId);
-		return fairOrder(
-			waiting,
-			this.newest(machineId)?.owner,
-			user => turns.last(user),
-			value => value.user,
-		);
-	}
-	/**
-	 * Whether `user` may start one more piece of work on a machine now, beside `running` of theirs
-	 * that holds no build slot: always on their own machine, else while under `caps.runs`.
-	 */
-	underCap(machineId: string, user: string, running = 0) {
-		return this.newest(machineId)?.owner === user || this.#underCap(machineId, user, running);
-	}
-	/** Work of `user`'s other than a build started on a machine: it was their turn. */
-	served(machineId: string, user: string) {
-		this.#turnsOn(machineId).served(user);
 	}
 	/** Whether a live connection's machine has a slot for another build. */
 	room(connectionId: string) {
@@ -592,8 +524,7 @@ export class Connections {
 	 * One that `existed` before (given back after a restart, or moved to its machine's new connection)
 	 * was asked for before any build asked for in the same millisecond since: it goes ahead of them,
 	 * whether they wait or hold a slot not claimed yet. `user` asked for it (its owner, unless said):
-	 * the owner's builds start first, and everyone else's in turn, each while they hold fewer slots
-	 * than `caps.runs`.
+	 * everyone's start in turn.
 	 */
 	take(
 		connectionId: string,
@@ -687,12 +618,22 @@ export class Connections {
 	recovering() {
 		this.#recovering = true;
 	}
+	/** Whether a starting process is still looking for the builds an earlier one left. */
+	get restoring() {
+		return this.#recovering;
+	}
 	/** The builds an earlier process left are back in line: what waits starts, earliest first. */
 	recovered() {
 		this.#recovering = false;
 		for (let machineId of this.#slots.keys()) this.#promote(machineId);
+		// What waits in the line may start too: every machine's poll looks again.
+		this.wakePool();
 	}
 	/** The documents whose builds hold a slot or wait for one on a machine. */
+	/** How many of a machine's build slots are held now. */
+	machineHeld(machineId: string) {
+		return this.#slots.get(machineId)?.held.length ?? 0;
+	}
 	machineDocuments(machineId: string): string[] {
 		let slots = this.#slots.get(machineId);
 		return slots
@@ -709,9 +650,12 @@ export class Connections {
 			let held = slots.held.filter(value => value.documentId !== documentId);
 			let waiting = slots.waiting.filter(value => value.documentId !== documentId);
 			if (held.length === slots.held.length && waiting.length === slots.waiting.length) continue;
+			let freed = held.length < slots.held.length;
 			slots.held = held;
 			slots.waiting = waiting;
 			this.#promote(machineId);
+			// A slot it frees may take what waits in the line: the machine's poll looks again.
+			if (freed) this.wakeMachine(machineId);
 			if (!slots.held.length && !slots.waiting.length) this.#slots.delete(machineId);
 		}
 	}
@@ -748,39 +692,25 @@ export class Connections {
 	}
 	/**
 	 * Fit what holds a machine's slots to how many builds it runs at once: past it, the latest
-	 * asked for of the builds not claimed yet go back into line by when they were asked for, which
-	 * puts them at its head, others' before its owner's; below it, what waits starts in `#order`:
-	 * the machine owner's builds first, earliest asked for first, then everyone else's in turn,
-	 * skipping a person who already holds `caps.runs` slots there, where that is set. A claimed build
-	 * keeps its slot, whatever the count.
+	 * asked for of the builds not claimed yet go back into the machine's line by when they were
+	 * asked for, which puts them at its head (one the line every machine takes from gave it goes
+	 * back there at its next poll); below it, what waits starts in `#order`, in turn by person. A
+	 * claimed build keeps its slot, whatever the count.
 	 */
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
 		if (!slots || this.#recovering) return;
 		let capacity = this.capacity(machineId);
-		let owner = this.newest(machineId)?.owner;
 		while (slots.held.length > capacity) {
-			// Others' slots go back before its owner's, so the owner's work still goes first.
-			let latest = (others: boolean) =>
-				slots.held.reduce<Held | undefined>(
-					(found, value) =>
-						!value.claimed && (value.user !== owner) === others
-							&& (!found || value.at >= found.at)
-							? value
-							: found,
-					undefined,
-				);
-			let back = latest(true) ?? latest(false);
-			if (!back) break;
-			this.#giveBack(machineId, back);
+			let latest = slots.held.reduce<Held | undefined>(
+				(found, value) => !value.claimed && (!found || value.at >= found.at) ? value : found,
+				undefined,
+			);
+			if (!latest) break;
+			this.#giveBack(machineId, latest);
 		}
 		let turns = this.#turnsOn(machineId);
-		let starting = admit(
-			this.#order(machineId),
-			owner,
-			capacity - slots.held.length,
-			(user, more) => this.#underCap(machineId, user, more),
-		);
+		let starting = this.#order(machineId).slice(0, Math.max(0, capacity - slots.held.length));
 		for (let entry of starting) {
 			slots.waiting = slots.waiting.filter(value => value !== entry);
 			slots.held.push({ ...entry, claimed: false, turn: turns.served(entry.user) });
@@ -792,146 +722,18 @@ export class Connections {
 		this.#used.set(documentId, connectionId);
 	}
 	/**
-	 * `owner`'s live connections that serve a repository and may take their work on `documentId`:
-	 * every machine of theirs on connector protocol 5 and up, whatever checkouts it has, and an
-	 * older one connected for this repository. Whether the machine's owner can push to it is
-	 * checked as the work is claimed. A chosen
-	 * machine's connections only, so an offline choice leaves none rather than falling back to
-	 * another machine. Automatic offers all of them: the owner's favorite machine first, then the
-	 * one last used for the document.
+	 * `owner`'s own live connections that serve a repository and take new work (none that drains),
+	 * the one last used for `documentId` first: where work Chopin starts by itself runs, never on
+	 * anyone else's machine (P4).
 	 */
-	candidates(
-		repositoryId: string,
-		owner: string,
-		documentId: string,
-		/** Null asks what automatic would pick, whatever the person chose. */
-		chosen: string | null | undefined = this.chosen(documentId, owner),
-	) {
-		// Until the stored choices are read, nobody knows which machine may take the work.
-		if (!this.#choicesRead && chosen !== null) return [];
+	candidates(repositoryId: string, owner: string, documentId: string) {
 		let last = this.#used.get(documentId);
-		let favorite = chosen ? undefined : this.#favorites.get(owner);
-		// A machine that drains takes nothing new.
-		return this.list(repositoryId, owner).filter(value =>
-			(!chosen || value.machineId === chosen) && !value.about?.draining
-		)
-			.sort((a, b) =>
-				Number(b.machineId === favorite) - Number(a.machineId === favorite)
-				|| Number(b.id === last) - Number(a.id === last)
-			);
+		return this.list(repositoryId, owner).filter(value => !value.about?.draining)
+			.sort((a, b) => Number(b.id === last) - Number(a.id === last));
 	}
-	/**
-	 * The live connections of the teammate's shared machine `machineId`, for `owner`. Whether its
-	 * owner can push to the repository is checked where work is queued and claimed.
-	 */
-	#sharedOn(repositoryId: string, owner: string, machineId: string | undefined) {
-		return !machineId || !this.#choicesRead
-			? []
-			: this.list(repositoryId).filter(value =>
-				value.machineId === machineId && value.owner !== owner && value.shared
-				&& takesGuests(value)
-			);
-	}
-	/** The live connections of the teammate's shared machine `owner` chose for `documentId`. */
-	chosenShared(repositoryId: string, owner: string, documentId: string) {
-		return this.#sharedOn(repositoryId, owner, this.chosen(documentId, owner));
-	}
-	/**
-	 * The live connections of the teammate's shared machine that is `owner`'s favorite, while they
-	 * chose no machine for `documentId`: Automatic prefers it where it serves the repository.
-	 */
-	favoriteShared(repositoryId: string, owner: string, documentId: string) {
-		return this.chosen(documentId, owner)
-			? []
-			: this.#sharedOn(repositoryId, owner, this.#favorites.get(owner));
-	}
-	/**
-	 * The connections that may take the work `owner` asks for on `documentId`: a teammate's shared
-	 * machine that is their favorite, then those candidates() offers, then the teammate's shared
-	 * machine they chose. Never for work Chopin starts by itself, which stays on its own owner's
-	 * machines.
-	 */
-	requested(repositoryId: string, owner: string, documentId: string) {
-		return [
-			...this.favoriteShared(repositoryId, owner, documentId),
-			...this.candidates(repositoryId, owner, documentId),
-			...this.chosenShared(repositoryId, owner, documentId),
-		];
-	}
-	/**
-	 * Whether a connection may take `person`'s work on `documentId` (its owner's unless said), as
-	 * candidates() decides. A teammate's machine takes only the work of someone who chose it, or,
-	 * where they chose none, made it their favorite.
-	 */
-	allows(documentId: string, connection: Connection, person = connection.owner) {
-		if (!this.#choicesRead) return false;
-		let chosen = this.chosen(documentId, person);
-		// A machine that drains takes nothing new of anyone's, its owner's rebuilds included.
-		return connection.owner === person
-			? (chosen === undefined || connection.machineId === chosen) && !connection.about?.draining
-			: connection.machineId === (chosen ?? this.#favorites.get(person)) && takesGuests(connection);
-	}
-	/**
-	 * Whether the stored choices have been read. Until they are, no connection takes anyone's
-	 * work: a choice that cannot be read is never taken for automatic.
-	 */
-	get choicesRead() {
-		return this.#choicesRead;
-	}
-	/** The stored choices are not read yet; work waits for restore(). */
-	unread() {
-		this.#choicesRead = false;
-	}
-	/** The stored choices and favorites, read; work may be routed again. */
-	restore(
-		choices: { channelId: string; userId: string; machineId: string }[],
-		favorites: { userId: string; machineId: string }[] = [],
-	) {
-		for (let value of choices) this.choose(value.channelId, value.userId, value.machineId);
-		for (let value of favorites) this.favor(value.userId, value.machineId);
-		this.#choicesRead = true;
-	}
-	/** The machine `owner` prefers when a document is on Automatic, if any. */
-	favorite(owner: string) {
-		return this.#favorites.get(owner);
-	}
-	/** Remember a stored favorite; without a machine, the person has none. */
-	favor(owner: string, machineId?: string) {
-		if (machineId) this.#favorites.set(owner, machineId);
-		else this.#favorites.delete(owner);
-	}
-	/** The machine `owner` chose for `documentId`, or undefined for automatic. */
-	chosen(documentId: string, owner: string) {
-		return this.#choices.get(`${documentId}\n${owner}`);
-	}
-	/** Remember a stored choice; without a machine, the person is back to automatic. */
-	choose(documentId: string, owner: string, machineId?: string) {
-		let key = `${documentId}\n${owner}`;
-		if (machineId) this.#choices.set(key, machineId);
-		else this.#choices.delete(key);
-	}
-	/** The machines people chose for a document's work, one per person at most. */
-	chosenFor(documentId: string) {
-		return [...this.#choices].filter(([key]) => key.startsWith(`${documentId}\n`))
-			.map(([, machineId]) => machineId);
-	}
-	/** The documents whose work someone chose a machine for. */
-	choosing(machineId: string) {
-		return [...this.#choices].filter(([, value]) => value === machineId).map(([key]) => {
-			let [documentId, owner] = key.split("\n") as [string, string];
-			return { documentId, owner };
-		});
-	}
-	/** A revoked machine is nobody's choice, or favorite, any more. */
-	unchoose(machineId: string) {
-		for (let [key, value] of this.#choices) if (value === machineId) this.#choices.delete(key);
-		this.unfavor(machineId);
-	}
-	/** Forget everyone's favorite of a machine, except `keep`'s: its owner's own stays. */
-	unfavor(machineId: string, keep?: string) {
-		for (let [owner, value] of this.#favorites) {
-			if (value === machineId && owner !== keep) this.#favorites.delete(owner);
-		}
+	/** Whether a connection takes `person`'s own work Chopin starts by itself: theirs, not draining. */
+	allows(connection: Connection, person = connection.owner) {
+		return connection.owner === person && !connection.about?.draining;
 	}
 	runToken(
 		connectionId: string,
@@ -1091,11 +893,9 @@ export class Connections {
 	drained(machineId: string) {
 		return this.#drained.has(machineId);
 	}
-	/** The pool's line changed: every pool machine's polls are woken to admit what they can. */
+	/** The line changed: every machine's polls are woken to admit what they can. */
 	wakePool() {
-		let machines = new Set(
-			[...this.#connections.values()].filter(isPool).map(value => value.machineId),
-		);
+		let machines = new Set([...this.#connections.values()].map(value => value.machineId));
 		for (let machineId of machines) this.wakeMachine(machineId);
 	}
 	/**

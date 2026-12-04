@@ -9,7 +9,7 @@ type Deps = {
 	attachments?: { status(channelId: string): Session.PlannerAttachment };
 	experiments?: {
 		plannerMachines: boolean;
-		plannerUsed(channelId: string, ask?: boolean): Promise<void>;
+		plannerUsed(channelId: string, ask?: boolean, by?: string): Promise<void>;
 		plannerStarting(channelId: string): Promise<unknown>;
 	};
 };
@@ -23,13 +23,14 @@ type Deps = {
 export async function wakePlanner(
 	channelId: string,
 	{ attachments, experiments }: Deps,
+	by?: string,
 ): Promise<Pick<Wire.Woke, "asked" | "why">> {
 	if (!attachments || !experiments?.plannerMachines) return { asked: false, why: "unavailable" };
 	let state = attachments.status(channelId).state;
 	if (state === "attached" || state === "disconnected" || state === "held") {
 		return { asked: false, why: state };
 	}
-	await experiments.plannerUsed(channelId, true);
+	await experiments.plannerUsed(channelId, true, by);
 	return await experiments.plannerStarting(channelId)
 		? { asked: true }
 		: { asked: false, why: "no-machine" };
@@ -46,6 +47,8 @@ export async function answerWake(
 	room: { id: string; parentChannelId?: string | null },
 	writable: () => Promise<boolean>,
 	deps: Deps,
+	/** Who asks: the Planner is placed for them while it has no host. */
+	by?: string,
 ): Promise<void> {
 	try {
 		if (!await writable()) return;
@@ -53,7 +56,7 @@ export async function answerWake(
 			fail(ws, rid, "this document's Chat is on its root document");
 			return;
 		}
-		reply(ws, rid, { kind: "chat:wake", ts: 0, ...await wakePlanner(room.id, deps) });
+		reply(ws, rid, { kind: "chat:wake", ts: 0, ...await wakePlanner(room.id, deps, by) });
 	} catch (error) {
 		fail(ws, rid, error instanceof Error ? error.message : "cannot ask for the Planner", PASSING);
 	}

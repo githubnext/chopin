@@ -1093,8 +1093,8 @@ export const TOOLS: Tool[] = [
 	},
 	{
 		name: "set_document_needs",
-		description: "Say what a machine must have to run a document's work for someone on a "
-			+ "teammate's shared machine or on the pool: capability labels such as os:windows or "
+		description: "Say what a machine must have to run a document's work: capability labels "
+			+ "such as os:windows or "
 			+ `tool:verus, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an empty one `
 			+ "needs nothing. A pool launch needs the pool's default os: label unless this names one.",
 		inputSchema: {

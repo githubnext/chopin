@@ -60,9 +60,7 @@ import type {
 	LeasePeek,
 	LinkResearchTurnJob,
 	LinkResearchTurnJobResult,
-	MachineChoice,
 	MachineCredentials,
-	MachineFavorite,
 	MachineRepository,
 	MachineVmProblem,
 	McpInvocation,
@@ -174,8 +172,6 @@ export interface MachineStore {
 	byToken(tokenHash: Uint8Array): Promise<StoredMachine | undefined>;
 	/** An owner's unrevoked machines, most recently paired first. */
 	list(userId: string): Promise<StoredMachine[]>;
-	/** Every unrevoked machine its owner shares with teammates, most recently paired first. */
-	shared(): Promise<StoredMachine[]>;
 	/** Every unrevoked pool machine, most recently paired first. */
 	pool(): Promise<StoredMachine[]>;
 
@@ -224,28 +220,6 @@ export interface MachineStore {
 	drain(id: string, at?: Date): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository): Promise<void>;
-	/** The owner shares one of their machines with teammates, or stops; false when it isn't theirs. */
-	share(id: string, userId: string, shared: boolean): Promise<boolean>;
-	/** Every choice of an unrevoked machine. Revoking a machine forgets its choices. */
-	choices(): Promise<MachineChoice[]>;
-	/** Set one person's machine for one document, or without `machineId` go back to automatic. */
-	choose(
-		choice: Omit<MachineChoice, "machineId"> & { machineId?: string },
-		now: Date,
-	): Promise<void>;
-	/**
-	 * Every person's favorite unrevoked machine. Revoking a machine forgets it as a favorite, and
-	 * its owner no longer sharing it forgets teammates' (not its owner's own).
-	 */
-	favorites(): Promise<MachineFavorite[]>;
-	/**
-	 * Set a person's favorite to one of their own machines or a teammate's that its owner shares,
-	 * or without `machineId` clear it.
-	 */
-	favor(
-		favorite: Omit<MachineFavorite, "machineId"> & { machineId?: string },
-		now: Date,
-	): Promise<void>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
