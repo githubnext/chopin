@@ -32,9 +32,9 @@ export type MachineMay = (
 ) => Promise<boolean>;
 
 /**
- * `MachineMay`'s decision for a machine as storage has it: never an unknown or revoked machine; a
- * person's machine as its own checks decide; a pool machine only for a launch that names its
- * document, while the machine is leased as that document's runner (`runnerHoldsOf`), and never
+ * `MachineMay`'s decision for a machine as storage has it: never an unknown or revoked machine, nor
+ * a person's own machine, which Chopin runs nothing on; a pool machine only for a launch that names
+ * its document, while the machine is leased as that document's runner (`runnerHoldsOf`), and never
  * once it is spent. Where the launch's requester isn't known, as for a login a sweep finds, the
  * runner's own requester stands for it. It is not the whole gate for a pool machine: from the step
  * that owes a runner's spend until storage has it, storage still says yes, and only the runner
@@ -45,8 +45,7 @@ export function machineMayOf(
 	documentId?: string,
 	requester?: string,
 ): boolean {
-	if (!machine || machine.revokedAt) return false;
-	if (machine.owner.kind !== "pool") return true;
+	if (!machine || machine.revokedAt || machine.owner.kind !== "pool") return false;
 	if (documentId === undefined) return false;
 	return runnerHoldsOf(
 		{

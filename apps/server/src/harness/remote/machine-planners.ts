@@ -1,14 +1,14 @@
 /**
- * Planner credentials for paired machines.
+ * Planner credentials for pool machines.
  *
- * A paired machine asks for a short-lived credential naming one document, and
+ * A pool machine asks for a short-lived credential naming one document, and
  * hands it to a Planner backend command, which attaches over `/api/v1/agent`
- * with it instead of a GitHub bearer. The person whose Planner it is holds the
- * document's Planner through a login delegated from their own live sign-in
- * here: the machine's owner for their own Planner, or the person whose request
- * placed a teammate's or a pool Planner there. No machine holds a GitHub
- * authorization of its own. Their signing out, or losing admission, ends that
- * login, as revoking the machine does, which closes its links at once.
+ * with it instead of a GitHub bearer. The person whose request placed the
+ * Planner there holds the document's Planner through a login delegated from
+ * their own live sign-in here. No machine holds a GitHub authorization of its
+ * own, and a person's own machine runs no Planner. Their signing out, or losing
+ * admission, ends that login, as revoking the machine does, which closes its
+ * links at once.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -18,7 +18,6 @@ import { MachineError, sameToken } from "../../auth/machines";
 import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
-import { machineUser } from "../../storage/model";
 
 import type { HostedAuth } from "../../auth/routes";
 import type { MachineMay } from "../../experiments/machine-may";
@@ -49,28 +48,12 @@ export type MachinePlannerAuth =
 	};
 
 /**
- * What a redeemed credential lets a link do: be `machine`'s Planner for one document, held by its
- * owner, or by `requester` for a teammate's Planner there.
+ * What a redeemed credential lets a link do: be `machine`'s Planner for one document, held by
+ * `requester`, whose request placed it there.
  */
-export type MachineGrant = { machine: StoredMachine; channelId: string; requester?: string };
+export type MachineGrant = { machine: StoredMachine; channelId: string; requester: string };
 
-/**
- * The owner a machine's own Planner is held by. A pool machine has none: its Planners are always
- * someone's, held by their requester, so one without is refused for good.
- */
-function ownerOf(machine: StoredMachine): string {
-	let owner = machineUser(machine);
-	if (owner === undefined) {
-		throw new GitHubTokenError(
-			"A pool machine's Planner runs only for whom it was placed.",
-			401,
-			true,
-		);
-	}
-	return owner;
-}
-
-/** Who a machine's Planner is held by: its owner, or a teammate's Planner's requester. */
+/** Who a machine's Planner is held by: its requester. */
 type Holder = Pick<MachineGrant, "machine" | "requester">;
 
 function digest(token: string): Uint8Array {
@@ -82,8 +65,8 @@ export class MachinePlanners {
 	/** The one gate a machine passes for its Planner's credential and on every use of its link. */
 	#machineMay: MachineMay;
 	/**
-	 * The login each machine's links attach through now, while it is created or once it is: its
-	 * owner's under the machine's id, and each teammate's whose Planner it runs under `#key`.
+	 * The login each machine's links attach through now, while it is created or once it is: each
+	 * requester's whose Planner it runs, under `#key`.
 	 */
 	#logins = new Map<string, Promise<string>>();
 	/** Every login created for each machine that may still be live, all ended with the machine. */
@@ -120,10 +103,9 @@ export class MachinePlanners {
 	async issue(
 		machine: StoredMachine,
 		channelId: string,
-		requester?: string,
+		requester: string,
 	): Promise<{ token: string; expiresAt: number }> {
-		let holder = requester ?? machineUser(machine);
-		if (!await this.#machineMay(machine, "planner-credential", channelId, holder)) {
+		if (!await this.#machineMay(machine, "planner-credential", channelId, requester)) {
 			throw new MachineError("machine-revoked");
 		}
 		let now = this.#now();
@@ -137,7 +119,7 @@ export class MachinePlanners {
 			machineId: machine.id,
 			channelId,
 			expiresAt: new Date(expiresAt),
-			...(requester === undefined ? {} : { requester }),
+			requester,
 			machineTokenHash: machine.tokenHash,
 		});
 		if (!stored) throw new MachineError("machine-revoked");
@@ -160,40 +142,38 @@ export class MachinePlanners {
 	/**
 	 * The live machine and document an unexpired credential names; throws `MachineError`. Until it
 	 * expires a credential may open links again, so a backend can reattach after a dropped socket.
+	 * One that names nobody was a person's own machine's, which runs no Planner now.
 	 */
 	async redeem(token: string): Promise<MachineGrant | undefined> {
 		let issued = TOKEN.test(token)
 			? await this.#auth.storage.plannerCredentials.find(digest(token), new Date(this.#now()))
 			: undefined;
-		if (!issued) return undefined;
-		let requester = issued.requester === undefined ? {} : { requester: issued.requester };
+		if (!issued?.requester) return undefined;
+		let { requester } = issued;
 		let machine = await this.current({
 			machine: {
 				id: issued.machineId,
 				...issued.machineTokenHash ? { tokenHash: issued.machineTokenHash } : {},
 			} as StoredMachine,
 			channelId: issued.channelId,
-			...requester,
+			requester,
 		});
-		return { machine, channelId: issued.channelId, ...requester };
+		return { machine, channelId: issued.channelId, requester };
 	}
 
 	/**
 	 * The machine as stored now, once it is still paired, its token is still the one the holder's
 	 * credential was handed out under (`holder.machine.tokenHash`), and whoever holds its Planner
-	 * still may: its owner, or a teammate's or a pool Planner's requester, who still has a live
-	 * sign-in here (which is rechecked for admission as every sign-in is). No machine holds a GitHub
-	 * authorization of its own, so a Planner rests on its person's sign-in alone. A pool machine has
-	 * no owner: only a requester's Planner runs there, and only while the machine is that document's
-	 * runner (one a copy was stopped on, or that is spent, never attaches or revalidates again).
-	 * Otherwise throws `MachineError`, or a terminal `GitHubTokenError` (401) when its person has no
-	 * sign-in.
+	 * still may: its requester, who still has a live sign-in here (which is rechecked for admission
+	 * as every sign-in is), and only while the machine is that document's runner (one a copy was
+	 * stopped on, or that is spent, never attaches or revalidates again). No machine holds a GitHub
+	 * authorization of its own, so a Planner rests on its person's sign-in alone. Otherwise throws
+	 * `MachineError`, or a terminal `GitHubTokenError` (401) when its person has no sign-in.
 	 */
 	async current(holder: MachineGrant): Promise<StoredMachine> {
 		let stored = await this.#auth.machines.current(holder.machine.id);
 		if (!sameToken(stored, holder.machine.tokenHash)) throw new MachineError("machine-revoked");
-		let person = holder.requester ?? machineUser(stored);
-		if (person === undefined) throw new MachineError("machine-revoked");
+		let person = holder.requester;
 		if (!await this.#machineMay(stored, "planner-link", holder.channelId, person)) {
 			throw new MachineError("machine-revoked");
 		}
@@ -202,17 +182,14 @@ export class MachinePlanners {
 	}
 
 	/**
-	 * A sign-in ended (signed out, expired, or no longer admitted): each teammate's Planner held
-	 * through a login delegated from a requester's sign-in ends with their last one, and its links
-	 * close at once, rather than hold their token until it would be renewed.
+	 * A sign-in ended (signed out, expired, or no longer admitted): each Planner held through a login
+	 * delegated from a requester's sign-in ends with their last one, and its links close at once,
+	 * rather than hold their token until it would be renewed.
 	 */
 	async signInEnded(sessionId: string): Promise<void> {
 		if ([...this.#delegated.values()].some(ids => ids.has(sessionId))) return;
 		let requesters = new Set<string>();
-		for (let key of this.#logins.keys()) {
-			let at = key.indexOf("\u0000");
-			if (at >= 0) requesters.add(key.slice(at + 1));
-		}
+		for (let key of this.#logins.keys()) requesters.add(key.slice(key.indexOf("\u0000") + 1));
 		for (let requester of requesters) {
 			if (await this.#auth.sessions.forUser(requester)) continue;
 			for (let [key, login] of this.#logins) {
@@ -244,7 +221,7 @@ export class MachinePlanners {
 
 	/** One idempotent GitHub read as whoever holds the machine's Planner, with their own sign-in. */
 	async #use<T>(holder: Holder, operation: (token: string) => Promise<T>): Promise<T> {
-		let person = holder.requester ?? ownerOf(holder.machine);
+		let person = holder.requester;
 		let live = await this.#auth.sessions.forUser(person);
 		if (!live) {
 			let user = await this.#auth.storage.users.get(person);
@@ -294,7 +271,7 @@ export class MachinePlanners {
 
 	/** The document a locator names, read as whoever holds the machine's Planner, with their sign-in. */
 	locate(holder: Holder, document: string) {
-		let userId = holder.requester ?? ownerOf(holder.machine);
+		let userId = holder.requester;
 		return this.#use(holder, async token => {
 			let user = await this.#auth.storage.users.get(userId);
 			return locateDocument(this.#auth, {
@@ -330,14 +307,14 @@ export class MachinePlanners {
 	}
 
 	#key(holder: Holder): string {
-		return holder.requester === undefined
-			? holder.machine.id
-			: `${holder.machine.id}\u0000${holder.requester}`;
+		return `${holder.machine.id}\u0000${holder.requester}`;
 	}
 
 	async #delegate({ machine, requester }: Holder): Promise<string> {
-		let person = requester ?? ownerOf(machine);
-		let id = await this.#auth.sessions.delegate(person, rejected => this.#signIn(person, rejected));
+		let id = await this.#auth.sessions.delegate(
+			requester,
+			rejected => this.#signIn(requester, rejected),
+		);
 		let delegated = this.#delegated.get(machine.id) ?? new Set();
 		this.#delegated.set(machine.id, delegated.add(id));
 		return id;
@@ -350,9 +327,7 @@ export class MachinePlanners {
 	 * link of a credential it is handed later attaches again.
 	 */
 	async #withdraw(machineId: string, withdraw: () => Promise<unknown>): Promise<void> {
-		let current = [...this.#logins].filter(([key]) =>
-			key === machineId || key.startsWith(`${machineId}\u0000`)
-		);
+		let current = [...this.#logins].filter(([key]) => key.startsWith(`${machineId}\u0000`));
 		for (let [key] of current) this.#logins.delete(key);
 		try {
 			await withdraw();
@@ -375,7 +350,7 @@ export class MachinePlanners {
 	}
 }
 
-/** Why a teammate's Planner can't be held now: its requester has no live sign-in here. */
+/** Why a Planner can't be held now: its requester has no live sign-in here. */
 export function signedOut(login: string): string {
 	return `@${login} isn't signed in to Chopin now, so their Planner can't run on this machine.`;
 }

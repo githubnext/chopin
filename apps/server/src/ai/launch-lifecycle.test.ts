@@ -60,7 +60,7 @@ function provider() {
 	return { url: `http://127.0.0.1:${server.port}`, state };
 }
 
-/** A world with mona, her document and a machine of hers, and her keys connected. */
+/** A world with mona, her document and the pool machine leased as its runner for her. */
 async function world(options: Partial<AiCredentialsOptions> = {}) {
 	let storage = new MemoryStorage();
 	let now = new Date();
@@ -74,9 +74,22 @@ async function world(options: Partial<AiCredentialsOptions> = {}) {
 		createdBy: "U_mona",
 		now,
 	});
-	let paired = machine("U_mona");
-	await storage.machines.create(paired);
 	let lease = await testLease(storage);
+	/** A pool machine leased as `documentId`'s runner for mona. */
+	let runner = async (documentId: string) => {
+		let pool = machine("U_mona", {
+			id: crypto.randomUUID(),
+			owner: { kind: "pool" },
+			repositories: [],
+			autoRun: false,
+		});
+		delete pool.credentials;
+		await storage.machines.create(pool);
+		let key = { key: runnerKey(documentId, "U_mona"), document: documentId, userId: "U_mona" };
+		expect(await storage.machines.lease(lease, pool.id, key, now)).toBe(true);
+		return pool;
+	};
+	let paired = await runner(channel.id);
 	let upstream = provider();
 	let credentials = new AiCredentials({
 		storage,
@@ -97,7 +110,7 @@ async function world(options: Partial<AiCredentialsOptions> = {}) {
 			expiresAt: new Date(Date.now() + 60 * 60_000),
 			...overrides,
 		});
-	return { storage, channel, machine: paired, lease, upstream, credentials, launch };
+	return { storage, channel, machine: paired, runner, lease, upstream, credentials, launch };
 }
 
 /** Sends one model request through the proxy with `launched`'s stand-in for `provider`. */
@@ -243,7 +256,7 @@ test("a machine revoked while a launch is prepared on it gives the launch nothin
 	let held = pauseList(storage, 2);
 	let launching = launch();
 	await held.reached;
-	await storage.machines.revoke(lease, paired.id, "U_mona", new Date());
+	await storage.machines.revokePool(lease, paired.id, new Date());
 	await credentials.machineEnded(paired.id);
 	held.release();
 	let launched = await launching;
@@ -252,8 +265,10 @@ test("a machine revoked while a launch is prepared on it gives the launch nothin
 });
 
 test("a pool machine's launch is given AI accounts only while the machine is its document's runner, and is cut off once it is spent", async () => {
-	let { storage, credentials, channel, lease, upstream } = await world();
+	let { storage, credentials, channel, lease, upstream, machine: first } = await world();
 	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	// The document's first runner is spent, so the next can be leased.
+	expect(await storage.machines.spend(first.id, new Date())).toBe(true);
 	let pool = machine("U_mona", { owner: { kind: "pool" }, repositories: [], autoRun: false });
 	delete pool.credentials;
 	await storage.machines.create(pool);
@@ -419,20 +434,29 @@ test("a run that ended without its end reaching Chopin sends nothing more, and i
 });
 
 test("a run taken from its machine ends its launches there, and none it was given on another since", async () => {
-	let { credentials, launch, proxy, storage, runs } = await owned();
+	let { credentials, launch, proxy, storage, runs, runner } = await owned();
 	runs.add("run:run-2");
 	runs.add("run:run-3");
-	let elsewhere = machine("U_mona");
-	await storage.machines.create(elsewhere);
+	// Another pool machine of hers, the runner of another of her documents.
+	let other = await storage.channels.create({
+		id: crypto.randomUUID(),
+		repositoryId: "R_score",
+		repositoryOwner: "octo-org",
+		repositoryName: "score",
+		title: "Notes",
+		createdBy: "U_mona",
+		now: new Date(),
+	});
+	let elsewhere = await runner(other.id);
 	let old = await launch({ owner: "run:run-1" });
-	let moved = await launch({ owner: "run:run-1", machineId: elsewhere.id });
-	let other = await launch({ owner: "run:run-2" });
+	let moved = await launch({ owner: "run:run-1", machineId: elsewhere.id, channelId: other.id });
+	let second = await launch({ owner: "run:run-2" });
 	let from = (await storage.aiPlaceholders.owned(new Date()))
 		.find(value => value.launchId === old.launchId)!.machineId!;
 	expect(await credentials.endOwnedBy("run:run-1", from)).toBe(1);
 	expect((await ask(proxy, old, "openai")).status).toBe(401);
 	expect((await ask(proxy, moved, "openai")).status).toBe(200);
-	expect((await ask(proxy, other, "openai")).status).toBe(200);
+	expect((await ask(proxy, second, "openai")).status).toBe(200);
 	// One storage refuses to end is refused to the caller, and admits nothing here meanwhile.
 	let again = await launch({ owner: "run:run-3" });
 	let store = storage.aiPlaceholders;
@@ -543,8 +567,7 @@ test("a launch asked for with a machine token replaced since is given nothing mo
 		tokenHash: paired.tokenHash,
 		pendingHash: replacement,
 		issuedAfter: new Date(0),
-		revision: 1,
-	}, { ciphertext: new Uint8Array(48).fill(2), revision: 2 });
+	});
 	expect(await served(stolen)).toEqual({ refused: "launch-ended" });
 	// One asked for with the replaced token before it was replaced, and stored after, gets nothing.
 	let late = await launch({ machineTokenHash: paired.tokenHash });

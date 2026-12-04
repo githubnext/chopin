@@ -2,44 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
 import { launchGitHubToken } from "./machine-github";
+import type { PlannerHolder } from "./machine-github";
 import type { IssuedToken } from "./issued-tokens";
 import { MachineError } from "../auth/machines";
 
-import type { InstalledRepository } from "../github/client";
 import type { StoredMachine } from "../storage/model";
 import type { CredentialPurpose } from "./machine-may";
 
-const MACHINE = { id: "M_1", owner: { kind: "user", userId: "U_1" } } as StoredMachine;
+const MACHINE = { id: "M_1", owner: { kind: "pool" } } as StoredMachine;
 const NOW = new Date("2026-10-14T12:00:00Z");
-
-/** A machine whose grant expires `left` ms from now and refreshes to a token good for 8 hours. */
-function machines(left: number) {
-	let grant = { token: "ghu_current", expiresAt: new Date(NOW.getTime() + left) };
-	let refreshed = 0;
-	return {
-		refreshed: () => refreshed,
-		current: async () => MACHINE,
-		use: <T>(_machine: StoredMachine, operation: (token: string) => Promise<T>) =>
-			operation(grant.token),
-		access: async (_machine: StoredMachine, rejected?: string) => {
-			if (rejected === grant.token) {
-				refreshed++;
-				grant = { token: "ghu_refreshed", expiresAt: new Date(NOW.getTime() + 8 * 3_600_000) };
-			}
-			return grant;
-		},
-	};
-}
-
-function installed(
-	push: boolean,
-	writable?: { contents: boolean; pullRequests: boolean },
-): InstalledRepository {
-	return {
-		repository: { fullName: "octo-org/score", permissions: { pull: true, push, admin: false } },
-		installation: { id: "1", ...(writable ? { writable } : {}) },
-	} as InstalledRepository;
-}
 
 async function refused(promise: Promise<unknown>) {
 	let error = await promise.then(() => undefined, (caught: unknown) => caught);
@@ -104,20 +75,13 @@ describe("an App installation token for a launch on a machine", () => {
 		github: ReturnType<typeof app> | undefined,
 		options: {
 			run?: { kind: "build" | "investigation" | "spike"; starter: string; machineId?: string };
-			push?: boolean;
 		} = {},
 	) {
 		let logged: string[] = [];
 		return {
 			logged,
 			value: {
-				machines: machines(3_600_000),
-				github: {
-					installedRepository: async () =>
-						installed(options.push ?? true, { contents: true, pullRequests: true }),
-					repository: async () =>
-						installed(options.push ?? true, { contents: true, pullRequests: true }).repository,
-				},
+				machines: { current: async () => MACHINE },
 				...(github ? { app: github } : {}),
 				slug: "chopin-test",
 				run: async (id: string) =>
@@ -126,8 +90,9 @@ describe("an App installation token for a launch on a machine", () => {
 						: undefined,
 				user: async (id: string) =>
 					PEOPLE[id] ? { id: PEOPLE[id].nodeId, login: PEOPLE[id].login } : undefined,
+				// Whose request placed the document's Planner on the machine.
+				planner: async (): Promise<PlannerHolder> => ({ kind: "guest", requester: "alice" }),
 				log: (line: string) => logged.push(line),
-				clock: () => NOW,
 				machineMay: async () => true,
 			},
 		};
@@ -204,7 +169,7 @@ describe("an App installation token for a launch on a machine", () => {
 				let github = app({ ...pushes, issues: "read", ...granted });
 				let grant = launch === "planner"
 					? await launchGitHubToken(
-						{ ...deps(github).value, user: async () => ({ id: "U_bob", login: "bob" }) },
+						deps(github).value,
 						MACHINE,
 						{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
 					)
@@ -257,62 +222,7 @@ describe("an App installation token for a launch on a machine", () => {
 		}
 	});
 
-	it("goes to a Planner for the machine's owner, checked with their own grant", async () => {
-		let github = app();
-		let grant = await launchGitHubToken(
-			{ ...deps(github).value, user: async () => ({ id: "U_bob", login: "bob" }) },
-			MACHINE,
-			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
-		);
-		expect(grant).toMatchObject({
-			permissions: { contents: "write", pull_requests: "write" },
-			starter: { login: "bob", name: "bob", email: "12+bob@users.noreply.github.com" },
-		});
-		expect(github.calls.some(call => call.startsWith("canPush"))).toBe(false);
-	});
-
-	it("is refused for a Planner whose machine's owner can't push", async () => {
-		let github = app();
-		let error = await refused(launchGitHubToken(
-			deps(github, { push: false }).value,
-			{ ...MACHINE, owner: { kind: "user", userId: "alice" } },
-			{ repository: "octo-org/score", purpose: "planner" },
-		));
-		expect(error.code).toBe("starter-cannot-push");
-		expect(error.message).toBe(
-			"alice can't push to octo-org/score, so this machine gets no token for it.",
-		);
-		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
-	});
-
-	it("goes to a teammate's run only where the machine's owner can push too, asked first and fresh", async () => {
-		let github = app();
-		let { value } = deps(github, { run: { kind: "build", starter: "alice" }, push: false });
-		// Never what the installations list of the owner's token held a while ago.
-		value.github.installedRepository = async () => {
-			throw new Error("a cached listing");
-		};
-		let error = await refused(launchGitHubToken(
-			value,
-			{ ...MACHINE, owner: { kind: "user", userId: "bob" } },
-			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
-		));
-		expect(error.code).toBe("repository-forbidden");
-		expect(error.message).toBe(
-			"bob, whose machine this is, can't push to octo-org/score, so it runs no one else's work "
-				+ "there.",
-		);
-		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
-		// The owner's own run there is asked of them as its starter, with the App.
-		let own = await launchGitHubToken(
-			deps(app(), { run: { kind: "build", starter: "alice" }, push: false }).value,
-			{ ...MACHINE, owner: { kind: "user", userId: "alice" } },
-			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
-		);
-		expect(own).toMatchObject({ token: "ghs_1", starter: { login: "alice" } });
-	});
-
-	it("goes to a teammate's Planner for its requester, asked with the App, and where the owner can push", async () => {
+	it("goes to a Planner for whose request placed it, asked with the App", async () => {
 		let github = app();
 		let kept: IssuedToken[] = [];
 		let asked: string[] = [];
@@ -324,10 +234,7 @@ describe("an App installation token for a launch on a machine", () => {
 			},
 			issued: { add: (item: IssuedToken) => void kept.push(item), revoke: () => {} },
 		};
-		let grant = await launchGitHubToken(guest, {
-			...MACHINE,
-			owner: { kind: "user", userId: "bob" },
-		}, {
+		let grant = await launchGitHubToken(guest, MACHINE, {
 			repository: "octo-org/score",
 			purpose: "planner",
 			document: "D_1",
@@ -337,25 +244,16 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(grant).toMatchObject({ starter: { login: "alice" } });
 		expect(github.calls).toContain("canPush ghs_1 octo-org/score alice");
 		expect(kept).toMatchObject([{ planner: "D_1", requester: "alice", user: "alice" }]);
-		// The requester can't push: no token, whatever the owner can do.
+		// The requester can't push: no token.
 		let error = await refused(launchGitHubToken(
 			{ ...guest, app: app(undefined, new Set()) },
-			{ ...MACHINE, owner: { kind: "user", userId: "bob" } },
+			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
 		));
 		expect(error).toMatchObject({
 			code: "starter-cannot-push",
 			message: "alice can't push to octo-org/score, so their Planner there gets no token.",
 		});
-		// The owner can't push: none either, asked before one is minted.
-		let owners = app();
-		error = await refused(launchGitHubToken(
-			{ ...guest, app: owners, ...deps(owners, { push: false }).value, planner: guest.planner },
-			{ ...MACHINE, owner: { kind: "user", userId: "bob" } },
-			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
-		));
-		expect(error.code).toBe("repository-forbidden");
-		expect(owners.calls.some(call => call.startsWith("token"))).toBe(false);
 	});
 
 	it("goes to a pool machine only for a launch of the document it is the runner of, never once spent", async () => {
@@ -385,14 +283,13 @@ describe("an App installation token for a launch on a machine", () => {
 				return runner.document === documentId;
 			},
 		};
-		let pool = { ...MACHINE, owner: { kind: "pool" as const } };
 		let planner = { repository: "octo-org/score", purpose: "planner" as const, document: "D_1" };
-		expect(await launchGitHubToken(pooled, pool, planner)).toMatchObject({
+		expect(await launchGitHubToken(pooled, MACHINE, planner)).toMatchObject({
 			starter: { login: "alice" },
 		});
 		// A run of another document, and anything once the machine is spent, get nothing.
 		let error = await refused(
-			launchGitHubToken(pooled, pool, {
+			launchGitHubToken(pooled, MACHINE, {
 				repository: "octo-org/score",
 				purpose: "run",
 				run: "run-1",
@@ -401,7 +298,7 @@ describe("an App installation token for a launch on a machine", () => {
 		);
 		expect(error.code).toBe("run-unknown");
 		runner.document = undefined;
-		expect((await refused(launchGitHubToken(pooled, pool, planner))).code).toBe("run-unknown");
+		expect((await refused(launchGitHubToken(pooled, MACHINE, planner))).code).toBe("run-unknown");
 		expect(asked).toEqual([
 			"M_1 github-token D_1 alice",
 			"M_1 github-token D_2 alice",
@@ -412,12 +309,7 @@ describe("an App installation token for a launch on a machine", () => {
 	});
 
 	it("is refused to a requester Chopin no longer admits, before one is minted", async () => {
-		for (
-			let [purpose, machine] of [
-				["run", MACHINE],
-				["planner", { ...MACHINE, owner: { kind: "user", userId: "bob" } }],
-			] as const
-		) {
+		for (let purpose of ["run", "planner"] as const) {
 			let github = app();
 			let error = await refused(launchGitHubToken(
 				{
@@ -425,7 +317,7 @@ describe("an App installation token for a launch on a machine", () => {
 					planner: async () => ({ kind: "guest" as const, requester: "alice" }),
 					admitted: async user => user.login === "alice" ? "removed" as const : "admitted" as const,
 				},
-				machine,
+				MACHINE,
 				{
 					repository: "octo-org/score",
 					purpose,
@@ -447,10 +339,9 @@ describe("an App installation token for a launch on a machine", () => {
 		let asked: string[] = [];
 		let value = {
 			...deps(github).value,
-			user: async () => ({ id: "U_bob", login: "bob" }),
 			planner: async (_machineId: string, document: string, repository: string) => {
 				asked.push(`${document} ${repository}`);
-				return { kind: "owner" as const };
+				return { kind: "guest" as const, requester: "alice" };
 			},
 		};
 		let error = await refused(launchGitHubToken(value, MACHINE, {
@@ -471,7 +362,7 @@ describe("an App installation token for a launch on a machine", () => {
 		let revoked: string[] = [];
 		let holders = [
 			{ kind: "guest" as const, requester: "alice" },
-			{ kind: "owner" as const },
+			{ kind: "guest" as const, requester: "bob" },
 		];
 		let error = await refused(launchGitHubToken(
 			{
@@ -479,7 +370,7 @@ describe("an App installation token for a launch on a machine", () => {
 				planner: async () => holders.shift() ?? { kind: "none" as const },
 				issued: { add: () => {}, revoke: token => void revoked.push(token) },
 			},
-			{ ...MACHINE, owner: { kind: "user", userId: "bob" } },
+			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
 		));
 		expect(error.code).toBe("run-unknown");
@@ -505,11 +396,11 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
 	});
 
-	it("goes to no one for a Planner Chopin no longer runs on the machine, never to its owner instead", async () => {
+	it("goes to no one for a Planner Chopin no longer runs on the machine", async () => {
 		let github = app();
 		let error = await refused(launchGitHubToken(
 			{ ...deps(github).value, planner: async () => ({ kind: "none" as const }) },
-			{ ...MACHINE, owner: { kind: "user", userId: "bob" } },
+			MACHINE,
 			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
 		));
 		expect(error).toMatchObject({
@@ -572,7 +463,7 @@ describe("an App installation token for a launch on a machine", () => {
 		let missing = await refused(launchGitHubToken(
 			deps(app(), { run: { kind: "build", starter: "alice" } }).value,
 			MACHINE,
-			{ repository: "octo-org/other", purpose: "planner" },
+			{ repository: "octo-org/other", purpose: "planner", document: "D_1" },
 		));
 		expect(missing).toMatchObject({
 			code: "app-cannot-push",
@@ -581,7 +472,7 @@ describe("an App installation token for a launch on a machine", () => {
 		let readOnly = await refused(launchGitHubToken(
 			deps(app({ contents: "write", pull_requests: "read" })).value,
 			MACHINE,
-			{ repository: "octo-org/score", purpose: "planner" },
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
 		));
 		expect(readOnly).toMatchObject({
 			code: "app-cannot-push",
@@ -637,7 +528,6 @@ describe("an App installation token for a launch on a machine", () => {
 		await launchGitHubToken(
 			{
 				...deps(app()).value,
-				user: async () => ({ id: "U_bob", login: "bob" }),
 				issued: { add: item => void kept.push(item), revoke: () => {} },
 			},
 			MACHINE,
@@ -648,6 +538,8 @@ describe("an App installation token for a launch on a machine", () => {
 			expiresAt: NOW.getTime() + 3_600_000,
 			machineId: "M_1",
 			planner: "D_1",
+			requester: "alice",
+			user: "alice",
 		}]);
 	});
 
@@ -670,7 +562,6 @@ describe("an App installation token for a launch on a machine", () => {
 						},
 					},
 					issued: { add: () => {}, revoke: token => void revoked.push(token) },
-					...(purpose === "planner" ? { user: async () => ({ id: "U_bob", login: "bob" }) } : {}),
 				},
 				MACHINE,
 				{
@@ -686,14 +577,13 @@ describe("an App installation token for a launch on a machine", () => {
 		}
 	});
 
-	it("only says whether it would go out when asked to check", async () => {
+	it("only says whether it would go out when asked to check, and never to a person's own machine", async () => {
 		let github = app();
 		expect(
-			await launchGitHubToken(
-				{ ...deps(github).value, user: async () => ({ id: "U_bob", login: "bob" }) },
-				MACHINE,
-				{ repository: "octo-org/score", purpose: "check" },
-			),
+			await launchGitHubToken(deps(github).value, MACHINE, {
+				repository: "octo-org/score",
+				purpose: "check",
+			}),
 		).toEqual({ ok: true });
 		expect(github.calls).toEqual(["installation octo-org/score"]);
 		let refusedCheck = await refused(launchGitHubToken(
@@ -702,5 +592,16 @@ describe("an App installation token for a launch on a machine", () => {
 			{ repository: "octo-org/score", purpose: "check" },
 		));
 		expect(refusedCheck.code).toBe("app-cannot-push");
+		// Chopin runs nothing on a person's own machine, so it is told it would get no token.
+		let own = await refused(launchGitHubToken(
+			deps(app()).value,
+			{ id: "M_2", owner: { kind: "user", userId: "U_bob" } } as StoredMachine,
+			{ repository: "octo-org/score", purpose: "check" },
+		));
+		expect(own).toMatchObject({
+			code: "repository-forbidden",
+			message: "Chopin runs no work on a person's own machine, so it gets no token for "
+				+ "octo-org/score.",
+		});
 	});
 });

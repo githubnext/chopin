@@ -9,9 +9,9 @@ import {
 	LAPSE_GRACE_MS,
 	REPOSITORY_LOGIN_MS,
 	RepositoryStores,
-	SPARE_LOGINS,
 	STALE_LOGIN_MS,
 } from "./repositories";
+import { runnerKey } from "../experiments/runner-key";
 import { storedMachineMay } from "../testing/machine-may";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
@@ -45,16 +45,26 @@ async function setup() {
 		},
 	});
 	let userId = await owner(storage);
-	let paired = async () => {
-		let input = machine(userId, { id: crypto.randomUUID() });
+	let lease = await testLease(storage);
+	/** A pool machine leased as `document`'s runner, for the person who asked for its work. */
+	let paired = async (document: string) => {
+		let input = machine(userId, {
+			id: crypto.randomUUID(),
+			owner: { kind: "pool" },
+			repositories: [],
+			autoRun: false,
+		});
+		delete input.credentials;
 		await storage.machines.create(input);
+		let runner = { key: runnerKey(document, userId), document, userId };
+		expect(await storage.machines.lease(lease, input.id, runner, now)).toBe(true);
 		return (await storage.machines.get(input.id)) as StoredMachine;
 	};
 	return {
 		storage,
 		server,
 		stores,
-		userId,
+		lease,
 		paired,
 		launch,
 		ended,
@@ -69,7 +79,7 @@ async function setup() {
 describe("repository database logins", () => {
 	test("give a launch one login of its repository, the same on every ask, with a later deadline", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let first = await stores.open(planner);
 		let database = repositoryStoreName("repo-a");
@@ -87,14 +97,15 @@ describe("repository database logins", () => {
 		expect(server.logins.get(first.login)!.validUntil.getTime()).toBe(again.expiresAt);
 	});
 
-	test("keep each launch on one machine in its own repository's database, ended independently", async () => {
+	test("keep each launch in its own login to its own repository's database, ended independently", async () => {
 		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-a");
+		let desktop = await paired("doc-b");
 		let a = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "run", documentId: "doc-a", runId: "run-a" }),
 		);
 		let b = await stores.open(
-			launch(laptop.id, "repo-b", { kind: "run", documentId: "doc-b", runId: "run-b" }),
+			launch(desktop.id, "repo-b", { kind: "run", documentId: "doc-b", runId: "run-b" }),
 		);
 		let a2 = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-a" }),
@@ -110,14 +121,14 @@ describe("repository database logins", () => {
 		expect(server.admits(a.login, a.password, dbA, now())).toBe(false);
 		expect(server.admits(a2.login, a2.password, dbA, now())).toBe(true);
 		expect(server.admits(b.login, b.password, dbB, now())).toBe(true);
-		expect(await stores.end(laptop.id, b.login)).toBe(true);
+		expect(await stores.end(desktop.id, b.login)).toBe(true);
 		expect(server.admits(a2.login, a2.password, dbA, now())).toBe(true);
 	});
 
 	test("let a machine end only its own launches' logins", async () => {
 		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
+		let laptop = await paired("doc-1");
+		let desktop = await paired("doc-2");
 		let held = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
 		);
@@ -128,11 +139,13 @@ describe("repository database logins", () => {
 	});
 
 	test("give a run that moves to another machine a new login, and the machine it left none", async () => {
-		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
+		let { storage, server, stores, paired, launch, now } = await setup();
+		let laptop = await paired("doc-1");
 		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
 		let first = await stores.open(launch(laptop.id, "repo-a", slot));
+		// Its machine was lost and spent; the document's next runner takes the run.
+		expect(await storage.machines.spend(laptop.id, now())).toBe(true);
+		let desktop = await paired("doc-1");
 		let moved = await stores.open(launch(desktop.id, "repo-a", slot));
 		let database = repositoryStoreName("repo-a");
 		expect(moved.login).not.toBe(first.login);
@@ -144,7 +157,7 @@ describe("repository database logins", () => {
 
 	test("drop a login's role once its deadline passed, and give it back unchanged to its launch asking again", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let first = await stores.open(planner);
 		let database = repositoryStoreName("repo-a");
@@ -164,7 +177,7 @@ describe("repository database logins", () => {
 
 	test("drop no login's role for its deadline alone until Chopin has run a while, as its launches ask again once it is back", async () => {
 		let { storage, server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let held = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
 		);
@@ -187,32 +200,19 @@ describe("repository database logins", () => {
 
 	test("say how long a login lasts as Chopin's clock counts it, for a machine whose clock differs", async () => {
 		let { stores, paired, launch } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("d");
 		let held = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "run", documentId: "d", runId: "r" }),
 		);
 		expect(held.validMs).toBe(REPOSITORY_LOGIN_MS.run);
 	});
 
-	test("refuse a machine more spare Planners' logins than it could hold spares", async () => {
-		let { stores, paired, launch } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
-		for (let index = 0; index < SPARE_LOGINS; index++) {
-			await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: `s${index}` }));
-		}
-		await expect(stores.open(launch(laptop.id, "repo-b", { kind: "spare", spareId: "one-more" })))
-			.rejects.toThrow("spare Planners' database logins");
-		await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: "s0" }));
-		await stores.open(launch(desktop.id, "repo-a", { kind: "spare", spareId: "s0" }));
-	});
-
 	test("drop a login a drop forgot while a launch was asking for it", async () => {
 		let { server, stores, paired, launch } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
-		let other = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-2" });
+		let other = launch(laptop.id, "repo-a", { kind: "run", documentId: "doc-1", runId: "run-1" });
 		server.beforeLogin = async () => {
 			await stores.machineEnded(laptop.id);
 		};
@@ -223,8 +223,8 @@ describe("repository database logins", () => {
 
 	test("close a document's Planner login on a machine Chopin stops asking to run it, and give it back for a credential issued since", async () => {
 		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
+		let laptop = await paired("doc-1");
+		let desktop = await paired("doc-2");
 		// Whether the credential the laptop's Planner asks with is one Chopin takes now.
 		let taken = true;
 		let planner = {
@@ -233,7 +233,7 @@ describe("repository database logins", () => {
 		};
 		let here = await stores.open(planner);
 		let there = await stores.open(
-			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-2" }),
 		);
 		// Chopin withdraws its credentials, then its login.
 		taken = false;
@@ -255,7 +255,7 @@ describe("repository database logins", () => {
 
 	test("finish a withdrawal's drop that failed halfway before the Planner's login comes back", async () => {
 		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let taken = true;
 		let planner = {
 			...launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
@@ -278,7 +278,7 @@ describe("repository database logins", () => {
 
 	test("finish a drop that began on a live login's role, so its launch can ask for it again", async () => {
 		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		server.ending.add(held.login);
@@ -294,7 +294,7 @@ describe("repository database logins", () => {
 
 	test("never drop a role the sweep saw ending that a launch's ask has since made anew", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		advance(LAPSE_GRACE_MS);
@@ -311,7 +311,7 @@ describe("repository database logins", () => {
 
 	test("check again after giving the server a later deadline, and drop the role if its login ended meanwhile", async () => {
 		let { storage, server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		let other = new RepositoryStores({
@@ -342,7 +342,7 @@ describe("repository database logins", () => {
 
 	test("drop what an ask let in before a withdrawal made, whenever it lands", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let taken = true;
 		let planner = {
 			...launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
@@ -378,7 +378,7 @@ describe("repository database logins", () => {
 
 	test("give the server the latest deadline when an ask made the role again after another moved it on", async () => {
 		let { storage, server, stores, paired, launch, advance, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		// Another Chopin process, as around a restart.
@@ -403,10 +403,10 @@ describe("repository database logins", () => {
 	});
 
 	test("sweep away the logins of ended runs, revoked machines and week-old deadlines, and roles nobody keeps", async () => {
-		let { storage, server, stores, paired, launch, ended, unknown, advance, userId } =
+		let { storage, server, stores, paired, launch, ended, unknown, advance, lease, now } =
 			await setup();
-		let laptop = await paired();
-		let revoked = await paired();
+		let laptop = await paired("d");
+		let revoked = await paired("doc-2");
 		let over = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "run", documentId: "d", runId: "over" }),
 		);
@@ -420,9 +420,8 @@ describe("repository database logins", () => {
 			launch(revoked.id, "repo-b", { kind: "planner", documentId: "doc-2" }),
 		);
 		let quiet = await stores.open(
-			launch(laptop.id, "repo-b", { kind: "planner", documentId: "doc-3" }),
+			launch(laptop.id, "repo-a", { kind: "planner", documentId: "d" }),
 		);
-		let spare = await stores.open(launch(laptop.id, "repo-b", { kind: "spare", spareId: "s1" }));
 		server.logins.set("r_0000000000000000000000000000000000000000_0000000000000000", {
 			database: "r_0000000000000000000000000000000000000000",
 			password: "x",
@@ -430,18 +429,18 @@ describe("repository database logins", () => {
 		});
 		ended.add("over");
 		unknown.add("unsure");
-		await storage.machines.revoke(await testLease(storage), revoked.id, userId, new Date());
+		await storage.machines.revokePool(lease, revoked.id, now());
 		await stores.sweep();
 		let left = new Set(server.logins.keys());
-		expect(left).toEqual(new Set([unsure.login, going.login, quiet.login, spare.login]));
+		expect(left).toEqual(new Set([unsure.login, going.login, quiet.login]));
 		expect((await storage.repositoryLogins.list()).map(record => record.role).sort())
-			.toEqual([unsure.login, going.login, quiet.login, spare.login].sort());
+			.toEqual([unsure.login, going.login, quiet.login].sort());
 		expect(left.has(over.login) || left.has(gone.login)).toBe(false);
 		advance(REPOSITORY_LOGIN_MS.run);
 		await stores.sweep();
 		expect(server.logins.size).toBe(0);
 		expect((await storage.repositoryLogins.list()).map(record => record.role).sort())
-			.toEqual([unsure.login, going.login, quiet.login, spare.login].sort());
+			.toEqual([unsure.login, going.login, quiet.login].sort());
 		// A week after the Planners' deadline, not yet after the runs'.
 		advance(STALE_LOGIN_MS - (REPOSITORY_LOGIN_MS.run - REPOSITORY_LOGIN_MS.planner));
 		await stores.sweep();
@@ -449,52 +448,18 @@ describe("repository database logins", () => {
 			.toEqual([unsure.login, going.login].sort());
 	});
 
-	test("hand a spare's login on to the document its Planner serves, unchanged, and nothing else", async () => {
-		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
-		let spare = await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: "s1" }));
-		let stale = await stores.open(
-			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
-		);
-		let document = launch(laptop.id, "repo-a", { kind: "planner" as const, documentId: "doc-1" });
-		await expect(stores.bind(spare.login, { ...document, repositoryId: "repo-b" })).rejects
-			.toThrow("another repository's");
-		await expect(stores.bind(spare.login, { ...document, machineId: desktop.id })).rejects
-			.toThrow("no such database login");
-		let bound = await stores.bind(spare.login, document);
-		expect(bound.login).toBe(spare.login);
-		expect(bound.password).toBe(spare.password);
-		expect(server.logins.has(stale.login)).toBe(false);
-		let asked = await stores.open(document);
-		expect(asked.login).toBe(spare.login);
-		let other = await stores.open(
-			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-2" }),
-		);
-		await expect(
-			stores.bind(
-				other.login,
-				launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-3" }),
-			),
-		)
-			.rejects.toThrow("only a spare");
-		expect(server.admits(bound.login, bound.password, repositoryStoreName("repo-a"), now())).toBe(
-			true,
-		);
-	});
-
 	test("end every login of a machine as it is revoked, its other machines' untouched", async () => {
 		let { server, stores, paired, launch } = await setup();
-		let laptop = await paired();
-		let desktop = await paired();
+		let laptop = await paired("doc-1");
+		let desktop = await paired("doc-2");
 		let a = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
 		);
 		let b = await stores.open(
-			launch(laptop.id, "repo-b", { kind: "run", documentId: "doc-2", runId: "r" }),
+			launch(laptop.id, "repo-a", { kind: "run", documentId: "doc-1", runId: "r" }),
 		);
 		let c = await stores.open(
-			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-2" }),
 		);
 		await stores.machineEnded(laptop.id);
 		expect(new Set(server.logins.keys())).toEqual(new Set([c.login]));
@@ -503,63 +468,23 @@ describe("repository database logins", () => {
 
 	test("end every other login of a machine as it is revoked, though one can't be dropped", async () => {
 		let { server, stores, paired, launch } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("d-1");
 		let a = await stores.open(launch(laptop.id, "repo-a", { kind: "planner", documentId: "d-1" }));
 		let b = await stores.open(
-			launch(laptop.id, "repo-b", { kind: "run", documentId: "d-2", runId: "r" }),
+			launch(laptop.id, "repo-a", { kind: "run", documentId: "d-1", runId: "r" }),
 		);
-		let c = await stores.open(launch(laptop.id, "repo-c", { kind: "planner", documentId: "d-3" }));
+		let c = await stores.open(
+			launch(laptop.id, "repo-a", { kind: "run", documentId: "d-1", runId: "r-2" }),
+		);
 		let [first] = [a, b, c].map(held => held.login).sort();
 		server.stuck.add(first!);
 		await expect(stores.machineEnded(laptop.id)).rejects.toThrow("can't be dropped");
 		expect([...server.logins.keys()]).toEqual([first]);
 	});
 
-	test("end the logins of a machine that must be authorized again", async () => {
-		let { storage, server, stores, paired, launch } = await setup();
-		let laptop = await paired();
-		let held = await stores.open(
-			launch(laptop.id, "repo-a", { kind: "planner", documentId: "d-1" }),
-		);
-		let stored = (await storage.machines.get(laptop.id))!;
-		expect(await storage.machines.reauthorize(laptop.id, stored.credentials!.revision, new Date()))
-			.toBe(true);
-		await stores.sweep();
-		expect(server.logins.has(held.login)).toBe(false);
-		expect(await storage.repositoryLogins.get(held.login)).toBeUndefined();
-	});
-
-	test("hand a spare's login on even when the document's Planner took a login of its own meanwhile", async () => {
-		let { storage, server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
-		let spare = await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: "s1" }));
-		let document = launch(laptop.id, "repo-a", { kind: "planner" as const, documentId: "doc-1" });
-		let other = new RepositoryStores({
-			storage,
-			machineMay: storedMachineMay(storage.machines),
-			server,
-			key: KEY,
-			clock: now,
-			live: async () => undefined,
-		});
-		// Just before the hand-over is kept, an ask to another Chopin process claims the document's slot.
-		let put = storage.repositoryLogins.put.bind(storage.repositoryLogins);
-		let raced = false;
-		storage.repositoryLogins.put = async (record, revision) => {
-			if (!raced && record.role === spare.login) {
-				raced = true;
-				await other.open(document);
-			}
-			return await put(record, revision);
-		};
-		let bound = await stores.bind(spare.login, document);
-		expect(bound.login).toBe(spare.login);
-		expect([...server.logins.keys()]).toEqual([spare.login]);
-	});
-
 	test("finish a drop that didn't finish before giving the slot's next launch a new login", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
-		let laptop = await paired();
+		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		// The launch ended, but the server couldn't drop its role then.

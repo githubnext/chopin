@@ -1423,11 +1423,10 @@ export type StoredMachineDatabase = {
 	droppedAt?: Date;
 };
 
-/** What one repository login is for: a Planner of a document, a run, or a repository's spare Planner. */
+/** What one repository login is for: a Planner of a document, or a run. */
 export type RepositoryLoginSlot =
 	| { kind: "planner"; documentId: string }
-	| { kind: "run"; documentId: string; runId: string }
-	| { kind: "spare"; spareId: string };
+	| { kind: "run"; documentId: string; runId: string };
 
 /**
  * One launch's login to its repository's database, kept from before the role is made until after
@@ -1440,7 +1439,7 @@ export type StoredRepositoryLogin = {
 	repositoryId: string;
 	machineId: string;
 	slot: RepositoryLoginSlot;
-	/** `planner:<machine>:<document>`, `run:<run>` or `spare:<machine>:<spare>`: one login each. */
+	/** `planner:<machine>:<document>` or `run:<run>`: one login each. */
 	key: string;
 	ciphertext: Uint8Array;
 	/** Counts changes from 1: a change is kept only over the revision it read. */

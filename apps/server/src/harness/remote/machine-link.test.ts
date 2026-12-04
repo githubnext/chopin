@@ -4,6 +4,7 @@ import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/pro
 import { MICROVMS } from "../../testing/microvms";
 
 import { ActiveOwnerBindings } from "../../agent/active-owner";
+import { documentUrl } from "../../channels/document-url";
 import { MachineError, Machines } from "../../auth/machines";
 import { Sessions } from "../../auth/session";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../../experiments/routes";
@@ -13,7 +14,6 @@ import {
 	LINK_PERSISTENCE,
 	linkAuth,
 	linkServer,
-	machineToken,
 	MEMBER_TOKEN,
 	rawLink,
 	scriptedPlanner,
@@ -24,10 +24,10 @@ import { createHumanInput } from "../atomic/human-input";
 import { createRemoteAdapter } from "./adapter";
 import { plannerToActOn } from "../../questions/answer-turns";
 import * as Store from "../../questions/store";
-import { agentLink } from "./endpoint";
 import { MachinePlanners } from "./machine-planners";
 import { PlannerAttachments } from "./attachments";
 import { holdsMachineMay, storedMachineMay } from "../../testing/machine-may";
+import { runnerKey } from "../../experiments/runner-key";
 
 import type { RemotePlanner } from "./registry";
 
@@ -37,9 +37,9 @@ afterEach(async () => {
 });
 
 /**
- * A server running HARNESS=remote whose accounts can pair machines: the connector routes, the
- * agent connection, and the machines' own GitHub tokens, which GitHub knows as their account's. With
- * `local`, as under AUTH_MODE=local, there is no machine key, so machines keep no GitHub tokens.
+ * A server running HARNESS=remote with pool machines: the connector routes and the agent
+ * connection. With `local`, as under AUTH_MODE=local, there is no machine key, so no Planner
+ * credentials are handed out.
  */
 async function machineServer(
 	options: { revalidateEveryMs?: number; local?: boolean; persistent?: boolean } = {},
@@ -51,7 +51,6 @@ async function machineServer(
 		...(options.local ? {} : { key: new Uint8Array(32).fill(7) }),
 		origin: auth.config.origin,
 		clientId: "client",
-		authorize: async (userId, token) => (await auth.admission.user(token)).id === userId,
 		lease: () => lease,
 	});
 	let time = { offsetMs: 0 };
@@ -74,23 +73,33 @@ async function machineServer(
 		context: async () => ({ source: "# Context", revision: 0 }),
 		planners,
 	});
-	async function pair(login: string, userId: string) {
-		let { machine, token } = await machines.pair({
-			userId,
-			label: `${login}-laptop`,
-			repositories: [],
-			autoRun: false,
-			grant: {
-				accessToken: machineToken(login),
-				accessExpiresIn: 28_800,
-				refreshToken: `${login}-refresh`,
-				refreshExpiresIn: 15_897_600,
-			},
-		});
-		return { machine, token };
+	/**
+	 * A pool machine leased as `document`'s runner for `userId`, as the line leases one for their
+	 * request (the line itself is planner-dispatch's to test).
+	 */
+	async function pair(login: string, userId: string, document = linked.channel.id) {
+		let { machine, token } = await machines.pairPool(`${login}-laptop`);
+		let runner = { key: runnerKey(document, userId), document, userId };
+		expect(await storage.machines.lease(lease, machine.id, runner, new Date())).toBe(true);
+		return { machine: (await storage.machines.get(machine.id))!, token };
 	}
-	/** `chopin connect --planner`: the machine asks for a Planner credential for one document. */
+	/**
+	 * The Planner credential a machine's connector is handed for one document, for whom its runner
+	 * was leased, as `/api/connector/planner` hands it once the line placed the Planner there; refused
+	 * as that route refuses it, with the machine's own refusal.
+	 */
 	async function credential(token: string, document: string) {
+		try {
+			let machine = await machines.authenticate(token);
+			let issued = await planners.issue(machine, document, machine.lease!.userId);
+			return { status: 200, body: issued as Record<string, any> };
+		} catch (error) {
+			if (!(error instanceof MachineError)) throw error;
+			return { status: 401, body: { error: error.code } as Record<string, any> };
+		}
+	}
+	/** `/api/connector/planner` itself, as a machine's connector asks it. */
+	async function asked(token: string, document: string) {
 		let response = await router.handle(
 			new Request(`${auth.config.origin}/api/connector/planner`, {
 				method: "POST",
@@ -110,34 +119,25 @@ async function machineServer(
 	async function owner(channelId: string) {
 		return (await storage.channels.readAgent(channelId, new Date()))?.agent;
 	}
-	return { ...linked, machines, planners, server, pair, credential, owner, time };
+	return { ...linked, machines, planners, server, pair, credential, asked, owner, time };
 }
 
-describe("a paired machine's Planner", () => {
-	it("gets a short-lived credential only for a document whose repository its owner can write", async () => {
+describe("a pool machine's Planner", () => {
+	it("gets a short-lived credential only for the document its machine is the runner of, while the machine lasts", async () => {
 		let { pair, credential, channel, machines } = await machineServer();
 		let member = await pair("member", "U_member");
 		let issued = await credential(member.token, channel.id);
 		expect(issued.status).toBe(200);
 		expect(issued.body.token).toMatch(/^chopin_p_[A-Za-z0-9_-]{43}$/);
-		expect(issued.body.document).toEqual({
-			id: channel.id,
-			url: expect.stringContaining("https://chopin.test/"),
-			// Which of the machine's checkouts its Planner runs in.
-			repository: "octo-org/score",
-		});
 		let lifetime = issued.body.expiresAt - Date.now();
 		expect(lifetime).toBeGreaterThan(14 * 60_000);
 		expect(lifetime).toBeLessThanOrEqual(15 * 60_000);
 
-		let viewer = await pair("viewer", "U_viewer");
-		expect(await credential(viewer.token, channel.id))
-			.toMatchObject({ status: 403, body: { error: "repository-forbidden" } });
 		expect(await credential(member.token, crypto.randomUUID()))
-			.toMatchObject({ status: 404, body: { error: "not-found" } });
+			.toMatchObject({ status: 401, body: { error: "machine-revoked" } });
 		expect(await credential("chopin_m_" + "x".repeat(43), channel.id))
 			.toMatchObject({ status: 401, body: { error: "machine-revoked" } });
-		await machines.revoke(member.machine.id, "U_member");
+		await machines.revokePool(member.machine.id);
 		expect(await credential(member.token, channel.id))
 			.toMatchObject({ status: 401, body: { error: "machine-revoked" } });
 	});
@@ -159,7 +159,7 @@ describe("a paired machine's Planner", () => {
 		let again = await credential(member.token, channel.id);
 		let addressed = await attach(
 			server.url,
-			body.document.url,
+			new URL(await documentUrl(channel, storage.channels), auth.config.origin).href,
 			scriptedPlanner().handlers,
 			again.body.token,
 		);
@@ -182,9 +182,6 @@ describe("a paired machine's Planner", () => {
 		raw.send({ type: "attach", version: AGENT_VERSION, document: other.id });
 		expect(await raw.next("refused")).toMatchObject({ code: "repository-forbidden" });
 		raw.socket.close();
-		// A credential asked for by address still finds its document.
-		expect((await credential(member.token, body.document.url)).body.document.id).toBe(channel.id);
-		expect(reads).toBeGreaterThan(0);
 	});
 
 	it("is refused when the server does not run the remote Planner", async () => {
@@ -201,18 +198,7 @@ describe("a paired machine's Planner", () => {
 			changed: () => {},
 			context: async () => ({ source: "", revision: 0 }),
 		});
-		let { token } = await machines.pair({
-			userId: "U_member",
-			label: "laptop",
-			repositories: [],
-			autoRun: false,
-			grant: {
-				accessToken: machineToken("member"),
-				accessExpiresIn: 28_800,
-				refreshToken: "refresh",
-				refreshExpiresIn: 15_897_600,
-			},
-		});
+		let { token } = await machines.pairPool("pool-linux-1");
 		let response = await router.handle(
 			new Request(`${auth.config.origin}/api/connector/planner`, {
 				method: "POST",
@@ -228,24 +214,38 @@ describe("a paired machine's Planner", () => {
 		expect(response!.status).toBe(404);
 	});
 
-	it("is refused under AUTH_MODE=local, where machines hold no GitHub authorization", async () => {
-		let { pair, credential, channel } = await machineServer({ local: true });
+	it("is refused under AUTH_MODE=local, where no Planner credential is handed out", async () => {
+		let { pair, asked, channel } = await machineServer({ local: true });
 		let member = await pair("member", "U_member");
-		expect(await credential(member.token, channel.id))
+		expect(await asked(member.token, channel.id))
 			.toMatchObject({ status: 404, body: { error: "not-found" } });
 	});
 
-	it("rests on its owner's own sign-in: one who never signed in gets no Planner on their machine", async () => {
+	it("is handed no credential by a person's own machine's connector, which runs no Planner", async () => {
+		let { asked, channel, machines } = await machineServer();
+		let { token } = await machines.pair({
+			userId: "U_member",
+			label: "member-laptop",
+			repositories: [],
+			autoRun: false,
+		});
+		expect(await asked(token, channel.id)).toMatchObject({
+			status: 409,
+			body: { error: "run-unknown" },
+		});
+	});
+
+	it("rests on its requester's own sign-in: one who never signed in gets no Planner", async () => {
 		let { pair, credential, channel, server } = await machineServer();
-		// The guest can push but has never signed in to Chopin in a browser: no machine of theirs lends
-		// them a GitHub token of its own.
+		// The guest can push but has never signed in to Chopin in a browser: no machine lends them a
+		// GitHub token of its own.
 		let guest = await pair("guest", "U_guest");
 		let { body } = await credential(guest.token, channel.id);
 		await expect(rawLink(server.url, body.token)).rejects.toThrow("raw link failed");
 		expect(server.attachments.attached(channel.id)).toBe(false);
 	});
 
-	it("is held through a login delegated from its owner's sign-in, and its repository tools use their token", async () => {
+	it("is held through a login delegated from its requester's sign-in, and its repository tools use their token", async () => {
 		let { pair, credential, channel, server, owner, auth, logins } = await machineServer();
 		let member = await pair("member", "U_member");
 		let { body } = await credential(member.token, channel.id);
@@ -257,12 +257,11 @@ describe("a paired machine's Planner", () => {
 		// A login of its own, delegated from hers, never her browser's own.
 		expect([...logins.values()]).not.toContain(held!.ownerSessionId);
 		let binding = await new ActiveOwnerBindings(auth as never).resolve(channel.id);
-		expect(binding?.token).not.toBe(machineToken("member"));
 		expect(binding?.token).toMatch(/^member-browser-login/);
 		binding?.release();
 	});
 
-	it("ends when its owner signs out of the browser", async () => {
+	it("ends when its requester signs out of the browser", async () => {
 		let { pair, credential, channel, server, signOut, logins } = await machineServer({
 			revalidateEveryMs: 20,
 		});
@@ -354,7 +353,7 @@ describe("a paired machine's Planner", () => {
 		held.resolve();
 		expect(await redeeming).toBeInstanceOf(MachineError);
 		storage.plannerCredentials.find = find;
-		let late = await planners.issue(read, channel.id).catch(error => error);
+		let late = await planners.issue(read, channel.id, "U_member").catch(error => error);
 		expect(late).toBeInstanceOf(MachineError);
 		expect(await storage.plannerCredentials.forDocument(member.machine.id, channel.id, new Date()))
 			.toEqual([]);
@@ -367,7 +366,7 @@ describe("a paired machine's Planner", () => {
 		let raw = await rawLink(server.url, body.token);
 		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
 		await raw.next("attached");
-		await machines.revoke(member.machine.id, "U_member");
+		await machines.revokePool(member.machine.id);
 		expect(await raw.next("refused")).toEqual({
 			type: "refused",
 			code: "access-revoked",
@@ -447,7 +446,7 @@ describe("a paired machine's Planner", () => {
 		expect(next.attachments.holder(channel.id)).toBe("member");
 	});
 
-	it("is shown as attached through its window by the process that takes over a cut, and its backend takes it back with its credential once its owner's sign-in is back", async () => {
+	it("is shown as attached through its window by the process that takes over a cut, and its backend takes it back with its credential once its requester's sign-in is back", async () => {
 		let { pair, credential, channel, machines, storage, auth, cookies, sessions: browserSessions } =
 			await machineServer({ persistent: true });
 		let member = await pair("member", "U_member");
@@ -527,7 +526,7 @@ describe("a paired machine's Planner", () => {
 		expect(row!.ownerSessionId).toBeUndefined();
 
 		// The next process: nothing in memory, the machine's login ended by the startup reset, and its
-		// owner's browser sign-in kept, as a deployment keeps it.
+		// requester's browser sign-in kept, as a deployment keeps it.
 		let leaseB = (await storage.leases.acquire("chopin:writer", "second", 60_000))!;
 		await storage.sessions.reset(new Date(), leaseB, 60_000);
 		expect((await storage.channels.readAgent(channel.id, new Date()))?.agent?.ownerSessionId)
@@ -557,8 +556,8 @@ describe("a paired machine's Planner", () => {
 		);
 		cleanups.push(second.stop);
 
-		// Its owner's browser reconnects to the new process, as it does after a deploy: their Planner
-		// rests on their sign-in.
+		// Its requester's browser reconnects to the new process, as it does after a deploy: their
+		// Planner rests on their sign-in.
 		await sessions.authenticate(
 			new Request(auth.config.origin, { headers: { cookie: cookies.get("member")! } }),
 		);
@@ -603,10 +602,9 @@ describe("a paired machine's Planner", () => {
 			throw new Error("the database is unavailable");
 		};
 		try {
-			await expect(planners.issue(member.machine, channel.id)).rejects.toThrow("unavailable");
-			let refused = await credential(member.token, channel.id);
-			expect(refused.status).toBe(503);
-			expect(refused.body.token).toBeUndefined();
+			await expect(planners.issue(member.machine, channel.id, "U_member")).rejects.toThrow(
+				"unavailable",
+			);
 		} finally {
 			storage.plannerCredentials.put = put;
 		}
@@ -616,7 +614,16 @@ describe("a paired machine's Planner", () => {
 		let { pair, credential, channel, machines, sessions, storage, auth, planners, time } =
 			await machineServer();
 		let member = await pair("member", "U_member");
-		let other = await pair("member", "U_member");
+		let otherDocument = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Other document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		let other = await pair("member", "U_member", otherDocument.id);
 		let process = () =>
 			new MachinePlanners({
 				machines,
@@ -629,7 +636,7 @@ describe("a paired machine's Planner", () => {
 			});
 		let expired = (await credential(member.token, channel.id)).body.token;
 		let withdrawn = (await credential(member.token, channel.id)).body.token;
-		let revoked = (await credential(other.token, channel.id)).body.token;
+		let revoked = (await credential(other.token, otherDocument.id)).body.token;
 		let live = (await credential(member.token, channel.id)).body.token;
 
 		await planners.withdraw(member.machine.id, crypto.randomUUID());
@@ -640,7 +647,7 @@ describe("a paired machine's Planner", () => {
 		// A credential names the machine that was given it and no other.
 		expect(await process().redeem(revoked)).toMatchObject({ machine: { id: other.machine.id } });
 
-		await machines.revoke(other.machine.id, "U_member");
+		await machines.revokePool(other.machine.id);
 		expect(await process().redeem(revoked)).toBeUndefined();
 		await Bun.sleep(20);
 		expect(
@@ -652,81 +659,6 @@ describe("a paired machine's Planner", () => {
 
 		time.offsetMs = 15 * 60_000 + 1;
 		expect(await process().redeem(expired)).toBeUndefined();
-	});
-
-	it("releases every document its machine holds, reattached at once through one login, when the machine is revoked", async () => {
-		let {
-			pair,
-			credential,
-			channel,
-			server,
-			machines,
-			planners,
-			storage,
-			sessions,
-			owner,
-			auth,
-		} = await machineServer();
-		let other = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: "R_score",
-			repositoryOwner: "octo-org",
-			repositoryName: "score",
-			title: "Other document",
-			createdBy: "U_member",
-			now: new Date(),
-		});
-		let member = await pair("member", "U_member");
-		/** Both documents' backends attach, their attach frames handled in the same turn. */
-		async function reattach() {
-			let links = await Promise.all([channel.id, other.id].map(async id => {
-				let { body } = await credential(member.token, id);
-				let grant = await planners.redeem(body.token);
-				let frames: Array<Record<string, any>> = [];
-				let closes: number[] = [];
-				let link = agentLink(
-					{ oauthToken: "", user: { id: "U_member", login: "member", avatarUrl: "" } },
-					auth,
-					{
-						send: text => void frames.push(JSON.parse(text)),
-						close: code => void closes.push(code),
-					},
-					{ attachments: server.attachments },
-					{ ...grant!, planners },
-				);
-				return { id, link, frames, closes };
-			}));
-			for (let { id, link } of links) {
-				link.receive(
-					JSON.stringify({ type: "attach", version: AGENT_VERSION, document: id }),
-				);
-			}
-			for (let deadline = Date.now() + 4_000; Date.now() < deadline; await Bun.sleep(10)) {
-				if (links.every(({ frames }) => frames.some(frame => frame.type === "attached"))) break;
-			}
-			expect(links.map(({ frames }) => frames.some(frame => frame.type === "attached")))
-				.toEqual([true, true]);
-			return links;
-		}
-		let links = await reattach();
-		let logins = [
-			(await owner(channel.id))?.ownerSessionId,
-			(await owner(other.id))?.ownerSessionId,
-		];
-		expect(logins[0]).toBeDefined();
-		// One login per machine at a time: the documents reattached together share the new one.
-		expect(logins[1]).toBe(logins[0]);
-
-		await machines.revoke(member.machine.id, "U_member");
-		for (let deadline = Date.now() + 4_000; Date.now() < deadline; await Bun.sleep(10)) {
-			if (links.every(({ closes }) => closes.length > 0)) break;
-		}
-		expect(links.map(({ closes }) => closes)).toEqual([[LINK_CLOSE.forbidden], [
-			LINK_CLOSE.forbidden,
-		]]);
-		expect([server.attachments.attached(channel.id), server.attachments.attached(other.id)])
-			.toEqual([false, false]);
-		expect(logins.map(id => sessions.isLive(id!))).toEqual([false, false]);
 	});
 });
 
@@ -743,7 +675,7 @@ async function until(check: () => boolean, ms = 4_000) {
 }
 
 /**
- * A paired machine's Planner backend, attached with its credential and offering
+ * A pool machine's Planner backend, attached with its credential and offering
  * `resumable-sessions`, with a question open, whose link then drops.
  */
 async function parkedMachine() {
@@ -798,7 +730,7 @@ async function parkedMachine() {
 	};
 }
 
-describe("a paired machine's Planner whose link dropped with its work kept", () => {
+describe("a pool machine's Planner whose link dropped with its work kept", () => {
 	it("resumes with a fresh credential long after the first one expired, and receives the answer given meanwhile", async () => {
 		let p = await parkedMachine();
 		await p.f.answer(p.card.id, [0]);
@@ -821,12 +753,12 @@ describe("a paired machine's Planner whose link dropped with its work kept", () 
 		expect(await next.next("input-result")).toMatchObject({ request: "ask-1", status: "answered" });
 	});
 
-	it("ends the hold while keeping the Decision open when its owner chooses another machine for the document", async () => {
+	it("ends the hold while keeping the Decision open when Chopin moves the document's Planner off its machine", async () => {
 		let p = await parkedMachine();
 		await p.server.attachments.stopMachine(
 			p.channel.id,
 			p.member.machine.id,
-			"chose another machine",
+			"moved off",
 		);
 		await until(() => Store.get(p.f.plan.questions, p.card.id)?.awaited === undefined);
 		expect(p.status()).toBe("open");
@@ -839,7 +771,7 @@ describe("a paired machine's Planner whose link dropped with its work kept", () 
 
 	it("ends the hold while keeping the Decision open when the machine is unpaired, and neither its old credential nor a new one is accepted", async () => {
 		let p = await parkedMachine();
-		await p.machines.revoke(p.member.machine.id, "U_member");
+		await p.machines.revokePool(p.member.machine.id);
 		await until(() => Store.get(p.f.plan.questions, p.card.id)?.awaited === undefined);
 		expect(p.status()).toBe("open");
 		expect(plannerToActOn(

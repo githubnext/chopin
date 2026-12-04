@@ -654,7 +654,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		);
 		expect(Date.parse(starting.failure!.at)).toBeGreaterThan(0);
 		// The people of the document are told it as they are told a connector's own report.
-		expect(startingMessage(starting.login, starting.failure, undefined, starting.pool))
+		expect(startingMessage(starting.failure))
 			.toStartWith("Can't start on the pool: It started and stopped again before it connected.");
 	});
 
@@ -674,7 +674,7 @@ describe("a Planner backend that keeps failing to start", () => {
 					reason: "Its AI provider refused the sign-in or key it was given (exit 1). The "
 						+ "machine's log has the details",
 				});
-				let told = JSON.stringify(failure) + startingMessage("member", failure);
+				let told = JSON.stringify(failure) + startingMessage(failure);
 				for (let secret of PROVIDER_SECRETS) {
 					expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
 				}
@@ -793,46 +793,19 @@ describe("a Planner backend that keeps failing to start", () => {
 	});
 
 	it("is what an @chopin request is told while the Planner cannot start, instead of to try again in a moment", () => {
-		expect(startingMessage("mona")).toBe(
-			"Still connecting to @mona's machine. Try again in a moment.",
-		);
-		expect(
-			startingMessage("mona", {
-				attempts: 3,
-				reason: "unsafe-checkout: refused",
-				at: "2026-11-04T02:00:00.000Z",
-			}),
-		).toBe(
-			"Can't connect to @mona's machine: unsafe-checkout: refused. Try again once that is fixed.",
-		);
+		expect(startingMessage()).toBe("Still connecting to the pool. Try again in a moment.");
 		// How often it was tried is never said, whether it was or the machine has not answered.
-		expect(
-			startingMessage("mona", {
-				attempts: 0,
-				reason: "It hasn't answered yet",
-				at: "2026-11-04T02:00:00.000Z",
-			}),
-		).toBe(
-			"Can't connect to @mona's machine: It hasn't answered yet. Try again once that is fixed.",
-		);
-		// The pool is named as the pool, never as someone's machine.
-		expect(startingMessage("Chopin pool", undefined, undefined, true)).toBe(
-			"Still connecting to the pool. Try again in a moment.",
-		);
-		expect(
-			startingMessage(
-				"Chopin pool",
-				{
-					attempts: 2,
+		for (let attempts of [0, 2]) {
+			expect(
+				startingMessage({
+					attempts,
 					reason: "It didn't start on 2 pool machines in a row, within 10 minutes each",
 					at: "2026-11-04T02:00:00.000Z",
-				},
-				undefined,
-				true,
-			),
-		).toBe(
-			"Can't start on the pool: It didn't start on 2 pool machines in a row, within 10 minutes each. Send a message to try again.",
-		);
+				}),
+			).toBe(
+				"Can't start on the pool: It didn't start on 2 pool machines in a row, within 10 minutes each. Send a message to try again.",
+			);
+		}
 	});
 
 	it("refuses in plain words that name none of Chopin's own terms, only a machine and the person's work", () => {
@@ -845,41 +818,27 @@ describe("a Planner backend that keeps failing to start", () => {
 				true,
 			),
 			notAttachedMessage("https://chopin.test/documents/octo-org/score/plan", "octo-org/score"),
-			disconnectedMessage("mona"),
-			disconnectedMessage(undefined),
-			reconnectingMessage("mona"),
-			reconnectingMessage(undefined),
-			startingMessage("mona"),
+			disconnectedMessage(),
+			reconnectingMessage(),
+			startingMessage(),
 			// The reason is the machine's own words, kept as reported, so a neutral one is used here.
-			startingMessage("mona", { attempts: 3, reason: "exit 127", at }),
-			startingMessage("Chopin pool", undefined, undefined, true),
-			startingMessage("Chopin pool", { attempts: 2, reason: "exit 127", at }, undefined, true),
+			startingMessage({ attempts: 2, reason: "exit 127", at }),
+			startingMessage(undefined, 1),
 		];
 		for (let message of messages) expect(internal.test(message), message).toBe(false);
 		expect(notAttachedMessage("u", "r", true)).toStartWith("Connect a machine to get a reply.");
 		expect(notAttachedMessage("u", "r")).toStartWith("Connect a machine to get a reply.");
-		// A refused message is not kept, so what it is told says it was not sent and what to do.
-		expect(disconnectedMessage("mona")).toBe(
-			"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
+		// A refused message is not kept, so what it is told says it was not sent and what to do. The
+		// machine is the pool's, never named as someone's.
+		expect(disconnectedMessage()).toBe(
+			"This document's pool machine is offline, so this message wasn't sent. Send it again when "
+				+ "it's back.",
 		);
-		expect(disconnectedMessage(undefined)).toBe(
-			"The machine is offline, so this message wasn't sent. Send it again when it's back.",
+		expect(reconnectingMessage()).toBe(
+			"Still connecting to the pool, so this message wasn't sent. Send it again in a moment.",
 		);
-		expect(reconnectingMessage("mona")).toBe(
-			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-		);
-		expect(reconnectingMessage(undefined)).toBe(
-			"Still connecting to the machine, so this message wasn't sent. Send it again in a moment.",
-		);
-		for (
-			let message of [
-				disconnectedMessage("mona"),
-				disconnectedMessage(undefined),
-				reconnectingMessage("mona"),
-				reconnectingMessage(undefined),
-			]
-		) {
-			expect(message, message).not.toMatch(/kept|picks up/);
+		for (let message of [disconnectedMessage(), reconnectingMessage()]) {
+			expect(message, message).not.toMatch(/kept|picks up|@/);
 		}
 	});
 
@@ -3029,7 +2988,7 @@ describe("the pool", () => {
 		// Its people are told it waits in the pool's line, and where.
 		let starting = await runtime.plannerStarting(notes.id);
 		expect(starting).toEqual({ login: "Chopin pool", machineId: POOL_CHOICE, waiting: 1 });
-		expect(startingMessage(starting!.login, undefined, starting!.waiting, true)).toBe(
+		expect(startingMessage(undefined, starting!.waiting)).toBe(
 			"This document waits for a pool machine with room, number 1 in line. It starts as soon as "
 				+ "one has room.",
 		);

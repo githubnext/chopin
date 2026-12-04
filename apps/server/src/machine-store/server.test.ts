@@ -27,6 +27,7 @@ import {
 	PostgresMachineStoreServer,
 } from "./server";
 import { storedMachineMay } from "../testing/machine-may";
+import { runnerKey } from "../experiments/runner-key";
 
 import type { AddressInfo } from "node:net";
 import type { StorageOpenContext } from "@bastani/atomic/storage";
@@ -48,14 +49,6 @@ function inAWhile() {
 }
 
 /** A build run on a machine, in a repository. */
-function runOf(machineId: string, repositoryId: string, runId = crypto.randomUUID()) {
-	return {
-		machineId,
-		repositoryId,
-		slot: { kind: "run" as const, documentId: crypto.randomUUID(), runId },
-	};
-}
-
 function administrator(target: string) {
 	let url = new URL(target);
 	let password = decodeURIComponent(url.password);
@@ -692,11 +685,31 @@ if (!database) {
 				live: async record =>
 					record.slot.kind === "run" ? !ended.has(record.slot.runId) : undefined,
 			});
+			let lease = await testLease(storage);
+			/** The document each pool machine is leased as the runner of, which its launches are of. */
+			let documents = new Map<string, string>();
+			/** A pool machine leased as a document's runner, as the line leases one. */
 			let paired = async () => {
-				let input = machine(userId, { id: crypto.randomUUID() });
+				let input = machine(userId, {
+					id: crypto.randomUUID(),
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+				});
+				delete input.credentials;
 				await storage.machines.create(input);
+				let document = crypto.randomUUID();
+				let runner = { key: runnerKey(document, userId), document, userId };
+				expect(await storage.machines.lease(lease, input.id, runner, new Date())).toBe(true);
+				documents.set(input.id, document);
 				return input.id;
 			};
+			/** A run of a machine's document. */
+			let run = (machineId: string, repositoryId: string, runId = crypto.randomUUID()) => ({
+				machineId,
+				repositoryId,
+				slot: { kind: "run" as const, documentId: documents.get(machineId)!, runId },
+			});
 			let repository = () => {
 				let id = crypto.randomUUID();
 				repositories.push(repositoryStoreName(id));
@@ -706,18 +719,19 @@ if (!database) {
 			let later = (ms: number) => {
 				shift += ms;
 			};
-			return { storage, stores, paired, repository, run: runOf, ended, later };
+			return { storage, stores, paired, repository, run, documents, ended, later };
 		};
 
-		test("let one machine running launches of two repositories reach those two alone, and lose each on its own", async () => {
+		test("let launches of two repositories reach those two alone, and lose each on its own", async () => {
 			let { stores, paired, repository, run, ended } = await setup();
 			let laptop = await paired();
+			let tablet = await paired();
 			let desktop = await paired();
 			let a = repository();
 			let b = repository();
 			let c = repository();
 			let onA = await stores.open(run(laptop, a.id));
-			let onB = run(laptop, b.id);
+			let onB = run(tablet, b.id);
 			let loginB = await stores.open(onB);
 			await stores.open(run(desktop, c.id));
 			expect(await connectAs(onA.login, onA.password, a.database)).toBe(a.database);
@@ -742,7 +756,7 @@ if (!database) {
 		});
 
 		test("let a launch on a second machine resume an Atomic session a first machine's launch wrote", async () => {
-			let { stores, paired, repository, run } = await setup();
+			let { stores, paired, repository, run, documents } = await setup();
 			let laptop = await paired();
 			let desktop = await paired();
 			let a = repository();
@@ -753,7 +767,7 @@ if (!database) {
 			let later = await stores.open({
 				machineId: desktop,
 				repositoryId: a.id,
-				slot: { kind: "planner", documentId: crypto.randomUUID() },
+				slot: { kind: "planner", documentId: documents.get(desktop)! },
 			});
 			expect(later.login).not.toBe(first.login);
 			let opened = await atomicSessions(later.url, later.password);

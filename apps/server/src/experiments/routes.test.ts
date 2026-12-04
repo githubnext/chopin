@@ -375,6 +375,20 @@ async function setup(
 	 */
 	async function pairPool(label = "pool-linux-1") {
 		let { machine, token } = await machines.pairPool(label);
+		return connectPool(machine.id, token, label);
+	}
+	/**
+	 * A pool machine leased as `document`'s runner for `user`'s work, as the line leases one, and
+	 * connected as `pairPool`'s is. It is leased before this server first reads the pool's runners,
+	 * as one leased before a restart is.
+	 */
+	async function pairRunner(document: string, user = "alice", label = "pool-linux-1") {
+		let { machine, token } = await machines.pairPool(label);
+		let runner = { key: runnerKey(document, user), document, userId: user };
+		expect(await storage.machines.lease(lease, machine.id, runner, new Date())).toBe(true);
+		return connectPool(machine.id, token, label);
+	}
+	async function connectPool(machine: string, token: string, label: string) {
 		let opened = await (await request(
 			"/api/connector/connections",
 			{ label, checkouts: [] },
@@ -386,7 +400,7 @@ async function setup(
 				[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			},
 		)).json();
-		return { machine: machine.id, machineToken: token, ...opened };
+		return { machine, machineToken: token, ...opened };
 	}
 	return {
 		router,
@@ -402,6 +416,7 @@ async function setup(
 		tool,
 		pair,
 		pairPool,
+		pairRunner,
 		open,
 		authorized,
 		authorizeKeys,
@@ -1489,7 +1504,6 @@ test("a paired machine connects again after a server restart without pairing", a
 		token,
 	);
 	expect(ping.status).toBe(200);
-	expect(restarted.checked.at(-1)).toBe("ghu_machine_1");
 });
 
 test(
@@ -2073,7 +2087,7 @@ test("only a connector's own requests say what its machine has, a report storage
 		);
 
 	// A run token is the coding agent's, which its guest can read: what it says of the machine is
-	// never taken for the connector's word.
+	// never taken for the connector's word, here where Chopin runs nothing, so refuses the call too.
 	let runToken = runtime.connections.runToken(
 		opened.connection.id,
 		documentId,
@@ -2083,7 +2097,7 @@ test("only a connector's own requests say what its machine has, a report storage
 	let forged = resourcesHeaders({
 		host: { processors: 512, memoryMib: 4_194_304, multiVcpu: true },
 	});
-	expect((await call(runToken, { ...CURRENT, ...forged })).status).toBe(200);
+	expect((await call(runToken, { ...CURRENT, ...forged })).status).toBe(403);
 	expect(await stored()).toEqual({ host, applied });
 
 	// A report storage can't keep is logged and the call goes on; the next request reports it again.
@@ -2737,8 +2751,6 @@ test("every connector route writes or hands back what a machine's token asks for
 			implementations: () => noBuilds(),
 			repositoryStores: {
 				open: async () => ({ login: "r_login", url: "postgresql://r_login@db/x", password: "p" }),
-				bind: async () => ({ login: "r_login", url: "postgresql://r_login@db/x", password: "p" }),
-				held: async () => undefined,
 				endSlot: async () => {},
 				end: async (_machineId: string, login: string) => void ended.push(login),
 			} as never,
@@ -2997,35 +3009,12 @@ test("every connector route writes or hands back what a machine's token asks for
 				await refused("/api/connector/repository-store", { planner }, paired);
 				expect(ended).toEqual(["r_login"]);
 			},
-			"{planner, login}": async () => {
-				let paired = await fresh();
-				let { token: planner } = await plannerCredential(paired);
-				ended.length = 0;
-				await refused("/api/connector/repository-store", {
-					planner,
-					login: `r_${"a".repeat(40)}_${"b".repeat(16)}`,
-				}, paired);
-				expect(ended).toEqual(["r_login"]);
-			},
 			"{run}": async () => {
 				let paired = await fresh();
 				let { runToken } = await claimed(paired);
 				ended.length = 0;
 				await refused("/api/connector/repository-store", { run: runToken }, paired);
 				expect(ended).toEqual(["r_login"]);
-			},
-			"{spare, repository}": async () => {
-				ended.length = 0;
-				// A pool machine runs no spare Planner, so no login is made for one.
-				let answer = await raced("/api/connector/repository-store", {
-					spare: "s1",
-					repository: "org/repo",
-				});
-				expect({ status: answer.status, body: answer.body }).toMatchObject({
-					status: 409,
-					body: { error: "run-unknown" },
-				});
-				expect(ended).toEqual([]);
 			},
 		},
 	};
@@ -3070,33 +3059,6 @@ test("a pending token revokes its machine only while it could still become its t
 		(await request("/api/connector/machine", undefined, undefined, paired.machineToken)).status,
 	)
 		.toBe(401);
-});
-
-test("GitHub refusing a machine's authorization asks for pairing again", async () => {
-	let { alice, request, pair, open, refresh, clock } = await setup();
-	let paired = await pair(alice.cookie);
-	refresh.refuse = true;
-	clock.offset = 8 * 60 * 60 * 1000;
-	let refused = await request(
-		"/connector/mcp",
-		{ jsonrpc: "2.0", id: 1, method: "ping" },
-		undefined,
-		paired.token,
-	);
-	expect(refused.status).toBe(401);
-	expect((await refused.json()).error).toBe("machine-reauthorize");
-	expect((await (await open(paired.machineToken)).json()).error).toBe("machine-reauthorize");
-	let again = await request(
-		"/connector/mcp",
-		{ jsonrpc: "2.0", id: 2, method: "ping" },
-		undefined,
-		paired.token,
-	);
-	expect((await again.json()).error).toBe("machine-reauthorize");
-	let listed = await (await request("/api/connector/machines", undefined, alice.cookie)).json();
-	expect(listed.machines).toEqual([
-		expect.objectContaining({ id: paired.machine, reauthorize: true, connected: false }),
-	]);
 });
 
 test("a pairing completes only for the GitHub account that approved it", async () => {
@@ -4020,7 +3982,7 @@ test("a protocol 7 connector gets the App's token for the run it claimed, as the
 test("a build's token goes only to the build's machine, for whoever asked for it", async () => {
 	let { app } = fakeApp(new Set(["bob"]));
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, request, pair } = await setup(undefined, {
+	let { request, pairRunner } = await setup(undefined, {
 		app,
 		implementations: () =>
 			({
@@ -4030,7 +3992,7 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
 		repository: "org/repo",
 		starter: "bob",
@@ -4054,12 +4016,12 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 	});
 });
 
-test("a teammate's run gets no token once Chopin can't vouch for its starter, signed out", async () => {
+test("a run gets no token once Chopin can't vouch for its starter, signed out", async () => {
 	let members = new Map<string, boolean>();
 	let { app } = fakeApp(new Set(["bob"]));
 	app.memberOf = async (_organization, login) => members.get(login);
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, bob, request, pair, sessions } = await setup(undefined, {
+	let { bob, request, pairRunner, sessions } = await setup(undefined, {
 		app,
 		// bob was taken off the list of people; an organization still admits its members.
 		allowed: { users: ["alice"], organizations: ["org"] },
@@ -4071,7 +4033,7 @@ test("a teammate's run gets no token once Chopin can't vouch for its starter, si
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
 		repository: "org/repo",
 		starter: "bob",
@@ -4101,7 +4063,7 @@ test("a teammate's run gets no token once Chopin can't vouch for its starter, si
 	expect(await token()).toMatchObject({ starter: { login: "bob" } });
 });
 
-test("a signed-out teammate's run gets a token only while an allowed team still has them", async () => {
+test("a signed-out person's run gets a token only while an allowed team still has them", async () => {
 	let members = new Map<string, boolean>();
 	let asked: Array<[string, string, GitHubTeamIds | undefined]> = [];
 	let { app } = fakeApp(new Set(["bob"]));
@@ -4111,7 +4073,7 @@ test("a signed-out teammate's run gets a token only while an allowed team still 
 	};
 	app.team = async () => ({ organizationId: 1001, teamId: 2001 });
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, bob, request, pair, sessions } = await setup(undefined, {
+	let { bob, request, pairRunner, sessions } = await setup(undefined, {
 		app,
 		allowed: { users: ["alice"], teams: [{ organization: "org", slug: "core" }] },
 		implementations: () =>
@@ -4122,7 +4084,7 @@ test("a signed-out teammate's run gets a token only while an allowed team still 
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
 		repository: "org/repo",
 		starter: "bob",
@@ -4151,7 +4113,6 @@ test("a signed-out teammate's run gets a token only while an allowed team still 
 	expect(asked).toContainEqual(["org", "bob", { organizationId: 1001, teamId: 2001 }]);
 });
 
-/** bob's investigation, claimed by alice's machine, which she shares; what her machine asks with. */
 /** bob's investigation, which a pool machine takes from the line and claims. */
 async function bobsRunOnPool(world: Awaited<ReturnType<typeof setup>>) {
 	let { bob, documentId, request, tool, pairPool } = world;
@@ -4260,7 +4221,7 @@ test("an MCP call made for someone signed in relies on their sign-in's check alo
  * No token is minted for a person whose authorization of the App GitHub revoked, until they sign
  * in again (review M-C2), whatever else would admit them: not a run's GitHub token, not its MCP
  * token, and no MCP call on a token minted before, once the 30 seconds an MCP call relies on
- * having vouched for him are over. bob's investigation runs on alice's shared machine; each row is
+ * having vouched for him are over. bob's investigation runs on a pool machine; each row is
  * how bob stands with GitHub, how this Chopin admits people, and what is minted. Otherwise a
  * sign-in, an open Chopin, the list, or an organization the App says he is in vouches for him, and
  * nothing else does.
@@ -4519,7 +4480,7 @@ test("an ask for a GitHub token that doesn't say what it is for gets none; witho
 	});
 });
 
-test("a teammate's run or Planner reads its repository as its requester may, never with the machine owner's grant", async () => {
+test("a run or Planner reads its repository as its requester may, never with a machine's grant", async () => {
 	let readers = new Set(["bob"]);
 	let { app } = fakeApp(new Set(["bob"]), readers);
 	let { bob, documentId, request, tool, pairPool, runtime, auth, storage } = await setup(
@@ -4534,7 +4495,7 @@ test("a teammate's run or Planner reads its repository as its requester may, nev
 	)
 		.toBe(200);
 	let claim = text(await tool(connection.token, "claim_experiment", { id }));
-	// It starts from GitHub's default branch, never from alice's own checkout on her machine.
+	// It starts from GitHub's default branch, never from a machine's own checkout.
 	expect(claim.input.source).toEqual({
 		repositoryId: "repo",
 		repository: "org/repo",
@@ -4559,7 +4520,7 @@ test("a teammate's run or Planner reads its repository as its requester may, nev
 	let reaches = async () =>
 		typeof await locateDocument(auth as never, await caller(), documentId) === "object";
 	expect(await reaches()).toBe(true);
-	// bob's Planner on alice's machine, whose credential names him, reads it as he may too.
+	// bob's Planner on the pool machine, whose credential names him, reads it as he may too.
 	let credential = "chopin_p_" + "b".repeat(43);
 	await storage.plannerCredentials.put({
 		digest: credentialDigest(credential),
@@ -4585,20 +4546,16 @@ test("a teammate's run or Planner reads its repository as its requester may, nev
 			documentId,
 		) === "object";
 	expect(await plannerReaches()).toBe(true);
-	// GitHub no longer lets bob read it. alice, whose machine it is, still could: the launches are bob's.
+	// GitHub no longer lets bob read it: the launches are his, whoever else could.
 	readers.delete("bob");
 	expect(await reaches()).toBe(false);
 	expect(await plannerReaches()).toBe(false);
 });
 
-test("what Chopin reads on GitHub for a teammate's launch it reads with the App, never with the owner's grant", async () => {
+test("what Chopin reads on GitHub for a launch it reads with the App, never with a machine's grant", async () => {
 	let { app } = fakeApp(new Set(["bob"]));
-	let { alice, pair, runtime } = await setup(undefined, { app });
-	let connection = await pair(alice.cookie);
-	let read = (requester: string) =>
-		runtime.launchRead(connection.machine, requester, "org", "repo", async token => token);
-	expect(await read("bob")).toMatch(/^ghs_/);
-	expect(await read("alice")).toMatch(/^ghu_machine_/);
+	let { runtime } = await setup(undefined, { app });
+	expect(await runtime.launchRead("org", "repo", async token => token)).toMatch(/^ghs_/);
 });
 
 test("a launch's MCP token reaches Chopin's tools only for its own documents, while it lasts", async () => {
@@ -4810,19 +4767,25 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	};
-	let { alice, documentId, request, pair, runtime, storage, lease } = await setup(
+	let { documentId, request, pairRunner, pairPool, runtime, storage, lease } = await setup(
 		undefined,
 		options,
 	);
-	let connection = await pair(alice.cookie);
-	let other = await pair(alice.cookie);
+	let connection = await pairRunner(documentId, "bob");
+	let other = await pairPool("pool-linux-2");
 	let id = crypto.randomUUID();
 	builds.set(`${documentId} ${id}`, {
 		repository: "org/repo",
 		starter: "bob",
 		machineId: connection.machine,
 	});
-	let runToken = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
 	let ask = (path: string, body: unknown, machineToken = connection.machineToken) =>
 		request(path, body, undefined, machineToken).then(response => response.json());
 	let grants = await ask("/api/connector/ai-launch", { run: runToken });
@@ -4884,7 +4847,7 @@ test("a build whose launch would be given no provider is refused before its agen
 			return { launchId: "launch-1", launchToken: "chopin_launch_1", grants: [], ...answer };
 		},
 	} as unknown as AiCredentials;
-	let { alice, documentId, request, pair, runtime } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime } = await setup(undefined, {
 		ai: () => credentials,
 		implementations: () =>
 			({
@@ -4894,14 +4857,20 @@ test("a build whose launch would be given no provider is refused before its agen
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner(documentId, "bob");
 	let id = crypto.randomUUID();
 	builds.set(`${documentId} ${id}`, {
 		repository: "org/repo",
 		starter: "bob",
 		machineId: connection.machine,
 	});
-	let runToken = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
 	let ask = async () => {
 		let response = await request(
 			"/api/connector/ai-launch",
@@ -4929,7 +4898,7 @@ test("a build whose launch would be given no provider is refused before its agen
 
 test("a build's MCP token acts as whoever asked for it, on the build's machine, until it ends", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, documentId, request, pair, runtime, auth } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime, auth } = await setup(undefined, {
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
@@ -4938,14 +4907,20 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner(documentId, "bob");
 	let id = crypto.randomUUID();
 	builds.set(`${documentId} ${id}`, {
 		repository: "org/repo",
 		starter: "bob",
 		machineId: connection.machine,
 	});
-	let runToken = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
 	let minted = await (await request(
 		"/api/connector/mcp-token",
 		{ run: runToken },
@@ -4966,7 +4941,7 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 
 test("a build's MCP token minted with a machine token replaced since acts as nobody", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, documentId, request, pair, runtime, auth, clock } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
@@ -4975,14 +4950,20 @@ test("a build's MCP token minted with a machine token replaced since acts as nob
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner(documentId, "bob");
 	let id = crypto.randomUUID();
 	builds.set(`${documentId} ${id}`, {
 		repository: "org/repo",
 		starter: "bob",
 		machineId: connection.machine,
 	});
-	let runToken = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
 	let minted = await (await request(
 		"/api/connector/mcp-token",
 		{ run: runToken },
@@ -5014,16 +4995,17 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	let credentials = {
 		sessionLaunch: async (token: string) => sessions.get(token),
 	} as unknown as AiCredentials;
-	let { alice, documentId, request, pair, runtime, storage, auth } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime, storage, auth } = await setup(undefined, {
 		ai: () => credentials,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner(documentId);
 	let credential = "chopin_p_" + "b".repeat(43);
 	await storage.plannerCredentials.put({
 		digest: credentialDigest(credential),
 		machineId: connection.machine,
 		channelId: documentId,
 		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
 	});
 	let minted = await (await request(
 		"/api/connector/mcp-token",
@@ -5053,7 +5035,7 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 		machineId: "another-machine",
 		channelId: documentId,
 	});
-	// Bob's turn on Alice's machine: made as Bob, whose account pays for what it starts.
+	// Bob's turn on Alice's Planner: made as Bob, whose account pays for what it starts.
 	let bobs = await caller("chopin_launch_bob");
 	expect(bobs?.user).toMatchObject({ id: "bob", login: "bob" });
 	expect(bobs?.launch?.unpaid).toBeUndefined();
@@ -5089,40 +5071,6 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	);
 	try {
 		expect((await caller())?.launch?.unpaid).toBe(true);
-	} finally {
-		detach();
-	}
-});
-
-test("a Planner whose client runs its machine's own models, and so only its owner's turns, makes its MCP calls as its owner", async () => {
-	let { alice, documentId, request, pair, runtime, storage, auth } = await setup();
-	let connection = await pair(alice.cookie);
-	let credential = "chopin_p_" + "c".repeat(43);
-	await storage.plannerCredentials.put({
-		digest: credentialDigest(credential),
-		machineId: connection.machine,
-		channelId: documentId,
-		expiresAt: new Date(Date.now() + 900_000),
-	});
-	let minted = await (await request(
-		"/api/connector/mcp-token",
-		{ planner: credential },
-		undefined,
-		connection.machineToken,
-	)).json();
-	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
-	let detach = attachLink(
-		documentId,
-		{ launchesAi: false, turnLaunches: false, machineId: connection.machine } as AgentLink,
-	);
-	try {
-		let made = await adapter.caller(
-			new Request("https://chopin.test/mcp", {
-				headers: { authorization: `Bearer ${minted.token}` },
-			}),
-		);
-		expect(made?.user.id).toBe("alice");
-		expect(made?.launch?.unpaid).toBeUndefined();
 	} finally {
 		detach();
 	}
@@ -5453,14 +5401,16 @@ async function repositoryStoreSetup() {
 		live: async () => undefined,
 	});
 	let { app } = fakeApp();
-	let context = await setup({ storage, lease }, { repositoryStores, app });
-	let planner = async (machineId: string, channelId: string) => {
+	let context = await setup({ storage, lease }, { repositoryStores, app, operators: ["alice"] });
+	/** A Planner credential for `channelId` on a machine, placed there for `requester`. */
+	let planner = async (machineId: string, channelId: string, requester = "alice") => {
 		let credential = "chopin_p_" + crypto.randomUUID().replaceAll("-", "").padEnd(43, "q");
 		await storage.plannerCredentials.put({
 			digest: credentialDigest(credential),
 			machineId,
 			channelId,
 			expiresAt: new Date(Date.now() + 900_000),
+			requester,
 		});
 		return credential;
 	};
@@ -5540,10 +5490,11 @@ test("a pool machine's Planner gets an MCP token and a repository login only whi
 });
 
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
-	let { alice, bob, documentId, document, pair, planner, ask, end, server } =
+	let { documentId, document, pairRunner, planner, ask, end, server } =
 		await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
-	let desk = await pair(bob.cookie);
+	let other = await document("elsewhere");
+	let laptop = await pairRunner(documentId);
+	let desk = await pairRunner(other, "bob", "pool-linux-2");
 	let credential = await planner(laptop.machine, documentId);
 	let first = await ask(laptop.machineToken, { planner: credential });
 	expect(first.status).toBe(200);
@@ -5563,10 +5514,9 @@ test("a launch gets a login of its own to its repository's database, shown its o
 	expect((await (await ask(desk.machineToken, { planner: credential })).json()).error)
 		.toBe("credential-invalid");
 	expect(await (await end(desk.machineToken, login.login)).json()).toEqual({ ended: false });
-	// A document of another repository on the same machine: a login of its own, to that one alone.
-	let other = await document("elsewhere");
+	// A document of another repository, on its own runner: a login of its own, to that one alone.
 	let theirs =
-		await (await ask(laptop.machineToken, { planner: await planner(laptop.machine, other) }))
+		await (await ask(desk.machineToken, { planner: await planner(desk.machine, other, "bob") }))
 			.json();
 	expect(theirs.url).toEndWith(`/${repositoryStoreName("elsewhere")}?sslmode=verify-full`);
 	expect(server.admits(theirs.login, theirs.password, database, new Date())).toBe(false);
@@ -5574,27 +5524,21 @@ test("a launch gets a login of its own to its repository's database, shown its o
 	expect(server.logins.has(login.login)).toBe(false);
 	expect(server.admits(theirs.login, theirs.password, repositoryStoreName("elsewhere"), new Date()))
 		.toBe(true);
-	// A spare Planner of a repository the machine could run Planners in, by its own id.
+	// No spare Planner's login: a spare is the runner of no document yet.
 	let spare = await ask(laptop.machineToken, {
 		spare: "spare-0123456789ab",
 		repository: "org/repo",
 	});
-	expect((await spare.json()).url).toEndWith(`/${database}?sslmode=verify-full`);
-	// Never for a repository it couldn't run a Planner in.
-	let refused = await ask(laptop.machineToken, {
-		spare: "spare-ba9876543210",
-		repository: "org/other",
-	});
-	expect(refused.ok).toBe(false);
-	expect(server.logins.size).toBe(2);
+	expect(spare.ok).toBe(false);
+	expect(server.logins.size).toBe(1);
 	expect((await (await ask(laptop.machineToken, { run: "chopin_r_unknown" })).json()).error)
 		.toBe("credential-invalid");
 });
 
 test("a Planner Chopin stopped on a machine gets its login back only with a credential issued since", async () => {
-	let { alice, documentId, pair, planner, ask, server, storage, repositoryStores } =
+	let { documentId, pairRunner, planner, ask, server, storage, repositoryStores } =
 		await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
+	let laptop = await pairRunner(documentId);
 	let before = await planner(laptop.machine, documentId);
 	let login = await (await ask(laptop.machineToken, { planner: before })).json();
 	// Chopin stops running it there: its credentials go, then its login.
@@ -5612,27 +5556,9 @@ test("a Planner Chopin stopped on a machine gets its login back only with a cred
 	);
 });
 
-test("a spare Planner's login is checked again on every ask, and ends once the machine may no longer run Planners there", async () => {
-	let { alice, pair, ask, server, app } = await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
-	let spare = { spare: "spare-0123456789ab", repository: "org/repo" };
-	let first = await (await ask(laptop.machineToken, spare)).json();
-	expect(server.logins.has(first.login)).toBe(true);
-	// Another repository can't renew it.
-	let elsewhere = await ask(laptop.machineToken, { ...spare, repository: "org/other" });
-	expect(elsewhere.ok).toBe(false);
-	expect(server.logins.has(first.login)).toBe(false);
-	let again = await (await ask(laptop.machineToken, spare)).json();
-	// Chopin's App is taken off the repository: the renewal is refused, and the login ends.
-	app.installation = async () => undefined;
-	let refused = await ask(laptop.machineToken, spare);
-	expect(refused.ok).toBe(false);
-	expect(server.logins.has(again.login)).toBe(false);
-});
-
 test("a Planner of an archived document is refused its login in words no connector reads as an older Chopin", async () => {
-	let { alice, documentId, pair, planner, ask, storage } = await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
+	let { documentId, pairRunner, planner, ask, storage } = await repositoryStoreSetup();
+	let laptop = await pairRunner(documentId);
 	let credential = await planner(laptop.machine, documentId);
 	await storage.channels.archive({
 		id: documentId,
@@ -5645,14 +5571,15 @@ test("a Planner of an archived document is refused its login in words no connect
 });
 
 test("a revoked machine's launches lose their logins to their repositories' databases", async () => {
-	let { alice, documentId, pair, planner, ask, request, server } = await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
+	let { alice, documentId, pairRunner, planner, ask, request, server } =
+		await repositoryStoreSetup();
+	let laptop = await pairRunner(documentId);
 	let login =
 		await (await ask(laptop.machineToken, { planner: await planner(laptop.machine, documentId) }))
 			.json();
 	expect(server.logins.has(login.login)).toBe(true);
 	expect(
-		(await request(`/api/connector/machines/${laptop.machine}/revoke`, {}, alice.cookie)).status,
+		(await request(`/api/pool/machines/${laptop.machine}/revoke`, {}, alice.cookie)).status,
 	)
 		.toBe(200);
 	expect(server.logins.has(login.login)).toBe(false);
@@ -5662,8 +5589,8 @@ test("a revoked machine's launches lose their logins to their repositories' data
 });
 
 test("a connector that would run agents outside a microVM gets no login to a repository's database", async () => {
-	let { alice, documentId, pair, planner, ask, server } = await repositoryStoreSetup();
-	let laptop = await pair(alice.cookie);
+	let { documentId, pairRunner, planner, ask, server } = await repositoryStoreSetup();
+	let laptop = await pairRunner(documentId);
 	let credential = await planner(laptop.machine, documentId);
 	await refusedOutsideMicrovms(headers =>
 		ask(laptop.machineToken, { planner: credential }, headers)
@@ -5722,14 +5649,15 @@ test("a connector that would run agents outside a microVM gets no GitHub token",
 });
 
 test("a connector that would run agents outside a microVM gets no MCP token", async () => {
-	let { alice, documentId, request, pair, storage } = await setup();
-	let connection = await pair(alice.cookie);
+	let { documentId, request, pairRunner, storage } = await setup();
+	let connection = await pairRunner(documentId);
 	let credential = "chopin_p_" + "c".repeat(43);
 	await storage.plannerCredentials.put({
 		digest: credentialDigest(credential),
 		machineId: connection.machine,
 		channelId: documentId,
 		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
 	});
 	let ask = (headers: Record<string, string>) =>
 		request(
@@ -5753,7 +5681,7 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 		},
 	} as unknown as AiCredentials;
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { alice, documentId, request, pair, runtime } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime } = await setup(undefined, {
 		ai: () => credentials,
 		implementations: () =>
 			({
@@ -5763,14 +5691,20 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	let connection = await pair(alice.cookie);
+	let connection = await pairRunner(documentId);
 	let id = crypto.randomUUID();
 	builds.set(`${documentId} ${id}`, {
 		repository: "org/repo",
 		starter: "alice",
 		machineId: connection.machine,
 	});
-	let run = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let run = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
 	let ask = (headers: Record<string, string>) =>
 		request("/api/connector/ai-launch", { run }, undefined, connection.machineToken, headers);
 	await refusedOutsideMicrovms(ask);

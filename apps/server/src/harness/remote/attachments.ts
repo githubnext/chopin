@@ -173,58 +173,36 @@ export function notAttachedMessage(url: string, repository: string, machines = f
 
 /**
  * What `@chopin` and `invoke_planner` say while the document's Planner is disconnected: that the
- * message was not sent, since nothing is kept for a machine that is away, and what to do. It does
- * not speak of the machine's own work (that is kept, and the document says so where it shows the
- * machine). It names only its owner's login, never the machine.
+ * message was not sent, since nothing is kept for a machine that is away, and what to do. Its
+ * machine is the pool's, never named as someone's.
  */
-export function disconnectedMessage(login: string | undefined): string {
-	return `${
-		login ? `@${login}'s machine` : "The machine"
-	} is offline, so this message wasn't sent. `
+export function disconnectedMessage(): string {
+	return "This document's pool machine is offline, so this message wasn't sent. "
 		+ "Send it again when it's back.";
 }
 
 /**
  * What `@chopin` and `invoke_planner` say while a process that has just taken over waits inside its
  * hand-over window for the machine's connection to return: still connecting, so this message was
- * not sent, and to send it again in a moment. It names only its owner's login, never the machine.
+ * not sent, and to send it again in a moment.
  */
-export function reconnectingMessage(login: string | undefined): string {
-	return `Still connecting to ${
-		login ? `@${login}'s machine` : "the machine"
-	}, so this message wasn't sent. Send it again in a moment.`;
+export function reconnectingMessage(): string {
+	return "Still connecting to the pool, so this message wasn't sent. Send it again in a moment.";
 }
 
 /**
- * What `@chopin` and `invoke_planner` say when the Planner a machine is starting is not ready:
- * still connecting to it, wait a moment, or, once its backend has failed to start more than once,
- * that it can't connect and why, as the machine reported it. It speaks of the machine, as the
- * document's machine button does, and names only its owner's login, never the machine.
+ * What `@chopin` and `invoke_planner` say when the Planner the pool is starting is not ready: its
+ * place in the line while it waits for a machine with room, still connecting, wait a moment, or,
+ * once its backend has failed to start more than once, that it can't start and why, as the machine
+ * reported it. What was tried is never counted for a person: it connects, or it can't, and why.
  */
-export function startingMessage(
-	login: string,
-	failure?: Session.PlannerStartFailure,
-	waiting?: number,
-	pool = false,
-): string {
-	if (waiting !== undefined && pool) {
+export function startingMessage(failure?: Session.PlannerStartFailure, waiting?: number): string {
+	if (waiting !== undefined) {
 		return `This document waits for a pool machine with room, number ${waiting} in line. `
 			+ "It starts as soon as one has room.";
 	}
-	if (waiting !== undefined) {
-		return `This document waits its turn on @${login}'s machine, which runs only so many of one `
-			+ "person's documents at once. It starts there once another of them stops.";
-	}
-	// What was tried is never counted for a person: it connects, or it can't, and why. The pool is
-	// named as the pool, never as someone's machine.
-	if (failure) {
-		return pool
-			? `Can't start on the pool: ${failure.reason}. Send a message to try again.`
-			: `Can't connect to @${login}'s machine: ${failure.reason}. Try again once that is fixed.`;
-	}
-	return pool
-		? "Still connecting to the pool. Try again in a moment."
-		: `Still connecting to @${login}'s machine. Try again in a moment.`;
+	if (failure) return `Can't start on the pool: ${failure.reason}. Send a message to try again.`;
+	return "Still connecting to the pool. Try again in a moment.";
 }
 
 export function forbiddenMessage(repository: string): string {
@@ -297,11 +275,9 @@ export class PlannerAttachments {
 	 * it is neither.
 	 */
 	unavailable(channelId: string): string | undefined {
-		if (this.reconnecting(channelId)) return reconnectingMessage(this.holder(channelId));
+		if (this.reconnecting(channelId)) return reconnectingMessage();
 		let { state } = this.status(channelId);
-		if (state === "disconnected" || state === "held") {
-			return disconnectedMessage(this.holder(channelId));
-		}
+		if (state === "disconnected" || state === "held") return disconnectedMessage();
 		return undefined;
 	}
 

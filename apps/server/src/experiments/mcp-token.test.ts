@@ -14,11 +14,14 @@ import type { McpTokenSources } from "./mcp-token";
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const MACHINE = {
 	id: "M_1",
-	owner: { kind: "user" as const, userId: "U_owner" },
+	owner: { kind: "pool" as const },
 	tokenHash: new Uint8Array(32).fill(3),
 };
 
-/** One Planner credential issued to M_1 for D_1, and one build B_1 of D_1 started by U_alice. */
+/**
+ * One Planner credential issued to M_1 for D_1, placed there for U_bob, and one build B_1 of D_1
+ * started by U_alice.
+ */
 function sources(overrides: Partial<McpTokenSources> = {}) {
 	let planner = { digest: credentialDigest("chopin_p_live"), expiresAt: new Date(NOW + 900_000) };
 	let state = {
@@ -33,7 +36,7 @@ function sources(overrides: Partial<McpTokenSources> = {}) {
 		now: () => state.now,
 		plannerCredential: async digest =>
 			state.planner && Buffer.from(digest).equals(Buffer.from(planner.digest))
-				? { machineId: "M_1", channelId: "D_1", expiresAt: planner.expiresAt }
+				? { machineId: "M_1", channelId: "D_1", expiresAt: planner.expiresAt, requester: "U_bob" }
 				: undefined,
 		runCredential: token =>
 			token === "run-credential"
@@ -53,7 +56,7 @@ async function refused(promise: Promise<unknown>) {
 }
 
 describe("a launch's MCP token", () => {
-	it("is minted from a Planner credential, acts as the machine's owner and lasts as long", async () => {
+	it("is minted from a Planner credential, acts as whose request placed the Planner and lasts as long", async () => {
 		let { value } = sources();
 		let minted = await mintMcpToken(value, MACHINE, { planner: "chopin_p_live" });
 		expect(minted.token).toStartWith("chopin_mcp_");
@@ -62,25 +65,24 @@ describe("a launch's MCP token", () => {
 			kind: "planner",
 			machineId: "M_1",
 			documentId: "D_1",
-			userId: "U_owner",
+			userId: "U_bob",
 		});
 		// The credential itself never appears in it.
 		expect(Buffer.from(minted.token.slice(54), "base64url").toString()).not.toContain("live");
-	});
-
-	it("acts as a teammate's Planner's requester, never the machine's owner", async () => {
-		let { value } = sources();
-		let guest = sources({
+		// One that names nobody, as a person's own machine's Planner's did, gives none.
+		let unnamed = sources({
 			plannerCredential: async digest => {
 				let issued = await value.plannerCredential(digest);
-				return issued && { ...issued, requester: "U_bob" };
+				return issued
+					&& {
+						machineId: issued.machineId,
+						channelId: issued.channelId,
+						expiresAt: issued.expiresAt,
+					};
 			},
 		}).value;
-		let minted = await mintMcpToken(guest, MACHINE, { planner: "chopin_p_live" });
-		expect(await liveMcpLaunch(guest, minted.token)).toMatchObject({
-			kind: "planner",
-			userId: "U_bob",
-		});
+		expect((await refused(mintMcpToken(unnamed, MACHINE, { planner: "chopin_p_live" }))).code)
+			.toBe("credential-invalid");
 	});
 
 	it("is minted from a run credential and acts as who started the run, for an hour", async () => {
@@ -99,7 +101,7 @@ describe("a launch's MCP token", () => {
 		let { value, state } = sources();
 		let other = {
 			id: "M_2",
-			owner: { kind: "user" as const, userId: "U_owner" },
+			owner: { kind: "pool" as const },
 			tokenHash: new Uint8Array(32).fill(4),
 		};
 		expect((await refused(mintMcpToken(value, other, { planner: "chopin_p_live" }))).code)
@@ -133,25 +135,17 @@ describe("a launch's MCP token", () => {
 				return runner.holds;
 			},
 		});
-		let pooled = sources({
-			plannerCredential: async digest => {
-				let issued = await value.plannerCredential(digest);
-				return issued && { ...issued, requester: "U_bob" };
-			},
-			machineMay: value.machineMay,
-		}).value;
-		let pool = { ...MACHINE, owner: { kind: "pool" as const } };
-		let planner = (await mintMcpToken(pooled, pool, { planner: "chopin_p_live" })).token;
-		let run = (await mintMcpToken(pooled, pool, { run: "run-credential" })).token;
+		let planner = (await mintMcpToken(value, MACHINE, { planner: "chopin_p_live" })).token;
+		let run = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
 		expect(asked).toEqual(["M_1 mcp-token D_1 U_bob", "M_1 mcp-token D_1 U_alice"]);
-		expect(await liveMcpLaunch(pooled, planner)).toMatchObject({ userId: "U_bob" });
+		expect(await liveMcpLaunch(value, planner)).toMatchObject({ userId: "U_bob" });
 		// Spent, or leased to another document: nothing more, and what it was given stops.
 		runner.holds = false;
-		expect(await liveMcpLaunch(pooled, planner)).toBeUndefined();
-		expect(await liveMcpLaunch(pooled, run)).toBeUndefined();
-		expect((await refused(mintMcpToken(pooled, pool, { planner: "chopin_p_live" }))).code)
+		expect(await liveMcpLaunch(value, planner)).toBeUndefined();
+		expect(await liveMcpLaunch(value, run)).toBeUndefined();
+		expect((await refused(mintMcpToken(value, MACHINE, { planner: "chopin_p_live" }))).code)
 			.toBe("run-unknown");
-		expect((await refused(mintMcpToken(pooled, pool, { run: "run-credential" }))).code)
+		expect((await refused(mintMcpToken(value, MACHINE, { run: "run-credential" }))).code)
 			.toBe("run-unknown");
 	});
 

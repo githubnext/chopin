@@ -6,6 +6,7 @@ import { MachinePlanners } from "../../harness/remote/machine-planners";
 import { contractId, userAndChannel } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 import { storedMachineMay } from "../../testing/machine-may";
+import { runnerKey } from "../../experiments/runner-key";
 
 import type { MachinePlannerAuth } from "../../harness/remote/machine-planners";
 
@@ -66,31 +67,31 @@ if (url) {
 		it("keep a Planner credential for a new process, which accepts it at once until it expires", async () => {
 			let first = new PostgresStorage(url);
 			await first.migrate();
-			let { userId, channelId } = await userAndChannel(first);
-			let paired = await machines(first, []).pair({
-				userId,
-				label: "laptop",
-				repositories: [],
-				autoRun: false,
-				grant: {
-					accessToken: "ghu_long_lived",
-					accessExpiresIn: 28_800,
-					refreshToken: "ghr_long_lived",
-					refreshExpiresIn: 15_897_600,
-				},
-			});
-			/** What Planner credentials never ask of the hosted auth here: its config, sign-ins and GitHub. */
-			let unasked = {} as Pick<MachinePlannerAuth, "config" | "sessions" | "github">;
+			let { userId, channelId, lease } = await userAndChannel(first);
+			// A pool machine leased as the document's runner for the person who asked for it.
+			let paired = await machines(first, []).pairPool("pool-linux-1");
+			let runner = { key: runnerKey(channelId, userId), document: channelId, userId };
+			expect(await first.machines.lease(lease, paired.machine.id, runner, new Date())).toBe(true);
+			let leased = (await first.machines.get(paired.machine.id))!;
+			/** What Planner credentials never ask of the hosted auth here: its config and GitHub. */
+			let unasked = {} as Pick<MachinePlannerAuth, "config" | "github">;
+			/** The requester's live sign-in, which a Planner rests on. */
+			let sessions = {
+				forUser: async () => ({
+					access: { token: "gho_live", expiresAt: new Date(Date.now() + 3_600_000) },
+				}),
+			} as unknown as MachinePlannerAuth["sessions"];
 			let planners = (storage: PostgresStorage, clock?: () => Date) =>
 				new MachinePlanners({
 					...unasked,
+					sessions,
 					machines: machines(storage, []),
 					storage,
 					...clock ? { clock } : {},
 					machineMay: storedMachineMay(storage.machines),
 				});
-			let withdrawn = await planners(first).issue(paired.machine, channelId);
-			let kept = await planners(first).issue(paired.machine, channelId);
+			let withdrawn = await planners(first).issue(leased, channelId, userId);
+			let kept = await planners(first).issue(leased, channelId, userId);
 			await planners(first).withdraw(paired.machine.id, "another-document");
 			await first.close();
 
@@ -103,7 +104,7 @@ if (url) {
 				});
 				await restarted.withdraw(paired.machine.id, channelId);
 				expect(await restarted.redeem(withdrawn.token)).toBeUndefined();
-				let again = await restarted.issue(paired.machine, channelId);
+				let again = await restarted.issue(leased, channelId, userId);
 				let later = planners(second, () => new Date(again.expiresAt + 1));
 				expect(await later.redeem(again.token)).toBeUndefined();
 			} finally {

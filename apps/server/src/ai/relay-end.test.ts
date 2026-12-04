@@ -11,6 +11,7 @@ import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
 import { machine } from "../storage/machine-contract";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { runnerKey } from "../experiments/runner-key";
 import { AiCredentials } from "./credentials";
 import { aiProxy } from "./proxy";
 import { storedMachineMay } from "../testing/machine-may";
@@ -22,7 +23,10 @@ afterEach(async () => {
 	for (let stop of stops.splice(0)) await stop();
 });
 
-/** Chopin with mona's key, her document and machine, its proxy served, and a run's relay. */
+/**
+ * Chopin with mona's key, her document and the pool machine leased as its runner for her, its proxy
+ * served, and a run's relay.
+ */
 async function chopin() {
 	let now = { ms: Date.now() };
 	let storage = new MemoryStorage();
@@ -36,9 +40,12 @@ async function chopin() {
 		createdBy: "U_mona",
 		now: new Date(),
 	});
-	let paired = machine("U_mona");
+	let paired = machine("U_mona", { owner: { kind: "pool" }, repositories: [], autoRun: false });
+	delete paired.credentials;
 	await storage.machines.create(paired);
 	let lease = await testLease(storage);
+	let runner = { key: runnerKey(channel.id, "U_mona"), document: channel.id, userId: "U_mona" };
+	await storage.machines.lease(lease, paired.id, runner, new Date());
 	let provider = { calls: 0, answer: "ok" as "ok" | "refused" };
 	let openai = Bun.serve({
 		hostname: "127.0.0.1",
@@ -113,7 +120,7 @@ test("each cutoff refuses the agent twice, sends the provider nothing, and tells
 		end: ({ credentials, launched }) => credentials.end(launched.launchId),
 		expiry: async ({ now }) => void (now.ms += 2 * 60 * 60_000),
 		revocation: ({ storage, machine: paired, lease }) =>
-			storage.machines.revoke(lease, paired.id, "U_mona", new Date()),
+			storage.machines.revokePool(lease, paired.id, new Date()),
 	};
 	for (let [name, cut] of Object.entries(cutoffs)) {
 		let world = await chopin();
