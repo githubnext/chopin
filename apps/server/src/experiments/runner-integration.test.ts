@@ -2164,6 +2164,41 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 		}
 	});
 
+	it("when whether it is waited for can't be told, as storage fails, its VM is taken as lost, and nothing is left unhandled", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			let doc = env.channel.id;
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			let fresh = await env.connectPool("pool-fresh");
+			expect((await fresh.poll([])).planners).toHaveLength(1);
+			// Storage can't read the machine, once, as its connection ends without a word.
+			let get = env.storage.machines.get.bind(env.storage.machines);
+			env.storage.machines.get = async () => {
+				env.storage.machines.get = get;
+				throw new Error("DB down");
+			};
+			for (let connection of env.runtime.connections.machine(fresh.id)) {
+				env.runtime.connections.revoke(connection.id);
+			}
+			let logged = () =>
+				said.mock.calls.map(call => String(call[0])).includes(
+					"chopin: could not tell whether a pool machine that left is waited for -",
+				);
+			for (let tries = 0; tries < 50 && !logged(); tries++) await Bun.sleep(10);
+			expect(logged()).toBe(true);
+			// Taken as lost: its Planner goes to another VM now, not after the recovery time.
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ gone: "lost" });
+			let other = await env.connectPool("pool-other");
+			expect((await other.poll([], 300)).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+		} finally {
+			said.mockRestore();
+			await env.cleanup();
+		}
+	});
+
 	it("an older connector's that never comes back: past the recovery time, its Planner goes to another VM with no miss counted", async () => {
 		let env = await poolServer();
 		try {
