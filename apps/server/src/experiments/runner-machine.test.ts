@@ -3,6 +3,7 @@ import {
 	adoptable,
 	closingAt,
 	live,
+	plannerUnsaved,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
@@ -57,6 +58,30 @@ function turned(): Array<[number, RunnerEvent]> {
 }
 
 describe("a pool runner", () => {
+	test("holds what its Planner hasn't saved while its record says so: a turn running or ended unsaved, or read back unsaved after a restart", () => {
+		let attached: Array<[number, RunnerEvent]> = [
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+		];
+		expect(plannerUnsaved(run(attached).state)).toBe(false);
+		let running = run([...attached, [1, { type: "turn-begin" }]]).state;
+		expect(running.planner).toBe("running-turn");
+		expect(plannerUnsaved(running)).toBe(true);
+		let ended = run([[2, { type: "turn-ended" }]], running).state;
+		expect(plannerUnsaved(ended)).toBe(true);
+		expect(plannerUnsaved(run([[3, { type: "saved", flushed: true }]], ended).state)).toBe(false);
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: false,
+			plannerSaved: false,
+		}, 10);
+		expect(restored.planner).toBe("starting");
+		expect(plannerUnsaved(restored)).toBe(true);
+		expect(plannerUnsaved(spareRunner(true))).toBe(false);
+	});
+
 	test("is released after the time an operator set, and at its next tick once its document goes unused, until the document is used again", () => {
 		let quiet: Array<[number, RunnerEvent]> = [
 			[0, { ...LEASE, kind: "planner" }],

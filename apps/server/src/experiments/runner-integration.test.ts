@@ -2020,6 +2020,38 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 	);
 
 	it(
+		"its machine gone after a restart, never back: its people are told once what went, as its runner's record knows",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1 } = await unsaved(env);
+				await env.restart("handover");
+				// What its client said is forgotten with the restart; what its runner stored isn't.
+				expect(env.server.attachments.unsaved(env.channel.id)).toBe(false);
+				await pass(env, POOL_RUNNER_RECOVERY_MS + 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
+				expect(env.notices).toEqual([[env.channel.id, NOTICES["machine-lost-unsaved"]()]]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it("its machine leaving: its people are told once what went", async () => {
+		let env = await poolServer();
+		try {
+			let { m1 } = await unsaved(env);
+			await m1.disconnect();
+			await pass(env, 60_000);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "lost" });
+			expect(env.notices).toEqual([[env.channel.id, NOTICES["machine-lost-unsaved"]()]]);
+		} finally {
+			await env.cleanup();
+		}
+	}, 60_000);
+
+	it(
 		"never saving, stays until its runner's bound on an unsaved Planner, which tells its people what went",
 		async () => {
 			let env = await poolServer();

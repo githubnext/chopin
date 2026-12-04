@@ -230,13 +230,47 @@ function runnerCall(node: Node): boolean {
 	return object.type === "CallExpression" && keyName(bare(object.callee as Node)) === "runners";
 }
 
-/** Whether `node` iterates the runners: `runners()`, or `Array.from(runners())`. */
-function runnersIterated(node: Node): boolean {
+/**
+ * What iterating `node` gives of the runners: `entries` (`[id, state]`) for the runners themselves
+ * (`runners()`, or the map they are kept in, `runnerStates`), `values` (a state each) for their
+ * `.values()`; through `Array.from(…)`, `[...…]`, `… ?? []` and `?.`. Undefined for anything else.
+ */
+function runnersIterated(node: Node): "entries" | "values" | undefined {
 	let value = bare(node);
-	if (value.type !== "CallExpression") return false;
+	if (value.type === "Identifier") return value.name === "runnerStates" ? "entries" : undefined;
+	if (value.type === "LogicalExpression") return runnersIterated(value.left as Node);
+	let [spread, ...rest] = value.type === "ArrayExpression" ? value.elements as Node[] : [];
+	if (spread?.type === "SpreadElement" && !rest.length) {
+		return runnersIterated(spread.argument as Node);
+	}
+	if (value.type !== "CallExpression" && value.type !== "OptionalCallExpression") return undefined;
 	let callee = bare(value.callee as Node);
-	if (callee.type === "Identifier") return callee.name === "runners";
-	return memberName(callee) === "from" && runnersIterated((value.arguments as Node[])[0]!);
+	if (callee.type === "Identifier") return callee.name === "runners" ? "entries" : undefined;
+	let method = memberName(callee);
+	if (method === "from") return runnersIterated((value.arguments as Node[])[0]!);
+	let of = runnersIterated(callee.object as Node);
+	if (!of) return undefined;
+	return method === "values" ? "values" : method === "entries" ? "entries" : undefined;
+}
+
+/** The array methods whose callback is handed each element in turn, first. */
+const ELEMENT_CALLBACKS = new Set([
+	"some",
+	"every",
+	"filter",
+	"find",
+	"findLast",
+	"map",
+	"flatMap",
+	"forEach",
+]);
+
+/** The name a runner's state is bound to in `pattern`, as iterating `of` gives one. */
+function boundState(pattern: Node | undefined, of: "entries" | "values"): string | undefined {
+	if (!pattern) return undefined;
+	if (of === "values") return pattern.type === "Identifier" ? pattern.name as string : undefined;
+	let element = pattern.type === "ArrayPattern" ? (pattern.elements as Node[])[1] : undefined;
+	return element?.type === "Identifier" ? element.name as string : undefined;
 }
 
 /**
@@ -253,7 +287,16 @@ export function runnerReadSites(
 	carriers: ReadonlySet<string>,
 ): RunnerReadSite[] {
 	return files.flatMap(({ file, text }) => {
-		if (!spellsAny(text, ["runnerOf", "runnerState", "runners", "RunnerState", ...effects])) {
+		if (
+			!spellsAny(text, [
+				"runnerOf",
+				"runnerState",
+				"runners",
+				"runnerStates",
+				"RunnerState",
+				...effects,
+			])
+		) {
 			return [];
 		}
 		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
@@ -305,13 +348,35 @@ export function runnerReadSites(
 			) {
 				if (runnerCall(node.init as Node)) bound.add((node.id as Node).name as string);
 			}
-			if (node.type === "ForOfStatement" && runnersIterated(node.right as Node)) {
+			let iterated = node.type === "ForOfStatement"
+				? runnersIterated(node.right as Node)
+				: undefined;
+			if (iterated) {
 				let left = node.left as Node;
 				let pattern = left.type === "VariableDeclaration"
 					? ((left.declarations as Node[])[0]!.id as Node)
 					: left;
-				let element = pattern.type === "ArrayPattern" ? (pattern.elements as Node[])[1] : undefined;
-				if (element?.type === "Identifier") bound.add(element.name as string);
+				let name = boundState(pattern, iterated);
+				if (name) bound.add(name);
+			}
+			// A callback handed each runner: `Array.from(runnerStates.values()).some(state => …)`.
+			if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {
+				let callee = bare(node.callee as Node);
+				let of = ELEMENT_CALLBACKS.has(memberName(callee) ?? "")
+					? runnersIterated(callee.object as Node)
+					: undefined;
+				let callback = (node.arguments as Node[])[0];
+				if (of && callback && FUNCTIONS.has(callback.type)) {
+					let name = boundState((callback.params as Node[])[0], of);
+					if (name) {
+						let inner = new Set(bound).add(name);
+						walk(callee, node, "callee", scope, bound);
+						for (let [childKey, child] of children(node)) {
+							if (child !== callee) walk(child, node, childKey, scope, inner);
+						}
+						return;
+					}
+				}
 			}
 			let at = { file, line: node.loc?.start.line ?? 0, scope };
 			if (

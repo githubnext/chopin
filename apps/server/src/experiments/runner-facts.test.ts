@@ -256,6 +256,10 @@ test(
 				function e(machine) { return machine.lease; }
 				async function f(id) { await auth.storage.machines.spend(id, now); movePoolPlanner(item, id); }
 				async function perform(id) { await auth.storage.machines.spend(id, now); }
+				function i() { for (let [id, state] of Array.from(runnerStates ?? [])) if (state.vm) return id; }
+				function j() { return Array.from(runnerStates?.values() ?? []).some(state => state.saved); }
+				function k() { return [...runners()].find(([, state]) => state.planner); }
+				function l() { return [1].some(state => state.saved); }
 			`,
 			}, {
 				// With a letter escaped, in a file that never writes it out, a name is still itself.
@@ -276,6 +280,9 @@ test(
 			["d()", "field", "runners().get(id)?.pending"],
 			["f()", "effect", "auth.storage.machines.spend"],
 			["f()", "effect", "movePoolPlanner"],
+			["i()", "field", "state.vm"],
+			["j()", "field", "state.saved"],
+			["k()", "field", "state.planner"],
 			["g()", "field", "r\\u0075nnerOf(id).vm"],
 			["h()", "effect", "m\\u006fvePoolPlanner"],
 		]);
