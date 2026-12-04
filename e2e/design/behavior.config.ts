@@ -8,6 +8,7 @@ export default defineConfig<DesignOptions>({
 		"interactions.e2e.ts",
 		"responsive.e2e.ts",
 		"build-blockers.e2e.ts",
+		"build-status.e2e.ts",
 		"assistant-ui-geometry.e2e.ts",
 		"assistant-ui-theme.e2e.ts",
 		"chat-media.e2e.ts",

@@ -52,14 +52,14 @@ import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
 import "./build-source.css";
 
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { BuildPlan } from "./build-plan-button";
 import type { TaskState } from "./build-model";
 import type { PlanState } from "./plan-state-model";
 import type { BuildMachine, BuildRequest } from "@chopin/protocol/implementation";
 
 /** What the status card says: a title and count, one line under it, and per-task progress. */
-type Card = {
+export type BuildCardLook = {
 	title: string;
 	count?: string;
 	glyph?: ReactNode;
@@ -68,6 +68,44 @@ type Card = {
 	activity?: string;
 	segments?: TaskState[];
 };
+
+/** The build's status card: its title and count, what the agent is doing, one segment per task, then `footer`. */
+export function BuildStatusCard(
+	{ card, announce, footer }: { card: BuildCardLook; announce: boolean; footer?: ReactNode },
+) {
+	return (
+		<div className="build-card">
+			<p aria-live={announce ? "polite" : undefined} className="build-card-top">
+				{card.glyph}
+				<span className="build-card-title">{card.title}</span>
+				{card.count && <span className="build-card-count">{card.count}</span>}
+			</p>
+			{(card.activity ?? card.detail) && (
+				<p className="build-card-detail">
+					{card.activity
+						? (
+							<span aria-live="polite" className="build-card-ticker" key={card.activity}>
+								{card.activity}
+							</span>
+						)
+						: typeof card.detail === "string"
+						? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
+						: card.detail}
+				</p>
+			)}
+			{card.segments && card.segments.length > 0 && (
+				<div
+					aria-hidden="true"
+					className="build-card-segments"
+					style={{ "--build-segments": card.segments.length } as CSSProperties}
+				>
+					{card.segments.map((state, index) => <span data-state={state} key={index} />)}
+				</div>
+			)}
+			{footer}
+		</div>
+	);
+}
 
 function CardSpinner() {
 	return (
@@ -241,7 +279,7 @@ export function BuildView(
 		: undefined;
 
 	let action: ReactNode;
-	function statusCard(): Card {
+	function statusCard(): BuildCardLook {
 		if (look.kind === "plan") {
 			// A draft plan: the card above says why, and Build plan waits for it to be marked ready.
 			if (phase.kind === "blocked" && planLook?.state === "draft" && !phase.comments) {
@@ -523,34 +561,10 @@ export function BuildView(
 					<PlanStateCard look={planLook} onAction={onPlanAction} onExplain={onPlanExplain} />
 				)}
 				{card && (
-					<div className="build-card">
-						<p
-							aria-live={phase.kind === "blocked" ? undefined : "polite"}
-							className="build-card-top"
-						>
-							{card.glyph}
-							<span className="build-card-title">{card.title}</span>
-							{card.count && <span className="build-card-count">{card.count}</span>}
-						</p>
-						{(card.activity ?? card.detail) && (
-							<p className="build-card-detail">
-								{card.activity
-									? (
-										<span aria-live="polite" className="build-card-ticker" key={card.activity}>
-											{card.activity}
-										</span>
-									)
-									: typeof card.detail === "string"
-									? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
-									: card.detail}
-							</p>
-						)}
-						{card.segments && card.segments.length > 0 && (
-							<div aria-hidden="true" className="build-card-segments">
-								{card.segments.map((state, index) => <span data-state={state} key={index} />)}
-							</div>
-						)}
-						{(login || machine || from || action) && (
+					<BuildStatusCard
+						announce={phase.kind !== "blocked"}
+						card={card}
+						footer={(login || machine || from || action) && (
 							<footer className="build-card-foot">
 								{login && shown && (
 									<span className="build-card-person">
@@ -576,7 +590,7 @@ export function BuildView(
 								{action}
 							</footer>
 						)}
-					</div>
+					/>
 				)}
 				{(build.needsAgent || snapshot?.localAgent === false && look.kind === "stopped") && (
 					<div className="mt-3">

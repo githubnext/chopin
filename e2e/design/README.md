@@ -4,7 +4,7 @@ This suite tests Chopin's rendered web UI on the development `/design-audit` rou
 
 ## Required vs. optional checks
 
-- **Required in CI (`bun run design:behavior`):** Runs the 14 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (1440 × 1000) and mobile (390 × 844) widths. They check keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Adding an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
+- **Required in CI (`bun run design:behavior`):** Runs the 15 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (1440 × 1000) and mobile (390 × 844) widths. They check keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, that the Build view's status card holds its task segments at any width, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Adding an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
 - **Optional visual review (`bun run design:browser`):** Builds and runs a disposable Linux amd64 container (Bun 1.4.5 + digest-pinned Playwright 1.62.1 Noble) for deterministic screenshot diffs and axe accessibility scans. Requires Docker.
 - **Local visual run (`bun run design:test`):** Runs visual checks against your host Chromium and Vite on port 5422 (`DESIGN_PORT` overrides it). Host screenshots are **not** canonical baselines; always use `bun run design:browser` to compare or update baselines.
 

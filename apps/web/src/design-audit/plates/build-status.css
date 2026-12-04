@@ -1,0 +1,9 @@
+.design-audit-build-status {
+	display: flex;
+	max-width: 100%;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding-inline-end: 0.75rem;
+	overflow: auto;
+	resize: horizontal;
+}
