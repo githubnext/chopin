@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { parse } from "@babel/parser";
+import { spells } from "../../../scripts/spells";
 import {
 	AGAIN_REASONS,
 	NOTICES,
@@ -83,6 +84,40 @@ const name = (node: unknown) =>
 		? (node as Node).name as string
 		: undefined;
 
+/**
+ * Each table entry's own words, as written: whole where it takes no value, else each part around
+ * the values it takes, whatever their length, and the wording of a row whose values are optional
+ * with none. A refusal's one thing to do ("Send it again in a moment.") is any refusal's, so of a
+ * refusal only its why is its own.
+ */
+function ownWords() {
+	return Object.entries(TABLES).flatMap(([table, codes]) =>
+		codes.flatMap(code => {
+			let row = (
+				{ REFUSALS, NOTICES, START_REASONS, RUN_REASONS } as Record<
+					string,
+					Record<string, unknown>
+				>
+			)[table]![code] as (...values: unknown[]) => unknown;
+			let text = (said: unknown) => typeof said === "string" ? said : (said as { why: string }).why;
+			// With a value for each it takes, and with none, as a row whose values are optional
+			// says it.
+			let bare = (() => {
+				try {
+					return text(row());
+				} catch {
+					return "undefined";
+				}
+			})();
+			return [
+				...text(row("\u0000", "\u0000", "\u0000")).split("\u0000"),
+				...bare.includes("undefined") ? [] : [bare],
+			].map(part => part.trim()).filter(part => /[A-Za-z]/.test(part))
+				.map(part => ({ table, code, part }));
+		})
+	);
+}
+
 type Site = { file: string; line: number; kind: string; code: string; known: boolean };
 
 /** Every place the server names a reason's code, and whether its table or enum has it. */
@@ -90,8 +125,20 @@ function scan() {
 	let found: Site[] = [];
 	let unexplained: string[] = [];
 	let strings: Array<{ file: string; line: number; text: string }> = [];
+	// A file that spells none of the words a finding needs holds none, and isn't parsed: the import of
+	// the reasons, a refusal's code, a start's or a runner's record, or every word of an entry's own.
+	let needed: string[][] = [
+		["reasons"],
+		["fail", "planner", "not", "attached"],
+		["again"],
+		["attempts", "reason", "code"],
+		["phase", "reason"],
+		...ownWords().map(({ part }) => [...new Set(part.match(/[A-Za-z0-9_$]+/g)!)]),
+	];
 	for (let file of sources()) {
-		let ast = parse(readFileSync(join(ROOT, file), "utf8"), {
+		let text = readFileSync(join(ROOT, file), "utf8");
+		if (!needed.some(words => words.every(word => spells(text, word)))) continue;
+		let ast = parse(text, {
 			sourceType: "module",
 			plugins: ["typescript"],
 		}) as unknown as Node;
@@ -219,35 +266,7 @@ describe("where the server names a reason", () => {
 	test(
 		"writes no reason's words anywhere but the reasons, so a change of words is one change",
 		() => {
-			// Each table entry's own words, as written: whole where it takes no value, else each part
-			// around the values it takes, whatever their length. A refusal's one thing to do ("Send it
-			// again in a moment.") is any refusal's, so of a refusal only its why is its own.
-			let words = Object.entries(TABLES).flatMap(([table, codes]) =>
-				codes.flatMap(code => {
-					let row = (
-						{ REFUSALS, NOTICES, START_REASONS, RUN_REASONS } as Record<
-							string,
-							Record<string, unknown>
-						>
-					)[table]![code] as (...values: unknown[]) => unknown;
-					let text = (said: unknown) =>
-						typeof said === "string" ? said : (said as { why: string }).why;
-					// With a value for each it takes, and with none, as a row whose values are optional
-					// says it.
-					let bare = (() => {
-						try {
-							return text(row());
-						} catch {
-							return "undefined";
-						}
-					})();
-					return [
-						...text(row("\u0000", "\u0000", "\u0000")).split("\u0000"),
-						...bare.includes("undefined") ? [] : [bare],
-					].map(part => part.trim()).filter(part => /[A-Za-z]/.test(part))
-						.map(part => ({ table, code, part }));
-				})
-			);
+			let words = ownWords();
 			let copied = sites().strings.flatMap(({ file, line, text }) =>
 				words.filter(({ table, part }) =>
 					text.includes(part)

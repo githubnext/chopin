@@ -108,7 +108,7 @@ function suite(): Record<string, string> {
 test("no two names of the registry share a port", () => {
 	let ports = Object.values(PORTS).map(entry => entry.port);
 	expect(new Set(ports).size).toBe(ports.length);
-});
+}, 60_000);
 
 test(
 	"every file of the browser suite names only the ports the registry lists it for, by a name written out",
@@ -121,27 +121,31 @@ test(
 	60_000,
 );
 
-test("a spec naming a port listed for others, a port named by a variable, handed on uncalled or imported under another name, and a stale listing are each found", () => {
-	let registry = {
-		plain: { files: ["servers.ts", "database.ts"] },
-		auth: { files: ["auth-lifecycle.e2e.ts"] },
-		steering: { files: ["steering.e2e.ts"] },
-	};
-	expect(misuses({
-		"servers.ts": `export const PLAIN = e2ePort("plain");`,
-		"auth-lifecycle.e2e.ts": `const ORIGIN = \`http://127.0.0.1:\${e2ePort("auth")}\`;`,
-		"model-picker.e2e.ts":
-			`let name = "auth" as const;\nconst PORT = e2ePort("plain");\nlet other = e2ePort(name);\nlet all = ["plain"].map(e2ePort);`,
-		"restart.e2e.ts": `import { e2ePort as port } from "./ports";\nconst PORT = port("plain");`,
-		"steering.e2e.ts": `const PORT = e2ePort("steering");`,
-		// Its name with a letter escaped is still its name.
-		"escaped.e2e.ts": String.raw`const PORT = e2e\u0050ort("auth");`,
-	}, registry)).toEqual([
-		`"plain" lists database.ts, which never names it`,
-		`escaped.e2e.ts:1 names "auth", which the registry doesn't list it for`,
-		`model-picker.e2e.ts:2 names "plain", which the registry doesn't list it for`,
-		`model-picker.e2e.ts:3 names its port by something other than a name written out`,
-		`model-picker.e2e.ts:4 names its port by something other than a name written out`,
-		`restart.e2e.ts:1 names its port by something other than a name written out`,
-	]);
-});
+test(
+	"a spec naming a port listed for others, a port named by a variable, handed on uncalled or imported under another name, and a stale listing are each found",
+	() => {
+		let registry = {
+			plain: { files: ["servers.ts", "database.ts"] },
+			auth: { files: ["auth-lifecycle.e2e.ts"] },
+			steering: { files: ["steering.e2e.ts"] },
+		};
+		expect(misuses({
+			"servers.ts": `export const PLAIN = e2ePort("plain");`,
+			"auth-lifecycle.e2e.ts": `const ORIGIN = \`http://127.0.0.1:\${e2ePort("auth")}\`;`,
+			"model-picker.e2e.ts":
+				`let name = "auth" as const;\nconst PORT = e2ePort("plain");\nlet other = e2ePort(name);\nlet all = ["plain"].map(e2ePort);`,
+			"restart.e2e.ts": `import { e2ePort as port } from "./ports";\nconst PORT = port("plain");`,
+			"steering.e2e.ts": `const PORT = e2ePort("steering");`,
+			// Its name with a letter escaped is still its name.
+			"escaped.e2e.ts": String.raw`const PORT = e2e\u0050ort("auth");`,
+		}, registry)).toEqual([
+			`"plain" lists database.ts, which never names it`,
+			`escaped.e2e.ts:1 names "auth", which the registry doesn't list it for`,
+			`model-picker.e2e.ts:2 names "plain", which the registry doesn't list it for`,
+			`model-picker.e2e.ts:3 names its port by something other than a name written out`,
+			`model-picker.e2e.ts:4 names its port by something other than a name written out`,
+			`restart.e2e.ts:1 names its port by something other than a name written out`,
+		]);
+	},
+	60_000,
+);

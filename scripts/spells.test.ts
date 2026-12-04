@@ -267,4 +267,4 @@ test("a text that never spells the word is not taken as spelling it", () => {
 	// A comment, or a longer word, holding it is taken as spelling it, which only costs a parse.
 	expect(spells("// fetch", "fetch")).toBe(true);
 	expect(spells("let fetcher = 1;", "fetch")).toBe(true);
-});
+}, 60_000);

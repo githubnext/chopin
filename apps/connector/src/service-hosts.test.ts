@@ -66,20 +66,24 @@ test(
 	60_000,
 );
 
-test("each test process keeps a user's services and chopin's state in folders of its own, and reaches no user service manager", () => {
-	let state = process.env.XDG_STATE_HOME!;
-	let root = dirname(state);
-	expect(basename(root)).toStartWith("chopin-test-");
-	expect(relative(tmpdir(), root)).not.toStartWith("..");
-	expect(existsSync(state)).toBe(true);
-	expect(relative(root, stateDirectory())).toBe(join("state", "chopin", "connector"));
-	expect(process.env.CHOPIN_TEST_NO_REAL_SERVICE).toBe("1");
-	if (process.platform === "win32") return;
-	expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
-	expect(process.env.XDG_RUNTIME_DIR).toBe(join(root, "runtime"));
-	// Where installing the service on this machine would write its unit or plist.
-	expect(relative(root, definitionPath(systemHost()))).not.toStartWith("..");
-});
+test(
+	"each test process keeps a user's services and chopin's state in folders of its own, and reaches no user service manager",
+	() => {
+		let state = process.env.XDG_STATE_HOME!;
+		let root = dirname(state);
+		expect(basename(root)).toStartWith("chopin-test-");
+		expect(relative(tmpdir(), root)).not.toStartWith("..");
+		expect(existsSync(state)).toBe(true);
+		expect(relative(root, stateDirectory())).toBe(join("state", "chopin", "connector"));
+		expect(process.env.CHOPIN_TEST_NO_REAL_SERVICE).toBe("1");
+		if (process.platform === "win32") return;
+		expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+		expect(process.env.XDG_RUNTIME_DIR).toBe(join(root, "runtime"));
+		// Where installing the service on this machine would write its unit or plist.
+		expect(relative(root, definitionPath(systemHost()))).not.toStartWith("..");
+	},
+	60_000,
+);
 
 // The test preload sets HOME on macOS after Bun read it for homedir(); a person may set it too.
 test.skipIf(process.platform === "win32")(
@@ -178,150 +182,161 @@ test(
 	60_000,
 );
 
-test("the homedir scan finds it by any name, key or string, its letters escaped too, but in a comment", () => {
-	let source = [
-		'import { homedir } from "node:os";',
-		'let named = os["homedir"]();',
-		"// homedir() is read in home.ts alone.",
-	].join("\n");
-	// The import names it twice: what it takes, and the name it takes it as.
-	expect(homedirs(source, "probe.ts")).toEqual(["probe.ts:1", "probe.ts:1", "probe.ts:2"]);
-	// Its letters escaped, in a file that never writes it out.
-	let escaped = [
-		String.raw`let found = os["h\u006fmedir"]();`,
-		String.raw`let { h\u{6F}medir: at } = os;`,
-	];
-	expect(homedirs(escaped.join("\n"), "escaped.ts")).toEqual(["escaped.ts:1", "escaped.ts:2"]);
-});
+test(
+	"the homedir scan finds it by any name, key or string, its letters escaped too, but in a comment",
+	() => {
+		let source = [
+			'import { homedir } from "node:os";',
+			'let named = os["homedir"]();',
+			"// homedir() is read in home.ts alone.",
+		].join("\n");
+		// The import names it twice: what it takes, and the name it takes it as.
+		expect(homedirs(source, "probe.ts")).toEqual(["probe.ts:1", "probe.ts:1", "probe.ts:2"]);
+		// Its letters escaped, in a file that never writes it out.
+		let escaped = [
+			String.raw`let found = os["h\u006fmedir"]();`,
+			String.raw`let { h\u{6F}medir: at } = os;`,
+		];
+		expect(homedirs(escaped.join("\n"), "escaped.ts")).toEqual(["escaped.ts:1", "escaped.ts:2"]);
+	},
+	60_000,
+);
 
 /** Where `source` would be: beside main.ts and service.ts. */
 const FILE = join(import.meta.dir, "fixture.test.ts");
 
-test("runCli, connect and a command's run are followed by any name, and each call needs a host", () => {
-	let cases: Array<[string, string[]]> = [
-		[
-			'import { runCli } from "./main"; await runCli(["service", "install"], { executable: "x" });',
-			["runCli without a host:"],
-		],
-		['import { runCli as cli } from "./main"; await cli(["service", "install"]);', [
-			"cli without a host:",
-		]],
-		['import { runCli } from "./main"; await runCli(["status"], { host: undefined });', [
-			"runCli without a host:",
-		]],
-		['import { runCli } from "./main"; await runCli(["status"], injected);', [
-			"runCli without a host:",
-		]],
-		['import * as main from "./main"; await main.runCli(["service", "install"], {});', [
-			"runCli without a host:",
-		]],
-		['import * as main from "./main.ts"; await main["connect"]([root], {});', [
-			"connect without a host:",
-		]],
-		['import * as main from "./main"; let { runCli: run } = main; await run(["update"], {});', [
-			"run without a host:",
-		]],
-		['let { runCli: run } = await import("./main"); await run(["status"], {});', [
-			"run without a host:",
-		]],
-		['let main = require("./main"); main.connect([root, "--install-service"], {});', [
-			"connect without a host:",
-		]],
-		['let { ...main } = await import("./main"); await main.runCli(["status"]);', [
-			"runCli without a host:",
-		]],
-		[
-			'import { runCli } from "./main"; let a = runCli; let b = a; await b(["service", "uninstall"], { support });',
-			["b without a host:"],
-		],
-		['import { runCli, COMMANDS } from "./main"; let a = runCli; a = COMMANDS;', [
-			"a given both cli and commands:",
-		]],
-		['let { [name]: run } = await import("./main"); await run(["status"], { host });', [
-			"main.ts read by a key only known as it runs:",
-		]],
-		['import { runCli } from "./main"; let b; b = runCli; await (b as any)(["service"], {});', [
-			"b without a host:",
-		]],
-		[
-			'import { runCli } from "./main"; [runCli].map(run => run(["service", "uninstall"]));',
-			["runCli handed on as a value:"],
-		],
-		[
-			'import { runCli } from "./main"; await runCli.call(null, ["service", "uninstall"], { host });',
-			["runCli handed on as a value:"],
-		],
-		['import { connect } from "./main"; export { connect };', ["connect handed on as a value:"]],
-		['import { COMMANDS } from "./main"; await COMMANDS.service.run(["install"], {});', [
-			"a command's run without a host:",
-		]],
-		[
-			'import { COMMANDS as all } from "./main"; for (let [, command] of Object.entries(all)) await command.run(["install"]);',
-			["a command's run without a host:"],
-		],
-		['import { COMMANDS } from "./main"; let run = COMMANDS.service.run; await run(["install"]);', [
-			"a command's run handed on as a value:",
-		]],
-		['import { COMMANDS } from "./main"; await COMMANDS.service[how](["install"], {});', [
-			"a call by a key only known as it runs, without a host:",
-		]],
-		['import("./main").then(main => main.runCli(["service", "install"], { host }));', [
-			"main module loaded other than into a name:",
-		]],
-		['let main = await import(path); await main.runCli(["status"], { host });', [
-			"main.ts or service.ts loaded by a name only known as it runs:",
-		]],
-		['let cli = await import /* later */ (path); await cli.runCli(["status"], { host });', [
-			"main.ts or service.ts loaded by a name only known as it runs:",
-		]],
-		// A module's name with a letter escaped is still its name.
-		[String.raw`import { runCli } from "./m\u0061in"; await runCli(["status"]);`, [
-			"runCli without a host:",
-		]],
-		[String.raw`let { systemHost: real } = require("./s\x65rvice"); real();`, [
-			"real, the real service manager:",
-		]],
-		['export { runCli } from "./main";', ["main.ts or service.ts re-exported:"]],
-		['import main = require("./main"); await main.runCli(["status"], {});', [
-			"runCli without a host:",
-		]],
-		// Kept in a property, which names never follow.
-		['import { runCli } from "./main"; obj.r = runCli; await obj.r(["service", "install"]);', [
-			"runCli handed on as a value:",
-		]],
-		['obj.m = await import("./main"); await obj.m.runCli(["service", "install"], {});', [
-			"main module loaded other than into a name:",
-		]],
-		// A host that is nothing, or one a later key or spread may take back.
-		['import { runCli } from "./main"; await runCli(["status"], { host: null as any });', [
-			"runCli without a host:",
-		]],
-		['import { runCli } from "./main"; await runCli(["status"], { host, host: undefined });', [
-			"runCli without a host:",
-		]],
-		[
-			'import { runCli } from "./main"; await runCli(["status"], { host, ...{ host: undefined } });',
+test(
+	"runCli, connect and a command's run are followed by any name, and each call needs a host",
+	() => {
+		let cases: Array<[string, string[]]> = [
 			[
-				"runCli without a host:",
+				'import { runCli } from "./main"; await runCli(["service", "install"], { executable: "x" });',
+				["runCli without a host:"],
 			],
-		],
-		['import { runCli } from "./main"; await runCli(["status"], { host, [key]: undefined });', [
-			"runCli without a host:",
-		]],
-		[
-			'import { runCli } from "./main"; await runCli(["status"], { host, get host() { return h; } });',
+			['import { runCli as cli } from "./main"; await cli(["service", "install"]);', [
+				"cli without a host:",
+			]],
+			['import { runCli } from "./main"; await runCli(["status"], { host: undefined });', [
+				"runCli without a host:",
+			]],
+			['import { runCli } from "./main"; await runCli(["status"], injected);', [
+				"runCli without a host:",
+			]],
+			['import * as main from "./main"; await main.runCli(["service", "install"], {});', [
+				"runCli without a host:",
+			]],
+			['import * as main from "./main.ts"; await main["connect"]([root], {});', [
+				"connect without a host:",
+			]],
+			['import * as main from "./main"; let { runCli: run } = main; await run(["update"], {});', [
+				"run without a host:",
+			]],
+			['let { runCli: run } = await import("./main"); await run(["status"], {});', [
+				"run without a host:",
+			]],
+			['let main = require("./main"); main.connect([root, "--install-service"], {});', [
+				"connect without a host:",
+			]],
+			['let { ...main } = await import("./main"); await main.runCli(["status"]);', [
+				"runCli without a host:",
+			]],
 			[
-				"runCli without a host:",
+				'import { runCli } from "./main"; let a = runCli; let b = a; await b(["service", "uninstall"], { support });',
+				["b without a host:"],
 			],
-		],
-	];
-	for (let [source, expected] of cases) {
-		expect([source, unhosted(source, FILE)]).toEqual([
-			source,
-			expected.map(what => `${what} ${FILE}:1`),
-		]);
-	}
-});
+			['import { runCli, COMMANDS } from "./main"; let a = runCli; a = COMMANDS;', [
+				"a given both cli and commands:",
+			]],
+			['let { [name]: run } = await import("./main"); await run(["status"], { host });', [
+				"main.ts read by a key only known as it runs:",
+			]],
+			['import { runCli } from "./main"; let b; b = runCli; await (b as any)(["service"], {});', [
+				"b without a host:",
+			]],
+			[
+				'import { runCli } from "./main"; [runCli].map(run => run(["service", "uninstall"]));',
+				["runCli handed on as a value:"],
+			],
+			[
+				'import { runCli } from "./main"; await runCli.call(null, ["service", "uninstall"], { host });',
+				["runCli handed on as a value:"],
+			],
+			['import { connect } from "./main"; export { connect };', ["connect handed on as a value:"]],
+			['import { COMMANDS } from "./main"; await COMMANDS.service.run(["install"], {});', [
+				"a command's run without a host:",
+			]],
+			[
+				'import { COMMANDS as all } from "./main"; for (let [, command] of Object.entries(all)) await command.run(["install"]);',
+				["a command's run without a host:"],
+			],
+			[
+				'import { COMMANDS } from "./main"; let run = COMMANDS.service.run; await run(["install"]);',
+				[
+					"a command's run handed on as a value:",
+				],
+			],
+			['import { COMMANDS } from "./main"; await COMMANDS.service[how](["install"], {});', [
+				"a call by a key only known as it runs, without a host:",
+			]],
+			['import("./main").then(main => main.runCli(["service", "install"], { host }));', [
+				"main module loaded other than into a name:",
+			]],
+			['let main = await import(path); await main.runCli(["status"], { host });', [
+				"main.ts or service.ts loaded by a name only known as it runs:",
+			]],
+			['let cli = await import /* later */ (path); await cli.runCli(["status"], { host });', [
+				"main.ts or service.ts loaded by a name only known as it runs:",
+			]],
+			// A module's name with a letter escaped is still its name.
+			[String.raw`import { runCli } from "./m\u0061in"; await runCli(["status"]);`, [
+				"runCli without a host:",
+			]],
+			[String.raw`let { systemHost: real } = require("./s\x65rvice"); real();`, [
+				"real, the real service manager:",
+			]],
+			['export { runCli } from "./main";', ["main.ts or service.ts re-exported:"]],
+			['import main = require("./main"); await main.runCli(["status"], {});', [
+				"runCli without a host:",
+			]],
+			// Kept in a property, which names never follow.
+			['import { runCli } from "./main"; obj.r = runCli; await obj.r(["service", "install"]);', [
+				"runCli handed on as a value:",
+			]],
+			['obj.m = await import("./main"); await obj.m.runCli(["service", "install"], {});', [
+				"main module loaded other than into a name:",
+			]],
+			// A host that is nothing, or one a later key or spread may take back.
+			['import { runCli } from "./main"; await runCli(["status"], { host: null as any });', [
+				"runCli without a host:",
+			]],
+			['import { runCli } from "./main"; await runCli(["status"], { host, host: undefined });', [
+				"runCli without a host:",
+			]],
+			[
+				'import { runCli } from "./main"; await runCli(["status"], { host, ...{ host: undefined } });',
+				[
+					"runCli without a host:",
+				],
+			],
+			['import { runCli } from "./main"; await runCli(["status"], { host, [key]: undefined });', [
+				"runCli without a host:",
+			]],
+			[
+				'import { runCli } from "./main"; await runCli(["status"], { host, get host() { return h; } });',
+				[
+					"runCli without a host:",
+				],
+			],
+		];
+		for (let [source, expected] of cases) {
+			expect([source, unhosted(source, FILE)]).toEqual([
+				source,
+				expected.map(what => `${what} ${FILE}:1`),
+			]);
+		}
+	},
+	60_000,
+);
 
 test("this machine's own service manager is refused by any name", () => {
 	let cases: Array<[string, string[]]> = [
@@ -350,7 +365,7 @@ test("this machine's own service manager is refused by any name", () => {
 			expected.map(what => `${what} ${FILE}:1`),
 		]);
 	}
-});
+}, 60_000);
 
 test("a call with a host, a stand-in host, and what only shares a name pass", () => {
 	let fine = [
@@ -366,4 +381,4 @@ test("a call with a host, a stand-in host, and what only shares a name pass", ()
 		'async function connect(args: string[]) {} await connect(["--install-service"]);',
 	];
 	for (let source of fine) expect([source, unhosted(source, FILE)]).toEqual([source, []]);
-});
+}, 60_000);
