@@ -3421,19 +3421,28 @@ describe("the pool", () => {
 		void runtime;
 	});
 
-	it("counts in the demand a document per spare it will lease, and a VM that reports no size under none (M7)", async () => {
+	it("counts in the demand a document per spare it will lease, refuses a VM that reports no size, and shows one kept from before under none (M7)", async () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
-		let { machine, channel, storage, runtime, open, send } = dispatch;
+		let { machine, channel, storage, runtime, open, send, machines } = dispatch;
 		await machine("operator", "U_operator", "pool-1", {
 			bare: true,
 			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		});
-		await machine("operator", "U_operator", "pool-sizeless", {
-			bare: true,
-			pool: true,
-			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" },
+		// A VM that reports no size connects to nothing: it is refused, saying what it lacks.
+		let sizeless = await machines.pairPool("pool-sizeless");
+		let refused = await send("/api/connector/connections", {
+			bearer: sizeless.token,
+			body: { label: "pool-sizeless", checkouts: [] },
+			headers: { ...CONNECTOR, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" },
 		});
+		expect(refused.status).toBe(422);
+		expect(await refused.json()).toMatchObject({
+			error: "pool-labels-invalid",
+			message: expect.stringContaining("size:<cores>"),
+		});
+		// One kept from before VMs were refused so stands under none, where the deploy sees it.
+		await storage.machines.reportCapabilities(sizeless.machine.id, ["os:linux", "arch:x64"]);
 		let other = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: channel.repositoryId,
@@ -3455,7 +3464,7 @@ describe("the pool", () => {
 		]);
 		expect(demand.counts).toEqual(expect.arrayContaining([
 			expect.objectContaining({ os: "linux", spares: 1, waiting: 2 }),
-			expect.objectContaining({ os: "none", spares: 1 }),
+			expect.objectContaining({ os: "none", spares: 0, pairing: 1 }),
 		]));
 	});
 

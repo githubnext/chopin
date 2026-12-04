@@ -8,6 +8,7 @@ import { performance } from "@chopin/experiment/fixtures";
 import {
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_HOST_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
@@ -71,6 +72,9 @@ const CURRENT = {
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
 	...MICROVMS,
 };
+
+/** What a current Linux pool machine of the pool's size says as it pairs and connects. */
+const POOL_LINUX = { ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
 
 /** The build connector of a server with no builds anywhere, for tests of the polls alone. */
 function noBuilds(): ImplementationConnector {
@@ -468,7 +472,8 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 			body: { label },
 			cookie: context.alice.cookie,
 		})).json()).key as string;
-	let pair = (body: unknown) => context.request("/api/connector/pairings", body);
+	let pair = (body: unknown) =>
+		context.request("/api/connector/pairings", body, undefined, undefined, POOL_LINUX);
 	let key = await mint("pool-linux-1");
 	// Another label, another key's kind, or none at all: no machine.
 	for (
@@ -531,6 +536,148 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 	expect((await disabled.json()).error).toBe("pool-disabled");
 });
 
+test("a pool machine that doesn't say its OS once and its size on that OS's ladder is refused as it pairs and as it connects, and a person's machine isn't asked", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let mint = async (label: string) =>
+		(await (await send(context, "POST", "/api/pool/pairing-keys", {
+			body: { label },
+			cookie: context.alice.cookie,
+		})).json()).key as string;
+	let said = (labels: string) => ({ ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: labels });
+	let pair = async (labels: string) =>
+		context.request(
+			"/api/connector/pairings",
+			{ label: "pool-linux-1", pool: true, key: await mint("pool-linux-1") },
+			undefined,
+			undefined,
+			said(labels),
+		);
+	let { token } = await context.auth.machines.pairPool("pool-linux-2");
+	let connect = (labels: string) =>
+		context.request(
+			"/api/connector/connections",
+			{ label: "pool-linux-2", checkouts: [] },
+			undefined,
+			token,
+			said(labels),
+		);
+	let wrong = [
+		["arch:x64", "it said none"],
+		["os:linux,arch:x64", "size:<cores> (2, 4, 8, 16, 32 for Linux); it said none"],
+		["os:linux,size:3", "size:3 isn't a size a Linux pool machine is made at"],
+		["os:windows,size:2", "size:2 isn't a size a Windows pool machine is made at: 4, 8, 16, 32"],
+		["os:linux,os:windows,size:8", "it said os:linux and os:windows"],
+		["os:linux,size:8,size:16", "it said size:8 and size:16"],
+		["os:mac,size:8", "not os:mac"],
+	];
+	for (let [labels, words] of wrong) {
+		for (let asked of [await pair(labels!), await connect(labels!)]) {
+			expect(asked.status, labels).toBe(422);
+			let answer = await asked.json();
+			expect(answer.error, labels).toBe("pool-labels-invalid");
+			expect(answer.message, labels).toContain(words);
+		}
+	}
+	// Refused before its key was spent: the machine set up right pairs with the same key.
+	let key = await mint("pool-linux-3");
+	let ask = (labels: string) =>
+		context.request(
+			"/api/connector/pairings",
+			{ label: "pool-linux-3", pool: true, key },
+			undefined,
+			undefined,
+			said(labels),
+		);
+	expect((await ask("os:linux,arch:x64")).status).toBe(422);
+	expect((await ask("os:linux,arch:x64,size:8")).status).toBe(200);
+	// Nothing it said was kept, and one that says what it is connects.
+	expect((await context.storage.machines.pool()).map(machine => machine.capabilities ?? []))
+		.not.toContainEqual(["arch:x64"]);
+	for (let labels of ["os:linux,arch:x64,size:8", "os:windows,arch:x64,size:4"]) {
+		expect((await connect(labels)).status, labels).toBe(200);
+	}
+	// A person's machine says what it likes until people's machines go.
+	let personal = await context.pair(context.alice.cookie);
+	let own = await context.request(
+		"/api/connector/connections",
+		{ repository: "org/repo", commit: "a".repeat(40), label: "Laptop" },
+		undefined,
+		personal.machineToken,
+		said("os:linux,arch:x64"),
+	);
+	expect(own.status).toBe(200);
+});
+
+test(
+	"the test connector, paired into the pool with no size or a size off its OS's ladder, is refused and pairs nothing",
+	async () => {
+		let context = await setup(undefined, { operators: ["alice"] });
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				return await context.router.handle(request) ?? new Response(null, { status: 404 });
+			},
+		});
+		/** `connect --pool` with a fresh key, as a pool image boots, with `labels` as its capabilities. */
+		async function boot(labels: string[]) {
+			let key = (await (await send(context, "POST", "/api/pool/pairing-keys", {
+				body: { label: "pool-labelled" },
+				cookie: context.alice.cookie,
+			})).json()).key as string;
+			let home = await mkdtemp(join(tmpdir(), "chopin-pool-labels-"));
+			try {
+				let connector = Bun.spawn([
+					process.execPath,
+					"--no-env-file",
+					join(import.meta.dir, "../../../connector/src/testing/chopin-on-host.ts"),
+					"connect",
+					"--pool",
+					"--name",
+					"pool-labelled",
+					...labels.flatMap(label => ["--capability", label]),
+					"--",
+					"false",
+				], {
+					env: {
+						...process.env,
+						CHOPIN_URL: `http://127.0.0.1:${server.port}`,
+						CHOPIN_HOME: home,
+						CHOPIN_POOL_KEY: key,
+						NO_COLOR: "1",
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				let exited = await Promise.race([
+					connector.exited,
+					Bun.sleep(20_000).then(() => "running"),
+				]);
+				if (exited === "running") connector.kill("SIGKILL");
+				let output = await new Response(connector.stdout).text()
+					+ await new Response(connector.stderr).text();
+				return { exited, output };
+			} finally {
+				await rm(home, { recursive: true, force: true });
+			}
+		}
+		try {
+			// No size: today's connector refuses before it asks, and Chopin refuses one that asks anyway.
+			let sizeless = await boot([]);
+			expect(sizeless.exited, sizeless.output).toBe(1);
+			expect(sizeless.output).toContain("size:<cores>");
+			// A size its connector takes, off the Linux ladder: Chopin refuses it as it pairs.
+			let offLadder = await boot(["size:3"]);
+			expect(offLadder.exited, offLadder.output).toBe(1);
+			expect(offLadder.output).toContain("pool-labels-invalid");
+			expect(await context.storage.machines.pool()).toEqual([]);
+		} finally {
+			await server.stop(true);
+		}
+	},
+	60_000,
+);
+
 test("a pool machine pairs with its Azure VM's attestation once, ever, even after it was revoked", async () => {
 	let tenant = "11111111-2222-3333-4444-555555555555";
 	let audience = "https://management.azure.com/";
@@ -567,7 +714,13 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 			...claims,
 		}).setProtectedHeader({ alg: "RS256", kid: "k" }).sign(signer.privateKey);
 	let pair = (attestation: string) =>
-		context.request("/api/connector/pairings", { pool: true, attestation });
+		context.request(
+			"/api/connector/pairings",
+			{ pool: true, attestation },
+			undefined,
+			undefined,
+			POOL_LINUX,
+		);
 	let scaler = (await (await send(context, "POST", "/api/pool/scaler-tokens", {
 		body: { name: "scaler" },
 		cookie: context.alice.cookie,
@@ -677,12 +830,18 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 			throw new Error("the tenant's keys answered 503");
 		},
 	});
-	let later = await unreachable.request("/api/connector/pairings", {
-		pool: true,
-		attestation: await token({
-			xms_az_rid: `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-4`,
-		}),
-	});
+	let later = await unreachable.request(
+		"/api/connector/pairings",
+		{
+			pool: true,
+			attestation: await token({
+				xms_az_rid: `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-4`,
+			}),
+		},
+		undefined,
+		undefined,
+		POOL_LINUX,
+	);
 	expect(later.status).toBe(503);
 	expect((await later.json()).error).toBe("unavailable");
 	// A Chopin not set up for it pairs no machine so.
