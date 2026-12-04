@@ -1052,12 +1052,14 @@ async function arrange(
 	await page.reload();
 	await ready(page);
 	let button = machineButton(page);
-	// While the machine is connected to, the button says so, in its name; Chat draws nothing.
-	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}. Connecting to ${MACHINE}`);
-	await expect(strip(page)).toHaveCount(0);
+	// The line places the Planner on the first machine that may take it as that machine polls: the
+	// person's own.
 	expect((await machine.poll([])).planners).toEqual([
 		{ id: room, url: expect.stringContaining(ORIGIN) },
 	]);
+	// While the machine is connected to, the button says so, in its name; Chat draws nothing.
+	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}. Connecting to ${MACHINE}`);
+	await expect(strip(page)).toHaveCount(0);
 	let planner = await backend(await machine.credential(room), room, {
 		resumeAfter: options.resumeAfter,
 		steers: options.steers,
