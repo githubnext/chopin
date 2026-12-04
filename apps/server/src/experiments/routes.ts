@@ -3333,14 +3333,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!auth.admission.restricted) return "admitted";
 		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return "admitted";
 		if (await auth.sessions.forUser(user.id)) return "admitted";
-		let groups: Array<{ organization: string; slug?: string }> = [
-			...[...auth.config.allowedOrganizations ?? []].map(organization => ({ organization })),
-			...auth.config.allowedTeams ?? [],
+		let asks = [
+			...[...auth.config.allowedOrganizations ?? []].map(organization => async () =>
+				options.app?.memberOf(organization, user.login)
+			),
+			...(auth.config.allowedTeams ?? []).map(team => async () => {
+				if (!auth.teams) return undefined;
+				let ids = await auth.teams.ids(team);
+				return ids ? options.app?.memberOf(team.organization, user.login, ids) : false;
+			}),
 		];
 		let unconfirmed = false;
-		for (let { organization, slug } of groups) {
-			let member = await options.app?.memberOf(organization, user.login, slug)
-				.catch(() => undefined);
+		for (let ask of asks) {
+			let member = await ask().catch(() => undefined);
 			if (member) return "admitted";
 			if (member === undefined) unconfirmed = true;
 		}

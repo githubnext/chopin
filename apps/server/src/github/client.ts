@@ -26,6 +26,9 @@ export type GitHubTeamMembership = {
 	role: "member" | "maintainer";
 };
 
+/** A team by GitHub's ids for it and its organization, which no rename or new team takes over. */
+export type GitHubTeamIds = { organizationId: number; teamId: number };
+
 export type Repository = {
 	id: string;
 	owner: string;
@@ -142,13 +145,12 @@ export interface GitHub {
 		organization: string,
 	): Promise<GitHubOrganizationMembership | undefined>;
 	/**
-	 * `login`'s membership of the team `slug` in `organization`, members of its child teams included
-	 * as GitHub counts them; none where they aren't in it or can't see it.
+	 * `login`'s membership of `team`, members of its child teams included as GitHub counts them; none
+	 * where they aren't in it, or no team has those ids.
 	 */
 	teamMembership(
 		token: string,
-		organization: string,
-		slug: string,
+		team: GitHubTeamIds,
 		login: string,
 	): Promise<GitHubTeamMembership | undefined>;
 	installations(token: string, page: number): Promise<InstallationPage>;
@@ -651,11 +653,10 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 
 	async teamMembership(
 		token: string,
-		organization: string,
-		slug: string,
+		team: GitHubTeamIds,
 		login: string,
 	): Promise<GitHubTeamMembership | undefined> {
-		let path = `/orgs/${encodeURIComponent(organization)}/teams/${encodeURIComponent(slug)}`
+		let path = `/organizations/${team.organizationId}/team/${team.teamId}`
 			+ `/memberships/${encodeURIComponent(login)}`;
 		try {
 			return teamMembership(await this.#api(path, token));

@@ -4096,9 +4096,11 @@ async function channelOwnerReset(channelId: string): Promise<void> {
 	await Promise.all([resetOpenAgents(room => room.id === channelId), jobs]);
 }
 
+githubApp = config.auth.app ? new GitHubAppClient(config.auth.app) : undefined;
 let hostedAuth = registerAuthRoutes(router, {
 	config: config.auth,
 	storage,
+	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
 	liveBuild: !!config.liveBuild,
 	setupAgents: config.setupAgents,
@@ -4188,7 +4190,6 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	},
 });
 ownerBindings = new ActiveOwnerBindings(hostedAuth);
-githubApp = config.auth.app ? new GitHubAppClient(config.auth.app) : undefined;
 if (config.agent && config.harness === "remote") {
 	plannerAttachments = new PlannerAttachments(hostedAuth, config.plannerAttachGraceMs, {
 		// Under `AUTH_MODE=local`, which is never handed over, holds stay in memory.

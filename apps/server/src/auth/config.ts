@@ -34,7 +34,7 @@ export type AuthConfig = {
 const GITHUB_USER_LOGIN = /^[a-z0-9](?:[a-z0-9_-]{0,37}[a-z0-9_])?$/i;
 const GITHUB_ORGANIZATION_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 /** GitHub makes a team's slug from its name: lowercase letters, digits, `-` and `_`. */
-const GITHUB_TEAM_SLUG = /^[a-z0-9_-]+$/;
+const GITHUB_TEAM_SLUG = /^[a-z0-9_-]+$/i;
 
 function origin(raw: string | undefined, name = "APP_ORIGIN"): string {
 	if (!raw) throw new Error(`${name} is required`);
@@ -130,23 +130,34 @@ export function appCredentials(
 	return { id, privateKey };
 }
 
+/**
+ * The comma-separated values of a list setting, without the spaces and tabs around them. Only ASCII
+ * is trimmed, and each value is checked before it is lowercased, so no other character passes for
+ * an ASCII one (`toLowerCase` folds the Kelvin sign into `k`).
+ */
+function listed(raw: string | undefined): string[] | undefined {
+	if (!raw?.replace(/[ \t]/g, "")) return undefined;
+	return raw.split(",").map(value => value.replace(/^[ \t]+|[ \t]+$/g, ""));
+}
+
 function allowed(
 	name: string,
 	raw: string | undefined,
 	login: RegExp,
 ): ReadonlySet<string> | undefined {
-	if (!raw?.trim()) return undefined;
-	let values = raw.split(",").map(value => value.trim().toLowerCase());
+	let values = listed(raw);
+	if (!values) return undefined;
 	if (values.some(value => !login.test(value))) {
 		throw new Error(`${name} must be a comma-separated list of GitHub logins`);
 	}
-	return new Set(values);
+	return new Set(values.map(value => value.toLowerCase()));
 }
 
 function teams(raw: string | undefined): readonly AllowedTeam[] | undefined {
-	if (!raw?.trim()) return undefined;
+	let values = listed(raw);
+	if (!values) return undefined;
 	let found = new Map<string, AllowedTeam>();
-	for (let value of raw.split(",").map(value => value.trim().toLowerCase())) {
+	for (let value of values) {
 		let [organization = "", slug = "", ...rest] = value.split("/");
 		if (
 			rest.length || !GITHUB_ORGANIZATION_LOGIN.test(organization) || !GITHUB_TEAM_SLUG.test(slug)
@@ -155,7 +166,8 @@ function teams(raw: string | undefined): readonly AllowedTeam[] | undefined {
 				"GITHUB_ALLOWED_TEAMS must be a comma-separated list of org/team-slug entries",
 			);
 		}
-		found.set(value, { organization, slug });
+		let team = { organization: organization.toLowerCase(), slug: slug.toLowerCase() };
+		found.set(`${team.organization}/${team.slug}`, team);
 	}
 	return [...found.values()];
 }
@@ -189,6 +201,13 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
+	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
+	if (allowedTeams && !app) {
+		throw new Error(
+			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's private key: the App reads which "
+				+ "team each entry names",
+		);
+	}
 	return {
 		...(app ? { app } : {}),
 		origin: appOrigin,
@@ -225,7 +244,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			process.env.GITHUB_ALLOWED_ORGANIZATIONS,
 			GITHUB_ORGANIZATION_LOGIN,
 		),
-		allowedTeams: teams(process.env.GITHUB_ALLOWED_TEAMS),
+		allowedTeams,
 		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
 	};
 }

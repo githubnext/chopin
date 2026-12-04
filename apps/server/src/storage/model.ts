@@ -1447,6 +1447,18 @@ export type AiCredentialRecord = {
  * it is relied on until `expiresAt`, and is the answer that stands, after that, while Copilot can't
  * be asked.
  */
+/**
+ * The team a GITHUB_ALLOWED_TEAMS entry (`org/team-slug`, in lowercase) admits through: GitHub's ids
+ * for the team its slug named the first time Chopin used the entry. A slug is free again once its
+ * team is renamed or deleted, so a team made later with it never takes the entry over.
+ */
+export type AllowedTeamRecord = {
+	entry: string;
+	organizationId: number;
+	teamId: number;
+	boundAt: Date;
+};
+
 export type CopilotAnswerRecord = {
 	key: string;
 	access: "access" | "none";

@@ -8,6 +8,7 @@ import type {
 	AiCredentialRecord,
 	AiModelTotals,
 	AiPlaceholder,
+	AllowedTeamRecord,
 	AppendBackgroundJobProgress,
 	AppendResearchAgentMessage,
 	AppendResearchAgentMessageResult,
@@ -772,6 +773,14 @@ export interface AiCredentialStore {
 	version(userId: string): number;
 }
 
+/** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
+export interface AllowedTeamStore {
+	list(): Promise<AllowedTeamRecord[]>;
+	/** Binds `team.entry` unless it is bound already; the binding that stands. */
+	bind(lease: Lease, team: AllowedTeamRecord): Promise<AllowedTeamRecord>;
+	forget(lease: Lease, entry: string): Promise<void>;
+}
+
 /**
  * Copilot's last answer about each GitHub token people use GitHub Copilot with, by `key` (see
  * `CopilotAnswerRecord`), so a process that starts later relies on it while it lasts. Writes are
@@ -971,6 +980,7 @@ export interface StorageAdapter {
 	readonly aiCredentials: AiCredentialStore;
 	readonly aiPlaceholders: AiPlaceholderStore;
 	readonly copilotAnswers: CopilotAnswerStore;
+	readonly allowedTeams: AllowedTeamStore;
 	readonly aiUsage: AiUsageStore;
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;

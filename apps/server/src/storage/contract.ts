@@ -13,6 +13,7 @@ import { plannerAttachmentContract } from "./planner-attachment-contract";
 import { plannerHoldContract } from "./planner-hold-contract";
 import { plannerModelChoiceContract } from "./planner-model-choice-contract";
 import { plannerCatalogContract } from "./planner-catalog-contract";
+import { allowedTeamContract } from "./allowed-team-contract";
 import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
@@ -79,6 +80,7 @@ export function storageContract(name: string, factory: Factory): void {
 	repositoryLoginContract(name, factory);
 	aiCredentialContract(name, factory);
 	copilotAnswerContract(name, factory);
+	allowedTeamContract(name, factory);
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
 	waitingChatContract(name, factory);

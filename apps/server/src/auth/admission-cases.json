@@ -1,5 +1,15 @@
 {
-	"about": "Who Chopin's GitHub sign-in admits. Every service that admits whom Chopin admits runs these same cases, byte for byte, so they admit the same people. users, organizations and teams are GITHUB_ALLOWED_USERS, GITHUB_ALLOWED_ORGANIZATIONS and GITHUB_ALLOWED_TEAMS as written. GET /user answers 200 with login. github maps each other GET path to GitHub's answer: status, and body sent as JSON, or as it is when a string; a path not listed answers 404. expect is allowed, denied, unavailable (GitHub couldn't say and nothing admitted) or unauthenticated (GitHub refused the token).",
+	"about": "Who Chopin's GitHub sign-in admits. Every service that admits whom Chopin admits runs these same cases, byte for byte, so they admit the same people. users, organizations and teams are GITHUB_ALLOWED_USERS, GITHUB_ALLOWED_ORGANIZATIONS and GITHUB_ALLOWED_TEAMS as written. teams below gives, for each team entry (in lowercase), GitHub's ids for the team it was bound to, and team membership is asked of that team by id: GET /organizations/{organization}/team/{team}/memberships/{login}. GET /user answers 200 with login. github maps each other GET path to GitHub's answer: status, and body sent as JSON, or as it is when a string. A path not listed answers 404, except a team's slug, GET /orgs/{org}/teams/{slug}, which answers 200 with the team it was bound to ({\"id\": team, \"organization\": {\"id\": organization}}) unless a case lists it. An entry whose slug names another team than the one it was bound to admits nobody; one whose slug names no team still admits the members of the team it was bound to. expect is allowed, denied, unavailable (GitHub couldn't say and nothing admitted) or unauthenticated (GitHub refused the token).",
+	"teams": {
+		"octo-org/core": {
+			"organization": 1001,
+			"team": 2001
+		},
+		"octo-org/ops": {
+			"organization": 1001,
+			"team": 2002
+		}
+	},
 	"cases": [
 		{
 			"name": "a listed login is admitted whatever its case, without asking any organization or team",
@@ -8,10 +18,18 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "OctoCat",
 			"github": {
-				"/user/memberships/orgs/octo-org": { "status": 502 },
-				"/user/memberships/orgs/other-org": { "status": 502 },
-				"/orgs/octo-org/teams/core/memberships/OctoCat": { "status": 502 },
-				"/orgs/octo-org/teams/ops/memberships/OctoCat": { "status": 502 }
+				"/user/memberships/orgs/octo-org": {
+					"status": 502
+				},
+				"/user/memberships/orgs/other-org": {
+					"status": 502
+				},
+				"/organizations/1001/team/2001/memberships/OctoCat": {
+					"status": 502
+				},
+				"/organizations/1001/team/2002/memberships/OctoCat": {
+					"status": 502
+				}
 			},
 			"expect": "allowed"
 		},
@@ -24,7 +42,10 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -38,7 +59,10 @@
 			"github": {
 				"/user/memberships/orgs/other-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "admin" }
+					"body": {
+						"state": "active",
+						"role": "admin"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -52,7 +76,10 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "billing_manager" }
+					"body": {
+						"state": "active",
+						"role": "billing_manager"
+					}
 				}
 			},
 			"expect": "denied"
@@ -66,7 +93,10 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "pending", "role": "member" }
+					"body": {
+						"state": "pending",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "denied"
@@ -87,9 +117,12 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -101,9 +134,12 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/ops/memberships/Dave": {
+				"/organizations/1001/team/2002/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "maintainer" }
+					"body": {
+						"state": "active",
+						"role": "maintainer"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -115,9 +151,12 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "pending", "role": "member" }
+					"body": {
+						"state": "pending",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "denied"
@@ -131,19 +170,31 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "pending", "role": "admin" }
+					"body": {
+						"state": "pending",
+						"role": "admin"
+					}
 				},
 				"/user/memberships/orgs/other-org": {
 					"status": 200,
-					"body": { "state": "pending", "role": "member" }
+					"body": {
+						"state": "pending",
+						"role": "member"
+					}
 				},
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "pending", "role": "maintainer" }
+					"body": {
+						"state": "pending",
+						"role": "maintainer"
+					}
 				},
-				"/orgs/octo-org/teams/ops/memberships/Dave": {
+				"/organizations/1001/team/2002/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "pending", "role": "member" }
+					"body": {
+						"state": "pending",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "denied"
@@ -157,11 +208,16 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 403,
-					"body": { "message": "Resource not accessible by integration" }
+					"body": {
+						"message": "Resource not accessible by integration"
+					}
 				},
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -175,9 +231,14 @@
 			"github": {
 				"/user/memberships/orgs/other-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				},
-				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 502 }
+				"/organizations/1001/team/2001/memberships/Dave": {
+					"status": 502
+				}
 			},
 			"expect": "allowed"
 		},
@@ -188,10 +249,15 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 403 },
-				"/orgs/octo-org/teams/ops/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
+					"status": 403
+				},
+				"/organizations/1001/team/2002/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -203,7 +269,9 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 403 }
+				"/organizations/1001/team/2001/memberships/Dave": {
+					"status": 403
+				}
 			},
 			"expect": "unavailable"
 		},
@@ -214,11 +282,16 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "pending", "role": "member" }
+					"body": {
+						"state": "pending",
+						"role": "member"
+					}
 				},
-				"/orgs/octo-org/teams/ops/memberships/Dave": { "status": 502 }
+				"/organizations/1001/team/2002/memberships/Dave": {
+					"status": 502
+				}
 			},
 			"expect": "unavailable"
 		},
@@ -231,7 +304,9 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 429,
-					"body": { "message": "API rate limit exceeded" }
+					"body": {
+						"message": "API rate limit exceeded"
+					}
 				}
 			},
 			"expect": "unavailable"
@@ -243,7 +318,9 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/user/memberships/orgs/other-org": { "status": 500 }
+				"/user/memberships/orgs/other-org": {
+					"status": 500
+				}
 			},
 			"expect": "unavailable"
 		},
@@ -254,9 +331,12 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "weird", "role": "member" }
+					"body": {
+						"state": "weird",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "unavailable"
@@ -270,7 +350,10 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "owner" }
+					"body": {
+						"state": "active",
+						"role": "owner"
+					}
 				}
 			},
 			"expect": "unavailable"
@@ -282,7 +365,10 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/user/memberships/orgs/octo-org": { "status": 200, "body": "<html>active</html>" }
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": "<html>active</html>"
+				}
 			},
 			"expect": "unavailable"
 		},
@@ -293,7 +379,7 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/ops/memberships/Dave": {
+				"/organizations/1001/team/2002/memberships/Dave": {
 					"status": 200,
 					"body": "{\"state\":\"active\""
 				}
@@ -309,7 +395,9 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 401,
-					"body": { "message": "Bad credentials" }
+					"body": {
+						"message": "Bad credentials"
+					}
 				}
 			},
 			"expect": "unauthenticated"
@@ -321,9 +409,11 @@
 			"teams": "octo-org/core,octo-org/ops",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 401,
-					"body": { "message": "Bad credentials" }
+					"body": {
+						"message": "Bad credentials"
+					}
 				}
 			},
 			"expect": "unauthenticated"
@@ -335,9 +425,12 @@
 			"teams": "octo-org/core",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -351,11 +444,17 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "admin" }
+					"body": {
+						"state": "active",
+						"role": "admin"
+					}
 				},
-				"/orgs/octo-org/teams/ops/memberships/Dave": {
+				"/organizations/1001/team/2002/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "maintainer" }
+					"body": {
+						"state": "active",
+						"role": "maintainer"
+					}
 				}
 			},
 			"expect": "denied"
@@ -367,9 +466,12 @@
 			"teams": " Octo-Org/Core ",
 			"login": "Dave",
 			"github": {
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -383,7 +485,10 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "allowed"
@@ -397,11 +502,17 @@
 			"github": {
 				"/user/memberships/orgs/octo-org": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				},
-				"/orgs/octo-org/teams/core/memberships/Dave": {
+				"/organizations/1001/team/2001/memberships/Dave": {
 					"status": 200,
-					"body": { "state": "active", "role": "member" }
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
 				}
 			},
 			"expect": "denied"
@@ -413,6 +524,88 @@
 			"teams": "",
 			"login": "Dave",
 			"github": {},
+			"expect": "allowed"
+		},
+		{
+			"name": "a team made later with a listed team's slug admits nobody: only the team the entry was bound to is asked",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core": {
+					"status": 200,
+					"body": {
+						"id": 2099,
+						"organization": {
+							"id": 1001
+						}
+					}
+				},
+				"/organizations/1001/team/2099/memberships/Dave": {
+					"status": 200,
+					"body": {
+						"state": "active",
+						"role": "maintainer"
+					}
+				},
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": {
+						"state": "active",
+						"role": "maintainer"
+					}
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "while a listed slug names another team, its entry admits nobody, the bound team's members included",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core": {
+					"status": 200,
+					"body": {
+						"id": 2099,
+						"organization": {
+							"id": 1001
+						}
+					}
+				},
+				"/organizations/1001/team/2001/memberships/Dave": {
+					"status": 200,
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "a renamed team still admits its members through the entry bound to it, while its old slug names no team",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core": {
+					"status": 404,
+					"body": {
+						"message": "Not Found"
+					}
+				},
+				"/organizations/1001/team/2001/memberships/Dave": {
+					"status": 200,
+					"body": {
+						"state": "active",
+						"role": "member"
+					}
+				}
+			},
 			"expect": "allowed"
 		}
 	]
