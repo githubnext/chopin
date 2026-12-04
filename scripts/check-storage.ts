@@ -13,19 +13,25 @@ import { parse } from "@babel/parser";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
+import { spells } from "./spells";
+
 const ROOT = dirname(import.meta.dir);
 const ROOTS = ["apps/web", "packages"];
 const ALLOWED = new Set(["packages/editor/src/browser-storage.ts", "apps/web/index.html"]);
 const NAMES = new Set(["localStorage", "sessionStorage"]);
 const SCRIPT = /\.(?:[cm]?js|jsx|ts|tsx)$/;
 
-/** The lines of `source` that name the browser's storage in code or a string. */
+/**
+ * The lines of `source` that name the browser's storage in code or a string. A script that never
+ * spells either name (`spells`) names neither, and isn't parsed.
+ */
 export function directStorageUses(source: string, file: string): number[] {
 	if (file.endsWith(".html")) {
 		return source.split("\n").flatMap((line, index) =>
 			/\b(?:localStorage|sessionStorage)\b/.test(line) ? [index + 1] : []
 		);
 	}
+	if (![...NAMES].some(name => spells(source, name))) return [];
 	let tokens = parse(source, {
 		sourceType: "unambiguous",
 		plugins: file.endsWith(".tsx")

@@ -262,6 +262,15 @@ test("a site passes machineMay through its own function, or one of the same file
 	// Writing the field is no read of it.
 	expect(check("function write(m) { m.revokedAt = new Date(); return { spentAt: 1 }; }"))
 		.toEqual(clean);
+	// A call or a field with a letter escaped, in a file that never writes it out, is still itself.
+	let escaped = [
+		String.raw`function mint(sources) { return sources.t\u006fkens.mint({}); }`,
+		String.raw`function read(m) { return m["sp\x65ntAt"]; }`,
+	];
+	expect(check(escaped.join("\n")).unexcused).toEqual([
+		"a.ts:1: sources.t\\u006fkens.mint (mcp-token, in mint())",
+		'a.ts:2: m["sp\\x65ntAt"] (spentAt, in read())',
+	]);
 });
 
 test(
@@ -287,6 +296,10 @@ test("a cast on a gated module's options is found there, through the variable it
 			launchGitHubToken(deps, machine as never, request);
 			new AiCredentials({ storage, machineMay });
 		`,
+	}, {
+		// With a letter escaped, in a file that never writes it out, a class is still itself.
+		file: "b.ts",
+		text: String.raw`new Ai\u0043redentials({ storage } as never);`,
 	}], GATED);
 	expect(found).toEqual([
 		"a.ts:2: AiCredentials",
@@ -294,5 +307,6 @@ test("a cast on a gated module's options is found there, through the variable it
 		"a.ts:6: Runner",
 		"a.ts:8: PlannerAttachments",
 		"a.ts:9: launchGitHubToken",
+		"b.ts:1: AiCredentials",
 	]);
 });

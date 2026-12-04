@@ -192,6 +192,9 @@ test("the scan finds fetch however it is reached, and nothing else of that name"
 	expect(found("async function get(url) {\n\treturn await fetch(url);\n}")).toEqual(["get:2"]);
 	expect(found("let load = async url => globalThis.fetch(url);")).toEqual(["load:1"]);
 	expect(found('let load = url => globalThis["fetch"](url);')).toEqual(["load:1"]);
+	// With a letter escaped, it is still fetch.
+	expect(found(String.raw`let load = url => globalThis["f\x65tch"](url);`)).toEqual(["load:1"]);
+	expect(found(String.raw`let load = url => f\u0065tch(url);`)).toEqual(["load:1"]);
 	expect(found("export const get = fetch;")).toEqual(["get:1"]);
 	expect(found("export default { download: fetch };")).toEqual(["-:1"]);
 	expect(found("class Mirror {\n\tget(url: string) {\n\t\treturn fetch(url);\n\t}\n}")).toEqual([
