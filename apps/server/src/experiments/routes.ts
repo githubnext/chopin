@@ -877,6 +877,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			throw error;
 		}
 	}
+	/**
+	 * The machine each request took a machine's token for, as it was then (`machineOf`): what such a
+	 * request asked for, written or handed back, is answered only while that is still the machine's
+	 * token (`route`), whatever the request's shape.
+	 */
+	let askedAs = new WeakMap<Request, StoredMachine>();
+	/** The machine whose token `request` bears, which `route` checks again before it answers. */
+	async function machineOf(request: Request) {
+		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		askedAs.set(request, machine);
+		return machine;
+	}
 	async function access(session: AuthenticatedSession | undefined, id: string, write: boolean) {
 		if (!session) fail("authentication-required");
 		return { ...await documentAccess(browser(session), id, write), session };
@@ -2245,7 +2257,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					method !== "GET" && request.headers.has("cookie")
 					&& !ownOrigin(auth.config, request.headers.get("origin"))
 				) fail("origin-forbidden");
-				return await action(request, params);
+				let answer = await action(request, params);
+				// What a request with a machine's token is handed, or told it wrote, goes out only while that
+				// is still the machine's token: one replaced as the request was answered gets nothing.
+				let asked = askedAs.get(request);
+				if (
+					asked && answer.ok
+					&& !sameToken(
+						await machineRefusal(() => auth.machines.current(asked.id)),
+						asked.tokenHash,
+					)
+				) fail("machine-revoked");
+				return answer;
 			} catch (error) {
 				let code = error instanceof ExperimentError
 					? error.code
@@ -2523,7 +2546,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/connections", async request => {
 		compatible(request, auth.config.origin, recommended);
 		let about = aboutMachine(request);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		// Work goes only to a connector that runs it in microVMs. An older one is told to update,
 		// whatever it says of its agents, and one that says it can't is refused with its own words;
 		// either is kept on the machine, as `/api/connector/capability` keeps it, so the Machines page
@@ -2691,7 +2714,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!planners || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { document } = z.object({ document: z.string().min(1).max(2048) }).strict().parse(
 			await body(request),
 		);
@@ -2793,7 +2816,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/connector/planner/kept", async request => {
 		compatible(request, auth.config.origin, recommended);
-		await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		await machineOf(request);
 		let { documents } = z.object({
 			documents: z.array(
 				z.object({
@@ -2826,7 +2849,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let planners = options.planners;
 		if (!planners || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { document, failure } = z.object({
 			document: z.string().min(1).max(2048),
 			failure: z.object({
@@ -3013,7 +3036,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let credential = z.string().min(1).max(1024);
 		let from = z.union([
 			z.object({ planner: credential }).strict(),
@@ -3038,7 +3061,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!credentials || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { run } = z.object({ run: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
@@ -3075,7 +3098,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let credentials = options.ai?.();
 		if (!credentials || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { launch } = z.object({ launch: z.string().min(1).max(256) }).strict().parse(
 			await body(request),
 		);
@@ -3337,7 +3360,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let id = z.string().min(1).max(2048);
 		let asked = z.object({
 			repository: z.string().min(3).max(256),
@@ -3396,7 +3419,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("GET", "/api/connector/machine", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let owner = machineUser(machine);
 		let user = owner === undefined ? undefined : await auth.storage.users.get(owner);
 		return json({ id: machine.id, label: machine.label, login: user?.login ?? null });
@@ -3430,7 +3453,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/connector/machine/token", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let issued = await machineRefusal(() => auth.machines.issueToken(machine));
 		if ("token" in issued) return json({ token: issued.token });
 		let response = json({ error: "token-rate-limited" }, 429);
@@ -3457,7 +3480,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/connector/capability", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let text = z.string().min(1).max(SANDBOX_TEXT_LIMIT);
 		let said = z.object({ reason: text, fix: text.optional() }).strict().parse(await body(request));
 		let reason = plainText(said.reason).slice(0, SANDBOX_TEXT_LIMIT);
@@ -3474,7 +3497,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let stores = options.machineStores;
 		if (!stores) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { problem } = z.object({ problem: z.string().max(4_000).optional() }).strict().parse(
 			await body(request),
 		);
@@ -3617,7 +3640,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!stores || !auth.machines.durable) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		microvmsOnly(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let credential = z.string().min(1).max(1024);
 		let login = z.string().regex(REPOSITORY_LOGIN);
 		let asked = z.union([
@@ -3656,7 +3679,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let stores = options.repositoryStores;
 		if (!stores) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let machine = await machineOf(request);
 		let { login } = z.object({ login: z.string().regex(REPOSITORY_LOGIN) }).strict().parse(
 			await body(request),
 		);
@@ -5095,6 +5118,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					await admitPool(connection);
 					let planners = await plannerDocuments(connection);
 					if (await admitPool(connection)) planners = await plannerDocuments(connection);
+					// Checked again just before it answers, and before anything is taken as told: a token
+					// replaced meanwhile gets no answer, and what it would have been told waits for the next.
+					({ machine } = await connector(token));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.
@@ -5145,11 +5171,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let control = await changed();
 				if (!control && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal, wakes);
-					({ machine } = await connector(token));
 					control = await changed();
 				}
-				// Checked again just before it answers: a token replaced meanwhile gets no answer.
-				({ machine } = await connector(token));
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
 				let queued = async () => {
