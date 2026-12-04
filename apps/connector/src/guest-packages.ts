@@ -15,6 +15,12 @@ export type GuestPackage = {
 	 * where that is earlier than `UBUNTU_SNAPSHOT`: a version superseded before then.
 	 */
 	snapshot?: string;
+	/**
+	 * For a version the archive has removed (an update superseded it), the number under which
+	 * Launchpad's librarian keeps its file (`LAUNCHPAD_LIBRARIAN`), where `LAUNCHPAD_FILES` redirects.
+	 * It is fetched from there first. The SHA-256 pin holds it as it holds every source.
+	 */
+	librarian?: number;
 };
 
 export const GUEST_PACKAGES: readonly GuestPackage[] = [
@@ -23,6 +29,7 @@ export const GUEST_PACKAGES: readonly GuestPackage[] = [
 		version: "1:2.53.0-1ubuntu1.1",
 		path: "pool/main/g/git/git_2.53.0-1ubuntu1.1_amd64.deb",
 		sha256: "5d3bbbb8e5bee7ddeb1d023b9a9d2063633e30c3ec404fd1d75136d9c6e48603",
+		librarian: 881365102,
 	},
 	{
 		name: "curl",
@@ -101,6 +108,7 @@ export const GUEST_PACKAGES: readonly GuestPackage[] = [
 		version: "1.68.0-2ubuntu0.2",
 		path: "pool/main/n/nghttp2/libnghttp2-14_1.68.0-2ubuntu0.2_amd64.deb",
 		sha256: "9c92ca4435998b7981cf81f957177b71079563b022c282a4b8b7829113a5d08e",
+		librarian: 867039387,
 	},
 	{
 		name: "libpsl5t64",
@@ -167,6 +175,7 @@ export const GUEST_PACKAGES: readonly GuestPackage[] = [
 		version: "2.7.4-1ubuntu0.3",
 		path: "pool/main/e/expat/libexpat1_2.7.4-1ubuntu0.3_amd64.deb",
 		sha256: "9204c4d870591e984903b3ebb78c5b1bcd684f3722acc014d5b59df4cf78b55e",
+		librarian: 886241186,
 	},
 ];
 
@@ -253,6 +262,7 @@ export const BUILD_PACKAGES: readonly GuestPackage[] = [
 		version: "1.68.0-2ubuntu0.2",
 		path: "pool/main/n/nghttp2/libnghttp2-14_1.68.0-2ubuntu0.2_amd64.deb",
 		sha256: "9c92ca4435998b7981cf81f957177b71079563b022c282a4b8b7829113a5d08e",
+		librarian: 867039387,
 	},
 	{
 		name: "libpsl5t64",
@@ -457,6 +467,7 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 		path: "pool/main/g/glibc/libc-dev-bin_2.43-2ubuntu2.3_amd64.deb",
 		sha256: "c3a76666e9831f02dcd594a8edb0105126a8e780889fb9659ab0610525844a4a",
 		snapshot: "20260815T120000Z",
+		librarian: 870618721,
 	},
 	{
 		name: "libc6-dev",
@@ -464,6 +475,7 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 		path: "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.3_amd64.deb",
 		sha256: "f48da8b7bae5c05106034d54bf6c8ea2a54654f52e11bd75dc2b991d2ef24a49",
 		snapshot: "20260815T120000Z",
+		librarian: 870618724,
 	},
 	{
 		name: "libcc1-0",
@@ -636,11 +648,24 @@ export const LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+f
 export const UBUNTU_SNAPSHOT_ARCHIVE = "https://snapshot.ubuntu.com/ubuntu/";
 export const UBUNTU_SNAPSHOT = "20261130T000000Z";
 
-/** Where `item` is downloaded from: the archive, then Launchpad, then the archive's snapshot. */
+/**
+ * Where Launchpad's librarian keeps the files `LAUNCHPAD_FILES` redirects to, each under a number
+ * of its own: what it keeps there stays, as the archive's pool doesn't.
+ */
+export const LAUNCHPAD_LIBRARIAN = "https://launchpadlibrarian.net/";
+
+/**
+ * Where `item` is downloaded from: the archive, then Launchpad, then the archive's snapshot; one
+ * the archive has removed, from Launchpad's librarian first (`librarian`), as neither the archive's
+ * 404 nor Launchpad's redirect (about 12 s, and what answered 502 when Launchpad failed) need
+ * stand in the way.
+ */
 export function packageSources(item: GuestPackage): string[] {
+	let file = item.path.slice(item.path.lastIndexOf("/") + 1);
 	return [
+		...item.librarian === undefined ? [] : [`${LAUNCHPAD_LIBRARIAN}${item.librarian}/${file}`],
 		UBUNTU_ARCHIVE + item.path,
-		LAUNCHPAD_FILES + item.path.slice(item.path.lastIndexOf("/") + 1),
+		LAUNCHPAD_FILES + file,
 		`${UBUNTU_SNAPSHOT_ARCHIVE}${item.snapshot ?? UBUNTU_SNAPSHOT}/${item.path}`,
 	];
 }
