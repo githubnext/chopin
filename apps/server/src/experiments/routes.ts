@@ -1993,8 +1993,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// Whom each one ran for: its requester, else, on someone's own machine, its owner.
 			let found: Array<{ machineId: string; documentId: string; requester: string }> = [];
 			for (let value of credentials) {
-				// Only one an earlier process issued: what this one gave out it knows the place of.
-				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS >= started) continue;
+				// Only one an earlier process issued: what this one gave out it knows the place of. One
+				// issued in the very millisecond this one started counts as the earlier's: it may be.
+				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS > started) continue;
 				let machine = await pairedMachine(value.machineId);
 				if (!machine) continue;
 				let requester = value.requester ?? machineUser(machine);
@@ -4230,15 +4231,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function plannerState(userId: string, channel: ChannelRecord, own: Array<{ id: string }>) {
 		if (!options.planners || !auth.machines.durable) return null;
 		let mine = (id: string | undefined) => !!id && own.some(value => value.id === id);
-		/** The machine as the person sees it: theirs by id, else by its label, or as the pool. */
+		/**
+		 * The machine as the person sees it: theirs by id, else by its label and its owner's login,
+		 * or as the pool.
+		 */
 		let host = async (machineId: string | undefined) => {
 			if (!machineId) return { machine: null };
 			if (mine(machineId)) return { machine: machineId };
 			let machine = await auth.storage.machines.get(machineId);
 			if (!machine) return { machine: null };
-			return machine.owner.kind === "pool"
-				? { machine: null, label: POOL_LOGIN, pool: true as const }
-				: { machine: null, label: machine.label };
+			if (machine.owner.kind === "pool") {
+				return { machine: null, label: POOL_LOGIN, pool: true as const };
+			}
+			let owner = machineUser(machine);
+			let login = owner === undefined ? undefined : (await auth.storage.users.get(owner))?.login;
+			return { machine: null, label: machine.label, ...(login ? { owner: login } : {}) };
 		};
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder && holder.userId !== userId) {

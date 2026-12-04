@@ -128,9 +128,8 @@ export function placementSentence(state: MachinePlacement | undefined): string {
 	if (own) return `Replies come from your ${own.label}.`;
 	if (planner?.pool) return "Replies come from the pool.";
 	if (planner?.label) {
-		return `Replies come from ${
-			planner.login ? `@${planner.login}'s` : "a teammate's"
-		} ${planner.label}.`;
+		let whose = planner.owner ?? planner.login;
+		return `Replies come from ${whose ? `@${whose}'s` : "a teammate's"} ${planner.label}.`;
 	}
 	if (planner?.state === "waiting") {
 		return planner.place && planner.place > 1

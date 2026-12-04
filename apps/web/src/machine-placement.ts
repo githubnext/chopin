@@ -37,6 +37,8 @@ export type PlannerRunner = {
 	login: string | null;
 	machine: string | null;
 	label?: string;
+	/** The login of the owner of the machine named by `label`, someone else's. */
+	owner?: string;
 	pool?: true;
 	place?: number;
 };
