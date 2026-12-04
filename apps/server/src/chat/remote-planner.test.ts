@@ -19,13 +19,10 @@ import {
 	holdingProxy,
 	linkAuth,
 	linkServer,
-	machineToken,
 	MEMBER_TOKEN,
 	RIVAL_TOKEN,
 	scriptedPlanner,
 } from "../testing/agent-link";
-import { Machines } from "../auth/machines";
-import { MachinePlanners } from "../harness/remote/machine-planners";
 import { tool } from "ai";
 import { GITHUB_TOOL_SCHEMAS } from "../harness/github-tools";
 import { AgentRefused, connectAgent } from "@chopin/agent-link/client";
@@ -44,7 +41,7 @@ import { answerTurns, plannerToActOn } from "../questions/answer-turns";
 import * as Questions from "../questions/service";
 import * as Store from "../questions/store";
 import { member } from "../questions/text-response.test-fixtures";
-import { holdsMachineMay, storedMachineMay } from "../testing/machine-may";
+import { holdsMachineMay } from "../testing/machine-may";
 
 import type { Server } from "bun";
 import type { Chat as Wire } from "@chopin/protocol";
@@ -2850,192 +2847,6 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 	expect(
 		context.chat.entries.some(entry => entry.text.includes("Your GitHub sign-in ended.")),
 	).toBe(true);
-});
-
-test("keeps host tools working through a delegated machine-token rotation before beforeRefresh fires", async () => {
-	let { auth, storage, sessions, channel, logins, rotations } = await linkAuth();
-	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-	let sourceGate:
-		| ReturnType<
-			typeof Promise.withResolvers<{
-				accessToken: string;
-				accessExpiresIn: number;
-				refreshToken: string;
-				refreshExpiresIn: number;
-			}>
-		>
-		| undefined;
-	let machines = new Machines(storage, () => new Date(), {
-		key: new Uint8Array(32).fill(7),
-		origin: auth.config.origin,
-		clientId: "client",
-		authorize: async (userId, token) => (await auth.admission.user(token)).id === userId,
-		refresh: async () => {
-			sourceGate = Promise.withResolvers();
-			return sourceGate.promise;
-		},
-		lease: () => lease,
-	});
-	let planners = new MachinePlanners({
-		machines,
-		sessions,
-		storage,
-		machineMay: storedMachineMay(storage.machines),
-		github: auth.github,
-		config: auth.config,
-		clock: () => new Date(),
-	});
-	let server = linkServer(auth, 2_000, undefined, 2_000, undefined, planners);
-	cleanups.push(server.stop);
-	let publisher = { publish() {} } as unknown as Server<SocketData>;
-	let plan = await Plan.open(channel.id, {
-		storage,
-		lease: () => lease,
-		fatal: error => {
-			throw error;
-		},
-	}, publisher);
-	let owners = new ActiveOwnerBindings(auth as unknown as HostedAuth);
-	rotations.add(async (sessionId, revision) => {
-		owners.revokeCredential(sessionId, revision);
-		await Chat.resetAgent(
-			plan.chat,
-			sessionId,
-			revision,
-			chopinWords(
-				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
-			),
-		);
-	});
-
-	let repoTokens: string[] = [];
-	let originalFetch = globalThis.fetch;
-	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		let url = String(input);
-		if (url.startsWith("https://api.github.com/repos/octo-org/score/")) {
-			let bearer = (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer /, "");
-			repoTokens.push(bearer);
-			return Response.json({
-				type: "file",
-				encoding: "base64",
-				content: Buffer.from(`delegated:${bearer}`).toString("base64"),
-			});
-		}
-		return originalFetch(input, init);
-	}) as typeof fetch;
-	cleanups.push(() => {
-		globalThis.fetch = originalFetch;
-	});
-
-	let agent = createPlannerAgent(createRemoteAdapter());
-	let url = `https://chopin.test/documents/octo-org/score/${channel.slug}`;
-	let context: Chat.Room = {
-		decide: decideReplying({ input: { type: "noul", noul: 0 } }),
-		chat: plan.chat,
-		plan,
-		room: channel.id,
-		server: publisher,
-		auth: auth as unknown as HostedAuth,
-		repository: { id: "R_score", owner: "octo-org", name: "score", defaultBranch: "main" },
-		config: configured(REMOTE),
-		claimantSessionId: logins.get("rival"),
-		plannerNotAttached: async () =>
-			await server.attachments.confirmed(channel.id)
-				? undefined
-				: server.attachments.unavailable(channel.id)
-					?? notAttachedMessage(url, "octo-org/score"),
-		activeOwner: () => owners.resolve(channel.id),
-		persist: () => Plan.persist(plan),
-		openPlannerSession: (binding, options) =>
-			openPlannerSession(binding, options, {
-				githubTools: async () => ({ ok: true, value: {} }),
-				createSandbox: async () =>
-					({
-						defaultWorkingDirectory: "/tmp",
-						run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-						destroy: async () => {},
-					}) as never,
-				registerCredential: () => () => {},
-				agent,
-			}),
-	};
-	cleanups.push(async () => {
-		owners.revokeAll();
-		await Chat.close(plan.chat);
-		await Plan.close(plan);
-	});
-
-	let { machine } = await machines.pair({
-		userId: "U_member",
-		label: "member-laptop",
-		repositories: [],
-		autoRun: false,
-		grant: {
-			accessToken: machineToken("member", 1),
-			accessExpiresIn: 28_800,
-			refreshToken: "member-machine-refresh-1",
-			refreshExpiresIn: 15_897_600,
-		},
-	});
-	let issued = await planners.issue(machine, channel.id);
-
-	let turnStarted = Promise.withResolvers<void>();
-	let callDuringSource = Promise.withResolvers<void>();
-	let toolStarted = Promise.withResolvers<void>();
-	let toolOutput: unknown;
-	let revisionAfterTool: number | undefined;
-	let client = await connectAgent({
-		url: server.url,
-		token: issued.token,
-		document: channel.id,
-		handlers: {
-			...scriptedPlanner().handlers,
-			async turn(turn) {
-				turnStarted.resolve();
-				await callDuringSource.promise;
-				let pending = turn.callHostTool("read_repository_file", { path: "delegated.ts" });
-				toolStarted.resolve();
-				toolOutput = (await pending).output;
-				revisionAfterTool = context.chat.owner?.revision;
-				finishTurn(turn);
-			},
-		} as AgentHandlers,
-		resumable: true,
-	});
-	cleanups.push(() => client.detach());
-
-	expect(await Chat.invoke(context, RIVAL, "Read delegated file")).toBeUndefined();
-	await turnStarted.promise;
-	let delegatedId = (await storage.channels.readAgent(channel.id, new Date()))!.agent!
-		.ownerSessionId!;
-
-	// Trigger delegated rotation: machine.access() -> machines.refresh() is pending and
-	// beforeRefresh has NOT fired yet.
-	let snap = (await sessions.resolve(delegatedId))!;
-	let rotating = sessions.use(snap, async token => {
-		if (token === machineToken("member", 1)) throw new GitHubError("expired", 401);
-		return token;
-	});
-	await until(() => sourceGate !== undefined);
-	expect(sessions.token(delegatedId, 1)).toBeUndefined();
-
-	// Invoke read_repository_file right inside the pre-beforeRefresh delegated source() window.
-	callDuringSource.resolve();
-	await toolStarted.promise;
-	await Bun.sleep(10);
-	sourceGate!.resolve({
-		accessToken: machineToken("member", 2),
-		accessExpiresIn: 28_800,
-		refreshToken: "member-machine-refresh-2",
-		refreshExpiresIn: 15_897_600,
-	});
-	expect((await rotating).value).toBe(machineToken("member", 2));
-	await context.chat.running;
-
-	expect(context.chat.entries.some(entry => entry.turnFailure !== undefined)).toBe(false);
-	expect(repoTokens).toEqual([machineToken("member", 2)]);
-	expect(String(toolOutput)).toContain(`delegated:${machineToken("member", 2)}`);
-	expect(revisionAfterTool).toBe(2);
 });
 
 test("keeps a retained session alive when its credential finishes rebinding between repositorySession and ownerSignal or mid-revalidate", async () => {
