@@ -124,11 +124,11 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 						"unshare -Ur true 2>/dev/null && echo nested || echo no-nested",
 					].join("; "),
 				],
-				cwd: "/",
+				cwd: mine,
 				env: {},
 				stdin: "ignore",
 				kind: "build",
-				own: [join(base, "guests", "mine", "launch.tokens")],
+				own: [mine],
 			});
 			expect(result.code).toBe(0);
 			expect(result.out.split("\n").filter(Boolean)).toEqual([
@@ -144,6 +144,8 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 	test(
 		"reaches out only through the allow-list proxy, which refuses the machine's metadata services",
 		async () => {
+			let own = join(base, "guests", "net", "launch.tokens");
+			mkdirSync(own, { recursive: true });
 			let result = await run({
 				command: [
 					"sh",
@@ -155,10 +157,11 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 						"curl -s -o /dev/null -w 'github:%{http_code}\\n' --max-time 20 https://github.com/ || echo github:none",
 					].join("; "),
 				],
-				cwd: "/",
+				cwd: own,
 				env: {},
 				stdin: "ignore",
 				kind: "build",
+				own: [own],
 			});
 			expect(result.code).toBe(0);
 			expect(result.out).toContain("direct:000");

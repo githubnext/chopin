@@ -34,8 +34,11 @@ import { type Proxy, startProxy } from "./sandbox-proxy";
  */
 export const MXC_SYSTEM_READS = ["/usr/include", "/usr/local"];
 
-/** How long lxc-exec lets a launch run: as long as its connector does (a Planner's life). */
-const LAUNCH_TIMEOUT_MS = 365 * 24 * 60 * 60_000;
+/**
+ * How long lxc-exec lets a launch run: the longest it takes (a u32 of milliseconds, about 49 days),
+ * as a Planner runs as long as its connector does.
+ */
+const LAUNCH_TIMEOUT_MS = 4_294_967_295;
 
 /** An lxc-exec request (MXC contract 1.0.0) for one launch in its own bubblewrap sandbox. */
 export type MxcRequest = {
