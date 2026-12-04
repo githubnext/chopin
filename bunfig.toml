@@ -1,0 +1,5 @@
+# Bun reads this file only from the folder `bun test` runs in: CI runs it here.
+[test]
+# Every test process gets folders of its own for a user's services and chopin's state, and no user
+# service manager (see the file).
+preload = ["./apps/connector/src/testing/test-environment.ts"]

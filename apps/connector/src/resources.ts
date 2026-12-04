@@ -514,11 +514,15 @@ const SYSTEM_FILES: CgroupFiles = {
 	},
 };
 
-/** Whether the user's systemd unit `unit` has its cgroup delegated to it (`Delegate=yes`). */
-export function systemdDelegates(unit: string) {
+/**
+ * Whether the user's systemd unit `unit` has its cgroup delegated to it (`Delegate=yes`), asking the
+ * user manager `env` names.
+ */
+export function systemdDelegates(unit: string, env: NodeJS.ProcessEnv = process.env) {
 	let shown = spawnSync("systemctl", ["--user", "show", "--property=Delegate", "--value", unit], {
 		encoding: "utf8",
 		timeout: 5_000,
+		env,
 	});
 	return shown.status === 0 && shown.stdout.trim() === "yes";
 }

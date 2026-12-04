@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { basename, dirname, join, relative } from "node:path";
+import { definitionPath, type ServiceHost } from "./service";
 import { unhosted } from "./testing/unhosted";
+import { stateDirectory } from "./workspace";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 
@@ -23,6 +27,28 @@ test("every test that runs chopin in this process gives it a stand-in for this m
 		found.push(...unhosted(await Bun.file(file).text(), file));
 	}
 	expect(found).toEqual([]);
+});
+
+test("each test process keeps a user's services and chopin's state in folders of its own, and reaches no user service manager", () => {
+	let state = process.env.XDG_STATE_HOME!;
+	let root = dirname(state);
+	expect(basename(root)).toStartWith("chopin-test-");
+	expect(relative(tmpdir(), root)).not.toStartWith("..");
+	expect(existsSync(state)).toBe(true);
+	expect(relative(root, stateDirectory())).toBe(join("state", "chopin", "connector"));
+	if (process.platform === "win32") return;
+	expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+	expect(process.env.XDG_RUNTIME_DIR).toBe(join(root, "runtime"));
+	// Where installing the service on this machine would write its unit or plist.
+	let here: ServiceHost = {
+		platform: process.platform,
+		home: homedir(),
+		user: userInfo().username,
+		uid: 501,
+		env: process.env,
+		run: async () => ({ code: -1, stdout: "", stderr: "never run" }),
+	};
+	expect(relative(root, definitionPath(here))).not.toStartWith("..");
 });
 
 /** Where `source` would be: beside main.ts and service.ts. */
