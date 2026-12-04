@@ -1827,10 +1827,12 @@ export class AgentLink {
 	#controls = new Map<string, PromiseWithResolvers<void>>();
 	#watch: ReturnType<typeof setInterval> | undefined;
 	#port: Port;
-	/** The turn the client ended last on this link, whatever its outcome. */
-	#lastEnded: { session: string; turn: string } | undefined;
-	/** With `portable-idle`: what the client last said of saving each session's latest turn. */
-	#flushed = new Map<string, { turn: string; flushed: boolean }>();
+	/**
+	 * The Planner turn the client ended last on this link, whatever its outcome, and with
+	 * `portable-idle`, what the client last said of saving it (`flushed`). A background job's
+	 * isolated session never counts: it moves nothing of the Planner's.
+	 */
+	#lastEnded: { session: string; turn: string; flushed?: boolean } | undefined;
 	/**
 	 * Answers that arrived while the link was suspended, for the client to receive when it
 	 * resumes. Each keeps its session until it is delivered or can never be.
@@ -2292,9 +2294,7 @@ export class AgentLink {
 	 */
 	get portable(): boolean {
 		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle) || this.busy) return false;
-		let last = this.#lastEnded;
-		let saved = last && this.#flushed.get(last.session);
-		return !!saved?.flushed && saved.turn === last!.turn;
+		return this.#lastEnded?.flushed === true;
 	}
 
 	/**
@@ -2305,9 +2305,7 @@ export class AgentLink {
 	get unsaved(): boolean {
 		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return false;
 		let last = this.#lastEnded;
-		if (!last) return false;
-		let saved = this.#flushed.get(last.session);
-		return !(saved?.flushed && saved.turn === last.turn);
+		return !!last && last.flushed !== true;
 	}
 
 	/** Whether the client waits on the document's members: a question it asked is still open. */
@@ -3163,11 +3161,11 @@ export class AgentLink {
 							: "seq needs the turn-handover feature.",
 					);
 				}
-				// What ended last, so a `flushed` is known to name the latest turn.
-				if (message.type === "turn-end") {
+				let session = this.#sessions.get(message.session);
+				// The Planner turn that ended last, so a `flushed` is known to name it.
+				if (message.type === "turn-end" && session && !session.planner.isolated) {
 					this.#lastEnded = { session: message.session, turn: message.turn };
 				}
-				let session = this.#sessions.get(message.session);
 				if (session) return session.receive(message);
 				if (message.type !== "host-tool-call") return;
 				this.#send({
@@ -3194,7 +3192,11 @@ export class AgentLink {
 			case "flushed": {
 				// From a client that didn't offer the feature it says nothing, and the link goes on.
 				if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return;
-				this.#flushed.set(message.session, { turn: message.turn, flushed: message.flushed });
+				// Only of the Planner turn that ended last, the later word replacing the earlier; one of
+				// an older turn, or of a background job, says nothing of it.
+				let last = this.#lastEnded;
+				if (last?.session !== message.session || last.turn !== message.turn) return;
+				this.#lastEnded = { ...last, flushed: message.flushed };
 				if (!message.flushed) {
 					console.info(
 						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `

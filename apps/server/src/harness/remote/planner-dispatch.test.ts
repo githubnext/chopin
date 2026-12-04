@@ -277,7 +277,7 @@ async function dispatchServer(
 		 * protocol 4 connector makes naming the documents whose Planners it runs. A poll with no
 		 * change gives up after `waitMs`.
 		 */
-		async function poll(planners?: string[], waitMs = 300) {
+		async function poll(planners?: string[], waitMs = 300, leaving?: string[]) {
 			let response = await send("/connector/mcp", {
 				bearer: connection,
 				headers: { ...CONNECTOR, ...connector.headers },
@@ -285,7 +285,10 @@ async function dispatchServer(
 					jsonrpc: "2.0",
 					id: 1,
 					method: "tools/call",
-					params: { name: "wait_for_work", arguments: planners ? { planners } : {} },
+					params: {
+						name: "wait_for_work",
+						arguments: planners ? { planners, ...leaving ? { leaving } : {} } : {},
+					},
 				},
 			}, AbortSignal.timeout(waitMs));
 			let answer = await response.json();
@@ -948,7 +951,8 @@ describe("a document's Planner on the machine the line placed it on", () => {
 	});
 
 	it("tells a machine why it stopped running a Planner even after its backend left by itself", async () => {
-		let { machine, visit, channel, url } = await dispatchServer();
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url } = dispatch;
 		let headers: Record<string, string> = {};
 		let laptop = await machine("member", "U_member", "laptop", { headers });
 		let desk = await machine("member", "U_member", "desk");
@@ -961,6 +965,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		// its next poll already leaves the document out.
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		await desk.poll([]);
+		// It gives up on the poll that would have told it: that answer never lands, so the next tells it.
+		givesUpNextPoll(dispatch.machines);
+		await laptop.poll([], 20);
 		expect(await laptop.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [],
@@ -1987,6 +1994,45 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 });
 
 /**
+ * The next poll's connector gives up on it before Chopin has answered, as one whose backend just
+ * left by itself does: reading its machine takes longer than the poll waits.
+ */
+function givesUpNextPoll(machines: Machines) {
+	let current = machines.current.bind(machines);
+	machines.current = async (id: string) => {
+		machines.current = current;
+		await Bun.sleep(100);
+		return current(id);
+	};
+}
+
+/**
+ * A background job's turn on `link`, in an isolated session of its own, run to its end, then said
+ * to be saved.
+ */
+async function ranBackgroundJob(
+	server: { links: AgentLink[] },
+	link: Awaited<ReturnType<typeof rawLink>>,
+	document: string,
+) {
+	let started = link.next("start").then(start => {
+		link.send({ type: "started", session: start.session });
+	});
+	let session = await server.links.at(-1)!.startSession("job-session", {
+		channelId: document,
+		isolated: true,
+	});
+	await started;
+	let turn = session.doPromptTurn({ prompt: "summarize", skills: [], tools: [], emit: () => {} });
+	let { turn: id } = await link.next("turn");
+	link.send({ type: "turn-end", session: "job-session", turn: id, status: "finished" });
+	await turn;
+	await session.doDestroy?.();
+	link.send({ type: "flushed", session: "job-session", turn: id, flushed: true, snapshot: null });
+	await Bun.sleep(50);
+}
+
+/**
  * `box`'s backend for a document, offering `portable-idle`, once it has run one turn to its end and
  * said whether what the turn left is saved (`saved`): idle, and portable only when saved. With
  * `background`, it first said the turn wasn't saved while its background work still ran, as a
@@ -2305,6 +2351,50 @@ describe("the pool", () => {
 			yielded: [channel.id],
 		});
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
+		// Told once; and its poll, naming what it still removes of the one that yielded, is taken.
+		expect(await laptop.poll([notes.id], 50, [channel.id])).toEqual({ waiting: true });
+	});
+
+	it("tells a machine an idle Planner yielded on its next poll when it gave up on the one that would have, even when its list matches", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, storage, url, skew, server } = dispatch;
+		let laptop = await machine("member", "U_member", "laptop", {
+			headers: resourcesHeaders({
+				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+				applied: {
+					cpus: 8,
+					memoryMib: 20_480,
+					capped: true,
+					agentProcessors: 4,
+					agentMemoryMib: 16_384,
+				},
+			}),
+		});
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		expect(await laptop.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
+		await ranOneTurn(server, laptop, channel.id, true);
+		await visit(notes.id);
+		await laptop.poll([channel.id], 50);
+		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
+		givesUpNextPoll(dispatch.machines);
+		await laptop.poll([channel.id], 20);
+		// Its next poll already names what Chopin lists, and is still told.
+		expect(await laptop.poll([notes.id], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: notes.id, url }],
+			stopped: { [channel.id]: expect.stringContaining("let someone else's work run") },
+			yielded: [channel.id],
+		});
+		expect(await laptop.poll([notes.id], 50)).toEqual({ waiting: true });
 	});
 
 	it("never moves an idle Planner whose last turn isn't saved, or whose client can't say, to make room", async () => {
@@ -2342,8 +2432,11 @@ describe("the pool", () => {
 				kind: "planners",
 				planners: [{ id: channel.id, url }],
 			});
-			if (how === "unsaved") await ranOneTurn(server, pool, channel.id, false);
-			else await (await pool.backend(undefined, channel.id)).next("attached");
+			if (how === "unsaved") {
+				let link = await ranOneTurn(server, pool, channel.id, false);
+				// A background job that ran since, whose own session is saved, saves nothing of it.
+				await ranBackgroundJob(server, link, channel.id);
+			} else await (await pool.backend(undefined, channel.id)).next("attached");
 			await visit(notes.id);
 			await pool.poll([channel.id], 50);
 			skew.ms += POOL_PLANNER_YIELD_MS + 60_000;
