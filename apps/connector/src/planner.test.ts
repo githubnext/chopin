@@ -1649,7 +1649,8 @@ test.skipIf(process.platform === "win32")(
 		try {
 			await until(async () => polls.length >= 3, 20_000);
 			expect(polls[2]).toEqual([]);
-			await Bun.sleep(1_500);
+			// The next poll is asked once Chopin's answer was taken.
+			await until(async () => told && polls.length >= 4, 20_000);
 			// Launched once: never started again between its exit and Chopin's answer.
 			expect((await entries(log)).filter(entry => entry.pid)).toHaveLength(1);
 
