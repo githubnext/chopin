@@ -5,7 +5,7 @@ import type { ConnectionView } from "./connection-phase";
  * What the composer's banner slot holds: a refused send or a failed reply, one at a time.
  *
  * The connection is never drawn here: the room's socket lost for a while is the offline bar over
- * the transcript, and the Planner's machine is presence on the machine button and on chopin. While
+ * the transcript, and the Planner's machine is presence on chopin. While
  * the offline bar shows, the connection is the cause of anything it cut off, so a refused send or a
  * failed reply waits behind it and the composer's other notices give way. Otherwise a refused send
  * comes first, then a failed reply. Where the composer is not drawn (an archived or read-only

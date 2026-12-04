@@ -704,7 +704,7 @@ describe("what the pill draws while the machine has yet to say which models it r
 			level: "high",
 			status: "The machine's models can't load right now.",
 		});
-		// No machine and nothing kept: nothing is drawn, as the machine button says what to do.
+		// No machine and nothing kept: nothing is drawn; the Planner's status says what to do.
 		expect(pickerView({ waiting, place: "none" })).toBeUndefined();
 		// A machine there that says no models are coming (it reported none): nothing either.
 		expect(pickerView({ place: "starting" })).toBeUndefined();

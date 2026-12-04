@@ -39,7 +39,7 @@ import { reconnectGaps, reconnectProblems } from "./reconnect-gaps";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import { createChannel, readSource, registerTestDatabase, seedChannel } from "./database";
 import { startHoldingProxy } from "./holding-proxy";
-import { expectPlannerAttached, machineButton, strip } from "./planner-status";
+import { expectPlannerAttached, strip } from "./planner-status";
 import { RELEASE } from "./release";
 import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
 import { connectAi } from "./pool";
@@ -245,10 +245,6 @@ type Probe_ = {
 	violations: string[];
 	timeline: string[];
 	watching: boolean;
-	/** The button's name while the Planner is healthy, if this page has a machine button. */
-	machine?: string;
-	/** What the machine button looked like, each time it changed. */
-	machines: string[];
 	/** The state of every `session:planner` frame since watching began. */
 	planner: string[];
 	resets: string[];
@@ -272,7 +268,6 @@ async function watch(page: Page): Promise<void> {
 			violations: [],
 			timeline: [],
 			watching: false,
-			machines: [],
 			planner: [],
 			resets: [],
 			restarting: [],
@@ -436,20 +431,6 @@ async function watch(page: Page): Promise<void> {
 			let note = document.querySelector("[data-quiet-note] .quiet-note-text")?.textContent?.trim();
 			if (note) say(`chopin note ${note}`);
 			if (document.querySelector("[data-agent-offline]")) say("build says the agent is offline");
-			let button = document.querySelector(".machine-button");
-			if (button && probe.machine) {
-				let dot = button.querySelector(".machine-glyph-dot");
-				let look = `${button.getAttribute("aria-label")} | ${
-					dot?.getAttribute("data-state") ?? "-"
-				}/${dot?.getAttribute("data-planner") ?? "-"}`;
-				if (probe.machines.at(-1) !== look) probe.machines.push(look);
-				if (
-					button.getAttribute("aria-label") !== probe.machine
-					|| dot?.getAttribute("data-state") !== "connected"
-					|| dot.hasAttribute("data-planner")
-					|| button.hasAttribute("data-planner")
-				) say(`machine button ${look}`);
-			}
 		}, 25);
 	});
 }
@@ -459,8 +440,7 @@ function probe(page: Page): Promise<Probe_> {
 }
 
 /**
- * Starts the sampling, with the machine button's name to expect (none for a page without one).
- * `comments` holds the page to a comment being written, which a test that writes none during the
+ * Starts the sampling. `comments` holds the page to a comment being written, which a test that writes none during the
  * deploy can ask for. `relaxed` is for a tab the browser froze (see the question cases): its
  * sockets end with no word from the server, so for the page it is an ordinary lost connection,
  * which reads as it is (Build plan is gone while the socket opens again). What is offered must
@@ -468,18 +448,16 @@ function probe(page: Page): Promise<Probe_> {
  */
 async function startWatching(
 	page: Page,
-	machine?: string,
 	options: { comments?: boolean; relaxed?: boolean } = {},
 ): Promise<void> {
-	await page.evaluate(({ machine, options }) => {
+	await page.evaluate(({ options }) => {
 		let probe = (window as unknown as { probe: Probe_ }).probe;
-		probe.machine = machine;
 		probe.comments = options.comments;
 		probe.relaxed = options.relaxed;
 		probe.baseline = (window as unknown as { offers: () => Record<string, string> }).offers();
 		probe.watching = true;
 		(window as unknown as { tab: string }).tab = "kept";
-	}, { machine, options });
+	}, { options });
 }
 
 /** What the page offers is what it offered when watching began. */
@@ -1083,14 +1061,12 @@ async function arrange(
 	let machine = await pair(page, MACHINE);
 	await page.reload();
 	await ready(page);
-	let button = machineButton(page);
 	// The line places the Planner on the first machine that may take it as that machine polls: the
 	// person's own.
 	expect((await machine.poll([])).planners).toEqual([
 		{ id: room, url: expect.stringContaining(ORIGIN) },
 	]);
-	// While the machine is connected to, the button says so, in its name; Chat draws nothing.
-	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}. Connecting to ${MACHINE}`);
+	// While the machine is connected to, Chat draws nothing.
 	await expect(strip(page)).toHaveCount(0);
 	let planner = await backend(await machine.credential(room), room, {
 		resumeAfter: options.resumeAfter,
@@ -1098,8 +1074,6 @@ async function arrange(
 		launches: true,
 	});
 	closers.push(() => planner.detach());
-	await expect(button).toHaveAccessibleName(`Runs on ${MACHINE}`);
-	await expect(button.locator(".machine-glyph-dot")).toHaveAttribute("data-state", "connected");
 	await expectPlannerAttached(page);
 	// The composer's model pill lists what the Planner reported, unmarked: its list, not the person's
 	// own accounts'.
@@ -1113,8 +1087,8 @@ async function arrange(
 	closers.push(() => connection.stop());
 	let loads = { count: 0 };
 	page.on("load", () => loads.count++);
-	await startWatching(page, `Runs on ${MACHINE}`);
-	return { world, room, machine, planner, connection, button, loads };
+	await startWatching(page);
+	return { world, room, machine, planner, connection, loads };
 }
 
 test("a deploy under an open tab with a connected machine shows nothing, reloads nothing and loses nothing", async ({ page }) => {
@@ -1173,7 +1147,6 @@ test("a deploy under an open tab with a connected machine shows nothing, reloads
 	await expect(status(page)).toHaveAttribute("data-level", "hidden");
 	await expect(content(page)).toHaveAttribute("contenteditable", "true");
 	let seen = await probe(page);
-	console.log(seen.machines.join("\n"));
 	console.log(
 		`resumes ${JSON.stringify(planner.resumes)} closes ${JSON.stringify(planner.closes)}\n`
 			+ `connector: reopened ${connection.reopened}, withdrawn ${connection.withdrawn}\n${
@@ -1543,7 +1516,7 @@ test("a comment being written across a deploy keeps its words and its offer to s
 	await card.getByRole("textbox", { name: "Comment" }).fill("half a thought");
 	let loads = { count: 0 };
 	page.on("load", () => loads.count++);
-	await startWatching(page, undefined, { comments: true });
+	await startWatching(page, { comments: true });
 
 	let deploy = beginDeploy(world);
 	await deploy.released;
@@ -1633,7 +1606,7 @@ for (
 		await expectPlannerAttached(other);
 		let loads = { count: 0 };
 		page.on("load", () => loads.count++);
-		await startWatching(page, undefined, { relaxed: tab === "frozen" });
+		await startWatching(page, { relaxed: tab === "frozen" });
 		await startWatching(other);
 
 		let keys = keyboard();

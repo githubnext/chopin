@@ -233,7 +233,7 @@ test("a machine that cannot be connected to is dropped, and is said in one sente
 		plannerKind: "cant-start",
 		text: "Can't connect to Build box.",
 	});
-	// Its why, its steps and Try again are the machine button's menu's (`machine-fix.ts`), never a bar.
+	// Its why and its steps are chopin's note's How to fix (`machine-fix.ts`), never a bar.
 	expect(offlineBar(view)).toBeUndefined();
 });
 
@@ -249,7 +249,7 @@ test("no machine at all is dropped, with nothing to retry from here", () => {
 	expect(offlineBar(view)).toBeUndefined();
 });
 
-test("a machine button already carries no machine, so only the button's absence has the page say it", () => {
+test("a Planner that runs nowhere is news only on a document without a pool runner", () => {
 	let none = plannerStatus({ state: "none" });
 	let away = plannerStatus({ state: "disconnected", login: "mona" }, "Build box");
 	expect(plannerForBanner(none, true)).toBeUndefined();

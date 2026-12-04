@@ -47,7 +47,7 @@ import {
 import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
 import { LocalAgentNote } from "./local-agent-note";
-import { MachineGlyph } from "./machine-button";
+import { MachineGlyph } from "./machine-glyph";
 import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
 import "./build-source.css";

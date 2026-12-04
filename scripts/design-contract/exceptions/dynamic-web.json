@@ -284,21 +284,7 @@
 				1
 			]
 		],
-		"sourceHash": "96ebdfc813db44fa8c1125147689bfabd0c24e57f26a88b17f2ba5dcbd4088a9"
-	},
-	{
-		"file": "apps/web/src/machine-button.tsx",
-		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
-		"cases": [
-			[
-				"dynamic",
-				"class",
-				"presence.className",
-				"class > MachineButton > <div>",
-				1
-			]
-		],
-		"sourceHash": "1a302a0ea15ef9908f66341506dfbe38b19000299f625319cddd0c88f3ff3149"
+		"sourceHash": "caac8a67a7abbc480784c0283120c9d646f843629587e67eb12505c33e234866"
 	},
 	{
 		"file": "apps/web/src/experiments/machine-setup.tsx",

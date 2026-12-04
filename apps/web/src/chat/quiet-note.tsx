@@ -17,7 +17,7 @@ import "./quiet-note.css";
  * message, under a quiet "Only visible to you", in the transcript at the time it was said: what is
  * said after it comes after it, as Slack's does (`chronology.ts`). chopin's own row
  * says it in one sentence (the server's words), and where there is something to fix, How to fix
- * unfolds the same fix-it steps as the machine button's menu; where the person has a page of their
+ * unfolds the fix-it steps (`fix-steps.tsx`); where the person has a page of their
  * own to fix it on, a link to it does. Nothing is kept for later, so the
  * words are back in the draft; the row stays until chopin takes a message, or a later refusal
  * takes its place.

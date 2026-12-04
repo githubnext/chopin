@@ -3,8 +3,6 @@ import { expect, test } from "bun:test";
 import {
 	clockTime,
 	NO_MACHINE,
-	plannerButtonLabel,
-	plannerGlyph,
 	plannerPresence,
 	plannerSentence,
 	plannerStatus,
@@ -207,31 +205,6 @@ test("tells each state as one sentence, a failure's with its stop", () => {
 	);
 	expect(plannerSentence(plannerStatus({ state: "starting", login: "mona" }, "Build box")!)).toBe(
 		"Connecting to Build box",
-	);
-});
-
-test("turns the machine button's dot into a spinner, a warning, a muted grey or no dot, and leaves only a healthy one", () => {
-	let glyph = (planner: Session.PlannerAttachment, machine?: string) =>
-		plannerGlyph(plannerStatus(planner, machine));
-	expect(glyph({ state: "starting", login: "mona" }, "Build box")).toBe("starting");
-	expect(glyph(failing())).toBe("failing");
-	expect(glyph({ state: "disconnected", login: "mona" })).toBe("away");
-	expect(glyph({ state: "held", login: "mona", until: AT })).toBe("away");
-	// No machine connected is no dot, never the machine's own green; only healthy keeps that.
-	expect(glyph({ state: "none" })).toBe("none");
-	expect(glyph({ state: "attached", login: "mona" })).toBeUndefined();
-	expect(plannerGlyph(undefined)).toBeUndefined();
-});
-
-test("adds what is happening to the machine button's name, and leaves a healthy one alone", () => {
-	let label = "Runs on Build box";
-	expect(plannerButtonLabel(label, undefined)).toBe(label);
-	expect(
-		plannerButtonLabel(label, plannerStatus({ state: "starting", login: "mona" }, "Build box")),
-	)
-		.toBe("Runs on Build box. Connecting to Build box");
-	expect(plannerButtonLabel(label, plannerStatus(failing(), "Build box"))).toBe(
-		"Runs on Build box. Can't connect to Build box.",
 	);
 });
 

@@ -26,7 +26,7 @@
 	padding-inline: 0.625rem;
 }
 
-/* The machine button's glyph beside the note at the top of its menu, in each Planner state. */
+/* chopin's presence in the @ menu, in each Planner state. */
 .design-audit-planner-presence {
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
@@ -55,8 +55,4 @@
 	border-radius: var(--radius-lg);
 	background: var(--color-page);
 	box-shadow: var(--shadow-resting);
-}
-
-.design-audit-planner-glyph .machine-glyph {
-	padding: 0.375rem;
 }

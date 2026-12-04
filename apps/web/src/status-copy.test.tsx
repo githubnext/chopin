@@ -40,13 +40,7 @@ import {
 	JOB_RETRY_FAILED,
 	PlannerJobDiagnostics,
 } from "./conversation-plan/planner-job-diagnostics";
-import {
-	plannerButtonLabel,
-	plannerGlyph,
-	plannerSentence,
-	plannerStatus,
-} from "./chat/planner-status";
-import { MachineButton, MachineGlyph, PlannerNote } from "./machine-button";
+import { plannerSentence, plannerStatus } from "./chat/planner-status";
 import { ConnectionAnnouncement, ConnectionBannerView } from "./chat/connection-banner";
 import {
 	connectionSpeech,
@@ -63,8 +57,7 @@ import { INTERNAL, INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 
 import type { ConversationPlan, Session } from "@chopin/protocol";
 import type { ImplementationSnapshot } from "@chopin/protocol/implementation";
-import type { PlannerGlyph, PlannerStatus } from "./chat/planner-status";
-import type { Placement } from "./machine-placement";
+import type { PlannerStatus } from "./chat/planner-status";
 
 const AT = "2026-11-04T18:29:00.000Z";
 
@@ -141,29 +134,6 @@ function statuses(): PlannerStatus[] {
 	);
 }
 
-function placement(): Placement {
-	return {
-		state: {
-			planner: { state: "starting", login: null, machine: "M_box" },
-			machines: [{
-				id: "M_box",
-				label: "Build box",
-				connected: true,
-				reauthorize: false,
-				createdAt: 0,
-				lastSeenAt: 0,
-				version: null,
-				hostname: null,
-				platform: null,
-				agent: null,
-				service: false,
-			}],
-		},
-		read: 1,
-		refresh: () => {},
-	};
-}
-
 function decode(text: string): string {
 	return text.replaceAll("&#x27;", "'").replaceAll("&amp;", "&");
 }
@@ -207,23 +177,15 @@ const COMPOSER = {
 	},
 };
 
-test("every state's sentence, button name, menu note and live-region word is plain", () => {
+test("every state's sentence and live-region word is plain", () => {
 	let all = statuses();
 	expect(all.length).toBeGreaterThanOrEqual(10);
 	for (let status of all) {
 		let sentence = plannerSentence(status);
 		let texts = [
 			sentence,
-			plannerButtonLabel("Runs on Build box", status),
 			told(status),
 			...(status.kind === "cant-start" ? [status.title, status.detail] : [status.text]),
-			...words(render(createElement(PlannerNote, { status }))),
-			...words(render(createElement(MachineButton, { placement: placement(), planner: status }))),
-			...words(
-				render(
-					createElement(MachineButton, { placement: placement(), phone: true, planner: status }),
-				),
-			),
 		];
 		expectPlain(`${status.kind} ${sentence}`, texts);
 		// Said once as entered, and every first telling is plain.
@@ -231,39 +193,29 @@ test("every state's sentence, button name, menu note and live-region word is pla
 	}
 });
 
-test("every glyph the button's dot takes says nothing, and none of it is an internal term", () => {
-	let glyphs = new Set<PlannerGlyph | undefined>(statuses().map(plannerGlyph));
-	expect([...glyphs].filter(Boolean).sort()).toEqual(["away", "failing", "none", "starting"]);
-	for (let glyph of glyphs) {
-		expectPlain(`the ${glyph} dot`, words(render(createElement(MachineGlyph, { planner: glyph }))));
-	}
-});
-
 test("the machine's state is never drawn in Chat; its fix-it steps and quiet note say every state in plain words", () => {
 	for (let status of statuses()) {
-		for (let hasButton of [true, false]) {
+		for (let onRunner of [true, false]) {
 			let view = connectionStep(INITIAL_MEMORY, {
 				...WELL,
-				planner: plannerForBanner(status, hasButton),
+				planner: plannerForBanner(status, onRunner),
 			}).view;
-			// Presence and the menu tell it; nothing is drawn by the offline bar or the composer.
+			// Nothing is drawn by the offline bar or the composer.
 			expect(render(createElement(ConnectionBannerView, { onRetry: () => {}, view }))).toBe("");
-			for (let place of ["menu", "note"] as const) {
-				for (let mine of [true, false]) {
-					let fix = machineFix(status, { mine });
-					if (!fix) continue;
-					expectPlain(
-						`steps ${status.kind} ${place} ${mine}`,
-						words(render(createElement(FixSteps, { fix, menu: place === "menu" })))
-							// The machine's own words are its own, shown as reported.
-							.filter(text => !fix.details?.join("\n").includes(text)),
-					);
-					expectPlain(
-						`note ${status.kind} ${place} ${mine}`,
-						words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
-					);
-				}
-			}
+		}
+		for (let mine of [true, false]) {
+			let fix = machineFix(status, { mine });
+			if (!fix) continue;
+			expectPlain(
+				`steps ${status.kind} ${mine}`,
+				words(render(createElement(FixSteps, { fix })))
+					// The machine's own words are its own, shown as reported.
+					.filter(text => !fix.details?.join("\n").includes(text)),
+			);
+			expectPlain(
+				`note ${status.kind} ${mine}`,
+				words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
+			);
 		}
 	}
 });

@@ -40,7 +40,6 @@ export const PORTS = {
 	},
 	harness: { port: 8792, files: ["scripts/e2e.ts", "e2e/servers.ts", "e2e/database.ts"] },
 	"planner-attachment": { port: 8793, files: ["e2e/planner-attachment.e2e.ts"] },
-	"planner-picker": { port: 8794, files: ["e2e/planner-picker.e2e.ts"] },
 	restart: { port: 8796, files: ["e2e/restart.e2e.ts"] },
 	"fake-mcp": { port: 8797, files: ["e2e/harness/fixtures.ts"] },
 	steering: { port: 8798, files: ["e2e/steering.e2e.ts"] },

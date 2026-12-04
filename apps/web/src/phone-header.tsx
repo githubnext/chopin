@@ -11,7 +11,6 @@ import { ArrowLeftIcon, CommentIcon, DocumentsIcon, EllipsisIcon } from "@chopin
 import type { ReactNode } from "react";
 
 import { DocumentActionsMenu, loadActionSheet } from "./document-actions-menu";
-import { MachineButton } from "./machine-button";
 import { DocumentRename } from "./document-rename";
 import { loadDocumentsSheet } from "./navigation-shell";
 import { peopleHere } from "./presence";
@@ -20,9 +19,6 @@ import { SidebarTrigger } from "./project-sidebar-chrome";
 import type { Session } from "@chopin/protocol";
 import type { DocumentMetadata } from "./document-actions";
 import type { DocumentAction } from "./document-actions-menu";
-import type { PlannerStatus } from "./chat/planner-status";
-import type { MachineFix } from "./machine-fix";
-import type { Placement } from "./machine-placement";
 import type { TitleEdit } from "./title-edit";
 import type { WorkspacePresentation } from "./workspace-model";
 
@@ -41,11 +37,6 @@ function prefetchDocumentsSheet() {
 /** The phone bar's own room: its title, subtitle and trailing controls. */
 type PhoneHeaderDocument = {
 	archivedAt?: string;
-	/** Where this document's work runs: its button opens a sheet from the bar. */
-	machine?: Placement;
-	/** What is not well with the document's Planner, and its fix-it steps. */
-	planner?: PlannerStatus;
-	fix?: MachineFix;
 	canManage: boolean;
 	/** The reader may delete the document for good: its menu offers Delete. */
 	canDelete?: boolean;
@@ -140,14 +131,11 @@ export function PhoneHeaderContent(
 		editing,
 		editingDocument,
 		label,
-		machine,
 		members,
 		onAction,
 		onComments,
 		onEditingChange,
 		onRenamed,
-		planner,
-		fix,
 		lead,
 		room,
 	}: PhoneHeaderDocument,
@@ -249,7 +237,6 @@ export function PhoneHeaderContent(
 						)}
 					</div>
 				)}
-				{machine && <MachineButton fix={fix} phone placement={machine} planner={planner} />}
 				{comments > 0 && onComments && (
 					<button
 						aria-haspopup="dialog"

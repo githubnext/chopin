@@ -149,7 +149,7 @@ const BAR_EXIT_MS = 120;
 
 /**
  * The offline bar for a view: nothing while online, catching up or just back, and for the
- * Planner's machine, which is presence on the machine button and on chopin. It fades out when the
+ * Planner's machine, which is presence on chopin. It fades out when the
  * connection returns, and says nothing as it goes.
  */
 export function ConnectionBannerView(
