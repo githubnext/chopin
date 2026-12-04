@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
+import ipaddr from "ipaddr.js";
 import { GATEWAY, GUEST_NO_PROXY } from "./nvx";
 import {
 	HOST_NAME,
@@ -108,23 +109,56 @@ export function launchSecrets(): LaunchSecrets {
 }
 
 /**
- * Whether an address is one a built-in name must not lead to: this machine, its networks,
- * link-local and cloud metadata addresses. A public service may not be pointed at a service on the
- * machine it runs on.
+ * `address` parsed, an IPv4 address mapped into IPv6 (`::ffff:a9fe:a9fe`, written in any form) as
+ * the IPv4 address a connection to it reaches, and without an IPv6 zone (`%eth0`); undefined for
+ * what is no address.
+ */
+function parsedAddress(address: string): ipaddr.IPv4 | ipaddr.IPv6 | undefined {
+	let bare = address.replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+	if (!ipaddr.isValid(bare)) return undefined;
+	let parsed = ipaddr.parse(bare);
+	return parsed instanceof ipaddr.IPv6 && parsed.isIPv4MappedAddress()
+		? parsed.toIPv4Address()
+		: parsed;
+}
+
+/** AWS's IPv6 instance metadata range, inside the unique local addresses an owner's network may use. */
+const AWS_METADATA = ipaddr.parseCIDR("fd00:ec2::/32");
+
+/**
+ * Whether an address is a cloud's metadata or host service, which hands out the machine's own
+ * identity and settings: a link-local address (169.254.0.0/16, fe80::/10, where Azure's, AWS's and
+ * Google's instance metadata services are), AWS's IPv6 one (fd00:ec2::/32), or Azure's host service,
+ * WireServer (168.63.129.16), in any form `parsedAddress` reads. What is no address counts as one. A
+ * microVM never reaches one, whoever listed it.
+ */
+export function metadataAddress(address: string): boolean {
+	let parsed = parsedAddress(address);
+	if (!parsed) return true;
+	if (parsed.range() === "linkLocal") return true;
+	return parsed instanceof ipaddr.IPv4
+		? parsed.toString() === "168.63.129.16"
+		: parsed.match(AWS_METADATA);
+}
+
+/**
+ * Whether an address is one a built-in name must not lead to: anything but a public unicast address
+ * (this machine, its networks, link-local, reserved, multicast and the rest of what `ipaddr.js`
+ * names), and a cloud's metadata or host service. A public service may not be pointed at a service on
+ * the machine it runs on.
  */
 export function privateAddress(address: string): boolean {
-	let mapped = address.toLowerCase().match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-	if (mapped) address = mapped[1]!;
-	if (isIP(address) === 4) {
-		let [a, b] = address.split(".").map(Number) as [number, number];
-		return a === 0 || a === 10 || a === 127 || a >= 224 || a === 169 && b === 254
-			|| a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168
-			|| a === 100 && b >= 64 && b <= 127
-			|| a === 192 && b === 0;
-	}
-	let lower = address.toLowerCase();
-	return lower === "::" || lower === "::1" || /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower)
-		|| lower.startsWith("ff");
+	return parsedAddress(address)?.range() !== "unicast" || metadataAddress(address);
+}
+
+/**
+ * Whether a connection the proxy opened for `entries` reached somewhere they may not lead: a cloud's
+ * metadata service for any, and anything but a public address for built-in names alone. Checked on
+ * the connected socket's own address, after every name, literal and resolution.
+ */
+function forbiddenDestination(remote: string | undefined, entries: readonly string[]) {
+	if (remote === undefined || metadataAddress(remote)) return true;
+	return !entries.some(ownerEntry) && privateAddress(remote);
 }
 
 /**
@@ -152,20 +186,6 @@ export function proxyRoute(
 
 async function resolveAll(host: string) {
 	return (await lookup(host, { all: true })).map(entry => entry.address);
-}
-
-/**
- * Whether an address is a cloud's metadata or host service, which hands out the machine's own
- * identity and settings: link-local addresses (169.254.0.0/16, fe80::/10, where Azure's, AWS's and
- * Google's instance metadata services are), AWS's IPv6 one (fd00:ec2::/32), and Azure's host
- * service, WireServer (168.63.129.16). A microVM never reaches one, whoever listed it.
- */
-export function metadataAddress(address: string): boolean {
-	let mapped = address.toLowerCase().match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-	if (mapped) address = mapped[1]!;
-	if (isIP(address) === 4) return address.startsWith("169.254.") || address === "168.63.129.16";
-	let lower = address.toLowerCase();
-	return /^fe[89ab]/.test(lower) || /^fd00:0?ec2:/.test(lower);
 }
 
 /**
@@ -240,7 +260,12 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		}
 		return await new Promise<Socket | undefined>(done => {
 			let upstream = connect({ host: safe[0]!, port });
-			upstream.once("connect", () => done(upstream));
+			upstream.once("connect", () => {
+				if (!forbiddenDestination(upstream.remoteAddress, entries)) return done(upstream);
+				upstream.destroy();
+				refuse(client, host, port, "reached a forbidden address");
+				done(undefined);
+			});
 			upstream.once("error", () => {
 				client.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
 				done(undefined);
