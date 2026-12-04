@@ -270,7 +270,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 				signal: run.signal,
 			});
 			sayStore(output, store);
-			// No connection follows to tell Chopin, so the Machines page hears it now; best-effort.
+			// No connection follows to tell Chopin, so it hears it now; best-effort.
 			if (store.state === "failed") {
 				await reportMachineStoreProblem(url, token, store.reason, run.signal).catch(() => {});
 			}

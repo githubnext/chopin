@@ -169,7 +169,7 @@ test("a refused room message is its own banner, in the server's words, and can b
 	});
 });
 
-test("a message the machine could not take says so as the server did, and points to the machines", () => {
+test("a message the machine could not take says so as the server did, and points to the runners", () => {
 	let waiting = sendFailureView(
 		sendFailure(
 			new WireRefusal(

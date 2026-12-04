@@ -192,7 +192,7 @@ name.
 ## Simple Icons: Linux's penguin
 
 `LinuxIcon` in `packages/icons/src/brand.tsx`, drawn beside Linux in the Chat composer's runner OS
-menu and on the Machines page, takes its path data unchanged from
+menu and on the Runners page, takes its path data unchanged from
 [Simple Icons](https://github.com/simple-icons/simple-icons) (`icons/linux.svg`,
 `simple-icons@16.38.0`, commit `32e030086fdc605196391aab28519b14dc4295b4`), whose SVG data is
 released under CC0-1.0: one path on its 24 by 24 grid, in `currentColor`. Tux was first drawn by
