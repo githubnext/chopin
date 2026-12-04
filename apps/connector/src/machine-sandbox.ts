@@ -25,7 +25,9 @@ import {
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
 import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
-import { ensureMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
+import { ensureMxc, installedMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
+import { createMxcSandbox, mxcLinuxSupport } from "./mxc-sandbox";
+import { mxcTools, notPrepared } from "./mxc-tools";
 import { createWindowsSandbox } from "./windows-sandbox";
 import { windowsSignIn } from "./windows-setup";
 import { poolSignInWords, signInRefusal, type WindowsSignIn } from "./windows-signin";
@@ -209,10 +211,16 @@ export async function openMachineSandbox(options: {
 	poolMachine?: boolean;
 	/** What Windows says of the sign-in chopin runs in; asked of Windows unless a test says. */
 	signIn?: () => Promise<WindowsSignIn>;
+	/**
+	 * A pool machine prepared for its image (`--prepare`): it installs and builds nothing, and refuses
+	 * to start when what it needs isn't staged.
+	 */
+	prepared?: boolean;
 }): Promise<Sandbox> {
 	if ((options.host ?? systemSupportHost()).platform === "win32") {
 		return openWindowsSandbox(options);
 	}
+	if (options.poolMachine) return openMxcSandbox(options);
 	let support = nvxSupport(options.host ?? systemSupportHost());
 	if (!support.supported) throw new MachineUnsupported(support);
 	let { output, recipes } = options;
@@ -271,6 +279,67 @@ export async function openMachineSandbox(options: {
 						} (${why}); its next start tries again.`,
 				),
 			),
+	});
+}
+
+/** What a Linux pool machine says when MXC can't run its launches apart. */
+export const MXC_UNSUPPORTED_LEAD =
+	"This pool machine can't run Chopin's work: Chopin runs each of its agents in an MXC sandbox of its own, which this machine can't make.";
+
+/**
+ * A Linux pool machine's MXC sandboxes, ready to start agents: MXC installed, asked whether it can
+ * hold a launch to the proxy and keep it from capabilities of its own (see `mxcLinuxSupport`), which
+ * fails closed, and every agent's tools installed. One that can't throws `MachineUnsupported` saying
+ * why and what the machine's image must add.
+ */
+async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0]): Promise<Sandbox> {
+	let { output, recipes } = options;
+	let host = options.host ?? systemSupportHost();
+	let unsupported = (reason: string, fix?: string) =>
+		new MachineUnsupported({
+			supported: false,
+			lead: MXC_UNSUPPORTED_LEAD,
+			reason,
+			...fix ? { fix } : {},
+		});
+	let arch = host.arch;
+	if (arch !== "x64" && arch !== "arm64") throw unsupported(`This machine is ${arch}.`);
+	let lxcExec = options.prepared
+		? installedMxc(options.directory, arch, "lxc-exec")
+		: await ensureMxc(options.directory, arch, download, unpack, {
+			program: "lxc-exec",
+			installing: () =>
+				output.say(
+					output.style.dim(
+						`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a sandbox of its own (about 40 MB, once).`,
+					),
+				),
+		});
+	if (!lxcExec) throw new Error(notPrepared(`MXC ${MXC_RELEASE.version}`));
+	let support = await mxcLinuxSupport(lxcExec);
+	if (!support.supported) throw unsupported(support.reason, support.fix);
+	let tools = await mxcTools(recipes.values(), {
+		base: options.directory,
+		download,
+		...options.prepared ? { prepared: true } : {},
+		building: recipe =>
+			output.say(
+				output.style.dim(`… Installing ${recipe.name} for this machine's sandboxes (once).`),
+			),
+	});
+	let pool = options.pool ?? resourcePool({
+		host: hostSize(),
+		saved: await savedLimits(options.directory, options.server),
+	});
+	return createMxcSandbox({
+		directory: options.directory,
+		server: options.server,
+		pool,
+		lxcExec,
+		tools,
+		mxc: { version: MXC_RELEASE.version, sha256: MXC_RELEASE.lxcExec[arch] },
+		...options.settings ? { settings: options.settings } : {},
+		...options.refused ? { refused: options.refused } : {},
 	});
 }
 

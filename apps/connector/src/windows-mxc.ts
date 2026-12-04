@@ -8,9 +8,10 @@ import type { Fetcher, Unpacker } from "./nvx";
 import { processStart, type StartProbe } from "./workspace";
 
 /**
- * The MXC release Windows launches run on: Microsoft eXecution Container's `wxc-exec.exe`, which
- * makes, starts, runs in and ends each launch's isolation session. It comes in the npm package
- * `@microsoft/mxc-sdk` (MIT), whose tarball is pinned, and the program in it for each processor.
+ * The MXC release launches run on: Microsoft eXecution Container's `wxc-exec.exe`, which makes,
+ * starts, runs in and ends each Windows launch's isolation session, and `lxc-exec`, which runs each
+ * launch of a Linux pool machine in a bubblewrap sandbox of its own. They come in the npm package
+ * `@microsoft/mxc-sdk` (MIT), whose tarball is pinned, and each program in it for each processor.
  */
 export const MXC_RELEASE = {
 	version: "1.1.0",
@@ -20,9 +21,20 @@ export const MXC_RELEASE = {
 		x64: "6d466c6b0109bab4bcace6738e11f886d801ea977346db49707488fcbd3afc8a",
 		arm64: "afbffebc7ba0ef06c6cd24eff0a3792db3e25faca388e4aaca092745ea328fd6",
 	},
+	lxcExec: {
+		x64: "1c0ef66ef237405051747ff5bab0b3796932a7938137f516dc2c5f076756095a",
+		arm64: "a95e210bce1fe937d7a8d1dd7edcc40befb6eef66715b0e8d2d96d04a14c81b7",
+	},
 } as const;
 
 export type MxcArch = keyof typeof MXC_RELEASE.wxcExec;
+
+/** An MXC program chopin runs: Windows's or Linux's. */
+export type MxcProgram = "wxc-exec.exe" | "lxc-exec";
+
+function pinned(program: MxcProgram) {
+	return program === "lxc-exec" ? MXC_RELEASE.lxcExec : MXC_RELEASE.wxcExec;
+}
 
 /** Where the pinned release is installed: `<base>/mxc/<version>`. */
 export function mxcDirectory(base: string) {
@@ -31,7 +43,12 @@ export function mxcDirectory(base: string) {
 
 /** The installed `wxc-exec.exe` for `arch`, if it is there and is the pinned one. */
 export function installedWxcExec(base: string, arch: MxcArch): string | undefined {
-	let path = join(mxcDirectory(base), "bin", arch, "wxc-exec.exe");
+	return installedMxc(base, arch, "wxc-exec.exe");
+}
+
+/** The installed MXC `program` for `arch`, if it is there and is the pinned one. */
+export function installedMxc(base: string, arch: MxcArch, program: MxcProgram): string | undefined {
+	let path = join(mxcDirectory(base), "bin", arch, program);
 	if (!existsSync(path)) return undefined;
 	let digest: string;
 	try {
@@ -40,7 +57,7 @@ export function installedWxcExec(base: string, arch: MxcArch): string | undefine
 		// A folder of that name, or one another chopin is installing over.
 		return undefined;
 	}
-	return digest === MXC_RELEASE.wxcExec[arch] ? path : undefined;
+	return digest === pinned(program)[arch] ? path : undefined;
 }
 
 /**
@@ -53,19 +70,20 @@ export async function ensureMxc(
 	arch: MxcArch,
 	fetchTo: Fetcher,
 	unpack: Unpacker,
-	options: { probe?: StartProbe; installing?: () => void } = {},
+	options: { probe?: StartProbe; installing?: () => void; program?: MxcProgram } = {},
 ): Promise<string> {
-	let installed = installedWxcExec(base, arch);
+	let program = options.program ?? "wxc-exec.exe";
+	let installed = installedMxc(base, arch, program);
 	if (installed) return installed;
 	await mkdir(join(base, "mxc"), { recursive: true, mode: 0o700 });
 	return await holdLock(
 		join(base, "mxc", "install.lock"),
 		{ probe: options.probe ?? processStart() },
 		async () => {
-			let now = installedWxcExec(base, arch);
+			let now = installedMxc(base, arch, program);
 			if (now) return now;
 			options.installing?.();
-			return await installMxc(base, arch, fetchTo, unpack);
+			return await installMxc(base, arch, fetchTo, unpack, program);
 		},
 	);
 }
@@ -75,7 +93,13 @@ export async function ensureMxc(
  * against the pin, unpacked, its `wxc-exec.exe` for `arch` checked against the pin too, then made
  * the installed release in one rename. One that fails a check is removed, and nothing is installed.
  */
-export async function installMxc(base: string, arch: MxcArch, fetchTo: Fetcher, unpack: Unpacker) {
+export async function installMxc(
+	base: string,
+	arch: MxcArch,
+	fetchTo: Fetcher,
+	unpack: Unpacker,
+	program: MxcProgram = "wxc-exec.exe",
+) {
 	let target = mxcDirectory(base);
 	let work = `${target}.installing-${randomBytes(4).toString("hex")}`;
 	await mkdir(work, { recursive: true, mode: 0o700 });
@@ -101,19 +125,19 @@ export async function installMxc(base: string, arch: MxcArch, fetchTo: Fetcher, 
 		await unpack(archive, unpacked);
 		// An npm tarball holds one folder, `package`.
 		let root = join(unpacked, "package");
-		let program = join(root, "bin", arch, "wxc-exec.exe");
-		let found = existsSync(program)
-			? createHash("sha256").update(readFileSync(program)).digest("hex")
+		let path = join(root, "bin", arch, program);
+		let found = existsSync(path)
+			? createHash("sha256").update(readFileSync(path)).digest("hex")
 			: "none";
-		if (found !== MXC_RELEASE.wxcExec[arch]) {
+		if (found !== pinned(program)[arch]) {
 			throw new Error(
-				`The MXC package's wxc-exec.exe for ${arch} isn't the pinned one, so nothing was installed.`,
+				`The MXC package's ${program} for ${arch} isn't the pinned one, so nothing was installed.`,
 			);
 		}
 		await rm(target, { recursive: true, force: true });
 		await mkdir(join(target, ".."), { recursive: true });
 		await rename(root, target);
-		return join(target, "bin", arch, "wxc-exec.exe");
+		return join(target, "bin", arch, program);
 	} finally {
 		await rm(work, { recursive: true, force: true });
 	}

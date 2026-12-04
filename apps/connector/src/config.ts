@@ -57,6 +57,24 @@ export type ConnectSettings = {
 	 * for (see `vmIdentity`), kept to say so; nothing pairs with it again. No secret.
 	 */
 	attest?: string;
+	/**
+	 * What `chopin connect --pool --prepare` staged for these settings, as a machine image is made: a
+	 * connect at the image's boot runs on them, given no settings of its own, and refuses to start
+	 * when what is staged differs from what was recorded.
+	 */
+	prepared?: PreparedPool;
+};
+
+/** What `--prepare` staged: by which chopin, the MXC program, and the folder the installs read. */
+export type PreparedPool = {
+	/** The chopin version that prepared it. */
+	version: string;
+	/** The MXC release staged, and the SHA-256 of the program its launches run on. */
+	mxc: { version: string; sha256: string };
+	/** The digest of what `--install-from` held when the tools were built (see `installInputs`). */
+	installFrom?: string;
+	/** The tools built for the launches' programs (see `mxcTools`), by key. */
+	tools: string[];
 };
 
 /**

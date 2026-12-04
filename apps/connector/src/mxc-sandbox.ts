@@ -1,0 +1,348 @@
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { delimiter, join } from "node:path";
+import type { SandboxReport } from "@chopin/protocol/connector";
+import { startAiRelay } from "./ai-relay";
+import { guestBridge } from "./bridge";
+import { shellWord } from "./images";
+import {
+	GUEST_WORK,
+	guestProgram,
+	hostLoopbackInGuest,
+	programAt,
+	type VmSpec,
+	vmSpec,
+} from "./nvx";
+import type { Admission, ResourcePool } from "./resources";
+import {
+	awaitingStart,
+	JOIN_POOL,
+	type Launch,
+	type Sandbox,
+	SandboxRefused,
+	type Spawned,
+} from "./sandbox";
+import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
+import { type Proxy, startProxy } from "./sandbox-proxy";
+
+/**
+ * Host folders every MXC launch reads besides its own: what its programs build with, which
+ * bubblewrap doesn't give a sandbox by itself (it gives `/usr/bin`, `/usr/lib` and the rest of what
+ * runs programs, and `/etc`).
+ */
+export const MXC_SYSTEM_READS = ["/usr/include", "/usr/local"];
+
+/** How long lxc-exec lets a launch run: as long as its connector does (a Planner's life). */
+const LAUNCH_TIMEOUT_MS = 365 * 24 * 60 * 60_000;
+
+/** An lxc-exec request (MXC contract 1.0.0) for one launch in its own bubblewrap sandbox. */
+export type MxcRequest = {
+	version: "1.0.0";
+	containment: "bubblewrap";
+	filesystem: { readwritePaths: string[]; readonlyPaths: string[]; deniedPaths?: string[] };
+	network: {
+		egress: { default: "deny" };
+		ingress: { default: "deny"; hostLoopback: "deny" };
+	};
+	runtimeConfig: { networkProxy: string };
+	process: { commandLine: string; cwd: string; env: string[]; timeout: number };
+};
+
+/**
+ * `spec`, a launch's microVM spec (see `vmSpec`), as lxc-exec runs it in a bubblewrap sandbox: each
+ * share at the same path, read-only or writable as the spec says; `reads`, more host folders it
+ * only reads (its programs); its only way out `proxy`, which lxc-exec relays from the sandbox's own
+ * network; its command as one shell line. The spec's proxy variables are left to lxc-exec, which
+ * names its relay. Nothing else of the host's files is in the sandbox but what bubblewrap gives it
+ * to run programs (`/usr` and `/etc`, read-only), and its own `/tmp`, `/dev` and `/proc`.
+ */
+export function mxcRequest(spec: VmSpec, proxy: string, reads: readonly string[] = []): MxcRequest {
+	let writable = spec.shares.filter(share => share.mode === "rw").map(share => share.host);
+	let readonly = [
+		...new Set([
+			...spec.shares.filter(share => share.mode === "ro").map(share => share.host),
+			...reads,
+		]),
+	];
+	let denied = spec.shares.flatMap(share => share.denied ?? []);
+	let env = Object.entries(spec.environment)
+		.filter(([name]) => !/^(https?|all|no)_proxy$/i.test(name) && name !== "NODE_USE_ENV_PROXY")
+		.map(([name, value]) => `${name}=${value}`);
+	return {
+		version: "1.0.0",
+		containment: "bubblewrap",
+		filesystem: {
+			readwritePaths: writable,
+			readonlyPaths: readonly,
+			...denied.length ? { deniedPaths: denied } : {},
+		},
+		network: {
+			egress: { default: "deny" },
+			ingress: { default: "deny", hostLoopback: "deny" },
+		},
+		runtimeConfig: { networkProxy: proxy },
+		process: {
+			commandLine: spec.command.map(shellWord).join(" "),
+			cwd: spec.cwd,
+			env: [...env, "NODE_USE_ENV_PROXY=1"],
+			timeout: LAUNCH_TIMEOUT_MS,
+		},
+	};
+}
+
+/**
+ * Where a launch's command starts: with `GUEST_WORK`, where callers name its repositories, a link in
+ * the sandbox's own root to `work`, its host folder for them, so every path a launch is told of (in
+ * its environment, its command and its prompts) means the same in its sandbox as in a microVM.
+ */
+export function inWork(command: string[], work: string): string[] {
+	return [
+		"/bin/sh",
+		"-c",
+		'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
+		"mxc-work",
+		work,
+		GUEST_WORK,
+		...command,
+	];
+}
+
+/** What lxc-exec says this machine can run, as far as Chopin's launches need it. */
+export type MxcLinuxSupport = { supported: true } | {
+	supported: false;
+	reason: string;
+	fix?: string;
+};
+
+/**
+ * What a pool machine's image installs for MXC (see `docs/sessions/linux.md`): the packages, and the
+ * AppArmor profiles, `mxc-lxc-exec` attached to `lxcExec`, where it is installed.
+ */
+export function mxcApparmorFix(lxcExec: string) {
+	return `As root: apt-get install -y bubblewrap slirp4netns uidmap, and install the mxc-bwrap AppArmor profile and the mxc-lxc-exec one, attached to ${lxcExec}, from Chopin's docs/sessions/linux.md; then start chopin again.`;
+}
+
+/**
+ * Asks lxc-exec whether bubblewrap can hold a launch to the proxy (`--available-backends`), then
+ * starts one sandbox to check that what runs in it gets no capabilities in a user namespace of its
+ * own: a launch that could would have the kernel's namespaced interfaces, between one document's
+ * launches. Both are what the machine's AppArmor profiles decide.
+ */
+export async function mxcLinuxSupport(
+	lxcExec: string,
+	run: (args: string[]) => Promise<{ code: number | null; stdout: string }> = args =>
+		runLxcExec(lxcExec, args),
+): Promise<MxcLinuxSupport> {
+	let backends = await run(["--available-backends"]);
+	let found: Array<{ backend?: string; capabilities?: string[]; warnings?: string[] }> = [];
+	try {
+		found = JSON.parse(backends.stdout) as typeof found;
+	} catch {
+		// Read as none below.
+	}
+	let bubblewrap = found.find(item => item.backend === "bubblewrap");
+	if (!bubblewrap?.capabilities?.includes("proxyEnforcement")) {
+		let said = bubblewrap?.warnings?.[0];
+		return {
+			supported: false,
+			reason: said
+				? `MXC can't hold a launch to the proxy here: ${said}`
+				: "MXC finds no bubblewrap here that can hold a launch to the proxy.",
+			fix: mxcApparmorFix(lxcExec),
+		};
+	}
+	let probe = await run([
+		"--config-base64",
+		Buffer.from(JSON.stringify(NESTED_USERNS_PROBE)).toString("base64"),
+	]);
+	if (probe.code !== 0 || !probe.stdout.includes(NESTED_REFUSED)) {
+		return {
+			supported: false,
+			reason:
+				"A launch in an MXC sandbox here could make a user namespace with capabilities of its own.",
+			fix: mxcApparmorFix(lxcExec),
+		};
+	}
+	return { supported: true };
+}
+
+const NESTED_REFUSED = "nested-userns-refused";
+
+/** One sandbox, held to a proxy nobody listens on, that says whether `unshare -Ur` was refused. */
+const NESTED_USERNS_PROBE = {
+	version: "1.0.0",
+	containment: "bubblewrap",
+	filesystem: {},
+	network: { egress: { default: "deny" }, ingress: { default: "deny", hostLoopback: "deny" } },
+	runtimeConfig: { networkProxy: "http://127.0.0.1:9" },
+	process: {
+		commandLine: `unshare -Ur true 2>/dev/null || echo ${NESTED_REFUSED}`,
+		timeout: 60_000,
+	},
+};
+
+function runLxcExec(lxcExec: string, args: string[]) {
+	return new Promise<{ code: number | null; stdout: string }>(resolve => {
+		execFile(lxcExec, args, { timeout: 120_000 }, (error, stdout) => {
+			resolve({
+				code: error ? typeof error.code === "number" ? error.code : 1 : 0,
+				stdout: String(stdout),
+			});
+		});
+	});
+}
+
+export type MxcSandboxOptions = {
+	directory: string;
+	server: string;
+	settings?: SandboxSettings;
+	pool: ResourcePool;
+	/** The pinned lxc-exec. */
+	lxcExec: string;
+	/** What launches run their programs from, read-only and first on their PATH (see `mxcTools`). */
+	tools: { path: string[]; reads: string[]; keys: string[] };
+	/** The MXC release lxc-exec is, and its SHA-256, which `--prepare` records. */
+	mxc: { version: string; sha256: string };
+	refused?: (host: string, port: number, why: string) => void;
+	/** Starts lxc-exec; for tests. */
+	start?: (
+		program: string,
+		args: string[],
+		stdin: "pipe" | "ignore",
+		procs?: string,
+	) => ChildProcess;
+};
+
+/**
+ * Where a Linux pool machine runs agents: each launch in an MXC sandbox of its own (bubblewrap, with
+ * its own mount, process and network namespaces), given only its own folders, what it reads, the
+ * machine's programs read-only, and the allow-list proxy as its only way out, through lxc-exec's
+ * relay. Its repositories and scratch are a folder of its own: a Planner's folder, which lasts
+ * between its launches (in place of a microVM's disk), or one made for the launch and removed at its
+ * end.
+ */
+export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sandbox> {
+	let settings = options.settings ?? {};
+	let { directory, pool } = options;
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	chmodSync(directory, statSync(directory).mode & 0o700);
+	let launches = join(directory, "mxc", "launches");
+	// What a connector that died left of its launches' folders goes before anything runs.
+	await rm(launches, { recursive: true, force: true });
+	await mkdir(launches, { recursive: true, mode: 0o700 });
+	let bridge = await guestBridge(directory);
+	let aiRelay = startAiRelay({ reachedAs: HOST_NAME });
+	let hosts = [...allowedHosts(options.server, settings.hosts), aiRelay.host];
+	let proxy: Proxy = await startProxy({
+		hosts,
+		refused: (name, port, why) => options.refused?.(name, port, why),
+	});
+	let { path, reads } = options.tools;
+	// A launch finds its program in the tools first, then where the machine's own programs are.
+	let found = (program: string) =>
+		[...path, ...(process.env.PATH ?? "").split(delimiter)].some(folder =>
+			folder && existsSync(join(folder, program))
+		);
+	let start = options.start ?? startLxcExec;
+	let report: SandboxReport = { engine: "mxc" };
+	return {
+		report,
+		spawn(given) {
+			let program = guestProgram(given.command[programAt(given.command)] ?? "", "linux");
+			if (!found(program)) {
+				throw new SandboxRefused(
+					`Not run: ${program || "this command"} isn't installed on this machine.`,
+				);
+			}
+			// A Planner's folder lasts between its launches; a run's goes at its end.
+			let lasting = given.disk;
+			let work = lasting ?? join(launches, randomBytes(8).toString("hex"));
+			mkdirSync(work, { recursive: true, mode: 0o700 });
+			// Its repositories and scratch are its own to write; there is no disk.
+			let launch: Launch = { ...given, writable: [...given.writable ?? [], work] };
+			delete launch.disk;
+			let spec = vmSpec(launch, {
+				base: directory,
+				image: { layer: { path: "", uuid: "" }, user: "", path, environment: {} },
+				proxyPort: proxy.port,
+				...settings.writable && !launch.guest ? { writable: settings.writable } : {},
+				...settings.hidden ? { hidden: settings.hidden } : {},
+				hosts,
+				size: { memoryMib: 0, processors: 1 },
+			});
+			// Its scratch is on disk in its own folder, never in the sandbox's /tmp, which is memory.
+			spec.environment.TMPDIR = join(work, ".tmp");
+			spec.command = inWork(spec.command, work);
+			let request = mxcRequest(spec, proxy.url, [
+				...reads,
+				bridge,
+				...MXC_SYSTEM_READS.filter(folder => existsSync(folder)),
+			]);
+			let { kind, what } = launch;
+			let run = (admission: Admission) => {
+				mkdirSync(join(work, ".tmp"), { recursive: true, mode: 0o700 });
+				// The request names the launch's environment, its tokens among them: it is never on a
+				// command line, and goes as soon as lxc-exec has read it.
+				let file = join(launches, `${randomBytes(8).toString("hex")}.json`);
+				writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+				let child: ChildProcess;
+				try {
+					child = start(options.lxcExec, [file], launch.stdin, pool.join?.procs);
+				} catch (error) {
+					admission.ended();
+					void rm(file, { force: true });
+					throw error;
+				}
+				child.once("spawn", () => {
+					admission.booted();
+					child.emit("workload");
+				});
+				child.once("close", () => {
+					admission.ended();
+					void rm(file, { force: true });
+					if (!lasting) void rm(work, { recursive: true, force: true });
+				});
+				return child as Spawned;
+			};
+			let admitted = pool.admitNow(kind, what);
+			if (admitted) return run(admitted);
+			return awaitingStart(launch.stdin, async signal => {
+				let admission = await pool.admit({ kind, ...what ? { what } : {}, signal });
+				return { start: () => run(admission), cancel: admission.ended };
+			});
+		},
+		aiRelay,
+		staged: { mxc: options.mxc, tools: options.tools.keys },
+		bridge: { command: "node", args: [bridge] },
+		work: GUEST_WORK,
+		// A Planner's folder in place of a microVM's disk.
+		makeDisk: async disk => {
+			await mkdir(disk, { recursive: true, mode: 0o700 });
+		},
+		reached: value => hostLoopbackInGuest(value, hosts),
+		allow(entry) {
+			let allowed = allowedEntry(entry);
+			if (allowed && !hosts.includes(allowed)) hosts.push(allowed);
+		},
+		close: async () => {
+			await proxy.close();
+			await aiRelay.close();
+			await rm(launches, { recursive: true, force: true });
+		},
+	};
+}
+
+/**
+ * Starts lxc-exec on a request file: in the machine's pool where it holds launches to its limits
+ * (`procs`, see `JOIN_POOL`), in a process group of its own, and ended with the connector, which
+ * ends bubblewrap and everything in the sandbox with it (bubblewrap's `--die-with-parent`).
+ */
+function startLxcExec(program: string, args: string[], stdin: "pipe" | "ignore", procs?: string) {
+	let launcher = `${procs ? JOIN_POOL : ""}exec setpriv --pdeathsig KILL -- "$0" "$@"`;
+	return spawn("/bin/sh", ["-c", launcher, program, ...procs ? [procs] : [], ...args], {
+		stdio: [stdin, "pipe", "pipe"],
+		detached: true,
+	});
+}

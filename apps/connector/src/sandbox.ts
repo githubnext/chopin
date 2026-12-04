@@ -159,6 +159,11 @@ export type Sandbox = {
 	 */
 	forgetDisk?(path: string): Promise<void>;
 	allow?(entry: string): void;
+	/**
+	 * What an MXC sandbox staged on this machine: the MXC release and the SHA-256 of its program, and
+	 * the tools its launches run their programs from, by key (see `mxcTools`), for `--prepare` to record.
+	 */
+	staged?: { mxc: { version: string; sha256: string }; tools: string[] };
 	close(): Promise<void>;
 };
 
@@ -1553,10 +1558,16 @@ export const WINDOWS_UNSUPPORTED_LEAD =
  */
 export function machineSupport(
 	host: SupportHost,
+	options: { pool?: boolean } = {},
 ):
 	| { supported: true; report: Exclude<SandboxReport, { engine: "none" }> }
 	| Extract<NvxSupport, { supported: false }>
 {
+	// A Linux pool machine runs each launch in an MXC sandbox, which needs no hypervisor; whether this
+	// machine's MXC can hold launches apart is asked of it as its sandbox opens.
+	if (options.pool && host.platform === "linux") {
+		return { supported: true, report: { engine: "mxc" } };
+	}
 	if (host.platform === "win32") {
 		return host.arch === "x64" || host.arch === "arm64"
 			? { supported: true, report: { engine: "windows" } }
@@ -1573,8 +1584,11 @@ export function machineSupport(
 }
 
 /** How this machine runs agents; throws `MachineUnsupported` when it can't. */
-export function requireSupport(host: SupportHost = systemSupportHost()) {
-	let support = machineSupport(host);
+export function requireSupport(
+	host: SupportHost = systemSupportHost(),
+	options: { pool?: boolean } = {},
+) {
+	let support = machineSupport(host, options);
 	if (!support.supported) throw new MachineUnsupported(support);
 	return support.report;
 }
