@@ -748,6 +748,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
+				if (machine.plannerTurn !== undefined) plannerTurns.set(machine.id, machine.plannerTurn);
 				read.set(
 					machine.id,
 					restore({
@@ -945,12 +946,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
 					break;
-				case "persist-placed":
+				case "persist-placed": {
 					// Best effort: where storage can't say saved, a restart takes it as not known.
-					await auth.storage.machines.plannerSaved(machineId, true).catch(error =>
-						console.error("chopin: could not record a pool runner's Planner placed -", error)
-					);
+					let turn = nextPlannerTurn(machineId);
+					await plannerWrite(
+						machineId,
+						() => auth.storage.machines.plannerTurn(machineId, turn, true),
+					)
+						.catch(error =>
+							console.error("chopin: could not record a pool runner's Planner placed -", error)
+						);
 					break;
+				}
 				case "adopt-reported":
 					await adoptPlanner(machineId, effect.lease);
 					break;
@@ -5456,8 +5463,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (await runnerTurnHeld(documentId)) return "held";
 		let machineId = attachedRunner(documentId);
 		if (machineId === undefined) return undefined;
+		let turn = nextPlannerTurn(machineId);
 		try {
-			await auth.storage.machines.plannerSaved(machineId, undefined);
+			await plannerWrite(
+				machineId,
+				() => auth.storage.machines.plannerTurn(machineId, turn, undefined),
+			);
 		} catch (error) {
 			console.error("chopin: could not record a pool runner's Planner turn starting -", error);
 			return "unrecorded";
@@ -5466,15 +5477,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A document's attached Planner's client said whether its last turn is saved (`flushed`): on its
-	 * runner, storage keeps it, read back after a restart. One not stored stays not known.
+	 * runner, storage keeps it, read back after a restart, but only while that turn, the last begun
+	 * as the word came, is still the last: a word of an older turn, however late its write lands,
+	 * changes nothing. One not stored stays not known.
 	 */
 	async function runnerFlushed(documentId: string, flushed: boolean) {
-		await readPoolRunners();
-		let machineId = attachedRunner(documentId);
-		if (machineId === undefined) return;
-		await auth.storage.machines.plannerSaved(machineId, flushed).catch(error =>
-			console.error("chopin: could not record whether a pool runner's Planner saved -", error)
-		);
+		// Which turn it says this of is taken now, before anything is awaited.
+		let machineId = runnerStates ? attachedRunner(documentId) : undefined;
+		let turn = machineId === undefined ? undefined : plannerTurns.get(machineId);
+		if (machineId === undefined || turn === undefined) return;
+		let recorded = await plannerWrite(
+			machineId,
+			() => auth.storage.machines.plannerSaved(machineId, turn, flushed),
+		).catch(error => {
+			console.error("chopin: could not record whether a pool runner's Planner saved -", error);
+			return true;
+		});
+		if (!recorded) {
+			console.info(
+				`chopin: pool machine ${machineId}'s word of an older Planner turn was not kept`,
+			);
+		}
+	}
+	/** The number each pool runner gave the last turn begun (or Planner placed) there. */
+	let plannerTurns = new Map<string, number>();
+	function nextPlannerTurn(machineId: string) {
+		let turn = (plannerTurns.get(machineId) ?? 0) + 1;
+		plannerTurns.set(machineId, turn);
+		return turn;
+	}
+	/** Each pool runner's Planner state writes, one after another, in the order they were asked. */
+	let plannerWrites = new Map<string, Promise<unknown>>();
+	function plannerWrite<T>(machineId: string, write: () => Promise<T>): Promise<T> {
+		let done = (plannerWrites.get(machineId) ?? Promise.resolve()).then(write, write);
+		plannerWrites.set(machineId, done.catch(() => {}));
+		return done;
 	}
 	/**
 	 * Whether a runner still has what its document needs of a pool machine, as its connector last

@@ -8,7 +8,9 @@ ALTER TABLE machines ADD COLUMN leased_to text;
 ALTER TABLE machines ADD COLUMN leased_at timestamptz;
 ALTER TABLE machines ADD COLUMN spent_at timestamptz;
 -- Whether the runner's Planner's last turn is saved (true) or ended not saved (false); none while it
--- isn't known, as from when a turn starts until its client says.
+-- isn't known, as from when a turn starts until its client says. `planner_turn` numbers its turns:
+-- what its client says of a turn is written only while that turn is still the last one begun.
 ALTER TABLE machines ADD COLUMN planner_saved boolean;
+ALTER TABLE machines ADD COLUMN planner_turn integer;
 CREATE UNIQUE INDEX machines_live_runner ON machines (runner_key)
 	WHERE runner_key IS NOT NULL AND spent_at IS NULL AND revoked_at IS NULL;

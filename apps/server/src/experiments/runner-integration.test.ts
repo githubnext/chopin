@@ -610,6 +610,65 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		}
 	});
 
+	it("F1. a turn's word that it saved, written after the next turn began, changes nothing: a crash then drops that turn's files only after its bound, saying it couldn't confirm them", async () => {
+		let env = await poolServer();
+		try {
+			// Storage takes a word of whether a turn saved later than it was given, as a slow write on
+			// another connection lands.
+			let late: Array<() => Promise<boolean>> = [];
+			let saved = env.storage.machines.plannerSaved.bind(env.storage.machines);
+			env.storage.machines.plannerSaved = async (id, turn, value) => {
+				late.push(() => saved(id, turn, value));
+				return true;
+			};
+			let { m1, link, session } = await unsavedTurn(env);
+			let first = session.doPromptTurn({ prompt: "one", skills: [], tools: [], emit: () => {} });
+			let { turn: one } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: one, status: "finished" });
+			await first;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: one,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			let second = session.doPromptTurn({ prompt: "two", skills: [], tools: [], emit: () => {} });
+			let { turn: two } = await link.next("turn");
+			// The first turn's word lands now, after the second began: it is of an older turn.
+			for (let write of late.splice(0)) expect(await write()).toBe(false);
+			link.send({ type: "turn-end", session: "s1", turn: two, status: "finished" });
+			await second;
+			await Bun.sleep(20);
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
+			// A crash before the second turn's client says whether it saved.
+			await env.restart("crash");
+			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
+				login: "member",
+				body: { os: "windows" },
+			});
+			await m1.reconnect();
+			await m1.poll([env.channel.id]);
+			let again = await m1.backend(AGENT_FEATURES.portableIdle);
+			await again.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				saved: false,
+			});
+			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("F1. a Planner whose turn its client said was saved is released after a crash at the usual 10 minutes idle, not held for hours", async () => {
 		let env = await poolServer();
 		try {
