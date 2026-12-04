@@ -1738,6 +1738,7 @@ if (url) {
 				"067_pool_choices",
 				"069_pool_draining",
 				"072_allowed_teams",
+				"073_github_refusals",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

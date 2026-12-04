@@ -35,6 +35,7 @@ import { PostgresRepositoryLoginStore } from "./repository-logins";
 import { PostgresAiCredentialStore, PostgresAiPlaceholderStore } from "./ai-credentials";
 import { PostgresAiUsageStore } from "./ai-usage";
 import { PostgresAllowedTeamStore } from "./allowed-teams";
+import { PostgresGitHubRefusalStore } from "./github-refusals";
 import { PostgresCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { PostgresChatThreadStore } from "./chat-threads";
@@ -678,6 +679,10 @@ export class PostgresStorage implements StorageAdapter {
 			(action, execute) => this.#run(action, execute),
 			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
+		this.githubRefusals = new PostgresGitHubRefusalStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+		);
 		this.aiUsage = new PostgresAiUsageStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -881,6 +886,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly aiPlaceholders: PostgresAiPlaceholderStore;
 	readonly copilotAnswers: PostgresCopilotAnswerStore;
 	readonly allowedTeams: PostgresAllowedTeamStore;
+	readonly githubRefusals: PostgresGitHubRefusalStore;
 	readonly aiUsage: PostgresAiUsageStore;
 	readonly mcpSessions: PostgresMcpSessionStore;
 	readonly mcpInvocations: PostgresMcpInvocationStore;

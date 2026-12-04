@@ -77,6 +77,13 @@ type MemorySession = {
  */
 export type DelegatedSource = (rejected?: string) => Promise<{ token: string; expiresAt: Date }>;
 
+/**
+ * Whose login ended, and why when it wasn't their doing or its time: GitHub refused their
+ * authorization (`refused`, a refreshed token answered with 401 or a refresh token GitHub ended),
+ * or Chopin no longer admits them (`not-admitted`).
+ */
+export type SessionEnd = { userId: string; because?: "refused" | "not-admitted" };
+
 type SessionOptions = {
 	persistence?: {
 		key: Uint8Array;
@@ -88,7 +95,7 @@ type SessionOptions = {
 	refresh?: (refreshToken: string) => Promise<GitHubTokenGrant>;
 	authorize?: (user: UserRecord, accessToken: string) => Promise<boolean>;
 	beforeRefresh?: (sessionId: string, revision: number) => Promise<void>;
-	onRevoked?: (sessionId: string) => Promise<void>;
+	onRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
 	invalidate?: (accessToken: string) => void;
 	persist?: (sessionId: string, grant: GitHubTokenGrant, revision: number) => Promise<void>;
 	cookieSuffix?: string;
@@ -270,6 +277,8 @@ export class Sessions {
 		let expiresAt = new Date(createdAt.getTime() + SESSION_TTL_MS);
 		let user = await this.#storage.users.get(userId);
 		if (!user) throw new Error("cannot create a session for a missing user");
+		// Signing in is GitHub authorizing them anew.
+		await this.#storage.githubRefusals.clear(userId);
 		let session = { id, userId, expiresAt, createdAt };
 		let current = this.#fromGrant(session, user, hash(secret), grant, 1, createdAt);
 		let credentials = this.#key ? await this.#encrypt(current) : undefined;
@@ -546,7 +555,7 @@ export class Sessions {
 			};
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
-			let rejected = await this.#reject(refreshed.session.id, refreshed.revision);
+			let rejected = await this.#reject(refreshed.session.id, refreshed.revision, "refused");
 			if (rejected === "changed") {
 				throw new GitHubError("GitHub credentials changed; retry the request", 503);
 			}
@@ -573,7 +582,7 @@ export class Sessions {
 					if (!(retryError instanceof GitHubError) || retryError.status !== 401) {
 						throw retryError;
 					}
-					let rejected = await this.#reject(fresh.session.id, fresh.revision);
+					let rejected = await this.#reject(fresh.session.id, fresh.revision, "refused");
 					if (rejected === "changed") {
 						let active = this.#sessions.get(fresh.session.id);
 						return active ? this.#resolve(active) : undefined;
@@ -584,7 +593,7 @@ export class Sessions {
 			let active = this.#sessions.get(fresh.session.id);
 			if (active !== fresh) return active ? this.#resolve(active) : undefined;
 			if (!allowed) {
-				await this.#revokeExact(fresh);
+				await this.#revokeExact(fresh, "not-admitted");
 				return undefined;
 			}
 		}
@@ -716,7 +725,7 @@ export class Sessions {
 			return replacement;
 		} catch (err) {
 			if (err instanceof GitHubTokenError && err.terminal) {
-				await this.#revokeExact(current);
+				await this.#revokeExact(current, err.status === 401 ? "refused" : undefined);
 				return this.#sessions.get(id);
 			}
 			if (
@@ -820,33 +829,52 @@ export class Sessions {
 			: undefined;
 	}
 
-	async #reject(id: string, revision: number): Promise<Rejection> {
+	async #reject(
+		id: string,
+		revision: number,
+		because?: SessionEnd["because"],
+	): Promise<Rejection> {
 		let refreshing = this.#refreshes.get(id);
 		if (refreshing) await refreshing.catch(() => {});
 		let current = this.#sessions.get(id);
 		if (!current) return "missing";
 		if (current.revision !== revision) return "changed";
-		return this.#revokeExact(current);
+		return this.#revokeExact(current, because);
 	}
 
-	async #revokeExact(current: MemorySession): Promise<Rejection> {
+	async #revokeExact(
+		current: MemorySession,
+		because?: SessionEnd["because"],
+	): Promise<Rejection> {
 		let id = current.session.id;
 		let active = this.#sessions.get(id);
 		if (active !== current) return active ? "changed" : "missing";
 		this.#sessions.delete(id);
 		this.#options.invalidate?.(current.accessToken);
-		await this.#deleteRegistry(id);
+		let userId = current.session.userId;
+		// A browser sign-in's refusal is GitHub refusing the person's authorization of the App, which
+		// nothing of theirs is vouched for through until they sign in again. A delegated login's
+		// token is a machine's, refused for that machine alone.
+		let unrecorded: unknown;
+		if (because === "refused" && !current.source) {
+			await this.#storage.githubRefusals.refuse(userId, this.#clock()).catch(err => {
+				unrecorded = err ?? new Error("GitHub's refusal couldn't be recorded");
+			});
+		}
+		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) });
+		// The login is gone either way; what asked about it fails rather than going on unrecorded.
+		if (unrecorded) throw unrecorded;
 		return "revoked";
 	}
 
-	#deleteRegistry(id: string): Promise<boolean> {
+	#deleteRegistry(id: string, ended?: SessionEnd): Promise<boolean> {
 		let existing = this.#revocations.get(id);
 		if (existing) return existing;
 		this.#pendingDeletes.add(id);
 		let operation = (async () => {
 			let callbackError: unknown;
 			try {
-				await this.#options.onRevoked?.(id);
+				await this.#options.onRevoked?.(id, ended);
 			} catch (err) {
 				callbackError = err;
 			}

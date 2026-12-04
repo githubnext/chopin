@@ -44,6 +44,24 @@ test("a run taken from a machine has the tokens issued to it there revoked, and 
 	expect(revoked).toEqual(["ghs_old"]);
 });
 
+test("a person Chopin no longer vouches for has every token minted on their word revoked, and no one else's", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_1", run: "A", user: "bob" });
+	tokens.add({
+		token: "ghs_guest",
+		expiresAt: hour(),
+		machineId: "M_1",
+		planner: "D_1",
+		requester: "bob",
+		user: "bob",
+	});
+	tokens.add({ token: "ghs_alice", expiresAt: hour(), machineId: "M_1", run: "B", user: "alice" });
+	tokens.add({ token: "ghs_owner", expiresAt: hour(), machineId: "M_1", planner: "D_2" });
+	tokens.userEnded("bob");
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_guest", "ghs_run"]);
+});
+
 test("a revoked machine's tokens are all revoked, its Planner's too", async () => {
 	let { tokens, revoked } = registry();
 	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_1", run: "A" });

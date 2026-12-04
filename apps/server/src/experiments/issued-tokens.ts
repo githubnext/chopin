@@ -17,6 +17,12 @@ export type IssuedToken = {
 	planner?: string;
 	/** The requester of that Planner, when it is a teammate's: none for the machine's owner's own. */
 	requester?: string;
+	/**
+	 * Whom Chopin vouched for when it minted it, whose admission it rests on: a run's starter, or a
+	 * teammate's Planner's requester. None for the machine's owner's own Planner, which rests on the
+	 * machine.
+	 */
+	user?: string;
 };
 
 export type IssuedTokens = ReturnType<typeof issuedTokens>;
@@ -67,6 +73,7 @@ export function issuedTokens(options: {
 	let machineRevoked = (machineId: string) => revokeAll(item => item.machineId === machineId);
 	let plannerEnded = (machineId: string, documentId: string) =>
 		revokeAll(item => item.machineId === machineId && item.planner === documentId);
+	let userEnded = (userId: string) => revokeAll(item => item.user === userId);
 	return {
 		/**
 		 * Keeps a token just minted, at once, so an end that comes after it finds it. A Planner's token
@@ -96,6 +103,11 @@ export function issuedTokens(options: {
 		machineRevoked,
 		/** Revokes every token issued to a document's Planner on a machine it has left. */
 		plannerEnded,
+		/**
+		 * Revokes every token minted on the word of a person Chopin no longer vouches for: GitHub
+		 * refused their authorization, or they are no longer admitted.
+		 */
+		userEnded,
 		/**
 		 * Asks whether each run tokens were issued for, of `document` when it is named, is still live,
 		 * and revokes the tokens of each that is not. Without `document`, also asks whether each
