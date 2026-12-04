@@ -200,6 +200,24 @@ export function isFixedReason(text: string): boolean {
 }
 
 /**
+ * What a run tells Chopin when chopin stopped its agent after `ms`, past its time limit, which
+ * Chopin keeps and the web reads back for how long it ran (`AGENT_TIMED_OUT`).
+ */
+export function agentTimedOut(ms: number): string {
+	let minutes = Math.round(ms / 60_000);
+	let hours = minutes / 60;
+	let span = minutes < 1
+		? "less than a minute"
+		: Number.isInteger(hours)
+		? `${hours} ${hours === 1 ? "hour" : "hours"}`
+		: `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+	return `Its agent ran for ${span}, so chopin stopped it.`;
+}
+
+/** `agentTimedOut`'s sentence, how long its agent ran as its first group. */
+export const AGENT_TIMED_OUT = /^Its agent ran for (.{1,40}), so chopin stopped it\.$/;
+
+/**
  * What a run tells Chopin it ended with when its machine's pool had no room for its agent in time,
  * which Chopin keeps: a build goes back to its place in the line (the server's `NO_ROOM`).
  */
