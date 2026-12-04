@@ -6712,7 +6712,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								sha256,
 								mimeType,
 								bytes,
-								uploadedBy: connection.owner,
+								// Whoever asked for the run: a pool machine is nobody's.
+								uploadedBy: current.requester,
 								now: new Date(),
 							});
 						} catch (err) {
