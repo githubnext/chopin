@@ -38,11 +38,14 @@ export type Unsubscribe = () => void;
 /** A request the server refused; `code` marks a refusal to present in full. */
 export class WireRefusal extends Error {
 	readonly code: Session.Failure["code"];
+	/** Why a message to the Planner was refused, beside `planner-not-attached`. */
+	readonly reason: Session.Failure["reason"];
 
-	constructor(message: string, code?: Session.Failure["code"]) {
+	constructor(message: string, code?: Session.Failure["code"], reason?: Session.Failure["reason"]) {
 		super(message);
 		this.name = "WireRefusal";
 		this.code = code;
+		this.reason = reason;
 	}
 }
 
@@ -609,7 +612,7 @@ export class Wire {
 		this.#pending.delete(frame.rid);
 		if (frame.kind === "session:error") {
 			let failure = frame as Partial<Session.Failure>;
-			waiting.reject(new WireRefusal(String(failure.message), failure.code));
+			waiting.reject(new WireRefusal(String(failure.message), failure.code, failure.reason));
 		} else {
 			waiting.resolve(frame as never);
 		}

@@ -33,6 +33,7 @@ import "./build-plan-button.css";
 import "./build-blocker-popover.css";
 
 import type { Implementation, ImplementationSnapshot } from "@chopin/protocol/implementation";
+import type { RefusalCode } from "@chopin/protocol/reasons";
 import type { BuildLook, FirstBuild } from "./build-model";
 import type { Wire } from "./wire";
 import type { BuildBlocker } from "./build-blockers";
@@ -187,7 +188,11 @@ export function useBuildPlan(
 				if (answer.state === "ended") void drafted();
 			}, error => {
 				let copy = error instanceof Error
-					? draftRefusalCopy(error.message, (error as { code?: string }).code)
+					? draftRefusalCopy(
+						error.message,
+						(error as { code?: string }).code,
+						(error as { reason?: RefusalCode }).reason,
+					)
 					: undefined;
 				dispatch({ type: "draft-refused", message: copy });
 			});

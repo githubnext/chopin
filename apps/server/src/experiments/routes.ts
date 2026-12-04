@@ -2334,8 +2334,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}),
 			];
 		} else {
-			let label = (await auth.storage.machines.get(machineId))?.label ?? "The machine";
-			let reason = NOTICES["moved-off"](label);
+			let reason = NOTICES["moved-off"]();
 			// What the machine was told, and its link there: best effort, as any stopped Planner's.
 			await stopPlanners(machineId, () => reason, id => id !== item.documentId);
 			appTokens?.plannerEnded(machineId, item.documentId);

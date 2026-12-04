@@ -168,7 +168,20 @@ describe("endedCard", () => {
 			"Your local agent disconnected.",
 		)).toEqual({
 			title: "Build failed",
-			detail: "Your local agent disconnected. Build plan builds it again.",
+			detail: "Its session disconnected. Build plan builds it again.",
+		});
+		// A connector Chopin forgot the connection of asks nobody to connect again.
+		expect(returned(
+			{
+				...build("failed"),
+				error: chopinWords(
+					"Chopin no longer recognizes this connection (it may have restarted). Run `chopin connect` again.",
+				),
+			},
+			"Chopin no longer recognizes this connection (it may have restarted). Run `chopin connect` again.",
+		)).toEqual({
+			title: "Build failed",
+			detail: "Its machine lost its link to Chopin. Build plan builds it again.",
 		});
 		expect(returned(
 			{ ...build("failed"), error: chopinWords("Stopped from the connector terminal.") },
@@ -459,19 +472,16 @@ describe("first build", () => {
 		).toBe("build-box is offline");
 		expect(draftRefusalCopy("anything", "planner-not-attached"))
 			.toBe("This session isn't running yet. Build again once it's running.");
-		// Chopin says so when the machine was connected but its connection dropped.
-		expect(
-			draftRefusalCopy(
-				"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-				"planner-not-attached",
-			),
-		).toBe("This session's machine is offline. Build again once it's back.");
-		expect(
-			draftRefusalCopy(
-				"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-				"planner-not-attached",
-			),
-		).toBe("Still connecting to @mona's machine. Try again in a moment.");
+		// Read by why the session refused it, never by its words.
+		expect(draftRefusalCopy("anything", "planner-not-attached", "offline")).toBe(
+			"This session's machine is offline. Build again once it's back.",
+		);
+		expect(draftRefusalCopy("anything", "planner-not-attached", "reconnecting")).toBe(
+			"This session is reconnecting to its machine. Try again in a moment.",
+		);
+		expect(draftRefusalCopy("anything", "planner-not-attached", "no-machine")).toBe(
+			"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+		);
 	});
 
 	it("returns to the button when drafting or starting fails", () => {

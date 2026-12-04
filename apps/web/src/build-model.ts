@@ -4,7 +4,10 @@ import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { clockTime } from "@chopin/protocol/provider-wait";
 import { PLANNER_NAME } from "@chopin/editor/people";
 
+import { runEnded } from "./run-ended";
 import { SESSION_NOT_RUNNING } from "./session-status";
+
+import type { RefusalCode } from "@chopin/protocol/reasons";
 import type {
 	BuildRequest,
 	ImplementationSnapshot,
@@ -169,21 +172,18 @@ export function endedReason(build: { error?: string } | undefined): string | und
 	if (error === "Stopped from the connector terminal.") {
 		return "Build stopped on its machine.";
 	}
-	if (error === "Your local agent disconnected.") {
-		return "Build stopped: its session disconnected.";
-	}
-	if (error === "Your local agent stopped responding.") {
-		return "Build stopped: its session stopped responding.";
-	}
-	if (error === "Chopin restarted, so this build ended.") {
-		return "Build stopped: Chopin restarted.";
-	}
-	let ran = error && AGENT_TIMED_OUT.exec(error);
-	if (ran) return `Build stopped: its session ran for ${ran[1]}.`;
+	let ended = runEnded(error);
+	if (ended) return `Build stopped: ${ended}.`;
 	// Builds that ended before Chopin told these apart.
 	if (error?.startsWith("Workspace disconnected")) {
 		return "Build stopped: its session disconnected or stopped responding.";
 	}
+}
+
+/** Why a run ended as a sentence of a session's words, where `runEnded` has them. */
+function endedSentence(error: string): string | undefined {
+	let ended = runEnded(error);
+	return ended && `${ended.charAt(0).toUpperCase()}${ended.slice(1)}.`;
 }
 
 const AGAIN = "Build plan builds it again.";
@@ -239,7 +239,7 @@ export function endedCard(snapshot: Snapshot, now = Date.now()): { title: string
 			detail: waiting
 				? `${waiting} ${AGAIN}`
 				: build.error
-				? `${said(build.error)} ${AGAIN}`
+				? `${said(endedSentence(build.error) ?? build.error)} ${AGAIN}`
 				: AGAIN,
 		};
 	}
@@ -490,25 +490,41 @@ export function startedBy(snapshot: Snapshot | undefined, userId: string): strin
 /** Why work found no machine to take it: the server's pool has none that could. */
 export const NO_MACHINE =
 	"No machine can run this. Ask whoever runs this Chopin server to add runners";
-/** Why a build couldn't be drafted while its session's machine is away. */
-const MACHINE_OFFLINE_TO_BUILD = "This session's machine is offline. Build again once it's back";
+/**
+ * Why Build plan couldn't have its tasks drafted, by why its session refused the request
+ * (`REFUSALS` in `@chopin/protocol/reasons`), with what to do about the build.
+ */
+const SESSION_REFUSED_DRAFT: Record<RefusalCode, string> = {
+	"no-machine":
+		"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+	"no-client": "This session has no agent client yet. Connect one, then build again.",
+	offline: "This session's machine is offline. Build again once it's back.",
+	reconnecting: "This session is reconnecting to its machine. Try again in a moment.",
+	waiting: "This session is waiting for a machine. Build again once it's running.",
+	"still-starting": "This session is still starting. Try again in a moment.",
+	"cant-start": "This session can't start. Build again to try once more.",
+	"start-stalled":
+		"This session didn't start on 2 machines in a row. Build again to try once more.",
+	"pool-start-paused":
+		"Chopin paused new sessions after several in a row failed to start. Build again once this session is running.",
+	"runner-moving": "This session is moving to another machine. Try again in a moment.",
+	"turn-unrecorded": "Chopin couldn't save this request. Try again in a moment.",
+};
 
 /**
  * Plain copy for a refusal the server explains, or `undefined` for one it does
- * not, which reads as Chopin failing to draft.
+ * not, which reads as Chopin failing to draft. A refusal for want of its session is read by its
+ * `reason`, never by its words.
  */
-export function draftRefusalCopy(message: string, code?: string): string | undefined {
-	if (/ is offline, so this message wasn't sent/.test(message)) {
-		return `${MACHINE_OFFLINE_TO_BUILD}.`;
-	}
-	if (message.startsWith("Still connecting to ")) {
-		return message.replace(
-			/, so this message wasn't sent\. Send it again in a moment\.$/,
-			". Try again in a moment.",
-		);
-	}
+export function draftRefusalCopy(
+	message: string,
+	code?: string,
+	reason?: RefusalCode,
+): string | undefined {
 	if (code === "planner-not-attached") {
-		return `${SESSION_NOT_RUNNING}. Build again once it's running.`;
+		return reason
+			? SESSION_REFUSED_DRAFT[reason]
+			: `${SESSION_NOT_RUNNING}. Build again once it's running.`;
 	}
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";

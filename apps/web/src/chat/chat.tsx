@@ -545,11 +545,12 @@ export function Chat(
 	let [awaiting, setAwaiting] = useState(false);
 	let awaitingFiles = useRef(false);
 	let sending = submitting || held || awaiting;
-	let [sendError, setSendError] = useState<SendFailure & { code?: string }>();
+	let [sendError, setSendError] = useState<SendFailure & { code?: string; reason?: string }>();
 	// chopin's ephemeral row: a message to it it could not take, said to this person alone.
 	let [note, setNote] = useState<{ text: string; code: string; ts: number }>();
-	let noteRefusal = (failure: SendFailure & { code?: string }) => {
-		if (failure.code === "planner-not-attached" && plannerPlace === "none") session?.onRefused();
+	let noteRefusal = (failure: SendFailure & { code?: string; reason?: string }) => {
+		// No machine will start the session, whatever the room has said of it yet.
+		if (failure.reason === "no-machine") session?.onRefused();
 		if (!refusedByChopin(failure.code)) return;
 		setNote({ text: failure.text, code: failure.code, ts: Math.floor(Date.now() / 1000) });
 	};
@@ -1228,6 +1229,7 @@ export function Chat(
 				let failure = {
 					...sendFailure(error),
 					...(error instanceof WireRefusal && error.code ? { code: error.code } : {}),
+					...(error instanceof WireRefusal && error.reason ? { reason: error.reason } : {}),
 				};
 				setSendError(failure);
 				noteRefusal(failure);
@@ -1294,11 +1296,19 @@ export function Chat(
 					setHistoryKey(current => current + 1);
 					pendingCaret.current = restored.text.length;
 					if (next.attachments?.length) filesRef.current.restore(next.attachments);
-					let failure = { ...sendFailure(error), ...(error.code ? { code: error.code } : {}) };
+					let failure = {
+						...sendFailure(error),
+						...(error.code ? { code: error.code } : {}),
+						...(error.reason ? { reason: error.reason } : {}),
+					};
 					setSendError(failure);
 					noteRefusal(failure);
 				} else {
-					dispatchOutbox({ kind: "refuse", id, reason: refusalText(error.code, error.message) });
+					dispatchOutbox({
+						kind: "refuse",
+						id,
+						reason: refusalText(error.code, error.message, error.reason),
+					});
 				}
 			},
 		).finally(() => {
@@ -1356,7 +1366,7 @@ export function Chat(
 							emoji,
 							on,
 							seq,
-							text: refusalText(error.code, error.message),
+							text: refusalText(error.code, error.message, error.reason),
 						});
 					}
 				},

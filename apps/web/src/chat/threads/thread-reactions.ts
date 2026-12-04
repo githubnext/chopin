@@ -85,7 +85,7 @@ export function useThreadReactions(
 							emoji,
 							on,
 							seq,
-							text: refusalText(error.code, error.message),
+							text: refusalText(error.code, error.message, error.reason),
 						});
 					}
 				},

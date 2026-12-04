@@ -22,7 +22,6 @@ const VALUES: Record<string, unknown[]> = {
 	"start-stalled": ["Its program wasn't found (exit 127). The machine's log has the details"],
 	"start-moved": ["Its program wasn't found (exit 127). The machine's log has the details"],
 	"start-failed": ["Its program wasn't found (exit 127). The machine's log has the details"],
-	"moved-off": ["pool-linux-3"],
 	"stopped-in-chopin": ["mona"],
 	"owner-cannot-push": ["octo-org/score"],
 	"agent-timed-out": ["2 hours"],
@@ -60,6 +59,19 @@ describe("the reasons people are given", () => {
 			expect(message).toBe(`${why}, so this message wasn't sent. ${todo}`);
 			// In plain words, naming none of Chopin's own terms: only a session, its machine, the work.
 			expect({ code, internal: /planner|attach|\bheld\b|\bdecisions?\b|@chopin/i.test(message) })
+				.toEqual({ code, internal: false });
+		}
+	});
+
+	test("every notice says what happened, then what it means or what comes next, in a session's words", () => {
+		for (let [code, row] of Object.entries(NOTICES)) {
+			let text = (row as (...values: unknown[]) => string)(...VALUES[code] ?? []);
+			let sentences = text.split(/(?<=[.!?])\s+/).filter(Boolean);
+			expect({ code, sentences: sentences.length >= 2 || /, so /.test(text) }).toEqual({
+				code,
+				sentences: true,
+			});
+			expect({ code, internal: /planner|\bpool\b|\bspare\b|\brunner\b|\bturn\b/i.test(text) })
 				.toEqual({ code, internal: false });
 		}
 	});

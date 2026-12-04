@@ -29,7 +29,10 @@ const WORDS: Record<string, { state: SessionState; unheld: boolean }> = {
 	nosize: { state: { kind: "no-machine-of-size", os: "linux" }, unheld: false },
 	failed: { state: { kind: "failed-after-retries" }, unheld: false },
 	failedwhy: {
-		state: { kind: "failed-after-retries", why: "the session exited with code 1" },
+		state: {
+			kind: "failed-after-retries",
+			reason: "It didn't start on 2 machines in a row: the session exited with code 1",
+		},
 		unheld: false,
 	},
 	breaker: { state: { kind: "breaker-open" }, unheld: false },
@@ -148,6 +151,18 @@ test("a Retry's answer and the room's word after it draw the same in either orde
 	}
 });
 
+test("a message refused for want of a machine says so, whether the refusal or the room's word comes first", () => {
+	let drawn = "No machine for this session yet";
+	let refusedFirst = run({ kind: "document" }, { kind: "refused" }, room("idle"));
+	let wordFirst = run({ kind: "document" }, room("idle"), { kind: "refused" });
+	expect(sessionStripView(refusedFirst).status?.text).toBe(drawn);
+	expect(sessionStripView(wordFirst).status?.text).toBe(drawn);
+	// A machine taking the session clears it.
+	expect(sessionStripView(sessionStripStep(refusedFirst, room("starting"))).status?.text).toBe(
+		"Starting on a machine",
+	);
+});
+
 test("an earlier Retry's answer neither frees the Retry under way nor speaks for another document", () => {
 	let again = run(
 		room("failed"),
@@ -190,15 +205,21 @@ test("a session stopped for not starting says so, with Retry, even while the poo
 			pool: true,
 			failure: {
 				attempts: 2,
-				reason: "It didn't start on 2 pool machines in a row: the session exited with code 1",
+				reason: "It didn't start on 2 machines in a row: the session exited with code 1",
 				at: "2026-12-04T19:00:00.000Z",
 				code: "start-stalled",
 			},
 		},
 		runner: { os: "linux", phase: "waiting", reason: "pool-start-paused" },
 	});
-	expect(state).toEqual({ kind: "failed-after-retries", why: "the session exited with code 1" });
-	expect(sessionStatus(state)?.action).toBe("retry");
+	expect(state).toEqual({
+		kind: "failed-after-retries",
+		reason: "It didn't start on 2 machines in a row: the session exited with code 1",
+	});
+	expect(sessionStatus(state)).toMatchObject({
+		next: "It didn't start on 2 machines in a row: the session exited with code 1.",
+		action: "retry",
+	});
 });
 
 function room(word: keyof typeof WORDS): SessionStripEvent {
