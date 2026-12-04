@@ -35,7 +35,7 @@ import { HARNESS, HOST, ROOT } from "./servers";
 import type { BrowserContext, Locator, Page } from "@playwright/test";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8793);
+const PORT = e2ePort("planner-attachment");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_planner_attachment");
 const GRACE_MS = 8_000;

@@ -27,7 +27,7 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Page } from "@playwright/test";
 import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8804);
+const PORT = e2ePort("chat-agent-commands");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_agent_commands");
 const HANDLE = "mona";

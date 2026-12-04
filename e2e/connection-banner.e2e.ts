@@ -38,7 +38,7 @@ import type { Browser, Page, WebSocketRoute } from "@playwright/test";
 import type { Chat } from "../packages/protocol/index";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8799);
+const PORT = e2ePort("connection-banner");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_connection_banner");
 const HANDLE = "mona";

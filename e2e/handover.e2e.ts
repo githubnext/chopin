@@ -50,8 +50,8 @@ import type { AgentHandlers, TurnContext } from "../packages/agent-link/src/clie
 import type { Slot } from "./holding-proxy";
 import type { SocketEvent } from "./reconnect-gaps";
 
-const PROXY_PORT = e2ePort(8801);
-const SLOT_PORTS: Record<Slot, number> = { a: e2ePort(8802), b: e2ePort(8803) };
+const PROXY_PORT = e2ePort("handover-proxy");
+const SLOT_PORTS: Record<Slot, number> = { a: e2ePort("handover-a"), b: e2ePort("handover-b") };
 const ORIGIN = `http://${HOST}:${PROXY_PORT}`;
 const DATABASE = e2eDatabaseName("chopin_handover");
 const HANDLE = "mona";

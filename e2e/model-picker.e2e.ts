@@ -24,7 +24,7 @@ import type { Browser, Locator, Page, WebSocketRoute } from "@playwright/test";
 import type { TurnContext } from "../packages/agent-link/src/client";
 import type { CapabilityCatalog } from "../packages/agent-link/src/protocol";
 
-const PORT = e2ePort(8799);
+const PORT = e2ePort("model-picker");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_model_picker");
 const HANDLE = "mona";

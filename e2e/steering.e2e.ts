@@ -21,7 +21,7 @@ import { HOST, ROOT } from "./servers";
 import type { Browser, Locator, Page } from "@playwright/test";
 import type { AgentClient, AgentHandlers } from "../packages/agent-link/src/client";
 
-const PORT = e2ePort(8798);
+const PORT = e2ePort("steering");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_steering");
 const HANDLE = "mona";

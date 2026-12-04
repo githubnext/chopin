@@ -21,7 +21,7 @@ import { HOST, ROOT } from "./servers";
 import type { ChildProcess } from "node:child_process";
 import type { Page } from "@playwright/test";
 
-const PORT = e2ePort(8807);
+const PORT = e2ePort("planner-spare");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_planner_spare");
 const BACKEND = join(ROOT, "e2e/spare-planner-backend.ts");

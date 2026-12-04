@@ -9,7 +9,7 @@ import { e2ePort } from "../ports";
  * port instead. Clear of #157's 8790/8791 and of the 8898-8971 band the unit
  * suites use.
  */
-export const FAKE_MCP_PORT = e2ePort(8797);
+export const FAKE_MCP_PORT = e2ePort("fake-mcp");
 
 export const READER_REPLY = "Reader answer: said again without any tool.";
 
