@@ -5056,6 +5056,8 @@ try {
 		void fillDecisionHistory().catch(err =>
 			console.error("chopin: could not fill settled decisions for search -", err)
 		);
+		// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
+		void hostedAuth.teams?.sync();
 		// Turns an earlier process handed over are held open first, so nothing waiting in their
 		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,
 		// through a restart or a hand-over.

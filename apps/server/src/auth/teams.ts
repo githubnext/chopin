@@ -65,6 +65,24 @@ export class AllowedTeams {
 	}
 
 	/**
+	 * Once the writer lease is held: forgets the teams of entries GITHUB_ALLOWED_TEAMS no longer
+	 * lists, even when it lists none, and binds or checks each it lists now rather than at its first
+	 * use, so a listed team is bound before anyone could take its slug. What can't be done now is
+	 * logged, and done again at the entry's next use.
+	 */
+	async sync(): Promise<void> {
+		try {
+			await this.#load();
+		} catch (err) {
+			this.#log.warn("chopin: couldn't read the teams GITHUB_ALLOWED_TEAMS is bound to -", err);
+			return;
+		}
+		await Promise.all(
+			[...this.#entries.values()].map(entry => this.ids(entry.team).catch(() => {})),
+		);
+	}
+
+	/**
 	 * The team `team` admits the members of now; none where it admits nobody. Throws a GitHubError
 	 * where that can't be told yet: the entry isn't bound and the App can't say what its slug names.
 	 */
@@ -82,11 +100,17 @@ export class AllowedTeams {
 		} catch (err) {
 			// A bound entry keeps its team until the App can be asked again; an unbound one is asked
 			// again at its next use.
-			if (entry.bound) entry.checkedAt = this.#clock();
-			else {
+			let key = `${entry.team.organization}/${entry.team.slug}`;
+			if (entry.bound) {
+				entry.checkedAt = this.#clock();
 				this.#log.warn(
-					`chopin: couldn't tell which team ${entry.team.organization}/${entry.team.slug} in `
-						+ "GITHUB_ALLOWED_TEAMS names -",
+					`chopin: couldn't check which team ${key} in GITHUB_ALLOWED_TEAMS names now; it admits `
+						+ `the members of ${named(entry.bound)}, which it was bound to, until it can -`,
+					err,
+				);
+			} else {
+				this.#log.warn(
+					`chopin: couldn't tell which team ${key} in GITHUB_ALLOWED_TEAMS names -`,
 					err,
 				);
 			}
@@ -97,24 +121,32 @@ export class AllowedTeams {
 		throw new GitHubError("GitHub team membership is temporarily unavailable", 503);
 	}
 
-	/** Reads the bindings kept, and forgets those of entries GITHUB_ALLOWED_TEAMS no longer lists. */
+	/**
+	 * Reads the bindings kept, and forgets those of entries GITHUB_ALLOWED_TEAMS no longer lists;
+	 * one that couldn't be forgotten is tried again at the next read.
+	 */
 	#load(): Promise<void> {
 		this.#loading ??= (async () => {
+			let unforgotten = false;
 			for (let kept of await this.#store.list()) {
 				let entry = this.#entries.get(kept.entry);
 				if (entry) {
 					entry.bound = { organizationId: kept.organizationId, teamId: kept.teamId };
 					continue;
 				}
-				await this.#store.forget(this.#lease(), kept.entry).then(
+				await Promise.resolve().then(() => this.#store.forget(this.#lease(), kept.entry)).then(
 					() =>
 						this.#log.info(
 							`chopin: forgot ${named(kept)}, bound to ${kept.entry}, `
 								+ "which GITHUB_ALLOWED_TEAMS no longer lists",
 						),
-					err => this.#log.warn(`chopin: couldn't forget the team bound to ${kept.entry} -`, err),
+					err => {
+						unforgotten = true;
+						this.#log.warn(`chopin: couldn't forget the team bound to ${kept.entry} -`, err);
+					},
 				);
 			}
+			if (unforgotten) this.#loading = undefined;
 		})().catch(err => {
 			this.#loading = undefined;
 			throw err;
@@ -130,13 +162,18 @@ export class AllowedTeams {
 		}
 		if (now === null) {
 			entry.moved = false;
-			this.#log.warn(
-				entry.bound
-					? `chopin: ${key} in GITHUB_ALLOWED_TEAMS names no team now; it admits the members of `
+			if (entry.bound) {
+				this.#log.warn(
+					`chopin: ${key} in GITHUB_ALLOWED_TEAMS names no team now; it admits the members of `
 						+ `${named(entry.bound)}, which it was bound to, while that team exists. If the team `
-						+ "was renamed, list its new slug."
-					: `chopin: ${key} in GITHUB_ALLOWED_TEAMS names no team; it admits nobody.`,
-			);
+						+ "was renamed, list its new slug.",
+				);
+			} else {
+				this.#log.error(
+					`chopin: ${key} in GITHUB_ALLOWED_TEAMS names no team, so it admits nobody, and a team `
+						+ "made with that slug later would be bound to it. Check the slug in the team's URL.",
+				);
+			}
 		} else {
 			if (!entry.bound) {
 				let kept = await this.#store.bind(this.#lease(), {
