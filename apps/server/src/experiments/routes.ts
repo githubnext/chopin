@@ -861,6 +861,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		"tick",
 		"turn-asked",
 		"turn-begin",
+		"saved",
 		"drain-requested",
 		"undrain-requested",
 		"retire-requested",
@@ -5628,8 +5629,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * What a client said of its files, on the document's runner, as `change` makes the runner's
-	 * Planner record of it (none: of nothing that runs there now). Its runner hears it once stored,
-	 * so a closing runner whose Planner waited only on this to stop stops now, not at its next tick.
+	 * Planner record of it (none: of nothing that runs there now). Its runner hears it once stored:
+	 * where the record now says the Planner is saved (its own last turn, and no job's files
+	 * pending), that it is saved, whatever its link can say (one whose Planner ran no turn of its own
+	 * since it was placed says nothing). So a closing runner whose Planner waited only on this stops
+	 * now, not at its next tick, and never with a note that it dropped files it hadn't saved.
 	 */
 	async function plannerSaid(
 		documentId: string,
@@ -5644,11 +5648,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (recorded === false) {
 			console.info(`chopin: pool machine ${machineId}'s word of an older turn was not kept`);
 		}
-		if (recorded) {
-			await connections.locked("pool", () => runnerEvent(machineId, { type: "tick" })).catch(
-				error => console.error("chopin: could not tell a pool runner its Planner saved -", error),
-			);
-		}
+		if (!recorded) return;
+		await connections.locked("pool", async () => {
+			let record = plannerTurns.get(machineId);
+			let saved = record?.saved === true && Object.keys(record.jobs).length === 0;
+			await runnerEvent(machineId, saved ? { type: "saved", flushed: true } : { type: "tick" });
+		}).catch(error =>
+			console.error("chopin: could not tell a pool runner its Planner saved -", error)
+		);
 	}
 	/**
 	 * What a link attaching from `machineId` for a document's Planner takes as what it ran there

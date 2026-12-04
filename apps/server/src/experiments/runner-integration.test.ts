@@ -1333,6 +1333,57 @@ describe("a background job's files on a runner", () => {
 		}
 	});
 
+	it("a job's clean word on a Planner that has run no turn of its own since it was placed makes it saved: a closing runner stops it at once, with no note", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link } = await unsavedTurn(env);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let job = await env.server.links.at(-1)!.startSession("job-1", {
+				channelId: env.channel.id,
+				isolated: true,
+			});
+			await started;
+			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			// The document's OS changes: the runner closes, and keeps its Planner while the job's files
+			// aren't known saved.
+			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
+				login: "member",
+				body: { os: "windows" },
+			});
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				saved: false,
+			});
+			link.send({
+				type: "flushed",
+				session: "job-1",
+				turn,
+				flushed: true,
+				snapshot: "job",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			let stored = await env.storage.machines.get(m1.id);
+			expect(stored).toMatchObject({ plannerSaved: true });
+			expect(stored?.plannerJobs).toBeUndefined();
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("a clean job after a saved Planner turn is read back saved after a crash: its runner is released at the usual 10 minutes idle", async () => {
 		let { env, m1, own, jobTurn } = await plannerWithJob(true);
 		try {
