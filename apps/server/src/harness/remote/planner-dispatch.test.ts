@@ -1427,6 +1427,52 @@ describe("a document's Planner, placed by the line", () => {
 		});
 	});
 
+	it("gives a quiet teammate's machine back its held Planner only while its owner can still push", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, server, auth, skew } = dispatch;
+		let box = await machine("rival", "U_rival", "build-box");
+		await visit();
+		await box.poll([]);
+		let link = await box.backend("resumable-sessions");
+		await link.next("attached");
+		let room = await hostInputRoom();
+		cleanups.push(room.close);
+		let started = link.next("start").then(start => {
+			link.send({ type: "started", session: start.session });
+		});
+		let session = await server.links.at(-1)!.startSession("planner-session", {
+			channelId: channel.id,
+			isolated: false,
+			humanInput: report => createHumanInput(room.room, report),
+		});
+		cleanups.push(() => session.doDestroy?.());
+		await started;
+		link.send({
+			type: "input-request",
+			request: "ship",
+			session: "planner-session",
+			input: { method: "confirm", title: "Ship?", message: "Now." },
+		});
+		await room.cards(1);
+		// The machine goes quiet with member's work kept for it there.
+		link.socket.close();
+		await link.closed;
+		await box.disconnect();
+		await Bun.sleep(100);
+		expect(server.attachments.status(channel.id)).toMatchObject({ state: "disconnected" });
+		// Meanwhile its owner can no longer push to the repository, as GitHub says when next asked.
+		let github = auth.github;
+		let asked = github.repositoryAccess;
+		github.repositoryAccess = async (token, owner, name) =>
+			token.startsWith("rival-machine") ? undefined : asked(token, owner, name);
+		skew.ms += 11 * 60_000;
+		await box.reconnect();
+		expect(await box.poll([])).not.toMatchObject({ planners: [{ id: channel.id }] });
+		// Its copy there ends, and the next machine takes the Planner from the line.
+		let laptop = await machine("member", "U_member", "laptop");
+		expect(await laptop.poll([], 1_000)).toMatchObject({ planners: [{ id: channel.id }] });
+	});
+
 	it("does not stop an actively replying Planner when its machine's connector disconnects", async () => {
 		let { link, laptop, session, channel, server } = await unwatched(true);
 		let turn = session.doPromptTurn({
@@ -2252,6 +2298,45 @@ describe("a teammate's machine, taking builds and investigations from the line",
 		expect(await started.json()).toMatchObject({ error: "no-workspace" });
 		expect(await older.call("wait_for_work")).toMatchObject({ waiting: true });
 		expect((await runtime.service.store.get(id))?.connectionId).toBeUndefined();
+	});
+
+	it("runs no one else's work on a Windows machine, whatever its connector says", async () => {
+		let { machine, send, channel, runtime, visit } = await dispatchServer({ app: teamApp().app });
+		let box = await machine("rival", "U_rival", "win-box", {
+			bare: true,
+			headers: { ...WINDOWS_SESSIONS, [CONNECTOR_GUESTS_HEADER]: "1" },
+		});
+		await visit();
+		expect(await box.poll([])).toEqual({ waiting: true });
+		let { id, started } = await investigate(send as never, channel.id, "member");
+		expect(started.status).toBe(409);
+		expect(await started.json()).toMatchObject({ error: "no-workspace" });
+		expect((await runtime.service.store.get(id))?.connectionId).toBeUndefined();
+	});
+
+	it("hands back what the line gave someone's machine that it hadn't started when it drains or disconnects", async () => {
+		for (let how of ["drains", "disconnects"] as const) {
+			let { machine, send, channel, runtime } = await dispatchServer();
+			let headers: Record<string, string> = {};
+			let laptop = await machine("member", "U_member", "laptop", { headers });
+			let { id, started } = await investigate(send as never, channel.id, "member");
+			expect(started.status).toBe(200);
+			expect(await runtime.service.store.get(id)).toMatchObject({
+				state: "queued",
+				connectionId: laptop.connectionId,
+			});
+			if (how === "drains") {
+				headers[CONNECTOR_DRAINING_HEADER] = "1";
+				expect(await laptop.call("wait_for_work")).toMatchObject({ waiting: true });
+			} else expect((await laptop.disconnect()).status).toBe(200);
+			// Back in the line, never interrupted, and the next machine takes it.
+			expect(await runtime.service.store.get(id), how).toMatchObject({
+				state: "queued",
+				connectionId: POOL_CHOICE,
+			});
+			let desk = await machine("member", "U_member", "desk");
+			expect(await desk.call("wait_for_work"), how).toMatchObject({ id, kind: "experiment" });
+		}
 	});
 
 	it("runs one of a person's Planners at a time on others' machines where the server caps them, and the next once that one leaves", async () => {

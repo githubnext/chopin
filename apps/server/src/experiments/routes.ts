@@ -83,6 +83,7 @@ import {
 	POOL_OWNER,
 	serves,
 	takesGuests,
+	windows,
 } from "./connections";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
@@ -707,13 +708,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (lacking(connection.about?.capabilities, needs).length) return false;
 		if (item.kind === "planner" && !runsPlanners(connection)) return false;
 		if (connection.owner === item.userId) return true;
-		if (
-			item.kind === "run" && !reach.get(reachKey(appReader(item.userId), item.repositoryId))?.ok
-		) {
+		if (item.kind === "run" && !reaches(reachKey(appReader(item.userId), item.repositoryId))) {
 			return false;
 		}
 		return takesGuests(connection)
-			&& (isPool(connection) || !!reach.get(reachKey(machineId, item.repositoryId))?.ok);
+			&& (isPool(connection) || reaches(reachKey(machineId, item.repositoryId)));
 	}
 	/**
 	 * Ask GitHub, with a machine's own token, whether its owner can push to the repositories of the
@@ -1104,6 +1103,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * whether the App reads a repository for a person.
 	 */
 	let reach = new Map<string, { ok: boolean; until: number; repository?: ReachRepository }>();
+	/**
+	 * Whether GitHub last said yes to a held check that still holds: an answer past its time is no
+	 * answer until it is asked again (`knowReach`, before each admission and each Planner poll).
+	 */
+	function reaches(key: string) {
+		let known = reach.get(key);
+		return !!known?.ok && known.until > auth.clock().getTime();
+	}
 	let reaching = new Map<string, Promise<ReachRepository | undefined>>();
 	/**
 	 * Whether a machine can run a document's Planner for `user` now: connected for its repository,
@@ -1121,8 +1128,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				isPool(value) ? needsOnPool(channel.needs) : channel.needs ?? [],
 			).length
 			&& (value.owner === user
-				|| !!value.about?.guests
-					&& (isPool(value) || !!reach.get(reachKey(machineId, channel.repositoryId))?.ok))
+				// A draining machine keeps a busy guest Planner, so its draining doesn't count here.
+				|| !!value.about?.guests && !windows(value)
+					&& (isPool(value) || reaches(reachKey(machineId, channel.repositoryId))))
 		);
 	}
 	/**
@@ -1152,7 +1160,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		}
 		let held = options.attachments?.()?.holding(channel.id);
-		if (held?.disconnected && held.machineId) {
+		if (held?.disconnected && held.machineId && !forfeited(held.machineId, held.userId, channel)) {
 			defaults.set(channel.id, held.machineId);
 			return held.machineId;
 		}
@@ -1162,9 +1170,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return next;
 	}
 	/** Whether a machine's connection dropped with a document's Planner work kept for it there. */
-	function keptOn(machineId: string, documentId: string) {
-		let held = options.attachments?.()?.holding(documentId);
-		return !!held?.disconnected && held.machineId === machineId;
+	function keptOn(machineId: string, channel: ChannelRecord) {
+		let held = options.attachments?.()?.holding(channel.id);
+		return !!held?.disconnected && held.machineId === machineId
+			&& !forfeited(machineId, held.userId, channel);
+	}
+	/**
+	 * Whether someone else's Planner work kept for a machine that went quiet may no longer stay
+	 * there, as the machine said when it connected again: its connector no longer runs guest
+	 * launches apart, or its owner can no longer push to the repository, as GitHub last said (P1).
+	 * Then it moves, its copy there ended first. Unknown while the machine stays away: it is kept.
+	 */
+	function forfeited(machineId: string, userId: string, channel: ChannelRecord) {
+		let connection = connections.newest(machineId);
+		if (!connection || connection.owner === userId || isPool(connection)) return false;
+		if (!connection.about?.guests || windows(connection)) return true;
+		let known = reach.get(reachKey(machineId, channel.repositoryId));
+		return !!known && !known.ok && known.until > auth.clock().getTime();
 	}
 	/** Whether a document's Planner is wanted on some machine: someone uses it, and it's a top one. */
 	function wantsPoolPlanner(channel: ChannelRecord) {
@@ -1353,6 +1375,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			) continue;
 			let requester = plannerRequester(connection.machineId, channel);
 			if (requester === undefined) continue;
+			// Someone else's, only while it may run there, as for one kept for a quiet machine.
+			if (requester !== connection.owner && !await guestMay(connection, channel)) continue;
 			// Never one another account holds, which is never taken over; nor one another machine
 			// holds: its Planner attached, or dropped with its work kept there.
 			let holder = options.attachments?.()?.holding(documentId);
@@ -1369,8 +1393,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let holder = options.attachments?.()?.holding(documentId);
 			if (holder && holder.machineId !== connection.machineId) continue;
 			let requester = holder?.userId ?? channel.createdBy;
-			// Someone else's Planner held for the machine goes back to it only while it takes guests.
-			if (requester !== connection.owner && !takesGuests(connection)) continue;
+			// Someone else's Planner held for the machine goes back to it only while it may run there.
+			if (requester !== connection.owner && !await guestMay(connection, channel)) continue;
 			await add(channel, requester);
 		}
 		// A machine that drains starts no Planner, and keeps one only while it is busy there.
@@ -1397,6 +1421,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (told.size) dispatched.set(connection.machineId, told);
 		else dispatched.delete(connection.machineId);
 		return documents.map(({ id, url }) => ({ id, url }));
+	}
+	/**
+	 * Whether someone else's Planner may run on a connection's machine now: its connector runs guest
+	 * launches apart and it isn't a Windows machine (P2, P3; a draining one may still keep a busy
+	 * one), and on someone's machine only while its owner can push to the repository, as GitHub says
+	 * when asked again (P1).
+	 */
+	async function guestMay(connection: Connection, channel: ChannelRecord) {
+		return !!connection.about?.guests && !windows(connection) && (isPool(connection)
+			|| await ownerReaches(connection.machineId, {
+				id: channel.repositoryId,
+				owner: channel.repositoryOwner,
+				name: channel.repositoryName,
+			}));
 	}
 	/**
 	 * Someone uses a document: they opened it, or asked its Planner for something. Its Planner waits
@@ -1835,7 +1873,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				} else if (
 					machineId !== undefined && !readyFor(machineId, channel, item.userId)
 					// One whose machine went quiet with its work kept waits for that machine, however long.
-					&& !keptOn(machineId, item.documentId)
+					&& !keptOn(machineId, channel)
 				) {
 					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
 					// it never holds that machine, and its room, for nothing.
@@ -3471,10 +3509,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function tooOld(machineId: string) {
 		let live = connections.machine(machineId);
 		return live.length > 0 && !live.some(value => value.about?.guests)
-			&& !live.some(value =>
-				value.about?.sandbox?.engine === "windows"
-				|| !!value.about?.capabilities?.includes("os:windows")
-			);
+			&& !live.some(value => windows(value));
 	}
 	/**
 	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
@@ -4427,18 +4462,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			connections.resized(connection.id);
 		});
 		// A pool machine that starts draining hands back to the pool what it hasn't started.
-		if (draining && isPool(connection)) await poolDrained(connection.machineId);
+		// What the line gave it that it hasn't started goes back for another machine, whoever's it is.
+		if (draining) await poolDrained(connection.machineId);
 	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
+		let gone = !connections.machine(connection.machineId).length;
 		// A pool machine's work is the pool's: once the machine has no connection left it goes back in
 		// line, or ends as lost (`poolMachineLost`), each only once its copy there is ended.
 		if (isPool(connection)) {
-			if (!connections.machine(connection.machineId).length) {
-				await poolMachineLost(connection.machineId);
-			}
+			if (gone) await poolMachineLost(connection.machineId);
 			return;
 		}
+		// What the line gave someone's machine that it hadn't started goes back in the line for
+		// another; what it was running ends.
+		if (gone) await poolDrained(connection.machineId);
 		await interrupt(connection);
 	}
 	async function interrupt(connection: Connection) {
