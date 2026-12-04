@@ -41,6 +41,7 @@ import {
 import { inlineText } from "./chat/inline-text";
 import { clockTime } from "@chopin/protocol/provider-wait";
 
+import type { RefusalCode } from "@chopin/protocol/reasons";
 import type {
 	BuildRequest,
 	ImplementationSnapshot,
@@ -481,6 +482,10 @@ describe("first build", () => {
 		);
 		expect(draftRefusalCopy("anything", "planner-not-attached", "no-machine")).toBe(
 			"No machine for this session yet. Ask whoever runs this Chopin server to add runners.",
+		);
+		// A reason a newer server added, read by a page loaded before it, says the session isn't running.
+		expect(draftRefusalCopy("anything", "planner-not-attached", "newer" as RefusalCode)).toBe(
+			"This session isn't running yet. Build again once it's running.",
 		);
 	});
 

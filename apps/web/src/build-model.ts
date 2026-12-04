@@ -522,9 +522,9 @@ export function draftRefusalCopy(
 	reason?: RefusalCode,
 ): string | undefined {
 	if (code === "planner-not-attached") {
-		return reason
-			? SESSION_REFUSED_DRAFT[reason]
-			: `${SESSION_NOT_RUNNING}. Build again once it's running.`;
+		// A code a newer server added has no words here yet: it reads as a session not running.
+		return (reason && SESSION_REFUSED_DRAFT[reason])
+			?? `${SESSION_NOT_RUNNING}. Build again once it's running.`;
 	}
 	if (/accepted comments/.test(message)) {
 		return "Update the document for accepted comments first.";

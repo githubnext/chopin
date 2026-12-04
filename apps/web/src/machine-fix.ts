@@ -64,7 +64,8 @@ const START_WHY: Record<StartCode, string> = {
 };
 
 export function startWhy(code: StartCode | undefined): string {
-	return code ? START_WHY[code] : START_WHY.other;
+	// A code a newer server added has no words here yet: it reads as a stop it can't say more of.
+	return (code && START_WHY[code]) ?? START_WHY.other;
 }
 
 /**
