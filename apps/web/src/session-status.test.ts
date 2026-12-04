@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
 
-import { ordinal, placementState, plannerSessionState, sessionStatus } from "./session-status";
+import {
+	askedState,
+	ordinal,
+	placementState,
+	plannerSessionState,
+	sessionStatus,
+	stripStatus,
+} from "./session-status";
 
+import type { Chat as Wire } from "@chopin/protocol";
 import type { SessionState } from "./session-status";
 
 const AT = "2026-12-04T18:29:00.000Z";
@@ -25,6 +33,7 @@ const EVERY: { [K in SessionState["kind"]]: Extract<SessionState, { kind: K }> }
 	"breaker-open": { kind: "breaker-open" },
 	reconnecting: { kind: "reconnecting" },
 	"no-capable": { kind: "no-capable", missing: "Verus" },
+	unplaced: { kind: "unplaced" },
 };
 
 const QUIET = new Set(["running", "idle", "away"]);
@@ -87,6 +96,7 @@ test("only a session that couldn't start offers Retry, and only a missing machin
 		"breaker-open": undefined,
 		reconnecting: undefined,
 		"no-capable": "runners",
+		unplaced: "runners",
 	});
 });
 
@@ -218,4 +228,54 @@ test("a build's or investigation's placement is read from its runner alone", () 
 		kind: "waiting",
 		position: 4,
 	});
+});
+
+/**
+ * Every reason `chat:wake` gives for asking no machine: a reason added to `Wire.Woke` without a line
+ * here is a type error, so every answer is checked below.
+ */
+const REFUSED: { [K in NonNullable<Wire.Woke["why"]>]: SessionState["kind"] | "quiet" } = {
+	"no-machine": "unplaced",
+	unavailable: "unplaced",
+	held: "reconnecting",
+	// The session runs, or its machine is away a moment and comes back by itself: the room's own
+	// word, which says nothing of either, is the strip's.
+	attached: "quiet",
+	disconnected: "quiet",
+};
+
+test("every answer to asking for the session tells the strip where it stands: none leaves it blank unless the session runs or its machine is away a moment", () => {
+	expect(sessionStatus(askedState({ asked: true }))).toMatchObject({
+		text: "Starting on a machine",
+	});
+	for (let [why, kind] of Object.entries(REFUSED)) {
+		let state = askedState({ asked: false, why: why as keyof typeof REFUSED });
+		if (kind === "quiet") {
+			expect(sessionStatus(state), why).toBeUndefined();
+			continue;
+		}
+		expect(state.kind, why).toBe(kind);
+		expect(sessionStatus(state)?.next.length, why).toBeGreaterThan(0);
+	}
+});
+
+test("a session no machine will start says so, and who can add one", () => {
+	expect(sessionStatus({ kind: "unplaced" })).toEqual({
+		tone: "warning",
+		glyph: "server",
+		text: "No machine for this session yet",
+		next: "Ask whoever runs this Chopin server to add runners.",
+		action: "runners",
+	});
+});
+
+test("the strip draws the room's word, and what asking answered only while the room says nothing and no machine holds the session", () => {
+	let waiting = sessionStatus({ kind: "waiting", position: 2 });
+	let noMachine = { asked: false, why: "no-machine" } as const;
+	expect(stripStatus(waiting, true, noMachine)).toBe(waiting);
+	expect(stripStatus(undefined, true, noMachine)).toMatchObject({
+		text: "No machine for this session yet",
+	});
+	expect(stripStatus(undefined, false, noMachine)).toBeUndefined();
+	expect(stripStatus(undefined, true)).toBeUndefined();
 });

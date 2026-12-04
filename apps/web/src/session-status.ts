@@ -1,4 +1,4 @@
-import type { Session } from "@chopin/protocol";
+import type { Chat as Wire, Session } from "@chopin/protocol";
 
 /**
  * Where a session runs, as a person sees it: one closed union of every state a person can see of
@@ -8,6 +8,7 @@ import type { Session } from "@chopin/protocol";
  * runs on a machine of the server's pool, which Chopin starts and stops. `running`, `idle` and
  * `away` say nothing: the session runs, nothing has asked for it, or its machine dropped for a
  * moment and comes back by itself. Every other state says what happened and what comes next.
+ * `unplaced` is a session no machine will start: asking for it found none to ask.
  */
 export type SessionState =
 	| { kind: "running" }
@@ -23,7 +24,8 @@ export type SessionState =
 	| { kind: "failed-after-retries" }
 	| { kind: "breaker-open" }
 	| { kind: "reconnecting" }
-	| { kind: "no-capable"; missing: string };
+	| { kind: "no-capable"; missing: string }
+	| { kind: "unplaced" };
 
 export type Os = "linux" | "windows";
 
@@ -154,7 +156,52 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 					`Remove ${state.missing} from this document's needs, or ask an operator for a runner that has it.`,
 				action: "runners",
 			};
+		case "unplaced":
+			return {
+				tone: "warning",
+				glyph: "server",
+				text: "No machine for this session yet",
+				next: "Ask whoever runs this Chopin server to add runners.",
+				action: "runners",
+			};
 	}
+}
+
+/** What asking for the session (`chat:wake`) answered. */
+export type SessionAsked = Pick<Wire.Woke, "asked" | "why">;
+
+/**
+ * Where the session stands by the answer to asking for it, while the room says nothing of it: a
+ * machine was asked, so it starts; none was, because no machine will start it (`unplaced`), or
+ * because the room already says why (it runs, or its machine is away or reconnecting).
+ */
+export function askedState(answer: SessionAsked): SessionState {
+	if (answer.asked) return { kind: "starting" };
+	switch (answer.why) {
+		case "attached":
+			return { kind: "running" };
+		case "disconnected":
+			return { kind: "away" };
+		case "held":
+			return { kind: "reconnecting" };
+		case "no-machine":
+		case "unavailable":
+		case undefined:
+			return { kind: "unplaced" };
+	}
+}
+
+/**
+ * The status the strip on Chat's composer draws: the room's word of the session, or, while the room
+ * says nothing and no machine holds its Planner (`unheld`), what asking for it last answered.
+ */
+export function stripStatus(
+	room: SessionStatus | undefined,
+	unheld: boolean,
+	asked?: SessionAsked,
+): SessionStatus | undefined {
+	if (room) return room;
+	return unheld && asked ? sessionStatus(askedState(asked)) : undefined;
 }
 
 function lowerFirst(text: string): string {
