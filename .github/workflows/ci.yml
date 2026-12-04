@@ -39,9 +39,23 @@ env:
   # (.github/actions/pinned-image), so no job but that one pulls from a registry: forty jobs
   # pulling at once had Google's mirror of Docker Hub answer 429 Too Many Requests. Keep the Bun
   # image's tag in step with BUN_VERSION.
+  #
+  # Each image's IDs, as `docker image inspect --format '{{.Id}}'` gives them, check every load:
+  # under Docker's containerd image store, the runners', an image's ID is its index digest (the
+  # digest above); under the classic store, its linux/amd64 config digest. An archive that loads
+  # as anything else is discarded and the image pulled by its digest.
   POSTGRES_ALPINE_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+  POSTGRES_ALPINE_IMAGE_IDS: >-
+    sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    sha256:fa7e2700e906190f900a3c9d47e87f9032cfa38b60d9ac25129a357f85c2da8c
   POSTGRES_IMAGE: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+  POSTGRES_IMAGE_IDS: >-
+    sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    sha256:27aa017e1766f3ab3af3701c15f045b222603c679d06876caadc9d24f6093ade
   BUN_IMAGE: oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
+  BUN_IMAGE_IDS: >-
+    sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
+    sha256:2a6cf185b22797cd0b6878b06279aaad7187957f3399988cc5a7709042029385
 
 jobs:
   # Pulls each pinned image once per digest, from Google's mirror of Docker Hub or else Docker Hub,
@@ -56,16 +70,19 @@ jobs:
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          ids: ${{ env.POSTGRES_ALPINE_IMAGE_IDS }}
           save: "true"
 
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.POSTGRES_IMAGE }}
+          ids: ${{ env.POSTGRES_IMAGE_IDS }}
           save: "true"
 
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.BUN_IMAGE }}
+          ids: ${{ env.BUN_IMAGE_IDS }}
           save: "true"
 
   static:
@@ -146,23 +163,27 @@ jobs:
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          ids: ${{ env.POSTGRES_ALPINE_IMAGE_IDS }}
 
       # As a service container it would be pulled before any step could load it.
       - name: Start PostgreSQL
         id: database
         background: true
         run: |
-          docker run --detach --name postgres --publish 5432:5432 \
+          docker run --detach --pull never --name postgres --publish 5432:5432 \
             --env POSTGRES_DB=chopin --env POSTGRES_USER=chopin --env POSTGRES_PASSWORD=chopin \
             --health-cmd "pg_isready -U chopin -d chopin" --health-interval 2s \
             --health-timeout 3s --health-retries 15 postgres:17-alpine
+          # Healthy within a minute, or the job fails saying why, at once if it stopped.
           for second in $(seq 60); do
-            health=$(docker inspect --format '{{.State.Health.Status}}' postgres)
-            [ "$health" = healthy ] && exit 0
-            [ "$health" = unhealthy ] && break
+            state=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' postgres)
+            [ "$state" = "running healthy" ] && exit 0
+            case "$state" in
+              running\ unhealthy | exited\ * | dead\ *) break ;;
+            esac
             sleep 1
           done
-          echo "PostgreSQL wasn't ready within a minute ($health)." >&2
+          echo "PostgreSQL wasn't ready within a minute ($state)." >&2
           docker logs postgres >&2
           exit 1
 
@@ -222,18 +243,23 @@ jobs:
         uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          ids: ${{ env.POSTGRES_ALPINE_IMAGE_IDS }}
           load: "false"
 
       # Docker needs nothing from Bun, so the databases come up while the rest
-      # installs: healthy and empty, and `bun run e2e` migrates them as usual.
+      # installs: healthy and empty, and `bun run e2e` migrates them as usual. The
+      # image is loaded and checked as the action would, or pulled by its digest
+      # where its archive wasn't restored or isn't the pinned image.
       - name: Start the four PostgreSQL databases
         id: databases
         background: true
         run: |
-          docker load --quiet --input "$IMAGE_ARCHIVE"
+          scripts/pinned-image.sh load "$IMAGE" "$IDS" "$IMAGE_ARCHIVE"
           docker compose -f compose.yaml -f compose.local.yaml up -d --wait --pull never \
             db-e2e db-e2e-fixtures db-e2e-harness db-e2e-local
         env:
+          IMAGE: ${{ env.POSTGRES_ALPINE_IMAGE }}
+          IDS: ${{ env.POSTGRES_ALPINE_IMAGE_IDS }}
           IMAGE_ARCHIVE: ${{ steps.postgres-image.outputs.archive }}
 
       # The client is a function of these sources, the lockfile, Bun and the
@@ -790,10 +816,12 @@ jobs:
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.POSTGRES_IMAGE }}
+          ids: ${{ env.POSTGRES_IMAGE_IDS }}
 
       - uses: ./.github/actions/pinned-image
         with:
           image: ${{ env.BUN_IMAGE }}
+          ids: ${{ env.BUN_IMAGE_IDS }}
 
       - uses: oven-sh/setup-bun@v2
         with:
