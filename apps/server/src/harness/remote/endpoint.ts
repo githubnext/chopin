@@ -126,6 +126,8 @@ export type AgentHooks = {
 	revalidateEveryMs?: number;
 	/** How long before a session held on another machine is started again (`SESSION_HELD_RETRY_MS`). */
 	sessionHeldRetryMs?: number;
+	/** How long a `portable-idle` client has to answer a start (`RESTORE_TIMEOUT_MS`). */
+	restoreTimeoutMs?: number;
 	/** How often the link is sent a protocol ping. */
 	pingEveryMs?: number;
 	/**
@@ -430,6 +432,7 @@ export function agentLink(
 		...(hooks.sessionHeldRetryMs === undefined
 			? {}
 			: { sessionHeldRetryMs: hooks.sessionHeldRetryMs }),
+		...(hooks.restoreTimeoutMs === undefined ? {} : { restoreTimeoutMs: hooks.restoreTimeoutMs }),
 		features,
 		identity: { userId, ...(machineId ? { machineId } : {}) },
 		...(hooks.sharedSetup ? { sharedSetup: true as const } : {}),

@@ -4529,7 +4529,8 @@ async function repositorySession(
 			let code = (cause as { code?: unknown } | undefined)?.code;
 			if (
 				cause instanceof Error
-				&& (code === "no-ai-account" || code === "no-payer" || code === "planner-outdated")
+				&& (code === "no-ai-account" || code === "no-payer" || code === "planner-outdated"
+					|| code === "planner-restoring")
 			) throw cause;
 			throw new Error(`Chopin's session is unavailable (${result.error.kind})`);
 		}

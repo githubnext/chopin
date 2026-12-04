@@ -3,6 +3,7 @@ import { HarnessAgent } from "@ai-sdk/harness/agent";
 import { tool } from "ai";
 import { z } from "zod";
 import {
+	AGENT_FEATURES,
 	AGENT_PATH,
 	AGENT_SUBPROTOCOL,
 	AGENT_VERSION,
@@ -29,7 +30,7 @@ import { openWorkerSession } from "../../jobs/worker-session";
 import { createHumanInput } from "../atomic/human-input";
 import { openPlannerSession } from "../session";
 import { hostInputRoom, laterTimers } from "../../testing/decisions";
-import { REPLACED_LAUNCH_GRACE_MS } from "./link";
+import { PLANNER_RESTORING, REPLACED_LAUNCH_GRACE_MS } from "./link";
 import {
 	attach,
 	DENIED_TOKEN,
@@ -1250,6 +1251,49 @@ describe("Agent connection protocol", () => {
 		await expect(start("silent")).rejects.toThrow("did not start the session");
 		await Bun.sleep(20);
 		expect(destroyed).toEqual(["refused", "silent"]);
+	});
+
+	it("gives a client that restores the Planner's saved files longer to start a session, and says so when even that runs out", async () => {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 300, undefined, undefined, undefined, undefined, {
+			restoreTimeoutMs: 900,
+		});
+		cleanups.push(server.stop);
+		let harness = adapterFor(server, { channelId: channel.id, isolated: false });
+		let start = (sessionId: string) =>
+			harness.doStart({ sessionId, sandboxSession, sessionWorkDir: "/tmp" });
+		let attach = async (features?: string) => {
+			let raw = await rawLink(server.url, undefined, features);
+			raw.send({ type: "attach", version: 1, document: channel.id });
+			await raw.next("attached");
+			return raw;
+		};
+		// One that answers past the usual time, but within a restore's.
+		let restoring = await attach(AGENT_FEATURES.portableIdle);
+		let late = restoring.next("start").then(async message => {
+			await Bun.sleep(500);
+			restoring.send({ type: "started", session: message.session });
+		});
+		let session = await start("restored");
+		cleanups.push(() => session.doDestroy());
+		await late;
+		restoring.socket.close();
+		await until(() => server.links.length === 0, 2_000);
+		// One that never answers: Chat hears it couldn't restore in time, in Chopin's words.
+		let silent = await attach(AGENT_FEATURES.portableIdle);
+		let refused = await start("slow").then(() => undefined, (error: Error) => error);
+		expect(refused).toMatchObject({ code: "planner-restoring", message: PLANNER_RESTORING });
+		expect((await silent.next("destroy")).session).toBe("slow");
+		silent.socket.close();
+		await until(() => server.links.length === 0, 2_000);
+		// A client that restores nothing has the usual time.
+		let plain = await attach();
+		let slow = plain.next("start").then(async message => {
+			await Bun.sleep(500);
+			plain.send({ type: "started", session: message.session });
+		});
+		await expect(start("plain")).rejects.toThrow("did not start the session");
+		await slow;
 	});
 
 	it("starts a session still held on another machine again after each wait, until its marker would have cleared, rather than fail it", async () => {
