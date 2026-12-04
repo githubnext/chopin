@@ -80,7 +80,7 @@ test("a Planner on someone else's machine or the pool names it; waiting or none 
 	let waiting = renderToStaticMarkup(createElement(MachineButton, {
 		placement: elsewhere({ state: "waiting", login: null, machine: null, place: 2 }),
 	}));
-	expect(waiting).toContain('aria-label="Waiting for a machine"');
+	expect(waiting).toContain('aria-label="Runs on: no machine yet"');
 	expect(waiting).not.toContain("status-dot");
 	let bare = renderToStaticMarkup(createElement(MachineButton, {
 		placement: elsewhere({ state: "none", login: null, machine: null }),

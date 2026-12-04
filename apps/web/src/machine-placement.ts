@@ -78,7 +78,8 @@ function hostName(state: MachinePlacement | undefined) {
 export function machineButtonLabel(state: MachinePlacement | undefined): string {
 	let name = hostName(state);
 	if (name) return `Runs on ${name}`;
-	return state?.planner?.state === "waiting" ? "Waiting for a machine" : "Runs on: no machine";
+	// Waiting in the line, its place is the Planner's status to say (`plannerStatus`).
+	return state?.planner?.state === "waiting" ? "Runs on: no machine yet" : "Runs on: no machine";
 }
 
 /**
@@ -123,9 +124,9 @@ export function plannerLastSeen(state: MachinePlacement | undefined): string | u
  * one; undefined where the status says whose machine it is by login. `null` says nothing is said
  * yet: while the person's machines are loading; while the list is older than the socket's word
  * (`current` is false: it was read before the word came, so it may name a machine the Planner has
- * since left); and while the list describes another account's Planner than the page's socket does.
- * A word that says which machine starts it names that machine from the list at once, however old
- * the list's other news is.
+ * since left); and while the list describes another account's Planner than the page's socket does,
+ * on whoever's machine. Else a word that says which machine starts it names that machine from the
+ * list at once, however old the list's other news is.
  */
 export function plannerMachineName(
 	state: MachinePlacement | undefined,
@@ -136,6 +137,8 @@ export function plannerMachineName(
 ): string | null | undefined {
 	if (!state) return loading ? null : undefined;
 	if (planner?.state !== "starting" && planner?.state !== "disconnected") return undefined;
+	let listed = state.planner?.login;
+	if (listed && listed.toLowerCase() !== planner.login.toLowerCase()) return null;
 	let named = planner.state === "starting" ? planner.machine : undefined;
 	if (named) {
 		let own = state.machines.find(machine => machine.id === named);
