@@ -1532,12 +1532,13 @@ describe("the AI credential proxy", () => {
 
 		let seen = world.upstreams.copilot.seen;
 		expect(seen.map(request => request.path)).toEqual(Array(5).fill("/models"));
+		// On her own machine too, her own sign-in: no machine holds a GitHub token of its own.
 		expect(seen.map(request => request.headers.authorization)).toEqual([
 			"Bearer ghu_mona_signed_in",
-			"Bearer ghu_machine",
+			"Bearer ghu_mona_signed_in",
 			"Bearer github_pat_hubot_0123456789",
 			"Bearer ghu_renewed_1",
-			"Bearer ghu_machine_renewed",
+			"Bearer ghu_renewed_1",
 		]);
 		expect(
 			seen.every(request => request.headers["copilot-integration-id"] === "copilot-developer-cli"),
@@ -2079,7 +2080,7 @@ describe("what a launch is given", () => {
 		expect(asked()).toBe(1);
 	});
 
-	it("holds what Copilot says of a machine's token, asked as its Planner starts, for the catalog launch it asks for once attached", async () => {
+	it("holds what Copilot says of its person's sign-in, asked as a Planner on their machine starts, for the catalog launch it asks for once attached", async () => {
 		let world = await setup();
 		let { machine } = await world.machines.pair({
 			userId: "U_mona",
@@ -2093,7 +2094,7 @@ describe("what a launch is given", () => {
 			providers: ["github-copilot"],
 			withheld: [],
 		});
-		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([1, 0]);
+		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([0, 1]);
 		let steps = launchSteps();
 		let launched = await world.credentials.launch({
 			userId: "U_mona",
@@ -2102,7 +2103,7 @@ describe("what a launch is given", () => {
 			owner: `${CATALOG_OWNER}link-studio`,
 		}, steps);
 		expect(providers(launched)).toEqual(["github-copilot"]);
-		expect(asked("ghu_machine")).toBe(1);
+		expect([asked("ghu_machine"), asked("ghu_mona_signed_in")]).toEqual([0, 1]);
 		expect(steps.copilotAsked).toBe(false);
 	});
 

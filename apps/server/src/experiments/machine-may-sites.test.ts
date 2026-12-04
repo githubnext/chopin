@@ -25,11 +25,6 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 /** Where a read or a call needn't pass `machineMay`, each with why. */
 const EXCUSED = new Map([
 	[
-		"ai/routes.ts, githubSignIn(): machine.revokedAt",
-		"the person's own GitHub token from their own machine's authorization, which Chopin uses itself "
-		+ "and never hands to a machine; a pool machine has no owner, so none",
-	],
-	[
 		"ai/credentials.ts, AiCredentials.endHeld(): this.#storage.aiPlaceholders.findLaunch",
 		"ends a launch, which hands nothing out",
 	],
