@@ -3567,6 +3567,34 @@ test("a spike runs with an image upload and a structured report, and stays out o
 	expect(await storage.channels.children(documentId, 10)).toEqual([]);
 });
 
+test("a run on a pool machine uploads its screenshots as whoever asked for it", async () => {
+	let { alice, documentId, request, tool, storage, auth } = await setup(undefined, {
+		app: fakeApp().app,
+	});
+	let { token: machineToken } = await auth.machines.pairPool("pool-linux-1");
+	let opened = await (await request(
+		"/api/connector/connections",
+		{ label: "pool-linux-1", checkouts: [] },
+		undefined,
+		machineToken,
+		POOL_LINUX,
+	)).json();
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+	expect(text(await tool(opened.token, "wait_for_experiment", {}))).toEqual({ id });
+	let claim = text(await tool(opened.token, "claim_experiment", { id }));
+	let png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+	let uploaded = text(
+		await tool(claim.runToken, "upload_investigation_image", {
+			data: png.toString("base64"),
+			mimeType: "image/png",
+		}),
+	);
+	let sha256 = uploaded.path.slice("/images/".length).split(".")[0];
+	expect((await storage.images.get(documentId, sha256))?.uploadedBy).toBe("alice");
+});
+
 test("a manual investigation uploads screenshots and publishes them in its report", async () => {
 	let { alice, documentId, request, tool, pair, storage } = await setup();
 	let paired = await pair(alice.cookie);
