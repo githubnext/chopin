@@ -155,7 +155,9 @@ export const SANDBOX_TEXT_LIMIT = 600;
 export const MACHINE_TOKEN_ISSUE_MS = 30_000;
 /**
  * How long a new machine token waits for its first use, which makes it the machine's token; one
- * unused this long is no token, and the one it was to replace still works.
+ * unused this long is no token, and the one it was to replace still works. Far longer than a
+ * connector takes to store a new token and use it, so one that answers isn't sent back to its old
+ * token, only one that stopped meanwhile.
  */
 export const MACHINE_TOKEN_PENDING_MS = 10 * 60_000;
 

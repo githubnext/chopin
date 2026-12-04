@@ -193,12 +193,13 @@ export interface MachineStore {
 	/**
 	 * The live machine's pending token becomes its token, the one it replaces stops naming it, and
 	 * `credentials`, its grant encrypted for the new token at the next revision, its credentials, in
-	 * one write, while its tokens and credential revision are still `expected`'s: true only for the
-	 * one of concurrent calls that did. A machine without credentials is given none.
+	 * one write, while its tokens and credential revision are still `expected`'s and its pending
+	 * token was issued after `expected.issuedAfter`: true only for the one of concurrent calls that
+	 * did. A machine without credentials is given none.
 	 */
 	replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
 		credentials?: MachineCredentials,
 	): Promise<boolean>;
 	/**
