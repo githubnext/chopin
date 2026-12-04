@@ -1000,24 +1000,16 @@ describe("icaclsAccess (mocked protocol and fallback tests)", () => {
 	});
 
 	test("runs asynchronously without blocking the event loop while waiting on child processes", async () => {
-		let ticks = 0;
-		let timer = setInterval(() => {
-			ticks++;
-		}, 15);
-		let delayMs = 120;
-		let slow: Command = () =>
-			new Promise(resolve =>
-				setTimeout(
-					() => resolve({ status: 0, stdout: '{"ok":true,"result":"ok"}\n', stderr: "" }),
-					delayMs,
-				)
-			);
-		try {
-			await icaclsAccess(slow, "C:\\Windows").publish("C:\\stage", key);
-			expect(ticks).toBeGreaterThanOrEqual(3);
-		} finally {
-			clearInterval(timer);
-		}
+		// The helper answers only once a timer set after the publish began has fired: the publish
+		// finishes only if the event loop turned while it waited.
+		let turned = Promise.withResolvers<void>();
+		let slow: Command = async () => {
+			await turned.promise;
+			return { status: 0, stdout: '{"ok":true,"result":"ok"}\n', stderr: "" };
+		};
+		let publishing = icaclsAccess(slow, "C:\\Windows").publish("C:\\stage", key);
+		setTimeout(turned.resolve, 0);
+		await publishing;
 	});
 
 	test("propagates helper JSON errors and uses SYSTEMROOT fallback when SystemRoot is unset", async () => {
@@ -1490,7 +1482,7 @@ public static class HHold {
 			await access.remove?.(readyH);
 		});
 
-		test("Round-3 Critical + High: handle-relative NtOpenFile blocks intermediate-junction exfiltration, publish keeps event loop alive, and tmpRoot stays private through rename", async () => {
+		test("publish refuses a stage whose ACL lets others write it or that is reached through a junction, and copies none of the owner's files though a same-user process swaps a staged folder for a junction to them as it runs, while the event loop goes on", async () => {
 			let base = await fresh("win-r3");
 			let root = join(base, "chopin-6234abcd", "tools");
 			await access.secure(root);
@@ -1572,21 +1564,24 @@ public static class HHold {
 				],
 				{ stdio: "ignore", windowsHide: true },
 			);
-			let ticks = 0;
-			let timer = setInterval(() => {
-				ticks++;
-			}, 25);
 			let publishOutcome: "ok" | "rejected" = "ok";
+			let turned = false;
 			try {
 				for (let i = 0; i < 100 && !existsSync(racerReady); i++) await Bun.sleep(50);
 				expect(existsSync(racerReady)).toBe(true);
-				try {
-					await access.publish(stageRace, readyRace);
-				} catch {
-					publishOutcome = "rejected";
-				}
+				let settled = false;
+				let publishing = access.publish(stageRace, readyRace).then(
+					() => "ok" as const,
+					() => "rejected" as const,
+				).then(outcome => {
+					settled = true;
+					return outcome;
+				});
+				// Publish waits on its PowerShell, a child process, without holding the event loop: a
+				// timer set as it starts fires while it is still going.
+				turned = await new Promise<boolean>(resolve => setTimeout(() => resolve(!settled), 0));
+				publishOutcome = await publishing;
 			} finally {
-				clearInterval(timer);
 				await writeFile(stopRace, "1").catch(() => {});
 				await new Promise<void>(resolve => {
 					if (racer.exitCode !== null) return resolve();
@@ -1597,13 +1592,22 @@ public static class HHold {
 					}, 3000);
 				});
 			}
-			// High #2: event loop kept ticking while async PowerShell publish ran.
-			expect(ticks).toBeGreaterThanOrEqual(5);
+			expect(turned).toBe(true);
 			if (publishOutcome === "ok") {
-				// If publish succeeded, it MUST contain ONLY the original staging bytes, never ownerSecretDir!
-				expect(await readFile(join(readyRace, "00_parent", "x", "id_ed25519"), "utf8")).toBe(
-					dummyBytes,
-				);
+				// Whatever it copied holds none of the owner's bytes. The racer may have deleted 00_parent\x
+				// before publish read it, so x is published with the staged bytes or not at all; the rest of
+				// the stage, which nothing touched, is all there.
+				let published = await readdir(readyRace, { recursive: true, withFileTypes: true });
+				for (let entry of published.filter(entry => entry.isFile())) {
+					let path = join(entry.parentPath, entry.name);
+					expect({ path, secret: (await readFile(path, "utf8")).includes(secretBytes) }).toEqual({
+						path,
+						secret: false,
+					});
+				}
+				let copied = join(readyRace, "00_parent", "x", "id_ed25519");
+				if (existsSync(copied)) expect(await readFile(copied, "utf8")).toBe(dummyBytes);
+				expect(await readdir(join(readyRace, "z_filler"))).toHaveLength(40);
 			} else {
 				// If racer beat the walker before 00_parent\x opened, publish MUST have rejected and left nothing in ready\.
 				expect(existsSync(readyRace)).toBe(false);
