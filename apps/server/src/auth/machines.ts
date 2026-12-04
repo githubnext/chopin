@@ -457,7 +457,10 @@ export class Machines {
 
 	/** Tells whoever listens that GitHub refused `grant`, never failing what heard the refusal. */
 	async #refusedBy(machine: StoredMachine, grant: Grant): Promise<void> {
-		await this.#options.refused?.(machine.userId, new Date(grant.validAt)).catch(error =>
+		// A pool machine holds no person's authorization.
+		let userId = machineUser(machine);
+		if (userId === undefined) return;
+		await this.#options.refused?.(userId, new Date(grant.validAt)).catch(error =>
 			console.error(`[machines] recording GitHub's refusal of machine ${machine.id} failed:`, error)
 		);
 	}
