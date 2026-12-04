@@ -43,7 +43,15 @@ import type { ServerWebSocket } from "bun";
 import type { HostedAuth } from "../../auth/routes";
 import type { HostedCaller } from "../../mcp/hosted";
 import type { PlannerAttachments } from "./attachments";
-import type { AttachOutcome, LinkAi, LinkOptions, LinkSocket } from "./link";
+import type {
+	AttachOutcome,
+	LinkAi,
+	LinkOptions,
+	LinkSocket,
+	PlannerSaving,
+	PlannerTurnId,
+	TurnStart,
+} from "./link";
 import type { MachineGrant } from "./machine-planners";
 
 export type AgentAuth = Pick<HostedAuth, "admission" | "config" | "github" | "storage">;
@@ -118,20 +126,22 @@ export type AgentHooks = {
 	 * Why a document's attached Planner doesn't start turn `turn` now (its pool runner closes);
 	 * nothing when it may (`LinkOptions.turnHeld`).
 	 */
-	turnHeld?: (channelId: string, turn: string) => Promise<string | undefined>;
+	turnHeld?: (channelId: string, start: TurnStart) => Promise<string | undefined>;
 	/**
 	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
 	 * (`LinkOptions.flushed`).
 	 */
-	flushed?: (channelId: string, turn: string, flushed: boolean) => void;
+	flushed?: (channelId: string, turn: PlannerTurnId, flushed: boolean) => void;
 	/**
-	 * The Planner turn the server recorded as begun last for a document on `machineId`, which a link
-	 * attaching from that machine takes as the one it ran last (`AttachOutcome.lastTurn`).
+	 * A document's attached Planner's client said whether the files of a background job's turn are
+	 * saved (`LinkOptions.jobFlushed`).
 	 */
-	lastTurn?: (
-		channelId: string,
-		machineId: string,
-	) => Promise<{ turn: string; flushed?: boolean } | undefined>;
+	jobFlushed?: (channelId: string, session: string, turn: string, flushed: boolean) => void;
+	/**
+	 * What the server recorded of what a document's Planner ran on `machineId`, which a link
+	 * attaching from that machine takes as what it ran (`AttachOutcome.saving`).
+	 */
+	saving?: (channelId: string, machineId: string) => Promise<PlannerSaving | undefined>;
 	/** Observes attached links. */
 	register?: LinkOptions["register"];
 	/**
@@ -356,14 +366,14 @@ export function agentLink(
 		}, link);
 		if (!granted.ok) return granted;
 		let document = { id: channel.id, title: channel.title, repository: fullName, url };
-		let last = machine ? await hooks.lastTurn?.(channel.id, machine.machine.id) : undefined;
-		let lastTurn = last ? { lastTurn: last } : {};
+		let recorded = machine ? await hooks.saving?.(channel.id, machine.machine.id) : undefined;
+		let saving = recorded ? { saving: recorded } : {};
 		if (granted.takeover) {
 			let { takeover } = granted;
 			return {
 				ok: true,
 				document,
-				...lastTurn,
+				...saving,
 				takeover: async names => {
 					let taken = await takeover(names);
 					if (!taken.ok) return taken;
@@ -382,7 +392,7 @@ export function agentLink(
 		return {
 			ok: true,
 			document,
-			...lastTurn,
+			...saving,
 			detach: granted.detach,
 			claim: granted.claim,
 			lapse: granted.lapse,
@@ -418,10 +428,13 @@ export function agentLink(
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
-		turnHeld: async turn =>
-			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, turn),
+		turnHeld: async start =>
+			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, start),
 		flushed: (turn, flushed) => {
 			if (channelId !== undefined) hooks.flushed?.(channelId, turn, flushed);
+		},
+		jobFlushed: (session, turn, flushed) => {
+			if (channelId !== undefined) hooks.jobFlushed?.(channelId, session, turn, flushed);
 		},
 		...(ai
 			? {

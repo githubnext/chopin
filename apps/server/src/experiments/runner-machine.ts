@@ -98,6 +98,12 @@ export type RunnerEvent =
 	| { type: "run-started" }
 	| { type: "run-ended" }
 	| { type: "turn-asked" }
+	/**
+	 * A turn of its Planner is about to be sent: held (`hold-turn`) where the runner starts nothing
+	 * new now, its life up by the clock included; else running from now, so a close that comes before
+	 * it is sent keeps it to its end. Its check and its start are this one step.
+	 */
+	| { type: "turn-begin" }
 	| { type: "turn-started" }
 	| { type: "turn-ended" }
 	| { type: "saved"; flushed: boolean }
@@ -144,6 +150,8 @@ export type RunnerFacts = {
 	attached: boolean;
 	/** A turn runs on it. */
 	turnRunning: boolean;
+	/** A turn is starting on it: let by its runner (`turn-begin`), and not yet sent nor failed. */
+	turnStarting: boolean;
 	/** It waits on a question. */
 	waiting: boolean;
 	/** A turn has run on its link. */
@@ -452,7 +460,10 @@ function observe(
 		hear({ type: "turn-ended" });
 	}
 	if (busy && state.planner === "idle") hear({ type: "turn-started" });
-	if (!busy && state.planner === "running-turn") hear({ type: "turn-ended" });
+	// One starting is running from its `turn-begin` on, until it is sent or fails to be.
+	if (!busy && !(facts.here && facts.turnStarting) && state.planner === "running-turn") {
+		hear({ type: "turn-ended" });
+	}
 	if (facts.here && state.planner === "idle" && !state.saved && facts.portable) {
 		hear({ type: "saved", flushed: true });
 	}
@@ -541,6 +552,26 @@ export function step(
 		) stop(false);
 		spend();
 	};
+	/** Its life is up by the clock: an open runner closes. */
+	let lifeUp = () => {
+		if (state.vm !== "open" || !state.lease || now - state.lease.at < POOL_RUNNER_MAX_LIFE_MS) {
+			return false;
+		}
+		close("max-life");
+		return true;
+	};
+	/**
+	 * A turn asked of its Planner: one a runner that starts nothing new holds (g), and an idle saved
+	 * Planner there stops. True where it is held.
+	 */
+	let askTurn = () => {
+		state.turnAsked = true;
+		if (state.vm !== "closing" && !state.gone) return false;
+		effects.push({ type: "hold-turn" });
+		if (state.planner === "idle" && state.saved) stop(false);
+		spend();
+		return true;
+	};
 	switch (event.type) {
 		case "connected":
 			state.connected = true;
@@ -609,12 +640,14 @@ export function step(
 			spend();
 			break;
 		case "turn-asked":
-			state.turnAsked = true;
-			if (state.vm === "closing" || state.gone) {
-				effects.push({ type: "hold-turn" });
-				if (state.planner === "idle" && state.saved) stop(false);
-				spend();
-			}
+			askTurn();
+			break;
+		case "turn-begin":
+			lifeUp();
+			if (askTurn() || state.vm !== "open" || state.planner !== "idle") break;
+			state.planner = "running-turn";
+			state.saved = false;
+			state.turnAsked = false;
 			break;
 		case "turn-started":
 			// A closing runner starts no turn (g).
@@ -658,10 +691,7 @@ export function step(
 			) {
 				return step(state, { type: "gone", why: "away" }, now);
 			}
-			if (state.vm === "open" && state.lease && now - state.lease.at >= POOL_RUNNER_MAX_LIFE_MS) {
-				close("max-life");
-				break;
-			}
+			if (lifeUp()) break;
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
 			// so its document's next turn may start here.
 			if (

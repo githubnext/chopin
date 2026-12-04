@@ -2927,8 +2927,8 @@ function listen(): Server<SocketData> {
 						unavailable: channelId => deletingChannels.has(channelId),
 						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
 						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
-						turnHeld: async (channelId, turn) => {
-							let said = await experiments?.runnerTurnStart(channelId, turn);
+						turnHeld: async (channelId, start) => {
+							let said = await experiments?.runnerTurnStart(channelId, start);
 							return said === "held"
 								? RUNNER_MOVING
 								: said === "unrecorded"
@@ -2937,9 +2937,11 @@ function listen(): Server<SocketData> {
 						},
 						flushed: (channelId, turn, flushed) =>
 							void experiments?.runnerFlushed(channelId, turn, flushed),
-						// What its client says of the turn its runner began last is heard on its next link.
-						lastTurn: async (channelId, machineId) =>
-							await experiments?.runnerLastTurn(channelId, machineId),
+						jobFlushed: (channelId, session, turn, flushed) =>
+							void experiments?.runnerJobFlushed(channelId, session, turn, flushed),
+						// What its client says of what its runner ran is heard on its next link.
+						saving: async (channelId, machineId) =>
+							await experiments?.runnerSaving(channelId, machineId),
 						pingEveryMs: config.agentConnectionPingMs,
 						pongTimeoutMs: config.agentConnectionTimeoutMs,
 						maxSilenceMs: config.agentConnectionMaxSilenceMs,

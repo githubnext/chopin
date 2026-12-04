@@ -323,3 +323,91 @@ export function runnerReadSites(
 		return found;
 	});
 }
+
+/** A place that changes a map the server keeps as a copy of what storage has of its runners. */
+export type MirrorWriteSite = {
+	file: string;
+	line: number;
+	/** The named function it is in, as `RunnerFactSite.scope` says. */
+	scope: string;
+	/** What it calls or assigns, as written, its spaces made one. */
+	written: string;
+	/** Whether the function it runs in, named or not, awaited something before it. */
+	afterAwait: boolean;
+};
+
+/**
+ * Each place in `files` that changes one of `mirrors` (maps, by the name they are bound to): a call
+ * of its `set`, `delete` or `clear`, or an assignment to what its `get` gave, through a name bound
+ * to it. With whether the function it runs in awaited before it.
+ */
+export function mirrorWriteSites(
+	files: ReadonlyArray<{ file: string; text: string }>,
+	mirrors: ReadonlySet<string>,
+): MirrorWriteSite[] {
+	return files.flatMap(({ file, text }) => {
+		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
+			.program as unknown as Node;
+		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");
+		let found: MirrorWriteSite[] = [];
+		/** Whether `node` is `<mirror>.get(…)`. */
+		let mirrorGet = (node: Node) => {
+			let value = bare(node);
+			if (value.type !== "CallExpression" && value.type !== "OptionalCallExpression") return false;
+			let callee = bare(value.callee as Node);
+			let object = memberName(callee) === "get" ? bare(callee.object as Node) : undefined;
+			return object?.type === "Identifier" && mirrors.has(object.name as string);
+		};
+		let walk = (
+			node: Node,
+			parent: Node | undefined,
+			key: string,
+			scope: string,
+			fn: { awaits: number[] },
+			bound: Set<string>,
+		) => {
+			if (FUNCTIONS.has(node.type)) {
+				let name = node.type === "FunctionDeclaration" || node.type === "ObjectMethod"
+						|| node.type === "ClassMethod" || node.type === "ClassPrivateMethod"
+					? keyName((node.id ?? node.key) as Node)
+					: parent?.type === "VariableDeclarator" && key === "init"
+					? keyName(parent.id as Node)
+					: undefined;
+				if (name !== undefined) scope = `${name}()`;
+				fn = { awaits: [] };
+				bound = new Set(bound);
+			}
+			if (node.type === "AwaitExpression") fn.awaits.push(node.start ?? 0);
+			if (
+				node.type === "VariableDeclarator" && (node.id as Node).type === "Identifier" && node.init
+				&& mirrorGet(node.init as Node)
+			) bound.add((node.id as Node).name as string);
+			let at = () => ({
+				file,
+				line: node.loc?.start.line ?? 0,
+				scope,
+				written: source(node),
+				afterAwait: fn.awaits.some(start => start < (node.start ?? 0)),
+			});
+			if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {
+				let callee = bare(node.callee as Node);
+				let object = ["set", "delete", "clear"].includes(memberName(callee) ?? "")
+					? bare(callee.object as Node)
+					: undefined;
+				if (object?.type === "Identifier" && mirrors.has(object.name as string)) found.push(at());
+			}
+			if (node.type === "AssignmentExpression" || node.type === "UpdateExpression") {
+				let target = bare((node.left ?? node.argument) as Node);
+				while (target.type === "MemberExpression" || target.type === "OptionalMemberExpression") {
+					target = bare(target.object as Node);
+				}
+				if (target.type === "Identifier" && bound.has(target.name as string)) found.push(at());
+			}
+			for (let [childKey, child] of children(node)) {
+				walk(child, node, childKey, scope, fn, bound);
+			}
+		};
+		walk(program, undefined, "", "top level", { awaits: [] }, new Set());
+		return found;
+	});
+}

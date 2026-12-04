@@ -10,6 +10,7 @@ import type {
 	MachineTokens,
 	MachineVmProblem,
 	PendingMachineToken,
+	PlannerRecord,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -210,19 +211,18 @@ export class MemoryMachineStore implements MachineStore {
 		found.spentAt = new Date(now);
 		return true;
 	}
-	async plannerTurn(id: string, turn: number, saved: boolean | undefined, turnId?: string) {
+	async plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		let found = this.#machines.get(id);
-		if (!found || found.owner.kind !== "pool") return;
-		found.plannerTurn = turn;
-		if (saved === undefined) delete found.plannerSaved;
-		else found.plannerSaved = saved;
-		if (turnId === undefined) delete found.plannerTurnId;
-		else found.plannerTurnId = turnId;
-	}
-	async plannerSaved(id: string, turn: number, saved: boolean) {
-		let found = this.#machines.get(id);
-		if (!found || found.owner.kind !== "pool" || found.plannerTurn !== turn) return false;
-		found.plannerSaved = saved;
+		if (!found || found.owner.kind !== "pool" || found.plannerTurn !== ifTurn) return false;
+		delete found.plannerTurnId;
+		delete found.plannerSaved;
+		delete found.plannerJobs;
+		let { plannerJobs, ...rest } = record;
+		Object.assign(
+			found,
+			rest,
+			plannerJobs && Object.keys(plannerJobs).length ? { plannerJobs: { ...plannerJobs } } : {},
+		);
 		return true;
 	}
 	async reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {

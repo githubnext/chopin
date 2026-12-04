@@ -345,14 +345,23 @@ export type StoredMachine = {
 	/**
 	 * Whether the Planner a pool machine runs as its document's runner has its last turn saved
 	 * (true) or ended it not saved (false): none while that isn't known, from a turn's start until its
-	 * client says (`MachineStore.plannerSaved`).
+	 * client says, and from a background job's start (`MachineStore.plannerRecord`).
 	 */
 	plannerSaved?: boolean;
 	/** The number of the last turn begun (or Planner placed) there, which `plannerSaved` is of. */
 	plannerTurn?: number;
 	/** That turn's id, as its link sent it; none for a Planner placed there that has run no turn. */
 	plannerTurnId?: string;
+	/**
+	 * The background jobs of that Planner whose files aren't known saved, by session, each with its
+	 * turn begun last: from that turn's start until the job's own word on it says they are saved.
+	 */
+	plannerJobs?: Record<string, string>;
 };
+/** What storage keeps of the Planner a pool machine runs as its document's runner, written whole. */
+export type PlannerRecord =
+	& Required<Pick<StoredMachine, "plannerTurn">>
+	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs">;
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
 export type CreateMachine = Omit<
@@ -371,6 +380,7 @@ export type CreateMachine = Omit<
 	| "plannerSaved"
 	| "plannerTurn"
 	| "plannerTurnId"
+	| "plannerJobs"
 >;
 /** The size every new pool VM of an OS is made at: its cores, at 4 GB per core. */
 export type PoolSize = { cores: number; updatedAt?: Date; updatedBy?: string };

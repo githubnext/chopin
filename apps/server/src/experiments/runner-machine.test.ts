@@ -171,6 +171,64 @@ describe("a pool runner", () => {
 		expect(saved.effects.map(effect => effect.type)).toContain("end-planner-copy");
 	});
 
+	test("decides a turn's check and its start in one step: held where it starts nothing new, its life up by the clock included; else running from then, so a close keeps it (F5)", () => {
+		let attached =
+			run([[0, { ...LEASE, kind: "planner" }], [0, { type: "planner-attached", saved: true }]])
+				.state;
+		let begun = step(attached, { type: "turn-begin" }, 1);
+		expect(begun.effects).toEqual([]);
+		expect(begun.state).toMatchObject({ vm: "open", planner: "running-turn", saved: false });
+		// A close before it is sent keeps it, to its end.
+		let closed = step(begun.state, { type: "os-changed", covered: false }, 2).state;
+		expect(closed).toMatchObject({ vm: "closing", planner: "running-turn", stopping: false });
+		// Its life up by the clock, with no tick yet: it closes in the same step, and holds the turn.
+		let late = step(attached, { type: "turn-begin" }, POOL_RUNNER_MAX_LIFE_MS);
+		expect(late.state).toMatchObject({ vm: "closing", closeWhy: "max-life" });
+		expect(late.effects.map(effect => effect.type)).toContain("hold-turn");
+		expect(late.effects.map(effect => effect.type)).toContain("end-planner-copy");
+		// Closing already: held.
+		let closing = run([...turned(), [20, { type: "os-changed", covered: false }]]).state;
+		let held = step(closing, { type: "turn-begin" }, 21);
+		expect(held.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
+		expect(held.state.planner).toBe("idle");
+	});
+
+	test("counts a turn begun as running while it starts, and as ended once it neither starts nor runs", () => {
+		let facts = {
+			connected: true,
+			placed: true,
+			stopping: false,
+			here: true,
+			attached: true,
+			turnRunning: false,
+			turnStarting: true,
+			waiting: false,
+			ranTurn: true,
+			portable: true,
+			runs: 0,
+			runStarted: false,
+			queued: false,
+			revoked: false,
+			drained: false,
+			covered: true,
+		};
+		let attached =
+			run([[0, { ...LEASE, kind: "planner" }], [0, { type: "planner-attached", saved: true }]])
+				.state;
+		let begun = step(attached, { type: "turn-begin" }, 1).state;
+		expect(step(begun, { type: "observed", facts }, 2).state.planner).toBe("running-turn");
+		// Its start failed (its write, its payment, its send): it ended, unsaved unless its client says
+		// what it ran last is saved.
+		let failed = step(begun, {
+			type: "observed",
+			facts: { ...facts, turnStarting: false, portable: false },
+		}, 3).state;
+		expect(failed).toMatchObject({ planner: "idle", saved: false });
+		let unsent =
+			step(begun, { type: "observed", facts: { ...facts, turnStarting: false } }, 3).state;
+		expect(unsent).toMatchObject({ planner: "idle", saved: true });
+	});
+
 	test("is never spent under a running build, but once it ends", () => {
 		let closing = run([
 			[0, { ...LEASE, kind: "run" }],
@@ -426,6 +484,7 @@ describe("a pool runner", () => {
 			here: true,
 			attached: true,
 			turnRunning: false,
+			turnStarting: false,
 			waiting: false,
 			ranTurn: false,
 			portable: false,

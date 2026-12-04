@@ -899,22 +899,57 @@ export function machineContract(name: string, factory: StorageFactory) {
 				// One live runner per key.
 				expect(await storage.machines.lease(lease, second.id, runner, at)).toBe(false);
 				expect((await storage.machines.get(second.id))?.lease).toBeUndefined();
-				// Whether its Planner's last turn is saved: true, false, or not known, of a numbered turn.
+				// What it keeps of its Planner, written whole while its turn's number is the one it was
+				// decided from: saved, not saved, or not known, and the jobs whose files aren't saved.
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
-				await storage.machines.plannerTurn(first.id, 1, true);
+				expect(
+					await storage.machines.plannerRecord(first.id, { plannerTurn: 1, plannerSaved: true }, 2),
+				).toBe(false);
+				expect(await storage.machines.get(first.id)).not.toHaveProperty("plannerTurn");
+				expect(
+					await storage.machines.plannerRecord(
+						first.id,
+						{ plannerTurn: 1, plannerSaved: true },
+						undefined,
+					),
+				).toBe(true);
 				expect(await storage.machines.get(first.id)).toMatchObject({
 					plannerTurn: 1,
 					plannerSaved: true,
 				});
-				expect((await storage.machines.get(first.id))?.plannerTurnId).toBeUndefined();
-				await storage.machines.plannerTurn(first.id, 2, undefined, "turn-2");
+				expect(
+					await storage.machines.plannerRecord(first.id, {
+						plannerTurn: 2,
+						plannerTurnId: "turn-2",
+						plannerJobs: { "job-1": "job-turn-1" },
+					}, 1),
+				).toBe(true);
+				let second2 = await storage.machines.get(first.id);
+				expect(second2).toMatchObject({
+					plannerTurn: 2,
+					plannerTurnId: "turn-2",
+					plannerJobs: { "job-1": "job-turn-1" },
+				});
+				expect(second2?.plannerSaved).toBeUndefined();
+				// A write decided from turn 1's record, landing after turn 2 began, changes nothing.
+				expect(
+					await storage.machines.plannerRecord(first.id, { plannerTurn: 1, plannerSaved: true }, 1),
+				).toBe(false);
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
-				// A word of turn 1 that lands after turn 2 began changes nothing.
-				expect(await storage.machines.plannerSaved(first.id, 1, true)).toBe(false);
-				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
-				expect(await storage.machines.plannerSaved(first.id, 2, false)).toBe(true);
-				expect((await storage.machines.pool()).find(value => value.id === first.id))
-					.toMatchObject({ plannerTurn: 2, plannerTurnId: "turn-2", plannerSaved: false });
+				expect(
+					await storage.machines.plannerRecord(first.id, {
+						plannerTurn: 2,
+						plannerTurnId: "turn-2",
+						plannerSaved: false,
+					}, 2),
+				).toBe(true);
+				let written = (await storage.machines.pool()).find(value => value.id === first.id);
+				expect(written).toMatchObject({
+					plannerTurn: 2,
+					plannerTurnId: "turn-2",
+					plannerSaved: false,
+				});
+				expect(written?.plannerJobs).toBeUndefined();
 				// Spent once, final; then the key may have a new runner.
 				let spent = new Date("2026-01-05T04:00:00.000Z");
 				expect(await storage.machines.spend(first.id, spent)).toBe(true);

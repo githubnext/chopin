@@ -620,9 +620,13 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			// Storage takes a word of whether a turn saved later than it was given, as a slow write on
 			// another connection lands.
 			let late: Array<() => Promise<boolean>> = [];
-			let saved = env.storage.machines.plannerSaved.bind(env.storage.machines);
-			env.storage.machines.plannerSaved = async (id, turn, value) => {
-				late.push(() => saved(id, turn, value));
+			let write = env.storage.machines.plannerRecord.bind(env.storage.machines);
+			env.storage.machines.plannerRecord = async (id, record, ifTurn) => {
+				// A word that a turn saved; anything else is written as it comes.
+				if (record.plannerTurnId === undefined || record.plannerSaved !== true) {
+					return write(id, record, ifTurn);
+				}
+				late.push(() => write(id, record, ifTurn));
 				return true;
 			};
 			let { m1, link, session } = await unsavedTurn(env);
@@ -684,10 +688,10 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			await Bun.sleep(20);
 			// The second turn's start is slow to be stored, and the first turn's word comes meanwhile.
 			let release = Promise.withResolvers<void>();
-			let begin = env.storage.machines.plannerTurn.bind(env.storage.machines);
-			env.storage.machines.plannerTurn = async (...args) => {
+			let write = env.storage.machines.plannerRecord.bind(env.storage.machines);
+			env.storage.machines.plannerRecord = async (...args) => {
 				await release.promise;
-				return begin(...args);
+				return write(...args);
 			};
 			let second = session.doPromptTurn({ prompt: "two", skills: [], tools: [], emit: () => {} });
 			await Bun.sleep(20);
@@ -942,6 +946,373 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 			// Storage said saved, and the runner reads it back so: its client's link says the same.
 			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
 			expect(env.server.attachments.portable(doc)).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/**
+ * A turn's check and its send are apart: its link asks whether it may start, stores its start, and
+ * pays for it before it sends it. Its runner may close in between (its life is up, or its
+ * document's OS changes). The check and the turn's start are one step of the runner, so a turn
+ * let through is running there from then: a close keeps it to its end (F5).
+ */
+describe("a runner that closes between a turn's check and its send (F5)", () => {
+	/** A Planner on `pool-1` whose second turn's start is stored slowly, until `release`. */
+	async function slowSecondStart() {
+		let env = await poolServer();
+		let gate: PromiseWithResolvers<void> | undefined;
+		let reached = Promise.withResolvers<void>();
+		let write = env.storage.machines.plannerRecord.bind(env.storage.machines);
+		let armed = false;
+		env.storage.machines.plannerRecord = async (id, record, ifTurn) => {
+			// A turn's start: its id, its saved state not known.
+			let begins = record.plannerTurnId !== undefined && record.plannerSaved === undefined;
+			if (armed && begins && !gate) {
+				gate = Promise.withResolvers<void>();
+				reached.resolve();
+				await gate.promise;
+			}
+			return write(id, record, ifTurn);
+		};
+		await env.connectPool("pool-2");
+		let { m1, link, session } = await unsavedTurn(env);
+		let first = session.doPromptTurn({ prompt: "one", skills: [], tools: [], emit: () => {} });
+		let { turn: one } = await link.next("turn");
+		return {
+			env,
+			m1,
+			link,
+			one,
+			end: async (flushed: boolean) => {
+				link.send({ type: "turn-end", session: "s1", turn: one, status: "finished" });
+				await first;
+				link.send({
+					type: "flushed",
+					session: "s1",
+					turn: one,
+					flushed,
+					snapshot: flushed ? "snap-1" : null,
+					omitted: flushed ? [] : [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
+				});
+				await Bun.sleep(20);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+			},
+			/** The second turn is asked; its check lets it, and its start's write waits. */
+			second: async () => {
+				armed = true;
+				let asked = session.doPromptTurn({ prompt: "two", skills: [], tools: [], emit: () => {} });
+				await reached.promise;
+				return {
+					release: async () => {
+						gate!.resolve();
+						await asked;
+						return (await link.next("turn")).turn;
+					},
+				};
+			},
+		};
+	}
+
+	it("a turn let through before its runner's life was up runs, its Planner kept while it does", async () => {
+		let { env, m1, link, end, second } = await slowSecondStart();
+		try {
+			await end(true);
+			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
+			let two = await second();
+			// Meanwhile its life is up, and a settle tells it: it closes, keeping the turn under way.
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "running-turn",
+			});
+			let turn = await two.release();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "running-turn",
+				stopping: false,
+				pending: [],
+			});
+			expect(env.server.attachments.busy(env.channel.id)).toBe(true);
+			// It ends saved: its Planner stops there then, and nothing was lost.
+			link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-2",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("running-turn");
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("with its last turn unsaved, a turn let through before its runner closed is never stopped while it runs: the save bound counts from its end", async () => {
+		let { env, m1, link, end, second } = await slowSecondStart();
+		try {
+			// The first turn runs until five minutes before the runner's life is up, and ends unsaved.
+			env.advance(POOL_RUNNER_MAX_LIFE_MS - 5 * 60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await end(false);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			let two = await second();
+			env.advance(6 * 60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "running-turn",
+			});
+			let turn = await two.release();
+			// Past the first turn's save bound, the second still runs, and keeps its Planner.
+			env.advance(55 * 60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				planner: "running-turn",
+				stopping: false,
+				pending: [],
+			});
+			expect(env.notices).toEqual([]);
+			// It ends unsaved: the bound counts from then, and it drops only past it, saying so.
+			link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/**
+ * A background job's turn runs on the Planner's link, in a session of its own (`isolated`), with
+ * files of its own there: it is held on a runner that closes, as every turn is, but it is none of
+ * the Planner's turns. Its files are unsaved from its start until its own word says they are saved:
+ * not its end, not the Planner's word on its own turn, not a restart, nor a new Planner turn make
+ * them so. Until then the Planner isn't saved (M1, and the model's background jobs).
+ */
+describe("a background job's files on a runner", () => {
+	/** A Planner on `pool-1` whose own turn ended, said saved or not (none: not yet). */
+	async function plannerWithJob(said?: boolean) {
+		let env = await poolServer();
+		let { m1, link, session } = await unsavedTurn(env);
+		let running = session.doPromptTurn({ prompt: "hi", skills: [], tools: [], emit: () => {} });
+		let { turn: own } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn: own, status: "finished" });
+		await running;
+		let flushed = (session: string, turn: string, flushed: boolean) =>
+			link.send({
+				type: "flushed",
+				session,
+				turn,
+				flushed,
+				snapshot: flushed ? "snap" : null,
+				omitted: flushed ? [] : [{ reason: "uncommitted", path: "job.ts", bytes: 5 }],
+			});
+		if (said !== undefined) flushed("s1", own, said);
+		await Bun.sleep(20);
+		let started = link.next("start").then(start =>
+			link.send({ type: "started", session: start.session })
+		);
+		let job = await env.server.links.at(-1)!.startSession("job-1", {
+			channelId: env.channel.id,
+			isolated: true,
+		});
+		await started;
+		/** A turn of the job runs and ends; its word comes as `said` says (none: not yet). */
+		let jobTurn = async (said?: boolean) => {
+			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
+			await running;
+			if (said !== undefined) flushed("job-1", turn, said);
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			return turn;
+		};
+		/** The document's OS changes: its runner closes, and an idle saved Planner stops at once. */
+		let close = async () => {
+			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
+				login: "member",
+				body: { os: "windows" },
+			});
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+		};
+		return { env, m1, link, own, flushed, jobTurn, close };
+	}
+
+	it("leaves the Planner's own turn as stored, and only the job's own word makes its files saved", async () => {
+		let { env, m1, own, flushed, jobTurn } = await plannerWithJob(true);
+		try {
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerSaved: true,
+				plannerTurnId: own,
+			});
+			let clean = await jobTurn(true);
+			// The job's start made the Planner not known saved; its own word made its files saved.
+			let stored = await env.storage.machines.get(m1.id);
+			expect(stored).toMatchObject({ plannerTurnId: own });
+			expect(stored?.plannerJobs).toBeUndefined();
+			expect(stored?.plannerSaved).toBeUndefined();
+			expect(env.server.attachments.portable(env.channel.id)).toBe(true);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: true });
+			// A word of an older turn of the job says nothing.
+			let dirty = await jobTurn(false);
+			flushed("job-1", clean, true);
+			await Bun.sleep(20);
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerTurnId: own,
+				plannerJobs: { "job-1": dirty },
+			});
+			expect(env.server.attachments.portable(env.channel.id)).toBe(false);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a job that ended before its word leaves the Planner unsaved: a closing runner keeps it to its bound, then says what it dropped", async () => {
+		let { env, m1, jobTurn, close } = await plannerWithJob(true);
+		try {
+			await jobTurn();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			await close();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				stopping: false,
+			});
+			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("the Planner's late word on its own turn doesn't make a job's unsaved files saved", async () => {
+		let { env, m1, own, flushed, jobTurn, close } = await plannerWithJob();
+		try {
+			let job = await jobTurn(false);
+			flushed("s1", own, true);
+			await Bun.sleep(20);
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerJobs: { "job-1": job },
+			});
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			await close();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a job's unsaved files outlast a crash and a new Planner turn: the Planner is saved only once the job says so", async () => {
+		let { env, m1, jobTurn } = await plannerWithJob(true);
+		try {
+			let job = await jobTurn();
+			await env.restart("crash");
+			await m1.reconnect();
+			await m1.poll([env.channel.id]);
+			let next = await m1.backend(AGENT_FEATURES.portableIdle);
+			await next.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+			expect(env.server.attachments.portable(env.channel.id)).toBe(false);
+			// A new Planner turn, said saved, leaves the job's files as they were.
+			let started = next.next("start").then(start =>
+				next.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s2", {
+				channelId: env.channel.id,
+				isolated: false,
+			});
+			await started;
+			let running = session.doPromptTurn({ prompt: "more", skills: [], tools: [], emit: () => {} });
+			let { turn } = await next.next("turn");
+			next.send({ type: "turn-end", session: "s2", turn, status: "finished" });
+			await running;
+			next.send({
+				type: "flushed",
+				session: "s2",
+				turn,
+				flushed: true,
+				snapshot: "s",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.server.attachments.portable(env.channel.id)).toBe(false);
+			expect(env.runtime.runnerState(m1.id).saved).toBe(false);
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerJobs: { "job-1": job },
+			});
+			// The job's own word, on this link, makes them saved.
+			next.send({
+				type: "flushed",
+				session: "job-1",
+				turn: job,
+				flushed: true,
+				snapshot: "j",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.server.attachments.portable(env.channel.id)).toBe(true);
+			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/**
+ * What the server keeps of a runner's Planner's turns mirrors storage: it changes only once storage
+ * took the change, so a write that fails leaves both as they were (L2).
+ */
+describe("a runner's Planner record when storage fails", () => {
+	it("keeps what storage has when a word that the turn saved can't be stored: the next link is told it isn't known", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let running = session.doPromptTurn({ prompt: "hi", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+			await running;
+			env.storage.machines.plannerRecord = async () => {
+				throw new Error("DB down");
+			};
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
+			expect(await env.runtime.runnerSaving(env.channel.id, m1.id)).toEqual({ lastTurn: { turn } });
 		} finally {
 			await env.cleanup();
 		}
