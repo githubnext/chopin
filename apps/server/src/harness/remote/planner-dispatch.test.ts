@@ -956,6 +956,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 			login: "rival",
 			machine: null,
 			label: "rival-box",
+			owner: "rival",
 		});
 		expect(await laptop.poll([])).toEqual({ waiting: true });
 		expect(server.attachments.holder(channel.id)).toBe("rival");
@@ -1555,7 +1556,13 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		await visit();
 		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		expect((await choice("member")).planner)
-			.toEqual({ state: "starting", login: "rival", machine: null, label: "build-box" });
+			.toEqual({
+				state: "starting",
+				login: "rival",
+				machine: null,
+				label: "build-box",
+				owner: "rival",
+			});
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
 			login: "rival",
 			machineId: box.id,
@@ -1568,7 +1575,13 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		// A teammate's Planner on the machine is its requester's: the creator holds it, not rival.
 		expect(server.attachments.holder(channel.id)).toBe("member");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: null, label: "build-box" });
+			.toEqual({
+				state: "attached",
+				login: "member",
+				machine: null,
+				label: "build-box",
+				owner: "rival",
+			});
 	});
 
 	it("starts a teammate's Planner only while its requester is signed in to Chopin, as a guest launch", async () => {
@@ -1887,7 +1900,13 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await stillRuns()).toBe(true);
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: null, label: "build-box" });
+			.toEqual({
+				state: "attached",
+				login: "member",
+				machine: null,
+				label: "build-box",
+				owner: "rival",
+			});
 
 		await room.answer(card!.id, [0]);
 		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });

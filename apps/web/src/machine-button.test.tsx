@@ -96,6 +96,16 @@ test("the menu says where the line placed the Planner, read-only, and offers no 
 		placementSentence(
 			elsewhere({ state: "starting", login: "rival", machine: null, label: "rack" }).state,
 		),
+		// A guest's Planner names its holder, and the machine's owner says whose it is.
+		placementSentence(
+			elsewhere({
+				state: "attached",
+				login: "member",
+				machine: null,
+				label: "rack",
+				owner: "rival",
+			}).state,
+		),
 		placementSentence(
 			elsewhere({
 				state: "starting",
@@ -110,6 +120,7 @@ test("the menu says where the line placed the Planner, read-only, and offers no 
 	];
 	expect(sentences).toEqual([
 		"Replies come from your build-box.",
+		"Replies come from @rival's rack.",
 		"Replies come from @rival's rack.",
 		"Replies come from the pool.",
 		"Replies wait for a machine, 2 ahead.",
