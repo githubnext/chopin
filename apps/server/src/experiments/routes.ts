@@ -1185,8 +1185,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let starts = new Map<string, DocumentStart>();
 	/**
-	 * A document's Planner's start ends: it attached, nobody has used its document for a while, its
-	 * document was deleted, or an operator reset the pool's start breaker. Every record of it goes:
+	 * A document's Planner's start ends: it attached, nobody has used its document for a while (unless
+	 * it stalled), its document was deleted, an operator reset the pool's start breaker, or someone
+	 * asked for a stalled one again. Every record of it goes:
 	 * its own (`starts`), and what each machine said or Chopin saw of starting it
 	 * (`forgetStartFailure`).
 	 */
@@ -2199,7 +2200,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (now - seen < PLANNER_IDLE_MS) continue;
 			inUse.delete(documentId);
 			runnerReleased.delete(documentId);
-			forgetStart(documentId);
+			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
+			// the document's deletion lifts it, so the reset still finds it and asks again for what
+			// waits in its line, and opening it while the fault lasts takes no new runner.
+			if (stalledSince(documentId) === undefined) forgetStart(documentId);
 			yielding.delete(plannerItem(documentId));
 			let machineId = defaults.get(documentId);
 			defaults.delete(documentId);

@@ -110,7 +110,10 @@ function ownWords() {
 				}
 			})();
 			return [
-				...text(row("\u0000", "\u0000", "\u0000")).split("\u0000"),
+				// A value no row knows reads as `undefined`, which is no word of its own.
+				...text(row("\u0000", "\u0000", "\u0000")).replaceAll("undefined", "\u0000").split(
+					"\u0000",
+				),
 				...bare.includes("undefined") ? [] : [bare],
 			].map(part => part.trim()).filter(part => /[A-Za-z]/.test(part))
 				.map(part => ({ table, code, part }));

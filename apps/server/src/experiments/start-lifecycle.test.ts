@@ -5,11 +5,12 @@ import { parse } from "@babel/parser";
 
 type Node = { type: string; [key: string]: unknown };
 
-/** The routes' syntax tree, as `@babel/parser` reads it. */
-const ROUTES = parse(readFileSync(join(import.meta.dir, "routes.ts"), "utf8"), {
+/** The routes' syntax tree, as `@babel/parser` reads it: parsed within the test, under its budget. */
+let parsed: Node | undefined;
+const routes = () => (parsed ??= parse(readFileSync(join(import.meta.dir, "routes.ts"), "utf8"), {
 	sourceType: "module",
 	plugins: ["typescript"],
-}) as unknown as Node;
+}) as unknown as Node);
 
 function* nodes(node: Node): Generator<Node> {
 	yield node;
@@ -41,7 +42,7 @@ function calls(node: Node, callee: string, on?: string) {
 
 /** The function declared as `named`. */
 function declared(named: string): Node {
-	let found = [...nodes(ROUTES)].find(node =>
+	let found = [...nodes(routes())].find(node =>
 		node.type === "FunctionDeclaration" && name(node.id) === named
 	);
 	if (!found) throw new Error(`no function ${named}`);
@@ -52,7 +53,7 @@ test(
 	"a document's Planner's start is one lifecycle: every record of it goes on every event that ends it",
 	() => {
 		// Every per-document map of its start, as the routes declare them.
-		let maps = [...nodes(ROUTES)].flatMap(node =>
+		let maps = [...nodes(routes())].flatMap(node =>
 			node.type === "VariableDeclarator" && name(node.id)?.startsWith("start")
 				&& (node.init as Node | null)?.type === "NewExpression"
 				&& name((node.init as Node).callee) === "Map"
@@ -73,10 +74,10 @@ test(
 		}
 		// Every event that ends it calls it: the Planner attaching, its document unused, deleted, and
 		// the operator's reset.
-		let attached = [...nodes(ROUTES)].find(node =>
+		let attached = [...nodes(routes())].find(node =>
 			node.type === "SwitchCase" && (node.test as Node | null)?.value === "planner-started"
 		)!;
-		let reset = [...nodes(ROUTES)].find(node =>
+		let reset = [...nodes(routes())].find(node =>
 			node.type === "CallExpression" && name(node.callee) === "route"
 			&& (node.arguments as Node[])[1]?.value === "/api/pool/start-breaker/reset"
 		)!;

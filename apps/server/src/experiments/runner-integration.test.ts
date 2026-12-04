@@ -2197,7 +2197,7 @@ describe("the pool's start breaker", () => {
 		);
 	}
 
-	it("an operator's reset clears every document's start stall, and asks again at once for one whose message waits for its Planner", async () => {
+	it("an operator's reset clears every document's start stall, unused for a while or not, and asks again at once for one whose message waits for its Planner", async () => {
 		let env = await poolServer();
 		let said = spyOn(console, "info").mockImplementation(() => {});
 		try {
@@ -2213,6 +2213,9 @@ describe("the pool's start breaker", () => {
 			let link = await host.backend(undefined, starts);
 			await link.next("attached");
 			await stalled(env, waiting, 4);
+			// Nobody has either open since: idling ends no stall.
+			env.advance(PLANNER_IDLE_MS);
+			await env.runtime.sweep();
 			// A message waits in Waiting's line for its Planner.
 			await env.storage.chatQueue.put(env.lease as never, {
 				channelId: waiting,
@@ -2229,9 +2232,11 @@ describe("the pool's start breaker", () => {
 			// Asked for again at once: a spare takes it, with nothing sent again.
 			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([waiting]);
-			// The other, with nothing waiting but still in use, is no longer stalled: it takes the next
-			// runner as any document in use does.
-			expect((await env.runtime.plannerStarting(quiet))?.failure).toBeUndefined();
+			// The other, with nothing waiting, isn't asked for: no longer stalled, it is placed again
+			// once its people use it.
+			expect(await env.runtime.runnerStatus(quiet)).toEqual({ os: "linux" });
+			expect(await env.runtime.plannerStarting(quiet)).toBeUndefined();
+			await env.runtime.plannerUsed(quiet, false, "U_member");
 			let next = await env.connectPool("pool-7");
 			expect((await next.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([quiet]);
@@ -2245,6 +2250,31 @@ describe("the pool's start breaker", () => {
 			await env.cleanup();
 		}
 	});
+
+	it(
+		"keeps a stall through a while unused: opened again while the fault lasts, it takes no new runner until someone asks",
+		async () => {
+			let env = await poolServer();
+			try {
+				let doc = env.channel.id;
+				await stalled(env, doc, 1);
+				// Nobody has it open for a while; then someone opens it, which isn't asking.
+				env.advance(PLANNER_IDLE_MS);
+				await env.runtime.sweep();
+				await env.runtime.plannerUsed(doc, false, "U_member");
+				expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
+				let spare = await env.connectPool("pool-3");
+				expect(await spare.poll([])).toEqual({ waiting: true });
+				// Asking for it lifts the stall.
+				await env.runtime.plannerUsed(doc, true, "U_member");
+				expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+					.toEqual([doc]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 
 	it("waits twice as long when its try fails too, and an operator can close it at once", async () => {
 		let { env } = await opened();
