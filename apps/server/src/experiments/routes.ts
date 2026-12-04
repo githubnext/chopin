@@ -111,10 +111,10 @@ import {
 	closingAt,
 	holds,
 	launched,
-	live,
 	mayRevoke,
 	owed,
 	owes,
+	plannerUnsaved,
 	restore,
 	runnerDocument,
 	runnerLease,
@@ -987,6 +987,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					);
 					if (effect.notice === "start-deadline" || effect.notice === "start-failed") {
 						runnerStartMissed(effect.document, machineId, effect.notice);
+					} else if (effect.why === "gone" && effect.notice === "unsaved-dropped") {
+						lostUnsaved(effect.document, true);
 					} else {
 						options.plannerNotice?.(
 							effect.document,
@@ -1001,6 +1003,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				case "planner-started":
 					// It started: its misses so far are forgiven, and Planners start on the pool.
 					if (effect.document) forgetStart(effect.document);
+					if (effect.document) toldLost.delete(effect.document);
 					plannerStartedOnPool();
 					break;
 				case "released":
@@ -1902,16 +1905,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolCopies.set(item.id, { machineId, item, after: "move" });
 		connections.wakePool();
 	}
+	/** Documents told their Planner's unsaved files went with a lost machine, until it attaches again. */
+	let toldLost = new Set<string>();
 	/**
 	 * A document's Planner's machine is gone: if its client said its last turn's file changes
-	 * weren't saved, its people are told they are gone with it, once, however many machines it is
-	 * then lost on before it attaches again.
+	 * weren't saved, or its runner's record says so (`unsaved`), its people are told they are gone
+	 * with it, once, however many machines it is then lost on before it attaches again.
 	 */
-	function lostUnsaved(documentId: string) {
+	function lostUnsaved(documentId: string, unsaved = false) {
 		let attachments = options.attachments?.();
-		if (!attachments?.unsaved(documentId)) return;
+		if (!unsaved && !attachments?.unsaved(documentId)) return;
+		attachments?.forgetUnsaved(documentId);
+		if (toldLost.has(documentId)) return;
+		toldLost.add(documentId);
 		options.plannerNotice?.(documentId, NOTICES["machine-lost-unsaved"]());
-		attachments.forgetUnsaved(documentId);
 	}
 	/**
 	 * What GitHub last said of `key`'s push check (the repository as it names it, when they can),
@@ -2217,7 +2224,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let attached = options.attachments?.();
 			if (
 				options.documentOpen?.(documentId) || attached?.waiting(documentId)
-				|| attached?.busy(documentId)
+				|| attached?.busy(documentId) || attached?.starting(documentId)
 			) {
 				inUse.set(documentId, now);
 				continue;
@@ -2234,7 +2241,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// release time: nobody uses it.
 			await connections.locked("pool", async () => {
 				for (let [runner, state] of Array.from(runnerStates ?? [])) {
-					if (runnerDocument(state) !== documentId || state.vm !== "open") continue;
+					if (runnerDocument(state) !== documentId) continue;
 					await runnerEvent(runner, { type: "unused" });
 					await runnerEvent(runner, { type: "tick" });
 				}
@@ -2254,14 +2261,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * Whether a document's Planner is idle on a live runner with files of its last turn only there,
-	 * as its client said (`portable-idle`): one whose client can't say is taken as it always was.
+	 * Whether a document's Planner on a live runner has files of its last turn only there, as its
+	 * client said (`portable-idle`) and its runner hasn't heard saved since, a turn that just ended
+	 * included: one whose client can't say is taken as it always was.
 	 */
 	function unsavedOnRunner(documentId: string) {
 		return !!options.attachments?.()?.unsaved(documentId)
 			&& Array.from(runnerStates?.values() ?? []).some(state =>
-				runnerDocument(state) === documentId && live(state) && state.planner === "idle"
-				&& !state.saved
+				runnerDocument(state) === documentId && plannerUnsaved(state)
 			);
 	}
 	/**

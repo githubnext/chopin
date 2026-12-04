@@ -399,6 +399,14 @@ export function spare(state: RunnerState): boolean {
 	return state.vm === "spare" && !state.draining && !state.gone && state.pending.length === 0;
 }
 
+/**
+ * Whether a VM's Planner there holds what it hasn't saved, as its record here says: its last turn,
+ * ended or running, not saved since, or read back after a restart as not saved.
+ */
+export function plannerUnsaved(state: RunnerState): boolean {
+	return live(state) && state.planner !== "none" && !state.saved;
+}
+
 /** Whether a launch of its document has started on a VM (its Planner attached, or a run started). */
 export function launched(state: RunnerState): boolean {
 	return state.started;
@@ -852,7 +860,9 @@ export function step(
 			state.queued = false;
 			delete state.quietSince;
 			effects.push({ type: "requeue-or-report" });
-			stop(false);
+			// What its Planner hadn't saved goes with it, said, as its record here knows it, read back
+			// after a restart included.
+			stop(state.planner !== "none" && !state.saved);
 			for (; state.runs > 0; state.runs--) owe({ type: "end-run-copy", withdraw: RUN_COPY });
 			effects.push({ type: "announce" });
 			spend();
