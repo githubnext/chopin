@@ -446,7 +446,7 @@ When a document is archived or deleted (never on reset, 30-day expiry, or unpair
 The connector mints a 15-minute `chopin_p_` token via `POST /api/connector/planner` (`Authorization: Bearer <machine token>`, `{ "document": "<id or URL>" }`), stored by SHA-256 digest in `planner_credentials` so restarts accept unexpired tokens immediately.
 
 - A machine's own Planner connects under its owner's GitHub authorization for the machine.
-- A teammate's Planner on a shared machine (a guest launch, carrying `guest: true`) connects under the requester's own live Chopin sign-in, never the owner's. While the requester is signed out, Chopin refuses with `409 requester-sign-in-required`; once Chopin stops running that teammate's Planner on the machine, it refuses with `409 run-unknown`. Its attach is refused with `unsupported-version` unless the client negotiates `ai-credentials` and `turn-launches` (see [Teammates' work on a shared machine](github-app-identity.md#teammates-work-on-a-shared-machine)).
+- A guest Planner on someone else's machine or a pool machine (carrying `guest: true`) connects under the requester's own live Chopin sign-in, never the owner's. While the requester is signed out, Chopin refuses with `409 requester-sign-in-required`; once Chopin stops running that Planner on the machine, it refuses with `409 run-unknown`. Its attach is refused with `unsupported-version` unless the client negotiates `ai-credentials` and `turn-launches` (see [Guest launches](github-app-identity.md#guest-launches)).
 
 ### What the backend must do
 
