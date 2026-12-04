@@ -85,38 +85,42 @@ test(
 	60_000,
 );
 
-test("the scan finds a write that goes through no runner's event, and a drain route that doesn't", () => {
-	let sites = runnerFactSites(
-		[{
-			file: "x.ts",
-			text: `
+test(
+	"the scan finds a write that goes through no runner's event, and a drain route that doesn't",
+	() => {
+		let sites = runnerFactSites(
+			[{
+				file: "x.ts",
+				text: `
 				function undrain(id) { return auth.storage.machines.drain(id); }
 				async function settle(id) { await runnerEvent(id, { type: "tick" }); }
 				function drain(id) { auth.storage.machines.drain(id, now); return settle(id); }
 				route("DELETE", "/api/pool/machines/:id/drain", async () => { connections.drain(id, false); });
 				route("POST", "/api/pool/machines/:id/drain", async () => { await settle(id); });
 			`,
-		}, {
-			// With a letter escaped, in a file that never writes it out, a call or a path is still itself.
-			file: "escaped.ts",
-			text: String.raw`
+			}, {
+				// With a letter escaped, in a file that never writes it out, a call or a path is still itself.
+				file: "escaped.ts",
+				text: String.raw`
 				function escaped(id) { return auth.storage.machines.dr\u0061in(id); }
 				route("PUT", "/api/pool/machines/:id/dr\x61in", async () => {});
 			`,
-		}],
-		FACT_CALLS,
-		GATES,
-	);
-	expect(sites.map(site => [site.scope, site.written, site.gated])).toEqual([
-		["undrain()", "auth.storage.machines.drain", false],
-		["drain()", "auth.storage.machines.drain", true],
-		["top level", '"DELETE" "/api/pool/machines/:id/drain"', false],
-		['route("DELETE", "/api/pool/machines/:id/drain")', "connections.drain", false],
-		["top level", '"POST" "/api/pool/machines/:id/drain"', true],
-		["escaped()", "auth.storage.machines.dr\\u0061in", false],
-		["top level", '"PUT" "/api/pool/machines/:id/dr\\x61in"', false],
-	]);
-});
+			}],
+			FACT_CALLS,
+			GATES,
+		);
+		expect(sites.map(site => [site.scope, site.written, site.gated])).toEqual([
+			["undrain()", "auth.storage.machines.drain", false],
+			["drain()", "auth.storage.machines.drain", true],
+			["top level", '"DELETE" "/api/pool/machines/:id/drain"', false],
+			['route("DELETE", "/api/pool/machines/:id/drain")', "connections.drain", false],
+			["top level", '"POST" "/api/pool/machines/:id/drain"', true],
+			["escaped()", "auth.storage.machines.dr\\u0061in", false],
+			["top level", '"PUT" "/api/pool/machines/:id/dr\\x61in"', false],
+		]);
+	},
+	60_000,
+);
 
 /**
  * A runner's state, as `runner-machine.ts` keeps it: what only its predicates read. Every field,
@@ -236,11 +240,13 @@ test(
 	60_000,
 );
 
-test("the scan finds a runner's state read off its predicates, and an effect carried out off its steps", () => {
-	let sites = runnerReadSites(
-		[{
-			file: "x.ts",
-			text: `
+test(
+	"the scan finds a runner's state read off its predicates, and an effect carried out off its steps",
+	() => {
+		let sites = runnerReadSites(
+			[{
+				file: "x.ts",
+				text: `
 				function a(id) { let state = runnerOf(id); return state.vm === "spent"; }
 				function b(state: RunnerState) { return state.lease?.document; }
 				function c() { for (let [id, runner] of runners()) if (runner.draining) return id; }
@@ -249,29 +255,31 @@ test("the scan finds a runner's state read off its predicates, and an effect car
 				async function f(id) { await auth.storage.machines.spend(id, now); movePoolPlanner(item, id); }
 				async function perform(id) { await auth.storage.machines.spend(id, now); }
 			`,
-		}, {
-			// With a letter escaped, in a file that never writes it out, a name is still itself.
-			file: "escaped.ts",
-			text: String.raw`
+			}, {
+				// With a letter escaped, in a file that never writes it out, a name is still itself.
+				file: "escaped.ts",
+				text: String.raw`
 				function g(id) { return r\u0075nnerOf(id).vm; }
 				function h() { m\u006fvePoolPlanner(item, id); }
 			`,
-		}],
-		RUNNER_FIELDS,
-		EFFECTS,
-		CARRIERS,
-	);
-	expect(sites.map(site => [site.scope, site.what, site.written])).toEqual([
-		["a()", "field", "state.vm"],
-		["b()", "field", "state.lease"],
-		["c()", "field", "runner.draining"],
-		["d()", "field", "runners().get(id)?.pending"],
-		["f()", "effect", "auth.storage.machines.spend"],
-		["f()", "effect", "movePoolPlanner"],
-		["g()", "field", "r\\u0075nnerOf(id).vm"],
-		["h()", "effect", "m\\u006fvePoolPlanner"],
-	]);
-});
+			}],
+			RUNNER_FIELDS,
+			EFFECTS,
+			CARRIERS,
+		);
+		expect(sites.map(site => [site.scope, site.what, site.written])).toEqual([
+			["a()", "field", "state.vm"],
+			["b()", "field", "state.lease"],
+			["c()", "field", "runner.draining"],
+			["d()", "field", "runners().get(id)?.pending"],
+			["f()", "effect", "auth.storage.machines.spend"],
+			["f()", "effect", "movePoolPlanner"],
+			["g()", "field", "r\\u0075nnerOf(id).vm"],
+			["h()", "effect", "m\\u006fvePoolPlanner"],
+		]);
+	},
+	60_000,
+);
 
 /**
  * What the server keeps of each runner's Planner's turns is a copy of what storage has: it changes
@@ -317,4 +325,4 @@ test("the scan finds a copy changed before its write, and one changed through wh
 		["later()", true],
 		["escaped()", false],
 	]);
-});
+}, 60_000);

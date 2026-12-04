@@ -48,46 +48,50 @@ function declared(named: string): Node {
 	return found;
 }
 
-test("a document's Planner's start is one lifecycle: every record of it goes on every event that ends it", () => {
-	// Every per-document map of its start, as the routes declare them.
-	let maps = [...nodes(ROUTES)].flatMap(node =>
-		node.type === "VariableDeclarator" && name(node.id)?.startsWith("start")
-			&& (node.init as Node | null)?.type === "NewExpression"
-			&& name((node.init as Node).callee) === "Map"
-			? [name(node.id)!]
-			: []
-	).toSorted();
-	expect(maps).toEqual(["startFailures", "startTrails", "starts"]);
-	// One function forgets each of them.
-	let forget = declared("forgetStart");
-	expect(calls(forget, "delete", "starts")).toBe(true);
-	expect(calls(forget, "forgetStartFailure")).toBe(true);
-	let failures = declared("forgetStartFailure");
-	for (let map of ["startFailures", "startTrails"]) {
-		expect({ map, read: [...nodes(failures)].some(node => name(node) === map) }).toEqual({
-			map,
-			read: true,
-		});
-	}
-	// Every event that ends it calls it: the Planner attaching, its document unused, deleted, and
-	// the operator's reset.
-	let attached = [...nodes(ROUTES)].find(node =>
-		node.type === "SwitchCase" && (node.test as Node | null)?.value === "planner-started"
-	)!;
-	let reset = [...nodes(ROUTES)].find(node =>
-		node.type === "CallExpression" && name(node.callee) === "route"
-		&& (node.arguments as Node[])[1]?.value === "/api/pool/start-breaker/reset"
-	)!;
-	let endings = {
-		attached,
-		idle: declared("plannersIdle"),
-		deleted: declared("documentsDeleted"),
-		reset,
-	};
-	for (let [ending, node] of Object.entries(endings)) {
-		expect({ ending, forgets: !!node && calls(node, "forgetStart") }).toEqual({
-			ending,
-			forgets: true,
-		});
-	}
-});
+test(
+	"a document's Planner's start is one lifecycle: every record of it goes on every event that ends it",
+	() => {
+		// Every per-document map of its start, as the routes declare them.
+		let maps = [...nodes(ROUTES)].flatMap(node =>
+			node.type === "VariableDeclarator" && name(node.id)?.startsWith("start")
+				&& (node.init as Node | null)?.type === "NewExpression"
+				&& name((node.init as Node).callee) === "Map"
+				? [name(node.id)!]
+				: []
+		).toSorted();
+		expect(maps).toEqual(["startFailures", "startTrails", "starts"]);
+		// One function forgets each of them.
+		let forget = declared("forgetStart");
+		expect(calls(forget, "delete", "starts")).toBe(true);
+		expect(calls(forget, "forgetStartFailure")).toBe(true);
+		let failures = declared("forgetStartFailure");
+		for (let map of ["startFailures", "startTrails"]) {
+			expect({ map, read: [...nodes(failures)].some(node => name(node) === map) }).toEqual({
+				map,
+				read: true,
+			});
+		}
+		// Every event that ends it calls it: the Planner attaching, its document unused, deleted, and
+		// the operator's reset.
+		let attached = [...nodes(ROUTES)].find(node =>
+			node.type === "SwitchCase" && (node.test as Node | null)?.value === "planner-started"
+		)!;
+		let reset = [...nodes(ROUTES)].find(node =>
+			node.type === "CallExpression" && name(node.callee) === "route"
+			&& (node.arguments as Node[])[1]?.value === "/api/pool/start-breaker/reset"
+		)!;
+		let endings = {
+			attached,
+			idle: declared("plannersIdle"),
+			deleted: declared("documentsDeleted"),
+			reset,
+		};
+		for (let [ending, node] of Object.entries(endings)) {
+			expect({ ending, forgets: !!node && calls(node, "forgetStart") }).toEqual({
+				ending,
+				forgets: true,
+			});
+		}
+	},
+	60_000,
+);

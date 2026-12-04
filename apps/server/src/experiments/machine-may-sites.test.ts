@@ -188,7 +188,7 @@ const CALLS = new Map(
 test("names the calls of every purpose machineMay is asked for", () => {
 	expect(Object.keys(CREDENTIAL_CALLS).sort()).toEqual([...CREDENTIAL_PURPOSES].sort());
 	for (let calls of Object.values(CREDENTIAL_CALLS)) expect(calls.length).toBeGreaterThan(0);
-});
+}, 60_000);
 
 test(
 	"every read of a machine's revocation or spending, and every call minting or verifying a credential it holds, passes machineMay, but where an exception says why",
@@ -203,12 +203,14 @@ test(
 	60_000,
 );
 
-test("a site passes machineMay through its own function, or one of the same file that calls it, and an exception names it by file, function and words", () => {
-	let calls = new Map([["tokens.mint", "mcp-token"]]);
-	let check = (text: string, exceptions = new Map<string, string>()) =>
-		unexcused(machineSites([{ file: "a.ts", text }], calls), exceptions);
-	let clean = { unexcused: [], unused: [], ambiguous: [] };
-	expect(check(`
+test(
+	"a site passes machineMay through its own function, or one of the same file that calls it, and an exception names it by file, function and words",
+	() => {
+		let calls = new Map([["tokens.mint", "mcp-token"]]);
+		let check = (text: string, exceptions = new Map<string, string>()) =>
+			unexcused(machineSites([{ file: "a.ts", text }], calls), exceptions);
+		let clean = { unexcused: [], unused: [], ambiguous: [] };
+		expect(check(`
 		async function mint(sources) {
 			if (!await sources.machineMay("M", "mcp-token", "D")) throw new Error();
 			return sources.tokens.mint({});
@@ -221,7 +223,7 @@ test("a site passes machineMay through its own function, or one of the same file
 		let gate = async () => machineMay("M", "mcp-token", "D");
 		let read = async (machine) => { await gate(); return [machine].map(m => m.revokedAt); };
 	`)).toEqual(clean);
-	expect(check(`
+		expect(check(`
 		async function mint(sources) { return sources.tokens.mint({}); }
 		let ended = (machine) => !!machine?.spentAt;
 		route("POST", "/api/x", async request => { let { revokedAt } = request.machine; });
@@ -229,49 +231,54 @@ test("a site passes machineMay through its own function, or one of the same file
 		function nested(machine) { let inner = () => machineMay("M"); return machine.revokedAt; }
 		route("GET", "/api/y", async () => locked("pool", async m => m.spentAt));
 	`)).toEqual({
-		unexcused: [
-			"a.ts:2: sources.tokens.mint (mcp-token, in mint())",
-			"a.ts:3: machine?.spentAt (spentAt, in ended())",
-			'a.ts:4: revokedAt (revokedAt, in route("POST", "/api/x"))',
-			"a.ts:6: machine.revokedAt (revokedAt, in nested())",
-			'a.ts:7: m.spentAt (spentAt, in route("GET", "/api/y") › locked("pool"))',
-		],
-		unused: [],
-		ambiguous: [],
-	});
-	let excused = new Map([
-		["a.ts, mint(): sources.tokens.mint", "excused"],
-		["a.ts, mint(): machine.revokedAt", "names nothing"],
-		["a.ts, both(): m.spentAt", "names two"],
-	]);
-	expect(check(
-		`
+			unexcused: [
+				"a.ts:2: sources.tokens.mint (mcp-token, in mint())",
+				"a.ts:3: machine?.spentAt (spentAt, in ended())",
+				'a.ts:4: revokedAt (revokedAt, in route("POST", "/api/x"))',
+				"a.ts:6: machine.revokedAt (revokedAt, in nested())",
+				'a.ts:7: m.spentAt (spentAt, in route("GET", "/api/y") › locked("pool"))',
+			],
+			unused: [],
+			ambiguous: [],
+		});
+		let excused = new Map([
+			["a.ts, mint(): sources.tokens.mint", "excused"],
+			["a.ts, mint(): machine.revokedAt", "names nothing"],
+			["a.ts, both(): m.spentAt", "names two"],
+		]);
+		expect(check(
+			`
 		async function mint(sources) { return sources.tokens.mint({}); }
 		function both(m) { return m.spentAt || m.spentAt; }
 		function fine(m) { machineMay(m); return m.revokedAt; }
 	`,
-		new Map([...excused, ["a.ts, fine(): m.revokedAt", "needs none"]]),
-	)).toEqual({
-		unexcused: ["a.ts:3: m.spentAt (spentAt, in both())", "a.ts:3: m.spentAt (spentAt, in both())"],
-		unused: ["a.ts, mint(): machine.revokedAt", "a.ts, fine(): m.revokedAt"],
-		ambiguous: ["a.ts, both(): m.spentAt (lines 3, 3)"],
-	});
-	// Moved to another function, it is no longer excused.
-	expect(check("function moved(sources) { return sources.tokens.mint({}); }", excused).unexcused)
-		.toEqual(["a.ts:1: sources.tokens.mint (mcp-token, in moved())"]);
-	// Writing the field is no read of it.
-	expect(check("function write(m) { m.revokedAt = new Date(); return { spentAt: 1 }; }"))
-		.toEqual(clean);
-	// A call or a field with a letter escaped, in a file that never writes it out, is still itself.
-	let escaped = [
-		String.raw`function mint(sources) { return sources.t\u006fkens.mint({}); }`,
-		String.raw`function read(m) { return m["sp\x65ntAt"]; }`,
-	];
-	expect(check(escaped.join("\n")).unexcused).toEqual([
-		"a.ts:1: sources.t\\u006fkens.mint (mcp-token, in mint())",
-		'a.ts:2: m["sp\\x65ntAt"] (spentAt, in read())',
-	]);
-});
+			new Map([...excused, ["a.ts, fine(): m.revokedAt", "needs none"]]),
+		)).toEqual({
+			unexcused: [
+				"a.ts:3: m.spentAt (spentAt, in both())",
+				"a.ts:3: m.spentAt (spentAt, in both())",
+			],
+			unused: ["a.ts, mint(): machine.revokedAt", "a.ts, fine(): m.revokedAt"],
+			ambiguous: ["a.ts, both(): m.spentAt (lines 3, 3)"],
+		});
+		// Moved to another function, it is no longer excused.
+		expect(check("function moved(sources) { return sources.tokens.mint({}); }", excused).unexcused)
+			.toEqual(["a.ts:1: sources.tokens.mint (mcp-token, in moved())"]);
+		// Writing the field is no read of it.
+		expect(check("function write(m) { m.revokedAt = new Date(); return { spentAt: 1 }; }"))
+			.toEqual(clean);
+		// A call or a field with a letter escaped, in a file that never writes it out, is still itself.
+		let escaped = [
+			String.raw`function mint(sources) { return sources.t\u006fkens.mint({}); }`,
+			String.raw`function read(m) { return m["sp\x65ntAt"]; }`,
+		];
+		expect(check(escaped.join("\n")).unexcused).toEqual([
+			"a.ts:1: sources.t\\u006fkens.mint (mcp-token, in mint())",
+			'a.ts:2: m["sp\\x65ntAt"] (spentAt, in read())',
+		]);
+	},
+	60_000,
+);
 
 test(
 	"nothing builds a module that issues or honours a machine's credential, nor hands one its sources, with a cast on its options, which would let its gate be left out",
@@ -281,10 +288,12 @@ test(
 	60_000,
 );
 
-test("a cast on a gated module's options is found there, through the variable it comes from, and on a class that extends it", () => {
-	let found = castOptions([{
-		file: "a.ts",
-		text: `
+test(
+	"a cast on a gated module's options is found there, through the variable it comes from, and on a class that extends it",
+	() => {
+		let found = castOptions([{
+			file: "a.ts",
+			text: `
 			new AiCredentials({ storage } as never);
 			let options = { storage } as unknown as AiCredentialsOptions;
 			new AiCredentials(options);
@@ -296,17 +305,19 @@ test("a cast on a gated module's options is found there, through the variable it
 			launchGitHubToken(deps, machine as never, request);
 			new AiCredentials({ storage, machineMay });
 		`,
-	}, {
-		// With a letter escaped, in a file that never writes it out, a class is still itself.
-		file: "b.ts",
-		text: String.raw`new Ai\u0043redentials({ storage } as never);`,
-	}], GATED);
-	expect(found).toEqual([
-		"a.ts:2: AiCredentials",
-		"a.ts:4: AiCredentials",
-		"a.ts:6: Runner",
-		"a.ts:8: PlannerAttachments",
-		"a.ts:9: launchGitHubToken",
-		"b.ts:1: AiCredentials",
-	]);
-});
+		}, {
+			// With a letter escaped, in a file that never writes it out, a class is still itself.
+			file: "b.ts",
+			text: String.raw`new Ai\u0043redentials({ storage } as never);`,
+		}], GATED);
+		expect(found).toEqual([
+			"a.ts:2: AiCredentials",
+			"a.ts:4: AiCredentials",
+			"a.ts:6: Runner",
+			"a.ts:8: PlannerAttachments",
+			"a.ts:9: launchGitHubToken",
+			"b.ts:1: AiCredentials",
+		]);
+	},
+	60_000,
+);

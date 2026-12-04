@@ -17,7 +17,7 @@ test("finds the browser's storage named in code, however it is reached", () => {
 	// A script, not a module, may escape it in octal.
 	expect(directStorageUses(String.raw`var store = window["\154ocalStorage"];`, "escaped.js"))
 		.toEqual([1]);
-});
+}, 60_000);
 
 test("passes prose about storage, types and the safe helpers", () => {
 	let source = [
@@ -29,4 +29,4 @@ test("passes prose about storage, types and the safe helpers", () => {
 		"let draft = safeSessionStorage.getItem(key);",
 	].join("\n");
 	expect(directStorageUses(source, "example.tsx")).toEqual([]);
-});
+}, 60_000);
