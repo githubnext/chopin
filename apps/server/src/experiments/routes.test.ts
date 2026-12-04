@@ -1239,6 +1239,40 @@ test("a failure report retried after its answer was lost lands once, and another
 	});
 });
 
+test("an investigation whose agent never started may say what it last printed, which goes to the server's log alone", async () => {
+	let warned = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		let { alice, documentId, request, tool, pair } = await setup();
+		let connection = await pair(alice.cookie);
+		let id = crypto.randomUUID();
+		let path = `/api/documents/${documentId}/experiments`;
+		await request(path, { id, brief: "Measure" }, alice.cookie);
+		await request(`${path}/${id}/run`, {}, alice.cookie);
+		let claim = text(await tool(connection.token, "claim_experiment", { id }));
+		// The claim says this Chopin takes them; an older one refuses a report with lines.
+		expect(claim.takesLines).toBe(true);
+		let report = {
+			id,
+			generation: claim.generation,
+			error: "Local work failed. Inspect the connector terminal.",
+		};
+		// Only in their shape and bounds.
+		let six = Array.from({ length: 6 }, (_, index) => ({ source: "backend", text: `${index}` }));
+		expect(error(await tool(connection.token, "fail_experiment", { ...report, lines: six })))
+			.not.toBe("");
+		let lines = [{ source: "launcher", text: "nsenter: cannot open /proc/7/ns/net: No such file" }];
+		expect(error(await tool(connection.token, "fail_experiment", { ...report, lines }))).toBe("");
+		let stored = await (await request(`${path}/${id}`, undefined, alice.cookie)).json();
+		expect(stored).toMatchObject({ state: "failed", progress: report.error });
+		expect(JSON.stringify(stored)).not.toContain("nsenter");
+		let logged = warned.mock.calls.map(call => call.join(" ")).join("\n");
+		expect(logged).toContain(`investigation ${id} of document ${documentId} on machine `);
+		expect(logged).toContain("launcher: nsenter: cannot open /proc/7/ns/net: No such file");
+	} finally {
+		warned.mockRestore();
+	}
+});
+
 test("a connector that reports its agent's words for a failed investigation, as one before 0.0.63 does, leaves Chopin only their kind", async () => {
 	let warn = spyOn(console, "warn").mockImplementation(() => {});
 	try {

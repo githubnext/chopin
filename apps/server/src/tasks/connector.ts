@@ -1,5 +1,7 @@
 import { z } from "zod";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
+import type { LaunchLine } from "@chopin/protocol/launch-lines";
+import { launchLines, logLaunchLines } from "../launch-lines";
 import { APP_TOKEN_PROTOCOL, isPool, RESUME_PROTOCOL, serves } from "../experiments/connections";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
@@ -99,11 +101,16 @@ export function implementationSchemas(
 				).optional(),
 				/** A failed build's: when its agent's model provider's wait ends (see `BuildRequest`). */
 				retryAt: z.number().int().positive().optional(),
+				/** A failed build's whose agent never started: what it last printed, for the server's log alone. */
+				lines: launchLines.optional(),
 				/** Kept across the connector's retries of one report, so a repeat is recognized. */
 				idempotencyKey: z.string().uuid().optional(),
 			}).strict().refine(
 				report => report.retryAt === undefined || report.state === "failed",
 				"only a failed build has a time to try again",
+			).refine(
+				report => report.lines === undefined || report.state === "failed",
+				"only a failed build has lines it printed",
 			),
 		};
 	}
@@ -1182,8 +1189,10 @@ export function implementationConnector(
 							picked.kind === "rebuild" ? "rebuild" : "implementation",
 						),
 						...(modelChoice ? { modelChoice } : {}),
-						// Its connector may say when a failed build can run again (`retryAt`).
+						// Its connector may say when a failed build can run again (`retryAt`), and what its
+						// agent last printed where it never started (`lines`).
 						takesRetryAt: true,
+						takesLines: true,
 						// Asked for by someone other than the machine's owner: its connector runs it apart from
 						// everything of the owner's.
 						...(picked.user !== connection.owner ? { guest: true as const } : {}),
@@ -1248,14 +1257,19 @@ export function implementationConnector(
 						progress: args.progress as string | undefined,
 					});
 				} else if (name === "report_implementation_build") {
-					let { documentId: _document, idempotencyKey: reportKey, ...sent } = args as {
+					let { documentId: _document, idempotencyKey: reportKey, lines, ...sent } = args as {
 						documentId?: string;
 						state: "running" | "stopped" | "failed";
 						session?: string;
 						error?: ClassifiedReason;
 						retryAt?: number;
+						lines?: LaunchLine[];
 						idempotencyKey?: string;
 					};
+					logLaunchLines(
+						`build ${build.id} of document ${plan.id} on machine ${connection.machineId}`,
+						lines,
+					);
 					let report: typeof sent & { reportKey?: string } = { ...sent, reportKey };
 					if (build.kind === "rebuild" && report.state === "stopped") {
 						// Only report_rebuild lands a rebuild; ending without it leaves the live base alone.
