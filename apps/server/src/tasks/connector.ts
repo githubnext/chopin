@@ -71,9 +71,11 @@ export function implementationSchemas(
 		let id = z.string().uuid();
 		return {
 			// Protocol 4: with `planners`, the connector's Planner poll, naming the documents whose
-			// Planners it runs; it is answered only with what it should run, never with work.
+			// Planners it runs, and those that yielded whose launch there hasn't gone yet (`leaving`,
+			// `PlannerPoll`); it is answered only with what it should run, never with work.
 			wait_for_work: z.object({
 				planners: z.array(z.string().min(1).max(100)).max(64).optional(),
+				leaving: z.array(z.string().min(1).max(100)).max(64).optional(),
 			}).strict(),
 			// A connector that runs several builds at once names the document whose build it claims.
 			claim_implementation_build: z.object({ id, documentId: id.optional() }).strict(),

@@ -76,7 +76,10 @@ export type PlannerControl = {
 	planners: PlannerAssignment[];
 	/** The limits the machine's owner saved for its agents, as on every answer to a poll. */
 	resources?: ResourceLimits;
-	/** Why Chopin stopped asking for a document it no longer lists, by id, when it knows. */
+	/**
+	 * Why Chopin stopped asking for a document it no longer lists, by id, when it knows. Sent until
+	 * a connector has been answered with it, even when the list is unchanged.
+	 */
 	stopped?: Record<string, string>;
 	/**
 	 * Listed documents a person asked to have started again now, by id: a backend that exited

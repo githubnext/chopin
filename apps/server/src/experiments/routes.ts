@@ -4975,13 +4975,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					toldUrls.set(connection.id, new Map(planners.map(value => [value.id, value.url])));
 					let stopped: Record<string, string> = {};
-					for (let [id, reason] of reasons ?? []) {
-						if (listed.has(id)) continue;
-						stopped[id] = reason;
-						reasons!.delete(id);
-					}
+					for (let [id, reason] of reasons ?? []) if (!listed.has(id)) stopped[id] = reason;
 					let yielded = [...yielding ?? []].filter(id => !listed.has(id));
-					for (let id of yielded) yielding!.delete(id);
+					// Told only by an answer that goes out: a poll its connector gave up on, as one whose
+					// backend just left by itself does, leaves them for the next.
+					if (!request.signal.aborted) {
+						for (let id of Object.keys(stopped)) reasons!.delete(id);
+						for (let id of yielded) yielding!.delete(id);
+					}
 					return {
 						kind: "planners",
 						planners,
