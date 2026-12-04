@@ -144,9 +144,10 @@ export class PoolQueue {
 
 	/**
 	 * The next item `machineId` can take now, admitted to it, or none: of each kind, in turn by
-	 * person, the oldest item of the first person under their cap whose oldest item this machine can
-	 * take (it has room and every capability the item needs, and no other live machine with room
-	 * holds its Planner's disk); and of those the one asked for first.
+	 * person, the oldest item of the first person under their cap of the items this machine may take
+	 * at all (`takes`), if it has room for it now and no other live machine with room holds its
+	 * Planner's disk; and of those the one asked for first. An item it may never take holds no
+	 * person's place here.
 	 */
 	admit(machineId: string): PoolItem | undefined {
 		if (!this.machines.live(machineId)) return undefined;
@@ -154,13 +155,16 @@ export class PoolQueue {
 		let candidates = (["planner", "run"] as const).flatMap(kind => {
 			let seen = new Set<string>();
 			let found = this.#order(kind).find(item => {
-				// Each person's oldest item only: their newer ones wait behind it.
+				// An item this machine may never take, such as one whose document runs on another, or
+				// that needs another OS, holds no place here.
+				if (!this.machines.takes(machineId, item)) return false;
+				// Each person's oldest item this machine may take only: their newer ones wait behind it.
 				if (seen.has(item.userId)) return false;
 				seen.add(item.userId);
 				let cap = kind === "planner"
 					? this.caps(item.userId).planners
 					: this.caps(item.userId).runs;
-				return under(cap, this.running(item.userId, kind)) && this.machines.takes(machineId, item)
+				return under(cap, this.running(item.userId, kind))
 					&& this.machines.room(machineId, item, here) && !this.#elsewhere(item, machineId);
 			});
 			return found ? [found] : [];
