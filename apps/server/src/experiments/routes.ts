@@ -2430,7 +2430,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let ended = (async () => {
 			// Whether a pool machine with no connection left is waited for is decided first, however
 			// its connection ended, before anything of it stops (`waitedFor`).
-			let waited = last && pooled && await waitedFor(machineId);
+			// One that can't be told now is lost, as before any of this.
+			let waited = last && pooled && await waitedFor(machineId).catch(error => {
+				console.error(
+					"chopin: could not tell whether a pool machine that left is waited for -",
+					error,
+				);
+				return false;
+			});
 			await stopPlanners(
 				machineId,
 				label =>

@@ -209,7 +209,7 @@ export async function poolServer(opts: {
 						// (Only a build still on: one that ended, or ended as its machine was lost, is no longer.)
 						poolBuild: async (_doc: string, id: string) => {
 							let b = builds.get(id);
-							return b && (b.state === "queued" || b.state === "running") ? b : undefined;
+							return b && ["queued", "starting", "running"].includes(b.state) ? b : undefined;
 						},
 						lostPool: async (_doc: string, id: string) => {
 							if (opts.failLostPool?.()) throw new Error("DB lost-pool timeout");
