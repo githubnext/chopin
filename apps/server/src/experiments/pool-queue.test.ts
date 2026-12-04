@@ -190,8 +190,8 @@ describe("PoolQueue", () => {
 		expect(queue.admit("windows")?.id).toBe("ann-1");
 	});
 
-	test("never lets a person's newer item overtake their older one another machine can serve", () => {
-		// p1 is plain; p2 has tool:verus. Each person runs one at a time.
+	test("an older item of a person's that only another machine can take holds no place on this one", () => {
+		// p1 is plain; p2 has tool:verus, which runs one at a time.
 		let { queue } = pool({
 			p1: { runs: 1, planners: 0 },
 			p2: { runs: 1, planners: 0, has: ["os:linux", "tool:verus"] },
@@ -202,13 +202,13 @@ describe("PoolQueue", () => {
 		queue.enqueue(run("bob", 2, "bob-verus", verus));
 		queue.enqueue(run("bob", 3, "bob-plain"));
 		queue.enqueue(run("cat", 4, "cat-verus-2", verus));
-		// p1 could run bob's plain build, but it would take his cap ahead of his older Verus one.
-		expect(queue.admit("p1")).toBeUndefined();
-		queue.release("cat-verus-1");
-		expect(queue.admit("p2")?.id).toBe("bob-verus");
-		queue.release("bob-verus");
+		// p1 can never take bob's Verus build, so it holds no place there: bob's plain build runs now.
 		expect(queue.admit("p1")?.id).toBe("bob-plain");
+		// On p2, people still take turns: cat was served longer ago than bob, just served on p1.
+		queue.release("cat-verus-1");
 		expect(queue.admit("p2")?.id).toBe("cat-verus-2");
+		queue.release("cat-verus-2");
+		expect(queue.admit("p2")?.id).toBe("bob-verus");
 	});
 
 	test("an item a machine had no room for after all goes back at its place, with its turn", () => {
@@ -329,7 +329,7 @@ describe("fair share with capabilities", () => {
 	}
 
 	for (let seed of [3, 11, 2_026]) {
-		test(`seed ${seed}: oldest first per person, and everything waiting runs`, () => {
+		test(`seed ${seed}: oldest first per person among what competes for the same machines, and everything waiting runs`, () => {
 			let next = random(seed);
 			let people = ["ann", "bob", "cat", "dan"];
 			let { queue } = pool({
@@ -341,7 +341,9 @@ describe("fair share with capabilities", () => {
 			let admitAll = () => {
 				for (let machineId of next() < 0.5 ? ["plain", "verus"] : ["verus", "plain"]) {
 					for (let item = queue.admit(machineId); item; item = queue.admit(machineId)) {
-						started.set(item.userId, [...started.get(item.userId) ?? [], item.at]);
+						// What competes for the same machines: a person's items that need the same.
+						let key = `${item.userId}\n${item.needs.join()}`;
+						started.set(key, [...started.get(key) ?? [], item.at]);
 						expect(queue.running(item.userId, "run")).toBeLessThanOrEqual(2);
 					}
 				}
@@ -399,4 +401,102 @@ describe("fair share with capabilities", () => {
 		queue.enqueue(run("bob", 3));
 		expect(queue.admissionOrder().map(item => item.id)).toEqual(["bob-3", "ann-2"]);
 	});
+});
+
+const item = (id: string, documentId: string, at: number, userId = "a"): PoolItem => ({
+	id,
+	kind: "run",
+	userId,
+	documentId,
+	repositoryId: "r",
+	at,
+	needs: ["os:linux"],
+});
+
+test("a spare leases for a person's second document while their first document's build waits for room on its own runner", () => {
+	// L1 is d1's runner (full); L2 is a spare. A spare takes only items whose document has no runner.
+	let runnerOf: Record<string, string> = { d1: "L1" };
+	let full = new Set(["L1"]);
+	let queue = new PoolQueue({
+		room: machineId => !full.has(machineId),
+		live: () => true,
+		takes: (machineId, entry) =>
+			runnerOf[entry.documentId] ? runnerOf[entry.documentId] === machineId : machineId === "L2",
+	});
+	queue.enqueue(item("b1", "d1", 1)); // waits for room on L1
+	queue.enqueue(item("b2", "d2", 2)); // d2 has no runner: any spare may lease
+	expect(queue.admit("L2")?.id).toBe("b2");
+});
+
+// Documents: owner and OS. A document may already have a runner (full: its items wait for room there).
+const DOCS = {
+	d1: { user: "a", os: "linux" },
+	d2: { user: "a", os: "linux" },
+	d3: { user: "b", os: "linux" },
+	d4: { user: "a", os: "windows" },
+} as const;
+type Doc = keyof typeof DOCS;
+
+function* sequences(length: number, docs: Doc[]): Generator<Doc[]> {
+	if (length === 0) {
+		yield [];
+		return;
+	}
+	for (let rest of sequences(length - 1, docs)) for (let d of docs) yield [...rest, d];
+}
+
+test("documents lease Linux spares in the order runnerWaits tells them (admissionOrder)", () => {
+	let mismatches: string[] = [];
+	let docs = Object.keys(DOCS) as Doc[];
+	for (let length = 1; length <= 4; length++) {
+		for (let seq of sequences(length, docs)) {
+			for (let withRunner of [[], ["d1"], ["d4"], ["d1", "d4"]] as Doc[][]) {
+				let runnerOf = new Map<string, string>(withRunner.map(d => [d, `R-${d}`]));
+				let spare = 0;
+				let queue = new PoolQueue({
+					room: machineId => !machineId.startsWith("R-"),
+					live: () => true,
+					takes: (machineId, item) => {
+						let runner = runnerOf.get(item.documentId);
+						if (runner) return runner === machineId;
+						return machineId.startsWith(`S-${DOCS[item.documentId as Doc].os}`);
+					},
+				});
+				seq.forEach((d, at) =>
+					queue.enqueue({
+						id: `i${at}`,
+						kind: "run",
+						userId: DOCS[d].user,
+						documentId: d,
+						repositoryId: "r",
+						at,
+						needs: [],
+					})
+				);
+				// runnerWaits: the admission order, first item of each document with no live runner, Linux only.
+				let told: string[] = [];
+				for (let item of queue.admissionOrder()) {
+					if (runnerOf.has(item.documentId) || told.includes(item.documentId)) continue;
+					if (DOCS[item.documentId as Doc].os === "linux") told.push(item.documentId);
+				}
+				// What Linux spares actually lease, one fresh spare at a time.
+				let leased: string[] = [];
+				for (;;) {
+					let machine = `S-linux-${spare++}`;
+					let next = queue.admit(machine);
+					if (!next) break;
+					leased.push(next.documentId);
+					runnerOf.set(next.documentId, `R-${next.documentId}`);
+				}
+				if (told.join() !== leased.join()) {
+					mismatches.push(
+						`line ${seq.join(",")} runners ${withRunner.join(",") || "-"}: told ${
+							told.join(",") || "-"
+						}, leased ${leased.join(",") || "-"}`,
+					);
+				}
+			}
+		}
+	}
+	expect(mismatches).toEqual([]);
 });
