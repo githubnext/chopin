@@ -1,5 +1,7 @@
 import { parse } from "@babel/parser";
 
+import { spells } from "../../../../scripts/spells";
+
 type Node = {
 	type: string;
 	loc?: { start: { line: number } } | null;
@@ -90,9 +92,11 @@ function globalFetch(node: Node) {
  * Where `source` reaches the global `fetch`, by line, with the name of the top-level function,
  * class or variable it is in (undefined at the module's own level): a call, `globalThis.fetch`, or
  * `fetch` handed on as a value. A server's `fetch` handler, another object's `.fetch` and a key
- * named so are not it, nor a type.
+ * named so are not it, nor a type. Each is a name or key `fetch`, so a file that never spells it
+ * (`spells`) has none, and isn't parsed.
  */
 export function fetches(source: string): Array<{ line: number; in: string | undefined }> {
+	if (!spells(source, "fetch")) return [];
 	let program = parse(source, { sourceType: "module", plugins: ["typescript"] })
 		.program as unknown as Node;
 	let found: Array<{ line: number; in: string | undefined }> = [];

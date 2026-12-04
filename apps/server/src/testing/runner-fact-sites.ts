@@ -1,5 +1,7 @@
 import { parse } from "@babel/parser";
 
+import { spells } from "../../../../scripts/spells";
+
 type Node = {
 	type: string;
 	start?: number | null;
@@ -85,6 +87,14 @@ function memberName(node: Node): string | undefined {
 	return node.computed ? undefined : keyName(node.property as Node);
 }
 
+/**
+ * Whether `text` spells each name of one of `names` (a name alone, or a call's `receiver.method`),
+ * as a file that holds it must (`spells`).
+ */
+function spellsAny(text: string, names: Iterable<string>) {
+	return [...names].some(each => each.split(".").every(name => spells(text, name)));
+}
+
 /** What a call calls on what, as `receiver.method`, the last name of each. */
 function called(call: Node): string | undefined {
 	let callee = bare(call.callee as Node);
@@ -98,7 +108,7 @@ function called(call: Node): string | undefined {
 /**
  * Each place in `files` that makes one of `calls` (`receiver.method`, to the fact it writes), and
  * each `route(method, path)` whose path names a drain, with whether its function goes through one
- * of `gates` (by name).
+ * of `gates` (by name). A file that spells none of them has none, and isn't parsed.
  */
 export function runnerFactSites(
 	files: ReadonlyArray<{ file: string; text: string }>,
@@ -106,6 +116,8 @@ export function runnerFactSites(
 	gates: ReadonlySet<string>,
 ): RunnerFactSite[] {
 	return files.flatMap(({ file, text }) => {
+		let routes = spells(text, "route") && spells(text, "drain");
+		if (!routes && !spellsAny(text, calls.keys())) return [];
 		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
 			.program as unknown as Node;
 		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");
@@ -231,7 +243,8 @@ function runnersIterated(node: Node): boolean {
  * Each place in `files` that reads one of `fields` of a runner's state (on what `runnerOf`,
  * `runnerState` or `runners().get` give, a variable bound to one, a parameter typed `RunnerState`,
  * or the runners iterated), or calls one of `effects` (by name, or as `receiver.method`) outside
- * the functions named in `carriers`.
+ * the functions named in `carriers`. A file that spells none of what gives a runner's state, nor
+ * one of `effects`, has none, and isn't parsed.
  */
 export function runnerReadSites(
 	files: ReadonlyArray<{ file: string; text: string }>,
@@ -240,6 +253,9 @@ export function runnerReadSites(
 	carriers: ReadonlySet<string>,
 ): RunnerReadSite[] {
 	return files.flatMap(({ file, text }) => {
+		if (!spellsAny(text, ["runnerOf", "runnerState", "runners", "RunnerState", ...effects])) {
+			return [];
+		}
 		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
 			.program as unknown as Node;
 		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");
@@ -339,13 +355,15 @@ export type MirrorWriteSite = {
 /**
  * Each place in `files` that changes one of `mirrors` (maps, by the name they are bound to): a call
  * of its `set`, `delete` or `clear`, or an assignment to what its `get` gave, through a name bound
- * to it. With whether the function it runs in awaited before it.
+ * to it. With whether the function it runs in awaited before it. A file that spells none of
+ * `mirrors` changes none, and isn't parsed.
  */
 export function mirrorWriteSites(
 	files: ReadonlyArray<{ file: string; text: string }>,
 	mirrors: ReadonlySet<string>,
 ): MirrorWriteSite[] {
 	return files.flatMap(({ file, text }) => {
+		if (!spellsAny(text, mirrors)) return [];
 		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
 			.program as unknown as Node;
 		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parse } from "@babel/parser";
 import { Glob } from "bun";
 
+import { spells } from "../scripts/spells";
 import { PORTS } from "./ports";
 
 type Node = { type: string; loc?: { start: { line: number } }; [key: string]: unknown };
@@ -12,10 +13,12 @@ type Node = { type: string; loc?: { start: { line: number } }; [key: string]: un
 /**
  * Every use of `e2ePort` in `source`: a call with the name it is given, or anything else (a call
  * given something but a name written out, or the function handed on uncalled), which names no port
- * anyone can check.
+ * anyone can check. Each is a name `e2ePort`, so a file that never spells it (`spells`) has none,
+ * and isn't parsed.
  */
 function uses(source: string): Array<{ line: number; name?: string }> {
 	let found: Array<{ line: number; name?: string }> = [];
+	if (!spells(source, "e2ePort")) return found;
 	let visit = (value: unknown) => {
 		if (Array.isArray(value)) return value.forEach(visit);
 		if (!value || typeof value !== "object") return;
@@ -131,8 +134,11 @@ test("a spec naming a port listed for others, a port named by a variable, handed
 			`let name = "auth" as const;\nconst PORT = e2ePort("plain");\nlet other = e2ePort(name);\nlet all = ["plain"].map(e2ePort);`,
 		"restart.e2e.ts": `import { e2ePort as port } from "./ports";\nconst PORT = port("plain");`,
 		"steering.e2e.ts": `const PORT = e2ePort("steering");`,
+		// Its name with a letter escaped is still its name.
+		"escaped.e2e.ts": String.raw`const PORT = e2e\u0050ort("auth");`,
 	}, registry)).toEqual([
 		`"plain" lists database.ts, which never names it`,
+		`escaped.e2e.ts:1 names "auth", which the registry doesn't list it for`,
 		`model-picker.e2e.ts:2 names "plain", which the registry doesn't list it for`,
 		`model-picker.e2e.ts:3 names its port by something other than a name written out`,
 		`model-picker.e2e.ts:4 names its port by something other than a name written out`,

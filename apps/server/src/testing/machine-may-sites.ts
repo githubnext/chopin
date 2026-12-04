@@ -1,5 +1,7 @@
 import { parse } from "@babel/parser";
 
+import { spells } from "../../../../scripts/spells";
+
 type Node = {
 	type: string;
 	start?: number | null;
@@ -122,13 +124,20 @@ function called(call: Node): string | undefined {
  * Each place in `files` that reads a machine's `revokedAt` or `spentAt`, or makes one of `calls`
  * (`receiver.method`, as `called` names it, to the purpose of the credential it mints or verifies),
  * and whether the function it is in passes `machineMay`: calls it (by that name, on anything), or
- * calls a function of the same file that does, every one of that name.
+ * calls a function of the same file that does, every one of that name. A file that spells neither
+ * field, nor both names of any call (`spells`), has no site, and isn't parsed.
  */
 export function machineSites(
 	files: ReadonlyArray<{ file: string; text: string }>,
 	calls: ReadonlyMap<string, string>,
 ): MachineSite[] {
+	// The names a site needs: a field's, or each of a call's.
+	let needs = [
+		...[...FIELDS].map(field => [field]),
+		...[...calls.keys()].map(call => call.split(".")),
+	];
 	return files.flatMap(({ file, text }) => {
+		if (!needs.some(names => names.every(name => spells(text, name)))) return [];
 		let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
 			.program as unknown as Node;
 		let source = (node: Node) => text.slice(node.start ?? 0, node.end ?? 0).replace(/\s+/g, " ");
@@ -283,8 +292,8 @@ export function castOptions(
 		return node;
 	};
 	let named = [...takers.classes.keys(), ...takers.functions.keys()];
-	// A file that names none of them builds none, nor extends one.
-	return files.filter(({ text }) => named.some(name => text.includes(name))).flatMap(
+	// A file that never spells one of them (`spells`) builds none, nor extends one.
+	return files.filter(({ text }) => named.some(name => spells(text, name))).flatMap(
 		({ file, text }) => {
 			let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
 				.program as unknown as Node;

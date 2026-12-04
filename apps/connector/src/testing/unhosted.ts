@@ -1,5 +1,7 @@
 import { parse } from "@babel/parser";
 import { dirname, join, resolve } from "node:path";
+
+import { spells } from "../../../../scripts/spells";
 import { bare, children, isMember, keyName, memberName, type Node } from "./unwatched";
 
 /** chopin's CLI, which reaches the service manager, and the module that holds the real one. */
@@ -81,6 +83,22 @@ function injectsHost(call: Node) {
 		&& !(value.type === "UnaryExpression" && value.operator === "void");
 }
 
+/**
+ * `import(`, with any space or comment between: a module loaded as the program runs. The keyword
+ * can't be escaped.
+ */
+const IMPORTS = /\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/.*)*\(/;
+
+/**
+ * Whether `source` may hold anything `unhosted` finds: each starts from main.ts or service.ts named
+ * as a module, whose specifier spells its name (only a file in a folder named so could load it as
+ * `.` or `..`, and they are files), or from `require(` or `import(`, which may load one by a name
+ * only known as the program runs.
+ */
+function mayLoad(source: string) {
+	return ["main", "service", "require"].some(word => spells(source, word)) || IMPORTS.test(source);
+}
+
 /** A pattern a name is given a value by, which `held` follows: a name, or a module's names taken. */
 function bindable(pattern: Node) {
 	let at = bare(pattern);
@@ -122,6 +140,7 @@ function unwrapped(node: Node, parents: Node[]) {
  *   manager under `bun test` (CHOPIN_TEST_NO_REAL_SERVICE) instead.
  */
 export function unhosted(source: string, file: string): string[] {
+	if (!mayLoad(source)) return [];
 	let program = parse(source, {
 		sourceType: "module",
 		plugins: ["typescript", "explicitResourceManagement"],

@@ -11,6 +11,9 @@ test("finds the browser's storage named in code, however it is reached", () => {
 		"if (typeof localStorage === 'undefined') {}",
 	].join("\n");
 	expect(directStorageUses(source, "example.ts")).toEqual([1, 2, 3, 4, 5]);
+	// With a letter escaped, in a file that never writes it out, it is still the name.
+	expect(directStorageUses(String.raw`let store = window['local\u0053torage'];`, "escaped.ts"))
+		.toEqual([1]);
 });
 
 test("passes prose about storage, types and the safe helpers", () => {

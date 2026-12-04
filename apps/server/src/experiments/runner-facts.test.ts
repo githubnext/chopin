@@ -96,6 +96,13 @@ test("the scan finds a write that goes through no runner's event, and a drain ro
 				route("DELETE", "/api/pool/machines/:id/drain", async () => { connections.drain(id, false); });
 				route("POST", "/api/pool/machines/:id/drain", async () => { await settle(id); });
 			`,
+		}, {
+			// With a letter escaped, in a file that never writes it out, a call or a path is still itself.
+			file: "escaped.ts",
+			text: String.raw`
+				function escaped(id) { return auth.storage.machines.dr\u0061in(id); }
+				route("PUT", "/api/pool/machines/:id/dr\x61in", async () => {});
+			`,
 		}],
 		FACT_CALLS,
 		GATES,
@@ -106,6 +113,8 @@ test("the scan finds a write that goes through no runner's event, and a drain ro
 		["top level", '"DELETE" "/api/pool/machines/:id/drain"', false],
 		['route("DELETE", "/api/pool/machines/:id/drain")', "connections.drain", false],
 		["top level", '"POST" "/api/pool/machines/:id/drain"', true],
+		["escaped()", "auth.storage.machines.dr\\u0061in", false],
+		["top level", '"PUT" "/api/pool/machines/:id/dr\\x61in"', false],
 	]);
 });
 
@@ -240,6 +249,13 @@ test("the scan finds a runner's state read off its predicates, and an effect car
 				async function f(id) { await auth.storage.machines.spend(id, now); movePoolPlanner(item, id); }
 				async function perform(id) { await auth.storage.machines.spend(id, now); }
 			`,
+		}, {
+			// With a letter escaped, in a file that never writes it out, a name is still itself.
+			file: "escaped.ts",
+			text: String.raw`
+				function g(id) { return r\u0075nnerOf(id).vm; }
+				function h() { m\u006fvePoolPlanner(item, id); }
+			`,
 		}],
 		RUNNER_FIELDS,
 		EFFECTS,
@@ -252,6 +268,8 @@ test("the scan finds a runner's state read off its predicates, and an effect car
 		["d()", "field", "runners().get(id)?.pending"],
 		["f()", "effect", "auth.storage.machines.spend"],
 		["f()", "effect", "movePoolPlanner"],
+		["g()", "field", "r\\u0075nnerOf(id).vm"],
+		["h()", "effect", "m\\u006fvePoolPlanner"],
 	]);
 });
 
@@ -287,11 +305,16 @@ test("the scan finds a copy changed before its write, and one changed through wh
 			async function after(id) { await write(); kept.set(id, 2); }
 			function later(id) { return write().then(async () => { await write(); kept.delete(id); }); }
 		`,
+	}, {
+		// With a letter escaped, in a file that never writes it out, a name is still itself.
+		file: "escaped.ts",
+		text: String.raw`function escaped(id) { k\u0065pt.clear(); }`,
 	}], new Set(["kept"]));
 	expect(sites.map(({ scope, afterAwait }) => [scope, afterAwait])).toEqual([
 		["before()", false],
 		["through()", false],
 		["after()", true],
 		["later()", true],
+		["escaped()", false],
 	]);
 });

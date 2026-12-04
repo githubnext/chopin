@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
+import { spells } from "../../../scripts/spells";
 import { userHome } from "./home";
 import { definitionPath, systemHost } from "./service";
 import { unhosted } from "./testing/unhosted";
@@ -121,8 +122,12 @@ async function modules() {
 	return files.sort();
 }
 
-/** Where `source`, of `file`, names `homedir`, by any name, key or string; never a comment. */
+/**
+ * Where `source`, of `file`, names `homedir`, by any name, key or string; never a comment. A file
+ * that never spells it (`spells`) names it nowhere, and isn't parsed.
+ */
 function homedirs(source: string, file: string) {
+	if (!spells(source, "homedir")) return [];
 	let program = parse(source, {
 		sourceType: "module",
 		plugins: file.endsWith("x") ? ["typescript", "jsx"] : ["typescript"],
@@ -161,9 +166,7 @@ test(
 		for (let file of files) {
 			// The twins, and this file, which names it only to look for it.
 			if (twins.includes(file) || file === import.meta.path) continue;
-			let text = await Bun.file(file).text();
-			// A name by any spelling holds these letters in this order; a comment names it harmlessly.
-			if (text.includes("homedir")) found.push(...homedirs(text, file));
+			found.push(...homedirs(await Bun.file(file).text(), file));
 		}
 		expect(found).toEqual([]);
 		let [connector, server] = await Promise.all(
@@ -174,6 +177,22 @@ test(
 	},
 	60_000,
 );
+
+test("the homedir scan finds it by any name, key or string, its letters escaped too, but in a comment", () => {
+	let source = [
+		'import { homedir } from "node:os";',
+		'let named = os["homedir"]();',
+		"// homedir() is read in home.ts alone.",
+	].join("\n");
+	// The import names it twice: what it takes, and the name it takes it as.
+	expect(homedirs(source, "probe.ts")).toEqual(["probe.ts:1", "probe.ts:1", "probe.ts:2"]);
+	// Its letters escaped, in a file that never writes it out.
+	let escaped = [
+		String.raw`let found = os["h\u006fmedir"]();`,
+		String.raw`let { h\u{6F}medir: at } = os;`,
+	];
+	expect(homedirs(escaped.join("\n"), "escaped.ts")).toEqual(["escaped.ts:1", "escaped.ts:2"]);
+});
 
 /** Where `source` would be: beside main.ts and service.ts. */
 const FILE = join(import.meta.dir, "fixture.test.ts");
@@ -251,6 +270,16 @@ test("runCli, connect and a command's run are followed by any name, and each cal
 		]],
 		['let main = await import(path); await main.runCli(["status"], { host });', [
 			"main.ts or service.ts loaded by a name only known as it runs:",
+		]],
+		['let cli = await import /* later */ (path); await cli.runCli(["status"], { host });', [
+			"main.ts or service.ts loaded by a name only known as it runs:",
+		]],
+		// A module's name with a letter escaped is still its name.
+		[String.raw`import { runCli } from "./m\u0061in"; await runCli(["status"]);`, [
+			"runCli without a host:",
+		]],
+		[String.raw`let { systemHost: real } = require("./s\x65rvice"); real();`, [
+			"real, the real service manager:",
 		]],
 		['export { runCli } from "./main";', ["main.ts or service.ts re-exported:"]],
 		['import main = require("./main"); await main.runCli(["status"], {});', [
