@@ -332,6 +332,11 @@ export class PlannerAttachments {
 		return link ? link.unsaved : this.#unsaved.has(channelId);
 	}
 
+	/** What a dropped link said of saving its turn has been told (`unsaved`): it isn't told again. */
+	forgetUnsaved(channelId: string): void {
+		this.#unsaved.delete(channelId);
+	}
+
 	/**
 	 * Whether the document's Planner holds work that only an explicit end may take away: its link
 	 * is actively replying or waiting on its members, or dropped and left its work kept.

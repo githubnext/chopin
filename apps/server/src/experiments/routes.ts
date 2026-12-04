@@ -1277,15 +1277,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * document's people are told, as for a pool machine lost (`poolItemLost`).
 	 */
 	function movePoolPlanner(item: PoolItem, machineId: string) {
-		if (
-			!connections.machine(machineId).length && options.attachments?.()?.unsaved(item.documentId)
-		) options.plannerNotice?.(item.documentId, PLANNER_LOST_UNSAVED);
+		if (!connections.machine(machineId).length) lostUnsaved(item.documentId);
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		yielding.delete(item.id);
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
 		poolCopies.set(item.id, { machineId, item, after: "move" });
 		connections.wakePool();
+	}
+	/**
+	 * A document's Planner's machine is gone: if its client said its last turn's file changes
+	 * weren't saved, its people are told they are gone with it, once, however many machines it is
+	 * then lost on before it attaches again.
+	 */
+	function lostUnsaved(documentId: string) {
+		let attachments = options.attachments?.();
+		if (!attachments?.unsaved(documentId)) return;
+		options.plannerNotice?.(documentId, PLANNER_LOST_UNSAVED);
+		attachments.forgetUnsaved(documentId);
 	}
 	/**
 	 * What GitHub last said of `key`'s push check (the repository as it names it, when they can),
@@ -2155,9 +2164,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolItemLost(machineId: string, item: PoolItem) {
 		if (item.kind === "planner") {
 			// What its last turn changed in files, if its client said it wasn't saved, is gone with it.
-			if (options.attachments?.()?.unsaved(item.documentId)) {
-				options.plannerNotice?.(item.documentId, PLANNER_LOST_UNSAVED);
-			}
+			lostUnsaved(item.documentId);
 			// Its placement goes, and the hold of its link there with it, so the machine that takes it
 			// next can attach; it waits again in the pool's line, at its place.
 			if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
