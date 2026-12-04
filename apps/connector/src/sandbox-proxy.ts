@@ -155,6 +155,20 @@ async function resolveAll(host: string) {
 }
 
 /**
+ * Whether an address is a cloud's metadata or host service, which hands out the machine's own
+ * identity and settings: link-local addresses (169.254.0.0/16, fe80::/10, where Azure's, AWS's and
+ * Google's instance metadata services are), AWS's IPv6 one (fd00:ec2::/32), and Azure's host
+ * service, WireServer (168.63.129.16). A microVM never reaches one, whoever listed it.
+ */
+export function metadataAddress(address: string): boolean {
+	let mapped = address.toLowerCase().match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+	if (mapped) address = mapped[1]!;
+	if (isIP(address) === 4) return address.startsWith("169.254.") || address === "168.63.129.16";
+	let lower = address.toLowerCase();
+	return /^fe[89ab]/.test(lower) || /^fd00:0?ec2:/.test(lower);
+}
+
+/**
  * Start the allow-list proxy on loopback: HTTP CONNECT tunnels and plain HTTP requests (a
  * WebSocket upgrade among them) to the hosts in `hosts`, and a 403 for anything else. It sees
  * names and ports only, never what a tunnel carries. A built-in name is refused when it leads to a
@@ -213,6 +227,10 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		}
 		// A client that left while the name was looked up, or whose launch ended, is connected nowhere.
 		if (client.destroyed) return undefined;
+		if (addresses.some(metadataAddress)) {
+			refuse(client, host, port, "resolves to a cloud metadata address");
+			return undefined;
+		}
 		let safe = entries.some(ownerEntry)
 			? addresses
 			: addresses.filter(address => !privateAddress(address));

@@ -29,6 +29,7 @@
 		"@unicode/unicode-17.0.0": "2.1.0",
 		"ai": "catalog:harness",
 		"emojibase-data": "17.0.0",
+		"jose": "6.2.17",
 		"lexical": "catalog:mdx",
 		"y-protocols": "catalog:mdx",
 		"typebox": "catalog:harness",

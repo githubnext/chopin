@@ -376,13 +376,26 @@ test("an Azure VM pairs into the pool with its managed identity's token from its
 	});
 	cleanup.push(() => metadata.stop(true));
 	let endpoint = `http://127.0.0.1:${metadata.port}`;
-	expect(await vmIdentity("api://chopin-pool", endpoint)).toBe(jwt);
+	expect(await vmIdentity("https://management.azure.com/", { endpoint })).toBe(jwt);
+	// Naming the user-assigned identity by its client ID, as a VM with more than one must.
+	expect(await vmIdentity("https://management.azure.com/", { endpoint, clientId: "pool-client" }))
+		.toBe(jwt);
 	expect(imds).toEqual([{
-		path: "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=api%3A%2F%2Fchopin-pool",
+		path:
+			"/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F",
+		metadata: "true",
+	}, {
+		path:
+			"/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F&client_id=pool-client",
 		metadata: "true",
 	}]);
 	// No metadata service, as off Azure: it says what it needs.
-	await expect(vmIdentity("api://chopin-pool", "http://127.0.0.1:1", 1_000)).rejects.toThrow(
+	await expect(
+		vmIdentity("https://management.azure.com/", {
+			endpoint: "http://127.0.0.1:1",
+			timeoutMs: 1_000,
+		}),
+	).rejects.toThrow(
 		"It needs an Azure VM with a managed identity.",
 	);
 	let asked: unknown[] = [];
