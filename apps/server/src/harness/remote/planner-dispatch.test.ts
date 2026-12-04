@@ -2008,6 +2008,30 @@ function givesUpNextPoll(machines: Machines) {
 }
 
 /**
+ * A Planner turn on `link`, in a new session, cut short: its session is destroyed while it runs, so
+ * the client never ends it or says whether it saved.
+ */
+async function cutShortTurn(
+	server: { links: AgentLink[] },
+	link: Awaited<ReturnType<typeof rawLink>>,
+	document: string,
+) {
+	let started = link.next("start").then(start => {
+		link.send({ type: "started", session: start.session });
+	});
+	let session = await server.links.at(-1)!.startSession("planner-next", {
+		channelId: document,
+		isolated: false,
+	});
+	await started;
+	let turn = session.doPromptTurn({ prompt: "go on", skills: [], tools: [], emit: () => {} });
+	await link.next("turn");
+	await session.doDestroy?.();
+	await Promise.resolve(turn).catch(() => undefined);
+	await Bun.sleep(50);
+}
+
+/**
  * A background job's turn on `link`, in an isolated session of its own, run to its end, then said
  * to be saved or not (`saved`).
  */
@@ -2304,10 +2328,12 @@ describe("the pool", () => {
 		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
 		// Idle from now on.
 		await pool.poll([channel.id], 50);
-		// The first has been idle long enough, but its copy can't be ended: nothing takes its room.
+		// The first has been idle long enough, but its copy can't be ended: nothing takes its room,
+		// and its machine isn't asked to run it again meanwhile.
 		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
 		let asked = await pool.poll([channel.id], 50);
-		expect(JSON.stringify(asked)).not.toContain(notes.id);
+		expect(asked).toMatchObject({ kind: "planners", planners: [] });
+		expect(JSON.stringify(await pool.poll([], 50))).not.toContain(channel.id);
 		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
 		// Once it can be, the one that waited takes its room, and the connector hears the first yielded.
 		reachable = true;
@@ -2317,6 +2343,67 @@ describe("the pool", () => {
 		});
 		// Told once.
 		expect(await pool.poll([notes.id], 50)).toEqual({ waiting: true });
+	});
+
+	it("never moves a Planner off a machine for a yield that began on another it has left", async () => {
+		let reachable = false;
+		let { machine, visit, channel, storage, url, skew, runtime, server } = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			repositoryStores: {
+				withdrawn: async () => {
+					if (!reachable) throw new Error("the database server is out of reach");
+				},
+				endSlot: async () => {},
+			},
+		});
+		// Each with room for one Planner.
+		let sized = {
+			bare: true,
+			pool: true,
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64",
+				...resourcesHeaders({
+					host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+					applied: {
+						cpus: 8,
+						memoryMib: 20_480,
+						capped: true,
+						agentProcessors: 4,
+						agentMemoryMib: 16_384,
+					},
+				}),
+			},
+		} as const;
+		let first = await machine("operator", "U_operator", "pool-1", sized);
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await ranOneTurn(server, first, channel.id, true);
+		await visit(notes.id);
+		await first.poll([channel.id], 50);
+		// Its yield begins there, but its copy can't be ended yet.
+		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
+		await first.poll([channel.id], 50);
+		// That machine is lost; its copy ends once storage answers, and the Planner waits again.
+		reachable = true;
+		await first.disconnect();
+		let second = await machine("operator", "U_operator", "pool-2", sized);
+		expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
+		// There, its last turn isn't saved: idle however long, it keeps its room.
+		await ranOneTurn(server, second, channel.id, false);
+		await second.poll([channel.id], 50);
+		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
+		expect(await second.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
 	});
 
 	it("moves an idle, saved Planner off someone's own machine too, to make room for what waits", async () => {
@@ -2405,8 +2492,8 @@ describe("the pool", () => {
 		expect(await laptop.poll([notes.id], 50)).toEqual({ waiting: true });
 	});
 
-	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, or whose client can't say, to make room", async () => {
-		for (let how of ["unsaved", "unsaved since", "unsaid"] as const) {
+	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, whose next turn was cut short, or whose client can't say, to make room", async () => {
+		for (let how of ["unsaved", "unsaved since", "cut short", "unsaid"] as const) {
 			let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 			let { machine, visit, channel, storage, url, skew, runtime, server } = dispatch;
 			let pool = await machine("operator", "U_operator", "pool-1", {
@@ -2448,6 +2535,10 @@ describe("the pool", () => {
 				// Its turn was saved, but a background job since left the worktree unsaved.
 				let link = await ranOneTurn(server, pool, channel.id, true);
 				await ranBackgroundJob(server, link, channel.id, false);
+			} else if (how === "cut short") {
+				// Its turn was saved, but the next was cut short before it ended or said so.
+				let link = await ranOneTurn(server, pool, channel.id, true);
+				await cutShortTurn(server, link, channel.id);
 			} else await (await pool.backend(undefined, channel.id)).next("attached");
 			await visit(notes.id);
 			await pool.poll([channel.id], 50);

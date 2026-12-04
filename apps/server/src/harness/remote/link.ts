@@ -1860,11 +1860,11 @@ export class AgentLink {
 	#watch: ReturnType<typeof setInterval> | undefined;
 	#port: Port;
 	/**
-	 * The Planner turn the client ended last on this link, whatever its outcome, and with
-	 * `portable-idle`, what the client last said of saving it (`flushed`). A background job's
-	 * isolated session never counts: it moves nothing of the Planner's.
+	 * The Planner turn sent last on this link, unsaved from then until, with `portable-idle`, the
+	 * client says it is saved (`flushed`): one aborted, destroyed or cut off before it ended stays
+	 * unsaved. A background job's isolated session never counts: it moves nothing of the Planner's.
 	 */
-	#lastEnded: { session: string; turn: string; flushed?: boolean } | undefined;
+	#lastTurn: { session: string; turn: string; flushed?: boolean } | undefined;
 	/**
 	 * Background jobs' sessions started on this link, the latest 64: what the client says of saving
 	 * one's turn may only make the Planner's latest turn count as unsaved, never as saved.
@@ -1933,7 +1933,13 @@ export class AgentLink {
 		this.#socket = socket;
 		this.#options = options;
 		this.#port = {
-			send: message => this.#send(message),
+			send: message => {
+				// A Planner turn is unsaved from when it is sent.
+				if (message.type === "turn" && !this.#sessions.get(message.session)?.planner.isolated) {
+					this.#lastTurn = { session: message.session, turn: message.turn };
+				}
+				return this.#send(message);
+			},
 			steer: (session, turn, prompt) => this.#steer(session, turn, prompt),
 			withdraw: (session, turn) => {
 				for (let [request, input] of this.#inputs) {
@@ -2333,23 +2339,23 @@ export class AgentLink {
 
 	/**
 	 * Whether the document's Planner may move to another machine and lose nothing: its client offers
-	 * `portable-idle`, it is idle (no turn running, no question open), and the turn it ended last on
-	 * this link was saved (`flushed: true`). A link that has run no turn yet says no: what an
+	 * `portable-idle`, it is idle (no turn running, no question open), and the Planner turn sent last
+	 * on this link was saved (`flushed: true`). A link that has run no turn yet says no: what an
 	 * earlier link of the client ran is unknown.
 	 */
 	get portable(): boolean {
 		if (!this.offersPortable || this.busy) return false;
-		return this.#lastEnded?.flushed === true;
+		return this.#lastTurn?.flushed === true;
 	}
 
 	/**
-	 * Whether the client said, or would have, that the turn it ended last on this link left file
+	 * Whether the client said, or would have, that the Planner turn sent last on this link left file
 	 * changes only on its machine: it offers `portable-idle` and that turn wasn't `flushed: true`.
 	 * Unknown, and so false, for a client without the feature or a link that ran no turn.
 	 */
 	get unsaved(): boolean {
 		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return false;
-		let last = this.#lastEnded;
+		let last = this.#lastTurn;
 		return !!last && last.flushed !== true;
 	}
 
@@ -3214,10 +3220,6 @@ export class AgentLink {
 					);
 				}
 				let session = this.#sessions.get(message.session);
-				// The Planner turn that ended last, so a `flushed` is known to name it.
-				if (message.type === "turn-end" && session && !session.planner.isolated) {
-					this.#lastEnded = { session: message.session, turn: message.turn };
-				}
 				if (session) return session.receive(message);
 				if (message.type !== "host-tool-call") return;
 				this.#send({
@@ -3244,16 +3246,16 @@ export class AgentLink {
 			case "flushed": {
 				// From a client that didn't offer the feature it says nothing, and the link goes on.
 				if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return;
-				// Only of the Planner turn that ended last, the later word replacing the earlier; one of
-				// an older turn, or of a background job, says nothing of it.
-				let last = this.#lastEnded;
+				// Only of the Planner turn sent last, the later word replacing the earlier; one of an
+				// older turn says nothing of it.
+				let last = this.#lastTurn;
 				if (last?.session === message.session && last.turn === message.turn) {
-					this.#lastEnded = { ...last, flushed: message.flushed };
+					this.#lastTurn = { ...last, flushed: message.flushed };
 				} else if (
 					// A background job's says what it left in the worktree: unsaved, so is the Planner's.
 					last?.flushed && !message.flushed && this.#jobSessions.has(message.session)
 				) {
-					this.#lastEnded = { ...last, flushed: false };
+					this.#lastTurn = { ...last, flushed: false };
 				} else return;
 				if (!message.flushed) {
 					console.info(
