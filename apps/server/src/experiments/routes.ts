@@ -206,6 +206,11 @@ type Options = {
 	caps?: Caps;
 	/** POOL_DEFAULT_NEEDS: what a pool launch needs of its OS when its document names none. */
 	poolDefaultNeeds?: string[];
+	/**
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a runner stays with nothing of its document to do before
+	 * it is released (`POOL_RUNNER_RELEASE_MS` unless set).
+	 */
+	poolRunnerReleaseMs?: number;
 };
 
 /**
@@ -930,7 +935,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<RunnerEffect[] | false> {
 		let from = runnerOf(machineId);
 		let now = auth.clock();
-		let { state, effects } = step(from, event, now.getTime());
+		let { state, effects } = step(from, event, now.getTime(), options.poolRunnerReleaseMs);
 		// What storage must hold first: the step is committed only once it does.
 		for (let effect of effects) {
 			if (effect.type === "persist-lease") {
@@ -992,7 +997,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					plannerStartedOnPool();
 					break;
 				case "released":
-					if (effect.document) runnerReleased.add(effect.document);
+					// Only a document still in use waits for a turn to ask for its Planner again: one
+					// nobody uses has its Planner placed as soon as someone opens it, whichever of the
+					// release and its going unused came first.
+					if (effect.document && inUse.has(effect.document)) runnerReleased.add(effect.document);
 					break;
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
@@ -2205,6 +2213,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// waits in its line, and opening it while the fault lasts takes no new runner.
 			if (stalledSince(documentId) === undefined) forgetStart(documentId);
 			yielding.delete(plannerItem(documentId));
+			// Its runner is released once nothing of it is left to do there, without waiting out the
+			// release time: nobody uses it.
+			await connections.locked("pool", async () => {
+				for (let [runner, state] of Array.from(runnerStates ?? [])) {
+					if (runnerDocument(state) !== documentId || state.vm !== "open") continue;
+					await runnerEvent(runner, { type: "unused" });
+					await runnerEvent(runner, { type: "tick" });
+				}
+			});
 			let machineId = defaults.get(documentId);
 			defaults.delete(documentId);
 			if (!machineId) continue;

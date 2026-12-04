@@ -1793,6 +1793,85 @@ describe("a Planner whose runner was released idle", () => {
 	});
 });
 
+describe("a runner's release, against its document going unused", () => {
+	type Env = Awaited<ReturnType<typeof poolServer>>;
+	/** A Planner attached and idle with nothing unsaved on its runner, on a document nobody opens. */
+	let attached = async (env: Env) => {
+		let m1 = await env.connectPool("pool-1");
+		await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+		expect((await m1.poll([])).planners).toHaveLength(1);
+		let link = await m1.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await m1.poll([env.channel.id]);
+		return m1;
+	};
+	/** A quarter minute: the sweep, which ends an unused document, and the demand poll, which ticks runners. */
+	let quarter = async (env: Env, order: "sweep-first" | "demand-first") => {
+		env.advance(15_000);
+		if (order === "sweep-first") await env.runtime.sweep();
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		if (order === "demand-first") await env.runtime.sweep();
+	};
+
+	for (let order of ["sweep-first", "demand-first"] as const) {
+		it(
+			`releasing it as its document goes unused, the same minute (${order}), the document's next opening places its Planner at once`,
+			async () => {
+				expect(POOL_RUNNER_RELEASE_MS).toBe(PLANNER_IDLE_MS);
+				let env = await poolServer();
+				try {
+					let m1 = await attached(env);
+					let spare = await env.connectPool("pool-2");
+					for (let i = 0; i < PLANNER_IDLE_MS / 15_000 + 4; i++) await quarter(env, order);
+					expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+					// Opened again, with no message: nobody used it, so its Planner is placed now.
+					await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+					expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+						.toEqual([env.channel.id]);
+				} finally {
+					await env.cleanup();
+				}
+			},
+			60_000,
+		);
+	}
+
+	it(
+		"an operator's release time holds while its document is used, and a document nobody uses has its runner released as it goes unused",
+		async () => {
+			let releaseMs = 45 * 60_000;
+			let env = await poolServer({ poolRunnerReleaseMs: releaseMs });
+			try {
+				// In use: the Planner idles past the half hour, and its runner is released at 45 minutes.
+				let m1 = await attached(env);
+				let closedAt = async (use: boolean) => {
+					for (let at = 15_000; at <= releaseMs + 60_000; at += 15_000) {
+						if (use) await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+						await quarter(env, "demand-first");
+						if (env.runtime.runnerState(m1.id).vm !== "open") return at;
+					}
+					return undefined;
+				};
+				expect(await closedAt(true)).toBe(releaseMs);
+				// Nobody uses it: its runner is released as it goes unused, at the half hour.
+				env.advance(60_000);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				m1 = await env.connectPool("pool-2");
+				await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+				expect((await m1.poll([])).planners).toHaveLength(1);
+				let link = await m1.backend(AGENT_FEATURES.portableIdle);
+				await link.next("attached");
+				await m1.poll([env.channel.id]);
+				expect(await closedAt(false)).toBe(PLANNER_IDLE_MS);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+});
+
 describe("a Planner that stalled, while the pool's start breaker is open", () => {
 	it("says only that it stalled, never that the pool holds it back, once its last runner goes", async () => {
 		let failWithdrawn = false;
