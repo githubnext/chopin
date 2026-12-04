@@ -292,12 +292,14 @@ export class PostgresMachineStore implements MachineStore {
 			return updated.length > 0;
 		});
 	}
-	reportCapabilities(id: string, capabilities?: string[]) {
+	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		return this.run("record machine capabilities", async () => {
 			await this.sql`
 				UPDATE machines
 				SET capabilities = ${capabilities ? JSON.stringify(capabilities) : null}::text::jsonb
-				WHERE id = ${id} AND revoked_at IS NULL
+				WHERE id = ${id} AND revoked_at IS NULL ${
+				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
+			}
 			`;
 		});
 	}
@@ -320,7 +322,12 @@ export class PostgresMachineStore implements MachineStore {
 	) {
 		return this.#revoke(lease, id, now, userId, token);
 	}
-	revokePool(lease: Lease, id: string, now: Date, token?: { hash: Uint8Array; pendingAfter: Date }) {
+	revokePool(
+		lease: Lease,
+		id: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	) {
 		return this.#revoke(lease, id, now, null, token);
 	}
 	/**
