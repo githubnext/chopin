@@ -17,7 +17,7 @@ export type RepositoryStoreLogin = MachineStoreLogin & {
 
 /**
  * Why a machine couldn't set up the login it was handed, posted to the route that hands it out, so
- * the Machines page says so before the machine connects. Chopin answers `{ reported: true }`.
+ * Chopin knows why before the machine connects. Chopin answers `{ reported: true }`.
  */
 export type MachineStoreReport = { problem: string };
 

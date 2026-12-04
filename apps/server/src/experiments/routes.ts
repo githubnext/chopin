@@ -327,7 +327,7 @@ function savedLimits(machine: Pick<StoredMachine, "resourceLimits">): ResourceLi
 }
 
 /**
- * What the Machines page shows of a machine's resources: its host's size and the limits its
+ * A machine's resources as the pool's list reports them: its host's size and the limits its
  * connector applies, as it last reported them, and what its owner saved. Null until a connector
  * that reports its host connects it.
  */
@@ -3149,7 +3149,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await auth.storage.machines.vmProblem(machine.id, undefined, machine.tokenHash);
 		}
 		// A connection says what its machine has and applies; one from before machine resources
-		// says nothing, and the Machines page asks to update it rather than offer limits it ignores.
+		// says nothing.
 		if (!sameResources(about.resources, machine.resourceReport)) {
 			await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
 		}
@@ -3904,8 +3904,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A paired machine whose connector found it can't run agents in microVMs says why, with the fix,
-	 * before it exits: the Machines page shows it while the machine is away, and its next connection
-	 * that runs them clears it.
+	 * before it exits: Chopin keeps it while the machine is away, and its next connection that runs
+	 * them clears it.
 	 */
 	route("POST", "/api/connector/capability", async request => {
 		compatible(request, auth.config.origin, recommended);
@@ -5418,7 +5418,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * What a connector reports of its machine's resources on a request of its connection, stored when
-	 * it changed, so the Machines page shows the limits it applies now. A request that reports none
+	 * it changed, so the pool's list reports the limits it applies now. A request that reports none
 	 * changes nothing, and one storage can't keep is logged and tried again on the next request:
 	 * the report never fails the connector's call.
 	 */

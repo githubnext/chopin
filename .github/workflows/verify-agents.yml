@@ -1,4 +1,4 @@
-# Installs each coding agent the Machines page offers from npm, in a fresh node container at its
+# Installs each coding agent the setup guide offers from npm, in a fresh node container at its
 # minimum Node.js and one major below, and checks its programs, sign-in command and ACP
 # initialize. It reaches npm, so it runs weekly and on demand rather than on every push.
 name: verify agents
