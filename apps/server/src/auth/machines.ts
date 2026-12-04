@@ -437,12 +437,12 @@ export class Machines {
 	async #refused(machine: StoredMachine, from: Grant): Promise<Grant> {
 		let newer = await this.#newer(machine, from);
 		if (newer) return newer;
-		await this.#refusedBy(machine, from);
 		if (!await this.#storage.machines.reauthorize(machine.id, from.revision, this.#clock())) {
 			// Rotated between the read and the mark.
 			newer = await this.#newer(machine, from);
 			if (newer) return newer;
 		}
+		await this.#refusedBy(machine, from);
 		this.#forget(machine.id);
 		this.#end(machine.id);
 		throw new MachineError("machine-reauthorize");
