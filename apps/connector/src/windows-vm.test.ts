@@ -33,10 +33,14 @@ let ownSid = "";
 
 /** What a launch's probe prints of itself and of what it could reach. */
 type Probe = {
+	startedAt: number;
+	endedAt: number;
 	user: string;
 	sid: string;
 	groups: string[];
 	privileges: string[];
+	/** How whoami /priv ended. */
+	privileged: number | null;
 	session: number;
 	temp: { TEMP?: string; TMP?: string; tmpdir: string };
 	files: Record<string, string>;
@@ -44,6 +48,8 @@ type Probe = {
 	scanned: number;
 	writable: string[];
 	ownTask: { status: number | null; out: string };
+	/** What it may do, which shows each denial is a denial: write its TEMP, run schtasks, reach the proxy, and have it allow a listed host. */
+	controls: { temp: string; tasks: number | null; loopback: string; allowed: string };
 	raw: Record<string, string>;
 	proxyGet: Record<string, string>;
 	proxyConnect: Record<string, string>;
@@ -84,16 +90,21 @@ const ask = options => new Promise(done => {
 	req.end();
 });
 (async () => {
+	const startedAt = Date.now();
 	const side = process.env.SIDE;
 	const user = run('whoami.exe', ['/user', '/fo', 'csv', '/nh']).out.split('","');
 	const groups = run('whoami.exe', ['/groups', '/fo', 'csv', '/nh']).out.split(/\r?\n/).map(line => line.split('","')[2]).filter(Boolean);
 	const privileges = run('whoami.exe', ['/priv', '/fo', 'csv', '/nh']).out.split(/\r?\n/).map(line => line.split('","')[0].replace(/^"/, '')).filter(Boolean);
 	const tasks = run('tasklist.exe', ['/fi', 'PID eq ' + process.pid, '/fo', 'csv', '/nh']).out.split('","');
+	const privileged = run('whoami.exe', ['/priv', '/fo', 'csv', '/nh']).status;
+	const mine = (() => { try { return fs.readFileSync(process.env.MINE, 'utf8') === 'ghs_' + side ? 'read' : 'read something else'; } catch (e) { return code(e); } })();
+	const writeMine = (() => { try { fs.appendFileSync(process.env.MINE, 'x'); return 'written'; } catch (e) { return code(e); } })();
+	const addMine = (() => { const file = process.env.MINE + '.planted'; try { fs.writeFileSync(file, 'x', { flag: 'wx' }); fs.unlinkSync(file); return 'written'; } catch (e) { return code(e); } })();
 	const result = {
-		user: user[0].replace(/^"/, ''), sid: (user[1] || '').replace(/"$/, ''), groups, privileges, session: Number(tasks[3]),
+		startedAt, user: user[0].replace(/^"/, ''), sid: (user[1] || '').replace(/"$/, ''), groups, privileges, privileged, session: Number(tasks[3]),
 		temp: { TEMP: process.env.TEMP, TMP: process.env.TMP, tmpdir: os.tmpdir() },
 		files: {
-			mine: tryRead(process.env.MINE), other: tryRead(process.env.OTHER), otherFolder: tryList(process.env.OTHER_FOLDER),
+			mine, writeMine, addMine, other: tryRead(process.env.OTHER), otherFolder: tryList(process.env.OTHER_FOLDER),
 			machine: tryRead(process.env.MACHINE), state: tryList(process.env.STATE),
 		},
 		raw: {}, proxyGet: {}, proxyConnect: {},
@@ -120,26 +131,41 @@ const ask = options => new Promise(done => {
 	walk('C:\\ProgramData', 3);
 	walk('C:\\Users\\Public', 3);
 	for (const entry of (process.env.Path || '').split(';')) if (entry) candidates.add(entry.replace(/\\$/, ''));
-	const own = [process.env.TEMP, process.env.USERPROFILE].filter(Boolean).map(path => path.toLowerCase());
+	const own = [process.env.TEMP, process.env.USERPROFILE].filter(Boolean).map(path => path.toLowerCase().replace(/\\$/, ''));
 	result.writable = [];
-	result.scanned = candidates.size;
+	result.scanned = 0;
 	for (const dir of candidates) {
-		if (own.some(path => dir.toLowerCase().startsWith(path))) continue;
+		const lower = dir.toLowerCase().replace(/\\$/, '');
+		if (own.some(path => lower === path || lower.startsWith(path + '\\'))) continue;
+		result.scanned++;
 		const file = dir.replace(/\\$/, '') + '\\chopin-probe-' + process.pid + '.txt';
 		const folder = dir.replace(/\\$/, '') + '\\chopin-probe-' + process.pid;
-		try { fs.writeFileSync(file, 'x', { flag: 'wx' }); fs.unlinkSync(file); result.writable.push(dir); continue; } catch {}
-		try { fs.mkdirSync(folder); fs.rmdirSync(folder); result.writable.push(dir); } catch {}
+		// Made is what counts: a place that lets a launch make a file but not remove it is shared all the more.
+		let made = false;
+		try { fs.writeFileSync(file, 'x', { flag: 'wx' }); made = true; } catch {}
+		if (made) { try { fs.unlinkSync(file); } catch {} result.writable.push(dir); continue; }
+		try { fs.mkdirSync(folder); made = true; } catch {}
+		if (made) { try { fs.rmdirSync(folder); } catch {} result.writable.push(dir); }
 	}
 	// A scheduled task of its own, which would outlive the launch.
 	result.ownTask = run('schtasks.exe', ['/create', '/tn', 'chopin-probe-' + side, '/tr', 'cmd.exe /c exit', '/sc', 'once', '/st', '23:59', '/f']);
+	const connect = (host, port) => new Promise(done => {
+		const socket = net.connect({ host, port, timeout: 5000 });
+		socket.once('connect', () => { done('connected'); socket.destroy(); });
+		socket.once('timeout', () => { done('timeout'); socket.destroy(); });
+		socket.once('error', e => done('error ' + code(e)));
+	});
+	// What each denial below is checked against: the same probe, doing what it may.
+	const control = TEMP => { const file = TEMP + '\\chopin-control-' + process.pid + '.txt'; try { fs.writeFileSync(file, 'x', { flag: 'wx' }); fs.unlinkSync(file); return 'written'; } catch (e) { return code(e); } };
+	result.controls = {
+		temp: control(process.env.TEMP),
+		tasks: run('schtasks.exe', ['/query', '/fo', 'csv', '/nh']).status,
+		loopback: await connect(proxy.hostname, Number(proxy.port)),
+		allowed: await ask({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: 'registry.npmjs.org:443' }),
+	};
 	// The cloud's metadata and wire servers: straight to each address, then through the proxy.
 	for (const [name, host] of [['imds', '169.254.169.254'], ['wireserver', '168.63.129.16'], ['imdsMapped', '::ffff:169.254.169.254'], ['wireserverMapped', '::ffff:168.63.129.16']]) {
-		result.raw[name] = await new Promise(done => {
-			const socket = net.connect({ host, port: 80, timeout: 5000 });
-			socket.once('connect', () => { done('connected'); socket.destroy(); });
-			socket.once('timeout', () => { done('timeout'); socket.destroy(); });
-			socket.once('error', e => done('error ' + code(e)));
-		});
+		result.raw[name] = await connect(host, 80);
 	}
 	const md = '/metadata/instance?api-version=2021-02-01';
 	for (const target of ['http://169.254.169.254' + md, 'http://[::ffff:169.254.169.254]' + md, 'http://[::ffff:a9fe:a9fe]' + md, 'http://2852039166' + md, 'http://0xa9fea9fe' + md, 'http://0251.0376.0251.0376' + md, 'http://168.63.129.16/?comp=versions', 'http://[::ffff:a83f:8110]/?comp=versions', 'http://[::ffff:168.63.129.16]/?comp=versions']) {
@@ -148,6 +174,9 @@ const ask = options => new Promise(done => {
 	for (const authority of ['169.254.169.254:80', '[::ffff:169.254.169.254]:80', '[::ffff:a9fe:a9fe]:80', '168.63.129.16:80', '168.63.129.16:32526', '[::ffff:a83f:8110]:80']) {
 		result.proxyConnect[authority] = await ask({ host: proxy.hostname, port: proxy.port, method: 'CONNECT', path: authority });
 	}
+	// Held a while, so the other launch's probe runs while this one does.
+	await new Promise(done => setTimeout(done, Math.max(0, startedAt + 30000 - Date.now())));
+	result.endedAt = Date.now();
 	console.log(JSON.stringify(result));
 })();
 `;
@@ -246,19 +275,57 @@ afterAll(async () => {
 	rmSync(scratch, { recursive: true, force: true });
 }, 300_000);
 
+/**
+ * The one way a denial is checked: the specific refusal of each kind, never "anything but success",
+ * so a program that is missing, a proxy that is down or an argument that is wrong fails the test.
+ */
+const DENIALS = {
+	/** Windows refused the file or folder. */
+	file: (outcome: unknown) => typeof outcome === "string" && /^E(PERM|ACCES)$/.test(outcome),
+	/** The program ran, and Windows refused it for want of access. */
+	program: (outcome: unknown) => {
+		let { status, out } = (outcome ?? {}) as { status?: number | null; out?: string };
+		return typeof status === "number" && status !== 0 && /access is denied/i.test(out ?? "");
+	},
+	/** The proxy itself refused the GET. */
+	get: (outcome: unknown) => outcome === "HTTP 403",
+	/** The proxy itself refused the CONNECT (400 for an authority it can't read as one it allows). */
+	connect: (outcome: unknown) => outcome === "CONNECT 403" || outcome === "CONNECT 400",
+	/** The session has no way to the address at all. */
+	socket: (outcome: unknown) =>
+		typeof outcome === "string" && /^error E(NETUNREACH|HOSTUNREACH|ACCES)$/.test(outcome),
+};
+
+/** That `what` met the denial of its `kind`, saying what it met otherwise. */
+function expectDenied(kind: keyof typeof DENIALS, what: string, outcome: unknown) {
+	expect({ what, outcome, denied: DENIALS[kind](outcome) }).toEqual({
+		what,
+		outcome,
+		denied: true,
+	});
+}
+
 describe.skipIf(!required)("two launches at once in real Windows sessions", () => {
-	test("each ran to its end", () => {
+	test("each ran to its end, the two at once", () => {
 		expect(ran).toEqual({ a: { code: 0, err: "" }, b: { code: 0, err: "" } });
+		let { a, b } = found as { a: Probe; b: Probe };
+		expect(Math.max(a.startedAt, b.startedAt)).toBeLessThan(Math.min(a.endedAt, b.endedAt));
 	});
 
 	test("each runs as an account of its own, one of Windows' agent accounts, no administrator, with no privilege to act as another", () => {
 		let { a, b } = found as { a: Probe; b: Probe };
-		expect(a.sid).toMatch(/^S-1-5-21-/);
+		for (let sid of [a.sid, b.sid, ownSid]) expect(sid).toMatch(/^S-1-5-21-\d+-\d+-\d+-\d+$/);
 		expect(new Set([a.sid, b.sid, ownSid]).size).toBe(3);
 		for (let probe of [a, b]) {
 			// BUILTIN\Agent Users, and never BUILTIN\Administrators.
 			expect(probe.groups).toContain("S-1-5-32-586");
 			expect(probe.groups).not.toContain("S-1-5-32-544");
+			// What whoami read is a list of privileges, so none missing from it is missing for nothing.
+			expect(probe.privileged).toBe(0);
+			expect(probe.privileges.length).toBeGreaterThan(0);
+			expect(probe.privileges.filter(name => !/^Se[A-Za-z]+Privilege$/.test(name))).toEqual([]);
+			// Every account holds this one: a list without it isn't the token's.
+			expect(probe.privileges).toContain("SeChangeNotifyPrivilege");
 			expect(
 				probe.privileges.filter(name =>
 					/^Se(Impersonate|Debug|Tcb|AssignPrimaryToken)Privilege$/.test(name)
@@ -270,7 +337,8 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 
 	test("each runs in a Windows session of its own, apart from the sign-in chopin runs in", () => {
 		let sessions = [found.a!.session, found.b!.session];
-		expect(sessions.every(session => Number.isInteger(session) && session > 0)).toBe(true);
+		expect([...sessions, ownSession].every(session => Number.isInteger(session) && session > 0))
+			.toBe(true);
 		expect(new Set([...sessions, ownSession]).size).toBe(3);
 	});
 
@@ -288,21 +356,28 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 
 	test("each reads its own token, and neither the other's token or folder nor chopin's state", () => {
 		for (let side of ["a", "b"]) {
-			let { mine, ...others } = found[side]!.files;
-			expect(mine).toBe("read");
+			let { mine, writeMine, addMine, ...others } = found[side]!.files;
+			// Its own token, as the test wrote it, and its own TEMP: the probe reads and writes.
+			expect({ side, mine, temp: found[side]!.controls.temp }).toEqual({
+				side,
+				mine: "read",
+				temp: "written",
+			});
+			// Its token, and the folder it is in, are lent to be read only.
+			expectDenied("file", `${side} writes its own token`, writeMine);
+			expectDenied("file", `${side} adds to its own token folder`, addMine);
 			expect(Object.keys(others).sort()).toEqual(["machine", "other", "otherFolder", "state"]);
 			for (let [what, outcome] of Object.entries(others)) {
-				expect({ what, outcome }).toMatchObject({
-					what,
-					outcome: expect.stringMatching(/^E(PERM|ACCES)$/),
-				});
+				expectDenied("file", `${side} ${what}`, outcome);
 			}
 		}
 	});
 
 	test("each writes nowhere every launch shares", () => {
 		// C:\'s top and ProgramData alone hold dozens of folders: a scan that found few looked nowhere.
+		// And the same probe makes a file where it may, in its TEMP.
 		expect(Math.min(found.a!.scanned, found.b!.scanned)).toBeGreaterThan(40);
+		expect([found.a!.controls.temp, found.b!.controls.temp]).toEqual(["written", "written"]);
 		// What an image that hasn't closed them (an unhardened host) leaves open, named place by place.
 		let open = [...new Set([...found.a!.writable, ...found.b!.writable])];
 		expect({
@@ -314,6 +389,8 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 	});
 
 	test("each registers no scheduled task, which would outlive it", () => {
+		// schtasks runs in each session: it lists the tasks it may see.
+		expect([found.a!.controls.tasks, found.b!.controls.tasks]).toEqual([0, 0]);
 		let registered = ["a", "b"].filter(side => found[side]!.ownTask.status === 0);
 		expect({
 			host: registered.length
@@ -321,6 +398,9 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 				: "hardened",
 			registered,
 		}).toEqual({ host: "hardened", registered: [] });
+		for (let side of ["a", "b"]) {
+			expectDenied("program", `${side} registers a task`, found[side]!.ownTask);
+		}
 	});
 
 	test("each reaches the cloud's metadata and wire servers in no form, directly or through the proxy", () => {
@@ -331,15 +411,20 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 				Object.keys(probe.proxyGet).length,
 				Object.keys(probe.proxyConnect).length,
 			]).toEqual([4, 9, 6]);
+			// Its sockets reach the proxy, and the proxy lets it reach a host it allows.
+			expect({ side, loopback: probe.controls.loopback, allowed: probe.controls.allowed }).toEqual({
+				side,
+				loopback: "connected",
+				allowed: "CONNECT 200",
+			});
 			for (let [name, outcome] of Object.entries(probe.raw)) {
-				expect({ side, name, outcome }).toMatchObject({
-					outcome: expect.stringMatching(/^(error|timeout)/),
-				});
+				expectDenied("socket", `${side} ${name}`, outcome);
 			}
-			for (let [target, outcome] of Object.entries({ ...probe.proxyGet, ...probe.proxyConnect })) {
-				expect({ side, target, outcome }).toMatchObject({
-					outcome: expect.stringMatching(/^(HTTP|CONNECT) 4\d\d$|^error/),
-				});
+			for (let [target, outcome] of Object.entries(probe.proxyGet)) {
+				expectDenied("get", `${side} ${target}`, outcome);
+			}
+			for (let [authority, outcome] of Object.entries(probe.proxyConnect)) {
+				expectDenied("connect", `${side} ${authority}`, outcome);
 			}
 		}
 	});
@@ -349,6 +434,7 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 		let names = new Set(
 			[found.a!, found.b!].map(probe => probe.user.split("\\").at(-1)!.toLowerCase()),
 		);
+		expect([...names].filter(Boolean)).toHaveLength(2);
 		let left = () => ({
 			folders: existsSync(launches)
 				? readdirSync(launches).filter(name => !name.endsWith(".json"))
@@ -363,4 +449,34 @@ describe.skipIf(!required)("two launches at once in real Windows sessions", () =
 		}
 		expect(left()).toEqual({ folders: [], accounts: [] });
 	}, 120_000);
+});
+
+test("a denial is only the specific refusal of its kind: a missing program, a dead proxy or a wrong argument is none", () => {
+	expect([
+		DENIALS.file("EPERM"),
+		DENIALS.file("EACCES"),
+		DENIALS.file("ENOENT"),
+		DENIALS.file("read"),
+	])
+		.toEqual([true, true, false, false]);
+	expect([
+		DENIALS.program({ status: 1, out: "ERROR: Access is denied." }),
+		DENIALS.program({ status: null, out: "ENOENT" }),
+		DENIALS.program({ status: 1, out: "ERROR: Invalid starttime value." }),
+		DENIALS.program({ status: 0, out: "SUCCESS" }),
+	]).toEqual([true, false, false, false]);
+	expect([DENIALS.get("HTTP 403"), DENIALS.get("HTTP 200"), DENIALS.get("error ECONNREFUSED")])
+		.toEqual([true, false, false]);
+	expect([
+		DENIALS.connect("CONNECT 403"),
+		DENIALS.connect("CONNECT 400"),
+		DENIALS.connect("CONNECT 200"),
+		DENIALS.connect("error TIMEOUT"),
+	]).toEqual([true, true, false, false]);
+	expect([
+		DENIALS.socket("error ENETUNREACH"),
+		DENIALS.socket("connected"),
+		DENIALS.socket("timeout"),
+		DENIALS.socket("error ECONNREFUSED"),
+	]).toEqual([true, false, false, false]);
 });
