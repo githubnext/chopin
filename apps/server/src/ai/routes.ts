@@ -6,7 +6,6 @@ import {
 
 import { ownOrigin } from "../auth/config";
 import { StorageError } from "../storage/errors";
-import { machineUser } from "../storage/model";
 import { AiCredentialError } from "./credentials";
 
 import type {
@@ -74,23 +73,12 @@ async function connection(request: Request): Promise<ConnectAiCredential | undef
 }
 
 /**
- * The current GitHub token of the person a launch runs for, which Chopin renews: a paired
- * machine's own GitHub authorization when the launch runs on their own machine, else their live
- * browser sign-in.
+ * The current GitHub token of the person a launch runs for, which Chopin renews: their live browser
+ * sign-in, wherever the launch runs. No machine holds a GitHub authorization of its own.
  */
 export function githubSignIn(auth: HostedAuth) {
-	return async (
-		launch: Pick<AiPlaceholder, "userId" | "machineId">,
-	): Promise<string | undefined> => {
-		if (launch.machineId && auth.machines.durable) {
-			let machine = await auth.storage.machines.get(launch.machineId);
-			if (machine && !machine.revokedAt && machineUser(machine) === launch.userId) {
-				let access = await auth.machines.access(machine).catch(() => undefined);
-				if (access) return access.token;
-			}
-		}
-		return (await auth.sessions.forUser(launch.userId))?.access.token;
-	};
+	return async (launch: Pick<AiPlaceholder, "userId">): Promise<string | undefined> =>
+		(await auth.sessions.forUser(launch.userId))?.access.token;
 }
 
 /**
