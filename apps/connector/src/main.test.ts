@@ -187,7 +187,7 @@ test("connect --pool pairs with the pool pairing key from its environment, never
 	let key = `chopin_pk_${"K".repeat(43)}`;
 	let started = await connect(
 		"nothing",
-		["--pool", "--capability", "tool:verus", "--", "agent"],
+		["--pool", "--capability", "tool:verus", "--capability", "size:8", "--", "agent"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 	);
@@ -204,22 +204,44 @@ test("connect --pool pairs with the pool pairing key from its environment, never
 		[CONNECTOR_GUESTS_HEADER]: "1",
 		[CONNECTOR_CAPABILITIES_HEADER]: `os:${
 			process.platform === "win32" ? "windows" : "linux"
-		},arch:${process.arch},tool:verus`,
+		},arch:${process.arch},tool:verus,size:8`,
 	});
 	let config = await readFile(join(started.directory, "config.json"), "utf8");
-	expect(JSON.parse(config).connect).toMatchObject({ pool: true, capabilities: ["tool:verus"] });
+	expect(JSON.parse(config).connect).toMatchObject({
+		pool: true,
+		capabilities: ["tool:verus", "size:8"],
+	});
 	expect(config).not.toContain(key);
 });
 
 test("a machine paired into the pool connects as a pool machine, and saves that it is one, whatever a later connect says", async () => {
-	let started = await connect("nothing", ["--", "agent"], undefined, {}, async (directory, url) => {
+	let paired = async (directory: string, url: string) => {
 		await writeFile(
 			join(directory, "machine.json"),
 			JSON.stringify({
 				servers: { [url]: { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true } },
 			}),
 		);
-	});
+	};
+	// It names the one size it was made for, or doesn't start.
+	let unsized = await connect("nothing", ["--", "agent"], undefined, {}, paired);
+	expect(unsized.code).toBe(1);
+	expect(unsized.stderr).toContain("exactly one --capability size:<cores>");
+	expect(unsized.requests).toEqual([]);
+	let started = await connect(
+		"nothing",
+		["--capability", "size:8", "--", "agent"],
+		undefined,
+		{},
+		async (directory, url) => {
+			await writeFile(
+				join(directory, "machine.json"),
+				JSON.stringify({
+					servers: { [url]: { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true } },
+				}),
+			);
+		},
+	);
 	expect(started.code, started.stderr).toBe(0);
 	expect(started.requests.map(([path]) => path)).not.toContain("/api/connector/pairings");
 	expect(started.about[0]?.[CONNECTOR_POOL_HEADER]).toBe("1");
@@ -256,7 +278,7 @@ test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothi
 		{ CHOPIN_POOL_KEY: key },
 	);
 	expect(writes.stderr).toContain("--pool takes no --sandbox-write");
-	let none = await connect("pairing", ["--pool", "--", "agent"]);
+	let none = await connect("pairing", ["--pool", "--capability", "size:8", "--", "agent"]);
 	expect(none.code).toBe(1);
 	expect(none.stderr).toContain("pool pairing key in CHOPIN_POOL_KEY, which isn't set");
 	let wrong = await connect("pairing", ["--pool", "--", "agent"], undefined, {

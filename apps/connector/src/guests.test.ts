@@ -499,9 +499,18 @@ test.skipIf(process.platform === "win32")(
 );
 
 test("only a sandbox that runs guest launches apart says so to Chopin", () => {
-	expect(runsGuestLaunches({ engine: "nvx", hypervisor: "kvm" })).toBe(true);
-	expect(runsGuestLaunches({ engine: "windows" })).toBe(false);
-	expect(runsGuestLaunches({ engine: "none", reason: "no /dev/kvm" })).toBe(false);
+	// A person's machine: only an NVX microVM.
+	let own = { pool: false };
+	expect(runsGuestLaunches({ engine: "nvx", hypervisor: "kvm" }, own)).toBe(true);
+	expect(runsGuestLaunches({ engine: "mxc" }, own)).toBe(false);
+	expect(runsGuestLaunches({ engine: "windows" }, own)).toBe(false);
+	expect(runsGuestLaunches({ engine: "none", reason: "no /dev/kvm" }, own)).toBe(false);
+	// A pool machine: any sandbox that runs each launch apart.
+	let pool = { pool: true };
+	expect(runsGuestLaunches({ engine: "nvx", hypervisor: "kvm" }, pool)).toBe(true);
+	expect(runsGuestLaunches({ engine: "mxc" }, pool)).toBe(true);
+	expect(runsGuestLaunches({ engine: "windows" }, pool)).toBe(true);
+	expect(runsGuestLaunches({ engine: "none", reason: "no MXC" }, pool)).toBe(false);
 });
 
 test.skipIf(process.platform === "win32")(

@@ -57,6 +57,16 @@ test("a Windows machine runs each agent in a session of its own, which takes wor
 	expect(runsAgentsApart(undefined)).toBe(false);
 });
 
+test("a Linux pool machine runs each agent in an MXC sandbox of its own, which takes work as a microVM does", () => {
+	expect(sandboxLabel({ engine: "mxc" })).toBe(
+		"Each agent in its own MXC sandbox, with its own folders and network",
+	);
+	expect(parseSandboxReport(headers({ [CONNECTOR_SANDBOX_HEADER]: "mxc" }))).toEqual({
+		engine: "mxc",
+	});
+	expect(runsAgentsApart({ engine: "mxc" })).toBe(true);
+});
+
 test("a machine that can't run agents says why and the one fix", () => {
 	let report = {
 		engine: "none" as const,
