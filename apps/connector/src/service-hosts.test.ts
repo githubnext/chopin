@@ -8,25 +8,46 @@ import { stateDirectory } from "./workspace";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 
-/** The connector's tests and the end-to-end suite, as `unhosted` reads them. */
+/** The connector's tests and the helpers they share, and the end-to-end suite, as `unhosted` reads them. */
 async function testFiles() {
 	let files: string[] = [];
-	for (let [folder, pattern] of [["apps/connector", "**/*.test.ts"], ["e2e", "**/*.ts"]] as const) {
+	for (
+		let [folder, pattern] of [
+			["apps/connector", "**/*.test.ts"],
+			["apps/connector/src/testing", "**/*.ts"],
+			["e2e", "**/*.ts"],
+		] as const
+	) {
 		for await (let file of new Bun.Glob(pattern).scan({ cwd: join(ROOT, folder) })) {
 			if (!file.split(/[\\/]/).includes("node_modules")) files.push(join(ROOT, folder, file));
 		}
 	}
-	return files.sort();
+	return [...new Set(files)].sort();
 }
+
+/** What the scan finds that is right as it is, each with why. One that no longer matches fails. */
+const EXEMPT: Array<{ file: string; finding: string; why: string }> = [
+	{
+		file: "apps/connector/src/testing/chopin-on-host.ts",
+		finding: "runCli without a host:",
+		why: "chopin itself as tests start it, in a process of its own, whose arguments are only known "
+			+ "as it runs: it sets CHOPIN_TEST_NO_REAL_SERVICE first, so its service manager refuses "
+			+ "whatever environment it was started with.",
+	},
+];
 
 test("every test that runs chopin in this process gives it a stand-in for this machine's service manager, and none reaches the real one", async () => {
 	let files = await testFiles();
 	expect(files).toContain(join(import.meta.dir, "main.test.ts"));
+	expect(files).toContain(join(import.meta.dir, "testing", "chopin-on-host.ts"));
 	let found: string[] = [];
 	for (let file of files) {
 		found.push(...unhosted(await Bun.file(file).text(), file));
 	}
-	expect(found).toEqual([]);
+	let exempt = (line: string, { file, finding }: (typeof EXEMPT)[number]) =>
+		line.startsWith(`${finding} ${join(ROOT, file)}:`);
+	expect(found.filter(line => !EXEMPT.some(each => exempt(line, each)))).toEqual([]);
+	expect(EXEMPT.filter(each => !found.some(line => exempt(line, each)))).toEqual([]);
 });
 
 test("each test process keeps a user's services and chopin's state in folders of its own, and reaches no user service manager", () => {
@@ -133,6 +154,35 @@ test("runCli, connect and a command's run are followed by any name, and each cal
 		['import main = require("./main"); await main.runCli(["status"], {});', [
 			"runCli without a host:",
 		]],
+		// Kept in a property, which names never follow.
+		['import { runCli } from "./main"; obj.r = runCli; await obj.r(["service", "install"]);', [
+			"runCli handed on as a value:",
+		]],
+		['obj.m = await import("./main"); await obj.m.runCli(["service", "install"], {});', [
+			"main module loaded other than into a name:",
+		]],
+		// A host that is nothing, or one a later key or spread may take back.
+		['import { runCli } from "./main"; await runCli(["status"], { host: null as any });', [
+			"runCli without a host:",
+		]],
+		['import { runCli } from "./main"; await runCli(["status"], { host, host: undefined });', [
+			"runCli without a host:",
+		]],
+		[
+			'import { runCli } from "./main"; await runCli(["status"], { host, ...{ host: undefined } });',
+			[
+				"runCli without a host:",
+			],
+		],
+		['import { runCli } from "./main"; await runCli(["status"], { host, [key]: undefined });', [
+			"runCli without a host:",
+		]],
+		[
+			'import { runCli } from "./main"; await runCli(["status"], { host, get host() { return h; } });',
+			[
+				"runCli without a host:",
+			],
+		],
 	];
 	for (let [source, expected] of cases) {
 		expect([source, unhosted(source, FILE)]).toEqual([
@@ -175,6 +225,7 @@ test("a call with a host, a stand-in host, and what only shares a name pass", ()
 	let fine = [
 		'import { runCli } from "./main"; await runCli(["service", "install"], { host, executable: "x" });',
 		'import { runCli } from "./main"; await runCli(["status"], { ...base, "host": recordingHost(home).host });',
+		'import { runCli } from "./main"; await runCli(["status"], { host: undefined, host, support });',
 		'import { connect, type Injected } from "./main"; let run = (...flags: string[]) => connect([root, "--install-service", ...flags], { host });',
 		'import { COMMANDS } from "./main"; for (let [name, command] of Object.entries(COMMANDS)) expect(command.state, name).toBeString();',
 		'import { installService, type ServiceHost } from "./service"; let host: ServiceHost = fake; await installService(host, program);',
