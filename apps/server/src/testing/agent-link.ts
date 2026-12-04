@@ -260,6 +260,7 @@ export function linkServer(
 		catalogChanged?: AgentHooks["catalogChanged"];
 		ai?: AgentAi;
 		aiRetryMs?: number;
+		sessionHeldRetryMs?: number;
 		/** False: a server without `ai` whose links still don't share their setup, as a deployment's. */
 		sharedSetup?: false;
 	} = {},
@@ -297,6 +298,9 @@ export function linkServer(
 						? {}
 						: { sharedSetup: true as const }),
 					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
+					...(holds.sessionHeldRetryMs === undefined
+						? {}
+						: { sessionHeldRetryMs: holds.sessionHeldRetryMs }),
 					register(_channelId, link) {
 						links.push(link);
 						return () => {

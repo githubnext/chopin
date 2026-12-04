@@ -588,6 +588,11 @@ function note(text: string): string {
 	return text.length > WIRE.maxNoteLength ? text.slice(0, WIRE.maxNoteLength) : text;
 }
 
+/** Whether a handler refused a session because it is still open on another machine. */
+function held(error: unknown): boolean {
+	return (error as { code?: unknown } | undefined)?.code === "session-held";
+}
+
 function reason(error: unknown): string {
 	return note(error instanceof Error ? error.message : String(error));
 }
@@ -793,6 +798,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
+						...(held(error) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;
@@ -809,6 +815,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
+						...(held(error) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;

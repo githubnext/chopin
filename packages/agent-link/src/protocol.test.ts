@@ -84,6 +84,51 @@ describe("Agent connection messages", () => {
 		}
 	});
 
+	it("takes what a client says of saving its last turn, and of a session held elsewhere", () => {
+		let messages = [
+			{ type: "flushed", session: "s", turn: "t", flushed: true, snapshot: null },
+			{ type: "flushed", session: "s", turn: "t", flushed: true, snapshot: "snap-1" },
+			{
+				type: "flushed",
+				session: "s",
+				turn: "t",
+				flushed: false,
+				omitted: [
+					{ reason: "over-file-cap", path: "assets/video.mp4", bytes: 9_000_000 },
+					{ reason: "unpushed-submodule-commit", path: "vendor/lib", commits: 2 },
+					{ reason: "uncaptured" },
+				],
+			},
+			{
+				type: "start-failed",
+				session: "s",
+				message: "The Planner's session is still open on another machine",
+				code: "session-held",
+			},
+		];
+		for (let message of messages) {
+			expect(parseClientMessage(JSON.stringify(message))).toEqual({ ok: true, message } as never);
+		}
+		// At most 32 things left out, each with a short reason; nothing else is said of a turn.
+		let many = Array.from({ length: 33 }, () => ({ reason: "snapshot-ignore" }));
+		for (
+			let wrong of [
+				{ type: "flushed", session: "s", turn: "t", flushed: false, omitted: many },
+				{
+					type: "flushed",
+					session: "s",
+					turn: "t",
+					flushed: false,
+					omitted: [{ reason: "x".repeat(65) }],
+				},
+				{ type: "flushed", session: "s", turn: "t", flushed: true, sha: "abc" },
+				{ type: "start-failed", session: "s", message: "no", code: "busy" },
+			]
+		) {
+			expect(parseClientMessage(JSON.stringify(wrong)).ok).toBe(false);
+		}
+	});
+
 	it("accepts the block a question concerns without changing the connection version", () => {
 		let message = {
 			type: "input-request" as const,

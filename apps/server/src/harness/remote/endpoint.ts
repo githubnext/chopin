@@ -124,6 +124,8 @@ export type AgentHooks = {
 	) => void;
 	timeoutMs?: number;
 	revalidateEveryMs?: number;
+	/** How long before a session held on another machine is started again (`SESSION_HELD_RETRY_MS`). */
+	sessionHeldRetryMs?: number;
 	/** How often the link is sent a protocol ping. */
 	pingEveryMs?: number;
 	/**
@@ -425,6 +427,9 @@ export function agentLink(
 		timeoutMs: hooks.timeoutMs,
 		revalidateEveryMs: hooks.revalidateEveryMs,
 		...(hooks.aiRetryMs === undefined ? {} : { aiRetryMs: hooks.aiRetryMs }),
+		...(hooks.sessionHeldRetryMs === undefined
+			? {}
+			: { sessionHeldRetryMs: hooks.sessionHeldRetryMs }),
 		features,
 		identity: { userId, ...(machineId ? { machineId } : {}) },
 		...(hooks.sharedSetup ? { sharedSetup: true as const } : {}),

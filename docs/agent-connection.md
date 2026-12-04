@@ -57,6 +57,7 @@ Request additive capabilities via `Chopin-Agent-Features`. Unknown names are ign
 | `account-ids`              | With `ai-credentials`, opaque per-connection `account` IDs on provider grants.                                                                          |
 | `turn-handover`            | With `resumable-sessions`, `seq`-numbered turn frames and [live turn handover](#a-turn-across-a-restart).                                               |
 | `turn-launches`            | With `ai-credentials`, per-turn [`payer` launches](#one-session-many-people) for each turn's own person; without it only the link's person's turns run. |
+| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn, so an idle Planner whose last turn is saved may move to another machine.                          |
 
 ### Pings
 
@@ -143,7 +144,7 @@ When no client is attached (including during grace periods or disconnected holds
 
 ```text
 { "type": "started", "session": "" }
-{ "type": "start-failed", "session": "", "message": "" }
+{ "type": "start-failed", "session": "", "message": "", "code?": "session-held" }
 { "type": "tools", "session": "", "turn": "", "names": [], "seq?": 1 }
 { "type": "part", "session": "", "turn": "", "part": {}, "seq?": 2 }
 { "type": "host-tool-call", "session": "", "turn": "", "toolCallId": "", "toolName": "", "input": "{}", "seq?": 3 }
@@ -156,8 +157,11 @@ When no client is attached (including during grace periods or disconnected holds
 { "type": "ai-catalog" }
 { "type": "resume", "sessions": [{ "session": "", "requests": [""] }], "turns?": [{ "session": "", "turn": "" }] }
 { "type": "detach" }
+{ "type": "flushed", "session": "", "turn": "", "flushed": true, "snapshot?": "" | null }
+{ "type": "flushed", "session": "", "turn": "", "flushed": false, "omitted?": [{ "reason": "", "path?": "", "bytes?": 0, "commits?": 0 }] }
 ```
 
+- **`start-failed` with `code: "session-held"`:** The session is still open on another machine (its Atomic open-session marker hasn't cleared), so the client did not start it from memory. Chopin doesn't count it against the machine: it waits 30 seconds and starts the session once more, then fails it with the client's words.
 - **`tools`:** Declares client-executed tool names (up to 256; cannot collide with host tool names; must be empty in `isolated` sessions) before emitting client `tool-call` parts.
 - **`host-tool-call`:** Calls a server tool with JSON string `input`. Each `toolCallId` is single-use per turn.
 - **`turn-end`:** Required once per turn. Stops any still-running host tools and withdraws their uncompleted Decisions.
@@ -166,6 +170,17 @@ When no client is attached (including during grace periods or disconnected holds
 - **`detach`:** Cleanly closes with `1000` and ends all kept state (starting the grace period).
 
 Frames for ended turns/sessions are ignored (except `host-tool-call`, which receives an error result). Chopin keeps no workflow-run state: legacy workflow-run messages and fields (`runs`, `run-stage-deltas`, `stop`/`resume` for runs, and `workflowRunId`, `workflowStageId`, `rootRunId` on `input-request`) are refused as `malformed-message`. Clients report long-lived local work in their replies.
+
+### Moving an idle Planner
+
+With `portable-idle`, the client sends `flushed` once per turn, after its `turn-end` (background jobs' turns too), possibly after the session's `destroy`:
+
+- **`flushed: true`:** the turn's worktree snapshot (`snapshot`, Atomic's id of the session's latest capture; `null` before any) is committed to the repository's session store, and the session's Atomic session is closed.
+- **`flushed: false`:** the latest capture left something out (`omitted`, at most 32 entries: Atomic's short reason, such as `over-file-cap` or `submodule-changes`, or `uncaptured` / `not-stored`; a repository-relative `path`; its `bytes`; or how many `commits`). Nothing secret is reported.
+
+A Planner that has been idle (no turn running, no question open) for 5 minutes gives its machine's room to work waiting in the line only when its client offers the feature and its latest turn on this link was `flushed: true`. Chopin closes its link first (`refused` with `access-revoked`), then ends its copy on the machine (credentials, repository login, GitHub App tokens), and only then lets another machine take it. The machine's Planner poll is told in `yielded` (see [Planner backend commands](#planner-backend-commands)). The next turn starts a new session on whichever machine takes it, as every turn does, with the conversation in its instructions; the client there restores the worktree from the document's latest capture before it answers `started`. A client without the feature, a link that ran no turn yet, or a latest turn that wasn't saved never moves this way.
+
+If a machine stops abruptly after a turn its client said wasn't saved, Chopin says in the document's Chat: "The last turn's file changes were on a machine that stopped before they were saved; its messages are kept."
 
 ### Capability catalog
 
@@ -417,6 +432,8 @@ chopin connect --planner https://chopin.example/octo-org/score/plan \
 ```
 
 `--planner` may repeat (or omit it to serve documents assigned to this machine in Chopin). `--planner-command` splits using POSIX quoting rules without shell expansion, or can be supplied as a JSON array in `CHOPIN_PLANNER_COMMAND`. Stdout and stderr stream line by line to the connector log with credentials and `--env` values redacted.
+
+The connector's Planner poll (`wait_for_work` with `planners`, and `leaving`: withdrawn documents whose launch here isn't gone yet) is answered with the documents to run. Two lists are sent even when the documents to run are unchanged, until they've been delivered once: `stopped` (why Chopin stopped asking for each document it no longer lists) and `yielded` (documents whose idle Planner [moved](#moving-an-idle-planner) to free the machine's room). A yielded backend still running gets time to exit by itself, then the connector stops it and removes its slot.
 
 ### Environment
 

@@ -174,6 +174,16 @@ export const AGENT_FEATURES = {
 	 * person's: a turn anyone else caused is refused in their name.
 	 */
 	turnLaunches: "turn-launches",
+	/**
+	 * After each turn's `turn-end`, background jobs' too, the client says once whether what the
+	 * turn left is saved where another machine can resume it (`flushed`): the turn's worktree
+	 * snapshot is committed to the repository's session store and the session's Atomic session is
+	 * closed, so it may come after the session's `destroy`. Only an idle Planner (no turn running, no
+	 * question open) whose client offers this, and whose latest turn was `flushed: true`, may be
+	 * moved to another machine to free its room; without the feature, or after `flushed: false`,
+	 * it stays where it is.
+	 */
+	portableIdle: "portable-idle",
 } as const;
 
 /**
@@ -568,7 +578,16 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		checkout: checkout.optional(),
 	}),
 	z.strictObject({ type: z.literal("started"), session: id }),
-	z.strictObject({ type: z.literal("start-failed"), session: id, message: note }),
+	z.strictObject({
+		type: z.literal("start-failed"),
+		session: id,
+		message: note,
+		/**
+		 * `session-held`: the session is still open on another machine (its open-session marker
+		 * hasn't cleared), so the client didn't start it from memory instead. Not the machine's fault.
+		 */
+		code: z.enum(["session-held"]).optional(),
+	}),
 	z.strictObject({
 		type: z.literal("tools"),
 		session: id,
@@ -656,6 +675,27 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 	 * link that resumes). Asking again changes nothing.
 	 */
 	z.strictObject({ type: z.literal("ai-catalog") }),
+	/**
+	 * With `portable-idle`, once per turn after its `turn-end`, possibly after the session's
+	 * `destroy`: `flushed: true` once the turn's worktree snapshot (`snapshot`, Atomic's id of the
+	 * session's latest capture; null before any) is committed to the repository's session store and
+	 * the session is closed; `flushed: false` when the latest capture left something out
+	 * (`omitted`, at most 32: Atomic's reason, a repository-relative path, its size or how many
+	 * commits). A later turn of the session makes it stale.
+	 */
+	z.strictObject({
+		type: z.literal("flushed"),
+		session: id,
+		turn: id,
+		flushed: z.boolean(),
+		snapshot: z.string().min(1).max(256).nullable().optional(),
+		omitted: z.array(z.strictObject({
+			reason: z.string().min(1).max(64),
+			path: z.string().max(1024).optional(),
+			bytes: z.number().int().nonnegative().optional(),
+			commits: z.number().int().nonnegative().optional(),
+		})).max(32).optional(),
+	}),
 ]);
 
 const toolSpec = z.strictObject({

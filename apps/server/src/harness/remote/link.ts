@@ -187,6 +187,8 @@ function refusedFor(payer: Payer, error: unknown): unknown {
 }
 
 export type LinkOptions = {
+	/** How long to wait before starting again a session held on another machine; tests shorten it. */
+	sessionHeldRetryMs?: number;
 	/**
 	 * Lets a client that takes no AI launches serve every person's turns on its machine's own model
 	 * setup, as it did before turns ran on each person's accounts: what a test of a server that hands
@@ -269,6 +271,16 @@ function unsupported(capability: string): HarnessCapabilityUnsupportedError {
 
 /** The client did not answer in time, which does not say whether it heard. */
 class Unanswered extends Error {}
+
+/**
+ * The client didn't start a session whose Atomic session is still open on another machine, as after
+ * that machine stopped abruptly, rather than run it from memory: nothing is wrong with this one,
+ * and the start is tried again once the other's open-session marker has had time to clear.
+ */
+class SessionHeldError extends Error {}
+
+/** How long the server waits before starting a session the client said was still held elsewhere. */
+export const SESSION_HELD_RETRY_MS = 30_000;
 
 function within<T>(operation: Promise<T>, ms: number, message: string): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -649,9 +661,13 @@ class RemoteSession {
 				this.#aiDirty = false;
 				this.renewAi();
 			}
-		} else {this.#started.reject(
-				new Error(`The machine refused the session: ${message.message}`),
-			);}
+		} else {
+			this.#started.reject(
+				message.code === "session-held"
+					? new SessionHeldError(message.message)
+					: new Error(`The machine refused the session: ${message.message}`),
+			);
+		}
 	}
 
 	/** Whether the client could take the session back: it started, and is not an isolated job. */
@@ -1805,6 +1821,10 @@ export class AgentLink {
 	#controls = new Map<string, PromiseWithResolvers<void>>();
 	#watch: ReturnType<typeof setInterval> | undefined;
 	#port: Port;
+	/** The turn the client ended last on this link, whatever its outcome. */
+	#lastEnded: { session: string; turn: string } | undefined;
+	/** With `portable-idle`: what the client last said of saving each session's latest turn. */
+	#flushed = new Map<string, { turn: string; flushed: boolean }>();
 	/**
 	 * Answers that arrived while the link was suspended, for the client to receive when it
 	 * resumes. Each keeps its session until it is delivered or can never be.
@@ -2258,6 +2278,32 @@ export class AgentLink {
 		for (let session of this.#sessions.values()) session.shutdown();
 	}
 
+	/**
+	 * Whether the document's Planner may move to another machine and lose nothing: its client offers
+	 * `portable-idle`, it is idle (no turn running, no question open), and the turn it ended last on
+	 * this link was saved (`flushed: true`). A link that has run no turn yet says no: what an
+	 * earlier link of the client ran is unknown.
+	 */
+	get portable(): boolean {
+		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle) || this.busy) return false;
+		let last = this.#lastEnded;
+		let saved = last && this.#flushed.get(last.session);
+		return !!saved?.flushed && saved.turn === last!.turn;
+	}
+
+	/**
+	 * Whether the client said, or would have, that the turn it ended last on this link left file
+	 * changes only on its machine: it offers `portable-idle` and that turn wasn't `flushed: true`.
+	 * Unknown, and so false, for a client without the feature or a link that ran no turn.
+	 */
+	get unsaved(): boolean {
+		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return false;
+		let last = this.#lastEnded;
+		if (!last) return false;
+		let saved = this.#flushed.get(last.session);
+		return !(saved?.flushed && saved.turn === last.turn);
+	}
+
 	/** Whether the client waits on the document's members: a question it asked is still open. */
 	get waiting(): boolean {
 		if (this.#state === "closed" || this.#state === "suspended") return false;
@@ -2292,6 +2338,21 @@ export class AgentLink {
 			return await session.start();
 		} catch (error) {
 			await session.close(true);
+			// Held on another machine still: once more, after its marker has had time to clear.
+			if (error instanceof SessionHeldError && this.#state === "attached") {
+				await Bun.sleep(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
+				await this.#recheck();
+				let again = new RemoteSession(sessionId, planner, this.#port);
+				this.#sessions.set(sessionId, again);
+				try {
+					return await again.start();
+				} catch (retryError) {
+					await again.close(true);
+					throw retryError instanceof SessionHeldError
+						? new Error(`The machine refused the session: ${retryError.message}`)
+						: retryError;
+				}
+			}
 			// When a client refuses `fork` (e.g. parent session evicted), fall back to `start`.
 			if (
 				planner.forkFrom
@@ -3093,6 +3154,10 @@ export class AgentLink {
 							: "seq needs the turn-handover feature.",
 					);
 				}
+				// What ended last, so a `flushed` is known to name the latest turn.
+				if (message.type === "turn-end") {
+					this.#lastEnded = { session: message.session, turn: message.turn };
+				}
 				let session = this.#sessions.get(message.session);
 				if (session) return session.receive(message);
 				if (message.type !== "host-tool-call") return;
@@ -3117,6 +3182,18 @@ export class AgentLink {
 				return void this.#input(message);
 			case "input-cancel":
 				return this.#inputs.get(message.request)?.controller.abort();
+			case "flushed": {
+				// From a client that didn't offer the feature it says nothing, and the link goes on.
+				if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return;
+				this.#flushed.set(message.session, { turn: message.turn, flushed: message.flushed });
+				if (!message.flushed) {
+					console.info(
+						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `
+							+ "turn on its machine only, so its Planner stays there",
+					);
+				}
+				return;
+			}
 			case "input-received": {
 				if (!this.resumable) {
 					return this.#violate("protocol", "input-received needs the resumable-sessions feature.");

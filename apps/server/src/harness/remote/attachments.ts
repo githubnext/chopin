@@ -250,6 +250,11 @@ export class PlannerAttachments {
 	/** The turns handed over with the holds this process rebuilt, while it holds them. */
 	#handedTurns = new Set<HandedTurn>();
 
+	/**
+	 * Documents whose last link dropped with its latest turn's file changes unsaved
+	 * (`AgentLink.unsaved`), until a link attaches for it again. Forgotten with a restart.
+	 */
+	#unsaved = new Set<string>();
 	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions = {}) {
 		this.#auth = auth;
 		this.#graceMs = graceMs;
@@ -303,6 +308,23 @@ export class PlannerAttachments {
 	busy(channelId: string): boolean {
 		let hold = this.#holds.get(channelId);
 		return hold?.link ? hold.link.busy : hold?.parked !== undefined;
+	}
+
+	/**
+	 * Whether the document's Planner may move to another machine and lose nothing: its attached
+	 * client said the turn it ended last was saved, and it is idle (`AgentLink.portable`).
+	 */
+	portable(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.portable;
+	}
+
+	/**
+	 * Whether the document's Planner's latest turn left file changes only on its machine, as its
+	 * client said (`AgentLink.unsaved`), attached or since its link dropped.
+	 */
+	unsaved(channelId: string): boolean {
+		let link = this.#holds.get(channelId)?.link;
+		return link ? link.unsaved : this.#unsaved.has(channelId);
 	}
 
 	/**
@@ -1115,6 +1137,7 @@ export class PlannerAttachments {
 	}
 
 	#bind(hold: Hold, link: AgentLink): AttachGrant {
+		this.#unsaved.delete(hold.channelId);
 		clearTimeout(hold.timer);
 		clearTimeout(hold.handoverTimer);
 		hold.timer = undefined;
@@ -1163,6 +1186,9 @@ export class PlannerAttachments {
 			return;
 		}
 		hold.link = undefined;
+		// What its link last said of saving its turn outlives the hold, for a lost machine to tell.
+		if (link.unsaved) this.#unsaved.add(hold.channelId);
+		else this.#unsaved.delete(hold.channelId);
 		hold.forget?.();
 		hold.forget = undefined;
 		if (this.#holds.get(hold.channelId) !== hold) {
