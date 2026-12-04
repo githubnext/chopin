@@ -118,6 +118,36 @@ test("an answer that asked a machine frees Retry even when the room's word never
 	});
 });
 
+test("a Retry's answer and the room's word after it draw the same in either order", () => {
+	let cases: [SessionStripEvent, string, string | undefined][] = [
+		[
+			{ kind: "answered", id: 1, answer: { asked: false, why: "no-machine" } },
+			"idle",
+			"No machine for this session yet",
+		],
+		[
+			{ kind: "answered", id: 1, answer: { asked: false, why: "no-machine" } },
+			"nomach",
+			"This server has no Linux machines yet",
+		],
+		[{ kind: "answered", id: 1, answer: { asked: true } }, "starting", "Starting on a machine"],
+		[
+			{ kind: "answered", id: 1, answer: { asked: true } },
+			"wait",
+			"Waiting for a machine, 2nd in line",
+		],
+	];
+	for (let [answer, word, drawn] of cases) {
+		let pressed: SessionStripEvent[] = [room("failed"), { kind: "retry", id: 1 }];
+		let answerFirst = run(...pressed, answer, room(word));
+		let wordFirst = run(...pressed, room(word), answer);
+		expect(sessionStripView(answerFirst).status?.text, `answer, then ${word}`).toBe(drawn);
+		expect(sessionStripView(wordFirst).status?.text, `${word}, then answer`).toBe(drawn);
+		expect(sessionStripView(answerFirst).retryDisabled).toBe(false);
+		expect(sessionStripView(wordFirst).retryDisabled).toBe(false);
+	}
+});
+
 test("an earlier Retry's answer neither frees the Retry under way nor speaks for another document", () => {
 	let again = run(
 		room("failed"),
