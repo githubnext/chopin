@@ -1512,6 +1512,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function needsOnPool(needs: readonly string[] | undefined) {
 		return poolNeeds(needs, options.poolDefaultNeeds);
 	}
+	/** Whether a pool machine may serve again: neither storage nor its runner says it is spent. */
+	function unspent(machine: StoredMachine) {
+		return !machine.spentAt && !spentMachine(machine.id);
+	}
 	/**
 	 * Where `owner`'s build or investigation of a document waits: the line every machine takes from
 	 * (`poolPlace`), while some machine could ever take it. That is a machine of theirs, or with the
@@ -1527,9 +1531,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Someone else's machine runs a build or investigation only from what the App read for them.
 		let guests = !!options.app;
 		// A spent pool machine takes nothing ever again.
-		let pool = (guests ? await auth.storage.machines.pool() : []).filter(machine =>
-			!machine.spentAt && !spentMachine(machine.id)
-		).map(machine => ({
+		let pool = (guests ? await auth.storage.machines.pool() : []).filter(unspent).map(machine => ({
 			capabilities: machine.capabilities,
 			needs: needsOnPool(channel.needs),
 		}));
@@ -5480,8 +5482,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolOs(machine) === os && (
 				spareNow(machine)
 					? !!item && poolQueue.considers(machine.id, item)
-					: !connections.machine(machine.id).length && !machine.spentAt && !machine.lease
-						&& !machine.drainingAt && !spentMachine(machine.id)
+					: !connections.machine(machine.id).length && !machine.lease && !machine.drainingAt
+						&& unspent(machine)
 						&& machine.lastSeenAt.getTime() <= machine.createdAt.getTime()
 						&& !!machine.capabilities?.includes(`size:${poolCores[os]}`)
 						&& !!item && !lacking(machine.capabilities, needsOnPool(item.needs)).length
@@ -5498,8 +5500,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (phase !== "waiting") return { os, phase };
 		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made.
 		let none = !machines.some(machine =>
-			poolOs(machine) === os && !machine.spentAt && !machine.drainingAt
-			&& !spentMachine(machine.id)
+			poolOs(machine) === os && !machine.drainingAt && unspent(machine)
 		);
 		return {
 			os,
