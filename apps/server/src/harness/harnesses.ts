@@ -304,6 +304,18 @@ export function plannerOfferKnown(harness: string, channelId: string): boolean {
 	return link !== undefined && !link.catalogPending;
 }
 
+/**
+ * Whether the attached remote client offered its models and has yet to make its first report on
+ * this link: the moment, one round trip long, between its attach (a new Planner's, or one resumed
+ * after a deploy) and its report. Never for a client that reported once, whose report a change of
+ * its person's accounts only made stale, nor for any other harness.
+ */
+export function plannerFirstOfferPending(harness: string, channelId: string): boolean {
+	if (harness !== "remote") return false;
+	let link = attachedLink(channelId);
+	return !!link?.catalogPending && link.lastReport === undefined;
+}
+
 /** How long a turn waits for an attached client to report what it offers before it runs. */
 export const PLANNER_OFFER_WAIT_MS = 10_000;
 

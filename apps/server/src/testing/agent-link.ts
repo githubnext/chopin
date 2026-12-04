@@ -11,6 +11,7 @@ import { admitAgent, AGENT_UPGRADE_HEADERS, openAgentSocket } from "../harness/r
 import { MemoryStorage } from "../storage/memory/adapter";
 import { holdsMachineMay } from "./machine-may";
 
+import type { CapabilityCatalog } from "@chopin/agent-link";
 import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link/client";
 import type { AddressInfo, Socket } from "node:net";
 import type { ServerWebSocket } from "bun";
@@ -740,6 +741,8 @@ export async function resumeAfterRestart(
 		handlers: AgentHandlers;
 		token?: string;
 		fallbackMs?: number;
+		/** What the client offers, reported again once it has resumed. */
+		capabilities?: CapabilityCatalog;
 	},
 ): Promise<{ client: AgentClient; attempts: number }> {
 	let closed = await previous.closed;
@@ -754,6 +757,7 @@ export async function resumeAfterRestart(
 				document: options.document,
 				handlers: options.handlers,
 				resume,
+				...(options.capabilities ? { capabilities: options.capabilities } : {}),
 			});
 			return { client, attempts };
 		} catch (error) {
