@@ -2110,6 +2110,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					attempts: POOL_START_MISSES,
 					reason: RUNNER_START_STALLED_REASON,
 					at: new Date(stalledAt).toISOString(),
+					code: "start-stalled",
 				},
 			};
 		}
@@ -2125,6 +2126,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					attempts: POOL_START_BREAKER_MISSES,
 					reason: POOL_START_BREAKER_REASON,
 					at: new Date(startBreaker.openedAt).toISOString(),
+					code: "pool-start-paused",
 				},
 			};
 		}

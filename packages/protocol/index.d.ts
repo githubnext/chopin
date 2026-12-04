@@ -214,6 +214,13 @@ export declare namespace Session {
 		attempts: number;
 		reason: string;
 		at: string;
+		/**
+		 * On the pool, why it isn't starting where Chopin itself holds it back: `start-stalled`, it
+		 * didn't start on 2 pool machines in a row and waits until someone asks for it again;
+		 * `pool-start-paused`, the pool's start breaker holds every Planner back until it tries one
+		 * again by itself. Absent for a failure its machine reported.
+		 */
+		code?: "start-stalled" | "pool-start-paused";
 	};
 
 	/**

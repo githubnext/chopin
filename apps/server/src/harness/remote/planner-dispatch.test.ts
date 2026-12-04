@@ -802,6 +802,18 @@ describe("a Planner backend that keeps failing to start", () => {
 				"Can't start on the pool: It didn't start on 2 pool machines in a row. Send a message to try again.",
 			);
 		}
+		// Held back by the pool's start breaker, sending again changes nothing: it says to wait.
+		expect(
+			startingMessage({
+				attempts: 3,
+				reason:
+					"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again",
+				at: "2026-11-04T02:00:00.000Z",
+				code: "pool-start-paused",
+			}),
+		).toBe(
+			"Can't start on the pool right now: Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again. This message wasn't sent; send it again once this session has started.",
+		);
 	});
 
 	it("refuses in plain words that name none of Chopin's own terms, only a machine and the person's work", () => {
@@ -820,6 +832,7 @@ describe("a Planner backend that keeps failing to start", () => {
 			// The reason is the machine's own words, kept as reported, so a neutral one is used here.
 			startingMessage({ attempts: 2, reason: "exit 127", at }),
 			startingMessage(undefined, 1),
+			startingMessage({ attempts: 3, reason: "exit 127", at, code: "pool-start-paused" }),
 		];
 		for (let message of messages) expect(internal.test(message), message).toBe(false);
 		expect(notAttachedMessage("u", "r", true)).toStartWith("Connect a machine to get a reply.");

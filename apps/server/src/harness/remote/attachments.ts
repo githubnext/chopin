@@ -195,13 +195,22 @@ export function reconnectingMessage(): string {
  * place in the line while it waits for a machine with room, still connecting, wait a moment, or,
  * once its backend has failed to start more than once, that it can't start and why, as the machine
  * reported it. What was tried is never counted for a person: it connects, or it can't, and why.
+ * Held back by the pool's start breaker (`pool-start-paused`), that the message wasn't sent, to
+ * send once the session starts.
  */
 export function startingMessage(failure?: Session.PlannerStartFailure, waiting?: number): string {
 	if (waiting !== undefined) {
 		return `This document waits for a pool machine with room, number ${waiting} in line. `
 			+ "It starts as soon as one has room.";
 	}
-	if (failure) return `Can't start on the pool: ${failure.reason}. Send a message to try again.`;
+	if (failure) {
+		// Held back by the pool's start breaker, sending again changes nothing: it tries by itself.
+		if (failure.code === "pool-start-paused") {
+			return `Can't start on the pool right now: ${failure.reason}. This message wasn't sent; `
+				+ "send it again once this session has started.";
+		}
+		return `Can't start on the pool: ${failure.reason}. Send a message to try again.`;
+	}
 	return "Still connecting to the pool. Try again in a moment.";
 }
 
