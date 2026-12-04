@@ -2326,6 +2326,11 @@ export class AgentLink {
 		for (let session of this.#sessions.values()) session.shutdown();
 	}
 
+	/** Whether the client offers `portable-idle`: it says whether each turn's files are saved. */
+	get offersPortable(): boolean {
+		return !!this.#options.features?.includes(AGENT_FEATURES.portableIdle);
+	}
+
 	/**
 	 * Whether the document's Planner may move to another machine and lose nothing: its client offers
 	 * `portable-idle`, it is idle (no turn running, no question open), and the turn it ended last on
@@ -2333,7 +2338,7 @@ export class AgentLink {
 	 * earlier link of the client ran is unknown.
 	 */
 	get portable(): boolean {
-		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle) || this.busy) return false;
+		if (!this.offersPortable || this.busy) return false;
 		return this.#lastEnded?.flushed === true;
 	}
 

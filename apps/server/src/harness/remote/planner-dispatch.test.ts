@@ -21,6 +21,7 @@ import {
 import { Machines } from "../../auth/machines";
 import {
 	CONNECTOR_PROTOCOLS,
+	NONPORTABLE_YIELD_MS,
 	PLANNER_IDLE_MS,
 	PLANNER_PATIENCE_MS,
 	POOL_PLANNER_YIELD_MS,
@@ -2453,7 +2454,77 @@ describe("the pool", () => {
 			skew.ms += POOL_PLANNER_YIELD_MS + 60_000;
 			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
 			expect((await runtime.plannerStarting(notes.id))?.waiting, how).toBe(1);
+			if (how === "unsaid") continue;
+			// One whose client said it isn't saved stays however long it is idle.
+			skew.ms += NONPORTABLE_YIELD_MS;
+			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
 		}
+	});
+
+	it("moves a Planner whose client can't say whether it saved only after 4 hours idle, for work no machine can take, and says what was dropped", async () => {
+		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+		let { machine, visit, channel, storage, url, skew, runtime, open, notices } = dispatch;
+		let sized = {
+			[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64",
+			...resourcesHeaders({
+				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+				applied: {
+					cpus: 8,
+					memoryMib: 20_480,
+					capped: true,
+					agentProcessors: 4,
+					agentMemoryMib: 16_384,
+				},
+			}),
+		};
+		// Room for one Planner.
+		let pool = await machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers: sized,
+		});
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		// Someone keeps the document open, so its Planner stays wanted however long it is idle.
+		open.add(channel.id);
+		await visit();
+		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Its client offers nothing that says whether its turns are saved.
+		await (await pool.backend(undefined, channel.id)).next("attached");
+		await visit(notes.id);
+		await pool.poll([channel.id], 50);
+		// Just short of 4 hours idle: it keeps its room, and what waits waits.
+		skew.ms += NONPORTABLE_YIELD_MS - 60_000;
+		expect(await pool.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
+		// Another pool machine with room connects: what waits goes there, and the first keeps it.
+		let second = await machine("operator", "U_operator", "pool-2", {
+			bare: true,
+			pool: true,
+			headers: sized,
+		});
+		skew.ms += 2 * 60_000;
+		expect(await pool.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect(await second.poll([])).toEqual({ kind: "planners", planners: [{ id: notes.id, url }] });
+		expect(notices).toEqual([]);
+		// That machine goes: what it ran waits again, and no machine can take it now. Past 4 hours
+		// idle, the first gives its room, and its document is told what that dropped.
+		await second.disconnect();
+		expect(await pool.poll([channel.id], 300)).toMatchObject({
+			planners: [{ id: notes.id, url }],
+			yielded: [channel.id],
+		});
+		expect(notices).toEqual([[
+			channel.id,
+			"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved there were dropped.",
+		]]);
 	});
 
 	it("counts the room of a Planner that moved off a pool machine until its copy there has ended", async () => {

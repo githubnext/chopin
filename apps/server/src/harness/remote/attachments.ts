@@ -318,6 +318,11 @@ export class PlannerAttachments {
 		return !!this.#holds.get(channelId)?.link?.portable;
 	}
 
+	/** Whether the document's attached client says whether its turns are saved (`portable-idle`). */
+	offersPortable(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.offersPortable;
+	}
+
 	/**
 	 * Whether the document's Planner's latest turn left file changes only on its machine, as its
 	 * client said (`AgentLink.unsaved`), attached or since its link dropped.
