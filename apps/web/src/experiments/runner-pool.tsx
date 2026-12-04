@@ -7,7 +7,7 @@ import { TerminalAlert } from "../terminal-alert";
 
 import type { PoolCount, PoolGroup } from "../pool-summary";
 
-/** A runner size as the Machines page says it: its vCPUs and its memory. */
+/** A runner size as the Runners page says it: its vCPUs and its memory. */
 export function sizeWords(cores: number): { cpus: string; memory: string } {
 	return { cpus: `${cores} vCPU`, memory: `${cores * GB_PER_CORE} GB RAM` };
 }
@@ -129,7 +129,7 @@ function RunnerCard(
 }
 
 /**
- * The server's pool on the Machines page: a size for each system's runners, one system at a time
+ * The server's pool on the Runners page: a size for each system's runners, one system at a time
  * as GitHub's runner setup asks for the platform first, chosen on a segmented control, then that
  * system's runners in one card. An operator moves either size and saves both at once with one
  * Save under the card; a system with a size not saved yet is marked.

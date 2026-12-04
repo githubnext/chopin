@@ -582,7 +582,7 @@ export function NavigationShell(
 	useEffect(() => {
 		if (
 			route.page !== "channel" && route.page !== "document" && route.page !== "child"
-			&& route.page !== "machines"
+			&& route.page !== "runners"
 			&& route.page !== "ai-accounts"
 			&& navigation?.projects.length === 0
 		) {
@@ -991,7 +991,7 @@ export function NavigationShell(
 		) return;
 		if (
 			destination.pathname !== "/"
-			&& !/^\/(?:ai-accounts|channels|connect|decisions|documents|machines|repositories)(?:\/|$)/
+			&& !/^\/(?:ai-accounts|channels|connect|decisions|documents|machines|repositories|runners)(?:\/|$)/
 				.test(
 					destination.pathname,
 				)
@@ -1035,7 +1035,7 @@ export function NavigationShell(
 		decisions,
 		onSidebarModeChange: setSidebarMode,
 		sidebarMode,
-		machinesCurrent: route.page === "machines",
+		runnersCurrent: route.page === "runners",
 		aiAccountsCurrent: route.page === "ai-accounts",
 		onAddProject: () => showDialog("add"),
 		onCatalogueModeChange: setCatalogueMode,

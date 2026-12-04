@@ -109,10 +109,13 @@ describe("hosted routes", () => {
 			id: "019c1234-1234-5123-8123-123456789abc",
 		});
 		expect(hostedRoute("/plans/main")).toEqual({ page: "missing" });
-		expect(hostedRoute("/machines")).toEqual({ page: "machines" });
-		expect(hostedRoute("/machines/")).toEqual({ page: "machines" });
-		// A history entry at the page's former address still opens it.
-		expect(hostedRoute("/connect")).toEqual({ page: "machines" });
+		expect(hostedRoute("/runners")).toEqual({ page: "runners" });
+		expect(hostedRoute("/runners/")).toEqual({ page: "runners" });
+		expect(hostedRoute("/runners/extra")).toEqual({ page: "missing" });
+		// A link or history entry at the page's former addresses still opens it, marked as moved.
+		expect(hostedRoute("/machines")).toEqual({ page: "runners", moved: true });
+		expect(hostedRoute("/machines/")).toEqual({ page: "runners", moved: true });
+		expect(hostedRoute("/connect")).toEqual({ page: "runners", moved: true });
 		expect(hostedRoute("/machines/extra")).toEqual({ page: "missing" });
 		expect(hostedRoute("/ai-accounts")).toEqual({ page: "ai-accounts" });
 		expect(hostedRoute("/ai-accounts/")).toEqual({ page: "ai-accounts" });

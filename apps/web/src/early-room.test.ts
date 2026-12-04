@@ -312,7 +312,7 @@ describe("the room a page opens as it starts", () => {
 
 		keepEarlyRoom(route);
 		expect(page.closed).toBe(0);
-		keepEarlyRoom({ page: "machines" });
+		keepEarlyRoom({ page: "runners" });
 		expect(page.closed).toBe(1);
 		await until(() => seen.left === 1, "the connection closed");
 	});

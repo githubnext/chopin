@@ -320,8 +320,8 @@ test("a rich paste keeps its formatting, and undo restores the replaced native s
 test("copied assistant-ui stylesheet stays off non-document pages and is applied before the first copied element mounts", async ({ baseURL, page, room }) => {
 	await enablePlanner(page);
 	await authenticate(page, "ana", baseURL!);
-	await page.goto("/machines");
-	await expect(page.getByRole("heading", { name: "Machines" })).toBeVisible();
+	await page.goto("/runners");
+	await expect(page.getByRole("heading", { name: "Runners" })).toBeVisible();
 
 	let initialStylesheets = await page.evaluate(() =>
 		[...document.styleSheets].map(sheet => sheet.href ?? "")

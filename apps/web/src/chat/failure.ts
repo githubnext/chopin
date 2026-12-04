@@ -75,7 +75,7 @@ export const AI_ACCOUNTS_LINK = { label: "Open AI accounts", href: AI_ACCOUNTS_P
 /**
  * The refused room message, in the server's words. Where no machine took it, or the person has no
  * AI account chopin can use, sending it again cannot help, so the action that can is offered
- * instead: where to look at the machines, or at their AI accounts.
+ * instead: where to look at the runners, or at their AI accounts.
  */
 export function sendFailureView(
 	failure: Pick<SendFailure, "text">,
@@ -90,7 +90,7 @@ export function sendFailureView(
 			&& code !== "queue-full"
 			&& code !== "no-ai-account",
 		...(code === "planner-not-attached"
-			? { link: { label: "Open machines", href: "/machines" } }
+			? { link: { label: "Open runners", href: "/runners" } }
 			: code === "no-ai-account"
 			? { link: AI_ACCOUNTS_LINK }
 			: {}),

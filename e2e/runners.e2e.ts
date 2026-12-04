@@ -1,6 +1,7 @@
 /**
- * The Machines page: the server's pool, which everyone reads and an operator sizes. It lists no
- * machine of anyone's own and offers no way to add one.
+ * The Runners page: the server's runners, which everyone reads and an operator sizes. It lists no
+ * machine of anyone's own and offers no way to add one. The page's former address, /machines,
+ * still opens it.
  */
 import { authenticate, expect, test } from "./room";
 import { poolTest } from "./pool";
@@ -14,8 +15,8 @@ poolTest(
 	"an operator sizes each OS's runners on its own card and saves them; everyone else reads the card",
 	async ({ baseURL, browser, pool }) => {
 		let { operator } = pool;
-		await operator.goto("/machines");
-		await expect(operator.getByRole("heading", { name: "Machines", level: 1 })).toBeVisible();
+		await operator.goto("/runners");
+		await expect(operator.getByRole("heading", { name: "Runners", level: 1 })).toBeVisible();
 		await expect(operator.getByRole("button", { name: "Linux", exact: true }))
 			.toHaveAttribute("aria-pressed", "true");
 		let linux = operator.getByRole("region", { name: "Linux runners" });
@@ -47,7 +48,7 @@ poolTest(
 			let member = await (await browser.newContext({ baseURL })).newPage();
 			try {
 				await authenticate(member, person(), baseURL!);
-				await member.goto("/machines");
+				await member.goto("/runners");
 				await expect(member.getByRole("region", { name: "Linux runners" })).toBeVisible();
 				await expect(member.getByRole("slider", { name: "Each Linux runner" })).toBeDisabled();
 				await expect(member.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
@@ -67,17 +68,32 @@ poolTest(
 	},
 );
 
-test("a server that runs no pool says who can add machines to one, and lists nobody's own", async ({ join: enter }) => {
+test("a server that runs no pool says who can add runners, and lists nobody's own", async ({ join: enter }) => {
 	let page = await enter(person());
-	await page.goto("/machines");
-	await expect(page.getByRole("heading", { name: "Machines", level: 1 })).toBeVisible();
-	await expect(page.getByText(
-		"This Chopin server has no pool yet. Ask whoever runs it to add machines to its pool.",
-	)).toBeVisible();
+	await page.goto("/runners");
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeVisible();
+	await expect(
+		page.getByText("This Chopin server has no runners yet. Ask whoever runs it to add some."),
+	)
+		.toBeVisible();
 	await expect(page.getByRole("button", { name: /Add machine/ })).toHaveCount(0);
 	await expect(page.getByText("Your machines")).toHaveCount(0);
-	// The sidebar's Machines is a plain way to the page, with no menu and no count.
-	let entry = page.getByRole("link", { name: "Machines", exact: true });
-	await expect(entry).toHaveAttribute("href", "/machines");
-	await expect(entry).toHaveText("Machines");
+	// The sidebar's Runners is a plain way to the page, with no menu and no count.
+	let entry = page.getByRole("link", { name: "Runners", exact: true });
+	await expect(entry).toHaveAttribute("href", "/runners");
+	await expect(entry).toHaveText("Runners");
+	await expect(entry).toHaveAttribute("aria-current", "page");
+});
+
+test("the page's former address opens it and says /runners, and Back leaves it", async ({ join: enter }) => {
+	let page = await enter(person());
+	let before = page.url();
+	await page.goto("/machines?from=old-link#top");
+	await expect(page).toHaveURL(/\/runners\?from=old-link#top$/);
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeVisible();
+	await expect(page.getByRole("link", { name: "Runners", exact: true }))
+		.toHaveAttribute("aria-current", "page");
+	// The former address was replaced, not pushed: Back returns to the page before it.
+	await page.goBack();
+	await expect(page).toHaveURL(before);
 });

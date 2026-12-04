@@ -3909,7 +3909,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
 	});
 	/**
-	 * The server's pool as the Machines page shows it to a signed-in person: nothing more, as no
+	 * The server's pool as the Runners page shows it to a signed-in person: nothing more, as no
 	 * person has a machine of their own here.
 	 */
 	route("GET", "/api/connector/machines", async request => {

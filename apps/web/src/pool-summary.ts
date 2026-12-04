@@ -15,7 +15,7 @@ export type PoolCount = {
 };
 
 /**
- * The server's pool, as the Machines page shows it: the size each OS's runners are made at, whether
+ * The server's pool, as the Runners page shows it: the size each OS's runners are made at, whether
  * the person may change them (an operator), and what runs and waits there now per OS.
  */
 export type PoolGroup = {
@@ -33,7 +33,7 @@ export async function listPool(signal?: AbortSignal): Promise<PoolGroup | undefi
 	return result.pool;
 }
 
-/** How often the pool is asked again while the Machines page is in view. */
+/** How often the pool is asked again while the Runners page is in view. */
 export const LIVE_MS = 3000;
 
 export type LivePool = {

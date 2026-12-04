@@ -183,7 +183,7 @@ test("a message the machine could not take says so as the server did, and points
 		kind: "send",
 		title: "Still connecting to @mona's machine. Try again in a moment.",
 		retry: false,
-		link: { label: "Open machines", href: "/machines" },
+		link: { label: "Open runners", href: "/runners" },
 	});
 	let handover = sendFailureView(
 		sendFailure(
@@ -199,7 +199,7 @@ test("a message the machine could not take says so as the server did, and points
 		title:
 			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
 		retry: false,
-		link: { label: "Open machines", href: "/machines" },
+		link: { label: "Open runners", href: "/runners" },
 	});
 	let busy = sendFailureView(
 		sendFailure(

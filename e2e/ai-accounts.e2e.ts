@@ -71,14 +71,14 @@ async function open(page: Page, handle: string, baseURL: string) {
 	await expect(page.getByRole("heading", { name: "AI accounts", level: 1 })).toBeVisible();
 }
 
-test("AI accounts sits in the sidebar directly under Machines and opens its page", async ({ baseURL, page }) => {
+test("AI accounts sits in the sidebar directly under Runners and opens its page", async ({ baseURL, page }) => {
 	await authenticate(page, person(), baseURL!);
-	await page.goto("/machines");
+	await page.goto("/runners");
 	let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 	await expect(entry).toBeVisible();
 	expect(
 		await entry.evaluate(element =>
-			element.previousElementSibling?.textContent?.trim() === "Machines"
+			element.previousElementSibling?.textContent?.trim() === "Runners"
 		),
 	).toBe(true);
 	await expect(entry).not.toHaveAttribute("aria-current", "page");
@@ -351,7 +351,7 @@ test("opening the page checks Copilot once, and again each time it is opened in 
 			if (isCheck(request)) checks++;
 		});
 		await authenticate(page, handle, baseURL!);
-		await page.goto("/machines");
+		await page.goto("/runners");
 		let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 		let copilot = row(page, "GitHub Copilot");
 
@@ -363,7 +363,7 @@ test("opening the page checks Copilot once, and again each time it is opened in 
 
 		await page.evaluate(() => Object.assign(window, { stillThisPage: true }));
 		await page.goBack();
-		await expect(page).toHaveURL(/\/machines$/);
+		await expect(page).toHaveURL(/\/runners$/);
 		answered = page.waitForResponse(response => isCheck(response.request()));
 		await entry.click();
 		await (await answered).finished();
@@ -380,7 +380,7 @@ test("a seat lost between two visits shows on the second, the earlier answer sta
 	await copilotAccess(handle, "access");
 	try {
 		await authenticate(page, handle, baseURL!);
-		await page.goto("/machines");
+		await page.goto("/runners");
 		let entry = sidebar(page).getByRole("link", { name: "AI accounts", exact: true });
 		let copilot = row(page, "GitHub Copilot");
 		let answered = page.waitForResponse(response => isCheck(response.request()));
@@ -389,7 +389,7 @@ test("a seat lost between two visits shows on the second, the earlier answer sta
 		await expectConnected(copilot, "Your GitHub sign-in");
 
 		await page.goBack();
-		await expect(page).toHaveURL(/\/machines$/);
+		await expect(page).toHaveURL(/\/runners$/);
 		await copilotAccess(handle, "none");
 		let check = await holdCheck(page);
 		await entry.click();

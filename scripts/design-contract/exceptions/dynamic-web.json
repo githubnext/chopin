@@ -46,7 +46,7 @@
 				1
 			]
 		],
-		"sourceHash": "0de6978eac2b72de23d7426439c7b0574e7701e2a7142197b9ec8c3eb7e53c33"
+		"sourceHash": "924f26bb051c6608d2473fb61e158797904660c059ecb208d47cef07bc789629"
 	},
 	{
 		"file": "apps/web/src/account-menu.tsx",
@@ -186,7 +186,7 @@
 				1
 			]
 		],
-		"sourceHash": "65c942d57edf9ab56fa3d8818d72dde38963b5ddf44246cb57931f94bbfd0874"
+		"sourceHash": "80e2780fac89481de4074fb7c7e4ee72f28b0605d98534fbc79fc52ef446e50f"
 	},
 	{
 		"file": "apps/web/src/navigation-drawer.tsx",
@@ -298,7 +298,7 @@
 				1
 			]
 		],
-		"sourceHash": "1591c7def50520fd7c40a9f810a3da7f73f4af369d2bbe506c31c5c7fe8ac5ba"
+		"sourceHash": "0b9b81c48786cf33b53f556fbf6fd175808ec39ec57de958cd6b79712204afec"
 	},
 	{
 		"file": "apps/web/src/chat/composer.tsx",

@@ -44,6 +44,7 @@ test("the static skeleton shows for exactly the document routes", () => {
 			"/repositories/octo-org/score",
 			"/connect",
 			"/machines",
+			"/runners",
 		]
 	) {
 		let page = hostedRoute(path).page;

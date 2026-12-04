@@ -1,17 +1,17 @@
-/* /machines: the server's pool, as everyone reads it and an operator sizes it. */
+/* /runners: the server's runners, as everyone reads them and an operator sizes them. */
 
 /* Inside the navigation, the page fills the workspace and scrolls on its own. */
-.machines-page {
+.runners-page {
 	position: absolute;
 	inset: 0;
 	display: flex;
 	flex-direction: column;
 	overflow-y: auto;
 	background: var(--color-ground);
-	container: machines-page / inline-size;
+	container: runners-page / inline-size;
 }
 
-.machines-main {
+.runners-main {
 	display: flex;
 	width: 100%;
 	max-width: 52rem;
@@ -24,30 +24,30 @@
 }
 
 /* Where the title could meet the floating Show sidebar button, it starts below it. */
-@container machines-page (width < 56rem) {
-	.navigation-content[data-project-sidebar-trigger] .machines-main {
+@container runners-page (width < 56rem) {
+	.navigation-content[data-project-sidebar-trigger] .runners-main {
 		padding-top: calc(var(--spacing) * 14 + env(safe-area-inset-top));
 	}
 }
 
 /* The title, and the line under it. */
-.machines-heading {
+.runners-heading {
 	display: flex;
 	flex-direction: column;
 	gap: calc(var(--spacing) * 4);
 }
 
-.machines-title {
+.runners-title {
 	text-wrap: balance;
 }
 
 /* As wide as the pool's card under it, so the line and the card end together. */
-.machines-description {
+.runners-description {
 	max-width: 40rem;
 	text-wrap: pretty;
 }
 
-.machines-link {
+.runners-link {
 	color: var(--color-brand-ink);
 	text-decoration-line: underline;
 	text-decoration-color: color-mix(in oklch, var(--color-brand-ink) 35%, transparent);
@@ -288,13 +288,13 @@
 }
 
 @media (max-width: 40rem) {
-	.machines-main {
+	.runners-main {
 		gap: calc(var(--spacing) * 6);
 		padding-inline: calc(var(--spacing) * 4);
 		padding-bottom: calc(var(--spacing) * 16 + env(safe-area-inset-bottom));
 	}
 
-	.machines-title {
+	.runners-title {
 		flex-direction: column;
 		align-items: stretch;
 	}

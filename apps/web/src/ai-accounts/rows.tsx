@@ -72,10 +72,10 @@ export type PendingAction = { provider: AccountRow["provider"]; action: AccountA
 export type RowProblem = { provider: AccountRow["provider"]; message: string };
 
 /**
- * A row's menu of what it offers besides the action its state asks for, in the Machines page's
- * recipe: it sits on the page below its button, Up or Down on the button opens it, the arrows,
- * Home and End move within it, and Escape closes it and returns to the button. A choice that opens
- * a dialog first returns focus to the button, so the dialog gives it back there.
+ * A row's menu of what it offers besides the action its state asks for: it sits on the page below
+ * its button, Up or Down on the button opens it, the arrows, Home and End move within it, and
+ * Escape closes it and returns to the button. A choice that opens a dialog first returns focus to
+ * the button, so the dialog gives it back there.
  */
 function AccountMenu(
 	{ disabled, onAction, row }: {
