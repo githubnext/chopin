@@ -95,9 +95,10 @@ export type PlannerControl = {
 };
 /**
  * A connector's Planner poll: `wait_for_work` naming the documents whose Planners it runs because
- * Chopin asked, and the ones Chopin withdrew whose launch here hasn't gone yet (`leaving`: its
- * microVM, credentials, repository login or slot), only when there are any. A document goes from
- * `leaving` once nothing of its launch is left here, and the poll is asked again then.
+ * Chopin asked, and the ones Chopin withdrew as they yield whose launch here hasn't gone yet
+ * (`leaving`: its microVM, credentials, repository login or slot), only when there are any, so a
+ * Chopin that never sends `yielded` never gets it. A document goes from `leaving` once nothing of
+ * its launch is left here, and the poll is asked again then.
  */
 export type PlannerPoll = { planners: string[]; leaving?: string[] };
 /** The coding agent's name and version from its ACP initialize answer, when it has given one. */

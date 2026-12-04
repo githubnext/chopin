@@ -485,8 +485,8 @@ export type Planners = {
 	/** The documents whose Planners it runs because Chopin asked, by id. */
 	running(): string[];
 	/**
-	 * The documents Chopin withdrew whose launch here hasn't gone yet: its microVM, its credentials
-	 * and repository login, or its slot.
+	 * The documents Chopin withdrew as they yield whose launch here hasn't gone yet: its microVM, its
+	 * credentials and repository login, or its slot. Only a Chopin that sends `yielded` takes them.
 	 */
 	leaving?(): string[];
 	/**
