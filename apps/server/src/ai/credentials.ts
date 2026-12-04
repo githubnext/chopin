@@ -1124,8 +1124,8 @@ export class AiCredentials {
 	 * (`machineMay`: not revoked, and a pool machine still its document's runner) under the token it
 	 * was asked with, its document is open in the archive generation the launch began in, so a
 	 * document archived meanwhile, and restored or not, cancels it, and every grant it stored is
-	 * still there, so one whose grants went with the machine's (a machine that must be paired again,
-	 * not revoked) is never handed out without them.
+	 * still there, so one whose grants went with the machine's (one ended without being revoked, as
+	 * a spent pool machine is) is never handed out without them.
 	 */
 	async #prepared(
 		input: AiLaunch,

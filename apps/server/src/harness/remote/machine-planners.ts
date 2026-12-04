@@ -321,7 +321,7 @@ export class MachinePlanners {
 	}
 
 	/**
-	 * A machine ended (revoked, or to be authorized again), or its token was replaced: the
+	 * A machine ended (revoked, or spent), or its token was replaced: the
 	 * credentials it was handed go (`withdraw`: all of them, or those its replaced token was), and
 	 * every login its links attach through ends, closing them, those still being made included; a
 	 * link of a credential it is handed later attaches again.

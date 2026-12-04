@@ -1,10 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
-import { CONNECTOR_PROTOCOL_HEADER } from "@chopin/protocol/connector";
 import { Router } from "../http/router";
 import { GitHubError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { registerExperimentRoutes } from "../experiments/routes";
 import { registerAuthRoutes } from "./routes";
 
 import type { AuthConfig } from "./config";
@@ -273,44 +271,27 @@ describe("hosted authentication routes", () => {
 		}
 	});
 
-	it("keeps logins and machines from before APP_ORIGIN moved when the old origin is listed", async () => {
+	it("keeps logins from before APP_ORIGIN moved when the old origin is listed", async () => {
 		let storage = new MemoryStorage();
 		let github = new FakeGitHub();
 		let router = new Router();
-		let auth = registerAuthRoutes(router, { config: CONFIG, storage, github });
+		registerAuthRoutes(router, { config: CONFIG, storage, github });
 		let cookie = pair(
 			cookies(await callback(router)).find(value => value.startsWith("__Host-chopin_session="))!,
 		);
-		let paired = await auth.machines.pair({
-			userId: "U_octocat",
-			label: "laptop",
-			repositories: [],
-			autoRun: false,
-			grant: {
-				accessToken: "ghu_machine",
-				accessExpiresIn: 28_800,
-				refreshToken: "ghr_machine",
-				refreshExpiresIn: 15_897_600,
-			},
-		});
 		let restart = async (config: AuthConfig) => {
 			let restarted = new Router();
-			let { machines } = registerAuthRoutes(restarted, { config, storage, github });
+			registerAuthRoutes(restarted, { config, storage, github });
 			let response = (await restarted.handle(
 				new Request(`${config.origin}/api/session`, { headers: { cookie } }),
 			))!;
-			let machine = await machines.authenticate(paired.token);
-			return {
-				login: ((await response.json()) as { user: { login: string } | null }).user?.login,
-				token: await machines.use(machine, async token => token).catch(() => undefined),
-			};
+			return ((await response.json()) as { user: { login: string } | null }).user?.login;
 		};
 		let moved = { ...CONFIG, origin: "https://chopin.example.com" };
 		expect(await restart({ ...moved, previousOrigins: ["https://old.example.com"] }))
-			.toEqual({ login: undefined, token: undefined });
-		expect(await restart({ ...moved, previousOrigins: [CONFIG.origin] }))
-			.toEqual({ login: "octocat", token: "ghu_machine" });
-		expect(await restart(moved)).toEqual({ login: "octocat", token: "ghu_machine" });
+			.toBeUndefined();
+		expect(await restart({ ...moved, previousOrigins: [CONFIG.origin] })).toBe("octocat");
+		expect(await restart(moved)).toBe("octocat");
 	});
 
 	it("signs in, reports the session, lists repositories and logs out", async () => {
@@ -450,31 +431,6 @@ describe("hosted authentication routes", () => {
 		expect(await gone!.json()).toEqual({ user: null, agent: true });
 	});
 
-	it("tells only a signed-in person the deployment's setup agents", async () => {
-		let acme = {
-			id: "acme-planner",
-			name: "Acme Planner",
-			install: ["acme install"],
-			command: "acme connect {origin} {key}",
-			default: true,
-		};
-		let router = new Router();
-		registerAuthRoutes(router, {
-			config: CONFIG,
-			storage: new MemoryStorage(),
-			github: new FakeGitHub(),
-			setupAgents: [acme],
-		});
-		let signedIn = await callback(router);
-		let cookie = pair(cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!);
-		let session = await router.handle(
-			new Request("https://chopin.test/api/session", { headers: { cookie } }),
-		);
-		expect(await session!.json()).toMatchObject({ setupAgents: [acme] });
-		let stranger = await router.handle(new Request("https://chopin.test/api/session"));
-		expect(await stranger!.json()).toEqual({ user: null, agent: true });
-	});
-
 	it("redirects to the configured App installation page", async () => {
 		let router = new Router();
 		registerAuthRoutes(router, {
@@ -511,177 +467,6 @@ describe("hosted authentication routes", () => {
 		expect(response.status).toBe(303);
 		expect(response.headers.get("location"))
 			.toBe("/documents/octocat/score?view=plan#decision-1");
-	});
-
-	it("authorizes a pairing machine with its own token pair, without a new browser session", async () => {
-		let github = new FakeGitHub();
-		let router = new Router();
-		let auth = registerAuthRoutes(router, { config: CONFIG, storage: new MemoryStorage(), github });
-		let completed: Array<{ pairing: string; userId: string; accessToken: string }> = [];
-		auth.pairings.complete = async (pairing, userId, grant) => {
-			completed.push({ pairing, userId, accessToken: grant.accessToken });
-			return `/machines?pairing=${pairing}`;
-		};
-		let pairing = crypto.randomUUID();
-		let start = await router.handle(
-			new Request(`https://chopin.test/auth/github/connector?pairing=${pairing}`),
-		);
-		expect(start!.status).toBe(302);
-		expect(github.authorized?.redirectUri).toBe("https://chopin.test/auth/github/callback");
-		let response = await complete(router, start!);
-		expect(response.status).toBe(303);
-		expect(response.headers.get("location")).toBe(`/machines?pairing=${pairing}`);
-		expect(completed).toEqual([{ pairing, userId: "U_octocat", accessToken: "ghu_route_secret" }]);
-		expect(cookies(response).some(value => value.includes("chopin_session="))).toBe(false);
-
-		let malformed = await router.handle(
-			new Request("https://chopin.test/auth/github/connector?pairing=nope"),
-		);
-		expect(malformed!.status).toBe(400);
-	});
-
-	it("holds GitHub's authorization of pairing keys only for the account signed in here", async () => {
-		let github = new FakeGitHub();
-		let router = new Router();
-		let auth = registerAuthRoutes(router, { config: CONFIG, storage: new MemoryStorage(), github });
-		let held: Array<{ userId: string; accessToken: string }> = [];
-		auth.pairings.authorized = (userId, _sessionId, grant) => {
-			held.push({ userId, accessToken: grant.accessToken });
-		};
-		let session = pair(
-			cookies(await callback(router)).find(value => value.startsWith("__Host-chopin_session="))!,
-		);
-		let authorize = async (cookie?: string) => {
-			let start = (await router.handle(
-				new Request("https://chopin.test/auth/github/connector?key"),
-			))!;
-			expect(start.status).toBe(302);
-			let state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-			let back = new URL("https://chopin.test/auth/github/callback");
-			back.searchParams.set("code", "code");
-			back.searchParams.set("state", state);
-			return (await router.handle(
-				new Request(back, {
-					headers: { cookie: [pair(cookies(start)[0]!), cookie].filter(Boolean).join("; ") },
-				}),
-			))!;
-		};
-		// Signed out, there is no account here to hold it for.
-		expect((await authorize()).status).toBe(403);
-		expect(held).toEqual([]);
-
-		let response = await authorize(session);
-		expect(response.status).toBe(303);
-		expect(response.headers.get("location")).toBe("/machines?server");
-		expect(held).toEqual([{ userId: "U_octocat", accessToken: "ghu_route_secret" }]);
-		expect(cookies(response).some(value => value.includes("chopin_session="))).toBe(false);
-
-		// GitHub signed in as someone else: refused, so no key carries another account's grant.
-		github.exchange = async () => ({
-			accessToken: "ghu_route_other",
-			accessExpiresIn: 28_800,
-			refreshToken: "ghr_route_other",
-			refreshExpiresIn: 15_897_600,
-		});
-		github.user = async () => ({ id: "U_other", login: "other", avatarUrl: "" });
-		let other = await authorize(session);
-		expect(other.status).toBe(403);
-		expect(await other.json()).toEqual({
-			error: "GitHub authorized @other, but you are signed in to Chopin as @octocat.",
-		});
-		expect(held).toHaveLength(1);
-	});
-
-	it("ends GitHub's authorization of pairing keys with the sign-in that gave it", async () => {
-		let now = Date.parse("2026-08-13T12:00:00.000Z");
-		let storage = new MemoryStorage();
-		let github = new FakeGitHub();
-		let router = new Router();
-		let auth = registerAuthRoutes(router, {
-			config: { ...CONFIG, allowedOrganizations: new Set(["githubnext"]) },
-			storage,
-			github,
-			clock: () => new Date(now),
-		});
-		github.membership = { state: "active", role: "member" };
-		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-		registerExperimentRoutes(router, auth, {
-			lease: () => lease,
-			changed: () => {},
-			context: async () => undefined,
-		});
-		let signIn = async () =>
-			pair(
-				cookies(await callback(router)).find(value => value.startsWith("__Host-chopin_session="))!,
-			);
-		let authorize = async (cookie: string) => {
-			let start = (await router.handle(
-				new Request("https://chopin.test/auth/github/connector?key"),
-			))!;
-			let state = new URL(start.headers.get("location")!).searchParams.get("state")!;
-			let back = new URL("https://chopin.test/auth/github/callback");
-			back.searchParams.set("code", "code");
-			back.searchParams.set("state", state);
-			let response = (await router.handle(
-				new Request(back, { headers: { cookie: `${pair(cookies(start)[0]!)}; ${cookie}` } }),
-			))!;
-			expect(response.headers.get("location")).toBe("/machines?server");
-		};
-		let mint = async (cookie: string) =>
-			(await router.handle(
-				new Request("https://chopin.test/api/connector/pairing-keys", {
-					method: "POST",
-					headers: { origin: CONFIG.origin, cookie, "content-type": "application/json" },
-					body: "{}",
-				}),
-			))!.json();
-		let redeem = async (key: string) =>
-			(await router.handle(
-				new Request("https://chopin.test/api/connector/pairings", {
-					method: "POST",
-					headers: {
-						"content-type": "application/json",
-						[CONNECTOR_PROTOCOL_HEADER]: "3",
-					},
-					body: JSON.stringify({ label: "Laptop", key }),
-				}),
-			))!.json();
-		let signOut = (cookie: string) =>
-			router.handle(
-				new Request("https://chopin.test/auth/logout", {
-					method: "POST",
-					headers: { origin: CONFIG.origin, cookie },
-				}),
-			);
-		let again = { authorize: "/auth/github/connector?key" };
-
-		// Signing out ends the authorization and the key it made: the next sign-in authorizes anew.
-		let first = await signIn();
-		await authorize(first);
-		let { key } = await mint(first);
-		expect(key).toMatch(/^chopin_k_/);
-		await signOut(first);
-		let second = await signIn();
-		expect(await mint(second)).toEqual(again);
-		expect(await redeem(key)).toEqual({ error: "pairing-key-invalid" });
-
-		// Another sign-in of the same account can't use it either.
-		await authorize(second);
-		let third = await signIn();
-		expect(await mint(third)).toEqual(again);
-
-		// Held no longer than a key minted near its end needs: fifteen minutes to mint, then gone.
-		expect((await mint(second)).key).toMatch(/^chopin_k_/);
-		now += 15 * 60_000 + 1;
-		expect(await mint(second)).toEqual(again);
-
-		// An account that leaves the allowed organizations can't spend a key it minted before.
-		await authorize(second);
-		let minted = await mint(second);
-		github.membership = undefined;
-		now += 31_000;
-		expect(await redeem(minted.key)).toEqual({ error: "pairing-account-forbidden" });
-		expect(await redeem(minted.key)).toEqual({ error: "pairing-key-invalid" });
 	});
 
 	it("falls back to the product root for unsafe, empty, or duplicate return paths", async () => {

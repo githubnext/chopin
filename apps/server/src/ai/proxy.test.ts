@@ -119,10 +119,7 @@ async function setup() {
 	let mona = (await sessions.issue("U_mona", grant("ghu_mona_signed_in"))).cookie.split(";")[0]!;
 	let hubot = (await sessions.issue("U_hubot", grant("ghu_hubot"))).cookie.split(";")[0]!;
 	let machines = new Machines(storage, clock, {
-		origin: ORIGIN,
-		clientId: "client-id",
 		key: new Uint8Array(32).fill(9),
-		refresh: async () => grant("ghu_machine_renewed"),
 		lease: () => lease,
 	});
 	let auth: HostedAuth = {
@@ -132,7 +129,6 @@ async function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		machines,
-		pairings: {},
 		clock,
 	};
 	/** How Copilot's own model API answers what the proxy sends it, while a test says. */
@@ -4074,8 +4070,6 @@ describe("cutoffs on either side of a hand-over", () => {
 				lease: () => held,
 			});
 			let machines = new Machines(storage, world.now, {
-				origin: ORIGIN,
-				clientId: "client-id",
 				key: new Uint8Array(32).fill(9),
 				lease: () => held,
 			});

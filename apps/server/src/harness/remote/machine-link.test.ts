@@ -49,8 +49,6 @@ async function machineServer(
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let machines = new Machines(storage, () => new Date(), {
 		...(options.local ? {} : { key: new Uint8Array(32).fill(7) }),
-		origin: auth.config.origin,
-		clientId: "client",
 		lease: () => lease,
 	});
 	let time = { offsetMs: 0 };
@@ -67,7 +65,7 @@ async function machineServer(
 	cleanups.push(server.stop);
 	linked.revocations.add(id => server.attachments.sessionRevoked(id));
 	let router = new Router();
-	registerExperimentRoutes(router, { ...auth, machines, pairings: {} } as never, {
+	registerExperimentRoutes(router, { ...auth, machines } as never, {
 		lease: () => lease,
 		changed: () => {},
 		context: async () => ({ source: "# Context", revision: 0 }),
@@ -188,12 +186,10 @@ describe("a pool machine's Planner", () => {
 		let { auth, storage, channel } = await linkAuth();
 		let machines = new Machines(storage, () => new Date(), {
 			key: new Uint8Array(32).fill(7),
-			origin: auth.config.origin,
-			clientId: "client",
 		});
 		let router = new Router();
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-		registerExperimentRoutes(router, { ...auth, machines, pairings: {} } as never, {
+		registerExperimentRoutes(router, { ...auth, machines } as never, {
 			lease: () => lease,
 			changed: () => {},
 			context: async () => ({ source: "", revision: 0 }),
@@ -222,12 +218,18 @@ describe("a pool machine's Planner", () => {
 	});
 
 	it("is handed no credential by a person's own machine's connector, which runs no Planner", async () => {
-		let { asked, channel, machines } = await machineServer();
-		let { token } = await machines.pair({
-			userId: "U_member",
+		let { asked, channel, storage } = await machineServer();
+		// One paired before people's own machines went, not yet revoked.
+		let token = "chopin_m_" + "P".repeat(43);
+		await storage.machines.create({
+			id: crypto.randomUUID(),
+			owner: { kind: "user", userId: "U_member" },
 			label: "member-laptop",
 			repositories: [],
 			autoRun: false,
+			tokenHash: new Uint8Array(new Bun.CryptoHasher("sha256").update(token).digest()),
+			createdAt: new Date(),
+			lastSeenAt: new Date(),
 		});
 		expect(await asked(token, channel.id)).toMatchObject({
 			status: 409,
@@ -280,8 +282,9 @@ describe("a pool machine's Planner", () => {
 
 	it("is closed, and its credentials refused, once the machine token they were handed under is replaced", async () => {
 		for (let elsewhere of [false, true]) {
-			let { pair, credential, channel, server, machines, planners, storage, auth } =
-				await machineServer({ revalidateEveryMs: 20 });
+			let { pair, credential, channel, server, machines, planners, storage } = await machineServer(
+				{ revalidateEveryMs: 20 },
+			);
 			let member = await pair("member", "U_member");
 			let stolen = (await credential(member.token, channel.id)).body.token;
 			let unused = (await credential(member.token, channel.id)).body.token;
@@ -301,8 +304,6 @@ describe("a pool machine's Planner", () => {
 			let replacing = elsewhere
 				? new Machines(storage, () => new Date(), {
 					key: new Uint8Array(32).fill(7),
-					origin: auth.config.origin,
-					clientId: "client",
 				})
 				: machines;
 			await replacing.authenticate(replacement);
@@ -370,9 +371,8 @@ describe("a pool machine's Planner", () => {
 		expect(await raw.next("refused")).toEqual({
 			type: "refused",
 			code: "access-revoked",
-			message: "The paired machine member-laptop that connected member to this document was "
-				+ "disconnected from Chopin or must be paired again, so the connection was released. "
-				+ "Run `chopin pair` on it, then connect again.",
+			message: "The machine member-laptop that connected member to this document was "
+				+ "disconnected from Chopin, so the connection was released.",
 		});
 		expect((await raw.closed).code).toBe(LINK_CLOSE.forbidden);
 		expect(server.attachments.attached(channel.id)).toBe(false);

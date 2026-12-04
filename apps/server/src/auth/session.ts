@@ -51,11 +51,6 @@ type StoredAttempt = {
 	verifier: string;
 	expiresAt: string;
 	returnPath?: string;
-	/**
-	 * A connector pairing this authorization mints a machine's own GitHub token pair for, or `key`
-	 * for the next machine a pairing key pairs.
-	 */
-	pairing?: string;
 };
 
 type MemorySession = {
@@ -226,7 +221,6 @@ function attempt(value: unknown): StoredAttempt | undefined {
 		|| typeof record.verifier !== "string"
 		|| typeof record.expiresAt !== "string"
 		|| (record.returnPath !== undefined && typeof record.returnPath !== "string")
-		|| (record.pairing !== undefined && typeof record.pairing !== "string")
 	) return undefined;
 	let stored: StoredAttempt = {
 		v: 1,
@@ -235,7 +229,6 @@ function attempt(value: unknown): StoredAttempt | undefined {
 		expiresAt: record.expiresAt,
 	};
 	if (typeof record.returnPath === "string") stored.returnPath = record.returnPath;
-	if (typeof record.pairing === "string") stored.pairing = record.pairing;
 	return stored;
 }
 
@@ -986,7 +979,7 @@ export class OAuthAttempts {
 		this.cookieName = secure ? "__Host-chopin_oauth_state" : "chopin_oauth_state";
 	}
 
-	async issue(returnPath?: string, pairing?: string): Promise<OAuthAttempt> {
+	async issue(returnPath?: string): Promise<OAuthAttempt> {
 		let state = base64(random(SECRET_BYTES));
 		let verifier = base64(random(SECRET_BYTES));
 		let digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(verifier)));
@@ -998,7 +991,6 @@ export class OAuthAttempts {
 			expiresAt: expiresAt.toISOString(),
 		};
 		if (returnPath !== undefined) stored.returnPath = returnPath;
-		if (pairing !== undefined) stored.pairing = pairing;
 		let envelope = await encrypted(
 			await this.#key,
 			"chopin:oauth-state:v1",

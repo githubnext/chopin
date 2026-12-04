@@ -7,8 +7,6 @@ import { fail, fingerprint } from "./service";
 import { machineUser } from "../storage/model";
 import type { MachineOwner } from "../storage/model";
 
-/** What a connector says about itself when it asks to pair; a checkout is optional. */
-export type PairingInput = Partial<Omit<Source, "repositoryId">> & { label: string };
 /**
  * One owner's paired machine, connected. Connector protocol 5 and up serves every repository its
  * owner can push to, checked per document as its work is claimed; an older connector connects
@@ -68,28 +66,8 @@ export type About = {
 	agent?: { name: string; version?: string };
 	/** Whether the connector runs each agent in an NVX microVM, and if not, why. */
 	sandbox?: SandboxReport;
-	storeProblem?: string;
 	/** The host's size and the limits its agents run under, as its connector last reported them. */
 	resources?: ResourcesReport;
-};
-/** The browser's approval of a pairing, waiting for GitHub to authorize the machine. */
-export type Approval = {
-	owner: string;
-	login: string;
-	autoRun: boolean;
-	repositoryId?: string;
-};
-type Pending = {
-	id: string;
-	input: PairingInput;
-	proof: string;
-	/** Shown by both the connector and the pairing page so a person can cross-check them. */
-	code: string;
-	expiresAt: number;
-	approval?: Approval;
-	machineId?: string;
-	/** The machine token, handed once to the connector that holds the pairing secret. */
-	token?: string;
 };
 export type Grant = {
 	connectionId: string;
@@ -216,15 +194,7 @@ function line(waiting: Waiting[], entry: Waiting, back = false) {
 	else waiting.splice(after, 0, entry);
 }
 
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-function confirmation() {
-	let bytes = randomBytes(8);
-	let code = [...bytes].map(byte => CODE_ALPHABET[byte % CODE_ALPHABET.length]).join("");
-	return `${code.slice(0, 4)}-${code.slice(4)}`;
-}
-
 export class Connections {
-	#pending = new Map<string, Pending>();
 	#connections = new Map<string, Connection>();
 	#tokens = new Map<string, Grant>();
 	/** Tokens of revoked machines' connections, so they keep saying why instead of vanishing. */
@@ -325,44 +295,6 @@ export class Connections {
 	holds(token: string) {
 		let key = fingerprint(token);
 		return this.#tokens.has(key) || this.#revoked.has(key);
-	}
-	create(input: PairingInput) {
-		this.sweep();
-		if (this.#pending.size >= 100) fail("pairing-capacity");
-		let secret = randomBytes(32).toString("base64url");
-		let id = crypto.randomUUID();
-		let code = confirmation();
-		this.#pending.set(id, {
-			id,
-			input,
-			proof: fingerprint(secret),
-			code,
-			expiresAt: this.now() + 300_000,
-		});
-		return { id, secret, code };
-	}
-	pending(id: string) {
-		let value = this.#pending.get(id);
-		if (!value || value.expiresAt <= this.now()) fail("pairing-expired");
-		return value;
-	}
-	/** Record who approved a pairing in the browser; another account cannot take it over. */
-	approve(id: string, approval: Approval) {
-		let value = this.pending(id);
-		if (value.approval && value.approval.owner !== approval.owner) fail("already-paired");
-		if (!value.machineId) value.approval = approval;
-		return value;
-	}
-	/** The machine GitHub authorized for an approved pairing, and its token for the connector. */
-	paired(id: string, machineId: string, token: string) {
-		let value = this.pending(id);
-		value.machineId = machineId;
-		value.token = token;
-	}
-	claim(id: string, secret: string) {
-		let value = this.pending(id);
-		if (value.proof !== fingerprint(secret)) fail("pairing-forbidden");
-		return value.token ? { token: value.token } : { waiting: true as const };
 	}
 	/**
 	 * A paired machine comes online with the checkouts it has: protocol 5 and up for any repository
@@ -837,9 +769,6 @@ export class Connections {
 		}
 	}
 	sweep() {
-		for (let [id, pending] of this.#pending) {
-			if (pending.expiresAt <= this.now()) this.#pending.delete(id);
-		}
 		for (let [id, connection] of this.#connections) {
 			if (connection.expiresAt <= this.now()) this.revoke(id);
 		}

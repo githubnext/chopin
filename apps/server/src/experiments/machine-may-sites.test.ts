@@ -45,10 +45,6 @@ const EXCUSED = new Map([
 		"tells a revocation that took place, which hands nothing out",
 	],
 	[
-		"auth/machines.ts, Machines.#store(): stored.revokedAt",
-		"keeps a person's machine's own GitHub authorization, which a pool machine never has",
-	],
-	[
 		"chat/sender-access.ts, senderWrites(): app.token",
 		"a read Chopin makes itself, of whether a message's sender may still write; it reaches no machine",
 	],
@@ -126,11 +122,6 @@ const EXCUSED = new Map([
 	[
 		"harness/remote/endpoint.ts, revalidate(): machine.planners.current",
 		"MachinePlanners.current passes machineMay itself (the scan finds redeem gated through it)",
-	],
-	[
-		"machine-store/service.ts, MachineStores.#paired(): machine.revokedAt",
-		"the machine's own database, which only a person's machine has: the connector routes answer a "
-		+ "pool machine the server alone",
 	],
 	[
 		"main.ts, plannerAiReady(): machine.revokedAt",

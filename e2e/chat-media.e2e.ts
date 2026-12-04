@@ -722,6 +722,9 @@ test("a 20 MB photo 12000 pixels wide is sent and shown from its thumbnails, nev
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await openChat(page);
 	let uploads: number[] = [];
+	// The browser hands a request's body to the test only while its requests are routed, so the
+	// uploads are routed, and go on as they were.
+	await page.route("**/attachments?**", route => route.continue());
 	page.on("request", request => {
 		if (request.method() === "POST" && request.url().includes("/attachments?")) {
 			uploads.push(request.postDataBuffer()?.byteLength ?? 0);

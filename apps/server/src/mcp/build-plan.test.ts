@@ -158,10 +158,9 @@ async function setupBuildFixture(options: {
 		storage,
 		github,
 		sessions: new Sessions(storage, true, clock),
-		machines: new Machines(storage, clock, { origin: config.origin, clientId: config.clientId }),
+		machines: new Machines(storage, clock, {}),
 		admission: new Admission(config, github, () => clock().getTime()),
 		clock,
-		pairings: {},
 	};
 
 	let connections = new Connections();

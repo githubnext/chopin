@@ -63,8 +63,7 @@ async function served() {
 		sessions: new Sessions(storage, false),
 		clock: () => new Date(),
 		admission: new Admission(config, github),
-		machines: new Machines(storage, () => new Date(), { origin: config.origin, clientId: "test" }),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let delivered = 0;
 	let systemTurns = new SystemTurns();

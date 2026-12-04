@@ -110,13 +110,9 @@ async function setup() {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		machines: new Machines(storage, clock, {
-			origin: ORIGIN,
-			clientId: "client-id",
 			key: new Uint8Array(32).fill(9),
-			refresh: async () => grant("ghu_machine"),
 			lease: () => lease,
 		}),
-		pairings: {},
 		clock,
 	};
 	let issued = 0;

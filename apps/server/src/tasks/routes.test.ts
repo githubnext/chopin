@@ -361,11 +361,8 @@ async function setup(
 		admission: new Admission(config, github, () => context.now.getTime()),
 		clock: () => context.now,
 		machines: new Machines(context.storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
 			lease: () => context.lease,
 		}),
-		pairings: {},
 	};
 	let plans = new Map([[context.plan.id, context.plan]]);
 	let router!: Router;
@@ -484,34 +481,6 @@ async function paired(context: Awaited<ReturnType<typeof setup>>, label = "pool-
 		{ [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 	)).json();
 	return { ...opened, id: machine.id, machineToken: token };
-}
-/** A person's own machine, paired from their browser. */
-async function pairedPerson(
-	context: Awaited<ReturnType<typeof setup>>,
-	cookie?: string,
-	autoRun?: boolean,
-) {
-	let pairing =
-		await (await context.call("/api/connector/pairings", { ...checkout, label: "Laptop" })).json();
-	await context.call(
-		`/api/connector/pairings/${pairing.id}/approve`,
-		autoRun === undefined ? {} : { autoRun },
-		undefined,
-		undefined,
-		cookie,
-	);
-	let machine = await (await context.call(`/api/connector/pairings/${pairing.id}/claim`, {
-		secret: pairing.secret,
-	})).json();
-	// `chopin connect` registers the checkout with the machine token.
-	let connection = await (await context.call(
-		"/api/connector/connections",
-		{ ...checkout, label: "Laptop" },
-		machine.token,
-		undefined,
-		cookie,
-	)).json();
-	return { ...connection, machineToken: machine.token as string };
 }
 /** The pool machine registers again with its machine token, as the connector does after a drop. */
 async function reconnect(
@@ -3123,18 +3092,6 @@ test("a retried report lands once even after a newer rebuild queued, and names c
 		});
 		expect(context.plan.builds.at(-1)).toMatchObject({ kind: "rebuild", state: "queued" });
 		void connection;
-	} finally {
-		await Plan.close(context.plan);
-	}
-});
-
-test("pairing records automatic-work consent, off unless asked for", async () => {
-	let context = await setup();
-	try {
-		let off = await pairedPerson(context);
-		let on = await pairedPerson(context, undefined, true);
-		expect(context.experiments.connections.get(off.connection.id)?.autoRun).toBe(false);
-		expect(context.experiments.connections.get(on.connection.id)?.autoRun).toBe(true);
 	} finally {
 		await Plan.close(context.plan);
 	}

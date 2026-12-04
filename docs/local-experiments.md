@@ -55,7 +55,7 @@ Card and access rules:
 
 **Common errors and fixes:**
 
-- **"This machine is no longer paired" (`machine-revoked`) or "GitHub no longer accepts this machine's authorization" (`machine-reauthorize`).** The machine was disconnected in Chopin, unpaired, or revoked on GitHub. The connector deletes the stale token automatically; run `chopin connect` (or `chopin pair` then `chopin connect`) in a terminal to pair again.
+- **"This machine is no longer paired" (`machine-revoked`).** The machine was disconnected in Chopin or unpaired. The connector deletes the stale token automatically; run `chopin connect` (or `chopin pair` then `chopin connect`) in a terminal to pair again.
 - **`script not found: connector`.** `bun run connector` only works inside a Chopin source checkout. From any other folder, use `chopin connect` or the `/connector.js` command in [Run without installing](chopin-cli-reference.md#run-without-installing).
 - **"Your local agent isn't connected" (HTTP 409 `no-workspace`).** The server has no pool machine that could take the work, or the GitHub App can't read the repository for you. Ask an operator to add pool machines or install the App on the repository, then click **Run** or **Build plan** again.
 - **Wrong repository, not a Git checkout, or missing commit.** Every `--checkout` folder must have a `github.com` `origin` remote. If a recorded commit is missing locally, the connector fetches it from `origin`; push or fetch it manually if that fails. Repositories without a `--checkout` are cloned on demand into `repos/<owner>/<repo>`, which requires a GitHub App machine token (otherwise it fails with `This machine has no checkout of <owner>/<repo>`).

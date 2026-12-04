@@ -264,8 +264,7 @@ async function setup(
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), { origin: ORIGIN, clientId: "test" }),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let heard: Array<{ bytes: Uint8Array; type: string }> = [];
 	let router = new Router();

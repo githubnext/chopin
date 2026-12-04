@@ -119,9 +119,6 @@ export async function poolServer(opts: {
 	let start = () => {
 		machines = new Machines(storage, clock, {
 			key: new Uint8Array(32).fill(7),
-			origin: auth.config.origin,
-			clientId: "client",
-			authorize: async () => true,
 			lease: () => lease,
 		});
 		planners = new MachinePlanners({
@@ -159,7 +156,6 @@ export async function poolServer(opts: {
 				...auth,
 				clock,
 				machines,
-				pairings: {},
 				config: { ...auth.config, operators: new Set(["member"]) },
 			} as never,
 			{

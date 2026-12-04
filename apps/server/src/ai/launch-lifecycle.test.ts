@@ -1,7 +1,7 @@
 /**
  * What a launch is given, and when it stops working, decided against everything that can change
- * while it is prepared or used: a key its provider refuses, a machine that must be paired again,
- * and the run or session it was handed to ending.
+ * while it is prepared or used: a key its provider refuses, a machine revoked, and the run or
+ * session it was handed to ending.
  */
 import { afterEach, expect, test } from "bun:test";
 
@@ -225,29 +225,6 @@ test("a refusal of a key already replaced while a launch is handed out leaves th
 	held.release();
 	expect((await second).grants.map(grant => grant.provider)).toEqual(["openai", "anthropic"]);
 	expect((await storage.aiCredentials.get("U_mona", "openai"))?.rejectedAt).toBeUndefined();
-});
-
-test("a machine that must be paired again while a launch is prepared on it reports no provider ready without its stored grant", async () => {
-	let { storage, credentials, launch, machine: paired } = await world();
-	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
-	// The first read of her credentials admits the key; the second is the launch's final read.
-	let held = pauseList(storage, 2);
-	let launching = launch();
-	await held.reached;
-	await storage.machines.reauthorize(paired.id, 1, new Date());
-	// As `Machines` tells its listeners, which end the machine's launches without revoking it.
-	await credentials.machineEnded(paired.id);
-	held.release();
-	let launched = await launching;
-	for (let grant of launched.grants) {
-		let found = await storage.aiPlaceholders.find(
-			new Uint8Array(new Bun.CryptoHasher("sha256").update(grant.placeholder).digest()),
-			new Date(),
-		);
-		expect(found, grant.provider).toBeDefined();
-	}
-	expect(launched.grants).toEqual([]);
-	expect(launched.ended).toBe(true);
 });
 
 test("a machine revoked while a launch is prepared on it gives the launch nothing", async () => {

@@ -207,11 +207,7 @@ async function setup(random?: () => number) {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let lease = (await storage.leases.acquire("writer", "routes-test", 60_000))!;
 	let router = new Router();

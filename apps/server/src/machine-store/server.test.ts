@@ -1138,7 +1138,7 @@ if (!database) {
 
 		// Creating and dropping its databases waits on a checkpoint, seconds long on a busy runner.
 		test(
-			"hands out no login while a database its administrator can't close lets machines connect",
+			"turns no login on while a database its administrator can't close lets roles connect",
 			async () => {
 				let suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 				let administrator = `store_admin_${suffix}`;
@@ -1171,20 +1171,6 @@ if (!database) {
 				});
 				let role = newRole();
 				let password = newStorePassword();
-				let storage = new MemoryStorage();
-				await storage.migrate();
-				let stores = new MachineStores({
-					storage,
-					server: limited,
-					key: new Uint8Array(32).fill(5),
-					clock: () => new Date(),
-				});
-				let userId = await owner(storage);
-				let id = crypto.randomUUID();
-				await storage.machines.create(machine(userId, { id }));
-				let paired = (await storage.machines.get(id))!;
-				let machineRole = machineStoreName(id);
-				roles.push(machineRole);
 				try {
 					let refusal = await limited.provision(role, password).then(
 						() => undefined,
@@ -1194,22 +1180,14 @@ if (!database) {
 					expect((refusal as Error).message).toContain(unrelated);
 					expect(await refusedCode(connectAs(role, password, unrelated))).not.toBe("connected");
 					expect(await refusedCode(connectAs(role, password, role))).not.toBe("connected");
-					await expect(stores.login(paired)).rejects.toThrow(unrelated);
-					expect((await stores.statuses([id])).get(id)).toEqual({
-						state: "failed",
-						reason: expect.stringContaining(unrelated),
-					});
-					// Once its owner closes it, the same administrator hands the login out.
+					// Once its owner closes it, the same administrator turns the login on.
 					await sql.unsafe(`REVOKE CONNECT ON DATABASE "${unrelated}" FROM PUBLIC`);
-					let login = await stores.login(paired);
-					expect(await connectAs(machineRole, login.password, machineRole)).toBe(machineRole);
-					expect(await refusedCode(connectAs(machineRole, login.password, unrelated))).toBe(
-						"42501",
-					);
-					expect((await stores.statuses([id])).get(id)).toEqual({ state: "ready" });
+					await limited.provision(role, password);
+					expect(await connectAs(role, password, role)).toBe(role);
+					expect(await refusedCode(connectAs(role, password, unrelated))).toBe("42501");
 				} finally {
 					await limited.close();
-					for (let name of [role, machineRole]) {
+					for (let name of [role]) {
 						await sql.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {});
 						await sql.unsafe(`DROP ROLE IF EXISTS "${name}"`).catch(() => {});
 					}
@@ -1333,24 +1311,34 @@ if (!database) {
 			let reports = `reports_${suffix}`;
 			let storage = new MemoryStorage();
 			await storage.migrate();
-			let key = new Uint8Array(32).fill(9);
-			let stores = new MachineStores({ storage, server, key, clock: () => new Date() });
+			let stores = new MachineStores({ storage, server, clock: () => new Date() });
 			let named = new PostgresMachineStoreServer({ ...admin, openDatabases: [reports] });
-			let leaving = new MachineStores({ storage, server: named, key, clock: () => new Date() });
+			let leaving = new MachineStores({ storage, server: named, clock: () => new Date() });
 			let userId = await owner(storage);
+			/** A person's machine with the login it was given while people paired machines, on. */
 			let pair = async () => {
 				let id = crypto.randomUUID();
 				await storage.machines.create(machine(userId, { id }));
-				roles.push(machineStoreName(id));
-				return (await storage.machines.get(id))!;
+				let role = machineStoreName(id);
+				roles.push(role);
+				let password = newStorePassword();
+				await storage.machineDatabases.claim({
+					machineId: id,
+					role,
+					revision: 1,
+					ciphertext: crypto.getRandomValues(new Uint8Array(48)),
+					state: "ready",
+					updatedAt: new Date(),
+				});
+				await server.provision(role, password);
+				return { id, role, password };
 			};
 			let laptop = await pair();
 			let desk = await pair();
 			try {
-				let login = await stores.login(laptop);
-				let role = new URL(login.url).username;
-				await stores.login(desk);
-				let deskRole = machineStoreName(desk.id);
+				let login = { password: laptop.password };
+				let role = laptop.role;
+				let deskRole = desk.role;
 				await stores.sweep();
 				expect(await connectAs(role, login.password, role)).toBe(role);
 
@@ -1367,7 +1355,7 @@ if (!database) {
 				await leaving.sweep();
 				expect(await connectAs(role, login.password, role)).toBe(role);
 				expect(await connectAs(role, login.password, reports)).toBe(role);
-				expect((await leaving.statuses([laptop.id])).get(laptop.id)).toEqual({ state: "ready" });
+				expect((await storage.machineDatabases.get(laptop.id))?.state).toBe("ready");
 
 				// Not named, the next sweep turns both logins off and says which database let them in.
 				await stores.sweep();
@@ -1380,20 +1368,12 @@ if (!database) {
 				`;
 				expect([...logins]).toEqual([]);
 				for (let id of [laptop.id, desk.id]) {
-					expect((await stores.statuses([id])).get(id)).toEqual({
+					expect(await storage.machineDatabases.get(id)).toMatchObject({
 						state: "failed",
-						reason: expect.stringContaining(`database ${reports} let this machine connect`),
+						failure: expect.stringContaining(`database ${reports} let this machine connect`),
 					});
 				}
 				expect(await server.reaching([role, deskRole])).toEqual(new Map());
-
-				// Its next connect closes the database to PUBLIC, as this administrator may, and turns the
-				// login on again.
-				let again = await stores.login(laptop);
-				expect(again).toEqual(login);
-				expect(await connectAs(role, again.password, role)).toBe(role);
-				expect(await refusedCode(connectAs(role, again.password, reports))).toBe("42501");
-				expect((await stores.statuses([laptop.id])).get(laptop.id)).toEqual({ state: "ready" });
 			} finally {
 				await named.close();
 				await sql.unsafe(`DROP DATABASE IF EXISTS "${reports}" WITH (FORCE)`).catch(() => {});
@@ -1455,46 +1435,43 @@ if (!database) {
 			}
 		});
 
-		test("hands each paired machine, whatever its id, one login a revocation turns off", async () => {
+		test("turns off a person's machine's login, whatever its id, as the machine is revoked", async () => {
 			let storage = new MemoryStorage();
 			await storage.migrate();
-			let stores = new MachineStores({
-				storage,
-				server,
-				key: new Uint8Array(32).fill(3),
-				clock: () => new Date(),
-			});
+			let stores = new MachineStores({ storage, server, clock: () => new Date() });
 			let lease = await testLease(storage);
 			let machines = new Machines(storage, () => new Date(), {
-				origin: "https://chopin.example",
-				clientId: "client",
 				lease: () => lease,
 				revoked: id => stores.disable(id),
 			});
 			let userId = await owner(storage);
+			/** A person's machine with the login it was given while people paired machines, on. */
 			let pair = async (id: string) => {
 				await storage.machines.create(machine(userId, { id }));
-				roles.push(machineStoreName(id));
-				return (await storage.machines.get(id))!;
+				let role = machineStoreName(id);
+				roles.push(role);
+				let password = newStorePassword();
+				await storage.machineDatabases.claim({
+					machineId: id,
+					role,
+					revision: 1,
+					ciphertext: crypto.getRandomValues(new Uint8Array(48)),
+					state: "ready",
+					updatedAt: new Date(),
+				});
+				await server.provision(role, password);
+				return { id, role, password };
 			};
 			let laptop = await pair(crypto.randomUUID());
 			let odd = await pair(`odd "machine"; DROP ROLE postgres; -- ${crypto.randomUUID()}`);
-			let first = await stores.login(laptop);
-			expect(await stores.login(laptop)).toEqual(first);
-			let role = new URL(first.url).username;
-			expect(await connectAs(role, first.password, role)).toBe(role);
-			let theirs = await stores.login(odd);
-			let theirRole = new URL(theirs.url).username;
-			expect(theirRole).toMatch(/^m_x[0-9a-f]{48}$/);
-			expect(await connectAs(theirRole, theirs.password, theirRole)).toBe(theirRole);
-			expect(await refusedCode(connectAs(theirRole, theirs.password, role))).toBe("42501");
-			await stores.rotate(laptop);
-			let rotated = await stores.login(laptop);
-			expect(await refusedCode(connectAs(role, first.password, role))).toBe("28P01");
-			expect(await connectAs(role, rotated.password, role)).toBe(role);
+			expect(odd.role).toMatch(/^m_x[0-9a-f]{48}$/);
+			expect(await connectAs(laptop.role, laptop.password, laptop.role)).toBe(laptop.role);
+			expect(await refusedCode(connectAs(odd.role, odd.password, laptop.role))).toBe("42501");
 			expect(await machines.revoke(laptop.id, userId)).toBe(true);
-			expect(await refusedCode(connectAs(role, rotated.password, role))).not.toBe("connected");
-			expect(await connectAs(theirRole, theirs.password, theirRole)).toBe(theirRole);
+			expect(await refusedCode(connectAs(laptop.role, laptop.password, laptop.role))).not.toBe(
+				"connected",
+			);
+			expect(await connectAs(odd.role, odd.password, odd.role)).toBe(odd.role);
 		});
 
 		test("says plainly when it can't reach the server, without its password", async () => {

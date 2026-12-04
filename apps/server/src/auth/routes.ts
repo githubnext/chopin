@@ -9,13 +9,11 @@ import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
 import { LocalCredentials } from "./local-store";
 import { AllowedTeams } from "./teams";
-import { MACHINES_PATH } from "../http/machines-path";
 
-import type { SetupAgent } from "@chopin/protocol/agents";
 import type { AuthConfig } from "./config";
 import type { SessionEnd } from "./session";
 import type { GitHubApp } from "../github/app";
-import type { GitHub, GitHubConditional, GitHubTokenGrant } from "../github/client";
+import type { GitHub, GitHubConditional } from "../github/client";
 import type { Router } from "../http/router";
 import type { Lease } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
@@ -24,8 +22,6 @@ type Clock = () => Date;
 
 const RETURN_PATH_MAX_LENGTH = 2_048;
 const RESERVED_RETURN_PATHS = ["/api", "/auth", "/ws", "/mcp"];
-/** The OAuth attempt's pairing when it authorizes pairing keys rather than one pairing's machine. */
-const KEY_ATTEMPT = "key";
 
 type Dependencies = {
 	config: AuthConfig;
@@ -33,14 +29,10 @@ type Dependencies = {
 	github?: GitHub;
 	clock?: Clock;
 	agent?: boolean;
-	/** CHOPIN_SETUP_AGENTS, told only to a signed-in person. */
-	setupAgents?: SetupAgent[];
 	device?: DeviceAuthorization;
 	credentials?: LocalCredentials;
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 	onSessionRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
-	/** GitHub refused a person's authorization of the App through their machine, as recorded. */
-	onUserRefused?: (userId: string) => Promise<void>;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -63,17 +55,6 @@ export type HostedAuth = {
 	teams?: AllowedTeams;
 	sessions: Sessions;
 	machines: Machines;
-	/**
-	 * Finishes a connector pairing once GitHub authorized a token pair for that machine, returning
-	 * where the browser goes next; holds an authorization for the pairing keys a person mints in
-	 * the browser sign-in that gave it; and drops it once that sign-in ends. Set by the connector
-	 * routes.
-	 */
-	pairings: {
-		complete?: (pairing: string, userId: string, grant: GitHubTokenGrant) => Promise<string>;
-		authorized?: (userId: string, sessionId: string, grant: GitHubTokenGrant) => void;
-		ended?: (sessionId: string) => void;
-	};
 	clock: Clock;
 };
 
@@ -219,7 +200,6 @@ export function registerAuthRoutes(
 		// Signing out, expiring, losing admission or GitHub refusing the authorization all end a
 		// sign-in here.
 		onRevoked: async (id, ended) => {
-			context.pairings.ended?.(id);
 			await local?.revoked(id);
 			await dependencies.onSessionRevoked?.(id, ended);
 		},
@@ -251,36 +231,11 @@ export function registerAuthRoutes(
 			delay: dependencies.delay,
 		});
 	}
-	let refresh = (refreshToken: string) =>
-		github.refresh({
-			clientId: config.clientId,
-			...(config.clientSecret && !config.local ? { clientSecret: config.clientSecret } : {}),
-			refreshToken,
-		});
-	// AUTH_MODE=local has no client secret to mint a machine its own token pair.
+	// AUTH_MODE=local hands machines nothing for their launches.
 	let machines = new Machines(storage, clock, {
 		key: config.local ? undefined : config.encryptionKey,
-		origin: config.origin,
-		previousOrigins: config.previousOrigins,
-		clientId: config.clientId,
-		refresh,
-		authorize: async (userId, token) => {
-			try {
-				return (await admission.user(token)).id === userId;
-			} catch (err) {
-				if (err instanceof AdmissionDenied) return false;
-				throw err;
-			}
-		},
-		invalidate: token => admission.invalidate(token),
 		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		...(dependencies.onMachineRevoked ? { revoked: dependencies.onMachineRevoked } : {}),
-		// Unless they signed in since GitHub last took the machine's token, it is theirs it refused.
-		refused: async (userId, validAt) => {
-			if (await storage.githubRefusals.refuse(userId, clock(), validAt)) {
-				await dependencies.onUserRefused?.(userId);
-			}
-		},
 	});
 	let attempts = new OAuthAttempts(config.encryptionKey, secure, clock);
 	let redirectUri = `${config.origin}/auth/github/callback`;
@@ -292,7 +247,6 @@ export function registerAuthRoutes(
 		teams,
 		sessions,
 		machines,
-		pairings: {},
 		clock,
 	};
 	if (local) {
@@ -363,23 +317,6 @@ export function registerAuthRoutes(
 			});
 			return redirected(location, 302, [issued.cookie]);
 		});
-		// GitHub refresh tokens are single-use, so a paired machine gets its own authorization
-		// rather than a copy of the browser login's. An App the person already authorized returns
-		// at once without asking again. `?key` authorizes the next machine a pairing key pairs.
-		router.on("GET", "/auth/github/connector", async (_request, url) => {
-			let pairing = url.searchParams.has("key") ? KEY_ATTEMPT : parameter(url, "pairing");
-			if (!pairing || pairing !== KEY_ATTEMPT && !/^[0-9a-f-]{36}$/.test(pairing)) {
-				return json({ error: "pairing is missing or invalid" }, 400);
-			}
-			let issued = await attempts.issue(undefined, pairing);
-			let location = github.authorize({
-				clientId: config.clientId,
-				redirectUri,
-				state: issued.state,
-				challenge: issued.challenge,
-			});
-			return redirected(location, 302, [issued.cookie]);
-		});
 	}
 
 	router.on("GET", "/auth/github/install", () =>
@@ -420,30 +357,6 @@ export function registerAuthRoutes(
 				let profile = await admission.user(grant.accessToken);
 				let now = clock();
 				await storage.users.put({ ...profile, now });
-				if (stored.pairing === KEY_ATTEMPT) {
-					// Held for the account signed in here only, which is the one that mints the key.
-					let session = await sessions.authenticate(request);
-					if (!session) return json({ error: "Sign in to Chopin first." }, 403, clear);
-					if (session.user.id !== profile.id) {
-						return json(
-							{
-								error: `GitHub authorized @${profile.login}, but you are signed in to Chopin as `
-									+ `@${session.user.login}.`,
-							},
-							403,
-							clear,
-						);
-					}
-					let authorized = context.pairings.authorized;
-					if (!authorized) return json({ error: "pairing is unavailable" }, 404, clear);
-					authorized(profile.id, session.session.id, grant);
-					return redirected(`${MACHINES_PATH}?server`, 303, [clear]);
-				}
-				if (stored.pairing) {
-					let complete = context.pairings.complete;
-					if (!complete) return json({ error: "pairing is unavailable" }, 404, clear);
-					return redirected(await complete(stored.pairing, profile.id, grant), 303, [clear]);
-				}
 				let session = await sessions.issue(profile.id, grant);
 				dependencies.onSignedIn?.(profile.id);
 				return redirected(stored.returnPath ?? "/", 303, [clear, session.cookie]);
@@ -477,7 +390,6 @@ export function registerAuthRoutes(
 					agent: dependencies.agent ?? true,
 					...(local ? { auth: "local" } : {}),
 					...(config.demoPersonas ? { demo: { actors: demoRoster(config).list() } } : {}),
-					...(dependencies.setupAgents?.length ? { setupAgents: dependencies.setupAgents } : {}),
 					installUrl: "/auth/github/install",
 					user: {
 						id: authenticated.user.id,
