@@ -49,8 +49,9 @@ export function poolLabels(
 				+ `${OS_NAMES[os]}); it said ${sizes.length ? sizes.join(" and ") : "none"}.`,
 		};
 	}
+	// Only as the scheduler matches it, `size:8`: never `size:08`, `size:8.0` or `size:0x8`.
 	let cores = Number(sizes[0]!.slice("size:".length));
-	if (!Number.isInteger(cores) || !isRunnerCores(os, cores)) {
+	if (sizes[0] !== sizeLabel(cores) || !isRunnerCores(os, cores)) {
 		return {
 			ok: false,
 			problem: `${sizes[0]} isn't a size a ${OS_NAMES[os]} pool machine is made at: ${ladder}.`,
