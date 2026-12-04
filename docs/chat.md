@@ -1,0 +1,99 @@
+# Chat, the Planner, and research
+
+Chat sits beside every top-level document so the team and the **Planner** can discuss changes together. Messages feed the Planner's context, keep untitled documents named, and can trigger background research.
+
+Child documents (such as published research reports or expanded decisions) have no Chat of their own. Open the parent document's Chat to discuss a child document; the Planner reads child documents directly.
+
+## Talking with the Planner
+
+Write in Chat normally, or mention `@chopin` (or click the sparkle button) to call the Planner right away.
+
+- **Referencing content (`#` and `@`).** Type `#` in Chat to link same-repository documents, published research children, headings, Decisions, or repository files. Links survive document renames and never change which document the Planner edits. Type `@` to mention repository collaborators.
+- **Document titles.** Chat messages update blank or auto-generated document titles automatically. Once a person sets or edits the title, Chopin stops updating it.
+- **Choosing a model and OS.** Writers pick the document's model and reasoning level in the Chat composer. Choices save per document, sync across collaborators, and apply to builds of that document. On servers running a hosted runner pool, the composer also lets writers pick **Linux** or **Windows** for the document's runners (see [Hosted runner pool](chopin-cli.md#the-pool)).
+- **Messages while the Planner works.** You can keep sending messages while a turn runs. Under `HARNESS=atomic` or a `remote` client with `steer-turn`, the active turn's own person can steer it directly; anyone else's message waits in line (up to 50 queued messages per document). Queued messages survive restarts and can be edited or removed until they start.
+
+## Files and dictation
+
+- **Attachments.** Messages accept PNG, JPEG, WebP, and GIF images plus plain UTF-8 text files (never HTML or SVG). Defaults allow up to 5 files, 1 MiB per file, and 4 MiB total (capped at 1 MiB total under `HARNESS=remote`). Images reach the Planner only when the active model supports image input; otherwise they can still be posted to the team.
+- **Dictation.** Click **Dictate** (`Alt+Shift+M` / `⌥⇧M`) to record speech into the draft at your cursor. Recording stops on a second press, Escape, send, or tab hide.
+  - When `TRANSCRIPTION_MODEL` is set (such as `openai/gpt-transcribe`), the server transcribes audio up to `TRANSCRIPTION_MAX_BYTES` (default 5 MiB).
+  - When `TRANSCRIPTION_MODEL=off` (default), Chopin uses the browser's on-device speech recognition only when the browser confirms local processing (`processLocally`), hiding the button otherwise so audio never leaves your device unannounced.
+
+## Automatic participation
+
+Whenever `AGENT=on`, Chopin joins Chat conversations without requiring `@chopin`. There is no separate switch to turn automatic participation off. In group conversations, the server's helper model (`DECISIONS_MODEL`, selected from `OPENAI_API_KEY` or `JEV_API_KEY` when unset) decides whether Chopin should speak or wait.
+
+### Alone with Chopin
+
+When you are the only writer in a document, every message goes straight to the Planner with no wait window and no helper-model check. Replies in a thread follow the same rule, and the empty composer reads _Message chopin_.
+
+Chopin counts you as alone when no other writer has the document open, has sent a message in the last two minutes (since Chopin's last reply), or is currently typing. Multiple browser tabs count as one person, and read-only viewers are ignored. Once a second writer opens the document, group rules take over while any in-flight solo reply finishes normally.
+
+### With other people
+
+When another writer is present, Chopin gives people space to finish:
+
+- **One person speaking.** If only one person has spoken since Chopin's last reply, Chopin waits 1.5 seconds so quick messages combine into one turn, then replies without asking the helper model. Typing resets that wait.
+- **Multiple people speaking.** When two or more people have spoken since Chopin's last reply, the helper model checks whether someone invited Chopin:
+  - Direct requests (even without `@`, such as "Chopin, can you investigate this?") get a reply after the 1.5-second wait.
+  - Otherwise, Chopin waits 15 seconds with no new messages or typing, then rechecks. If the exchange paused, Chopin replies unless someone asked it to stay quiet, the topic concluded, or a person reserved the answer.
+  - If the helper model errors or stays unsure, Chopin stays quiet until a new message arrives.
+
+Active typing delays automatic replies. The browser sends a lightweight typing signal (never unsent draft text) at most once every two seconds while editing, clearing it on send, blur, or a 2.5-second pause. Mentioning `@chopin` always calls the Planner immediately, even while someone is typing.
+
+### Participation boundaries and configuration
+
+- **Triggers.** Only newly saved human messages schedule automatic replies; bursts collapse into one check. Agent messages, document edits, and background job completions never trigger automatic replies.
+- **Child documents.** Sending a message while viewing a child document cancels pending parent checks and replies only to direct requests while keeping focus on that child.
+- **Holds and cancellation.** Chopin checks repository write access before starting, waits for any active Planner turn, and holds back while a build locks the document or a Planner turn waits on a question. New human messages cancel scheduled checks and stop an in-flight automatic turn (keeping saved document edits). Pending checks expire after five minutes and do not survive server restarts.
+- **Group check payload.** Solo replies skip the helper model. Group checks send the latest message, up to ten recent messages, a short document excerpt, and up to four open decision questions (24,000 characters max). Very long group messages wait for an explicit `@chopin`.
+
+| Setting                              | Default           | What it controls                                                        |
+| ------------------------------------ | ----------------- | ----------------------------------------------------------------------- |
+| `CONVERSATION_INITIATIVE_SILENCE_MS` | `15000`           | Quiet wait before rechecking a group conversation (1,000 to 60,000 ms). |
+| `CONVERSATION_INITIATIVE_MODEL`      | `DECISIONS_MODEL` | Classifier (`provider/id`) that judges group turn-taking.               |
+| `DECISIONS_TIMEOUT_MS`               | `30000`           | Timeout in milliseconds for each turn-taking check.                     |
+
+## Web research (`/research`)
+
+Type `/research` inside a top-level document to start background web research from a written brief. Chopin shows a live progress card inline in the document and publishes finished reports as child documents.
+
+To protect private repository data, research runs in isolated background stages (see [Background jobs and workers](background-jobs.md)):
+
+1. **Public search** sees only your submitted brief (zero document content) and calls `web_search` through GitHub's Copilot MCP endpoint using your GitHub App token.
+2. **Private analysis and synthesis** run with zero web access, combining the public sources with the parent document to write the report.
+
+Pending, failed, and cancelled research tasks stay out of the sidebar. If public web search fails (for example, when GitHub rejects a self-registered App token), the card explains why and [Self-hosting troubleshooting](self-hosting.md#troubleshooting) lists what operators should check.
+
+## Research offers from Chat
+
+When `CONVERSATION_PLAN=on` is set on the server (default `off`), Chopin watches Chat messages for moments where external research would help—such as an explicit request to look up a standard, tool, or competitor, or an unanswered external question. Questions that only need repository reading are ignored.
+
+Research analysis runs on its own durable queue, independent of decision analysis. One Chat message can raise a decision and suggest research at the same time.
+
+### Offer lifecycle
+
+When Chopin detects a research opportunity, it drafts an initial brief in the background and shows a shared offer card in Chat with **Start research**, **Edit brief**, and **Dismiss** (falling back to a message excerpt if background drafting is unavailable):
+
+- **Shared editing.** Any repository writer can edit, start, or dismiss an offer. Before anyone clicks **Edit brief**, relevant follow-up Chat messages refresh the brief automatically. Once someone edits it, people own the wording and later Chat messages suggest optional additions instead of overwriting human edits. Multiple writers can edit the brief together in real time.
+- **Moving and deduplicating.** Later context on the same topic moves the card beneath the newer message instead of creating duplicates. Dismissed topics stay dismissed unless someone makes a fresh explicit request or changes the scope.
+- **Starting locks the brief.** Clicking **Start research** saves pending edits and seals the brief permanently before launching the job. Concurrent clicks create one job credited to the first click.
+- **Completion and retries.** Finished reports publish as child documents linked from the card. Failed jobs show a plain error and **Retry research** using the same sealed brief (posting one quiet notice in Chat unless started from a decision card).
+
+### Thresholds, configuration, and verification
+
+- **Admission thresholds.** Explicit requests (≥90% explicit intent) require ≥70% external suitability; implied opportunities require ≥80% external suitability. Every offer also requires sufficient significance, clear subject, source evidence, and an unresolved question. Message diagnostics display exact scores, thresholds, and a retry control.
+- **Configuration.** `CONVERSATION_PLAN=on` enables both Chat research offers and conversation-derived Decision cards, using `DECISIONS_MODEL` and `DECISIONS_TIMEOUT_MS`. Setting `AGENT=off` or `BACKGROUND_JOBS=off` stops background brief drafting while still allowing excerpt-based offers. Child documents never propose nested research offers.
+- **Local verification:**
+
+```bash
+bun test packages/draft apps/server/src/conversation-plan apps/server/src/jobs
+bun run types
+bun run ci
+bun run build
+bun --bun node_modules/@playwright/test/cli.js test --config e2e/source/playwright.config.ts research-offers.native.ts
+E2E_RESEARCH_OFFERS=1 bun run e2e research-conversation.e2e.ts --project chromium --workers 1
+```
+
+Mock classifier fixtures test mechanics (sign-in, live sync, persistence, brief editing, dismissal); live model checks are still needed to evaluate classification quality on real language.
