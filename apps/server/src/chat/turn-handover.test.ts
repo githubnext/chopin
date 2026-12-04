@@ -5,7 +5,7 @@ import { Sessions } from "../auth/session";
 import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { createPlannerAgent } from "../harness/agents";
 import { createRemoteAdapter } from "../harness/remote/adapter";
-import { notAttachedMessage, PlannerAttachments } from "../harness/remote/attachments";
+import { notAttachedRefusal, PlannerAttachments } from "../harness/remote/attachments";
 import { handedTurn } from "../harness/remote/handed-turns";
 import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
@@ -109,7 +109,7 @@ async function startProcess(
 		plannerNotAttached: async () =>
 			await attachments.confirmed(channel.id)
 				? undefined
-				: attachments.unavailable(channel.id) ?? notAttachedMessage("", "octo-org/score"),
+				: attachments.unavailable(channel.id) ?? notAttachedRefusal("", "octo-org/score"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, opening) =>

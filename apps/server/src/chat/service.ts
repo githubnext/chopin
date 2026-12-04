@@ -42,6 +42,7 @@ import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
+import type { Refusal } from "@chopin/protocol/reasons";
 import {
 	aiAccountUncheckedFor,
 	ModelsUnreadError,
@@ -1628,7 +1629,7 @@ export type Room = {
 	 * Planner requests are refused with it before anything is posted, and only an attachment takes
 	 * Planner ownership.
 	 */
-	plannerNotAttached?: () => Promise<string | undefined>;
+	plannerNotAttached?: () => Promise<Refusal | undefined>;
 	/**
 	 * Why a person's own message to the Planner, or their Retry, cannot start work for them: they
 	 * have no AI account it can use, or their accounts could not be read just now. Undefined when
@@ -3171,7 +3172,9 @@ async function processSend(
 	// With no machine to take it (none attached, or its machine away) the message is refused, saying
 	// so; one already waiting in line waits for the machine.
 	let unattached = await context.plannerNotAttached?.();
-	if (unattached) return fail(ws, msg.rid, unattached, "planner-not-attached");
+	if (unattached) {
+		return fail(ws, msg.rid, unattached.message, "planner-not-attached", unattached.reason);
+	}
 	let noAccount = await context.aiAccount?.(ws.data.principalId);
 	if (noAccount) return fail(ws, msg.rid, noAccount.message, noAccount.code);
 	if (chat.closed) return refuseClosed(ws, msg.rid);
@@ -3353,7 +3356,9 @@ async function processRetry(
 	let found = retryTarget(ownEntries(context), message, ws.data.handle);
 	if ("refusal" in found) return fail(ws, rid, found.refusal);
 	let unattached = await context.plannerNotAttached?.();
-	if (unattached) return fail(ws, rid, unattached, "planner-not-attached");
+	if (unattached) {
+		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
+	}
 	let noAccount = await context.aiAccount?.(ws.data.principalId);
 	if (noAccount) return fail(ws, rid, noAccount.message, noAccount.code);
 	let focus: Focus | undefined;
@@ -3727,7 +3732,9 @@ async function postDraft(
 	if (!config.agent) return { ok: false, reason: `${PLANNER_NAME} is not running` };
 	if (chat.closed) return { ok: false, reason: "chat is closed" };
 	let unattached = await context.plannerNotAttached?.();
-	if (unattached) return { ok: false, reason: unattached, code: "planner-not-attached" };
+	if (unattached) {
+		return { ok: false, reason: unattached.message, code: "planner-not-attached" };
+	}
 	let existing = liveDraft(chat);
 	if (existing) {
 		if (onEnded) {

@@ -129,7 +129,10 @@ test("a machine that is away holds the line: nothing starts, nothing is said unr
 	let ask = member("@chopin when you are back");
 	await Chat.send(h.context, speaking("bo"), ask);
 	let job = Chat.job(h.context, JOB, "job prompt", "session");
-	h.context.plannerNotAttached = async () => "@mona's machine is offline, so it can't reply now.";
+	h.context.plannerNotAttached = async () => ({
+		reason: "no-machine",
+		message: "@mona's machine is offline, so it can't reply now.",
+	});
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
 	await Bun.sleep(10);

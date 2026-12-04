@@ -56,6 +56,8 @@ import {
 	startFailureSaid,
 } from "@chopin/protocol/planner-start";
 import type { StartFailureKind } from "@chopin/protocol/planner-start";
+import { NOTICES, RUN_REASONS, START_REASONS } from "@chopin/protocol/reasons";
+import type { AgainReason, RunnerReason, SilentStart, StartCode } from "@chopin/protocol/reasons";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
@@ -555,17 +557,22 @@ function imageChopin(release: string | undefined): string {
  * is how many times it asked for a credential to start a backend with. A connector that cannot say
  * why a backend exited (releases before `PLANNER_REPORTS_FROM`) is named with what to update.
  */
-function silentReason(launches: number, version: string | undefined): string {
-	let why = launches >= 2
-		? "It started and stopped again before it connected"
+function silentReason(
+	launches: number,
+	version: string | undefined,
+): { code: StartCode; reason: string } {
+	let silent: SilentStart = launches >= 2
+		? "stopped-silently"
 		: launches === 1
-		? "It started but hasn't connected yet"
-		: "It hasn't answered yet";
-	return olderThan(version, PLANNER_REPORTS_FROM)
-		? `${why}. It runs chopin ${version}, which can't say why: make its image again with ${
-			imageChopin(undefined)
-		}`
-		: why;
+		? "not-connected-yet"
+		: "not-answering";
+	if (!olderThan(version, PLANNER_REPORTS_FROM)) {
+		return { code: silent, reason: START_REASONS[silent]() };
+	}
+	return {
+		code: "image-outdated",
+		reason: START_REASONS["image-outdated"](silent, version!, imageChopin(undefined)),
+	};
 }
 
 /** Text from a connector, safe to show: no control characters, one line, short. */
@@ -960,16 +967,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						options.plannerNotice?.(
 							effect.document,
 							effect.notice === "unconfirmed-dropped"
-								? RUNNER_UNCONFIRMED_DROPPED
+								? NOTICES["restart-unconfirmed"]()
 								: effect.why === "idle"
-								? RUNNER_DROPPED
-								: RUNNER_CLOSED_DROPPED,
+								? NOTICES["idle-released-unsaved"]()
+								: NOTICES["closed-unsaved"](),
 						);
 					}
 					break;
 				case "planner-started":
 					// It started: its misses so far are forgiven, and Planners start on the pool.
-					if (effect.document) startsMissed.delete(effect.document);
+					if (effect.document) {
+						startsMissed.delete(effect.document);
+						startingAgain.delete(effect.document);
+					}
 					plannerStartedOnPool();
 					break;
 				case "released":
@@ -1182,25 +1192,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let missed = (startsMissed.get(documentId)?.missed ?? 0) + 1;
 		startsMissed.set(documentId, { missed, ...(said ? { why: said.reason } : {}) });
 		if (missed < POOL_START_MISSES) {
+			startingAgain.set(documentId, how === "start-deadline" ? "start-moved" : "start-failed");
 			options.plannerNotice?.(
 				documentId,
-				withWhy(
-					how === "start-failed" ? RUNNER_START_FAILED_MOVED : RUNNER_START_MOVED,
-					said?.reason,
-				),
+				NOTICES[how === "start-deadline" ? "start-moved" : how](said?.reason),
 			);
 			return;
 		}
 		startStalledAt.set(documentId, auth.clock().getTime());
-		options.plannerNotice?.(documentId, runnerStartStalled(said?.reason));
+		startingAgain.delete(documentId);
+		options.plannerNotice?.(documentId, NOTICES["start-stalled"](said?.reason));
 		options.plannerStatus?.(documentId);
-	}
-	/** `text`, then why its Planner last didn't start where its machine said, as a sentence of its own. */
-	function withWhy(text: string, why: string | undefined) {
-		return why ? `${text} ${why}.` : text;
 	}
 	/** Documents whose Planner missed its start deadline too often in a row, since when (`runnerStartMissed`). */
 	let startStalledAt = new Map<string, number>();
+	/**
+	 * Documents whose Planner is starting again, and why (`PlannerAttachment.again`): its last
+	 * machine didn't start it, or was lost. Forgotten once it attaches.
+	 */
+	let startingAgain = new Map<string, AgainReason>();
 	/** What the server log says as the pool's start breaker changes. */
 	const BREAKER_WORDS: Record<StartBreakerChange, string> = {
 		opened: `opened: Planners didn't start on ${POOL_START_BREAKER_MISSES} runners in a row, for `
@@ -1774,44 +1784,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !!channel && wantsPoolPlanner(channel) && !startStalledAt.has(channel.id)
 			&& !runnerReleased.has(channel.id);
 	}
-	/** What a document's people are told when its Planner gave its machine up after hours idle. */
-	const PLANNER_DROPPED =
-		"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved there were dropped.";
-	/** What a document's people are told when its runner was released after its Planner sat idle. */
-	const RUNNER_DROPPED =
-		"This Planner's machine was released after 4 hours idle; files it hadn't saved there were dropped.";
-	/** ... when its runner closed (its life was up, its OS changed, it drained) before it saved. */
-	const RUNNER_CLOSED_DROPPED =
-		"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.";
-	/** ... when, after a restart, Chopin couldn't tell whether its files were saved. */
-	const RUNNER_UNCONFIRMED_DROPPED =
-		"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.";
-	/** What a document's people are told when its Planner didn't start on its runner in time. */
-	const RUNNER_START_MOVED =
-		"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.";
-	/** What a document's people are told when its Planner's backend exited before it started there. */
-	const RUNNER_START_FAILED_MOVED =
-		"This Planner stopped before it started on its pool machine, so it moved to a new machine.";
-	/** What a document's people are told once it didn't start too often, and why where it was said. */
-	const runnerStartStalled = (why: string | undefined) =>
-		withWhy("This Planner didn't start on 2 pool machines in a row.", why)
-		+ " Send it a message to try again.";
-	/** Why its status says it can't start, then: as a clause, with why it last didn't where said. */
-	const runnerStartStalledReason = (why: string | undefined) =>
-		`It didn't start on 2 pool machines in a row${
-			why ? `: ${why.charAt(0).toLowerCase()}${why.slice(1)}` : ""
-		}`;
-	/** Why a Planner the pool's start breaker holds back takes no machine now. */
-	const POOL_START_BREAKER_REASON =
-		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again";
-	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
-	const PLANNER_LOST_UNSAVED =
-		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
-	/** Why an investigation ended when the machine running it was lost. */
-	const POOL_INVESTIGATION_LOST =
-		"The machine running this stopped. Propose a new attempt to retry.";
-	/** Why a Planner stopped on a machine that was lost. */
-	const poolLostReason = "The machine running this document's Planner stopped; another takes it.";
 	/**
 	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
 	 * on), by line item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
@@ -1895,7 +1867,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function lostUnsaved(documentId: string) {
 		let attachments = options.attachments?.();
 		if (!attachments?.unsaved(documentId)) return;
-		options.plannerNotice?.(documentId, PLANNER_LOST_UNSAVED);
+		options.plannerNotice?.(documentId, NOTICES["machine-lost-unsaved"]());
 		attachments.forgetUnsaved(documentId);
 	}
 	/**
@@ -2100,6 +2072,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			waiting?: number;
 			/** The machine is one of the pool's. */
 			pool?: true;
+			/** Why it is starting again, where it is (`startingAgain`). */
+			again?: AgainReason;
 		} | undefined
 	> {
 		if (!options.planners || !auth.machines.durable) return undefined;
@@ -2122,17 +2096,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let told = reported
 				? ended >= PLANNER_FAILURE_SHOWN_AT
 				: ended >= PLANNER_FAILURE_SHOWN_AT || stalled(trail);
+			let said = reported
+				? { code: reported.kind, reason: reported.reason }
+				: silentReason(trail.launches, live.version);
+			let again = startingAgain.get(documentId);
 			return {
 				login: live.login,
 				machineId,
 				...(isPool(live) ? { pool: true as const } : {}),
+				...(again ? { again } : {}),
 				...(ended ? { attempt: ended + 1 } : {}),
 				...(told
 					? {
 						failure: {
 							attempts: ended,
-							reason: reported?.reason ?? silentReason(trail.launches, live.version),
+							reason: said.reason,
 							at: new Date(reported?.at ?? trail.lastLaunch ?? trail.since).toISOString(),
+							code: said.code,
 						},
 					}
 					: {}),
@@ -2147,7 +2127,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				pool: true,
 				failure: {
 					attempts: POOL_START_MISSES,
-					reason: runnerStartStalledReason(startsMissed.get(documentId)?.why),
+					reason: START_REASONS["start-stalled"](startsMissed.get(documentId)?.why),
 					at: new Date(stalledAt).toISOString(),
 					code: "start-stalled",
 				},
@@ -2163,14 +2143,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				pool: true,
 				failure: {
 					attempts: POOL_START_BREAKER_MISSES,
-					reason: POOL_START_BREAKER_REASON,
+					reason: START_REASONS["pool-start-paused"](),
 					at: new Date(startBreaker.openedAt).toISOString(),
 					code: "pool-start-paused",
 				},
 			};
 		}
 		if (position !== undefined) {
-			return { login: POOL_LOGIN, machineId: POOL_CHOICE, waiting: position };
+			let again = startingAgain.get(documentId);
+			return {
+				login: POOL_LOGIN,
+				machineId: POOL_CHOICE,
+				waiting: position,
+				...(again ? { again } : {}),
+			};
 		}
 		return undefined;
 	}
@@ -2325,7 +2311,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			];
 		} else {
 			let label = (await auth.storage.machines.get(machineId))?.label ?? "The machine";
-			let reason = `Chopin moved this document's Planner off ${label}.`;
+			let reason = NOTICES["moved-off"](label);
 			// What the machine was told, and its link there: best effort, as any stopped Planner's.
 			await stopPlanners(machineId, () => reason, id => id !== item.documentId);
 			appTokens?.plannerEnded(machineId, item.documentId);
@@ -2530,7 +2516,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		yielding.delete(item.id);
-		if (dropped) options.plannerNotice?.(item.documentId, PLANNER_DROPPED);
+		if (dropped) options.plannerNotice?.(item.documentId, NOTICES["idle-reclaimed-unsaved"]());
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
 		// Its connector hears it yielded, so it removes what the Planner kept there.
 		let told = yieldedOn.get(machineId) ?? new Set<string>();
@@ -2880,10 +2866,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (item.kind === "planner") {
 			// What its last turn changed in files, if its client said it wasn't saved, is gone with it.
 			lostUnsaved(item.documentId);
+			startingAgain.set(item.documentId, "machine-lost");
 			// Its placement goes, and the hold of its link there with it, so the machine that takes it
 			// next can attach; it waits again in the pool's line, at its place.
 			if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
-			await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
+			await options.attachments?.()?.stopMachine(
+				item.documentId,
+				machineId,
+				NOTICES["machine-lost"](),
+			);
 			poolIdle.delete(item.id);
 			let channel = await auth.storage.channels.get(item.documentId);
 			// It needs what its document needs now, which may have changed since it was asked for. One
@@ -2903,7 +2894,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// One that had started ends, saying why.
 			let now = await service.store.get(item.id);
 			if (!requeued && now && ["running", "publishing"].includes(now.state)) {
-				await service.stop(item.id, "interrupted", POOL_INVESTIGATION_LOST);
+				await service.stop(item.id, "interrupted", RUN_REASONS["machine-lost-investigation"]());
 			}
 		} else {
 			requeued = await options.implementations?.()?.lostPool(
@@ -3379,7 +3370,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// what the backend printed can echo a provider's refusal with its key, so its lines go to
 			// the server's log alone, masked. A connector before 0.0.63 sends its last line as the
 			// reason, which is told only by its kind.
-			let kind = isStartFailureKind(failure.reason)
+			// A line its sandbox's launcher printed says the sandbox failed before the program could:
+			// the machine's, whatever the program's kind would say.
+			let kind: StartFailureKind = failure.lines?.some(line => line.source === "launcher")
+				? "sandbox"
+				: isStartFailureKind(failure.reason)
 				? failure.reason
 				: startFailureKind(failure.how, failure.reason);
 			if (!isStartFailureKind(failure.reason) && failure.reason) {
@@ -4973,7 +4968,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			os: "linux" | "windows";
 			phase?: "waiting" | "starting" | "connecting" | "ready";
 			position?: number;
-			reason?: "no-machine-for-os" | "pool-start-paused";
+			reason?: RunnerReason;
 		}
 		| undefined
 	> {
@@ -5031,15 +5026,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (phase === "none") return { os };
 		if (phase !== "waiting") return { os, phase };
-		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made.
-		let none = !machines.some(machine =>
+		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made; or
+		// none made at the size its OS's runners are made at now, as until the next pool deploy after
+		// an operator changes it.
+		let ofOs = machines.filter(machine =>
 			poolOs(machine) === os && !machine.drainingAt && unspent(machine)
 		);
+		let reason: RunnerReason | undefined = !ofOs.length
+			? "no-machine-for-os"
+			: !ofOs.some(machine => madeAt(machine.capabilities, os, poolCores[os]))
+			? "no-machine-of-size"
+			: undefined;
 		return {
 			os,
 			phase,
 			position: runnerPosition(phase, place),
-			...(none ? { reason: "no-machine-for-os" as const } : {}),
+			...(reason ? { reason } : {}),
 		};
 	}
 	/**
@@ -5907,9 +5909,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (error.code === "repository-forbidden" && id) {
 						let gone = await auth.storage.channels.get(documentId);
 						let why = chopinWords(
-							gone
-								? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`
-								: "This machine's owner can no longer push to this repository.",
+							RUN_REASONS["owner-cannot-push"](
+								gone ? `${gone.repositoryOwner}/${gone.repositoryName}` : undefined,
+							),
 						);
 						await implementation.refused(documentId, id, "forbidden", why);
 						fail("invalid-state", why);
@@ -5974,7 +5976,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						await service.stop(
 							id,
 							"interrupted",
-							"The document changed before your local agent started. Propose a retry.",
+							RUN_REASONS["document-changed"](),
 						);
 						fail("invalid-state");
 					}

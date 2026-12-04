@@ -254,7 +254,10 @@ describe("sending a new comment to the Planner", () => {
 
 	it("refuses before saving anything when no remote Planner is attached", async () => {
 		let { broadcasts, context, plan } = await opened({ busy: false });
-		context.plannerNotAttached = async () => "Attach a Planner to this document first.";
+		context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "Attach a Planner to this document first.",
+		});
 		let ana = member("ana");
 
 		let answered = await start(context, ana);
@@ -856,7 +859,10 @@ describe("a comment sent to Chopin inside a child document", () => {
 describe("a comment sent to Chopin while its machine is away", () => {
 	it("is refused before it is saved, with the connection's own words, and nothing is held", async () => {
 		let { broadcasts, context, plan } = await opened({ busy: false });
-		context.plannerNotAttached = async () => "No machine is connected.";
+		context.plannerNotAttached = async () => ({
+			reason: "no-machine",
+			message: "No machine is connected.",
+		});
 		let ana = member("ana");
 		let answered = await start(context, ana, "Rephrase this.");
 		expect(answered).toMatchObject({

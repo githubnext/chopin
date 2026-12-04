@@ -1,9 +1,10 @@
+import { RUN_REASONS } from "@chopin/protocol/reasons";
 import { classifyIncoming, exactly } from "../incoming-reasons";
 
 import type { Investigation } from "@chopin/experiment/records";
 
 /** Why an investigation or prototype failed when its local agent was gone before it started. */
-export const UNSTARTED = "The local agent disconnected before it could start.";
+export const UNSTARTED = RUN_REASONS.unstarted();
 
 /**
  * A saved investigation or prototype as Chopin may show it: a failed one's reason is kept only

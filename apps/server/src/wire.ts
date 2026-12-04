@@ -120,8 +120,18 @@ export function fail(
 	rid: string,
 	message: string,
 	code?: Session.Failure["code"],
+	reason?: Session.Failure["reason"],
 ): void {
-	ws.send(stamp({ kind: "session:error", ts: 0, message, ...(code ? { code } : {}) }, { rid }));
+	ws.send(stamp(
+		{
+			kind: "session:error",
+			ts: 0,
+			message,
+			...(code ? { code } : {}),
+			...(reason ? { reason } : {}),
+		},
+		{ rid },
+	));
 }
 
 /** Tell one socket something it did not ask for. */

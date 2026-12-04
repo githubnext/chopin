@@ -184,7 +184,12 @@ test.each(["permission", "owner", "unattached", "implementation", "departed"] as
 		h.judge.mockResolvedValue("respond");
 		if (denial === "permission") h.context.initiativeAuthorize = async () => false;
 		if (denial === "owner") h.setOwnerAvailable(false);
-		if (denial === "unattached") h.context.plannerNotAttached = async () => "not attached";
+		if (denial === "unattached") {
+			h.context.plannerNotAttached = async () => ({
+				reason: "no-machine",
+				message: "not attached",
+			});
+		}
 		if (denial === "implementation") h.context.plan.claiming = true;
 		if (denial === "departed") h.context.initiativePresent = () => false;
 		await Chat.send(h.context, h.ws, message());

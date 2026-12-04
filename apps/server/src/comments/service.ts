@@ -354,7 +354,7 @@ async function admit(
 		// Under HARNESS=remote a turn with no Planner attached, or whose machine is away, would
 		// never run.
 		let unattached = context.config.agent ? await context.plannerNotAttached?.() : undefined;
-		if (unattached) return { refused: unattached, code: "planner-not-attached" };
+		if (unattached) return { refused: unattached.message, code: "planner-not-attached" };
 		admitted = Chat.admission(context);
 	}
 	if (admitted === "busy") {

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, test } from "bun:test";
+import { refusalWords } from "@chopin/protocol/reasons";
 
 import {
 	deliveryOf,
@@ -311,6 +312,26 @@ describe("the words", () => {
 		).toBe(
 			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
 		);
+		// Every refusal the server writes now says why, that it wasn't sent, and what to do.
+		for (
+			let [code, values] of [
+				["no-machine", []],
+				["offline", []],
+				["reconnecting", []],
+				["waiting", [2]],
+				["still-starting", []],
+				["start-stalled", []],
+				["pool-start-paused", []],
+				["runner-moving", []],
+				["turn-unrecorded", []],
+			] as const
+		) {
+			let message = refusalWords(code, ...(values as []));
+			expect({ code, shown: refusalText("planner-not-attached", message) }).toEqual({
+				code,
+				shown: message,
+			});
+		}
 		expect(
 			refusalText(
 				"planner-busy",

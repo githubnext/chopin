@@ -264,7 +264,10 @@ test("a machine that is away refuses the message, even mid-turn, with the connec
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin draft it"));
 	await until(() => h.prompts.length === 1);
-	h.context.plannerNotAttached = async () => "@mona's machine is offline, so it can't reply now.";
+	h.context.plannerNotAttached = async () => ({
+		reason: "no-machine",
+		message: "@mona's machine is offline, so it can't reply now.",
+	});
 	let frames: Frame[] = [];
 	await Chat.send(h.context, speaking("bo", frames), member("@chopin also this"));
 	expect(frames).toEqual([

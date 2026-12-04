@@ -10,6 +10,8 @@
  * and the browser can depend on it without either pulling the other in.
  */
 
+import type { AgainReason, RefusalCode, RunnerReason, StartCode } from "./reasons";
+
 /** Every frame on the wire. */
 export type Frame = {
 	kind: string;
@@ -194,6 +196,12 @@ export declare namespace Session {
 			waiting?: number;
 			/** The machine asked to start it is one of the pool's, which no one owns. */
 			pool?: true;
+			/**
+			 * Why it is starting again, where it is (`AGAIN_REASONS` in `@chopin/protocol/reasons`): its
+			 * last machine didn't start it in time, its backend stopped before it started there, or its
+			 * machine was lost. Gone once it attaches.
+			 */
+			again?: AgainReason;
 		}
 		| { state: "none" };
 
@@ -215,12 +223,15 @@ export declare namespace Session {
 		reason: string;
 		at: string;
 		/**
-		 * On the pool, why it isn't starting where Chopin itself holds it back: `start-stalled`, it
-		 * didn't start on 2 pool machines in a row and waits until someone asks for it again;
-		 * `pool-start-paused`, the pool's start breaker holds every Planner back until it tries one
-		 * again by itself. Absent for a failure its machine reported.
+		 * Why, as a code a client reads instead of `reason` (`START_REASONS` in
+		 * `@chopin/protocol/reasons`): the kind its machine reported (`StartFailureKind`, `sandbox`
+		 * among them); Chopin's own word where its connector can't say (`stopped-silently`,
+		 * `not-connected-yet`, `not-answering`, or `image-outdated` for a chopin too old to say why);
+		 * or why Chopin itself holds it back on the pool: `start-stalled`, it didn't start on 2 pool
+		 * machines in a row and waits until someone asks for it again; `pool-start-paused`, the pool's
+		 * start breaker holds every Planner back until it tries one again by itself.
 		 */
-		code?: "start-stalled" | "pool-start-paused";
+		code?: StartCode;
 	};
 
 	/**
@@ -236,7 +247,8 @@ export declare namespace Session {
 	 * Where a server runs a pool, the OS the document's runner runs (`os`), and how far the runner its
 	 * next launch will use has come (`phase`): `waiting` for a VM, at `position` (from 1) among the
 	 * documents waiting for one of its OS, with `reason: "no-machine-for-os"` while the pool has no VM
-	 * of that OS at all, or with no position and `reason: "pool-start-paused"` while the pool's start
+	 * of that OS at all, `reason: "no-machine-of-size"` while it has some but none made at the pool's
+	 * current size for it, or with no position and `reason: "pool-start-paused"` while the pool's start
 	 * breaker holds its Planner back (sessions haven't been starting on the pool's machines, so it
 	 * asks for none until the pool tries one again); `starting`, a VM coming for it; `connecting`, its
 	 * first launch there being prepared; `ready`, a launch of it started there. No `phase` while the
@@ -247,7 +259,7 @@ export declare namespace Session {
 		os: "linux" | "windows";
 		phase?: "waiting" | "starting" | "connecting" | "ready";
 		position?: number;
-		reason?: "no-machine-for-os" | "pool-start-paused";
+		reason?: RunnerReason;
 	};
 
 	/**
@@ -305,6 +317,13 @@ export declare namespace Session {
 			| "queue-full"
 			| "no-ai-account"
 			| "temporarily-unavailable";
+		/**
+		 * With `planner-not-attached`, why, as a code a client reads instead of `message`
+		 * (`REFUSALS` in `@chopin/protocol/reasons`): `no-machine` (the pool has none for it),
+		 * `no-client`, `offline`, `reconnecting`, `waiting`, `still-starting`, `cant-start`,
+		 * `pool-start-paused`, `runner-moving` or `turn-unrecorded`.
+		 */
+		reason?: RefusalCode;
 	};
 
 	/** Liveness, and the smallest thing that proves request correlation works. */

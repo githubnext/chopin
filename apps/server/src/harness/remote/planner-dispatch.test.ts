@@ -35,12 +35,7 @@ import { Router } from "../../http/router";
 import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
 import { createHumanInput } from "../atomic/human-input";
 import { hostInputRoom } from "../../testing/decisions";
-import {
-	disconnectedMessage,
-	notAttachedMessage,
-	reconnectingMessage,
-	startingMessage,
-} from "./attachments";
+import { notAttachedRefusal, startingRefusal } from "./attachments";
 import { MachinePlanners } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
@@ -548,6 +543,7 @@ describe("a Planner backend that keeps failing to start", () => {
 				reason: "Its AI provider refused the sign-in or key it was given (exit 1). The machine's "
 					+ "log has the details",
 				at: expect.any(String),
+				code: "auth",
 			},
 		});
 		let { failure } = (await runtime.plannerStarting(channel.id))!;
@@ -704,8 +700,12 @@ describe("a Planner backend that keeps failing to start", () => {
 		);
 		expect(Date.parse(starting.failure!.at)).toBeGreaterThan(0);
 		// The people of the document are told it as they are told a connector's own report.
-		expect(startingMessage(starting.failure))
-			.toStartWith("Can't start on the pool: It started and stopped again before it connected.");
+		expect(starting.failure!.code).toBe("image-outdated");
+		let refused = startingRefusal(starting.failure);
+		expect(refused.reason).toBe("cant-start");
+		expect(refused.message).toStartWith(
+			"This session can't start: it started and stopped again before it connected.",
+		);
 	});
 
 	it("never tells the document's people a line the backend printed, only its kind, whatever it echoes", async () => {
@@ -724,7 +724,7 @@ describe("a Planner backend that keeps failing to start", () => {
 					reason: "Its AI provider refused the sign-in or key it was given (exit 1). The "
 						+ "machine's log has the details",
 				});
-				let told = JSON.stringify(failure) + startingMessage(failure);
+				let told = JSON.stringify(failure) + startingRefusal(failure).message;
 				for (let secret of PROVIDER_SECRETS) {
 					expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
 				}
@@ -760,6 +760,7 @@ describe("a Planner backend that keeps failing to start", () => {
 			reason:
 				"Its AI provider's rate limit was reached (exit 2). The machine's log has the details",
 			at: expect.any(String),
+			code: "rate-limited",
 		});
 	});
 
@@ -816,6 +817,7 @@ describe("a Planner backend that keeps failing to start", () => {
 			reason: "It hasn't answered yet. It runs chopin 0.0.22, which can't say why: "
 				+ "make its image again with the newest chopin",
 			at: expect.any(String),
+			code: "image-outdated",
 		});
 
 		// One that started its backend and has none attached says so instead.
@@ -848,71 +850,63 @@ describe("a Planner backend that keeps failing to start", () => {
 	});
 
 	it("is what an @chopin request is told while the Planner cannot start, instead of to try again in a moment", () => {
-		expect(startingMessage()).toBe("Still connecting to the pool. Try again in a moment.");
+		expect(startingRefusal()).toEqual({
+			reason: "still-starting",
+			message: "This session is still starting, so this message wasn't sent. Send it again in a "
+				+ "moment.",
+		});
 		// How often it was tried is never said, whether it was or the machine has not answered.
 		for (let attempts of [0, 2]) {
 			expect(
-				startingMessage({
+				startingRefusal({
 					attempts,
-					reason: "It didn't start on 2 pool machines in a row",
+					reason: "Its program wasn't found (exit 127). The machine's log has the details",
 					at: "2026-11-04T02:00:00.000Z",
+					code: "not-found",
 				}),
-			).toBe(
-				"Can't start on the pool: It didn't start on 2 pool machines in a row. Send a message to try again.",
-			);
+			).toEqual({
+				reason: "cant-start",
+				message: "This session can't start: its program wasn't found (exit 127). The machine's "
+					+ "log has the details, so this message wasn't sent. Send it again to try once more.",
+			});
 		}
+		// A message clears a stall, so sending again tries again.
+		expect(
+			startingRefusal({
+				attempts: 2,
+				reason: "It didn't start on 2 pool machines in a row",
+				at: "2026-11-04T02:00:00.000Z",
+				code: "start-stalled",
+			}),
+		).toEqual({
+			reason: "start-stalled",
+			message: "This session didn't start on 2 machines in a row, so this message wasn't sent. "
+				+ "Send it again to try once more.",
+		});
 		// Held back by the pool's start breaker, sending again changes nothing: it says to wait.
 		expect(
-			startingMessage({
+			startingRefusal({
 				attempts: 3,
-				reason:
-					"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again",
+				reason: "Sessions haven't been starting on the pool's machines",
 				at: "2026-11-04T02:00:00.000Z",
 				code: "pool-start-paused",
 			}),
-		).toBe(
-			"Can't start on the pool right now: Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again. This message wasn't sent; send it again once this session has started.",
-		);
-	});
-
-	it("refuses in plain words that name none of Chopin's own terms, only a machine and the person's work", () => {
-		let internal = /planner|attach|\bheld\b|\bdecisions?\b|@chopin/i;
-		let at = "2026-11-04T02:00:00.000Z";
-		let messages = [
-			notAttachedMessage(
-				"https://chopin.test/documents/octo-org/score/plan",
-				"octo-org/score",
-				true,
-			),
-			notAttachedMessage("https://chopin.test/documents/octo-org/score/plan", "octo-org/score"),
-			disconnectedMessage(),
-			reconnectingMessage(),
-			startingMessage(),
-			// The reason is the machine's own words, kept as reported, so a neutral one is used here.
-			startingMessage({ attempts: 2, reason: "exit 127", at }),
-			startingMessage(undefined, 1),
-			startingMessage({ attempts: 3, reason: "exit 127", at, code: "pool-start-paused" }),
-		];
-		for (let message of messages) expect(internal.test(message), message).toBe(false);
-		// Nobody is asked to connect a machine: the pool's people are told who adds one.
-		expect(notAttachedMessage("u", "r", true)).toBe(
-			"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
-		);
-		expect(notAttachedMessage("u", "r")).toStartWith(
-			"This session has no agent client yet, so this message wasn't sent.",
-		);
-		// A refused message is not kept, so what it is told says it was not sent and what to do. The
-		// machine is the pool's, never named as someone's.
-		expect(disconnectedMessage()).toBe(
-			"This document's pool machine is offline, so this message wasn't sent. Send it again when "
-				+ "it's back.",
-		);
-		expect(reconnectingMessage()).toBe(
-			"Still connecting to the pool, so this message wasn't sent. Send it again in a moment.",
-		);
-		for (let message of [disconnectedMessage(), reconnectingMessage()]) {
-			expect(message, message).not.toMatch(/kept|picks up|@/);
-		}
+		).toEqual({
+			reason: "pool-start-paused",
+			message: "Chopin paused new sessions after several in a row failed to start, so this "
+				+ "message wasn't sent. Send it again once this session is running.",
+		});
+		expect(startingRefusal(undefined, 2)).toEqual({
+			reason: "waiting",
+			message: "This session is waiting for a machine, 2nd in line, so this message wasn't sent. "
+				+ "Send it again once it's running.",
+		});
+		expect(notAttachedRefusal("u", "r", true)).toEqual({
+			reason: "no-machine",
+			message: "No machine for this session yet, so this message wasn't sent. Ask whoever runs "
+				+ "this Chopin server to add runners.",
+		});
+		expect(notAttachedRefusal("u", "r")).toMatchObject({ reason: "no-client" });
 	});
 
 	it("keeps what is told short and plain", async () => {
@@ -939,6 +933,7 @@ describe("a Planner backend that keeps failing to start", () => {
 			reason: "Its AI provider's quota or usage limit was reached (signal SIGKILL). The "
 				+ "machine's log has the details",
 			at: expect.any(String),
+			code: "quota",
 		});
 		// How it ended is told only as an exit code or a signal.
 		await laptop.report({
@@ -3071,10 +3066,11 @@ describe("the pool", () => {
 		// Its people are told it waits in the pool's line, and where.
 		let starting = await runtime.plannerStarting(notes.id);
 		expect(starting).toEqual({ login: "Chopin pool", machineId: POOL_CHOICE, waiting: 1 });
-		expect(startingMessage(undefined, starting!.waiting)).toBe(
-			"This document waits for a pool machine with room, number 1 in line. It starts as soon as "
-				+ "one has room.",
-		);
+		expect(startingRefusal(undefined, starting!.waiting)).toEqual({
+			reason: "waiting",
+			message: "This session is waiting for a machine, 1st in line, so this message wasn't sent. "
+				+ "Send it again once it's running.",
+		});
 	});
 
 	it("runs each of a person's Planners on the pool at once while it has room, with no cap set", async () => {

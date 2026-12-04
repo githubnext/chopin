@@ -905,9 +905,11 @@ describe("a hold an earlier release wrote with a session it kept only for a work
 			state: "disconnected",
 			login: "member",
 		});
-		expect(next.attachments.unavailable(d.channel.id)).toBe(
-			"This document's pool machine is offline, so this message wasn't sent. Send it again when it's back.",
-		);
+		expect(next.attachments.unavailable(d.channel.id)).toEqual({
+			reason: "offline",
+			message:
+				"This session's machine is offline, so this message wasn't sent. Send it again once it's back.",
+		});
 		expect(await next.attachments.resumed(d.channel.id)).toBe(false);
 	});
 

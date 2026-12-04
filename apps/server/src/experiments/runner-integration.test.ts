@@ -1593,6 +1593,125 @@ describe("a Planner whose backend fails to start on its runner", () => {
 	});
 });
 
+describe("why a session starts again, or waits, as a code", () => {
+	it("says it starts again because its last machine didn't start it, or its backend stopped first, or its machine was lost, until it attaches", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
+			// Its backend stopped before it started there.
+			await startFailed(env, m1, doc);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "start-failed" });
+			let m2 = await env.connectPool("pool-2");
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "start-failed" });
+			// It attaches: why it started again is said no more, as when it starts there again later.
+			let link = await m2.backend(undefined, doc);
+			await link.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			link.send({ type: "detach" });
+			for (let deadline = Date.now() + 4_000; env.server.attachments.holding(doc);) {
+				if (Date.now() > deadline) throw new Error("the Planner was never released");
+				await Bun.sleep(50);
+			}
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ machineId: m2.id });
+			expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
+			// Its machine is lost.
+			await m2.disconnect();
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "machine-lost" });
+			// Another document's didn't start on its machine in time.
+			let two = await document(env, "Two");
+			await env.runtime.plannerUsed(two, false, "U_member");
+			let m3 = await env.connectPool("pool-3");
+			let taken = (await m3.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			let other = await env.connectPool("pool-4");
+			let next = (await other.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			let machine = taken?.[0] === two ? m3 : other;
+			expect([...taken ?? [], ...next ?? []]).toContain(two);
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(machine.id).closeWhy).toBe("start-deadline");
+			await env.runtime.plannerUsed(two, false, "U_member");
+			expect(await env.runtime.plannerStarting(two)).toMatchObject({ again: "start-moved" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("says a failure its sandbox's launcher reported as the sandbox's, the machine's to fix", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			let failure = {
+				attempts: 1,
+				how: "exit 1",
+				reason: "auth",
+				lines: [{ source: "launcher", text: "bwrap: Can't mount proc on /newroot/proc" }],
+				at: 1,
+			};
+			expect(
+				(await env.req("POST", "/api/connector/planner/failure", {
+					token: m1.token,
+					body: { document: doc, failure },
+				})).status,
+			).toBe(200);
+			expect(
+				(await env.req("POST", "/api/connector/planner/failure", {
+					token: m1.token,
+					body: { document: doc, failure: { ...failure, attempts: 2 } },
+				})).status,
+			).toBe(200);
+			// The machine's to fix, whatever the program's words said: its runner closes at once.
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).closeWhy).toBe("start-deadline");
+			expect(env.notices.at(-1)?.[1]).toBe(
+				"This Planner stopped before it started on its pool machine, so it moved to a new machine. "
+					+ "Its machine's sandbox couldn't start it (exit 1). The machine's log has the details.",
+			);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("says a document waits for a VM of its size when the pool has VMs of its OS made at another", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let spare = await env.connectPool("pool-linux");
+			// The operator makes Linux runners bigger: the VM there now was made at the old size.
+			expect(
+				(await env.req("PUT", "/api/pool/sizes", { login: "member", body: { linux: 16 } })).status,
+			).toBe(200);
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerStarting(doc);
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			expect(await env.runtime.runnerStatus(doc)).toEqual({
+				os: "linux",
+				phase: "waiting",
+				position: 1,
+				reason: "no-machine-of-size",
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
 describe("a Planner that stalled for missing its start twice", () => {
 	it("takes no runner nobody asked for when its last runner goes before its copy there ends, and says it stalled until someone asks", async () => {
 		let failWithdrawn = false;

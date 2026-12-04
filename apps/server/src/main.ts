@@ -50,10 +50,12 @@ import {
 	openAgentSocket,
 } from "./harness/remote/endpoint";
 import {
-	notAttachedMessage,
+	notAttachedRefusal,
 	PlannerAttachments,
-	startingMessage,
+	startingRefusal,
 } from "./harness/remote/attachments";
+import { refusal, refusalWords } from "@chopin/protocol/reasons";
+import type { Refusal } from "@chopin/protocol/reasons";
 import type { PlannerAttachment } from "./harness/remote/attachments";
 import { MachinePlanners, PLANNER_CREDENTIAL_KEPT_MS } from "./harness/remote/machine-planners";
 import { attachedLink } from "./harness/remote/registry";
@@ -971,8 +973,9 @@ function conversation(
 		plannerNotAttached: plannerAttachments
 			? async () => {
 				if (await plannerAttachments!.confirmed(room.id)) {
-					// On a runner that closes, it takes no new turn: the turn waits for the next runner.
-					return await experiments?.runnerTurnHeld(room.id) ? RUNNER_MOVING : undefined;
+					// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
+					// next starts on a fresh pool machine.
+					return await experiments?.runnerTurnHeld(room.id) ? refusal("runner-moving") : undefined;
 				}
 				let channel = await storage.channels.get(room.id);
 				let path = channel
@@ -1514,28 +1517,19 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 }
 
 /**
- * What a Planner request is told while the document's runner closes (its life is up, or its OS
- * changed): its Planner takes no new turn there, and the next starts on another pool machine.
+ * What a Planner request is refused with while the document has no Planner attached: that its
+ * machine is away, that a machine is still starting it, or how to get one.
  */
-const RUNNER_MOVING =
-	"This session is moving to another machine, so this message wasn't sent. Send it again in a moment.";
-
-/** What a turn is told where Chopin couldn't record its start with its pool runner. */
-const TURN_UNRECORDED =
-	"Chopin couldn't reach its database to record this turn, so it wasn't sent. Send it again in a moment.";
-
-/**
- * What a Planner request is told while the document has no Planner attached: that a machine is
- * still starting it, or how to get one.
- */
-async function plannerNotAttached(channelId: string, url: string, repository: string) {
+async function plannerNotAttached(
+	channelId: string,
+	url: string,
+	repository: string,
+): Promise<Refusal> {
 	let unavailable = plannerAttachments?.unavailable(channelId);
 	if (unavailable) return unavailable;
 	let starting = await experiments?.plannerStarting(channelId);
-	if (starting) {
-		return startingMessage(starting.failure, starting.waiting);
-	}
-	return notAttachedMessage(url, repository, !!experiments?.plannerMachines);
+	if (starting) return startingRefusal(starting.failure, starting.waiting);
+	return notAttachedRefusal(url, repository, !!experiments?.plannerMachines);
 }
 
 /**
@@ -2873,9 +2867,9 @@ function listen(): Server<SocketData> {
 						turnHeld: async (channelId, start) => {
 							let said = await experiments?.runnerTurnStart(channelId, start);
 							return said === "held"
-								? RUNNER_MOVING
+								? refusalWords("runner-moving")
 								: said === "unrecorded"
-								? TURN_UNRECORDED
+								? refusalWords("turn-unrecorded")
 								: undefined;
 						},
 						flushed: (channelId, turn, flushed) =>
@@ -3269,11 +3263,11 @@ function plannerDocuments(): NewDocumentDeps {
 			if (code === "planner-busy") return CANNOT_STEER;
 			if (code === "queue-full") return Chat.QUEUE_FULL;
 			if (code !== "planner-not-attached") return undefined;
-			return plannerNotAttached(
+			return (await plannerNotAttached(
 				channel.id,
 				url,
 				`${channel.repositoryOwner}/${channel.repositoryName}`,
-			);
+			)).message;
 		},
 		appOrigin: hostedAuth.config.origin,
 	};

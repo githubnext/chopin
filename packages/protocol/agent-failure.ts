@@ -7,6 +7,7 @@
  */
 
 import { AI_ACCOUNT_UNCHECKED_RUN, AI_PROVIDERS, NO_AI_ACCOUNT_RUN } from "./ai-credentials";
+import { RUN_REASONS } from "./reasons";
 
 declare const CLASSIFIED: unique symbol;
 
@@ -211,7 +212,7 @@ export function agentTimedOut(ms: number): string {
 		: Number.isInteger(hours)
 		? `${hours} ${hours === 1 ? "hour" : "hours"}`
 		: `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
-	return `Its agent ran for ${span}, so chopin stopped it.`;
+	return RUN_REASONS["agent-timed-out"](span);
 }
 
 /** `agentTimedOut`'s sentence, how long its agent ran as its first group. */
@@ -221,8 +222,7 @@ export const AGENT_TIMED_OUT = /^Its agent ran for (.{1,40}), so chopin stopped 
  * What a run tells Chopin it ended with when its machine's pool had no room for its agent in time,
  * which Chopin keeps: a build goes back to its place in the line (the server's `NO_ROOM`).
  */
-export const NO_ROOM_RUN =
-	"Not run: its machine had no room for its agent in time. Build again once it has room.";
+export const NO_ROOM_RUN = RUN_REASONS["no-room"]();
 
 /**
  * The connector's own words, in its terminal, for a launch its machine's pool had no room for in
