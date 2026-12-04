@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import {
 	existsSync,
 	lstatSync,
@@ -40,6 +40,7 @@ import {
 } from "./machine-store";
 import { ConnectorError } from "./mcp";
 import { plannerEnvironment } from "./planner";
+import { pass } from "./testing/clock";
 import { ended } from "./testing/ended";
 
 import type { AdapterInstaller } from "./machine-store";
@@ -558,32 +559,39 @@ describe("a launch's own login to its repository's database on the connector", (
 	});
 
 	test("asks for a run's login again before each deadline, through a failure, and stops once the run is over", async () => {
-		let chopin = repositoryChopin({ lifetimeMs: 300 });
-		let atomic = join(folder(), "run.agent", "atomic");
-		let store = (await launchStore(await machineStore(), { run: "a-run" }, atomic, {
-			...chopin,
-			retryMs: 20,
-		})) as LaunchStore;
-		store.write(atomic);
-		let password = join(atomic, "storage-password");
-		rmSync(password);
-		// Out of reach once: asked again soon after, and the login kept meanwhile.
-		chopin.failing.push(new TypeError("fetch failed"));
-		await Bun.sleep(900);
-		expect(chopin.asked.length).toBeGreaterThanOrEqual(3);
-		expect(chopin.asked.every(credential => "run" in credential && credential.run === "a-run"))
-			.toBe(true);
-		expect(readFileSync(password, "utf8")).toBe("password-of-a-run-0123456789");
-		// Chopin says the run is over: no more asks.
-		chopin.failing.push(new ConnectorError("run-unknown", "over", 409));
-		let before = chopin.asked.length;
-		await Bun.sleep(400);
-		let after = chopin.asked.length;
-		expect(after).toBeLessThanOrEqual(before + 1);
-		await Bun.sleep(400);
-		expect(chopin.asked.length).toBe(after);
-		await store.stop();
-		expect(chopin.ended).toEqual([store.login]);
+		// The clock moves only as the test moves it: a login lasting 300 ms is otherwise outrun by a
+		// busy machine's clock between two lines of the test.
+		jest.useFakeTimers();
+		try {
+			let chopin = repositoryChopin({ lifetimeMs: 300 });
+			let atomic = join(folder(), "run.agent", "atomic");
+			let store = (await launchStore(await machineStore(), { run: "a-run" }, atomic, {
+				...chopin,
+				retryMs: 20,
+			})) as LaunchStore;
+			store.write(atomic);
+			let password = join(atomic, "storage-password");
+			rmSync(password);
+			// Out of reach once: asked again soon after, and the login kept meanwhile.
+			chopin.failing.push(new TypeError("fetch failed"));
+			await pass(900);
+			expect(chopin.asked.length).toBeGreaterThanOrEqual(3);
+			expect(chopin.asked.every(credential => "run" in credential && credential.run === "a-run"))
+				.toBe(true);
+			expect(readFileSync(password, "utf8")).toBe("password-of-a-run-0123456789");
+			// Chopin says the run is over: no more asks.
+			chopin.failing.push(new ConnectorError("run-unknown", "over", 409));
+			let before = chopin.asked.length;
+			await pass(400);
+			let after = chopin.asked.length;
+			expect(after).toBe(before + 1);
+			await pass(400);
+			expect(chopin.asked.length).toBe(after);
+			await store.stop();
+			expect(chopin.ended).toEqual([store.login]);
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 
 	test("asks for a launch's first login again while Chopin or its database server is out of reach, before its Atomic starts", async () => {
