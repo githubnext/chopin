@@ -108,6 +108,7 @@ import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
+	awaitable,
 	closingAt,
 	holds,
 	launched,
@@ -2427,7 +2428,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A machine that went quiet may only be asleep: a Planner with work kept for it stays.
 			(documentId, repositoryId) =>
 				!serves(connection, repositoryId) || others.some(value => serves(value, repositoryId))
-				|| !!options.attachments?.()?.keeping(documentId),
+				|| !!options.attachments?.()?.keeping(documentId)
+				// A pool machine waited for keeps its Planner for its next connection.
+				|| !others.length && isPool(connection) && mayWait(connection.machineId),
 		).then(() => plannersMoved(connection.machineId)).catch(
 			error => console.error("chopin: could not stop a disconnected machine's Planner -", error),
 		);
@@ -2435,7 +2438,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A pool machine with no connection left is lost: what the line admitted there goes back in
 		// it, or ends saying so. Someone's own machine may come back and carry on what it started,
 		// within its window (`CHOPIN_BUILD_RESUME_MS`), so only what it hadn't started goes back.
-		void (isPool(connection) ? poolMachineLost : poolDrained)(connection.machineId).catch(error =>
+		void (isPool(connection) ? poolMachineLeft : poolDrained)(connection.machineId).catch(error =>
 			console.error("chopin: could not hand back a lost machine's work -", error)
 		);
 	};
@@ -2688,8 +2691,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					poolIdle.delete(item.id);
 				} else if (
 					machineId !== undefined && !readyFor(machineId, channel, item.userId)
-					// One whose machine went quiet with its work kept waits for that machine, however long.
-					&& !keptOn(machineId, channel)
+					// One whose machine went quiet with its work kept waits for that machine, however long;
+					// one whose runner is waited for, as it may only be changing connections, until then.
+					&& !keptOn(machineId, channel) && !mayWait(machineId)
 				) {
 					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
 					// it never holds that machine, and its room, for nothing.
@@ -2748,6 +2752,35 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (build?.state === "running") return true;
 		}
 		return false;
+	}
+	/**
+	 * A pool machine's last connection ended. Its runner where nothing has started yet (no run
+	 * started there, no Planner attached) is away for `POOL_RUNNER_RECOVERY_MS`, as after a restart,
+	 * for the same machine's next connection to take it up: a boot's one-shot connection ends as its
+	 * service's connects. What it was given is offered again there. Past that, or for anything else,
+	 * the machine is lost (`poolMachineLost`).
+	 */
+	async function poolMachineLeft(machineId: string) {
+		let waited = await connections.locked("pool", async () => {
+			await readPoolRunners();
+			if (!mayWait(machineId)) return false;
+			await runnerEvent(machineId, { type: "tick" });
+			return true;
+		});
+		if (!waited) await poolMachineLost(machineId);
+	}
+	/**
+	 * Whether a pool machine with no connection left is waited for, as it may only be changing
+	 * connections: its runner has started nothing (`awaitable`), and no Planner that attached there
+	 * is held for it, which started there whether or not its runner heard so yet. What it was given
+	 * stays its own meanwhile, Planners included.
+	 */
+	function mayWait(machineId: string) {
+		if (!runnerStates) return false;
+		let state = runnerOf(machineId);
+		if (!awaitable(state)) return false;
+		let documentId = runnerDocument(state);
+		return !documentId || options.attachments?.()?.holding(documentId)?.machineId !== machineId;
 	}
 	/**
 	 * A pool machine is gone: what the pool admitted there goes back in its line ahead of what was
@@ -5575,12 +5608,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (draining) await poolDrained(connection.machineId);
 	}
 	async function disconnect(connection: Connection) {
+		// A pool machine leaving: what of its document is there is observed while it is still
+		// connected, which a run's start is read through, so one that started is lost now.
+		if (isPool(connection) && connections.machine(connection.machineId).length === 1) {
+			await connections.locked("pool", async () => {
+				await readPoolRunners();
+				if (runnerDocument(runnerOf(connection.machineId)) === undefined) return;
+				await runnerEvent(connection.machineId, { type: "tick" });
+			});
+		}
 		connections.revoke(connection.id);
 		let gone = !connections.machine(connection.machineId).length;
 		// A pool machine's work is the pool's: once the machine has no connection left it goes back in
 		// line, or ends as lost (`poolMachineLost`), each only once its copy there is ended.
 		if (isPool(connection)) {
-			if (gone) await poolMachineLost(connection.machineId);
+			if (gone) await poolMachineLeft(connection.machineId);
 			return;
 		}
 		// What the line gave someone's machine that it hadn't started goes back in the line for

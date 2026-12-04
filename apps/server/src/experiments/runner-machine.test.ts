@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	adoptable,
+	awaitable,
 	closingAt,
 	live,
 	plannerUnsaved,
@@ -58,6 +59,33 @@ function turned(): Array<[number, RunnerEvent]> {
 }
 
 describe("a pool runner", () => {
+	test("may be waited for while nothing of its document has started there, and its start deadline doesn't run while its machine is away", () => {
+		let leased = run([[0, { ...LEASE, kind: "planner" }]]).state;
+		expect(awaitable(leased)).toBe(true);
+		expect(awaitable(run([[1, { type: "planner-attached", saved: true }]], leased).state))
+			.toBe(false);
+		let build = run([[0, { ...LEASE, kind: "run" }], [1, { type: "run-started" }]]).state;
+		expect(awaitable(build)).toBe(false);
+		expect(awaitable(restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: false,
+		}, 10))).toBe(false);
+		// Away as its start deadline passes, it misses nothing; once back and still not started, it does.
+		let deadline = POOL_RUNNER_START_DEADLINE_MS;
+		let away = run([
+			[deadline - 30_000, { type: "disconnected" }],
+			[deadline + 30_000, { type: "tick" }],
+		], leased).state;
+		expect(away).toMatchObject({ vm: "open", planner: "starting", connected: false });
+		let back = run([
+			[deadline + 40_000, { type: "connected" }],
+			[deadline + 50_000, { type: "tick" }],
+		], away);
+		expect(back.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline" });
+	});
+
 	test("holds what its Planner hasn't saved while its record says so: a turn running or ended unsaved, or read back unsaved after a restart", () => {
 		let attached: Array<[number, RunnerEvent]> = [
 			[0, { ...LEASE, kind: "planner" }],

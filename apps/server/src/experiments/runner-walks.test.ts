@@ -497,6 +497,11 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							}
 							case "Lost":
+								// A VM that left with nothing started there is waited for until its recovery time is up,
+								// as it may only be changing connections: the model's Lost is the server's lapse then.
+								env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+								await settle();
+								break;
 							case "EndCopyStep":
 							case "SpendGone":
 								await settle();

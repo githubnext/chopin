@@ -31,6 +31,7 @@ import {
 	registerExperimentRoutes,
 } from "../../experiments/routes";
 import { runnerKey } from "../../experiments/runner-key";
+import { POOL_RUNNER_RECOVERY_MS } from "../../experiments/runner-machine";
 import { Router } from "../../http/router";
 import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
 import { createHumanInput } from "../atomic/human-input";
@@ -2856,7 +2857,7 @@ describe("the pool", () => {
 
 	it("keeps a lost runner its document's until its Planner's copy there has ended, and only then leases another (C3)", async () => {
 		let reachable = false;
-		let { machine, visit, channel, url, runtime } = await dispatchServer({
+		let { machine, visit, channel, url, runtime, skew } = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
 			repositoryStores: {
@@ -2875,11 +2876,12 @@ describe("the pool", () => {
 		await first.credential();
 		let second = await machine("pool-2", spare);
 		await first.disconnect();
-		for (let tries = 0; tries < 50 && !runtime.runnerState(first.id).gone; tries++) {
-			await Bun.sleep(10);
-		}
-		// Lost, but its Planner's copy can't be ended: still its document's, so nothing else is leased.
-		expect(runtime.runnerState(first.id)).toMatchObject({ gone: "lost", vm: "closing" });
+		// Its Planner never attached there: it is waited for, as it may only be changing connections.
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "open", connected: false });
+		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
+		await second.poll([], 50);
+		// Gone, but its Planner's copy can't be ended: still its document's, so nothing else is leased.
+		expect(runtime.runnerState(first.id)).toMatchObject({ gone: "away", vm: "closing" });
 		await visit();
 		expect(await second.poll([], 50)).toEqual({ waiting: true });
 		expect(await runtime.leasedRunner(second.id)).toBeUndefined();
@@ -2953,7 +2955,7 @@ describe("the pool", () => {
 	});
 
 	it("tells a document whose runner was lost that it waits for another, and that the pool has none of its OS left", async () => {
-		let { machine, visit, channel, url, runtime } = await dispatchServer({
+		let { machine, visit, channel, url, runtime, skew, send } = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
 		});
@@ -2964,6 +2966,12 @@ describe("the pool", () => {
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		expect((await runtime.runnerStatus(channel.id))?.phase).toBe("connecting");
 		await first.disconnect();
+		// Its Planner never attached there: it is waited for, as it may only be changing connections,
+		// still its document's runner.
+		expect(await runtime.leasedRunner(first.id)).toMatchObject({ document: channel.id });
+		expect((await runtime.runnerStatus(channel.id))?.phase).not.toBe("waiting");
+		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
+		await send("/api/pool/demand", { login: "member" });
 		for (let tries = 0; tries < 50; tries++) {
 			if ((await runtime.runnerStatus(channel.id))?.phase === "waiting") break;
 			await Bun.sleep(10);
@@ -2978,10 +2986,13 @@ describe("the pool", () => {
 	});
 
 	it("moves a Planner to another pool machine once its machine is lost", async () => {
-		let { first, second, visit, channel, url, runtime } = await pooled();
+		let { first, second, visit, channel, url, runtime, skew } = await pooled();
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		await first.disconnect();
+		// Its Planner never attached there: no other machine is given it while it is waited for.
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
 		for (let tries = 0; tries < 50; tries++) {
 			if ((await runtime.plannerStarting(channel.id))?.machineId === second.id) break;
 			await second.poll([], 50);
@@ -3190,7 +3201,9 @@ describe("a pool machine taking investigations from the line", () => {
 
 	it("hands back what the line gave a machine that it hadn't started when it drains or disconnects", async () => {
 		for (let how of ["drains", "disconnects"] as const) {
-			let { machine, send, channel, runtime } = await dispatchServer({ app: teamApp().app });
+			let { machine, send, channel, runtime, skew } = await dispatchServer({
+				app: teamApp().app,
+			});
 			let headers: Record<string, string> = {};
 			let laptop = await machine("laptop", { headers });
 			let { id, started } = await investigate(send as never, channel.id, "member");
@@ -3202,12 +3215,22 @@ describe("a pool machine taking investigations from the line", () => {
 			if (how === "drains") {
 				headers[CONNECTOR_DRAINING_HEADER] = "1";
 				expect(await laptop.call("wait_for_work")).toMatchObject({ waiting: true });
-			} else expect((await laptop.disconnect()).status).toBe(200);
-			// Back in the line, never interrupted, and the next machine takes it.
-			expect(await runtime.service.store.get(id), how).toMatchObject({
-				state: "queued",
-				connectionId: POOL_CHOICE,
-			});
+				// Back in the line, never interrupted.
+				expect(await runtime.service.store.get(id), how).toMatchObject({
+					state: "queued",
+					connectionId: POOL_CHOICE,
+				});
+			} else {
+				expect((await laptop.disconnect()).status).toBe(200);
+				// It hadn't started it, so the machine is waited for, as it may only be changing
+				// connections: the investigation stays its own until it has been away for long.
+				expect(await runtime.service.store.get(id), how).toMatchObject({
+					state: "queued",
+					connectionId: laptop.connectionId,
+				});
+				skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
+			}
+			// The next machine takes it, never interrupted.
 			let desk = await machine("desk");
 			expect(await desk.call("wait_for_work"), how).toMatchObject({ id, kind: "experiment" });
 		}
