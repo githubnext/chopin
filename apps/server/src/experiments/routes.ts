@@ -4708,12 +4708,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ ...poolCores });
 	});
 	/**
-	 * An operator closes the pool's start breaker, as after fixing what kept Planners from starting:
-	 * Planners take runners again at once.
+	 * An operator's one lever after fixing what kept Planners from starting: the pool's start breaker
+	 * closes, so Planners take runners again at once, and every document's start stall
+	 * (`startStalledAt`) is cleared. A stalled document with messages waiting in its Chat's line
+	 * for its Planner is asked for again at once, for whoever sent the first, so nobody has to send
+	 * again; any other is placed again once it is used.
 	 */
 	route("POST", "/api/pool/start-breaker/reset", async request => {
-		await operator(request);
-		await connections.locked("pool", async () => breakerStep({ type: "reset" }));
+		let who = await operator(request);
+		let stalled = await connections.locked("pool", async () => {
+			breakerStep({ type: "reset" });
+			let stalled = [...startStalledAt.keys()];
+			for (let documentId of stalled) {
+				startStalledAt.delete(documentId);
+				startsMissed.delete(documentId);
+			}
+			return stalled;
+		});
+		let asked = 0;
+		for (let documentId of stalled) {
+			let [waiting] = await auth.storage.chatQueue.list(documentId);
+			if (waiting) {
+				await plannerUsed(documentId, true, waiting.userId);
+				asked++;
+			}
+			options.plannerStatus?.(documentId);
+			options.runnerChanged?.(documentId);
+		}
+		console.info(
+			`chopin: ${who.login} reset the pool's start breaker, clearing ${stalled.length} `
+				+ `documents' start stalls and asking again for the ${asked} with messages waiting`,
+		);
 		return json({ startBreaker: breakerView(startBreaker) });
 	});
 	/** An operator sets how many Planners and runs one person may have at once on the pool. */

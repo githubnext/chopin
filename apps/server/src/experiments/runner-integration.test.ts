@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
@@ -10,6 +10,7 @@ import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import {
 	PLANNER_FAILURE_SHOWN_AT,
+	PLANNER_IDLE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RELEASE_MS,
 } from "./routes";
@@ -1742,6 +1743,66 @@ describe("the pool's start breaker", () => {
 			}
 		});
 	}
+
+	/** `doc`'s Planner fails to start on two runners in a row: it stalls, and takes no third. */
+	async function stalled(env: Awaited<ReturnType<typeof poolServer>>, doc: string, from: number) {
+		for (let index = from; index < from + 2; index++) {
+			let machine = await env.connectPool(`pool-${index}`);
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			await startFailed(env, machine, doc);
+		}
+		expect((await env.runtime.plannerStarting(doc))?.failure?.reason).toBe(
+			"It didn't start on 2 pool machines in a row",
+		);
+	}
+
+	it("an operator's reset clears every document's start stall, and asks again at once for one whose message waits for its Planner", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let quiet = env.channel.id;
+			let waiting = await document(env, "Waiting");
+			await stalled(env, quiet, 1);
+			await stalled(env, waiting, 3);
+			// Nobody has either open since.
+			env.advance(PLANNER_IDLE_MS);
+			await env.runtime.sweep();
+			// A message waits in Waiting's line for its Planner.
+			await env.storage.chatQueue.put(env.lease as never, {
+				channelId: waiting,
+				thread: "",
+				entryId: "e1",
+				userId: "U_member",
+				handle: "member",
+				createdAt: new Date(env.now()),
+			});
+			let spare = await env.connectPool("pool-5");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			let reset = await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" });
+			expect(reset.status).toBe(200);
+			// Asked for again at once: a spare takes it, with nothing sent again.
+			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([waiting]);
+			// The other, with nothing waiting, isn't asked for: no longer stalled, it is placed again
+			// once its people use it.
+			expect(await env.runtime.runnerStatus(quiet)).toEqual({ os: "linux" });
+			expect(await env.runtime.plannerStarting(quiet)).toBeUndefined();
+			await env.runtime.plannerUsed(quiet, false, "U_member");
+			let next = await env.connectPool("pool-6");
+			expect((await next.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([quiet]);
+			// The operator's reset is in the server's log, with what it did.
+			expect(said.mock.calls.map(call => call.join(" "))).toContain(
+				"chopin: member reset the pool's start breaker, clearing 2 documents' start stalls "
+					+ "and asking again for the 1 with messages waiting",
+			);
+		} finally {
+			said.mockRestore();
+			await env.cleanup();
+		}
+	});
 
 	it("waits twice as long when its try fails too, and an operator can close it at once", async () => {
 		let { env } = await opened();
