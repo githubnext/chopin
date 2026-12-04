@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
-import { holds, runnerHoldsOf } from "./runner-holds";
+import { runnerHoldsOf } from "./runner-holds";
 import { runnerKey } from "./runner-key";
-import { PLANNER_COPY, spareRunner, VM_CREDENTIALS } from "./runner-machine";
+import { holds, PLANNER_COPY, spareRunner, VM_CREDENTIALS } from "./runner-machine";
 
 import type { PendingEffect, RunnerState } from "./runner-machine";
 
