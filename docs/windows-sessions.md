@@ -91,8 +91,8 @@ launch goes through.
   - **A helper that restarts ends nothing.** A job outlives the helper while its processes run, and
     its name is permanent: Windows keeps it with no handle open, until the helper lets go of it once
     nothing of the launch runs. So no one else can take the name, and a helper that starts again holds
-    the same job again by it, with the limits the job has until `chopin` tells it the machine's limits
-    again, and ends no process of it, launcher running or not. Each launcher also holds a handle to
+    the same job again by it, with the limits the job has and the machine's limits it was last told,
+    which it keeps, and ends no process of it, launcher running or not. Each launcher also holds a handle to
     its job while its program runs.
 - **No back doors through the machine's services or desktops.** The helper also closes, to the
   launch's account alone, the services that would act for it beyond its network: the DNS Client,
