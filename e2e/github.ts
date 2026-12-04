@@ -539,6 +539,14 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
 	}
 	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: "b".repeat(40) });
+	// A commit a Planner pushed for its plan's files, which a build starts from: GitHub has every
+	// one but the zero SHA, as a person's token reads them above.
+	let commit = /^\/repos\/octo-org\/score\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
+	if (commit) {
+		return commit === "0".repeat(40)
+			? json({ message: `No commit found for SHA: ${commit}` }, { status: 422 })
+			: json({ sha: commit });
+	}
 	let user = /^\/users\/([^/]+)$/.exec(url.pathname)?.[1];
 	if (user) {
 		let login = decodeURIComponent(user);

@@ -5,6 +5,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { builtBuild, failedBuild } from "./build-seed";
+import { mcp, planAt } from "./plan-source";
 import { seedChildChannel, testChannelPath } from "./database";
 import { ROOT } from "./servers";
 import { storedQuestion } from "../apps/server/src/testing/plan";
@@ -303,6 +304,8 @@ async function connector(baseURL: string, command: string[], env: Record<string,
 		pairing,
 		git,
 		state,
+		/** The checkout's own commit, which GitHub has too. */
+		head: String(git("rev-parse", "HEAD")).trim(),
 		output: () => output,
 		localEdit: () => readFile(join(root, "sample.txt"), "utf8"),
 		close: async () => {
@@ -351,6 +354,7 @@ for (let width of [1280, 390]) {
 				"Connected",
 			);
 			await page.goto(testChannelPath(room));
+			await planAt(baseURL!, login, room, local.head);
 			await page.getByRole("button", { name: "Build plan", exact: true }).click();
 			await expect.poll(
 				async () =>
@@ -428,13 +432,15 @@ for (let mode of ["block", "complete", "startup-failure", "live"] as const) {
 				],
 		);
 		try {
-			let page = await enter(person());
+			let handle = person();
+			let page = await enter(handle);
 			await page.goto(await local.pairing);
 			await page.getByRole("button", { name: "Add machine", exact: true }).click();
 			await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText(
 				"Connected",
 			);
 			await page.goto(testChannelPath(room));
+			await planAt(baseURL!, handle, room, local.head);
 			let view = page.getByRole("region", { name: "Build", exact: true });
 			let openBuild = () =>
 				page.getByRole("group", { name: "Document view" })
@@ -571,27 +577,11 @@ test("a build of a revision whose plan files the Planner pushed starts from thei
 		);
 		let commit = text("commit-tree", tree, "-p", "HEAD", "-m", "Plan files");
 		text("branch", "plans/e2e", commit);
-		let mcp = async (name: string, args: Record<string, unknown>) => {
-			let response = await fetch(`${baseURL}/mcp`, {
-				method: "POST",
-				headers: {
-					authorization: `Bearer ghu_e2e_${handle}_1`,
-					"content-type": "application/json",
-				},
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 1,
-					method: "tools/call",
-					params: { name, arguments: args },
-				}),
-			});
-			expect(response.status).toBe(200);
-			return (await response.json()).result;
-		};
-		let { revision } = (await mcp("read_document", { id: room })).structuredContent;
+		let call = (name: string, args: Record<string, unknown>) => mcp(baseURL!, handle, name, args);
+		let { revision } = (await call("read_document", { id: room })).structuredContent;
 		// GitHub has no zero commit, so it isn't recorded.
 		expect(
-			(await mcp("record_plan_source", {
+			(await call("record_plan_source", {
 				id: room,
 				revision,
 				branch: "plans/e2e",
@@ -599,7 +589,7 @@ test("a build of a revision whose plan files the Planner pushed starts from thei
 			})).structuredContent,
 		).toEqual({ code: "plan-source-unavailable" });
 		expect(
-			(await mcp("record_plan_source", { id: room, revision, branch: "plans/e2e", commit }))
+			(await call("record_plan_source", { id: room, revision, branch: "plans/e2e", commit }))
 				.structuredContent,
 		).toEqual({ recorded: true, revision, branch: "plans/e2e", commit });
 
@@ -669,13 +659,15 @@ test("a running build shows in Chat's build card with its task, and Chat says wh
 		"--http",
 	]);
 	try {
-		let page = await enter(person());
+		let handle = person();
+		let page = await enter(handle);
 		await page.goto(await local.pairing);
 		await page.getByRole("button", { name: "Add machine", exact: true }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
 		await page.goto(testChannelPath(room));
 		let chat = page.getByRole("complementary", { name: "Chat", exact: true });
 		await expect(chat.getByRole("region", { name: "Running build" })).toHaveCount(0);
+		await planAt(baseURL!, handle, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 
 		// The agent is on its first task: the build heads the strip, unfolded, with that task.
@@ -761,6 +753,7 @@ test("a build's agent opens draft pull requests with a token of Chopin's GitHub 
 			"Connected",
 		);
 		await page.goto(testChannelPath(room));
+		await planAt(baseURL!, handle, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 		await expect.poll(
 			() => readFile(join(scratch, "gh"), "utf8").catch(() => ""),
@@ -1074,11 +1067,13 @@ test("a build in progress shows who started it and offers no action", async ({ s
 	// An agent that never answers keeps the build starting until this test closes it.
 	let local = await connector(baseURL!, ["bun", "-e", "setInterval(() => {}, 1 << 30)"]);
 	try {
-		let page = await enter(person());
+		let handle = person();
+		let page = await enter(handle);
 		await page.goto(await local.pairing);
 		await page.getByRole("button", { name: "Add machine", exact: true }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
 		await page.goto(testChannelPath(room));
+		await planAt(baseURL!, handle, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 		let capsule = page.getByRole("button", { name: /^Building 0 of 2/ });
 		await expect(capsule).toBeVisible();
@@ -1118,11 +1113,13 @@ test("a build for someone with no AI account chopin can use never starts its age
 	]);
 	try {
 		// GitHub gives this person no Copilot token, and they connected no key.
-		let page = await enter(`no-copilot-${crypto.randomUUID().slice(0, 8)}`);
+		let handle = `no-copilot-${crypto.randomUUID().slice(0, 8)}`;
+		let page = await enter(handle);
 		await page.goto(await local.pairing);
 		await page.getByRole("button", { name: "Add machine", exact: true }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
 		await page.goto(testChannelPath(room));
+		await planAt(baseURL!, handle, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 		let words =
 			"chopin needs an AI account to run this, so it didn't start. Add one, then start it again.";
@@ -1276,11 +1273,13 @@ test("edits after a build read as changes to build, and Build sends them to the 
 		"--http",
 	]);
 	try {
-		let page = await enter(person());
+		let handle = person();
+		let page = await enter(handle);
 		await page.goto(await local.pairing);
 		await page.getByRole("button", { name: "Add machine", exact: true }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
 		await page.goto(testChannelPath(room));
+		await planAt(baseURL!, handle, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 		let built = page.getByRole("button", { name: "Built", exact: true });
 		await expect(built).toBeVisible({ timeout: 30_000 });

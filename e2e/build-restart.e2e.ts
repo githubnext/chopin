@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { SQL } from "bun";
 
 import { createChannel, registerTestDatabase, seedChannel, testChannelPath } from "./database";
+import { planAt } from "./plan-source";
 import { authenticate, expect, test } from "./room";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { GITHUB_APP_ENV } from "./github-app";
@@ -161,6 +162,7 @@ async function connector(env: Record<string, string>) {
 	await writeFile(join(root, "sample.txt"), "committed source");
 	git("add", ".");
 	git("commit", "-m", "fixture");
+	let head = String(git("rev-parse", "HEAD")).trim();
 	let child = spawn("bun", [
 		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
 		"connect",
@@ -199,7 +201,7 @@ async function connector(env: Record<string, string>) {
 			reject(new Error(`Connector exited ${code}: ${output}`));
 		});
 	});
-	return { pairing, output: () => output };
+	return { pairing, head, output: () => output };
 }
 
 async function exists(path: string) {
@@ -231,11 +233,13 @@ test("a build running across a Chopin restart finishes Built", async ({ page }) 
 	let resume = join(signals, "resume");
 	let local = await connector({ CHOPIN_TEST_PAUSED: paused, CHOPIN_TEST_RESUME: resume });
 
-	await authenticate(page, `ana-${crypto.randomUUID().slice(0, 8)}`, ORIGIN);
+	let handle = `ana-${crypto.randomUUID().slice(0, 8)}`;
+	await authenticate(page, handle, ORIGIN);
 	await page.goto(await local.pairing);
 	await page.getByRole("button", { name: "Add machine", exact: true }).click();
 	await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
 	await page.goto(`${ORIGIN}${testChannelPath(room)}`);
+	await planAt(ORIGIN, handle, room, local.head);
 	await page.getByRole("button", { name: "Build plan", exact: true }).click();
 
 	// The agent has started its first task when Chopin is deployed again.
