@@ -421,17 +421,17 @@ export function underTest(env: Env = process.env) {
 export const TEST_HOST = "recordingHost() in apps/connector/src/testing/service-host.ts";
 
 /**
- * Refuses this machine's own service manager under `bun test`: a test that reached it would
+ * Refuses, under `bun test`, to `change` this machine as only the machine itself can be, saying what
+ * a test does `instead`: by default its service manager, which a test that reached it would have
  * install, restart or remove the service of the machine it runs on.
  */
-function refuseUnderTest() {
+export function refuseUnderTest(
+	change = "run this machine's service manager",
+	instead = "A test gives chopin a stand-in for it, as Injected.host or the host it passes to "
+		+ `installService and the rest: ${TEST_HOST}.`,
+) {
 	let why = underTest();
-	if (!why) return;
-	throw new ServiceError(
-		`chopin doesn't run this machine's service manager under bun test (${why}). A test gives `
-			+ `chopin a stand-in for it, as Injected.host or the host it passes to installService and `
-			+ `the rest: ${TEST_HOST}.`,
-	);
+	if (why) throw new ServiceError(`chopin doesn't ${change} under bun test (${why}). ${instead}`);
 }
 
 /**

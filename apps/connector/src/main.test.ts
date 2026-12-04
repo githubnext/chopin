@@ -1362,6 +1362,33 @@ test("service install on a Linux pool machine refuses beside a running chopin, w
 	}
 });
 
+test("chopin windows sets up no machine under bun test, whatever stands in for its service manager, on any platform", async () => {
+	let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	try {
+		for (let args of [["setup"], ["uninstall"], ["allow-ntlm"], ["smb-exception", "list"]]) {
+			said = "";
+			await runCli(["windows", ...args], { host });
+			expect(process.exitCode).toBe(1);
+			expect(said).toBe(
+				"chopin doesn't set this machine up (chopin windows) under bun test "
+					+ "(CHOPIN_TEST_NO_REAL_SERVICE is set). Nothing stands in for it: its tests call "
+					+ "windowsCommand directly, on a machine CI makes for them.\n",
+			);
+			process.exitCode = 0;
+		}
+		expect(calls).toEqual([]);
+	} finally {
+		process.stderr.write = write;
+		process.exitCode = 0;
+	}
+});
+
 test("service install on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed", async () => {
 	let directory = await mkdtemp(join(scratch, "state-"));
 	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
