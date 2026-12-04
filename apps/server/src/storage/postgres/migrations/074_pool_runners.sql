@@ -10,7 +10,10 @@ ALTER TABLE machines ADD COLUMN spent_at timestamptz;
 -- Whether the runner's Planner's last turn is saved (true) or ended not saved (false); none while it
 -- isn't known, as from when a turn starts until its client says. `planner_turn` numbers its turns:
 -- what its client says of a turn is written only while that turn is still the last one begun.
+-- `planner_turn_id` is that turn's id, as its link sent it (none for a Planner just placed), so the
+-- client's next link, after a restart, hears what it says of that turn.
 ALTER TABLE machines ADD COLUMN planner_saved boolean;
 ALTER TABLE machines ADD COLUMN planner_turn integer;
+ALTER TABLE machines ADD COLUMN planner_turn_id text;
 CREATE UNIQUE INDEX machines_live_runner ON machines (runner_key)
 	WHERE runner_key IS NOT NULL AND spent_at IS NULL AND revoked_at IS NULL;

@@ -906,14 +906,15 @@ export function machineContract(name: string, factory: StorageFactory) {
 					plannerTurn: 1,
 					plannerSaved: true,
 				});
-				await storage.machines.plannerTurn(first.id, 2, undefined);
+				expect((await storage.machines.get(first.id))?.plannerTurnId).toBeUndefined();
+				await storage.machines.plannerTurn(first.id, 2, undefined, "turn-2");
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
 				// A word of turn 1 that lands after turn 2 began changes nothing.
 				expect(await storage.machines.plannerSaved(first.id, 1, true)).toBe(false);
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
 				expect(await storage.machines.plannerSaved(first.id, 2, false)).toBe(true);
 				expect((await storage.machines.pool()).find(value => value.id === first.id))
-					.toMatchObject({ plannerTurn: 2, plannerSaved: false });
+					.toMatchObject({ plannerTurn: 2, plannerTurnId: "turn-2", plannerSaved: false });
 				// Spent once, final; then the key may have a new runner.
 				let spent = new Date("2026-01-05T04:00:00.000Z");
 				expect(await storage.machines.spend(first.id, spent)).toBe(true);

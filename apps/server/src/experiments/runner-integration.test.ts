@@ -9,7 +9,11 @@ import {
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
-import { POOL_RUNNER_MAXLIFE_SAVE_MS, POOL_RUNNER_SWITCH_SAVE_MS } from "./runner-machine";
+import {
+	POOL_RUNNER_MAXLIFE_SAVE_MS,
+	POOL_RUNNER_RECOVERY_MS,
+	POOL_RUNNER_SWITCH_SAVE_MS,
+} from "./runner-machine";
 import { runnerKey } from "./runner-key";
 
 /**
@@ -669,6 +673,49 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		}
 	});
 
+	it("F1. a turn's word that comes while the next turn's start is being stored is that older turn's: storage never says the next one saved", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link, session } = await unsavedTurn(env);
+			let first = session.doPromptTurn({ prompt: "one", skills: [], tools: [], emit: () => {} });
+			let { turn: one } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: one, status: "finished" });
+			await first;
+			await Bun.sleep(20);
+			// The second turn's start is slow to be stored, and the first turn's word comes meanwhile.
+			let release = Promise.withResolvers<void>();
+			let begin = env.storage.machines.plannerTurn.bind(env.storage.machines);
+			env.storage.machines.plannerTurn = async (...args) => {
+				await release.promise;
+				return begin(...args);
+			};
+			let second = session.doPromptTurn({ prompt: "two", skills: [], tools: [], emit: () => {} });
+			await Bun.sleep(20);
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: one,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			release.resolve();
+			let { turn: two } = await link.next("turn");
+			link.send({ type: "turn-end", session: "s1", turn: two, status: "finished" });
+			await second;
+			await Bun.sleep(20);
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({ plannerTurnId: two });
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
+			// A crash before the second turn's client says: it reads back not known, never saved.
+			await env.restart("crash");
+			await env.runtime.runnersRead();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ saved: false, savedUnknown: true });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("F1. a Planner whose turn its client said was saved is released after a crash at the usual 10 minutes idle, not held for hours", async () => {
 		let env = await poolServer();
 		try {
@@ -760,6 +807,141 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				os: "linux",
 				phase: "starting",
 			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/**
+ * F4 (the model's Walk_IntegAll.56: Restart, TurnEnd, Loaded, Flush, StopClosing). A Planner's turn
+ * ends unsaved, and its runner, its life up, closes and keeps it to its save bound. Its client then
+ * says that turn is saved. Said on the link that ran the turn, the Planner stops at once and the next
+ * turn takes a fresh runner; said on its next link, after a deploy's hand-over, the same.
+ */
+describe("what a Planner's client says of its last turn on its next link (F4)", () => {
+	async function closingWithUnsavedTurn(close = true) {
+		let env = await poolServer();
+		let doc = env.channel.id;
+		let m1 = await env.connectPool("pool-1");
+		let m2 = await env.connectPool("pool-2");
+		await env.runtime.plannerUsed(doc, true, "U_member");
+		expect((await m1.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+		let link = await m1.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await m1.poll([doc]);
+		let started = link.next("start").then(start =>
+			link.send({ type: "started", session: start.session })
+		);
+		let session = await env.server.links.at(-1)!.startSession("s1", {
+			channelId: doc,
+			isolated: false,
+		});
+		await started;
+		let running = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+		let { turn } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+		await running;
+		link.send({
+			type: "flushed",
+			session: "s1",
+			turn,
+			flushed: false,
+			snapshot: null,
+			omitted: [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
+		});
+		await Bun.sleep(20);
+		// Its life is up: the runner closes, and keeps its unsaved Planner to the save bound.
+		if (close) {
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		}
+		return { env, doc, m1, m2, link, turn };
+	}
+
+	it("said on the link that ran the turn, the Planner stops and the next turn takes a fresh runner", async () => {
+		let { env, doc, m1, m2, link, turn } = await closingWithUnsavedTurn();
+		try {
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-1",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("said on its next link after a hand-over, the same: the Planner stops, and once the new process has recovered, the next turn takes a fresh runner", async () => {
+		let { env, doc, m1, m2, link, turn } = await closingWithUnsavedTurn();
+		try {
+			// A deploy's hand-over: the old process's links close, and the client attaches again to the new one.
+			await env.restart("handover");
+			link.socket.close();
+			await m1.reconnect();
+			await m2.reconnect();
+			await m1.poll([doc]);
+			let next = await m1.backend(AGENT_FEATURES.portableIdle);
+			await next.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			// The snapshot is committed now: the client says the turn it ran last is saved.
+			next.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-1",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBe(true);
+			// What ran on the old runner may be adopted until the recovery time is up; then it is spent.
+			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("saved before a hand-over, the Planner may still give its room on its next link (portable)", async () => {
+		let { env, doc, m1, link, turn } = await closingWithUnsavedTurn(false);
+		try {
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-1",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.server.attachments.portable(doc)).toBe(true);
+			await env.restart("handover");
+			link.socket.close();
+			await m1.reconnect();
+			await m1.poll([doc]);
+			let next = await m1.backend(AGENT_FEATURES.portableIdle);
+			await next.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			// Storage said saved, and the runner reads it back so: its client's link says the same.
+			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
+			expect(env.server.attachments.portable(doc)).toBe(true);
 		} finally {
 			await env.cleanup();
 		}

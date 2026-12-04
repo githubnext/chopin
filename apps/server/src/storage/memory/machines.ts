@@ -210,12 +210,14 @@ export class MemoryMachineStore implements MachineStore {
 		found.spentAt = new Date(now);
 		return true;
 	}
-	async plannerTurn(id: string, turn: number, saved: boolean | undefined) {
+	async plannerTurn(id: string, turn: number, saved: boolean | undefined, turnId?: string) {
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool") return;
 		found.plannerTurn = turn;
 		if (saved === undefined) delete found.plannerSaved;
 		else found.plannerSaved = saved;
+		if (turnId === undefined) delete found.plannerTurnId;
+		else found.plannerTurnId = turnId;
 	}
 	async plannerSaved(id: string, turn: number, saved: boolean) {
 		let found = this.#machines.get(id);

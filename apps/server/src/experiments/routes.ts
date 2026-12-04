@@ -748,7 +748,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
-				if (machine.plannerTurn !== undefined) plannerTurns.set(machine.id, machine.plannerTurn);
+				if (machine.plannerTurn !== undefined) {
+					plannerTurns.set(machine.id, {
+						n: machine.plannerTurn,
+						...(machine.plannerTurnId === undefined ? {} : { turn: machine.plannerTurnId }),
+						...(machine.plannerSaved === undefined ? {} : { saved: machine.plannerSaved }),
+					});
+				}
 				read.set(
 					machine.id,
 					restore({
@@ -946,18 +952,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
 					break;
-				case "persist-placed": {
+				case "persist-placed":
 					// Best effort: where storage can't say saved, a restart takes it as not known.
-					let turn = nextPlannerTurn(machineId);
-					await plannerWrite(
-						machineId,
-						() => auth.storage.machines.plannerTurn(machineId, turn, true),
-					)
-						.catch(error =>
-							console.error("chopin: could not record a pool runner's Planner placed -", error)
-						);
+					await beginPlannerTurn(machineId, true).catch(error =>
+						console.error("chopin: could not record a pool runner's Planner placed -", error)
+					);
 					break;
-				}
 				case "adopt-reported":
 					await adoptPlanner(machineId, effect.lease);
 					break;
@@ -5459,16 +5459,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * known, so a restart in the middle of the turn, or before its client says it saved, never reads a
 	 * saved state from before it: `unrecorded`, and the turn doesn't start, where storage can't.
 	 */
-	async function runnerTurnStart(documentId: string): Promise<"held" | "unrecorded" | undefined> {
+	async function runnerTurnStart(
+		documentId: string,
+		turn: string,
+	): Promise<"held" | "unrecorded" | undefined> {
 		if (await runnerTurnHeld(documentId)) return "held";
 		let machineId = attachedRunner(documentId);
 		if (machineId === undefined) return undefined;
-		let turn = nextPlannerTurn(machineId);
 		try {
-			await plannerWrite(
-				machineId,
-				() => auth.storage.machines.plannerTurn(machineId, turn, undefined),
-			);
+			await beginPlannerTurn(machineId, undefined, turn);
 		} catch (error) {
 			console.error("chopin: could not record a pool runner's Planner turn starting -", error);
 			return "unrecorded";
@@ -5476,35 +5475,75 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return undefined;
 	}
 	/**
-	 * A document's attached Planner's client said whether its last turn is saved (`flushed`): on its
-	 * runner, storage keeps it, read back after a restart, but only while that turn, the last begun
-	 * as the word came, is still the last: a word of an older turn, however late its write lands,
-	 * changes nothing. One not stored stays not known.
+	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
+	 * (`flushed`): on its runner, kept only while `turn` is the turn begun last there, by its id, so a
+	 * word of an older turn changes nothing, whenever it comes. Storage keeps it, read back after a
+	 * restart, by that turn's number: one whose write lands after a later turn began changes nothing
+	 * either. Its runner hears it once stored; one not stored stays not known.
 	 */
-	async function runnerFlushed(documentId: string, flushed: boolean) {
-		// Which turn it says this of is taken now, before anything is awaited.
+	async function runnerFlushed(documentId: string, turn: string, flushed: boolean) {
 		let machineId = runnerStates ? attachedRunner(documentId) : undefined;
-		let turn = machineId === undefined ? undefined : plannerTurns.get(machineId);
-		if (machineId === undefined || turn === undefined) return;
-		let recorded = await plannerWrite(
-			machineId,
-			() => auth.storage.machines.plannerSaved(machineId, turn, flushed),
-		).catch(error => {
-			console.error("chopin: could not record whether a pool runner's Planner saved -", error);
-			return true;
-		});
-		if (!recorded) {
+		let last = machineId === undefined ? undefined : plannerTurns.get(machineId);
+		if (machineId === undefined || last === undefined) return;
+		if (last.turn !== turn) {
 			console.info(
 				`chopin: pool machine ${machineId}'s word of an older Planner turn was not kept`,
 			);
+			return;
+		}
+		last.saved = flushed;
+		let { n } = last;
+		let recorded = await plannerWrite(
+			machineId,
+			() => auth.storage.machines.plannerSaved(machineId, n, flushed),
+		).catch(error => {
+			console.error("chopin: could not record whether a pool runner's Planner saved -", error);
+			return false;
+		});
+		if (!recorded) return;
+		// A closing runner whose Planner waited only on this to stop stops now, not at its next tick.
+		if (flushed) {
+			await connections.locked("pool", () => runnerEvent(machineId, { type: "tick" })).catch(
+				error => console.error("chopin: could not tell a pool runner its Planner saved -", error),
+			);
 		}
 	}
-	/** The number each pool runner gave the last turn begun (or Planner placed) there. */
-	let plannerTurns = new Map<string, number>();
-	function nextPlannerTurn(machineId: string) {
-		let turn = (plannerTurns.get(machineId) ?? 0) + 1;
-		plannerTurns.set(machineId, turn);
-		return turn;
+	/**
+	 * What a link attaching from `machineId` for a document's Planner takes as the turn it ran last
+	 * (`AttachOutcome.lastTurn`): on the document's runner, the turn begun last there and whether its
+	 * client said it is saved, so what it says of that turn on this link, after a restart or a
+	 * reconnect, is heard. None where it runs no turn of the document's runner.
+	 */
+	async function runnerLastTurn(documentId: string, machineId: string) {
+		await readPoolRunners();
+		if (!isPoolMachine(machineId) || runnerDocument(runnerOf(machineId)) !== documentId) {
+			return undefined;
+		}
+		let last = plannerTurns.get(machineId);
+		if (last?.turn === undefined) return undefined;
+		return { turn: last.turn, ...(last.saved === undefined ? {} : { flushed: last.saved }) };
+	}
+	/**
+	 * What each pool runner recorded last of its Planner's turns, as it asked storage to keep it: the
+	 * number of the turn begun (or Planner placed) there last, that turn's id (none for one placed),
+	 * and whether its client said it is saved (none: not known).
+	 */
+	let plannerTurns = new Map<string, { n: number; turn?: string; saved?: boolean }>();
+	/**
+	 * A runner's Planner begins turn `turn` (or is placed: none), saved as `saved` so far: it is
+	 * numbered next, and stored in order with what else is written of it.
+	 */
+	function beginPlannerTurn(machineId: string, saved: boolean | undefined, turn?: string) {
+		let n = (plannerTurns.get(machineId)?.n ?? 0) + 1;
+		plannerTurns.set(machineId, {
+			n,
+			...(turn === undefined ? {} : { turn }),
+			...(saved === undefined ? {} : { saved }),
+		});
+		return plannerWrite(
+			machineId,
+			() => auth.storage.machines.plannerTurn(machineId, n, saved, turn),
+		);
 	}
 	/** Each pool runner's Planner state writes, one after another, in the order they were asked. */
 	let plannerWrites = new Map<string, Promise<unknown>>();
@@ -6626,6 +6665,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerTurnHeld,
 		runnerTurnStart,
 		runnerFlushed,
+		runnerLastTurn,
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),

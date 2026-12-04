@@ -107,6 +107,13 @@ export type AttachOutcome =
 		 * holds, shows that its client is returning to it and its connection is gone.
 		 */
 		takeover?: (names: ClientMessageOf<"resume">["sessions"] | undefined) => Promise<AttachOutcome>;
+		/**
+		 * The Planner turn begun last for the document where it runs now, as the server recorded it
+		 * (its pool runner's), and whether its client said it is saved: this link takes it as the turn
+		 * it ran last, so what the client says of that turn here, after a restart or a reconnect, is
+		 * heard.
+		 */
+		lastTurn?: { turn: string; flushed?: boolean };
 	}
 	| { ok: false; code: RefusalCode; message: string };
 
@@ -204,12 +211,12 @@ export type LinkOptions = {
 	revalidate?(): Promise<boolean>;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
-	 * pool runner closes); nothing when it may. Asked before every turn starts, and answered once
-	 * what it is decided from is known.
+	 * pool runner closes); nothing when it may. Asked before every turn starts, with the id the turn
+	 * will have, and answered once what it is decided from is known.
 	 */
-	turnHeld?(): Promise<string | undefined>;
-	/** Its client said whether the Planner turn it ended last is saved (`flushed`). */
-	flushed?(flushed: boolean): void;
+	turnHeld?(turn: string): Promise<string | undefined>;
+	/** Its client said whether the Planner turn `turn`, the one it ran last, is saved (`flushed`). */
+	flushed?(turn: string, flushed: boolean): void;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -413,8 +420,8 @@ type Port = {
 	kept(session: string): boolean;
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
-	/** Why no new turn starts on the link now (`LinkOptions.turnHeld`); nothing when one may. */
-	turnHeld(): Promise<string | undefined>;
+	/** Why turn `turn` doesn't start on the link now (`LinkOptions.turnHeld`); nothing when it may. */
+	turnHeld(turn: string): Promise<string | undefined>;
 	timeoutMs: number;
 	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
 	startTimeoutMs: number;
@@ -1655,7 +1662,8 @@ class RemoteSession {
 		await this.#port.revalidate();
 		this.#ready();
 		// Every turn passes here, whoever started it: one held now never starts on this link.
-		let held = await this.#port.turnHeld();
+		let id = crypto.randomUUID();
+		let held = await this.#port.turnHeld(id);
 		if (held) throw new Error(held);
 		this.#ready();
 		// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
@@ -1677,7 +1685,7 @@ class RemoteSession {
 			? options.thinkingLevel
 			: undefined;
 		let turn: Turn = {
-			id: crypto.randomUUID(),
+			id,
 			emit: options.emit,
 			hostNames: new Set(hostNames),
 			own: new Set(),
@@ -1880,8 +1888,10 @@ export class AgentLink {
 	 * The Planner turn sent last on this link, unsaved from then until, with `portable-idle`, the
 	 * client says it is saved (`flushed`): one aborted, destroyed or cut off before it ended stays
 	 * unsaved. A background job's isolated session never counts: it moves nothing of the Planner's.
+	 * Until it sends one, the turn the server recorded as begun last (`AttachOutcome.lastTurn`, its
+	 * session not known), or one it took back as it resumed.
 	 */
-	#lastTurn: { session: string; turn: string; flushed?: boolean } | undefined;
+	#lastTurn: { session?: string; turn: string; flushed?: boolean } | undefined;
 	/**
 	 * Background jobs' sessions started on this link, the latest 64: what the client says of saving
 	 * one's turn may only make the Planner's latest turn count as unsaved, never as saved.
@@ -1990,7 +2000,7 @@ export class AgentLink {
 				return found !== undefined && this.#keeps(found);
 			},
 			revalidate: () => this.#recheck(),
-			turnHeld: async () => await options.turnHeld?.(),
+			turnHeld: async turn => await options.turnHeld?.(turn),
 			timeoutMs: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
 			startTimeoutMs: options.features?.includes(AGENT_FEATURES.portableIdle)
 				? options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS
@@ -2778,6 +2788,8 @@ export class AgentLink {
 				if (!opened[at] || !this.#sessions.has(session.id) || turn.state !== "waiting") return;
 				session.adopt(turn);
 				turns.push({ session: session.id, turn: turn.held.id, after: turn.held.after });
+				// The Planner turn it takes back is the one it ran last, unsaved until its client says.
+				if (!session.planner.isolated) this.#lastTurn = { session: session.id, turn: turn.held.id };
 			});
 		}
 		this.#send({
@@ -3144,6 +3156,7 @@ export class AgentLink {
 		if (!outcome.ok) return this.#refuse(outcome.code, outcome.message);
 		this.#channelId = outcome.document.id;
 		this.#state = "attached";
+		if (outcome.lastTurn) this.#lastTurn = { ...outcome.lastTurn };
 		let features = this.#options.features;
 		// A client that runs each turn on its own person's launch is told which person is its own.
 		let ai = this.#options.ai;
@@ -3287,18 +3300,21 @@ export class AgentLink {
 			case "flushed": {
 				// From a client that didn't offer the feature it says nothing, and the link goes on.
 				if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return;
-				// Only of the Planner turn sent last, the later word replacing the earlier; one of an
-				// older turn says nothing of it.
+				// Only of the Planner turn it ran last (sent, taken back, or recorded so where it runs),
+				// the later word replacing the earlier; one of an older turn says nothing of it.
 				let last = this.#lastTurn;
-				if (last?.session === message.session && last.turn === message.turn) {
-					this.#lastTurn = { ...last, flushed: message.flushed };
+				if (
+					last?.turn === message.turn
+					&& (last.session === undefined || last.session === message.session)
+				) {
+					this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
 				} else if (
 					// A background job's says what it left in the worktree: unsaved, so is the Planner's.
 					last?.flushed && !message.flushed && this.#jobSessions.has(message.session)
 				) {
 					this.#lastTurn = { ...last, flushed: false };
 				} else return;
-				this.#options.flushed?.(this.#lastTurn.flushed === true);
+				this.#options.flushed?.(this.#lastTurn.turn, this.#lastTurn.flushed === true);
 				if (!message.flushed) {
 					console.info(
 						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `

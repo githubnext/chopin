@@ -44,6 +44,7 @@ type MachineRow = {
 	spentAt: Date | string | null;
 	plannerSaved: boolean | null;
 	plannerTurn: number | null;
+	plannerTurnId: string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
@@ -55,7 +56,8 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
 	resource_id AS "resourceId", runner_key AS "runnerKey", leased_document AS "leasedDocument",
 	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
-	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn"`;
+	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn",
+	planner_turn_id AS "plannerTurnId"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -113,6 +115,7 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
 		...(row.plannerSaved === null ? {} : { plannerSaved: row.plannerSaved }),
 		...(row.plannerTurn === null ? {} : { plannerTurn: row.plannerTurn }),
+		...(row.plannerTurnId === null ? {} : { plannerTurnId: row.plannerTurnId }),
 	};
 }
 
@@ -357,10 +360,13 @@ export class PostgresMachineStore implements MachineStore {
 			return updated.length > 0;
 		});
 	}
-	plannerTurn(id: string, turn: number, saved: boolean | undefined) {
+	plannerTurn(id: string, turn: number, saved: boolean | undefined, turnId?: string) {
 		return this.run("record a pool machine's Planner turn", async () => {
 			await this.sql`
-				UPDATE machines SET planner_turn = ${turn}, planner_saved = ${saved ?? null}
+				UPDATE machines
+				SET planner_turn = ${turn}, planner_saved = ${saved ?? null}, planner_turn_id = ${
+				turnId ?? null
+			}
 				WHERE id = ${id} AND kind = 'pool'
 			`;
 		});

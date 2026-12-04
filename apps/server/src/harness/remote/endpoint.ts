@@ -115,12 +115,23 @@ export type AgentHooks = {
 	/** A document being deleted cannot be attached. */
 	unavailable?: (channelId: string) => boolean;
 	/**
-	 * Why a document's attached Planner takes no new turn now (its pool runner closes); nothing when
-	 * it may (`LinkOptions.turnHeld`).
+	 * Why a document's attached Planner doesn't start turn `turn` now (its pool runner closes);
+	 * nothing when it may (`LinkOptions.turnHeld`).
 	 */
-	turnHeld?: (channelId: string) => Promise<string | undefined>;
-	/** A document's attached Planner's client said whether its last turn is saved (`LinkOptions.flushed`). */
-	flushed?: (channelId: string, flushed: boolean) => void;
+	turnHeld?: (channelId: string, turn: string) => Promise<string | undefined>;
+	/**
+	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
+	 * (`LinkOptions.flushed`).
+	 */
+	flushed?: (channelId: string, turn: string, flushed: boolean) => void;
+	/**
+	 * The Planner turn the server recorded as begun last for a document on `machineId`, which a link
+	 * attaching from that machine takes as the one it ran last (`AttachOutcome.lastTurn`).
+	 */
+	lastTurn?: (
+		channelId: string,
+		machineId: string,
+	) => Promise<{ turn: string; flushed?: boolean } | undefined>;
 	/** Observes attached links. */
 	register?: LinkOptions["register"];
 	/**
@@ -345,11 +356,14 @@ export function agentLink(
 		}, link);
 		if (!granted.ok) return granted;
 		let document = { id: channel.id, title: channel.title, repository: fullName, url };
+		let last = machine ? await hooks.lastTurn?.(channel.id, machine.machine.id) : undefined;
+		let lastTurn = last ? { lastTurn: last } : {};
 		if (granted.takeover) {
 			let { takeover } = granted;
 			return {
 				ok: true,
 				document,
+				...lastTurn,
 				takeover: async names => {
 					let taken = await takeover(names);
 					if (!taken.ok) return taken;
@@ -368,6 +382,7 @@ export function agentLink(
 		return {
 			ok: true,
 			document,
+			...lastTurn,
 			detach: granted.detach,
 			claim: granted.claim,
 			lapse: granted.lapse,
@@ -403,9 +418,10 @@ export function agentLink(
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
-		turnHeld: async () => channelId === undefined ? undefined : await hooks.turnHeld?.(channelId),
-		flushed: flushed => {
-			if (channelId !== undefined) hooks.flushed?.(channelId, flushed);
+		turnHeld: async turn =>
+			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, turn),
+		flushed: (turn, flushed) => {
+			if (channelId !== undefined) hooks.flushed?.(channelId, turn, flushed);
 		},
 		...(ai
 			? {

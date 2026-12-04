@@ -367,8 +367,9 @@ async function resume(
 		turn: d.turn,
 	}],
 	token = MEMBER_TOKEN,
+	offer = OFFER,
 ) {
-	let raw = await rawLink(next.server.url, token, OFFER);
+	let raw = await rawLink(next.server.url, token, offer);
 	raw.send({ type: "attach", version: 1, document: d.linked.channel.id });
 	await raw.next("attached");
 	raw.send({
@@ -436,6 +437,34 @@ describe("a remote turn a deploy hands over", () => {
 		expect(tools(next.context)).toEqual([["edit_plan", "done"], ["read_plan", "done"]]);
 		expect(next.context.chat.busy).toBe(false);
 		expect(handedTurn(d.linked.channel.id)).toBeUndefined();
+	});
+
+	it("is the Planner turn its client ran last on the link that took it back: what it says there of saving it is heard", async () => {
+		let offer = `${OFFER}, portable-idle`;
+		let d = await deploy(offer);
+		await cut(d);
+		await d.raw.closed;
+		let next = await takeOver(d);
+		await next.browserReturns();
+		let back = await resume(d, next, undefined, MEMBER_TOKEN, offer);
+		await back.next("resumed");
+		await result(back, "call-edit");
+		await result(back, "call-read");
+		let client = frames(back, d.session, d.turn, 5);
+		client.finish();
+		client.end();
+		await next.adopted;
+		await next.context.chat.running;
+		expect(next.attachments.portable(d.linked.channel.id)).toBe(false);
+		back.send({
+			type: "flushed",
+			session: d.session,
+			turn: d.turn,
+			flushed: true,
+			snapshot: "snap-1",
+			omitted: [],
+		});
+		await until(() => next.attachments.portable(d.linked.channel.id));
 	});
 
 	it("drops what the client sends after the hand-over unanswered, never saying the turn ended", async () => {
