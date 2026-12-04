@@ -31,9 +31,11 @@ import { motionContract } from "../motion-contract";
 import { currentShortcutPlatform, shortcutLabel } from "../shortcuts";
 import { draftPlaceholder } from "./ask-chopin";
 import { ModelPill, ModelPillPending, ModelPillUnavailable } from "./assistant-ui/model-pill";
+import { OsChip } from "./os-chip";
 import type { Format } from "./format";
 import type { FileView } from "./attachments/files";
 import type { ComposerModel } from "./use-model-choice";
+import type { RunnerOs } from "./os-chip";
 import type { DraftInputHandle, DraftInputProps } from "./draft-input";
 import type { RichDraftHandle } from "./rich/rich-draft-input";
 import "./composer.css";
@@ -139,6 +141,11 @@ export type ChatComposerProps = {
 	 * while its machine has yet to say which models it runs, the pill waiting for them.
 	 */
 	model?: ComposerModel;
+	/**
+	 * Present where the server runs a pool: the OS the document's runner runs, beside the model
+	 * pill, and the choice of the other.
+	 */
+	os?: { os: RunnerOs; disabled: boolean; onChoose: (os: RunnerOs) => void };
 	/** Present when `#` references are on: the instructions and the Mention docs button. */
 	references?: { disabled: boolean; onMentionDocs: () => void };
 	/** The formatting toolbar above the draft, which `shown` says is on, and the Aa button that turns it off. */
@@ -192,6 +199,7 @@ export function ChatComposer(
 		alone = false,
 		chopin,
 		model,
+		os,
 		notice,
 		banner,
 		unavailable,
@@ -633,6 +641,7 @@ export function ChatComposer(
 											title={dictation.tooltip}
 										/>
 									)}
+									{os && <OsChip disabled={os.disabled} onChoose={os.onChoose} os={os.os} />}
 									{model && ("pending" in model
 										? <ModelPillPending model={model} />
 										: "unavailable" in model

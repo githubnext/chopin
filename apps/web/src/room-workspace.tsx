@@ -188,6 +188,7 @@ import type { Outage, Status, WireCallbacks } from "./wire";
 import type { ChatDestination } from "./conversation-plan/source";
 import type { SourceDestination } from "./conversation-plan/card-parts";
 import type { WorkspaceDocumentView } from "./workspace-model";
+import type { RunnerOs } from "./chat/os-chip";
 
 type ManagedHello = Session.Hello & { archivedAt?: string; canManage: boolean };
 type ManagedChannel = Session.Channel & { archivedAt?: string; canManage: boolean };
@@ -641,6 +642,8 @@ export function RoomWorkspace(
 		/** Where the word arrived in the order of `nextReading`. */
 		heard?: number;
 	}>({});
+	// Where the server runs a pool, the document's runner as the socket last said; scoped to it.
+	let [runner, setRunner] = useState<{ wire?: Wire; runner?: Session.Runner }>({});
 	let [chatSendAcks, setChatSendAcks] = useState<{ wire?: Wire; enabled: boolean }>({
 		enabled: false,
 	});
@@ -1230,6 +1233,17 @@ export function RoomWorkspace(
 			throw new Error(JOB_RETRY_FAILED);
 		}
 	};
+	/**
+	 * Set the document's OS, as the composer's OS chip asks: the room hears it back, so the chip shows
+	 * what the server holds, and a refusal leaves it as it was.
+	 */
+	let chooseOs = (os: RunnerOs) => {
+		void fetch(`/api/documents/${encodeURIComponent(room)}/needs`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ os }),
+		}).catch(() => {});
+	};
 	let showCard = (link: CardLink) => {
 		let thread = conversation.state?.threads.find(item => item.id === link.threadId);
 		let entry = thread?.questionnaireId
@@ -1438,6 +1452,10 @@ export function RoomWorkspace(
 					heard: nextReading(),
 				});
 			}),
+			socket.on<Session.Runner>(
+				"session:runner",
+				frame => setRunner({ wire: socket, runner: frame }),
+			),
 			socket.on<ManagedAccess>("session:access", frame => {
 				latestCanEdit.current = frame.canEdit;
 				latestCanManage.current = frame.canManage;
@@ -1500,7 +1518,11 @@ export function RoomWorkspace(
 		synced: planState.synced,
 		unsaved: planState.unsaved ?? false,
 		transcript: profile.chat ? transcriptFacts : NO_TRANSCRIPT,
-		planner: profile.chat ? plannerForBanner(plannerNote, hasMachineButton) : undefined,
+		// With a pool, a Planner that runs nowhere is one whose runner was released, idle: its next turn
+		// takes another, so there is nothing to tell, as for someone with the machine button.
+		planner: profile.chat
+			? plannerForBanner(plannerNote, hasMachineButton || runner.wire === wire && !!runner.runner)
+			: undefined,
 		// Only the machine's own word on this socket is a return; a status that is withheld, hidden
 		// by the machine button or from another socket is not.
 		plannerAttached: profile.chat && attachment?.state === "attached",
@@ -2203,6 +2225,9 @@ export function RoomWorkspace(
 								banner={chatShowsBanner ? banner : undefined}
 								machine={{ presence, fix: noteFix }}
 								plannerPlace={plannerPlace}
+								runner={runner.wire === wire && runner.runner
+									? { os: runner.runner.os, onChooseOs: chooseOs }
+									: undefined}
 								onTranscript={setTranscriptFacts}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}
 								onOpenChild={presentation.onChildOpen}

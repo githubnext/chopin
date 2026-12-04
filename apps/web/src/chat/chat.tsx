@@ -179,6 +179,7 @@ import type { Wire as Socket } from "../wire";
 import type { ComposerModel } from "./use-model-choice";
 import type { PlannerPlace } from "./model-picker-state";
 import type { Typists } from "./typists";
+import type { RunnerOs } from "./os-chip";
 
 export type ChatProps = {
 	/** The child document open beside this Chat, sent with a Planner message as its focus. */
@@ -263,6 +264,11 @@ export type ChatProps = {
 	 * is offline, `none` with no machine. The composer's model pill waits for its models, or says why it can't, meanwhile.
 	 */
 	plannerPlace?: PlannerPlace;
+	/**
+	 * Where the server runs a pool, the document's runner as the room last said (`session:runner`):
+	 * its OS, which the composer's OS chip shows and `onChooseOs` changes.
+	 */
+	runner?: { os: RunnerOs; onChooseOs: (os: RunnerOs) => void };
 	/** What the transcript tells the banner: a reply running, its size, and whether it is current. */
 	onTranscript?: (facts: TranscriptFacts) => void;
 };
@@ -348,6 +354,7 @@ export function Chat(
 		banner,
 		machine,
 		plannerPlace,
+		runner,
 		onTranscript,
 		build,
 		onShowBuild,
@@ -1794,6 +1801,9 @@ export function Chat(
 				agent={!!agent}
 				alone={alone}
 				model={pillModel}
+				os={runner && !readonly && !archived
+					? { os: runner.os, disabled: !connected, onChoose: runner.onChooseOs }
+					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode
 					? { id: bannerId, node: leadNode, invalid: slot.lead === "send" }

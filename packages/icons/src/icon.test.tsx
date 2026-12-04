@@ -54,6 +54,22 @@ test("provider marks are monochrome, sized as asked and decorative unless named"
 	);
 });
 
+test("the OS marks are monochrome, sized as asked and decorative unless named", () => {
+	for (let Mark of [icons.LinuxIcon, icons.WindowsIcon]) {
+		let html = renderToStaticMarkup(<Mark size={14} />);
+		expect(html, Mark.name).toContain('viewBox="0 0 24 24"');
+		expect(html, Mark.name).toContain('width="14"');
+		expect(html, Mark.name).toContain('fill="currentColor"');
+		expect(html, Mark.name).toContain('aria-hidden="true"');
+		let named = renderToStaticMarkup(<Mark aria-label="Linux" />);
+		expect(named, Mark.name).toContain('role="img"');
+		expect(named, Mark.name).not.toContain("aria-hidden");
+	}
+	expect(renderToStaticMarkup(<icons.LinuxIcon />)).not.toBe(
+		renderToStaticMarkup(<icons.WindowsIcon />),
+	);
+});
+
 test("the half-progress icon is a ring with a filled half, in the current colour", () => {
 	let html = renderToStaticMarkup(<icons.ProgressHalfIcon />);
 	expect(html).toContain('viewBox="0 0 18 18"');
