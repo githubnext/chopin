@@ -1,6 +1,6 @@
 /**
- * The machine button left of a document's Build plan starts the document's Planner on the machine
- * chosen under `HARNESS=remote`.
+ * The document's Planner under `HARNESS=remote`: the line every machine takes from starts it on a
+ * machine that asks for work and runs Planners, and the machine button left of Build plan says where.
  * `HARNESS=remote` needs its own server, so this file starts one against a database of its own.
  */
 import { MICROVMS } from "../apps/server/src/testing/microvms";
@@ -40,7 +40,7 @@ import {
 	strip,
 } from "./planner-status";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
-import { authenticate, content, expect, ready, roomPath, test } from "./room";
+import { authenticate, expect, ready, roomPath, test } from "./room";
 import { GITHUB_APP_ENV } from "./github-app";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { RELEASE } from "./release";
@@ -342,16 +342,6 @@ async function open(
 	return page;
 }
 
-/** Someone who can only read the document, opened once its text is on the page. */
-async function openReader(browser: Browser, room: string) {
-	let context = await browser.newContext(DESKTOP);
-	let page = await context.newPage();
-	await authenticate(page, `score-reader-${room.slice(0, 8)}`, ORIGIN);
-	await page.goto(`${ORIGIN}${roomPath(room)}`);
-	await expect(content(page)).toHaveAttribute("contenteditable", "false");
-	return page;
-}
-
 async function shoot(page: Page, name: string, target?: ReturnType<Page["locator"]>) {
 	if (!SHOTS) return;
 	await mkdir(SHOTS, { recursive: true });
@@ -359,63 +349,55 @@ async function shoot(page: Page, name: string, target?: ReturnType<Page["locator
 	await (target ?? page).screenshot({ path: `${SHOTS}/${name}.png` });
 }
 
-/** Open the machine button's menu, left of Build plan. */
+/** Open the machine button's menu, left of Build plan: where the document's Planner runs. */
 async function runOn(page: Page) {
 	await page.getByRole("button", { name: /^Runs on/ }).click();
 	let menu = page.getByRole("menu", { name: "Runs on", exact: true });
-	await expect(menu.getByRole("menuitemradio").first()).toBeVisible();
+	await expect(menu.getByRole("group", { name: "Where it runs", exact: true })).toBeVisible();
 	return menu;
 }
 
-test("the machine button starts the document's Planner on the machine chosen", async ({ browser }) => {
+/** The menu's sentence of where the document's Planner runs. */
+function whereItRuns(menu: ReturnType<Page["locator"]>) {
+	return menu.getByRole("group", { name: "Where it runs", exact: true });
+}
+
+/**
+ * The line places the document's Planner on `box` as it asks for work: the first of the person's
+ * machines that runs Planners to ask.
+ */
+async function placedOn(box: { poll: (planners: string[]) => Promise<unknown> }, room: string) {
+	expect(await box.poll([])).toEqual({
+		kind: "planners",
+		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
+	});
+}
+
+test("the line starts the document's Planner on the person's machine that runs Planners, and the machine button says so", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, DESKTOP);
 	let studio = await machine(page, "studio", true);
+	// desk runs no Planner, so it is never asked to start one.
 	await machine(page, "desk", false);
 	await page.reload();
 	await ready(page);
 
-	// One list chooses where the document's work and Planner run: a machine without a Planner
-	// command can still be chosen for builds, so it is offered too.
-	let menu = await runOn(page);
-	// Nobody chose: the row Automatic uses is checked.
-	await expect(menu.getByRole("menuitemradio", { checked: true })).toHaveCount(1);
-	await expect(menu.getByRole("menuitemradio", { name: /^desk/ })).not.toHaveAttribute(
-		"aria-disabled",
-		"true",
-	);
-	await expect(menu.getByRole("menuitemradio", { name: /^studio/ })).not.toHaveAttribute(
-		"aria-disabled",
-		"true",
-	);
-	await shoot(page, "planner-machine");
-
-	// Choosing studio asks its connector to start the Planner, which then attaches.
-	await menu.getByRole("menuitemradio", { name: /^studio/ }).click();
-	await expect(menu).toBeHidden();
-	expect(await studio.poll([])).toEqual({
-		kind: "planners",
-		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
-	});
+	// studio asks for work and is given the document's Planner, which then attaches.
+	await placedOn(studio, room);
 	let link = await studio.backend(room);
-	menu = await runOn(page);
-	await expect(menu.getByRole("menuitemradio", { name: /^studio/ }))
-		.toHaveAttribute("aria-checked", "true");
+	await expectHealthy(machineButton(page));
+	await expect(machineButton(page)).toHaveAccessibleName("Runs on studio");
+	let menu = await runOn(page);
+	await expect(whereItRuns(menu)).toHaveText("Replies come from your studio.");
+	// Nobody picks a machine.
+	await expect(menu.getByRole("menuitemradio")).toHaveCount(0);
+	await shoot(page, "planner-machine");
 	await page.keyboard.press("Escape");
-
-	// studio goes offline: its row stays chosen but can't be chosen again.
-	await studio.disconnect();
-	await page.reload();
-	await ready(page);
-	menu = await runOn(page);
-	let offline = menu.getByRole("menuitemradio", { name: /^studio/ });
-	await expect(offline).toHaveAttribute("aria-disabled", "true");
-	await expect(offline).toContainText("Offline");
-	await link.detach().catch(() => {});
+	await link.detach();
 });
 
-test("on a phone, the machine button's sheet starts the Planner on the machine chosen", async ({ browser }) => {
+test("on a phone, the machine button's sheet says where the Planner runs", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, PHONE);
@@ -423,62 +405,48 @@ test("on a phone, the machine button's sheet starts the Planner on the machine c
 	await machine(page, "desk", false);
 	await page.reload();
 	await ready(page);
+	await placedOn(studio, room);
+	let link = await studio.backend(room);
 	await page.getByRole("navigation", { name: "Workspace view" })
 		.getByRole("button", { name: "Chat", exact: true }).tap();
 	await page.locator(".phone-top-bar").getByRole("button", { name: /^Runs on/ }).tap();
 	let sheet = page.getByRole("dialog", { name: "Runs on", exact: true });
-	await expect(sheet.getByRole("menuitemradio", { name: /^desk/ })).not.toHaveAttribute(
-		"aria-disabled",
-		"true",
-	);
+	await expect(whereItRuns(sheet)).toHaveText("Replies come from your studio.");
+	await expect(sheet.getByRole("menuitemradio")).toHaveCount(0);
 	await shoot(page, "planner-phone-sheet");
-	await sheet.getByRole("menuitemradio", { name: /^studio/ }).tap();
-	await expect(sheet).toBeHidden();
-	expect((await studio.poll([])).planners).toHaveLength(1);
-	let link = await studio.backend(room);
 	await link.detach();
 });
 
-test("a machine that cannot reply leaves its button with no dot and says no machine is connected, never the machine's green", async ({ browser }) => {
+test("with no machine that runs Planners, the document's Planner waits in the line, said on its button and never drawn in Chat", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, DESKTOP);
-	// desk is connected for the repository but has no Planner command, so nothing can reply.
+	// desk is connected for the repository but has no Planner command, so it never takes one.
 	await machine(page, "desk", false);
 	await page.reload();
 	await ready(page);
-	let menu = await runOn(page);
-	await menu.getByRole("menuitemradio", { name: /^desk/ }).click();
-	await expect(menu).toBeHidden();
 
-	// The button tells it, in its name, and nothing is drawn in Chat. The button already says no
-	// machine is there, so the live region does not say it again.
+	// The button tells it, in its name, and nothing is drawn in Chat.
 	let status = machineButton(page);
-	await expect(status).toHaveAccessibleName(`Runs on desk. ${NONE}`);
-	await expect(status).toHaveAttribute("data-planner", "none");
+	await expect(status).toHaveAccessibleName(
+		"Runs on: no machine yet. Waiting for a machine, 1st in line",
+	);
 	await expect(strip(page)).toHaveCount(0);
-	// The same bare icon as a button with no machine: no dot, so no green beside the words.
-	await expect(status.locator(".machine-glyph-dot")).toHaveCount(0);
-	await expect(status.locator("[data-state]")).toHaveCount(0);
-	await expect(announced(page)).toHaveText("");
-	await shoot(page, "planner-none-button-desktop");
-
-	// Its menu says it in one sentence, with no steps (Add machine is already there), while each
-	// machine's own row still tells that machine's state.
-	menu = await runOn(page);
-	await expect(menu.getByRole("group", { name: "Connection", exact: true })).toHaveText(NONE);
-	await expect(menu.getByRole("menuitemradio", { name: /^desk/ })).toContainText("Connected");
+	await shoot(page, "planner-waiting-button-desktop");
+	let menu = await runOn(page);
+	await expect(whereItRuns(menu)).toHaveText("Replies wait for a machine.");
 	await page.keyboard.press("Escape");
 
-	// On a phone the button in the top bar is the same bare icon, and Chat draws nothing.
+	// On a phone the button in the top bar says the same, and Chat draws nothing.
 	let handset = await open(browser, "mona", room, PHONE);
 	await handset.getByRole("navigation", { name: "Workspace view" })
 		.getByRole("button", { name: "Chat", exact: true }).tap();
 	let phoneButton = handset.locator(".phone-top-bar").getByRole("button", { name: /^Runs on/ });
-	await expect(phoneButton).toHaveAccessibleName(`Runs on desk. ${NONE}`);
+	await expect(phoneButton).toHaveAccessibleName(
+		"Runs on: no machine yet. Waiting for a machine, 1st in line",
+	);
 	await expect(strip(handset)).toHaveCount(0);
-	await expect(phoneButton.locator(".machine-glyph-dot")).toHaveCount(0);
-	await shoot(handset, "planner-none-button-phone");
+	await shoot(handset, "planner-waiting-button-phone");
 });
 
 /** `handle` created the document, as if they had made it in Chopin. */
@@ -494,40 +462,23 @@ async function createdBy(room: string, handle: string) {
 	}
 }
 
-/** Star one of the signed-in person's machines, by name, as their favorite. */
-async function favor(page: Page, room: string, label: string) {
-	let choice = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`)).json() as {
-		machines: Array<{ id: string; label: string }>;
-	};
-	let id = choice.machines.find(machine => machine.label === label)!.id;
-	let response = await page.request.post(`${ORIGIN}/api/connector/machines/${id}/favorite`, {
-		data: { favorite: true },
-		headers: { origin: ORIGIN },
-	});
-	expect(response.status()).toBe(200);
-}
-
-test("a document on Default machine runs its Planner on its creator's favorite machine, and moves it when that one disconnects", async ({ browser }) => {
+test("a document's Planner runs on the machine of its creator's that asks first, and moves when that one disconnects", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, DESKTOP);
 	await createdBy(room, "mona");
 	let studio = await machine(page, "studio", true);
-	await favor(page, room, "studio");
 	let desk = await machine(page, "desk", true);
 	await page.reload();
 	await ready(page);
 
-	// Nobody chose a machine: the favorite is asked to start the Planner, and its button says so,
-	// in its name and its connecting dots; Chat draws nothing of it.
+	// studio asks first and is asked to start the Planner, and its button says so, in its name and
+	// its connecting dots; Chat draws nothing of it.
+	await placedOn(studio, room);
 	let status = machineButton(page);
 	await expectTold(page, "Connecting to studio");
 	await expect(status).toHaveAttribute("data-planner", "starting");
 	await shoot(page, "planner-starting-desktop");
-	expect(await studio.poll([])).toEqual({
-		kind: "planners",
-		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
-	});
 	let first = await studio.backend(room);
 	// Attached, it is nothing to tell: the button is the machine's alone, with its own dot.
 	await expectHealthy(status);
@@ -537,26 +488,22 @@ test("a document on Default machine runs its Planner on its creator's favorite m
 	await expect(page.getByRole("button", { name: /^Runs on/ })).toHaveAccessibleName(
 		"Runs on studio",
 	);
-	await expect((await runOn(page)).getByRole("menuitemradio", { checked: true }))
-		.toContainText("studio");
+	await expect(whereItRuns(await runOn(page))).toHaveText("Replies come from your studio.");
 	await page.keyboard.press("Escape");
-	await shoot(page, "default-planner-attached", page.locator(".chat-composer"));
+	await shoot(page, "planner-attached", page.locator(".chat-composer"));
 
-	// The favorite disconnects: the Planner moves to the other machine without anyone choosing it.
+	// studio disconnects: the Planner moves to the other machine as it asks, without anyone
+	// choosing it.
 	await studio.disconnect();
+	await placedOn(desk, room);
 	await expectTold(page, "Connecting to desk");
 	await expect(status).toHaveAccessibleName("Runs on desk. Connecting to desk");
-	expect(await desk.poll([])).toEqual({
-		kind: "planners",
-		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
-	});
 	let second = await desk.backend(room);
 	await expectHealthy(status);
 	await expect(page.getByRole("button", { name: /^Runs on/ })).toHaveAccessibleName(
 		"Runs on desk",
 	);
-	await expect((await runOn(page)).getByRole("menuitemradio", { checked: true }))
-		.toContainText("desk");
+	await expect(whereItRuns(await runOn(page))).toHaveText("Replies come from your desk.");
 	await page.keyboard.press("Escape");
 	await first.detach().catch(() => {});
 	await second.detach();
@@ -615,7 +562,7 @@ test("connecting to a machine is the calm dots on the machine button, still unde
 	await expect(button).toHaveAccessibleName("Runs on studio. Connecting to studio");
 });
 
-test("@chopin in a document on Default machine waits for the Planner its machine is starting", async ({ browser }) => {
+test("@chopin waits for the Planner its machine is starting", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, DESKTOP);
@@ -623,13 +570,13 @@ test("@chopin in a document on Default machine waits for the Planner its machine
 	let studio = await machine(page, "studio", true);
 	await page.reload();
 	await ready(page);
+	await placedOn(studio, room);
 	await expectTold(page, "Connecting to studio");
 
 	// Sent before the Planner attaches, the message waits for it rather than being refused.
 	let input = chatInput(page);
 	await fillChat(input, "@chopin outline the plan");
 	await input.press("Enter");
-	expect((await studio.poll([])).planners).toHaveLength(1);
 	let link = await studio.backend(room);
 	await expectHealthy(machineButton(page));
 	await expect(page.getByText("outline the plan").first()).toBeVisible();
@@ -693,36 +640,30 @@ for (let [shape, options] of SHAPES) {
 	test(`the Planner's status names the document's own machine or says nothing, and never another person's machine, on a ${shape}`, async ({ browser }) => {
 		test.setTimeout(150_000);
 		let room = await remoteServer();
-		let owner = await open(browser, "casey", room, DESKTOP);
-		await machine(owner, "Build box", true, { service: true });
-		await share(owner, "Build box");
 		let page = await open(browser, "mona", room, options, { listen: true });
 		await createdBy(room, "mona");
 		let studio = await machine(page, "studio", true);
-		await favor(page, room, "studio");
+		// casey's machine takes anyone's work from the line, but never asks for it here.
+		let owner = await open(browser, "casey", room, DESKTOP);
+		await machine(owner, "Build box", true, { service: true });
 		await page.reload();
 		await ready(page);
 		await chatTab(page, shape === "phone");
 		let button = machineButton(page);
+		await placedOn(studio, room);
 		await expectTold(page, "Connecting to studio");
 		await expect(button).toHaveAccessibleName("Runs on studio. Connecting to studio");
-		expect((await studio.poll([])).planners).toHaveLength(1);
 
-		// As a reconnect reads the machines before its own is back: the list names a teammate's shared
-		// machine for the Planner, and the document runs on none yet.
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let theirs = list.machines.find(value => value.label === "Build box")!.id;
+		// As a reconnect reads the machines before its own is back: the list says casey's Planner is
+		// starting, on a machine of someone else's it doesn't name.
 		let reread = await reading(page, room, state => ({
 			...state,
-			choice: null,
-			automatic: null,
-			planner: { state: "starting", login: "casey", machine: theirs },
+			planner: { state: "starting", login: "casey", machine: null },
 		}));
 		await reread.refresh();
 		// Nothing names Build box, and nothing names mona's own login for her own machine: the status
-		// waits until the document's own machine is known.
-		await expect(button).toHaveAccessibleName("Runs on: no machine connected");
+		// waits until the list describes her own Planner again.
+		await expect(button).toHaveAccessibleName("Runs on: no machine");
 		await expect(announced(page)).toHaveText("");
 		await expect(strip(page)).toHaveCount(0);
 		expect(await heard(page)).not.toContainEqual(expect.stringContaining("Build box"));
@@ -1003,7 +944,6 @@ for (let [shape, options] of SHAPES) {
 		let room = await remoteServer();
 		let owner = await open(browser, "casey", room, DESKTOP);
 		await machine(owner, "Build box", true, { service: true });
-		await share(owner, "Build box");
 		let context = await browser.newContext(options);
 		let page = await context.newPage();
 		await authenticate(page, "mona", ORIGIN);
@@ -1013,22 +953,18 @@ for (let [shape, options] of SHAPES) {
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await createdBy(room, "mona");
-		await machine(page, "studio", true);
-		await favor(page, room, "studio");
+		let studio = await machine(page, "studio", true);
 		await page.reload();
 		await ready(page);
 		await chatTab(page, shape === "phone");
 		let button = machineButton(page);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let theirs = list.machines.find(value => value.label === "Build box")!.id;
+		await placedOn(studio, room);
 
 		// The machine list was read before another account's Planner took the document over: it still
 		// describes casey's Build box being started, which the document runs on.
 		let reread = await reading(page, room, state => ({
 			...state,
-			choice: theirs,
-			planner: { state: "starting", login: "casey", machine: theirs },
+			planner: { state: "starting", login: "casey", machine: null, label: "Build box" },
 		}));
 		await reread.refresh();
 		await expect(button).toHaveAccessibleName("Runs on Build box");
@@ -1063,76 +999,6 @@ for (let [shape, options] of SHAPES) {
 }
 
 for (let [shape, options] of SHAPES) {
-	test(`the Planner's status names only the machine the document runs on, and says nothing while the machine list still describes another of the person's own machines, on a ${shape}`, async ({ browser }) => {
-		test.setTimeout(150_000);
-		let room = await remoteServer();
-		let context = await browser.newContext(options);
-		let page = await context.newPage();
-		await authenticate(page, "mona", ORIGIN);
-		await listenForAnnouncements(page);
-		let carriage = await carried(page);
-		carriage.mute(true);
-		await page.goto(`${ORIGIN}${roomPath(room)}`);
-		await ready(page);
-		await createdBy(room, "mona");
-		await machine(page, "Box A", true);
-		await machine(page, "Box B", true);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let id = (label: string) => list.machines.find(value => value.label === label)!.id;
-		let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-			data: { machine: id("Box B") },
-			headers: { origin: ORIGIN },
-		});
-		expect(chosen.status()).toBe(200);
-		await page.reload();
-		await ready(page);
-		await chatTab(page, shape === "phone");
-		let button = machineButton(page);
-		await expect(button).toHaveAccessibleName("Runs on Box B");
-
-		// The document was set to run on Box B after the machine list was read, and that list still
-		// says its Planner is on Box A, the person's own as well.
-		let reread = await reading(page, room, state => ({
-			...state,
-			choice: id("Box B"),
-			planner: { state: "starting", login: null, machine: id("Box A") },
-		}));
-		await reread.refresh();
-
-		// Box A is not the document's machine: past the moment a machine being connected to waits,
-		// nothing is named, said, announced or drawn, whichever way the Planner of the person's own
-		// account is told to be.
-		let failure = { attempts: 3, reason: "exit 1", at: new Date().toISOString() };
-		for (
-			let planner of [
-				{ state: "starting", login: "mona" },
-				{ state: "disconnected", login: "mona" },
-				{ state: "starting", login: "mona", failure },
-			]
-		) {
-			carriage.say(planner);
-			await page.waitForTimeout(1_800);
-			await expect(button).toHaveAccessibleName("Runs on Box B");
-			await expect(announced(page)).toHaveText("");
-			await expect(strip(page)).toHaveCount(0);
-		}
-		expect(await heard(page)).toEqual([]);
-		await shoot(page, `planner-stale-own-machine-${shape}`);
-
-		// The list catches up, and the document's own machine is named.
-		reread.active.on = false;
-		await reread.refresh();
-		carriage.say({ state: "starting", login: "mona" });
-		await expectTold(page, "Connecting to Box B");
-		carriage.say({ state: "disconnected", login: "mona" });
-		await expectTold(page, "Box B is offline. Your work is kept.");
-		// The list read for the last word is still on its way: let it be answered before the server goes.
-		await page.unrouteAll({ behavior: "wait" });
-	});
-}
-
-for (let [shape, options] of SHAPES) {
 	test(`the Planner's status names no machine from a list read before the socket's word, says nothing until a list read after it has answered, and then names the document's own, on a ${shape}`, async ({ browser }) => {
 		test.setTimeout(150_000);
 		let room = await remoteServer();
@@ -1145,16 +1011,16 @@ for (let [shape, options] of SHAPES) {
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await createdBy(room, "mona");
-		await machine(page, "Box B", true);
-		await machine(page, "Box C", true);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let choose = async (label: string) => {
-			let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-				data: { machine: list.machines.find(value => value.label === label)!.id },
-				headers: { origin: ORIGIN },
-			});
-			expect(chosen.status()).toBe(200);
+		let boxes = {
+			"Box B": await machine(page, "Box B", true),
+			"Box C": await machine(page, "Box C", true),
+		};
+		let on: keyof typeof boxes | undefined;
+		/** The document's Planner moves to `label`: the machine it was on leaves, and `label` asks. */
+		let choose = async (label: keyof typeof boxes) => {
+			if (on) await boxes[on].disconnect();
+			await placedOn(boxes[label], room);
+			on = label;
 		};
 		await choose("Box B");
 		await page.reload();
@@ -1266,16 +1132,16 @@ for (let [shape, options] of SHAPES) {
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await createdBy(room, "mona");
-		await machine(page, "Box B", true);
-		await machine(page, "Box C", true);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let choose = async (label: string) => {
-			let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-				data: { machine: list.machines.find(value => value.label === label)!.id },
-				headers: { origin: ORIGIN },
-			});
-			expect(chosen.status()).toBe(200);
+		let boxes = {
+			"Box B": await machine(page, "Box B", true),
+			"Box C": await machine(page, "Box C", true),
+		};
+		let on: keyof typeof boxes | undefined;
+		/** The document's Planner moves to `label`: the machine it was on leaves, and `label` asks. */
+		let choose = async (label: keyof typeof boxes) => {
+			if (on) await boxes[on].disconnect();
+			await placedOn(boxes[label], room);
+			on = label;
 		};
 		await choose("Box B");
 		await page.reload();
@@ -1349,16 +1215,16 @@ for (let [shape, options] of SHAPES) {
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await createdBy(room, "mona");
-		await machine(page, "Box B", true);
-		await machine(page, "Box C", true);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let choose = async (label: string) => {
-			let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-				data: { machine: list.machines.find(value => value.label === label)!.id },
-				headers: { origin: ORIGIN },
-			});
-			expect(chosen.status()).toBe(200);
+		let boxes = {
+			"Box B": await machine(page, "Box B", true),
+			"Box C": await machine(page, "Box C", true),
+		};
+		let on: keyof typeof boxes | undefined;
+		/** The document's Planner moves to `label`: the machine it was on leaves, and `label` asks. */
+		let choose = async (label: keyof typeof boxes) => {
+			if (on) await boxes[on].disconnect();
+			await placedOn(boxes[label], room);
+			on = label;
 		};
 		await choose("Box B");
 		await page.reload();
@@ -1433,16 +1299,16 @@ for (let [shape, options] of SHAPES) {
 		await page.goto(`${ORIGIN}${roomPath(room)}`);
 		await ready(page);
 		await createdBy(room, "mona");
-		await machine(page, "Box B", true);
-		await machine(page, "Box C", true);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let choose = async (label: string) => {
-			let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-				data: { machine: list.machines.find(value => value.label === label)!.id },
-				headers: { origin: ORIGIN },
-			});
-			expect(chosen.status()).toBe(200);
+		let boxes = {
+			"Box B": await machine(page, "Box B", true),
+			"Box C": await machine(page, "Box C", true),
+		};
+		let on: keyof typeof boxes | undefined;
+		/** The document's Planner moves to `label`: the machine it was on leaves, and `label` asks. */
+		let choose = async (label: keyof typeof boxes) => {
+			if (on) await boxes[on].disconnect();
+			await placedOn(boxes[label], room);
+			on = label;
 		};
 		await choose("Box B");
 		await page.reload();
@@ -1513,6 +1379,7 @@ for (let [shape, options] of SHAPES) {
 		await ready(page);
 		await chatTab(page, shape === "phone");
 		let button = machineButton(page);
+		await placedOn(studio, room);
 		await expectTold(page, "Connecting to studio");
 		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
 			.json() as { machines: Array<{ id: string; label: string }> };
@@ -1522,7 +1389,6 @@ for (let [shape, options] of SHAPES) {
 		// the machine was last seen.
 		let reread = await reading(page, room, state => ({
 			...state,
-			choice: id,
 			machines: (state.machines as Array<Record<string, unknown>>).map(value =>
 				value.id === id
 					? { ...value, connected: false, lastSeenAt: now.getTime() - 3_600_000 }
@@ -1537,7 +1403,7 @@ for (let [shape, options] of SHAPES) {
 		// The one live word is said as the state is entered, and not again as its detail arrives.
 		await expect(announced(page)).toHaveText(/^studio is offline\./);
 		// Chat draws nothing of it. The button's menu explains it: when it was last seen, that the work
-		// is kept, how to start it again, and the machines to choose another from.
+		// is kept, and how to start it again.
 		if (shape === "phone") await button.tap();
 		else await button.click();
 		let surface = shape === "phone"
@@ -1550,9 +1416,7 @@ for (let [shape, options] of SHAPES) {
 		await expect(steps.locator(".fix-steps-step")).toHaveText([
 			"Check that studio is awake and online.",
 			/^Start chopin on it again:chopin connect/,
-			"Or choose another machine below.",
 		]);
-		await expect(surface.getByRole("menuitemradio", { name: /^studio/ })).toContainText("Offline");
 		await shoot(page, `machine-offline-last-seen-${shape}`);
 		// A phone's sheet takes focus once it has risen, as it does when the button opens it.
 		if (shape === "phone") await expect(surface).toBeFocused();
@@ -1685,14 +1549,15 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 	);
 	await createdBy(room, "mona");
 	let studio = await machine(page, "studio", true);
+	// studio asks for work and is given the document's Planner, which it starts.
+	await placedOn(studio, room);
 	await page.reload();
 	await ready(page);
-	// A teammate who has the document open has no machine of their own, so no button: they hear the
-	// state once, and read it on chopin's presence and in its row when they ask it.
+	// A teammate who has the document open has no machine of their own: their button names mona's
+	// machine by its label and its state by her login, and they read it on chopin's presence and in
+	// its row when they ask it.
 	let teammate = await open(browser, "hubot", room, DESKTOP);
 	let button = machineButton(page);
-	await expect(machineButton(teammate)).toHaveCount(0);
-	expect((await studio.poll([])).planners).toHaveLength(1);
 	// Starting: the button's connecting dots and its name tell it; Chat draws nothing.
 	await expectTold(page, /^Connecting to (studio|@mona's machine)$/);
 	await expect(button).toHaveAttribute("data-planner", "starting");
@@ -1718,7 +1583,7 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 	await shoot(page, "planner-failing-desktop");
 	await shoot(teammate, "planner-failing-teammate-desktop");
 
-	// The button's menu is where it is explained: the fix-it steps, then the machines.
+	// The button's menu is where it is explained: the fix-it steps, then where it runs.
 	await button.click();
 	let menu = page.getByRole("menu", { name: "Runs on", exact: true });
 	let steps = menu.getByRole("group", { name: "Can't connect to studio", exact: true });
@@ -1727,7 +1592,6 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 		/^On studio, see why it stops:chopin status/,
 		"Fix what it names, such as a program that isn't installed.",
 		"Wait a moment.It connects again by itself once it's fixed.",
-		"Or choose another machine below.",
 	]);
 	// What Chopin was told is folded away; how often it was tried is never said.
 	await expect(steps.getByText(SHOWN)).toBeHidden();
@@ -1736,7 +1600,7 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 		"href",
 		/docs\/chopin-cli\.md#cant-connect-to-a-machine$/,
 	);
-	await expect(menu.getByRole("menuitemradio", { name: /^studio/ })).toBeVisible();
+	await expect(whereItRuns(menu)).toHaveText("Replies come from your studio.");
 	await expectNoHorizontalOverflow(page);
 	await expectInsideViewport(menu);
 	await shoot(page, "planner-failing-menu-desktop");
@@ -1820,11 +1684,10 @@ test("on a phone, a Planner its machine keeps failing to start is the button's d
 	await ready(page);
 	await page.getByRole("navigation", { name: "Workspace view" })
 		.getByRole("button", { name: "Chat", exact: true }).tap();
-	// A teammate with no machine, so no button, on a phone as well.
+	// A teammate with no machine, on a phone as well.
 	let teammate = await open(browser, "hubot", room, PHONE);
 	await teammate.getByRole("navigation", { name: "Workspace view" })
 		.getByRole("button", { name: "Chat", exact: true }).tap();
-	await expect(machineButton(teammate)).toHaveCount(0);
 	expect((await studio.poll([])).planners).toHaveLength(1);
 	let button = machineButton(page);
 	await expectTold(page, "Connecting to studio");
@@ -1845,7 +1708,7 @@ test("on a phone, a Planner its machine keeps failing to start is the button's d
 	await expectQuietChat(teammate);
 	await shoot(teammate, "planner-failing-teammate-phone");
 
-	// Tapping the button opens its sheet onto the steps, then the machines; Copy and Show details
+	// Tapping the button opens its sheet onto the steps, then where it runs; Copy and Show details
 	// work without closing it.
 	await button.tap();
 	let sheet = page.getByRole("dialog", { name: "Runs on", exact: true });
@@ -1875,37 +1738,28 @@ test("on a phone, a Planner its machine keeps failing to start is the button's d
 	await shoot(teammate, "planner-refused-note-steps-phone");
 });
 
-test("a teammate's document with no machine of its own gets its Planner on a machine shared with teammates", async ({ browser }) => {
+test("a teammate with no machine gets their document's Planner on a machine of someone else's that takes others' work", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await remoteServer();
-	// mona's machine can run Planners; hubot created the document and has no machine.
+	// mona's machine runs Planners and others' work; hubot created the document and has no machine.
 	let owner = await open(browser, "mona", room, DESKTOP);
 	let studio = await machine(owner, "studio", true);
 	let page = await open(browser, "hubot", room, DESKTOP);
 	await createdBy(room, "hubot");
 	await page.reload();
 	await ready(page);
-	// hubot has no machine, so no button: the live region says so, once, and Chat draws nothing.
 	let status = strip(page);
-	await expect(announced(page)).toHaveText(NONE);
-	await expect(status).toHaveCount(0);
 
-	// mona shares studio from the Machines table; hubot's document asks it at once.
-	await owner.goto(`${ORIGIN}/machines`);
-	let sharing = owner.getByRole("switch", { name: "Share studio with teammates" });
-	await expect(sharing).toHaveAttribute("aria-checked", "false");
-	await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", "true");
-	// Once the machine is listed for hubot he has its button, which then carries the state; the one
-	// live region says it either way, once.
-	await expect(announced(page)).toHaveText(/^Connecting to /);
-	expect(await studio.poll([])).toEqual({
-		kind: "planners",
-		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
-	});
+	// studio asks for work, and hubot's document's Planner goes to it; Chat draws nothing.
+	await placedOn(studio, room);
+	await expectTold(page, "Connecting to @mona's machine");
 	// A backend that runs each turn on its own person's AI accounts, as one serving teammates must.
 	let link = await studio.backend(room, { ai() {}, turn() {} });
 	await expect(status).toHaveCount(0);
+	await expect(machineButton(page)).toHaveAccessibleName("Runs on studio");
+	let menu = await runOn(page);
+	await expect(whereItRuns(menu)).toHaveText("Replies come from @mona's studio.");
+	await page.keyboard.press("Escape");
 	await shoot(page, "teammate-planner-attached", page.locator(".chat-composer"));
 
 	// hubot's @chopin reaches the Planner on mona's machine.
@@ -1916,63 +1770,12 @@ test("a teammate's document with no machine of its own gets its Planner on a mac
 	await expect(page.getByText(/Connect a machine to get a reply|No machine is connected/))
 		.toHaveCount(0);
 
-	// Sharing off: the Planner stops, and hubot's document has none again.
-	await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", "false");
+	// studio leaves: the Planner stops there, and hubot's document waits for a machine again.
+	await studio.disconnect();
 	await expect(announced(page)).toHaveText(
-		/^(No machine is connected|@mona's machine stepped away)/,
+		/^(No machine is connected|Waiting for a machine|@mona's machine (stepped away|is offline))/,
 	);
 	await expect(status).toHaveCount(0);
-	await link.detach().catch(() => {});
-});
-
-test("a teammate's Planner finishes its reply after its machine stops being shared, then stops", async ({ browser }) => {
-	test.setTimeout(120_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "mona", room, DESKTOP);
-	let studio = await machine(owner, "studio", true);
-	// A teammate whose own Copilot lists models: on studio, their turns run on those.
-	let page = await open(browser, "copilot-lister-hubot", room, DESKTOP);
-	await createdBy(room, "copilot-lister-hubot");
-	await owner.goto(`${ORIGIN}/machines`);
-	let sharing = owner.getByRole("switch", { name: "Share studio with teammates" });
-	await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", "true");
-	await page.reload();
-	await ready(page);
-	let status = strip(page);
-	expect((await studio.poll([])).planners).toHaveLength(1);
-	let replying = Promise.withResolvers<void>();
-	let started = Promise.withResolvers<void>();
-	// A backend that runs each turn on its own person's AI accounts, as one serving teammates must.
-	let link = await studio.backend(room, {
-		ai() {},
-		async turn() {
-			started.resolve();
-			await replying.promise;
-		},
-	});
-	await expect(status).toHaveCount(0);
-
-	// hubot's reply is under way when mona stops sharing studio: it keeps its Planner meanwhile.
-	let input = chatInput(page);
-	await fillChat(input, "@chopin outline the plan");
-	await input.press("Enter");
-	await started.promise;
-	await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", "false");
-	await expect(owner.getByText("Finishing 1 teammate document", { exact: true })).toBeVisible({
-		timeout: 15_000,
-	});
-	await expect(sharing).toHaveAccessibleDescription("Finishing 1 teammate document");
-	await expect(status).toHaveCount(0);
-	await shoot(owner, "machines-finishing");
-
-	// The reply ends: the next sweep stops the Planner, and studio no longer says it is finishing.
-	replying.resolve();
-	await expect(announced(page)).toHaveText(NONE, { timeout: 30_000 });
-	await expect(status).toHaveCount(0);
-	await expect(owner.getByText(/^Finishing/)).toHaveCount(0, { timeout: 15_000 });
 	await link.detach().catch(() => {});
 });
 
@@ -1996,282 +1799,23 @@ const GRAPH = {
 	}],
 };
 
-/** Where an element starts, from the left of the page. */
-async function left(target: ReturnType<Page["locator"]>) {
-	return (await target.boundingBox())!.x;
-}
-
-/** The Machines page's one table, the person's own machines and the ones teammates share. */
-function machinesTable(page: Page) {
-	return page.getByRole("table", { name: "Your machines" });
-}
-
-/** The sidebar's Machines entry, with its count. */
-function machinesEntry(page: Page) {
-	return page.getByRole("complementary", { name: "Projects" })
-		.getByRole("button", { name: /^Machines/ });
-}
-
-/** The document's machine button, left of Build plan. */
-function runsOnButton(page: Page) {
-	return page.getByRole("button", { name: /^Runs on/ });
-}
-
-/** The owner shares one of their machines with teammates from the Machines table, and waits for it. */
-async function share(owner: Page, label: string, shared = true) {
-	await owner.goto(`${ORIGIN}/machines`);
-	let sharing = owner.getByRole("switch", { name: `Share ${label} with teammates` });
-	if (await sharing.getAttribute("aria-checked") !== String(shared)) await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", String(shared));
-}
-
-test("teammates' shared machines are in the one Machines table, read-only, and go when unshared", async ({ browser }) => {
-	test.setTimeout(150_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	let box = await machine(owner, "Build box", true, { service: true });
-	await machine(owner, "Desk", true);
-	let teammate = await open(browser, "drew", room, DESKTOP);
-	let reader = await openReader(browser, room);
-
-	// Nothing is shared yet: a teammate's Machines page has no table.
-	await teammate.goto(`${ORIGIN}/machines`);
-	await expect(teammate.getByRole("heading", { name: "Add your first machine" })).toBeVisible();
-	await expect(machinesTable(teammate)).toHaveCount(0);
-
-	// casey shares Build box but not Desk.
-	await share(owner, "Build box");
-	let table = machinesTable(teammate);
-	await expect(table).toBeVisible({ timeout: 15_000 });
-	await expect(teammate.getByRole("region", { name: "Shared with you" })).toHaveCount(0);
-	let row = table.getByRole("row", { name: /Build box/ });
-	await expect(row).toContainText("casey");
-	await expect(row).toContainText(`chopin ${RELEASE}`);
-	await expect(row).toContainText("Connected");
-	await expect(table.getByRole("rowgroup").filter({ hasText: "Cloud" })).toBeVisible();
-	await expect(table.getByText("Desk")).toHaveCount(0);
-	// The page counts it, as the sidebar does.
-	await expect(teammate.getByText("1 machine", { exact: true })).toBeVisible();
-	await expect(machinesEntry(teammate)).toContainText("1/1");
-	// Read-only: its Shared switch is on and out of reach, and its page, which its name opens as a
-	// machine of their own does, reads: nothing renames, disconnects or sets it up. The star is the
-	// teammate's own, to make it their default.
-	let sharing = row.getByRole("switch", { name: "Share Build box with teammates" });
-	await expect(sharing).toBeChecked();
-	await expect(sharing).toBeDisabled();
-	await expect(row.getByRole("button", { name: /^Actions for/ })).toHaveCount(0);
-	await expect(row.getByRole("button", { name: "Favorite Build box" })).toBeEnabled();
-	await expect(row.getByRole("link")).toHaveCount(1);
-	await shoot(teammate, "machines-table-shared");
-	await row.getByRole("link", { name: "Build box", exact: true }).click();
-	let settings = teammate.getByRole("region", { name: "Settings", exact: true });
-	await expect(settings.getByRole("textbox", { name: "Name", exact: true })).toBeDisabled();
-	await expect(settings).toContainText("Only casey can change these.");
-	await expect(settings.getByRole("button")).toHaveCount(0);
-	await expect(teammate.getByRole("button", { name: "Disconnect machine…" })).toHaveCount(0);
-	await teammate.getByRole("button", { name: "Machines", exact: true }).click();
-
-	// Chopin refuses the owner-only routes to a teammate, whatever they send.
-	let listed = await (await teammate.request.get(`${ORIGIN}/api/connector/machines`)).json() as {
-		machines: Array<Record<string, unknown>>;
-	};
-	expect(listed.machines).toEqual([expect.objectContaining({
-		label: "Build box",
-		teammate: true,
-		owner: expect.objectContaining({ login: "casey" }),
-		repositories: ["octo-org/score"],
-		connected: true,
-		favorite: false,
-	})]);
-	let id = listed.machines[0]!.id as string;
-	for (
-		let [action, data] of [["label", { label: "mine" }], ["shared", { shared: false }], [
-			"revoke",
-			{},
-		]] as const
-	) {
-		let refused = await teammate.request.post(`${ORIGIN}/api/connector/machines/${id}/${action}`, {
-			data,
-			headers: { origin: ORIGIN },
-		});
-		expect(refused.status(), action).toBe(404);
-	}
-	await expect(owner.getByRole("switch", { name: "Share Build box with teammates" }))
-		.toHaveAttribute("aria-checked", "true");
-
-	// Someone who can't push to the repository never sees it.
-	await reader.goto(`${ORIGIN}/machines`);
-	await expect(reader.getByRole("heading", { name: "Add your first machine" })).toBeVisible();
-	await expect(machinesTable(reader)).toHaveCount(0);
-
-	// Offline, it stays listed, with when it was last seen.
-	await box.disconnect();
-	await expect(row).toContainText("Last seen", { timeout: 15_000 });
-	await expect(row).not.toContainText("Connected");
-
-	// Its owner stops sharing it: it leaves the teammate's page.
-	await share(owner, "Build box", false);
-	await expect(machinesTable(teammate)).toHaveCount(0, { timeout: 15_000 });
-});
-
-test("on a phone, a teammate's shared machine is a row of the one list, with its owner and version", async ({ browser }) => {
-	test.setTimeout(120_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	await machine(owner, "Build box", true, { service: true });
-	await share(owner, "Build box");
-	let page = await open(browser, "drew", room, PHONE);
-	await page.goto(`${ORIGIN}/machines`);
-	let row = page.getByRole("listitem").filter({ hasText: "Build box" });
-	await expect(row).toBeVisible({ timeout: 15_000 });
-	await expect(page.getByRole("region", { name: "Shared with you" })).toHaveCount(0);
-	await expect(row).toContainText("casey");
-	await expect(row).toContainText(`chopin ${RELEASE}`);
-	await expect(row.getByRole("button", { name: "Favorite Build box" })).toBeVisible();
-	// Its view offers the star and nothing only its owner changes.
-	await row.locator(".machines-row").click();
-	let actions = page.getByRole("list", { name: "Actions for Build box" });
-	await expect(actions.getByRole("button", { name: "Set as favorite" })).toBeVisible();
-	await expect(actions.getByRole("button")).toHaveCount(1);
-	await shoot(page, "machines-shared-phone");
-});
-
-test("anyone who can edit a document chooses a teammate's shared machine for its Planner; its creator's own choice decides", async ({ browser }) => {
+test("a machine of someone else's with no checkouts builds a teammate's plan in any repository its owner can push to", async ({ browser }) => {
 	test.setTimeout(180_000);
 	let room = await remoteServer();
-	await seedChannel(PORT, room, "# Shared machine\n\nThe Planner runs where it is chosen.\n", {
+	await seedChannel(PORT, room, "# Someone else's machine\n\nThe line places its build.\n", {
 		graph: GRAPH,
 	});
 	let owner = await open(browser, "casey", room, DESKTOP);
-	let box = await machine(owner, "Build box", true, { service: true });
-	await machine(owner, "Desk", true);
-	// drew created the document and has a machine of their own; quinn edits it and has none.
-	let creator = await open(browser, "drew", room, DESKTOP);
-	await createdBy(room, "drew");
-	let laptop = await machine(creator, "Laptop", true);
-	let editor = await open(browser, "quinn", room, DESKTOP);
-	let reader = await openReader(browser, room);
+	// Build box clones what it needs, so it connects with no checkout at all, and takes anyone's
+	// work from the line. It runs no Planner, so the document's never takes its room.
+	let box = await machine(owner, "Build box", false, { service: true, bare: true });
 
-	// Not shared, nothing of casey's is offered; a reader has no machine button at all.
-	await editor.reload();
-	await ready(editor);
-	await expect(runsOnButton(editor)).toHaveCount(0);
-	await expect(runsOnButton(reader)).toHaveCount(0);
-	expect(
-		(await (await reader.request.get(`${ORIGIN}/api/documents/${room}/machine`)).json() as {
-			machines: unknown[];
-		}).machines,
-	).toEqual([]);
-
-	// Shared, Build box is offered to the editor among the Cloud machines, Desk is not, and no
-	// group is named for its owner.
-	await share(owner, "Build box");
-	await editor.reload();
-	await ready(editor);
-	let menu = await runOn(editor);
-	let group = menu.getByRole("group", { name: "Cloud" });
-	await expect(group.getByRole("menuitemradio")).toHaveCount(1);
-	let item = group.getByRole("menuitemradio", { name: /^Build box/ });
-	await expect(item).toContainText("Connected");
-	await expect(item).not.toHaveAttribute("aria-disabled", "true");
-	await expect(menu.getByText("Desk")).toHaveCount(0);
-	await expect(menu.getByRole("group", { name: "Local" })).toHaveCount(0);
-	await expect(menu.getByRole("group", { name: /^Shared by/ })).toHaveCount(0);
-	await shoot(editor, "shared-machine-menu");
-
-	// quinn chooses it: Build box is asked to run the Planner, and the button says where.
-	await item.click();
-	await expect(menu).toBeHidden();
-	await expect(runsOnButton(editor)).toHaveAccessibleName(/^Runs on Build box/);
-	let asked = await box.poll([]);
-	expect(asked).toEqual({
-		kind: "planners",
-		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
-	});
-	// The machine is one quinn can see in their own menu, so Chat names it rather than its owner.
-	await expectTold(editor, "Connecting to Build box");
-	await expect(machineButton(editor)).toHaveAccessibleName(
-		"Runs on Build box. Connecting to Build box",
-	);
-	// Quinn's builds run there too: Build plan is ready, not greyed out.
-	let plan = editor.getByRole("button", { name: "Build plan", exact: true });
-	await expect(plan).toBeVisible();
-	await expect(plan).not.toHaveAttribute("aria-disabled", "true");
-	await shoot(editor, "shared-machine-chosen");
-
-	// drew, who created the document, chooses their own machine: that decides, so Build box stops
-	// and quinn's choice goes.
-	await (await runOn(creator)).getByRole("menuitemradio", { name: /^Laptop/ }).click();
-	await expect(runsOnButton(creator)).toHaveAccessibleName(/^Runs on Laptop/);
-	expect(await box.poll([room])).toEqual({
-		kind: "planners",
-		planners: [],
-		stopped: { [room]: expect.stringContaining("drew chose another machine") },
-	});
-	expect(await laptop.poll([])).toMatchObject({ kind: "planners" });
-	await editor.reload();
-	await ready(editor);
-	await expect(runsOnButton(editor)).toHaveAccessibleName(/^Runs on: no machine connected/);
-
-	// Offline, its row stays but can't be chosen.
-	await box.disconnect();
-	await editor.reload();
-	await ready(editor);
-	menu = await runOn(editor);
-	let offline = menu.getByRole("group", { name: "Cloud" })
-		.getByRole("menuitemradio", { name: /^Build box/ });
-	await expect(offline).toHaveAttribute("aria-disabled", "true");
-	await expect(offline).toContainText("Offline");
-	await editor.keyboard.press("Escape");
-
-	// Its owner stops sharing it: the machine leaves the menu.
-	await share(owner, "Build box", false);
-	await editor.reload();
-	await ready(editor);
-	await expect(runsOnButton(editor)).toHaveCount(0);
-});
-
-test("a shared machine with no checkouts serves every repository its owner can push to, and builds there", async ({ browser }) => {
-	test.setTimeout(180_000);
-	let room = await remoteServer();
-	await seedChannel(PORT, room, "# Shared machine\n\nIt is built where it is chosen.\n", {
-		graph: GRAPH,
-	});
-	let owner = await open(browser, "casey", room, DESKTOP);
-	// Build box clones what it needs, so it connects with no checkout at all.
-	let box = await machine(owner, "Build box", true, { service: true, bare: true });
-	await share(owner, "Build box");
-
-	// tessa has opened no document: the Machines page still lists it, in its one table among her
-	// own, for octo-org/score, which she and casey can both push to, and its owner's name lines up
-	// with its column.
+	// tessa has no machine of her own. Her document's line gives her build to casey's machine.
 	let context = await browser.newContext(DESKTOP);
 	let page = await context.newPage();
 	await authenticate(page, "tessa", ORIGIN);
-	await page.goto(`${ORIGIN}/machines`);
-	let table = machinesTable(page);
-	await expect(table).toBeVisible({ timeout: 15_000 });
-	let row = table.getByRole("row", { name: /Build box/ });
-	await expect(row).toContainText("casey");
-	await expect(row).toContainText("Connected");
-	let versionOffset = await left(row.getByText(`chopin ${RELEASE}`))
-		- await left(table.getByRole("columnheader", { name: "Version" }));
-	let ownerOffset = await left(row.getByText("casey", { exact: true }))
-		- await left(table.getByRole("columnheader", { name: "Owner" }));
-	expect(Math.abs(ownerOffset - versionOffset)).toBeLessThan(1.5);
-	await shoot(page, "machines-shared-no-checkout");
-
-	// Her document's machine menu offers it among the Cloud machines, and choosing it is a choice
-	// like any.
 	await page.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(page);
-	let menu = await runOn(page);
-	let item = menu.getByRole("group", { name: "Cloud" })
-		.getByRole("menuitemradio", { name: /^Build box/ });
-	await expect(item).toContainText("Connected");
-	await item.click();
-	await expect(menu).toBeHidden();
-	await expect(runsOnButton(page)).toHaveAccessibleName(/^Runs on Build box/);
 
 	// Build plan is ready, and pressing it queues the build on casey's machine, for tessa.
 	let plan = page.getByRole("button", { name: "Build plan", exact: true });
@@ -2300,324 +1844,6 @@ test("a shared machine with no checkouts serves every repository its owner can p
 		owner: "casey",
 	});
 	await shoot(page, "shared-machine-building");
-});
-
-test("on a phone, the machine sheet lists a teammate's shared machine plainly among the Cloud machines", async ({ browser }) => {
-	test.setTimeout(120_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	await machine(owner, "Build box", true, { service: true });
-	await share(owner, "Build box");
-	let page = await open(browser, "quinn", room, PHONE);
-	await page.getByRole("navigation", { name: "Workspace view" })
-		.getByRole("button", { name: "Chat", exact: true }).tap();
-	await page.locator(".phone-top-bar").getByRole("button", { name: /^Runs on/ }).tap();
-	let sheet = page.getByRole("dialog", { name: "Runs on", exact: true });
-	let group = sheet.getByRole("group", { name: "Cloud" });
-	await expect(group.getByRole("menuitemradio", { name: /^Build box/ })).toContainText("Connected");
-	await expect(sheet.getByRole("group", { name: /^Shared by/ })).toHaveCount(0);
-	await shoot(page, "shared-machine-phone-sheet");
-	await group.getByRole("menuitemradio", { name: /^Build box/ }).tap();
-	await expect(sheet).toBeHidden();
-	await expect(page.locator(".phone-top-bar").getByRole("button", { name: /^Runs on/ }))
-		.toHaveAccessibleName(/^Runs on Build box/);
-});
-
-test("the sidebar counts and lists a teammate's shared machine with the person's own, and chooses it as their default", async ({ browser }) => {
-	test.setTimeout(180_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	let box = await machine(owner, "Build box", true, { service: true });
-	let page = await open(browser, "drew", room, DESKTOP);
-	await machine(page, "Laptop", true);
-	await page.reload();
-	await ready(page);
-	let entry = machinesEntry(page);
-	let live = { timeout: 15_000 };
-	await expect(entry).toHaveAccessibleName("Machines, 1 connected", live);
-	await expect(entry).toContainText("1/1");
-
-	// casey shares Build box: it counts with drew's own machine, 2 of 2.
-	await share(owner, "Build box");
-	await expect(entry).toHaveAccessibleName("Machines, 2 connected", live);
-	await expect(entry).toContainText("2/2");
-	await shoot(page, "machines-count-shared", entry);
-
-	// The menu lists it beside his own, plainly, under Local and Cloud, with no group of its own.
-	await entry.click();
-	let menu = page.getByRole("menu");
-	let option = (name: string) => menu.getByRole("menuitemradio", { name: new RegExp(`^${name}`) });
-	await expect(menu.getByText("Local", { exact: true })).toBeVisible();
-	await expect(menu.getByText("Cloud", { exact: true })).toBeVisible();
-	await expect(menu.getByRole("menuitemradio")).toHaveCount(3);
-	await expect(option("Laptop")).toContainText("Connected");
-	await expect(option("Build box")).toContainText("Connected");
-	await expect(menu.getByText(/Shared (by|with)/)).toHaveCount(0);
-	await expect(option("Any connected")).toHaveAttribute("aria-checked", "true");
-	await shoot(page, "machines-menu-shared");
-
-	// Choosing it makes it his default, which Automatic prefers for his documents.
-	await option("Build box").click();
-	await expect(menu).toBeHidden();
-	await entry.click();
-	await expect(option("Build box")).toHaveAttribute("aria-checked", "true");
-	await expect(option("Any connected")).toHaveAttribute("aria-checked", "false");
-	await page.keyboard.press("Escape");
-	let listed = await (await page.request.get(`${ORIGIN}/api/connector/machines`)).json() as {
-		machines: Array<{ label: string; favorite: boolean; teammate: boolean }>;
-	};
-	expect(listed.machines.map(value => [value.label, value.teammate, value.favorite]).sort())
-		.toEqual([["Build box", true, true], ["Laptop", false, false]]);
-
-	// The Machines page lists them in one table and counts both, with his default starred.
-	await page.goto(`${ORIGIN}/machines`);
-	let table = machinesTable(page);
-	await expect(page.getByText("2 machines", { exact: true })).toBeVisible();
-	await expect(table.getByRole("row", { name: /Laptop/ })).toBeVisible();
-	let theirs = table.getByRole("row", { name: /Build box/ });
-	await expect(theirs.getByRole("button", { name: "Remove Build box as favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	await expect(theirs.getByRole("switch")).toBeDisabled();
-	await expect(table.getByRole("row", { name: /Laptop/ }).getByRole("switch")).toBeEnabled();
-	await shoot(page, "machines-table-shared-and-own");
-	await page.goto(`${ORIGIN}${roomPath(room)}`);
-	await ready(page);
-	await expect(runsOnButton(page)).toHaveAccessibleName(/^Runs on Build box/, live);
-
-	// The document's own menu lists the same machines the same way, Build box the one in use.
-	let runs = await runOn(page);
-	await expect(runs.getByRole("group", { name: "Local" }).getByRole("menuitemradio"))
-		.toHaveCount(1);
-	let cloud = runs.getByRole("group", { name: "Cloud" });
-	await expect(cloud.getByRole("menuitemradio", { name: /^Build box/ }))
-		.toHaveAttribute("aria-checked", "true");
-	await expect(runs.getByRole("group", { name: /^Shared by/ })).toHaveCount(0);
-	await shoot(page, "machine-button-menu-shared");
-	await page.keyboard.press("Escape");
-
-	// Offline, the count says so, and the warning says the default is the one that is.
-	await box.disconnect();
-	await expect(entry).toHaveAccessibleName(/^Machines, 1 of 2 connected/, live);
-	await expect(entry).toHaveAccessibleName(/your default is offline$/);
-	await expect(entry).toContainText("1/2");
-
-	// Its owner stops sharing it: the count, the menu and drew's default all let it go.
-	await share(owner, "Build box", false);
-	await expect(entry).toHaveAccessibleName("Machines, 1 connected", live);
-	await expect(entry).toContainText("1/1");
-	await entry.click();
-	await expect(option("Any connected")).toHaveAttribute("aria-checked", "true");
-	await expect(menu.getByRole("menuitemradio", { name: /^Build box/ })).toHaveCount(0);
-	await page.keyboard.press("Escape");
-	let after = await (await page.request.get(`${ORIGIN}/api/connector/machines`)).json() as {
-		machines: Array<{ label: string; favorite: boolean }>;
-	};
-	expect(after.machines.map(value => [value.label, value.favorite])).toEqual([["Laptop", false]]);
-});
-
-test("teammates' shared machines are sorted with the person's own, newest paired first in Local and Cloud, in the Machines menu, the Machines table and the document's menu", async ({ browser }) => {
-	test.setTimeout(240_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	let page = await open(browser, "drew", room, DESKTOP);
-	// Paired in this order, oldest first: neither person's machines are all older than the other's.
-	await machine(page, "Laptop", true);
-	await machine(owner, "Studio", true);
-	await machine(page, "Desk", true);
-	await machine(owner, "Build box", true, { service: true });
-	await machine(page, "Rack", true, { service: true });
-	await machine(owner, "Edge", true, { service: true });
-	for (let label of ["Studio", "Build box", "Edge"]) await share(owner, label);
-	let live = { timeout: 15_000 };
-	await page.reload();
-	await ready(page);
-	let entry = machinesEntry(page);
-	await expect(entry).toContainText("6/6", live);
-
-	// Local and Cloud each list the newest first, a teammate's among the person's own.
-	await entry.click();
-	let menu = page.getByRole("menu");
-	await expect(menu.getByRole("menuitemradio")).toHaveText(
-		[/^Any connected/, /^Desk/, /^Studio/, /^Laptop/, /^Edge/, /^Rack/, /^Build box/],
-		live,
-	);
-	await expect(menu.getByText(/Shared (by|with)/)).toHaveCount(0);
-	await shoot(page, "machines-menu-order");
-	await page.keyboard.press("Escape");
-
-	await page.goto(`${ORIGIN}/machines`);
-	let table = machinesTable(page);
-	await expect(page.getByText("6 machines", { exact: true })).toBeVisible();
-	await expect(table.getByRole("row")).toHaveText(
-		[/^Machine/, /^Local/, /^Desk/, /^Studio/, /^Laptop/, /^Cloud/, /^Edge/, /^Rack/, /^Build box/],
-		live,
-	);
-	await shoot(page, "machines-table-order");
-
-	await page.goto(`${ORIGIN}${roomPath(room)}`);
-	await ready(page);
-	let runs = await runOn(page);
-	await expect(runs.getByRole("group", { name: "Local" }).getByRole("menuitemradio")).toHaveText(
-		[/^Desk/, /^Studio/, /^Laptop/],
-		live,
-	);
-	await expect(runs.getByRole("group", { name: "Cloud" }).getByRole("menuitemradio")).toHaveText(
-		[/^Edge/, /^Rack/, /^Build box/],
-		live,
-	);
-	await shoot(page, "machine-button-menu-order");
-});
-
-test("with no machine of their own, a person still opens the Machines menu to a teammate's shared machine, which names its owner only beside a machine of the same name", async ({ browser }) => {
-	test.setTimeout(180_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	await machine(owner, "Desk", true);
-	await share(owner, "Desk");
-	let page = await open(browser, "tessa", room, DESKTOP);
-	let entry = machinesEntry(page);
-	let live = { timeout: 15_000 };
-
-	// Not a link to the page: the entry opens the menu, with the shared machine in it.
-	await expect(entry).toHaveAccessibleName("Machines, 1 connected", live);
-	await expect(entry).toContainText("1/1");
-	await entry.click();
-	let menu = page.getByRole("menu");
-	await expect(menu.getByRole("menuitemradio", { name: /^Desk/ })).toContainText("Connected");
-	await expect(menu.getByRole("menuitem", { name: "Manage machines" })).toBeVisible();
-	await page.keyboard.press("Escape");
-
-	// Her document's machine button is there for the same reason, and its menu lists it plainly.
-	let runs = await runOn(page);
-	await expect(
-		runs.getByRole("group", { name: "Local" }).getByRole("menuitemradio", {
-			name: /^Desk/,
-		}),
-	).toHaveCount(1);
-	// The machine rows do not name its owner; the note above them may, as it names a login.
-	await expect(runs.getByRole("menuitemradio").getByText("casey")).toHaveCount(0);
-	await page.keyboard.press("Escape");
-
-	// A machine of her own with the same name: the teammate's says whose it is, hers does not.
-	await machine(page, "Desk", true);
-	await page.reload();
-	await ready(page);
-	await expect(entry).toHaveAccessibleName("Machines, 2 connected", live);
-	await entry.click();
-	await expect(menu.getByRole("menuitemradio", { name: /^Desk casey/ })).toHaveCount(1);
-	await expect(menu.getByRole("menuitemradio", { name: /^Desk Connected/ })).toHaveCount(1);
-	await shoot(page, "machines-menu-same-name");
-	await page.keyboard.press("Escape");
-	runs = await runOn(page);
-	await expect(runs.getByRole("menuitemradio", { name: /^Desk casey/ })).toHaveCount(1);
-	await expect(runs.getByRole("menuitemradio", { name: /^Desk Connected/ })).toHaveCount(1);
-});
-
-/**
- * Choose `row` in the machine menu and read what the page says from then on. The button names
- * `to` at once; from then until the person has read it, nothing says `from` (the machine's name,
- * or whose it is by login), by the button or by the live region, and "Connecting to" the new one
- * comes within a moment, not after the grace a restart's silence is given.
- */
-async function moveTo(
-	page: Page,
-	row: RegExp,
-	{ from, to }: { from: RegExp; to: string },
-) {
-	let stop = await sampling(page);
-	await (await runOn(page)).getByRole("menuitemradio", { name: row }).click();
-	await expectTold(page, `Connecting to ${to}`);
-	await page.waitForTimeout(800);
-	let samples = await stop();
-	let named = samples.findIndex(sample => sample.name.startsWith(`Runs on ${to}`));
-	let connecting = samples.findIndex(sample => sample.name.includes(`Connecting to ${to}`));
-	expect(named, JSON.stringify(samples)).toBeGreaterThanOrEqual(0);
-	expect(connecting).toBeGreaterThanOrEqual(named);
-	// Nothing is said of the machine just left once the button names the new one.
-	for (let sample of samples.slice(named)) {
-		expect(`${sample.name} | ${sample.strip} | ${sample.said}`, `at ${sample.at} ms`).not.toMatch(
-			from,
-		);
-	}
-	// The new one is said as soon as it is known, well inside the 1.5 s a restart is given.
-	expect(samples[connecting]!.at - samples[named]!.at).toBeLessThan(1_200);
-	expect(samples.at(-1)).toMatchObject({ name: `Runs on ${to}. Connecting to ${to}`, strip: "" });
-}
-
-test("choosing another machine says that machine at once, and never names the one just left, whether it was the person's own or a teammate's", async ({ browser }) => {
-	test.setTimeout(180_000);
-	let room = await remoteServer();
-	let owner = await open(browser, "casey", room, DESKTOP);
-	await machine(owner, "Build box", true, { service: true });
-	await share(owner, "Build box");
-	// mona created the document and has a machine of her own, besides casey's shared one.
-	let page = await open(browser, "mona", room, DESKTOP);
-	await createdBy(room, "mona");
-	await machine(page, "Box A", true);
-	await page.reload();
-	await ready(page);
-	await expectTold(page, "Connecting to Box A");
-
-	await moveTo(page, /^Build box/, { from: /Box A/, to: "Build box" });
-	// A teammate's machine is named by its owner's login while the list that names it is not read
-	// yet, and that must not be what is said of the one just left.
-	await moveTo(page, /^Box A/, { from: /Build box|@casey/, to: "Box A" });
-	await moveTo(page, /^Build box/, { from: /Box A/, to: "Build box" });
-});
-
-test("a person whose choice does not place the document's replies is told whose does, and the status goes on naming where they are", async ({ browser }) => {
-	test.setTimeout(150_000);
-	let room = await remoteServer();
-	// drew created the document and chose his Laptop for it; quinn edits it and has a machine too.
-	let creator = await open(browser, "drew", room, DESKTOP);
-	await createdBy(room, "drew");
-	await machine(creator, "Laptop", true);
-	let list = await (await creator.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-		.json() as { machines: Array<{ id: string; label: string }> };
-	let chosen = await creator.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-		data: { machine: list.machines.find(value => value.label === "Laptop")!.id },
-		headers: { origin: ORIGIN },
-	});
-	expect(chosen.status()).toBe(200);
-	let page = await open(browser, "quinn", room, DESKTOP);
-	await machine(page, "Quinn box", true);
-	await page.reload();
-	await ready(page);
-	await expectTold(page, "Connecting to @drew's machine");
-
-	// The menu says the document's creator decides, before and after they choose theirs.
-	let menu = await runOn(page);
-	let note = menu.getByRole("group", { name: "Replies" });
-	await expect(note).toHaveText(
-		"The document's creator chose where its replies come from, so your choice runs your builds and runs.",
-	);
-	let stop = await sampling(page);
-	await menu.getByRole("menuitemradio", { name: /^Quinn box/ }).click();
-	await expect(menu).toBeHidden();
-	// The button names quinn's choice, and the state still tells where the replies are asked for:
-	// drew's machine, without a gap or another name.
-	await expect(machineButton(page)).toHaveAccessibleName(
-		"Runs on Quinn box. Connecting to @drew's machine",
-	);
-	await page.waitForTimeout(2_500);
-	let samples = await stop();
-	for (let sample of samples) {
-		expect(`${sample.name.replace(/^Runs on [^.]+\. /, "")} | ${sample.said}`)
-			.not.toContain("Quinn box");
-	}
-	expect(samples.at(-1)).toMatchObject({
-		name: "Runs on Quinn box. Connecting to @drew's machine",
-		strip: "",
-	});
-	expect(samples.filter(sample => !sample.name.includes("Connecting to @drew's machine")))
-		.toEqual([]);
-	await runOn(page);
-	await expect(note).toBeVisible();
-	await shoot(page, "planner-creator-decides");
-	// The creator is not told it of himself.
-	await creator.reload();
-	await ready(creator);
-	await expect((await runOn(creator)).getByRole("group", { name: "Replies" })).toHaveCount(0);
 });
 
 test("a machine whose connector cannot say why its backend keeps stopping is said not to connect, with the release to update, and goes when it attaches", async ({ browser }) => {
@@ -2721,21 +1947,17 @@ for (
 		let b = await machine(page, "Box B", true);
 		await page.reload();
 		await ready(page);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-			data: { machine: list.machines.find(value => value.label === "Box A")!.id },
-			headers: { origin: ORIGIN },
-		});
-		expect(chosen.status()).toBe(200);
-		expect((await a.poll([])).planners).toHaveLength(1);
+		// Box A asks first and is given the Planner.
+		await placedOn(a, room);
 		let linkA = from === "attached" ? await a.backend(room) : undefined;
 		let button = machineButton(page);
 		if (linkA) await expectHealthy(button);
 		else await expect(button).toHaveAccessibleName("Runs on Box A. Connecting to Box A");
 
+		// Box A leaves, and Box B, asking next, is given the Planner.
 		let stop = await recordStates(page);
-		await (await runOn(page)).getByRole("menuitemradio", { name: /^Box B/ }).click();
+		await a.disconnect();
+		await placedOn(b, room);
 		await expect(button).toHaveAccessibleName("Runs on Box B. Connecting to Box B");
 		// chopin's own presence says the same, never the old machine's attached state.
 		let input = chatInput(page);
@@ -2745,9 +1967,7 @@ for (
 		).toHaveAccessibleName(/^chopin, agent, Connecting$/i);
 		await fillChat(input, "");
 		await shoot(page, `switch-from-${from}-connecting`);
-		// Box B's connector is asked to run it, as its next poll is told; it then attaches, fails to,
-		// or never answers.
-		expect((await b.poll([])).planners).toHaveLength(1);
+		// Box B then attaches, fails to, or never answers.
 		await page.waitForTimeout(2_000);
 		let linkB = to === "attaches" ? await b.backend(room) : undefined;
 		if (to === "can't start") {
@@ -2763,9 +1983,18 @@ for (
 			: to === "can't start"
 			? ["failing: Can't connect to Box B."]
 			: [];
-		// Exactly: what was, then connecting to Box B once, then what it came to. No blink, no idle,
-		// no state of the machine just left, and no return said between.
-		expect(states).toEqual([before, "starting: Connecting to Box B", ...after]);
+		// What was, then connecting to Box B once, then what it came to: no idle, no state of the
+		// machine just left, and no return said between. Between the two machines the Planner passes
+		// through the line, which draws nothing.
+		let gap = states.indexOf("starting: Connecting to Box B");
+		expect(states[0], states.join("\n")).toBe(before);
+		expect(states.slice(1, gap).filter(state => state !== "quiet: "), states.join("\n")).toEqual(
+			[],
+		);
+		expect(states.slice(gap), states.join("\n")).toEqual([
+			"starting: Connecting to Box B",
+			...after,
+		]);
 		expect(spoken.filter(words => /Box A|machine is back|Back/.test(words))).toEqual([]);
 		// A screen reader hears the move as it begins, connecting to Box B, once.
 		expect(spoken.filter(words => words === "Connecting to Box B")).toHaveLength(1);
@@ -2817,7 +2046,6 @@ for (
 		["can't connect", "attaches"],
 		["attached", "can't start"],
 		["can't connect", "can't start for another reason"],
-		["can't connect", "attaches, on Default machine"],
 	] as const
 ) {
 	test(`after a move from a machine that ${from} to one that ${to}, every mark of the machine is the new one's`, async ({ browser }) => {
@@ -2827,31 +2055,8 @@ for (
 		await createdBy(room, "mona");
 		let a = await machine(page, "Box A", true);
 		let b = await machine(page, "Box B", true);
-		await page.reload();
-		await ready(page);
-		let list = await (await page.request.get(`${ORIGIN}/api/documents/${room}/machine`))
-			.json() as { machines: Array<{ id: string; label: string }> };
-		let id = (label: string) => list.machines.find(value => value.label === label)!.id;
-		let defaults = to.endsWith("Default machine");
-		let favor = async (label: string) => {
-			let favorite = await page.request.post(
-				`${ORIGIN}/api/connector/machines/${id(label)}/favorite`,
-				{ data: { favorite: true }, headers: { origin: ORIGIN } },
-			);
-			expect(favorite.status()).toBe(200);
-		};
-		// On Default machine nobody chooses: the person's favorite runs it, and moving the favorite
-		// moves the document, as the Machines page does.
-		if (defaults) await favor("Box A");
-		else {
-			let chosen = await page.request.post(`${ORIGIN}/api/documents/${room}/machine`, {
-				data: { machine: id("Box A") },
-				headers: { origin: ORIGIN },
-			});
-			expect(chosen.status()).toBe(200);
-		}
 		// The room's word of the Planner reaches the page a moment after the list does, as it can on a
-		// hosted deployment, where the word is read from storage after the choice is answered.
+		// hosted deployment, where the word is read from storage after the placement is answered.
 		await page.routeWebSocket("**/ws?**", socket => {
 			let server = socket.connectToServer();
 			let queue = Promise.resolve();
@@ -2865,7 +2070,8 @@ for (
 		});
 		await page.reload();
 		await ready(page);
-		expect((await a.poll([])).planners).toHaveLength(1);
+		// Box A asks first and is given the Planner.
+		await placedOn(a, room);
 		let button = machineButton(page);
 		let linkA = from === "attached" ? await a.backend(room) : undefined;
 		if (linkA) await expectHealthy(button);
@@ -2877,13 +2083,11 @@ for (
 		let failingColour = from === "attached"
 			? undefined
 			: await dot.evaluate(node => getComputedStyle(node).backgroundColor);
+		// Box A leaves, and Box B, asking next, is given the Planner, and is said to be connecting.
 		let stop = await recordDots(page);
-		if (defaults) {
-			await favor("Box B");
-			// The page reads its machine list again, as it does on focus.
-			await page.evaluate(() => dispatchEvent(new Event("focus")));
-		} else await (await runOn(page)).getByRole("menuitemradio", { name: /^Box B/ }).click();
-		expect((await b.poll([])).planners).toHaveLength(1);
+		await a.disconnect();
+		await placedOn(b, room);
+		await expect(button).toHaveAccessibleName(/\. Connecting to Box B$/);
 		let linkB = to.startsWith("attaches") ? await b.backend(room) : undefined;
 		if (to.startsWith("can't")) {
 			expect(
@@ -2900,10 +2104,8 @@ for (
 		await shoot(page, shot);
 
 		// From the move on, nothing says Box A, and the dot is the warning colour only while the words
-		// say Box B can't connect.
-		// A move nobody chose (Default machine following the favorite) may go straight to attached,
-		// so it begins with the first change; a chosen one with the first word of Box B.
-		let moved = defaults ? 1 : frames.findIndex(frame => frame.includes("Box B"));
+		// say Box B can't connect. The move begins with the first word of Box B.
+		let moved = frames.findIndex(frame => frame.includes("Box B"));
 		expect(moved, frames.join("\n")).toBeGreaterThanOrEqual(0);
 		expect(frames.length, frames.join("\n")).toBeGreaterThan(moved);
 		await expect(button).toHaveAccessibleName(/^Runs on Box B(\.|$)/);
