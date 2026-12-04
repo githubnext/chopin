@@ -640,9 +640,10 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		let held = await link.resumption;
 		expect(held).toBeDefined();
 
-		// Disconnected, not stopped: a screen reader is told (this person has no machine button), and
-		// the Decision is as it was.
-		await expectTold(page, `@${HANDLE}'s machine is offline. Your work is kept.`);
+		// Disconnected, not stopped: the machine button, there now that the Planner has run somewhere,
+		// says so in its name, and the Decision is as it was.
+		let away = `@${HANDLE}'s machine is offline. Your work is kept.`;
+		await expectTold(page, away);
 		// The machine's state is not told in Chat.
 		await expect(chatPane(page).getByText(/The machine (disconnected|reconnected)/)).toHaveCount(0);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
@@ -658,20 +659,20 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		await handset.getByRole("navigation", { name: "Workspace view" })
 			.getByRole("button", { name: /^Chat/ }).click();
 		await expect.poll(async () => (await chatPane(handset).boundingBox())?.x).toBe(0);
-		await expectTold(handset, /is offline\. Your work is kept/);
+		await expectTold(handset, away);
 		await expectNoHorizontalOverflow(handset);
 		await snap(handset, "link-drop-disconnected-phone");
 
 		// Well past the grace period, nothing has ended: the Decision is open.
 		await page.waitForTimeout(GRACE_MS + 4_000);
-		await expectTold(page, /is offline\. Your work is kept/);
+		await expectTold(page, away);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
 
 		// A reload asks the server again and hears the same: disconnected, with its work kept.
 		await page.reload();
 		await ready(page);
 		// The server says the same again, and the live region with it.
-		await expectTold(page, /is offline\. Your work is kept/);
+		await expectTold(page, away);
 		await expect(decision.getByRole("button", { name: "Save", exact: true })).toBeVisible();
 
 		// The Decision stays answerable while the Planner is away; the answer is kept for it.

@@ -1,4 +1,4 @@
-import { MICROVMS } from "../apps/server/src/testing/microvms";
+import { OWN_MICROVMS } from "../apps/server/src/testing/microvms";
 import { performance } from "../packages/experiment/src/fixtures";
 import { CONNECTOR_PROTOCOL_HEADER } from "../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
@@ -10,8 +10,11 @@ import type { Page } from "@playwright/test";
 const CHART_MODULE = /\/assets\/diagram-[^/]+\.js$/;
 const RENDER_MODULE = /\/assets\/render-[^/]+\.js$/;
 
-/** What the current connector sends with each request. */
-const CONNECTOR = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL), ...MICROVMS };
+/**
+ * What the current connector sends with each request, on a machine that takes only its owner's
+ * work: it says nothing of running anyone else's apart.
+ */
+const CONNECTOR = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL), ...OWN_MICROVMS };
 
 /** A connection serves every document in its repository, so each pairing test is its own person. */
 function person() {
@@ -137,7 +140,8 @@ test("the clicker's own agent runs work and publishes evidence that survives dis
 	let proposal = card(page, "Compare startup approaches");
 	await expect(proposal).toContainText("Ready to run");
 	await expect(proposal.getByRole("combobox")).toHaveCount(0);
-	// Another person's Run never borrows Ana's agent.
+	// Another person's Run never goes to Ana's machine, which takes only her own work: with no
+	// machine that could take it, it says how to connect one.
 	let peerProposal = card(peer, "Compare startup approaches");
 	await peerProposal.getByRole("button", { name: "Run", exact: true }).click();
 	await expect(peerProposal).toContainText("Your local agent isn’t connected.");
