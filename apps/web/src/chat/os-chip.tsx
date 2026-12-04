@@ -45,30 +45,36 @@ export function OsChip(
 			<Menu.Portal>
 				<Menu.Positioner align="start" className="composer-os-positioner" side="top" sideOffset={4}>
 					<Menu.Popup className="composer-os-menu">
-						<Menu.RadioGroup
-							onValueChange={value => {
-								if (value !== os) onChoose(value as RunnerOs);
-							}}
-							value={os}
-						>
-							{SYSTEMS.map(system => (
-								<Menu.RadioItem
-									className="app-menu-item composer-os-item"
-									closeOnClick
-									key={system.os}
-									value={system.os}
-								>
-									<system.Icon size={16} />
-									<span>{system.name}</span>
-									<Menu.RadioItemIndicator className="composer-os-check">
-										<MenuCheck />
-									</Menu.RadioItemIndicator>
-								</Menu.RadioItem>
-							))}
-						</Menu.RadioGroup>
+						<OsChoices onChoose={onChoose} os={os} />
 					</Menu.Popup>
 				</Menu.Positioner>
 			</Menu.Portal>
 		</Menu.Root>
+	);
+}
+
+export function OsChoices({ os, onChoose }: { os: RunnerOs; onChoose: (os: RunnerOs) => void }) {
+	return (
+		<Menu.RadioGroup
+			onValueChange={value => {
+				if (value !== os) onChoose(value as RunnerOs);
+			}}
+			value={os}
+		>
+			{SYSTEMS.map(system => (
+				<Menu.RadioItem
+					className="app-menu-item composer-os-item"
+					closeOnClick
+					key={system.os}
+					value={system.os}
+				>
+					<system.Icon size={16} />
+					<span>{system.name}</span>
+					<Menu.RadioItemIndicator className="composer-os-check">
+						<MenuCheck />
+					</Menu.RadioItemIndicator>
+				</Menu.RadioItem>
+			))}
+		</Menu.RadioGroup>
 	);
 }
