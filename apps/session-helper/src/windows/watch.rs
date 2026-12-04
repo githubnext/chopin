@@ -162,6 +162,25 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 		Err(err) => eprintln!("Couldn't start periodic endpoint watcher: {err}"),
 	}
 
+	// What ended launches' accounts left, on a thread of its own: a sweep can take seconds, which
+	// the job sweep above never waits for.
+	let leftovers_helper = helper.clone();
+	let leftovers_stop = stop.clone();
+	match std::thread::Builder::new().name("leftovers-watch".into()).spawn(move || {
+		while !leftovers_stop.load(Ordering::Acquire) {
+			leftovers_helper.leftovers_tick();
+			for _ in 0..40 {
+				if leftovers_stop.load(Ordering::Acquire) {
+					break;
+				}
+				std::thread::sleep(Duration::from_millis(250));
+			}
+		}
+	}) {
+		Ok(handle) => handles.push(handle),
+		Err(err) => eprintln!("Couldn't start the leftovers watcher: {err}"),
+	}
+
 	for service in SERVICES {
 		let svc_helper = helper.clone();
 		let svc_stop = stop.clone();

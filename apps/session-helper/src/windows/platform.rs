@@ -320,6 +320,10 @@ impl Platform for WindowsPlatform {
 		crate::namespace::create_compartment(&Hcs, id)
 	}
 
+	fn remove_leftovers(&self, sid: &str) -> Result<(), String> {
+		super::leftovers::remove(sid)
+	}
+
 	fn delete_namespace(&self, id: &str) -> Result<(), String> {
 		crate::namespace::Hcn::delete(&Hcs, id)
 	}
