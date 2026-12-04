@@ -7,7 +7,7 @@ const PACKAGE = join(import.meta.dir, "..");
 
 /**
  * Bundle the connector into `connector.js`, the script Chopin serves for `bun connector.js`, with
- * the MCP bridge its microVMs run defined in it (`CHOPIN_GUEST_BRIDGE`), as the `chopin` binary
+ * the MCP bridge its launches run defined in it (`CHOPIN_GUEST_BRIDGE`), as the `chopin` binary
  * embeds it: run from anywhere, the script has no source beside it to build the bridge from.
  */
 export async function buildConnector(

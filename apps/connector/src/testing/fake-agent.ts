@@ -145,11 +145,11 @@ let app = new AgentApp()
 					})(),
 			);
 		};
-		if (process.argv.includes("--spike") || process.argv.includes("--images")) {
+		if (process.argv.includes("--images")) {
 			let png = Buffer.from("89504e470d0a1a0a", "hex");
 			await writeFile(join(cwd, "shot.png"), png);
 			await writeFile(join(cwd, "..", "outside.png"), png);
-			let bridge = new Client({ name: "fake-spiker", version: "1" });
+			let bridge = new Client({ name: "fake-investigator", version: "1" });
 			await connectBridge(bridge);
 			try {
 				let shot = await bridge.callTool({
@@ -162,11 +162,10 @@ let app = new AgentApp()
 					arguments: { path: "../outside.png" },
 				});
 				if (!escape.isError) throw new Error("Uploaded a file outside the repository");
-				await bridge.callTool(
-					process.argv.includes("--spike")
-						? { name: "submit_spike_result", arguments: { url: "http://localhost:5173/" } }
-						: { name: "submit_investigation_result", arguments: { result: performance } },
-				);
+				await bridge.callTool({
+					name: "submit_investigation_result",
+					arguments: { result: performance },
+				});
 			} finally {
 				await bridge.close();
 			}

@@ -1,7 +1,7 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
 # and nothing queues behind unrelated work. Static checks, three unit shards,
-# eight design shards and the diagram suite, the container, the microVM suite,
-# the CLI and the session helper all start together, as does `container images`;
+# eight design shards and the diagram suite, the container, the CLI and the
+# session helper all start together, as does `container images`;
 # the jobs that run containers (the PostgreSQL contract, thirty-two browser
 # shards and six shards of the sealed conversation-plan suite) start once it has
 # the images they run saved for them. Two small gates keep the required check
@@ -609,72 +609,6 @@ jobs:
           path: apps/connector/dist/chopin-windows-x64.exe
           if-no-files-found: error
           retention-days: 1
-
-  # Agents in real NVX microVMs on the runner's KVM: what a guest can reach, write and keep, the
-  # MCP bridge in a guest, and a launch's end. The NVX package is the one the connector pins, checked
-  # against its SHA-256; the agent image is built in a microVM, as on a machine. Not part of a gate:
-  # it needs KVM and downloads NVX, Node and the agent, so it reports on its own. Its agents' images
-  # are built as the suite starts, which takes most of its time, so it is one runner, not shards.
-  microvms:
-    name: microVMs (KVM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - run: bun install --frozen-lockfile
-
-      - parallel:
-          # GitHub's Linux runners have /dev/kvm for root and the kvm group; this opens it to the
-          # runner's user, as joining the group would on a machine.
-          - name: Give this user KVM
-            run: |
-              ls -l /dev/kvm
-              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-                | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-              sudo udevadm control --reload-rules
-              sudo udevadm trigger --name-match=kvm
-              sudo udevadm settle
-              sudo chmod 666 /dev/kvm
-              test -r /dev/kvm -a -w /dev/kvm
-
-          - name: The pinned NVX release
-            run: |
-              set -eu
-              read -r url sha <<< "$(bun -e 'import { NVX_RELEASE, packageUrls } from "./apps/connector/src/nvx"; console.log(`${packageUrls("linux-kvm")[0]} ${NVX_RELEASE.packages["linux-kvm"].sha256}`)')"
-              curl -fsSL "$url" -o "$RUNNER_TEMP/nvx.tar.gz"
-              echo "$sha  $RUNNER_TEMP/nvx.tar.gz" | sha256sum -c -
-              mkdir -p "$RUNNER_TEMP/nvx"
-              tar -xzf "$RUNNER_TEMP/nvx.tar.gz" -C "$RUNNER_TEMP/nvx"
-              echo "CHOPIN_NVX_ROOT=$(echo "$RUNNER_TEMP"/nvx/*)" >> "$GITHUB_ENV"
-
-          # The tests make a microVM's start fail as OpenVMM's does under heavy load, by refusing it
-          # io_uring with strace.
-          - name: strace
-            run: command -v strace || (sudo apt-get update -q && sudo apt-get install -y -q strace)
-
-      # What the images are made from: Node and the pinned Ubuntu packages, each named by its
-      # SHA-256 and checked against it as it is used. Kept between runs, so a run fetches only what a
-      # pin changed, and Ubuntu's archive, Launchpad and the snapshot service failing or stalling
-      # (as the archive drops a superseded version) doesn't fail the job.
-      - name: The images' downloads
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/chopin-nvx-downloads
-          key: nvx-downloads-${{ hashFiles('apps/connector/src/guest-packages.ts', 'apps/connector/src/images.ts') }}
-          restore-keys: nvx-downloads-
-
-      - name: Agents in microVMs
-        run: |
-          CHOPIN_NVX_TEST_DOWNLOADS="$HOME/.cache/chopin-nvx-downloads" \
-            bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
-        env:
-          GIT_CONFIG_GLOBAL: /dev/null
-          CHOPIN_NVX_REQUIRED: "1"
 
   # Cross-compiled above; this checks that the .exe starts on Windows, runs install.ps1
   # against a local fake release (the Linux job only sees it refuse to run outside Windows),

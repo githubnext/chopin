@@ -29,7 +29,7 @@ export function binaryName(target: string) {
 }
 
 /**
- * The MCP bridge a run's microVM runs on its image's Node (see `guestBridge`), bundled for Node and
+ * The MCP bridge a run's launch runs on its tools' Node (see `guestBridge`), bundled for Node and
  * written to `into` under the name the binary embeds it by: no extension, so the binary carries it
  * as a file, not as code of its own.
  */

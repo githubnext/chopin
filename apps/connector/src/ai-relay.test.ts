@@ -81,7 +81,7 @@ test("relays a provider's request to its base URL on Chopin, adding the launch's
 	expect(relayed.baseUrls.anthropic).not.toContain(LAUNCH);
 });
 
-test("a microVM's agent is handed the relay at the host's name in its guest, and reaches it there through the proxy", async () => {
+test("a sandbox's agent is handed the relay at the host's name, and reaches it there through the proxy", async () => {
 	let upstream = chopin();
 	let started = startAiRelay({ reachedAs: HOST_NAME });
 	stops.push(() => started.close());

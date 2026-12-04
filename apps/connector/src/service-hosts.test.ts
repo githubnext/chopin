@@ -93,11 +93,11 @@ test.skipIf(process.platform === "win32")(
 		try {
 			expect(userHome()).toBe(fresh);
 			expect(stateDirectory()).toBe(join(fresh, ".local", "state", "chopin", "connector"));
-			expect(definitionPath(systemHost())).toBe(
-				process.platform === "darwin"
-					? join(fresh, "Library", "LaunchAgents", "com.github.chopin.plist")
-					: join(fresh, ".config", "systemd", "user", "chopin.service"),
-			);
+			if (process.platform === "linux") {
+				expect(definitionPath(systemHost())).toBe(
+					join(fresh, ".config", "systemd", "user", "chopin.service"),
+				);
+			}
 		} finally {
 			for (let name of names) {
 				if (saved[name] === undefined) delete process.env[name];

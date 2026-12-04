@@ -3,29 +3,29 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { machineRecipes } from "../machine-sandbox";
-import { PREPARE, programAt, type SupportHost } from "../nvx";
+import { PREPARE, programAt, type SupportHost } from "../launch-spec";
 import type { Launch, Sandbox, Spawned } from "../sandbox";
 
 /**
- * A stand-in for the machine's microVMs that starts each launch on the host, for tests of what
- * the connector does around an agent: never part of a connector, which starts nothing but in NVX.
- * A launch with a guest repository has it made as its guest would, by the same script, in a folder
- * of the stand-in's own standing in for the guest's `/work`, where it lasts as long as the stand-in.
- * Its bridge is the guest's, run by Bun from source, and its programs are found on the connector's
- * PATH where a launch's environment names none, as its image's are in a guest.
+ * A stand-in for the machine's sandboxes that starts each launch on the host, for tests of what
+ * the connector does around an agent: never part of a connector, which starts nothing but in its
+ * sandboxes. A launch with a guest repository has it made as its guest would, by the same script,
+ * in a folder of the stand-in's own standing in for the guest's `/work`, where it lasts as long as
+ * the stand-in. Its bridge is the guest's, run by Bun from source, and its programs are found on
+ * the connector's PATH where a launch's environment names none, as its tools' are in a guest.
  */
 export function hostSandbox(
 	overrides: Partial<Sandbox> = {},
 	/**
-	 * A guest that takes `bootMs` to boot before its program starts, as a microVM does; `heard` hears
-	 * each launch begin to boot and finish.
+	 * A guest that takes `bootMs` to start before its program does; `heard` hears each launch begin to
+	 * start and finish.
 	 */
 	stand: { bootMs?: number; heard?: (event: "boot" | "booted", launch: Launch) => void } = {},
 ): Sandbox {
 	let work = overrides.work ?? mkdtempSync(join(tmpdir(), "chopin-work-"));
 	mkdirSync(work, { recursive: true });
 	return {
-		report: { engine: "nvx", hypervisor: "kvm" },
+		report: { engine: "mxc" },
 		work,
 		bridge: {
 			command: process.execPath,
@@ -108,17 +108,12 @@ export function hostSandbox(
 /** The stand-in most tests share. */
 export const HOST_SANDBOX = hostSandbox();
 
-/** A machine the microVM support check passes: Linux on x86_64 with `/dev/kvm` its own. */
-export const SUPPORTED_HOST: SupportHost = {
-	platform: "linux",
-	arch: "x64",
-	exists: path => path === "/dev/kvm",
-	readWrite: path => path === "/dev/kvm",
-};
+/** A machine the support check passes: Linux on x86_64. */
+export const SUPPORTED_HOST: SupportHost = { platform: "linux", arch: "x64" };
 
 /**
  * The images the stand-in has: a program on the host's PATH is in it as it is, as a built image
- * would have it; any other needs what a microVM's would (see `machineRecipes`).
+ * would have it; any other needs what a sandbox's tools would (see `machineRecipes`).
  */
 export const hostRecipes: typeof machineRecipes = options => {
 	let found = (command: string[] | undefined) =>

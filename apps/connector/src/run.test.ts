@@ -1,6 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
-import * as Permission from "./permission";
 import {
 	chmod,
 	mkdir,
@@ -9,17 +8,16 @@ import {
 	readFile,
 	realpath,
 	rm,
-	stat,
 	writeFile,
 } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
-import { checkouts } from "./checkouts";
+import { localCheckouts } from "./testing/local-checkouts";
+import { RUN_AI } from "./testing/run-ai";
 import { runWork } from "./run";
 import { AgentStore } from "./machine-store";
 import { startAiRelay } from "./ai-relay";
@@ -31,17 +29,27 @@ import { clockTime } from "@chopin/protocol/provider-wait";
 import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { ended } from "./testing/ended";
-import { githubRefusal, STOPPED } from "./told-chopin";
+import { githubRefusal, NO_ROOM, STOPPED } from "./told-chopin";
+import { awaitingStart, NoRoom } from "./sandbox";
+import { NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+/** The CHOPIN_TEST_* variables a test set for its fake agent. */
+function testEnvironment() {
+	return Object.fromEntries(
+		Object.entries(process.env).filter((entry): entry is [string, string] =>
+			entry[0].startsWith("CHOPIN_TEST_") && entry[1] !== undefined
+		),
+	);
+}
+
 /** Run one implementation claim against a fixture repository and record connector calls. */
 async function run(
 	build: {
 		kind?: "rebuild";
-		live?: boolean;
 		/** As Chopin claims a build whose document has no choice unless given; undefined sends none. */
 		modelChoice?: { model?: string; thinkingLevel?: string } | undefined;
 		/** As a Chopin that takes a failed build's `retryAt` claims one. */
@@ -86,7 +94,6 @@ async function run(
 				repositoryId: "R_repo",
 				checkout: { repository: "org/repo", commit: git(root, "rev-parse", "HEAD") },
 			},
-			live: build.live,
 			title: "Margin landing page",
 			runToken: "token",
 			...("modelChoice" in build
@@ -95,7 +102,7 @@ async function run(
 			...(build.takesRetryAt ? { takesRetryAt: true } : {}),
 		}, {
 			sandbox: HOST_SANDBOX,
-			checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+			checkouts: localCheckouts({ "org/repo": root }),
 			directory: state,
 			command: [
 				process.execPath,
@@ -106,7 +113,11 @@ async function run(
 			signal,
 			heartbeatMs: 20,
 			github: request => testGitHubToken(request.folder),
+			ai: RUN_AI,
 			...options,
+			// What a test tells its fake agent reaches it as an operator's --env does, as a run's agent
+			// takes nothing of the connector's own environment.
+			env: { ...testEnvironment(), ...options.env },
 		});
 		await inspect?.({ root, state, id });
 		return { id, documentId, calls, sent, branches: git(root, "branch", "--list", "chopin/*") };
@@ -145,6 +156,25 @@ test("the controller keeps the claimed document on every rebuild renewal and sta
 	for (let [, args] of sent) expect(args.documentId).toBe(documentId);
 });
 
+test("a build its machine's pool had no room for in time tells Chopin so, in the sentence Chopin puts it back in line for, never naming what the machine runs", async () => {
+	let refusal =
+		"Not run: for 10 minutes this machine had no room for another agent: 2 agents (the build x, the Planner of y) use 8 GiB of its 8 GiB memory limit.";
+	// The agent's launch waits for room, and ends once it has waited too long.
+	let full = hostSandbox({
+		spawn: () =>
+			awaitingStart("pipe", async () => {
+				throw new NoRoom(refusal);
+			}),
+	});
+	let { id, calls } = await run({}, [], () => ({}), undefined, { sandbox: full });
+	expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+		"report_implementation_build",
+		{ id, state: "failed", error: NO_ROOM },
+	]);
+	expect<string>(NO_ROOM).toBe(NO_ROOM_RUN);
+	expect(JSON.stringify(calls)).not.toContain("the Planner of y");
+});
+
 test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
 	let abort = new AbortController();
 	setTimeout(() => abort.abort(), 900);
@@ -161,24 +191,16 @@ test("a build's agent has no time limit: it works on until it ends its turn or s
 	expect(JSON.stringify(calls)).not.toContain("so chopin stopped it");
 });
 
-test("a living document's first build gets a prompt without verification or revision", async () => {
-	let { id, calls } = await run({ live: true }, ["--live"]);
-	expect(calls.filter(([name]) => name !== "renew_implementation_build").at(-1)).toEqual([
-		"report_implementation_build",
-		{ id, state: "stopped" },
-	]);
-});
-
 test.skipIf(process.platform === "win32")(
 	"the agent runs with the --env connect saved",
 	async () => {
 		let file = join(await mkdtemp(join(tmpdir(), "chopin-env-")), "seen");
 		let implementer = new URL("./testing/fake-implementer.ts", import.meta.url).pathname;
-		let { calls } = await run({ live: true }, [], undefined, undefined, {
+		let { calls } = await run({}, [], undefined, undefined, {
 			command: [
 				"/bin/sh",
 				"-c",
-				'printf %s "$SOME_FLAG" > "$0"; exec "$1" "$2" --live',
+				'printf %s "$SOME_FLAG" > "$0"; exec "$1" "$2" --end-turn',
 				file,
 				process.execPath,
 				implementer,
@@ -191,12 +213,12 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
-test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its microVM reaches it", async () => {
+test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its sandbox reaches it", async () => {
 	let file = join(await mkdtemp(join(tmpdir(), "chopin-servers-")), "servers");
 	let sandbox = hostSandbox({
 		reached: value => value.replace("http://127.0.0.1:1", "http://host.chopin.internal:1"),
 	});
-	await run({ live: true }, ["--live"], undefined, undefined, {
+	await run({}, ["--end-turn"], undefined, undefined, {
 		sandbox,
 		env: { CHOPIN_TEST_SERVERS: file },
 	});
@@ -209,11 +231,11 @@ test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its 
 	);
 });
 
-test.each([true, false])(
-	"an investigation (spike=%s) uploads an image from its own repository through its run's bridge, and none from outside it",
-	async spike => {
-		let root = await mkdtemp(join(tmpdir(), "chopin-spike-"));
-		let state = await mkdtemp(join(tmpdir(), "chopin-spike-state-"));
+test(
+	"an investigation uploads an image from its own repository through its run's bridge, and none from outside it",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "chopin-images-"));
+		let state = await mkdtemp(join(tmpdir(), "chopin-images-state-"));
 		let received: Array<[string, Record<string, unknown>]> = [];
 		let terminal = captured();
 		let chopin = Bun.serve({
@@ -229,7 +251,7 @@ test.each([true, false])(
 				server.setRequestHandler(ListToolsRequestSchema, () => ({
 					tools: [
 						"upload_investigation_image",
-						spike ? "submit_spike_result" : "submit_investigation_result",
+						"submit_investigation_result",
 					].map(name => ({
 						name,
 						inputSchema: { type: "object" as const },
@@ -264,14 +286,12 @@ test.each([true, false])(
 			} as unknown as Awaited<ReturnType<typeof remote>>;
 			let id = crypto.randomUUID();
 			await runWork(api, "experiment", {
-				spike,
-				passage: "We are not sure a CSS-only fade-in on the heading works without JavaScript.",
 				generation: 1,
 				runToken: "run-token",
 				input: {
 					id,
 					documentId: crypto.randomUUID(),
-					brief: "Prototype the passage",
+					brief: "Show the heading",
 					source: {
 						repositoryId: "R_repo",
 						repository: "org/repo",
@@ -283,29 +303,27 @@ test.each([true, false])(
 				},
 			}, {
 				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+				checkouts: localCheckouts({ "org/repo": root }),
 				directory: state,
 				command: [
 					process.execPath,
 					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
-					spike ? "--spike" : "--images",
+					"--images",
 				],
 				url: `http://127.0.0.1:${chopin.port}`,
 				signal: new AbortController().signal,
 				output: terminal.output,
 				github: request => testGitHubToken(request.folder),
+				ai: RUN_AI,
 			});
-			expect(terminal.out()).toContain(
-				spike
-					? "› Prototyping We are not sure a CSS-only fade-in on the heading works without JavaScript.\n"
-					: "› Investigating Prototype the passage\n",
-			);
+			// What it is about stays in Chopin: the terminal names it by its id.
+			expect(terminal.out()).toContain(`› Investigating ${id}\n`);
 			expect(calls.filter(name => name !== "renew_experiment"), terminal.err()).toEqual([
 				"complete_experiment",
 			]);
 			expect(received.map(([name]) => name)).toEqual([
 				"upload_investigation_image",
-				spike ? "submit_spike_result" : "submit_investigation_result",
+				"submit_investigation_result",
 			]);
 			expect(received[0][1]).toEqual({ data: "iVBORw0KGgo=", mimeType: "image/png" });
 		} finally {
@@ -468,10 +486,13 @@ function captured() {
 	return { output, out: () => out, err: () => err };
 }
 
-test("a rebuild's job line says it builds changes for the document", async () => {
+test("a rebuild's job line says it builds changes, naming it by its id", async () => {
 	let terminal = captured();
-	await run({ kind: "rebuild" }, ["--rebuild"], () => ({}), undefined, { output: terminal.output });
-	expect(terminal.out()).toContain("› Building changes for Margin landing page\n");
+	let { id } = await run({ kind: "rebuild" }, ["--rebuild"], () => ({}), undefined, {
+		output: terminal.output,
+	});
+	expect(terminal.out()).toContain(`› Building changes for ${id}\n`);
+	expect(terminal.out()).not.toContain("Margin landing page");
 });
 
 /** Runs a build whose claim carries `modelChoice` on the fake agent offering models; what it ran on and said. */
@@ -574,7 +595,7 @@ test("Ctrl-C prints that the run stopped from the connector terminal, not a fail
 		controller.signal,
 		{ output: terminal.output },
 	);
-	expect(terminal.out()).toContain("› Building Margin landing page\n");
+	expect(terminal.out()).toMatch(/› Building [0-9a-f-]{36}\n/);
 	expect(terminal.out()).toContain("✗ Stopped from the connector terminal.");
 	expect(terminal.err()).toBe("");
 });
@@ -609,10 +630,9 @@ async function seeing<T>(body: (seen: () => Promise<Seen>) => T) {
 
 test.each([
 	["a build", {}, [] as string[]],
-	["a living document's first build", { live: true }, ["--live"]],
 	["a rebuild", { kind: "rebuild" as const }, ["--rebuild"]],
 ])(
-	"%s tells the agent its repository, a clone of its own in its microVM, and where to add worktrees",
+	"%s tells the agent its repository, a clone of its own in its sandbox, and where to add worktrees",
 	async (_name, build, flags) => {
 		await seeing(async seen => {
 			await run(build, flags, undefined, undefined, {}, async () => {
@@ -620,13 +640,13 @@ test.each([
 				let work = HOST_SANDBOX.work;
 				expect(cwd).toBe(join(work, "repo"));
 				expect(prompt).toContain(
-					`Your repository is ${join(work, "repo")}, a clone of its own in this machine's microVM.`,
+					`Your repository is ${join(work, "repo")}, a clone of its own in this machine's sandbox.`,
 				);
 				expect(prompt).toContain(
 					`For extra worktrees, as for concurrent PRs, add them with \`git worktree add\` inside ${work}.`,
 				);
 				expect(prompt).toContain(
-					"Everything in the microVM, uncommitted changes included, is gone",
+					"Everything in the sandbox, uncommitted changes included, is gone",
 				);
 				// Pull requests it opens are drafts; it never merges.
 				expect(prompt).toContain(
@@ -647,17 +667,17 @@ test.each([
 );
 
 test.skipIf(process.platform === "win32")(
-	"a build's agent works in a clone of its own at the run's commit, on its branch, reading the checkout's objects, and leaves nothing in the person's repository",
+	"a build's agent works in a clone of its own at the run's commit, on its branch, reading its launch's own clone's objects, and leaves nothing in the repository it came from",
 	async () => {
 		await seeing(seen =>
-			run({}, [], undefined, undefined, {}, async ({ root, id }) => {
+			run({}, [], undefined, undefined, {}, async ({ root, state, id }) => {
 				let { cwd, head, branch, alternates } = await seen();
 				expect(cwd).not.toBe(root);
 				expect(head).toBe(git(root, "rev-parse", "HEAD"));
 				expect(branch).toBe(`chopin/implement-${id.slice(0, 8)}`);
-				// Its objects are the checkout's, read where they are; nothing is copied or written there.
-				expect(await realpath((await readFile(join(cwd, alternates), "utf8")).trim())).toBe(
-					await realpath(join(root, ".git", "objects")),
+				// Its objects are its launch's own clone's, in its folder, read where they are.
+				expect((await readFile(join(cwd, alternates), "utf8")).trim()).toStartWith(
+					join(await realpath(state), "guests"),
 				);
 				expect(
 					git(root, "worktree", "list", "--porcelain").split("\n")
@@ -806,7 +826,7 @@ async function connected(options: {
 	poll?: () => Promise<unknown>;
 	gateway?: (request: Request, name?: string) => Response | undefined;
 	flags: string[];
-	/** More of the claim, such as `live` for a living document's first build. */
+	/** More of the claim. */
 	claim?: Record<string, unknown>;
 	abort: AbortController;
 	runOptions?: Partial<Parameters<typeof runWork>[3]>;
@@ -891,7 +911,7 @@ async function connected(options: {
 			run: (api, kind, claim) =>
 				runWork(api, kind, claim, {
 					sandbox: HOST_SANDBOX,
-					checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+					checkouts: localCheckouts({ "org/repo": root }),
 					directory: state,
 					command: [
 						process.execPath,
@@ -904,6 +924,7 @@ async function connected(options: {
 					heartbeatMs: 20,
 					random: () => 0.01,
 					github: request => testGitHubToken(request.folder),
+					ai: RUN_AI,
 					...options.runOptions,
 				}),
 		});
@@ -969,8 +990,7 @@ test("a heartbeat in flight when a run finishes is cancelled without losing the 
 	let finished = Promise.withResolvers<void>();
 	let polls = 0;
 	let { registrations, out } = await connected({
-		flags: ["--live"],
-		claim: { live: true },
+		flags: ["--end-turn"],
 		abort,
 		tool(name, args) {
 			// Chopin is slow to answer a heartbeat, which is still in flight as the run finishes.
@@ -1088,13 +1108,6 @@ test("a run Chopin has ended stops its agent at once", async () => {
 	}]);
 });
 
-/** The run's journal, read before the run's folders are removed. */
-function journalOf(into: { value?: Record<string, unknown> }) {
-	return async ({ state, id }: { state: string; id: string }) => {
-		into.value = JSON.parse(await readFile(join(state, "runs", `${id}.json`), "utf8"));
-	};
-}
-
 /** How Chopin answers a renewal of the run: at once, or after `delayMs`, or by refusing. */
 type Renewal = { answer?: Record<string, unknown>; refuse?: Error; delayMs?: number };
 
@@ -1114,7 +1127,6 @@ async function launchEnded(options: {
 	renewLaunch?: () => Promise<never>;
 }) {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	let refused = 0;
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
@@ -1165,9 +1177,8 @@ async function launchEnded(options: {
 					end: async () => {},
 				},
 			},
-			journalOf(journal),
 		);
-		return { id, calls, terminal, journal: journal.value, refused };
+		return { id, calls, terminal, refused };
 	} finally {
 		await chopin.stop(true);
 	}
@@ -1192,7 +1203,7 @@ test("a rebuild whose AI launch ended as its report landed finishes, however the
 		] as Array<[string[], Renewal]>
 	) {
 		let name = `${flags} ${renewal.delayMs ?? 0}`;
-		let { id, calls, terminal, journal, refused } = await launchEnded({
+		let { id, calls, terminal, refused } = await launchEnded({
 			flags: ["--rebuild", "--last-model-call", ...flags],
 			renewal,
 		});
@@ -1201,14 +1212,13 @@ test("a rebuild whose AI launch ended as its report landed finishes, however the
 			["renew_implementation_build", { id, progress: "Preparing checkout" }],
 			["report_implementation_build", { id, state: "stopped" }],
 		]);
-		expect(journal, name).toMatchObject({ outcome: { state: "finished" } });
 		expect(terminal.out(), name).toContain("  ✓ Finished\n");
 		expect(terminal.err(), name).toBe("");
 	}
 });
 
 test("a landed rebuild's agent still at its turn is cancelled, and the rebuild finishes", async () => {
-	let { id, calls, journal } = await launchEnded({
+	let { id, calls } = await launchEnded({
 		flags: ["--rebuild", "--last-model-call", "--wait-after-call"],
 		renewal: LANDED,
 	});
@@ -1216,11 +1226,10 @@ test("a landed rebuild's agent still at its turn is cancelled, and the rebuild f
 		id,
 		state: "stopped",
 	}]);
-	expect(journal).toMatchObject({ outcome: { state: "finished" } });
 });
 
 test("a rebuild whose landing the heartbeat heard first asks Chopin nothing more when its launch ends", async () => {
-	let { id, calls, journal } = await launchEnded({
+	let { id, calls } = await launchEnded({
 		flags: ["--rebuild", "--slow", "--last-model-call"],
 		renewal: LANDED,
 		heartbeatMs: 20,
@@ -1229,7 +1238,6 @@ test("a rebuild whose landing the heartbeat heard first asks Chopin nothing more
 		["renew_implementation_build", { id, progress: "Preparing checkout" }],
 		["report_implementation_build", { id, state: "stopped" }],
 	]);
-	expect(journal).toMatchObject({ outcome: { state: "finished" } });
 });
 
 test("a rebuild whose AI launch ended before its report landed fails, saying so, however Chopin answers and the turn ends", async () => {
@@ -1243,7 +1251,7 @@ test("a rebuild whose AI launch ended before its report landed fails, saying so,
 		] as Array<[string[], Renewal]>
 	) {
 		let name = `${flags} ${JSON.stringify(renewal)}`;
-		let { id, calls, terminal, journal } = await launchEnded({
+		let { id, calls, terminal } = await launchEnded({
 			flags: ["--rebuild", "--last-model-call", ...flags],
 			renewal,
 		});
@@ -1252,7 +1260,6 @@ test("a rebuild whose AI launch ended before its report landed fails, saying so,
 			state: "failed",
 			error: ENDED,
 		}]);
-		expect(journal, name).toMatchObject({ outcome: { state: "failed", error: ENDED } });
 		expect(terminal.err(), name).toContain(`✗ Failed: ${ENDED}`);
 	}
 });
@@ -1292,7 +1299,7 @@ test("a first build whose AI launch ends fails at once, asking Chopin nothing", 
 });
 
 test("a rebuild whose launch Chopin refused to renew, after its report landed, finishes", async () => {
-	let { id, calls, journal } = await launchEnded({
+	let { id, calls } = await launchEnded({
 		flags: ["--hang"],
 		renewal: LANDED,
 		// Due for renewal at once, which Chopin refuses for good: the launch ended with the run.
@@ -1303,11 +1310,10 @@ test("a rebuild whose launch Chopin refused to renew, after its report landed, f
 		["renew_implementation_build", { id, progress: "Preparing checkout" }],
 		["report_implementation_build", { id, state: "stopped" }],
 	]);
-	expect(journal).toMatchObject({ outcome: { state: "finished" } });
 });
 
 test("a rebuild a person stopped in Chopin, heard as its launch ends, reads as stopped", async () => {
-	let { calls, terminal, journal } = await launchEnded({
+	let { calls, terminal } = await launchEnded({
 		flags: ["--rebuild", "--last-model-call"],
 		renewal: {
 			refuse: new ConnectorError("build-stopped", "build-stopped: Stopped in Chopin by @ana."),
@@ -1315,9 +1321,6 @@ test("a rebuild a person stopped in Chopin, heard as its launch ends, reads as s
 	});
 	expect(terminal.out()).toContain("  ✗ Stopped in Chopin by @ana.\n");
 	expect(terminal.err()).toBe("");
-	expect(journal).toMatchObject({
-		outcome: { state: "stopped", reason: "Stopped in Chopin by @ana." },
-	});
 	// Chopin ended the build itself, so there is nothing to report back.
 	expect(calls.at(-1)?.[0]).toBe("renew_implementation_build");
 });
@@ -1387,11 +1390,10 @@ test("a rebuild that ends while its relay still asks Chopin about its launch ask
 	}
 });
 
-const LIMITED = "Its AI provider's rate limit was reached (HTTP 429).";
+const LIMITED = "Its AI provider's rate limit was reached (HTTP 429, openai).";
 
-test("a build whose agent's provider asked for a longer wait than it makes tells Chopin only why and when, and its terminal the agent's words", async () => {
+test("a build whose agent's provider asked for a longer wait than it makes tells Chopin, and its terminal, only why and when", async () => {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	let before = Date.now();
 	let { id, calls } = await run(
 		{ takesRetryAt: true },
@@ -1399,7 +1401,6 @@ test("a build whose agent's provider asked for a longer wait than it makes tells
 		() => ({}),
 		undefined,
 		{ output: terminal.output },
-		journalOf(journal),
 	);
 	let report = calls.at(-1)!;
 	expect(report).toEqual(["report_implementation_build", {
@@ -1411,12 +1412,10 @@ test("a build whose agent's provider asked for a longer wait than it makes tells
 	let retryAt = report[1].retryAt as number;
 	expect(retryAt).toBeGreaterThanOrEqual(before + 1_200_000);
 	expect(retryAt).toBeLessThanOrEqual(Date.now() + 1_200_000);
-	// The machine's terminal and journal say when, on its own clock, and what the agent said,
-	// without Atomic's retry limit, which nobody in Chopin can change.
-	let said = `${LIMITED} Try again at ${clockTime(retryAt, Date.now())}. `
-		+ "Its agent said: Provider rate limit reached (HTTP 429).";
+	// The machine's terminal says when, on its own clock; what the agent said stays out of it.
+	let said = `${LIMITED} Try again at ${clockTime(retryAt, Date.now())}.`;
 	expect(terminal.err()).toContain(`✗ Failed: ${said}`);
-	expect(journal.value).toMatchObject({ outcome: { state: "failed", error: said } });
+	expect(terminal.err()).not.toContain("Its agent said");
 });
 
 test("a Chopin that takes no time for a failed build is told when to try again in its words, as a time in UTC", async () => {
@@ -1449,13 +1448,13 @@ test("a provider's words for a failed turn never reach Chopin, whatever credenti
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
 		id,
 		state: "failed",
-		error: "Its AI provider refused the sign-in or key it was given (HTTP 401).",
+		error: "Its AI provider refused the sign-in or key it was given (HTTP 401, openai).",
 	}]);
 	let payload = JSON.stringify(sent);
 	for (let secret of [...secrets, deploy]) expect(payload).not.toContain(secret);
-	// The agent's words stay on this machine, in its terminal, with what it knows to be secret masked.
-	expect(terminal.err()).toContain("Its agent said: 401: {");
-	expect(terminal.err()).not.toContain(deploy);
+	// The agent's words stay out of this terminal and the machine's log too.
+	expect(terminal.err()).not.toContain("Its agent said");
+	for (let secret of [...secrets, deploy]) expect(terminal.err()).not.toContain(secret);
 });
 
 test("a failed build names the provider and model Chopin gave it, never those its agent names", async () => {
@@ -1501,7 +1500,9 @@ test("a failed build names the provider and model Chopin gave it, never those it
 	expect(await failed({}, granted)).toStartWith(
 		"Its AI provider's rate limit was reached (HTTP 429, github-copilot).",
 	);
-	expect(await failed({})).toStartWith("Its AI provider's rate limit was reached (HTTP 429).");
+	expect(await failed({})).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, openai).",
+	);
 });
 
 test("a build whose agent's model reached its output limit says so", async () => {
@@ -1509,7 +1510,7 @@ test("a build whose agent's model reached its output limit says so", async () =>
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
 		id,
 		state: "failed",
-		error: "Its agent's model reached the most it may write in one reply.",
+		error: "Its agent's model reached the most it may write in one reply (openai).",
 	}]);
 });
 
@@ -1518,13 +1519,12 @@ test("a build whose agent's model refused to go on says so", async () => {
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
 		id,
 		state: "failed",
-		error: "Its agent's model refused to go on.",
+		error: "Its agent's model refused to go on (openai).",
 	}]);
 });
 
 test("a build a person stopped in Chopin says who stopped it, as a stop and not a failure", async () => {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	let { calls } = await run(
 		{},
 		["--hang"],
@@ -1536,24 +1536,18 @@ test("a build a person stopped in Chopin says who stopped it, as a stop and not 
 		},
 		undefined,
 		{ output: terminal.output },
-		journalOf(journal),
 	);
 	expect(terminal.out()).toContain("  ✗ Stopped in Chopin by @ana.\n");
 	expect(terminal.err()).toBe("");
 	// Chopin ended the build itself, so there is nothing to report back.
 	expect(calls.at(-1)?.[0]).toBe("renew_implementation_build");
-	expect(journal.value).toMatchObject({
-		state: "finished",
-		outcome: { state: "stopped", reason: "Stopped in Chopin by @ana." },
-	});
 });
 
-test("a build whose agent blocked a task says it is blocked and why, not Finished", async () => {
+test("a build whose agent blocked a task keeps which task and why in Chopin, out of this terminal", async () => {
 	let terminal = captured();
-	let journal: { value?: Record<string, unknown> } = {};
 	await run(
-		{ live: true },
-		["--live"],
+		{},
+		["--end-turn"],
 		name =>
 			name === "report_implementation_build"
 				? {
@@ -1563,39 +1557,17 @@ test("a build whose agent blocked a task says it is blocked and why, not Finishe
 				: {},
 		undefined,
 		{ output: terminal.output },
-		journalOf(journal),
 	);
-	expect(terminal.out()).toContain(
-		"  ✗ Blocked: “Prove it” is blocked: Missing source: the files.\n",
-	);
-	expect(terminal.out()).not.toContain("Finished");
-	expect(journal.value).toMatchObject({
-		outcome: { state: "blocked", reason: "“Prove it” is blocked: Missing source: the files" },
-	});
+	expect(terminal.out()).not.toContain("Prove it");
+	expect(terminal.out()).not.toContain("Missing source");
 });
 
-test("a build that delivered names its pull requests when it finishes", async () => {
-	let terminal = captured();
-	let url = "https://github.com/org/repo/pull/7";
-	await run(
-		{ live: true },
-		["--live"],
-		name =>
-			name === "report_implementation_build"
-				? { accepted: true, ending: { kind: "finished", pullRequests: [url], tasks: 1 } }
-				: {},
-		undefined,
-		{ output: terminal.output },
-	);
-	expect(terminal.out()).toContain(`  ✓ Finished: 1 task, ${url}\n`);
-});
-
-test("a build that goes beside others names its document on each of its lines", async () => {
+test("a build that goes beside others names itself, by its id, on each of its lines", async () => {
 	let terminal = captured();
 	let url = "https://github.com/org/repo/pull/8";
-	await run(
-		{ live: true },
-		["--live"],
+	let { id } = await run(
+		{},
+		["--end-turn"],
 		name =>
 			name === "report_implementation_build"
 				? { accepted: true, ending: { kind: "finished", pullRequests: [url], tasks: 1 } }
@@ -1604,9 +1576,11 @@ test("a build that goes beside others names its document on each of its lines", 
 		{ output: terminal.output, alongside: () => true },
 	);
 	let lines = terminal.out().split("\n").filter(Boolean);
-	expect(lines[0]).toBe("Margin landing page │ › Building Margin landing page");
-	expect(lines).toContain(`Margin landing page │   ✓ Finished: 1 task, ${url}`);
-	expect(lines.every(line => line.startsWith("Margin landing page │ "))).toBe(true);
+	let named = `${id.slice(0, 31)}… │ `;
+	expect(lines[0]).toBe(`${named}› Building ${id}`);
+	expect(lines).toContain(`${named}  ✓ Finished`);
+	expect(lines.every(line => line.startsWith(named))).toBe(true);
+	expect(terminal.out()).not.toContain(url);
 });
 
 test("a build whose agent fails to start is kept by its run, until an agent of a later run starts", async () => {
@@ -1617,7 +1591,7 @@ test("a build whose agent fails to start is kept by its run, until an agent of a
 		let failed = await run({}, ["--fail-start"], () => ({}), undefined, { failures });
 		let kept = (await connectors(base))[0]?.failures;
 		expect(kept).toEqual([expect.objectContaining({ kind: "agent", run: failed.id })]);
-		await run({ live: true }, ["--live"], () => ({}), undefined, { failures });
+		await run({}, ["--end-turn"], () => ({}), undefined, { failures });
 		expect((await connectors(base))[0]?.failures).toBeUndefined();
 	} finally {
 		await release();
@@ -1683,38 +1657,6 @@ test("a build's activity names a shell command's step without the command", asyn
 	}
 }, 20_000);
 
-test("activity follows tool updates after a permission is answered", async () => {
-	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-	let question = spyOn(Permission, "ask").mockResolvedValue("1");
-	let abort = new AbortController();
-	let timer = setTimeout(() => abort.abort(), 15_000);
-	try {
-		let { calls } = await run(
-			{},
-			["--hang", "--activity", "--permission-activity"],
-			(name, args) => {
-				if (name === "renew_implementation_build" && args.progress === "Checking test results") {
-					throw new ConnectorError("build-inactive", "build-inactive");
-				}
-				return {};
-			},
-			abort.signal,
-		);
-		expect(question).toHaveBeenCalledTimes(1);
-		expect(
-			calls.some(([name, args]) =>
-				name === "renew_implementation_build" && args.progress === "Checking test results"
-			),
-		).toBe(true);
-	} finally {
-		clearTimeout(timer);
-		question.mockRestore();
-		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
-		else Reflect.deleteProperty(process.stdin, "isTTY");
-	}
-}, 20_000);
-
 test("a run whose connection a restarted server forgot stops its agent and the connector", async () => {
 	let root = await mkdtemp(join(tmpdir(), "chopin-forgotten-"));
 	let state = await mkdtemp(join(tmpdir(), "chopin-forgotten-state-"));
@@ -1760,7 +1702,7 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 			run: (api, kind, claim) =>
 				runWork(api, kind, claim, {
 					sandbox: HOST_SANDBOX,
-					checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
+					checkouts: localCheckouts({ "org/repo": root }),
 					directory: state,
 					command: [
 						process.execPath,
@@ -1771,6 +1713,7 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 					signal,
 					output,
 					github: request => testGitHubToken(request.folder),
+					ai: RUN_AI,
 					heartbeatMs: 20,
 					random: () => 0.01,
 					forgetMs: 300,
@@ -1918,12 +1861,8 @@ test.skipIf(process.platform === "win32")(
 				github: undefined,
 				output: createOutput(capture, capture, {}),
 			}, async ({ state }) => {
-				// The tokens were the run's alone, and go with it.
-				let runs = join(state, "runs");
-				let left = await readdir(runs);
-				for (let name of left.filter(name => name.endsWith(".tokens"))) {
-					expect(await readdir(join(runs, name))).toEqual([]);
-				}
+				// The tokens were the run's alone, and go with its folder.
+				expect(await readdir(join(state, "guests")).catch(() => [])).toEqual([]);
 			});
 			expect(chopin.asked).toEqual([{
 				repository: "org/repo",
@@ -2010,185 +1949,6 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
-
-test.skipIf(process.platform === "win32")(
-	"a prototype run in a registered checkout fetches its commit with the machine's token, for that fetch alone: the person's credential helper never runs and the agent is given no token",
-	async () => {
-		let token = `ghu_${"S".repeat(36)}`;
-		let chopin = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			async fetch(request) {
-				if (new URL(request.url).pathname !== "/api/connector/github-token") {
-					return new Response(null, { status: 404 });
-				}
-				expect(await request.json()).toMatchObject({ repository: "org/repo", purpose: "run" });
-				return Response.json({ token, expiresAt: Date.now() + 8 * 3_600_000, identity: BOT });
-			},
-		});
-		let scratch = await mkdtemp(join(tmpdir(), "chopin-spike-token-"));
-		let state = join(scratch, "state");
-		let real = Bun.which("git")!;
-		let plain = (cwd: string, ...args: string[]) => {
-			let result = spawnSync(real, [
-				"-c",
-				"user.name=Fixture",
-				"-c",
-				"user.email=fixture@example.test",
-				"-c",
-				"commit.gpgsign=false",
-				...args,
-			], { cwd, encoding: "utf8" });
-			if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
-			return result.stdout.trim();
-		};
-		// The repository's private remote, which has a commit the person's checkout has not fetched.
-		let upstream = join(scratch, "upstream");
-		let root = join(scratch, "checkout");
-		await mkdir(upstream);
-		plain(upstream, "init", "-q", "-b", "main");
-		await writeFile(join(upstream, "source.txt"), "one");
-		plain(upstream, "add", ".");
-		plain(upstream, "commit", "-qm", "one");
-		plain(scratch, "clone", "-q", upstream, root);
-		plain(root, "remote", "set-url", "origin", "git@github.com:org/repo.git");
-		await writeFile(join(upstream, "source.txt"), "two");
-		plain(upstream, "commit", "-qam", "two");
-		let commit = plain(upstream, "rev-parse", "HEAD");
-		expect(spawnSync(real, ["cat-file", "-e", commit], { cwd: root }).status).not.toBe(0);
-		// A git that stands in for GitHub's private HTTPS remote: a fetch of origin succeeds only
-		// when the credentials Git would send are the machine's token, as a 401 would otherwise
-		// refuse it, and it records what it was shown.
-		let bin = join(scratch, "bin");
-		await mkdir(bin);
-		let shown = join(scratch, "shown");
-		await writeFile(
-			join(bin, "git"),
-			`#!/bin/sh
-if [ "$1" = fetch ] && [ "$2" = origin ]; then
-	filled=$(printf 'protocol=https\nhost=github.com\n\n' | "${real}" credential fill 2>/dev/null) || {
-		echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2
-		exit 128
-	}
-	printf '%s\n' "$filled" > "${shown}"
-	case "$filled" in
-		*"password=${token}"*) ;;
-		*) echo "fatal: Authentication failed for 'https://github.com/org/repo.git/'" >&2; exit 128 ;;
-	esac
-	shift 2
-	GIT_ALLOW_PROTOCOL=file exec "${real}" fetch "${upstream}" "$@"
-fi
-exec "${real}" "$@"
-`,
-			{ mode: 0o755 },
-		);
-		// The person's own credential helper, which a connector's git must never run.
-		let helper = join(scratch, "helper-ran");
-		let global = join(scratch, "gitconfig");
-		await writeFile(
-			global,
-			`[credential]\n\thelper = "!f() { touch '${helper}'; echo username=person; echo password=theirs; }; f"\n`,
-		);
-		let seen = join(scratch, "agent");
-		let saved = {
-			GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-			PATH: process.env.PATH,
-			GH_TOKEN: process.env.GH_TOKEN,
-			GITHUB_TOKEN: process.env.GITHUB_TOKEN,
-		};
-		process.env.GIT_CONFIG_GLOBAL = global;
-		process.env.PATH = `${bin}:${process.env.PATH}`;
-		delete process.env.GH_TOKEN;
-		delete process.env.GITHUB_TOKEN;
-		let terminal = captured();
-		let calls: string[] = [];
-		let api = {
-			call: async (name: string) => {
-				calls.push(name);
-				return {};
-			},
-		} as unknown as Awaited<ReturnType<typeof remote>>;
-		try {
-			await runWork(api, "experiment", {
-				spike: true,
-				passage: "We are not sure a CSS-only fade-in on the heading works without JavaScript.",
-				generation: 1,
-				runToken: "run-token",
-				input: {
-					id: crypto.randomUUID(),
-					documentId: crypto.randomUUID(),
-					brief: "Prototype the passage",
-					source: { repositoryId: "R_repo", repository: "org/repo", commit },
-					context: "",
-					requester: "a",
-					authorizer: "a",
-				},
-			}, {
-				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
-				directory: state,
-				// What the agent has when it starts: its environment, and the folder its tokens are in.
-				command: [
-					"/bin/sh",
-					"-c",
-					`{ printf 'GH_TOKEN=%s\\nGITHUB_TOKEN=%s\\n' "$GH_TOKEN" "$GITHUB_TOKEN"; `
-					+ `printf 'tokens=%s\\n' "$(ls "$PWD.tokens" | tr '\\n' ' ')"; } > "$0"; exec "$1" "$2" --no-result`,
-					seen,
-					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
-				],
-				url: `http://127.0.0.1:${chopin.port}`,
-				machine: `chopin_m_${"M".repeat(43)}`,
-				signal: new AbortController().signal,
-				output: terminal.output,
-			});
-			expect(terminal.err()).toBe("");
-			expect(calls.filter(name => name !== "renew_experiment")).toEqual(["complete_experiment"]);
-			// The commit is in the person's checkout now, fetched with what Git was shown.
-			expect(spawnSync(real, ["cat-file", "-e", commit], { cwd: root }).status).toBe(0);
-			expect((await readFile(shown, "utf8")).split("\n")).toEqual(
-				expect.arrayContaining(["username=x-access-token", `password=${token}`]),
-			);
-			expect(existsSync(helper)).toBe(false);
-			// The agent never pushes and is given no token: not in its environment, nor on disk.
-			expect(await readFile(seen, "utf8")).toBe("GH_TOKEN=\nGITHUB_TOKEN=\ntokens=\n");
-		} finally {
-			for (let [name, value] of Object.entries(saved)) {
-				if (value === undefined) delete process.env[name];
-				else process.env[name] = value;
-			}
-			await chopin.stop(true);
-			await rm(scratch, { recursive: true, force: true });
-		}
-	},
-);
-
-test("a run Chopin hands no AI grant starts its agent on the owner's setup, as before", async () => {
-	let folder = await mkdtemp(join(tmpdir(), "chopin-ai-none-"));
-	let report = join(folder, "report.json");
-	try {
-		let asked: string[] = [];
-		await run({}, [], undefined, undefined, {
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
-			env: {
-				AI_AGENT_REPORT: report,
-				OPENAI_API_KEY: "sk-owner",
-				ATOMIC_CODING_AGENT_DIR: "/owner",
-			},
-			ai: {
-				launch: async run => void asked.push(run),
-				end: async () => {},
-			},
-		});
-		expect(asked).toEqual(["token"]);
-		let { env } = JSON.parse(await readFile(report, "utf8"));
-		expect(env.OPENAI_API_KEY).toBe("sk-owner");
-		expect(env.ATOMIC_CODING_AGENT_DIR).toBe("/owner");
-		expect(env.OPENAI_BASE_URL).toBeUndefined();
-	} finally {
-		await rm(folder, { recursive: true, force: true });
-	}
-});
 
 test("a run handed AI grants gives its agent stand-ins through the relay and its own state, and ends the launch", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-ai-granted-"));
@@ -2299,7 +2059,7 @@ test("a run on people's AI accounts keeps its agent's sessions in a login of its
 			command: [atomic],
 			env: { AI_AGENT_REPORT: report },
 			agentStore: new AgentStore(
-				{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
+				"postgresql://db.example.com:5432/m_1",
 				adapter,
 				{ url: `http://127.0.0.1:${chopin.port}`, machine: "chopin_m_token" },
 			),
@@ -2798,101 +2558,4 @@ test("a build whose agent has exited renews no credential and sends no heartbeat
 	expect(log.slice(0, landed)).toContain("launch ended");
 	expect(log.slice(log.indexOf("report")).filter(item => item === "launch" || item === "heartbeat"))
 		.toEqual([]);
-});
-
-test("a permission question too long for the terminal shows its head, says how much more there is, and names a file of the owner's alone that holds all of it", async () => {
-	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-	let question = spyOn(Permission, "ask").mockResolvedValue("1");
-	let terminal = captured();
-	let abort = new AbortController();
-	try {
-		// What the file holds as the person is asked, while the run that wrote it goes on.
-		let kept: { file: string; mode: number; folder: number; whole: string } | undefined;
-		let asked = new Promise<void>(resolve =>
-			question.mockImplementation(async () => {
-				let file = terminal.out().match(/is in (\S+\.txt): read it before you answer/)?.[1] ?? "";
-				kept = {
-					file,
-					mode: (await stat(file)).mode & 0o777,
-					folder: (await stat(dirname(file))).mode & 0o777,
-					whole: await readFile(file, "utf8"),
-				};
-				resolve();
-				return "1";
-			})
-		);
-		let running = run(
-			{},
-			["--hang", "--activity", "--permission-flood"],
-			() => ({}),
-			abort.signal,
-			{
-				output: terminal.output,
-			},
-		);
-		await asked;
-		abort.abort();
-		await running;
-		let shown = terminal.out();
-		let prompt = shown.slice(shown.indexOf("  Allow execute: a long script?"));
-		let all = prompt.split("\n");
-		let lines = all.slice(0, all.findIndex(line => line.startsWith("  … ")) + 1);
-		expect(lines).toHaveLength(100);
-		expect(lines[0]).toBe("  Allow execute: a long script?");
-		expect(lines[1]).toBe("    $ echo step 0");
-		let more = lines.at(-1)!.match(
-			/^  … 204 more lines not shown\. All of what the agent asks is in (\S+\.txt): read it before you answer\.$/,
-		);
-		expect(more, lines.at(-1)).not.toBeNull();
-		expect(kept?.file).toBe(more![1]!);
-		expect(kept?.file).toEndWith(".permissions/1.txt");
-		expect(kept?.mode).toBe(0o600);
-		expect(kept?.folder).toBe(0o700);
-		expect(kept?.whole).toContain("  echo step 299\n  rm -rf ~/precious\n1. Allow once\n");
-		expect(kept?.whole).not.toContain("\x1b");
-	} finally {
-		abort.abort();
-		question.mockRestore();
-		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
-		else Reflect.deleteProperty(process.stdin, "isTTY");
-	}
-});
-
-test("a permission question shows the command and its options as the agent's own output is: the run's secrets masked, even split by an escape, and no escape left", async () => {
-	let secret = "deploy-secret-value-1234";
-	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-	let question = spyOn(Permission, "ask").mockResolvedValue("1");
-	let terminal = captured();
-	let abort = new AbortController();
-	try {
-		let asked = new Promise<void>(resolve =>
-			question.mockImplementation(async () => (resolve(), "1"))
-		);
-		let running = run(
-			{},
-			["--hang", "--activity", "--permission-secret"],
-			() => ({}),
-			abort.signal,
-			{
-				output: terminal.output,
-				env: { DEPLOY_KEY: secret },
-			},
-		);
-		await asked;
-		abort.abort();
-		await running;
-		let shown = terminal.out() + terminal.err();
-		expect(shown).toContain("$ deploy --key [redacted]");
-		expect(shown).toContain("1. Allow deploy --key [redacted]");
-		expect(shown).not.toContain(secret);
-		expect(shown).not.toContain("\x1b");
-		expect(shown).not.toContain("\x07");
-	} finally {
-		abort.abort();
-		question.mockRestore();
-		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
-		else Reflect.deleteProperty(process.stdin, "isTTY");
-	}
 });

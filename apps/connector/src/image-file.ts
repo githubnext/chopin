@@ -5,7 +5,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 export const MAX_IMAGE_FILE_BYTES = 1024 * 1024;
 
 const TOO_LARGE =
-	"Take a smaller screenshot (a 1280x800 viewport PNG of the running prototype) and upload that.";
+	"Take a smaller screenshot (a 1280x800 viewport PNG of the running app) and upload that.";
 
 function mimeType(bytes: Uint8Array): string | undefined {
 	let ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));

@@ -2,9 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -14,11 +14,11 @@ import { join } from "node:path";
 
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 
-import { checkouts } from "../../../connector/src/checkouts";
 import { endMachineAiLaunch, machineAiLaunch } from "../../../connector/src/machine";
 import { createOutput } from "../../../connector/src/output";
 import { runWork } from "../../../connector/src/run";
 import { hostSandbox } from "../../../connector/src/testing/host-sandbox";
+import { localCheckouts } from "../../../connector/src/testing/local-checkouts";
 import { testGitHubToken } from "../../../connector/src/testing/github-grant";
 import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
@@ -31,8 +31,8 @@ import { storedMachineMay } from "../testing/machine-may";
 /**
  * A run on a paired machine handed its AI launch, end to end: Chopin's own credential store and
  * proxy, the connector's request for the launch and its relay, and an agent that calls its model
- * as a coding agent does. The agent starts on the host (see `hostSandbox`): what its microVM keeps
- * from its sight is the connector's microVM tests' to show.
+ * as a coding agent does. The agent starts on the host (see `hostSandbox`): what its sandbox keeps
+ * from its sight is the connector's MXC tests' to show.
  */
 let usable = process.platform !== "win32";
 let scratch = usable ? realpathSync(mkdtempSync("/var/tmp/chopin-ai-handoff-")) : "";
@@ -234,7 +234,7 @@ test.skipIf(!usable)(
 					},
 				},
 				{
-					checkouts: checkouts({ directory: state, registered: { "octo-org/score": checkout } }),
+					checkouts: localCheckouts({ "octo-org/score": checkout }),
 					directory: state,
 					command: [agent],
 					url: origin,
@@ -255,10 +255,6 @@ test.skipIf(!usable)(
 				},
 			);
 			expect(calls, said).toContain("complete_experiment");
-			let runs = join(state, "runs");
-			// The run's own folder, which its agent's state is named from.
-			let worktree = readdirSync(runs).filter(name => name.endsWith(".agent"))
-				.map(name => join(runs, name.slice(0, -".agent".length)))[0];
 			let report = JSON.parse(
 				readFileSync(join(sandbox.work, "score", "ai-report.json"), "utf8"),
 			);
@@ -276,7 +272,11 @@ test.skipIf(!usable)(
 			// It was handed a stand-in, its own state directory, and nothing of anyone's credentials.
 			let [launch] = handed;
 			expect(report.env.OPENAI_API_KEY).toStartWith("chopin_ai_");
-			expect(report.env.ATOMIC_CODING_AGENT_DIR).toBe(join(`${worktree}.agent`, "atomic"));
+			// The run's own agent state, in its launch's folder, removed with it.
+			let atomic = report.env.ATOMIC_CODING_AGENT_DIR as string;
+			expect(atomic).toStartWith(join(state, "guests") + "/");
+			expect(atomic).toEndWith(".agent/atomic");
+			expect(existsSync(atomic)).toBe(false);
 			let held = JSON.stringify({ env: report.env, state: report.state });
 			for (
 				let secret of [
@@ -291,7 +291,7 @@ test.skipIf(!usable)(
 			) {
 				expect(held).not.toContain(secret);
 			}
-			let models = JSON.parse(report.state[join(`${worktree}.agent`, "atomic", "models.json")]);
+			let models = JSON.parse(report.state[join(atomic, "models.json")]);
 			expect(models.providers.openai).toEqual({
 				baseUrl: report.env.OPENAI_BASE_URL,
 				apiKey: "$OPENAI_API_KEY",

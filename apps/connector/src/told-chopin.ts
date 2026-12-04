@@ -6,6 +6,7 @@
  */
 
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
+import { NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
 
 declare const TOLD: unique symbol;
 
@@ -21,6 +22,9 @@ export const NO_AI_ACCOUNT = sentence(NO_AI_ACCOUNT_RUN);
 /** Chopin couldn't finish checking the person's AI accounts. */
 export const AI_ACCOUNT_UNCHECKED = sentence(AI_ACCOUNT_UNCHECKED_RUN);
 
+/** The machine's pool had no room for the run's agent in time: Chopin puts a build back in its line. */
+export const NO_ROOM = sentence(NO_ROOM_RUN);
+
 /** A person's Ctrl-C at the connector's terminal. */
 export const STOPPED = sentence("Stopped from the connector terminal.");
 /** An investigation whose agent finished its turn without submitting its result. */
@@ -31,7 +35,7 @@ export const NO_RESULT = sentence(
 export const BUILD_FAILED = sentence(
 	"Local implementation failed. Inspect the connector terminal.",
 );
-/** What Chopin is told of an investigation or prototype that failed on this machine. */
+/** What Chopin is told of an investigation that failed on this machine. */
 export const WORK_FAILED = sentence("Local work failed. Inspect the connector terminal.");
 /** Chopin couldn't give the run its AI models for now. */
 export const AI_UNAVAILABLE = sentence(

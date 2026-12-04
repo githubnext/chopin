@@ -15,63 +15,21 @@ import { MachineUnsupported, WINDOWS_UNSUPPORTED_LEAD } from "./sandbox";
 import { HELPER_VERSION, HelperRefused } from "./windows-helper";
 import { MXC_RELEASE, mxcDirectory } from "./windows-mxc";
 
-test("connect says each image it builds, and that the Planner's is built now so the first document's Planner starts at once", () => {
-	let recipes = (plannerInstall?: string) => [
-		...machineRecipes({
-			command: ["my-agent", "--acp"],
-			install: ["npm install -g my-agent"],
-			...plannerInstall
-				? { plannerCommand: ["my-planner"], plannerInstall: [plannerInstall] }
-				: {},
-		}).values(),
-	];
-	expect(buildingWords(recipes())).toBe(
-		"Building my-agent's image for its microVMs (a minute or two, once).",
-	);
-	let [agent, planner] = recipes("npm install -g my-planner");
-	expect(buildingWords([agent!])).toBe(
-		"Building my-agent's image for its microVMs (a minute or two, once).",
-	);
-	expect(buildingWords([planner!])).toBe(
-		"Building the Planner's image (my-planner) for its microVMs (a minute or two, once, so the "
-			+ "first document's Planner starts at once).",
-	);
-	// A Planner command that starts the agent's own program runs from the agent's image.
-	expect(
-		buildingWords([
-			...machineRecipes({
-				command: ["node", "agent.mjs"],
-				install: ["true"],
-				plannerCommand: ["node", "planner.mjs"],
-				plannerInstall: ["true"],
-			}).values(),
-		]),
-	).toBe(
-		"Building one image for node and the Planner (node), whose installs are the same, for their "
-			+ "microVMs (a minute or two, once, so the first document's Planner starts at once).",
-	);
-	expect(buildingWords(recipes("npm install -g my-agent"))).toBe(
-		"Building one image for my-agent and the Planner (my-planner), whose installs are the same, "
-			+ "for their microVMs (a minute or two, once, so the first document's Planner starts at "
-			+ "once).",
-	);
-});
-
-test("on Windows, what connect builds is named as tools for Windows sessions, never as an image for microVMs", () => {
+test("what connect builds is named as tools for Windows sessions, and the Planner's is built now so the first document's Planner starts at once", () => {
 	let [agent, planner] = machineRecipes({
 		command: ["my-agent", "--acp"],
 		install: ["npm install -g my-agent"],
 		plannerCommand: ["my-planner"],
 		plannerInstall: ["npm install -g my-planner"],
 	}).values();
-	expect(buildingWords([agent!], "win32")).toBe(
+	expect(buildingWords([agent!])).toBe(
 		"Building my-agent's tools for its Windows sessions (a minute or two, once).",
 	);
-	expect(buildingWords([planner!], "win32")).toBe(
+	expect(buildingWords([planner!])).toBe(
 		"Building the Planner's tools (my-planner) for its Windows sessions (a minute or two, once, so "
 			+ "the first document's Planner starts at once).",
 	);
-	expect(buildingWords([agent!, planner!], "win32")).toBe(
+	expect(buildingWords([agent!, planner!])).toBe(
 		"Building one tools directory for my-agent and the Planner (my-planner), whose installs are the "
 			+ "same, for their Windows sessions (a minute or two, once, so the first document's Planner "
 			+ "starts at once).",
@@ -106,7 +64,7 @@ test("a Windows chopin in the services' session is refused before anything is do
 			server: "https://chopin.example",
 			recipes: new Map(),
 			output: createOutput(new PassThrough(), new PassThrough(), {}),
-			host: { platform: "win32", arch: "x64", exists: () => false, readWrite: () => false },
+			host: { platform: "win32", arch: "x64" },
 			signIn: async () => ({ account: "VM1\\pool", computer: "VM1", session: 0 }),
 		});
 		let refused = await opened.then(() => undefined, (error: unknown) => error);
@@ -131,14 +89,13 @@ test("a prepared Windows pool image's boot installs no MXC: it starts nothing wh
 			server: "https://chopin.example",
 			recipes: new Map(),
 			output: createOutput(new PassThrough(), new PassThrough(), {}),
-			host: { platform: "win32", arch: "x64", exists: () => false, readWrite: () => false },
+			host: { platform: "win32", arch: "x64" },
 			signIn: async () => ({
 				account: "VM1\\pool",
 				computer: "VM1",
 				session: 1,
 				autoLogon: "VM1\\pool",
 			}),
-			poolMachine: true,
 			prepared: true,
 		}).then(() => undefined, (error: unknown) => error as Error);
 	let refusal =

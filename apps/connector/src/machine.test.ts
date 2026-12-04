@@ -12,15 +12,13 @@ import { updateConfig } from "./config";
 import {
 	classifyConnectorError,
 	connectorMessage,
-	forgettablePlanners,
 	machineAiLaunch,
 	machineFile,
 	machineGitHubToken,
 	machineMcpToken,
 	machineStoreLogin,
 	pair,
-	pairedAsPool,
-	plannerAiManaged,
+	PAIR_AGAIN,
 	plannerCredential,
 	register,
 	runAgentsIn,
@@ -28,11 +26,10 @@ import {
 } from "./machine";
 import { createOutput } from "./output";
 import { ConnectorError } from "./mcp";
-import { git, stateDirectory } from "./workspace";
+import { stateDirectory } from "./workspace";
 
 const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
-const PAIRING_KEY = `chopin_k_${"K".repeat(43)}`;
-const POOL_KEY = `chopin_pk_${"P".repeat(43)}`;
+const POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
 const MAIN = join(import.meta.dir, "testing", "chopin-on-host.ts");
 
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
@@ -46,22 +43,10 @@ async function scratch(prefix: string) {
 	return path;
 }
 
-async function checkout() {
-	let root = await scratch("chopin-machine-checkout-");
-	git(root, "init");
-	git(root, "config", "user.name", "Fixture");
-	git(root, "config", "user.email", "fixture@example.test");
-	git(root, "remote", "add", "origin", "https://github.com/octo-org/score.git");
-	await writeFile(join(root, "file.txt"), "x");
-	git(root, "add", ".");
-	git(root, "commit", "-m", "fixture");
-	return root;
-}
-
 /**
- * A Chopin server that pairs, registers checkouts and serves wait_for_work, recording calls. It
- * refuses any machine token but the one it paired with `stale`, machine-revoked by default. It
- * takes PAIRING_KEY once, and POOL_KEY, for a pool machine, once.
+ * A Chopin server that pairs pool machines, registers them and serves wait_for_work, recording
+ * calls. It refuses any machine token but the one it paired with `stale`, machine-revoked by
+ * default. It takes POOL_KEY.
  */
 function fakeChopin(
 	options: { connections?: () => Response; stale?: string; store?: () => Response } = {},
@@ -75,7 +60,6 @@ function fakeChopin(
 	/** What each registration said of where its launches run, and whether they are anyone's. */
 	let registered: Array<Record<string, string>> = [];
 	let waited = Promise.withResolvers<void>();
-	let spent = false;
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -106,22 +90,9 @@ function fakeChopin(
 			}
 			if (path === "/api/connector/pairings") {
 				let { key, pool } = calls.at(-1)!.body as { key?: string; pool?: boolean };
-				if (key !== undefined) {
-					if (key !== (pool ? POOL_KEY : PAIRING_KEY) || spent) {
-						return Response.json({ error: "pairing-key-invalid" }, { status: 403 });
-					}
-					spent = true;
-					return Response.json({ token: MACHINE_TOKEN });
-				}
-				return Response.json({
-					id: "pairing",
-					secret: "s".repeat(43),
-					url: `http://127.0.0.1:${server.port}/connect?pairing=pairing`,
-					code: "ABCD-EFGH",
-				});
-			}
-			if (path === "/api/connector/pairings/pairing/claim") {
-				return Response.json({ token: MACHINE_TOKEN });
+				return pool === true && key === POOL_KEY
+					? Response.json({ token: MACHINE_TOKEN })
+					: Response.json({ error: "pool-key-invalid" }, { status: 403 });
 			}
 			if (path === "/api/connector/connections") {
 				registered.push(Object.fromEntries(
@@ -189,6 +160,8 @@ function cli(args: string[], home: string, url: string, env: Record<string, stri
 			CHOPIN_URL: url,
 			CHOPIN_HOME: home,
 			CHOPIN_CONNECTOR_STATE_DIR: "",
+			// An operator's pool pairing key, which pairs it once.
+			CHOPIN_POOL_KEY: POOL_KEY,
 			...env,
 			PATH: [env.PATH ?? process.env.PATH, PROGRAMS].join(delimiter),
 		},
@@ -212,23 +185,24 @@ test("pair stores the machine token at 0600 beside its server, and never prints 
 	let paired = cli(["pair", "--label", "build-box"], home, chopin.url);
 	expect(await paired.exited).toBe(0);
 	let output = await paired.output;
-	expect(output).toContain("ABCD-EFGH");
+	expect(output).toContain("✓ Paired.");
 	expect(output).not.toContain(MACHINE_TOKEN);
+	expect(output).not.toContain(POOL_KEY);
 	expect(chopin.calls[0]).toMatchObject({
 		path: "/api/connector/pairings",
-		body: { label: "build-box" },
+		body: { label: "build-box", pool: true, key: POOL_KEY },
 	});
 	let file = join(home, "machine.json");
 	if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
 	expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
-		servers: { [chopin.url]: { token: MACHINE_TOKEN, label: "build-box" } },
+		servers: { [chopin.url]: { token: MACHINE_TOKEN, label: "build-box", pool: true } },
 	});
 });
 
-const STORE_LOGIN = {
-	url:
-		"postgresql://m_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f@db.example.com:5432/m_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f",
-	password: "fake-machine-store-password-0123456789",
+/** The database server Chopin names for a pool machine's launches, with no login of the machine's. */
+const STORE_SERVER = {
+	url: "postgresql://db.example.com:5432/?sslmode=verify-full",
+	repositoriesOnly: true,
 };
 
 async function installedAdapter(home: string) {
@@ -244,34 +218,22 @@ async function installedAdapter(home: string) {
 	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.10.30" }));
 }
 
-test("pairing sets up the machine's database login in the same step, readable only by its owner", async () => {
+test("pairing sets up the database for agent sessions in the same step, keeping no login of the machine's", async () => {
 	let home = await scratch("chopin-home-");
 	await installedAdapter(home);
-	let chopin = fakeChopin({ store: () => Response.json(STORE_LOGIN) });
+	let chopin = fakeChopin({ store: () => Response.json(STORE_SERVER) });
 	let paired = cli(["pair", "--label", "build-box"], home, chopin.url);
 	expect(await paired.exited).toBe(0);
-	let output = await paired.output;
-	expect(output).toContain(
-		"Agents here keep their sessions in this machine's own database at db.example.com:5432.",
+	expect(await paired.output).toContain(
+		"Agents here keep their sessions in their repository's database at db.example.com:5432.",
 	);
-	expect(output).not.toContain(STORE_LOGIN.password);
 	expect(chopin.stores).toEqual([MACHINE_TOKEN]);
-	let password = join(home, "agent-store", "password");
-	let settings = join(home, "agent-store", "settings.json");
-	expect(await readFile(password, "utf8")).toBe(STORE_LOGIN.password);
-	expect(await readFile(settings, "utf8")).not.toContain(STORE_LOGIN.password);
-	if (process.platform !== "win32") {
-		expect((await stat(password)).mode & 0o777).toBe(0o600);
-		expect((await stat(settings)).mode & 0o777).toBe(0o600);
-	}
-	let unpaired = cli(["unpair"], home, chopin.url);
-	expect(await unpaired.exited).toBe(0);
-	expect(await Bun.file(password).exists()).toBe(false);
+	// The adapter alone is kept: each launch is given a login of its own.
+	expect(await readdir(join(home, "agent-store"))).toEqual(["npm"]);
 });
 
-test("a login Chopin can't make is said plainly, and the machine still pairs and connects", async () => {
+test("a database Chopin can't name is said plainly, and the machine still pairs and connects", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin({
 		store: () =>
 			Response.json({
@@ -281,12 +243,16 @@ test("a login Chopin can't make is said plainly, and the machine still pairs and
 	});
 	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 	chopin.calls.length = 0;
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url);
+	let connected = cli(
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
+		home,
+		chopin.url,
+	);
 	await Promise.race([chopin.waited, connected.exited]);
 	connected.child.kill("SIGINT");
 	expect(await connected.exited, await connected.output).toBe(0);
 	expect(await connected.output).toContain(
-		"Chopin couldn't set up this machine's database for agent sessions: a machine could still "
+		"Chopin couldn't set up the database for agent sessions here: a machine could still "
 			+ "connect to the database template1. Pairing still worked.",
 	);
 	let registered = chopin.calls.find(call => call.path === "/api/connector/connections");
@@ -297,26 +263,24 @@ test("a login Chopin can't make is said plainly, and the machine still pairs and
 	expect(await Bun.file(join(home, "agent-store", "password")).exists()).toBe(false);
 });
 
-test("pairing that can't save its login here tells Chopin why at once, without connecting", async () => {
+test("pairing that can't set up the storage adapter here tells Chopin why at once, without connecting", async () => {
 	let home = await scratch("chopin-home-");
-	// A file where the login's folder goes, so the login can't be saved.
+	// A file where the adapter's folder goes, so it can't be installed.
 	await writeFile(join(home, "agent-store"), "");
-	let chopin = fakeChopin({ store: () => Response.json(STORE_LOGIN) });
+	let chopin = fakeChopin({ store: () => Response.json(STORE_SERVER) });
 	let paired = cli(["pair", "--label", "build-box"], home, chopin.url);
 	expect(await paired.exited).toBe(0);
 	let output = await paired.output;
 	expect(output).toContain(
-		"Chopin couldn't set up this machine's database for agent sessions: its storage adapter "
-			+ "couldn't be set up: EEXIST",
+		"Chopin couldn't set up the database for agent sessions here: its storage adapter "
+			+ "couldn't be set up: ENOTDIR",
 	);
-	expect(output).not.toContain(STORE_LOGIN.password);
 	expect(chopin.calls.map(call => call.path)).not.toContain("/api/connector/connections");
 	expect(chopin.stores).toEqual([MACHINE_TOKEN]);
 	expect(chopin.reports).toEqual([{
 		bearer: MACHINE_TOKEN,
-		problem: expect.stringMatching(/^its storage adapter couldn't be set up: EEXIST/),
+		problem: expect.stringMatching(/^its storage adapter couldn't be set up: ENOTDIR/),
 	}]);
-	expect(chopin.reports[0]!.problem).not.toContain(STORE_LOGIN.password);
 });
 
 test("without a machine database Chopin, pairing and connecting say nothing of one", async () => {
@@ -337,6 +301,7 @@ function quietPair(url: string, label: string, directory: string) {
 		directory,
 		output: createOutput(sink, sink, {}),
 		signal: new AbortController().signal,
+		pool: POOL_KEY,
 	});
 }
 
@@ -365,11 +330,8 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	});
 	expect(token).toBe(MACHINE_TOKEN);
 	expect(asked).toEqual([{ label: "pool-1", pool: true, key }]);
-	expect(await pairedAsPool(home, url)).toBe(true);
+	expect(JSON.parse(await readFile(machineFile(home), "utf8")).servers[url].pool).toBe(true);
 	expect(await readFile(machineFile(home), "utf8")).not.toContain(key);
-	// A person's machine isn't.
-	await quietPair(url, "laptop", home);
-	expect(await pairedAsPool(home, url)).toBe(false);
 });
 
 test("a refusal chopin has no words of its own for says what Chopin said of it, as the terminal shows it, else names its code", async () => {
@@ -471,16 +433,6 @@ test("the test harness pairs and connects as a pool machine, saying it runs gues
 		"chopin-connector-pool": "1",
 		"chopin-connector-sandbox": "mxc",
 	});
-	// A person's machine says neither.
-	let laptop = await scratch("chopin-home-");
-	let personal = fakeChopin();
-	let owned = cli(["connect", await checkout(), "--", "agent"], laptop, personal.url, {
-		CHOPIN_PAIRING_KEY: PAIRING_KEY,
-	});
-	await personal.waited;
-	owned.child.kill("SIGINT");
-	await owned.exited;
-	expect(personal.registered[0]).toEqual({ "chopin-connector-sandbox": "nvx" });
 });
 
 test("an Azure VM pairs into the pool with its managed identity's token from its metadata service, which is kept nowhere", async () => {
@@ -547,7 +499,7 @@ test("an Azure VM pairs into the pool with its managed identity's token from its
 		}),
 	).toBe(MACHINE_TOKEN);
 	expect(asked).toEqual([{ pool: true, attestation: jwt }]);
-	expect(await pairedAsPool(home, url)).toBe(true);
+	expect(JSON.parse(await readFile(machineFile(home), "utf8")).servers[url].pool).toBe(true);
 	expect(await readFile(machineFile(home), "utf8")).not.toContain(jwt);
 });
 
@@ -571,8 +523,8 @@ test("two connectors pairing different servers at once both keep their tokens", 
 	slow.mockRestore();
 	expect(JSON.parse(await readFile(machineFile(home), "utf8"))).toEqual({
 		servers: {
-			[first.url]: { token: MACHINE_TOKEN, label: "first" },
-			[second.url]: { token: MACHINE_TOKEN, label: "second" },
+			[first.url]: { token: MACHINE_TOKEN, label: "first", pool: true },
+			[second.url]: { token: MACHINE_TOKEN, label: "second", pool: true },
 		},
 	});
 	expect(await Bun.file(`${machineFile(home)}.lock`).exists()).toBe(false);
@@ -600,11 +552,14 @@ test("pairing replaces a lock left by a connector that died or hung", async () =
 
 test("connect reuses a stored machine token without pairing again", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 	chopin.calls.length = 0;
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url);
+	let connected = cli(
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
+		home,
+		chopin.url,
+	);
 	await Promise.race([chopin.waited, connected.exited]);
 	connected.child.kill("SIGINT");
 	expect(await connected.exited, await connected.output).toBe(0);
@@ -614,11 +569,8 @@ test("connect reuses a stored machine token without pairing again", async () => 
 	expect(chopin.calls[0]).toMatchObject({
 		path: "/api/connector/connections",
 		bearer: MACHINE_TOKEN,
-		// The machine, by its host name, with the checkout it registered.
-		body: {
-			label: hostname(),
-			checkouts: [expect.objectContaining({ repository: "octo-org/score" })],
-		},
+		// The machine, by its host name: a pool machine registers no checkout.
+		body: { label: hostname(), checkouts: [] },
 	});
 	// It says which machine it is, for its owner's list: no agent yet, as none has run here. Its
 	// size, and what its agents get: no saved limits, so every processor, and as many vCPUs each of
@@ -646,13 +598,17 @@ test("connect reuses a stored machine token without pairing again", async () => 
 
 test("a connector whose timer fails, uncaught, stops as when asked to: it disconnects and lets go of its state folder, then says why", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 	let fails = join(home, "timer-fails");
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url, {
-		CHOPIN_TEST_TIMER_FAILS: fails,
-	});
+	let connected = cli(
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
+		home,
+		chopin.url,
+		{
+			CHOPIN_TEST_TIMER_FAILS: fails,
+		},
+	);
 	await Promise.race([chopin.waited, connected.exited]);
 	await writeFile(fails, "");
 	expect(await connected.exited, await connected.output).toBe(1);
@@ -665,7 +621,6 @@ test("a connector whose timer fails, uncaught, stops as when asked to: it discon
 
 test("connect names the agent it learned of at an earlier check or job, and the service", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 	await writeFile(
@@ -675,7 +630,11 @@ test("connect names the agent it learned of at an earlier check or job, and the 
 		}),
 	);
 	chopin.calls.length = 0;
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url);
+	let connected = cli(
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
+		home,
+		chopin.url,
+	);
 	await Promise.race([chopin.waited, connected.exited]);
 	connected.child.kill("SIGINT");
 	expect(await connected.exited, await connected.output).toBe(0);
@@ -689,7 +648,6 @@ test.skipIf(process.platform === "win32")(
 	"connect asks the agent its name and version as it connects, before any job, and tells Chopin",
 	async () => {
 		let home = await scratch("chopin-home-");
-		let root = await checkout();
 		let bin = await scratch("chopin-agent-bin-");
 		let agent = join(import.meta.dir, "testing/fake-agent.ts");
 		await writeFile(join(bin, "fake-acp"), `#!/bin/sh\nexec ${process.execPath} ${agent}\n`, {
@@ -698,7 +656,7 @@ test.skipIf(process.platform === "win32")(
 		let chopin = fakeChopin();
 		expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 		chopin.calls.length = 0;
-		let connected = cli(["connect", root, "--", "fake-acp"], home, chopin.url, {
+		let connected = cli(["connect", "--capability", "size:8", "--", "fake-acp"], home, chopin.url, {
 			PATH: [bin, process.env.PATH].join(delimiter),
 		});
 		let reported = async () => chopin.calls.find(call => call.path === "/api/connector/agent");
@@ -724,13 +682,12 @@ test.skipIf(process.platform === "win32")(
 
 test("an agent that never answers ACP initialize doesn't hold up the connection", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let bin = await scratch("chopin-agent-bin-");
 	await writeFile(join(bin, "silent-acp"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
 	let chopin = fakeChopin();
 	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 	chopin.calls.length = 0;
-	let connected = cli(["connect", root, "--", "silent-acp"], home, chopin.url, {
+	let connected = cli(["connect", "--capability", "size:8", "--", "silent-acp"], home, chopin.url, {
 		PATH: [bin, process.env.PATH].join(delimiter),
 	});
 	let started = Date.now();
@@ -742,117 +699,74 @@ test("an agent that never answers ACP initialize doesn't hold up the connection"
 	expect(chopin.calls.map(call => call.path)).not.toContain("/api/connector/agent");
 }, 30_000);
 
-test("connect pairs first when this machine has no token for the server", async () => {
-	let home = await scratch("chopin-home-");
-	let root = await checkout();
-	let chopin = fakeChopin();
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url);
-	await Promise.race([chopin.waited, connected.exited]);
-	connected.child.kill("SIGINT");
-	expect(await connected.exited, await connected.output).toBe(0);
-	expect(chopin.calls.map(call => call.path).slice(0, 3)).toEqual([
-		"/api/connector/pairings",
-		"/api/connector/pairings/pairing/claim",
-		"/api/connector/connections",
-	]);
-	// It pairs the machine, not a checkout.
-	expect(chopin.calls[0]!.body).toEqual({ label: hostname() });
-	expect(JSON.parse(await readFile(join(home, "machine.json"), "utf8")).servers[chopin.url].token)
-		.toBe(MACHINE_TOKEN);
-});
-
 /** Every file under `directory`, read whole, so a test can say a secret is in none of them. */
 async function everything(directory: string) {
 	let files = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: directory, dot: true }));
 	return (await Promise.all(files.map(file => readFile(join(directory, file), "utf8")))).join("\n");
 }
 
-test("pair --key pairs at once, with no browser and no terminal, and keeps the key nowhere", async () => {
+test("connect pairs first, with the operator's pool key, when this machine has no token for the server", async () => {
 	let home = await scratch("chopin-home-");
 	let chopin = fakeChopin();
-	// Spawned without a terminal, as over plain SSH or under a service.
-	let paired = cli(["pair", "--label", "build-box", "--key", PAIRING_KEY], home, chopin.url);
-	expect(await paired.exited, await paired.output).toBe(0);
-	let output = await paired.output;
-	expect(output).toContain("✓ Paired.");
-	expect(output).not.toContain("/connect?pairing=");
-	expect(output).not.toContain(PAIRING_KEY);
-	expect(chopin.calls).toEqual([
-		{ path: "/api/connector/pairings", bearer: "", body: { label: "build-box", key: PAIRING_KEY } },
-	]);
-	expect(JSON.parse(await readFile(machineFile(home), "utf8"))).toEqual({
-		servers: { [chopin.url]: { token: MACHINE_TOKEN, label: "build-box" } },
-	});
-	expect(await everything(home)).not.toContain(PAIRING_KEY);
-});
-
-test("connect takes the key from CHOPIN_PAIRING_KEY, pairs with no browser, and keeps it nowhere", async () => {
-	let home = await scratch("chopin-home-");
-	let root = await checkout();
-	let chopin = fakeChopin();
-	let connected = cli(["connect", root, "--", "agent-that-never-runs"], home, chopin.url, {
-		CHOPIN_PAIRING_KEY: PAIRING_KEY,
-	});
-	await Promise.race([chopin.waited, connected.exited]);
-	connected.child.kill("SIGINT");
-	expect(await connected.exited, await connected.output).toBe(0);
-	let output = await connected.output;
-	expect(output).not.toContain(PAIRING_KEY);
-	expect(output).not.toContain("/connect?pairing=");
-	expect(chopin.calls.map(call => call.path).slice(0, 2)).toEqual([
-		"/api/connector/pairings",
-		"/api/connector/connections",
-	]);
-	expect(chopin.calls[0]!.body).toEqual({ label: hostname(), key: PAIRING_KEY });
-	expect(await everything(home)).not.toContain(PAIRING_KEY);
-	expect(await everything(home)).toContain(MACHINE_TOKEN);
-});
-
-test("a refused pairing key stops with what to do instead of falling back to the browser", async () => {
-	let home = await scratch("chopin-home-");
-	let chopin = fakeChopin();
-	let other = `chopin_k_${"O".repeat(43)}`;
-	let refused = cli(["pair", "--key", other], home, chopin.url);
-	expect(await refused.exited).toBe(1);
-	let output = await refused.output;
-	expect(output).toContain("Chopin refused the pairing key");
-	expect(output).toContain("Add a machine");
-	expect(output).not.toContain(other);
-	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/pairings"]);
-	expect(await Bun.file(machineFile(home)).exists()).toBe(false);
-
-	// Something that isn't a key at all is refused before Chopin is asked.
-	chopin.calls.length = 0;
-	let typo = cli(["pair", "--key", "chopin_m_not-a-key"], home, chopin.url);
-	expect(await typo.exited).toBe(1);
-	expect(await typo.output).toContain("isn't a pairing key");
-	expect(chopin.calls).toEqual([]);
-});
-
-test("connect on a machine already paired leaves the pairing key unspent", async () => {
-	let home = await scratch("chopin-home-");
-	let root = await checkout();
-	let chopin = fakeChopin();
-	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
-	chopin.calls.length = 0;
 	let connected = cli(
-		["connect", root, "--key", PAIRING_KEY, "--", "agent-that-never-runs"],
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
 		home,
 		chopin.url,
 	);
 	await Promise.race([chopin.waited, connected.exited]);
 	connected.child.kill("SIGINT");
 	expect(await connected.exited, await connected.output).toBe(0);
-	expect(await connected.output).toContain("already paired");
+	expect(chopin.calls.map(call => call.path).slice(0, 2)).toEqual([
+		"/api/connector/pairings",
+		"/api/connector/connections",
+	]);
+	// It pairs the machine into the pool with the operator's key, which it keeps nowhere.
+	expect(chopin.calls[0]!.body).toEqual({ label: hostname(), pool: true, key: POOL_KEY });
+	expect(JSON.parse(await readFile(join(home, "machine.json"), "utf8")).servers[chopin.url].token)
+		.toBe(MACHINE_TOKEN);
+	expect(await connected.output).not.toContain(POOL_KEY);
+	expect(await everything(home)).not.toContain(POOL_KEY);
+});
+
+test("a refused pool key stops with what to do, and something that isn't one is refused before Chopin is asked", async () => {
+	let home = await scratch("chopin-home-");
+	let chopin = fakeChopin();
+	let other = `chopin_pk_${"O".repeat(43)}`;
+	let refused = cli(["pair"], home, chopin.url, { CHOPIN_POOL_KEY: other });
+	expect(await refused.exited).toBe(1);
+	let output = await refused.output;
+	expect(output).toContain("Chopin refused the pool pairing key");
+	expect(output).not.toContain(other);
+	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/pairings"]);
+	expect(await Bun.file(machineFile(home)).exists()).toBe(false);
+	chopin.calls.length = 0;
+	let typo = cli(["pair"], home, chopin.url, { CHOPIN_POOL_KEY: "chopin_m_not-a-key" });
+	expect(await typo.exited).toBe(1);
+	expect(await typo.output).toContain("isn't a pool pairing key");
+	expect(chopin.calls).toEqual([]);
+});
+
+test("connect on a machine already paired leaves the pool key unspent", async () => {
+	let home = await scratch("chopin-home-");
+	let chopin = fakeChopin();
+	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
+	chopin.calls.length = 0;
+	let connected = cli(
+		["connect", "--capability", "size:8", "--", "agent-that-never-runs"],
+		home,
+		chopin.url,
+	);
+	await Promise.race([chopin.waited, connected.exited]);
+	connected.child.kill("SIGINT");
+	expect(await connected.exited, await connected.output).toBe(0);
 	expect(chopin.calls.map(call => call.path)).not.toContain("/api/connector/pairings");
 });
 
 test("connect --name names the machine it pairs, as pair --label does", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	let connected = cli(
-		["connect", root, "--name", "build box", "--key", PAIRING_KEY, "--", "agent-that-never-runs"],
+		["connect", "--capability", "size:8", "--name", "build box", "--", "agent-that-never-runs"],
 		home,
 		chopin.url,
 	);
@@ -861,21 +775,20 @@ test("connect --name names the machine it pairs, as pair --label does", async ()
 	expect(await connected.exited, await connected.output).toBe(0);
 	expect(chopin.calls[0]).toMatchObject({
 		path: "/api/connector/pairings",
-		body: { label: "build box", key: PAIRING_KEY },
+		body: { label: "build box", pool: true, key: POOL_KEY },
 	});
 	expect(JSON.parse(await readFile(machineFile(home), "utf8")).servers[chopin.url].label)
 		.toBe("build box");
 	expect(await connected.output).not.toContain("--name wasn't used");
 });
 
-test("connect --name on a machine already paired keeps its name and says where to rename it", async () => {
+test("connect --name on a machine already paired keeps the name it paired with, and says so", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	expect(await cli(["pair", "--label", "old-name"], home, chopin.url).exited).toBe(0);
 	chopin.calls.length = 0;
 	let connected = cli(
-		["connect", root, "--name", "new-name", "--", "agent-that-never-runs"],
+		["connect", "--capability", "size:8", "--name", "new-name", "--", "agent-that-never-runs"],
 		home,
 		chopin.url,
 	);
@@ -885,28 +798,27 @@ test("connect --name on a machine already paired keeps its name and says where t
 	let output = await connected.output;
 	expect(output).toContain("This machine is already paired with");
 	expect(output).toContain("so --name wasn't used");
-	expect(output).toContain("Machines page");
+	expect(output).toContain("a machine keeps the name it paired with");
 	expect(chopin.calls.map(call => call.path)).not.toContain("/api/connector/pairings");
 	expect(JSON.parse(await readFile(machineFile(home), "utf8")).servers[chopin.url].label)
 		.toBe("old-name");
 });
 
-test("a key given to connect with an agent chopin can't install in its microVMs is never sent, so it still works", async () => {
+test("a key given to connect with an agent chopin can't install in its sandboxes is never sent, so it still works", async () => {
 	let home = await scratch("chopin-home-");
-	let root = await checkout();
 	let chopin = fakeChopin();
 	let missing = cli(
-		["connect", root, "--key", PAIRING_KEY, "--", "no-such-agent"],
+		["connect", "--capability", "size:8", "--", "no-such-agent"],
 		home,
 		chopin.url,
 	);
 	expect(await missing.exited).toBe(1);
 	expect(await missing.output).toContain(
-		"chopin runs no-such-agent in a microVM of its own and doesn't know how to install it there.",
+		"chopin runs no-such-agent in an MXC sandbox of its own and doesn't know how to install it there.",
 	);
 	expect(chopin.calls).toEqual([]);
 	// The same key pairs once the agent is there.
-	expect(await cli(["pair", "--key", PAIRING_KEY], home, chopin.url).exited).toBe(0);
+	expect(await cli(["pair"], home, chopin.url).exited).toBe(0);
 });
 
 const REVOKED_TOKEN = `chopin_m_${"R".repeat(43)}`;
@@ -927,58 +839,25 @@ async function revokedMachine(home: string, url: string) {
 }
 
 for (let code of ["machine-revoked", "machine-reauthorize"]) {
-	test(`without a terminal, ${code} stops connect, says to pair again and forgets the token`, async () => {
+	test(`${code} stops connect, says how the machine comes back and forgets the token`, async () => {
 		let home = await scratch("chopin-home-");
-		let root = await checkout();
 		let chopin = fakeChopin({ stale: code });
 		await revokedMachine(home, chopin.url);
-		let connected = cli(["connect", root, "--", "agent"], home, chopin.url);
+		let connected = cli(["connect", "--capability", "size:8", "--", "agent"], home, chopin.url);
 		expect(await connected.exited).toBe(1);
 		let output = await connected.output;
 		expect(output).toContain(
-			code === "machine-revoked" ? "no longer paired" : "authorize it again",
+			code === "machine-revoked"
+				? "Chopin no longer accepts this machine, so it stays stopped."
+				: "GitHub no longer accepts this machine's authorization, so it stays stopped.",
 		);
-		expect(output).toMatch(/pair`/);
+		expect(output).toContain(PAIR_AGAIN);
 		expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
 		expect(JSON.parse(await readFile(machineFile(home), "utf8"))).toEqual({
 			servers: { [ELSEWHERE]: { token: MACHINE_TOKEN, label: "box" } },
 		});
 	});
 }
-
-test("the service's connect, started again after its token was forgotten, stops without pairing", async () => {
-	let home = await scratch("chopin-home-");
-	let root = await checkout();
-	let chopin = fakeChopin();
-	await revokedMachine(home, chopin.url);
-	// The settings `chopin service install` copied, which the service runs.
-	await updateConfig(home, value => {
-		value.service = {
-			executable: "/opt/chopin",
-			directory: home,
-			version: "0.0.1",
-			installedAt: 1,
-			settings: {
-				server: chopin.url,
-				checkout: root,
-				command: ["agent"],
-				planners: [],
-				plannerCommand: [],
-			},
-		};
-	});
-	let revoked = cli(["connect", "--service"], home, chopin.url);
-	expect(await revoked.exited).toBe(1);
-	expect(await revoked.output).toContain("no longer paired");
-	// The service manager starts it again, with no token stored and no terminal to pair on.
-	let again = cli(["connect", "--service"], home, chopin.url);
-	expect(await Promise.race([again.exited, Bun.sleep(3000).then(() => "still running")]))
-		.toBe(1);
-	let output = await again.output;
-	expect(output).toContain(`This machine is not paired with ${chopin.url}.`);
-	expect(output).toMatch(/pair` at a terminal/);
-	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
-});
 
 test("a pool machine Chopin revoked stops and stays stopped, its service never pairing itself again by its VM's identity", async () => {
 	let home = await scratch("chopin-home-");
@@ -992,9 +871,7 @@ test("a pool machine Chopin revoked stops and stays stopped, its service never p
 			installedAt: 1,
 			settings: {
 				server: chopin.url,
-				checkouts: {},
 				command: ["agent"],
-				planners: [],
 				plannerCommand: [],
 				pool: true,
 				capabilities: ["size:8"],
@@ -1002,59 +879,15 @@ test("a pool machine Chopin revoked stops and stays stopped, its service never p
 			},
 		};
 	});
-	let revoked = cli(["connect", "--service"], home, chopin.url);
+	let revoked = cli(["connect", "--service"], home, chopin.url, { CHOPIN_POOL_KEY: "" });
 	expect(await revoked.exited).toBe(1);
-	expect(await revoked.output).toContain("no longer paired");
+	expect(await revoked.output).toContain("Chopin no longer accepts this machine");
 	// Started again by the service manager: it asks nothing of the VM's identity and pairs nothing.
-	let again = cli(["connect", "--service"], home, chopin.url);
+	let again = cli(["connect", "--service"], home, chopin.url, { CHOPIN_POOL_KEY: "" });
 	expect(await Promise.race([again.exited, Bun.sleep(5000).then(() => "still running")]))
 		.toBe(1);
-	expect(await again.output).toContain(`This machine is not paired with ${chopin.url}.`);
+	expect(await again.output).toContain("CHOPIN_POOL_KEY, which isn't set");
 	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
-});
-
-test("on a terminal, connect with a revoked token forgets it and pairs again", async () => {
-	let home = await scratch("chopin-home-");
-	let root = await checkout();
-	let chopin = fakeChopin();
-	await revokedMachine(home, chopin.url);
-	let output = "";
-	let child = Bun.spawn([process.execPath, MAIN, "connect", root, "--", "agent-that-never-runs"], {
-		env: {
-			...process.env,
-			CHOPIN_URL: chopin.url,
-			CHOPIN_HOME: home,
-			CHOPIN_CONNECTOR_STATE_DIR: "",
-			PATH: [process.env.PATH, PROGRAMS].join(delimiter),
-		},
-		terminal: {
-			cols: 200,
-			rows: 24,
-			data(_terminal, data) {
-				output += new TextDecoder().decode(data);
-			},
-		},
-	});
-	cleanup.push(() => {
-		child.kill("SIGKILL");
-		child.terminal?.close();
-	});
-	await Promise.race([chopin.waited, child.exited]);
-	child.kill("SIGINT");
-	expect(await child.exited, output).toBe(0);
-	expect(output).toContain("ABCD-EFGH");
-	expect(chopin.calls.map(call => [call.path, call.bearer]).slice(0, 4)).toEqual([
-		["/api/connector/connections", REVOKED_TOKEN],
-		["/api/connector/pairings", ""],
-		["/api/connector/pairings/pairing/claim", ""],
-		["/api/connector/connections", MACHINE_TOKEN],
-	]);
-	expect(JSON.parse(await readFile(machineFile(home), "utf8"))).toEqual({
-		servers: {
-			[chopin.url]: { token: MACHINE_TOKEN, label: hostname() },
-			[ELSEWHERE]: { token: MACHINE_TOKEN, label: "box" },
-		},
-	});
 });
 
 test("unpair revokes the machine on the server and deletes the local token", async () => {
@@ -1100,7 +933,7 @@ test("connector errors are classified so a reconnect loop stops on revocation", 
 	expect(
 		connectorMessage(new ConnectorError("machine-revoked", "machine-revoked: machine-revoked")),
 	)
-		.toContain("pair`");
+		.toContain(PAIR_AGAIN);
 	expect(
 		classifyConnectorError(
 			new StreamableHTTPError(409, 'Error POSTing to endpoint: {"error":"connection-unavailable"}'),
@@ -1153,14 +986,12 @@ test("connect tells Chopin whether agents run in the sandbox, and for a machine 
 	cleanup.push(() => server.stop(true));
 	let url = `http://127.0.0.1:${server.port}`;
 	let machine = { label: "box", checkouts: [] };
-	await register(url, MACHINE_TOKEN, machine, undefined, {
-		sandbox: { engine: "nvx", hypervisor: "kvm" },
-	});
+	await register(url, MACHINE_TOKEN, machine, undefined, { sandbox: { engine: "mxc" } });
 	await register(url, MACHINE_TOKEN, machine, undefined, {
 		sandbox: {
 			engine: "none",
-			reason: "Your user can't read and write /dev/kvm.",
-			fix: "sudo usermod -aG kvm $USER",
+			reason: "MXC finds no bubblewrap here that can hold a launch to the proxy.",
+			fix: "apt-get install -y bubblewrap",
 		},
 	});
 	// A reason that headers can't carry is left out, not sent mangled.
@@ -1169,59 +1000,35 @@ test("connect tells Chopin whether agents run in the sandbox, and for a machine 
 	});
 	await register(url, MACHINE_TOKEN, machine, undefined, {});
 	expect(seen.map(sandboxHeaders)).toEqual([
-		{ "chopin-connector-sandbox": "nvx", "chopin-connector-sandbox-hypervisor": "kvm" },
+		{ "chopin-connector-sandbox": "mxc" },
 		{
 			"chopin-connector-sandbox": "none",
-			"chopin-connector-sandbox-reason": "Your user can't read and write /dev/kvm.",
-			"chopin-connector-sandbox-fix": "sudo usermod -aG kvm $USER",
+			"chopin-connector-sandbox-reason":
+				"MXC finds no bubblewrap here that can hold a launch to the proxy.",
+			"chopin-connector-sandbox-fix": "apt-get install -y bubblewrap",
 		},
 		{ "chopin-connector-sandbox": "none", "chopin-connector-sandbox-fix": "sudo true" },
 		{},
 	]);
 });
 
-test("a connector starts its spare Planners on Chopin's AI accounts only where Chopin's versions say so", async () => {
-	for (
-		let [answer, managed] of [
-			[{ protocol: { min: 1, max: 9 }, version: "1", ai: "chopin" }, true],
-			[{ protocol: { min: 1, max: 9 }, version: "1" }, false],
-		] as const
-	) {
-		let server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(answer) });
-		try {
-			expect(await plannerAiManaged(`http://127.0.0.1:${server.port}`)).toBe(managed);
-		} finally {
-			await server.stop(true);
-		}
-	}
-	// One that can't be asked is taken not to: each Planner credential says so again.
-	expect(await plannerAiManaged("http://127.0.0.1:1")).toBe(false);
-});
-
-test("a Planner's credential and Chopin's word on kept disks say which documents' Planners a writer reset", async () => {
+test("a Planner's credential says when a writer last reset its Planner", async () => {
 	let sent: unknown[] = [];
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			sent.push(await request.json());
-			return new URL(request.url).pathname === "/api/connector/planner"
-				? Response.json({ token: "chopin_p_x", expiresAt: 1, reset: 2_000 })
-				: Response.json({ forget: ["gone", 7], reset: ["reset"] });
+			return Response.json({ token: "chopin_p_x", expiresAt: 1, reset: 2_000 });
 		},
 	});
 	cleanup.push(() => server.stop(true));
 	let url = `http://127.0.0.1:${server.port}`;
 	expect((await plannerCredential(url, MACHINE_TOKEN, "document")).reset).toBe(2_000);
-	let disks = [{ id: "gone" }, { id: "reset", reset: 1_000 }];
-	expect(await forgettablePlanners(url, MACHINE_TOKEN, disks)).toEqual({
-		forget: ["gone"],
-		reset: ["reset"],
-	});
-	expect(sent).toEqual([{ document: "document" }, { documents: disks }]);
+	expect(sent).toEqual([{ document: "document" }]);
 });
 
-test("while its agents run in microVMs here, every request for a credential or work says so", async () => {
+test("while its agents run in sandboxes of their own here, every request for a credential or work says so", async () => {
 	let seen = new Map<string, Record<string, string>>();
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -1233,7 +1040,7 @@ test("while its agents run in microVMs here, every request for a credential or w
 	});
 	cleanup.push(() => server.stop(true));
 	let url = `http://127.0.0.1:${server.port}`;
-	runAgentsIn({ engine: "nvx", hypervisor: "kvm" });
+	runAgentsIn({ engine: "mxc" });
 	cleanup.push(() => runAgentsIn(undefined));
 	let asks = [
 		() => plannerCredential(url, MACHINE_TOKEN, "document"),
@@ -1245,7 +1052,7 @@ test("while its agents run in microVMs here, every request for a credential or w
 	];
 	// Chopin's empty answers are refused here; only what was asked matters.
 	for (let ask of asks) await ask().catch(() => {});
-	let said = { "chopin-connector-sandbox": "nvx", "chopin-connector-sandbox-hypervisor": "kvm" };
+	let said = { "chopin-connector-sandbox": "mxc" };
 	expect(Object.fromEntries(seen)).toEqual({
 		"/api/connector/planner": said,
 		"/api/connector/github-token": said,

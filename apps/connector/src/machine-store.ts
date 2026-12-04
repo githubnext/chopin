@@ -11,7 +11,6 @@ import { join } from "node:path";
 
 import {
 	MACHINE_STORE_ADAPTER,
-	type MachineStoreLogin,
 	passwordlessStoreUrl,
 	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
@@ -28,7 +27,7 @@ import { ConnectorError } from "./mcp";
 import { delay, renewalDelay, retryDelay, transient } from "./reconnect";
 import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
-import { loopbackUrlInGuest } from "./nvx";
+import { loopbackUrlInGuest } from "./launch-spec";
 import { background, later } from "./background";
 import { redacted, shownText } from "./terminal-text";
 
@@ -36,9 +35,8 @@ import { redacted, shownText } from "./terminal-text";
 export const STORE_ADAPTER_RANGE = "^0.10.30";
 export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_RANGE}`;
 export const STORE_MAX_CONNECTIONS = 4;
-export const UNUSABLE_SAVED_STORE =
-	"The saved database settings for this machine's agents have no URL without a password, so they "
-	+ "weren't used.";
+export const UNUSABLE_STORE_URL =
+	"Chopin named a database for agent sessions whose URL holds a password, so it wasn't used.";
 const STORE_PACKAGE = `npm:${MACHINE_STORE_ADAPTER}`;
 const INSTALL_TIMEOUT_MS = 180_000;
 
@@ -62,56 +60,18 @@ function adapterInRange(root: string): boolean {
 	return typeof version === "string" && Bun.semver.satisfies(version, STORE_ADAPTER_RANGE);
 }
 
-/** An agent's Atomic directory is shared writable with its microVM, so nothing a link names is written. */
+/** An agent's Atomic directory is shared writable with its sandbox, so nothing a link names is written. */
 function writePrivate(path: string, text: string) {
 	writeOwn(path, text);
 }
 
 export function storageSettings(url: string, passwordFile: string) {
-	if (!passwordlessStoreUrl(url)) throw new Error(UNUSABLE_SAVED_STORE);
+	if (!passwordlessStoreUrl(url)) throw new Error(UNUSABLE_STORE_URL);
 	return {
 		adapter: MACHINE_STORE_ADAPTER,
 		options: { url, maxConnections: STORE_MAX_CONNECTIONS },
 		secrets: { password: { file: passwordFile } },
 	};
-}
-
-export function saveMachineStore(directory: string, login: MachineStoreLogin) {
-	let folder = storeFolder(directory);
-	mkdirSync(folder, { recursive: true, mode: 0o700 });
-	let password = join(folder, "password");
-	let settings = storageSettings(login.url, password);
-	writePrivate(password, login.password);
-	writePrivate(
-		join(folder, "settings.json"),
-		JSON.stringify({ storage: settings }, null, "\t") + "\n",
-	);
-}
-
-export function savedMachineStore(directory: string): MachineStoreLogin | undefined {
-	let folder = storeFolder(directory);
-	let text: string;
-	try {
-		text = readFileSync(join(folder, "settings.json"), "utf8");
-	} catch {
-		return undefined;
-	}
-	let url: unknown;
-	try {
-		url = (JSON.parse(text) as { storage?: { options?: { url?: unknown } } }).storage?.options?.url;
-	} catch {
-		throw new Error(UNUSABLE_SAVED_STORE);
-	}
-	if (!passwordlessStoreUrl(url)) throw new Error(UNUSABLE_SAVED_STORE);
-	let password = readFileSync(join(folder, "password"), "utf8");
-	if (!password) throw new Error(UNUSABLE_SAVED_STORE);
-	return { url, password };
-}
-
-export function forgetMachineStore(directory: string) {
-	let folder = storeFolder(directory);
-	rmSync(join(folder, "password"), { force: true });
-	rmSync(join(folder, "settings.json"), { force: true });
 }
 
 export type AdapterInstaller = (root: string, signal?: AbortSignal) => Promise<void>;
@@ -228,8 +188,8 @@ export interface SessionStore {
 }
 
 /**
- * The URL an agent in a microVM reaches the database `url` names by. One on this machine's loopback,
- * which in the microVM is its own, is named as the microVM reaches this machine, `HOST_NAME`, through
+ * The URL an agent in a sandbox reaches the database `url` names by. One on this machine's loopback,
+ * which in the sandbox is its own, is named as the sandbox reaches this machine, `HOST_NAME`, through
  * the proxy, which allows its port there (see `Sandbox.allow`). The adapter connects to a database on
  * loopback without TLS when its URL names no `sslmode`, and asks `verify-full` of any other host, so
  * such a URL gets `sslmode=disable`: the database is reached as it was on this machine. One that
@@ -245,9 +205,9 @@ export function guestStoreUrl(url: string) {
 
 /**
  * Writes `login` and the adapter into an agent's Atomic directory as its storage settings, its URL
- * as the agent's microVM reaches the database (see `guestStoreUrl`).
+ * as the agent's sandbox reaches the database (see `guestStoreUrl`).
  */
-function writeStore(atomicDirectory: string, adapter: string, login: MachineStoreLogin) {
+function writeStore(atomicDirectory: string, adapter: string, login: RepositoryStoreLogin) {
 	realDirectory(atomicDirectory);
 	// Made new, as a link a guest left in its place would send the copy elsewhere.
 	rmSync(join(atomicDirectory, "npm"), { recursive: true, force: true });
@@ -278,30 +238,20 @@ function hostOf(url: string) {
 }
 
 /**
- * This machine's login to its own database, and the adapter its agents reach a database with.
- * With `chopin`, each managed launch asks Chopin for a login of its own to its repository's
- * database instead (`launchStore`), on the same server. A pool machine has no login of its own
- * (`repositoriesOnly`): only the server, where its launches ask theirs, so none is ever written.
+ * Where this pool machine's launches keep their Atomic sessions: the database server Chopin names
+ * (`url`), where each launch asks Chopin for a login of its own to its repository's database
+ * (`launchStore`), and the adapter its agents reach it with. The machine has no login of its own.
  */
-export class AgentStore implements SessionStore {
+export class AgentStore {
 	constructor(
-		readonly login: MachineStoreLogin,
+		readonly url: string,
 		readonly adapter: string,
-		readonly chopin?: { url: string; machine: string },
-		readonly repositoriesOnly = false,
+		readonly chopin: { url: string; machine: string },
 	) {}
 
+	/** The database server's host and port, which agents' sandboxes let them reach. */
 	get host(): string {
-		return hostOf(this.login.url);
-	}
-
-	write(atomicDirectory: string) {
-		if (this.repositoriesOnly) throw new Error("This machine has no database login of its own.");
-		writeStore(atomicDirectory, this.adapter, this.login);
-	}
-
-	secrets() {
-		return this.login.password ? [this.login.password] : [];
+		return hostOf(this.url);
 	}
 }
 
@@ -332,13 +282,8 @@ const STORE_START_RETRY_MS = 1_000;
  */
 export class LaunchStore implements SessionStore {
 	#login: RepositoryStoreLogin;
-	/** What the launch shows Chopin now, never with a spare's login: that is `#handing`. */
+	/** What the launch shows Chopin now. */
 	#credential: RepositoryStoreCredential;
-	/**
-	 * A spare's login being handed to the document its Planner took: shown with each ask until one
-	 * that showed it is answered, whatever credential comes meanwhile.
-	 */
-	#handing: string | undefined;
 	#seen: string[];
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#current: Promise<void> | undefined;
@@ -381,17 +326,9 @@ export class LaunchStore implements SessionStore {
 		return [...this.#seen];
 	}
 
-	/**
-	 * Asks again now with the launch's credential as it is now: a Planner's renewed one, or the
-	 * Planner credential of the document a spare is handed, with the spare's login.
-	 */
+	/** Asks again now with the launch's credential as it is now: a Planner's renewed one. */
 	async renew(credential: RepositoryStoreCredential): Promise<void> {
-		if ("planner" in credential && credential.login) {
-			this.#handing = credential.login;
-			this.#credential = { planner: credential.planner };
-		} else {
-			this.#credential = credential;
-		}
+		this.#credential = credential;
 		await this.#single();
 	}
 
@@ -443,15 +380,11 @@ export class LaunchStore implements SessionStore {
 
 	async #ask(): Promise<void> {
 		let retry = this.options.retryMs ?? STORE_RETRY_MS;
-		let handing = this.#handing;
-		let sent: RepositoryStoreCredential = handing && "planner" in this.#credential
-			? { planner: this.#credential.planner, login: handing }
-			: this.#credential;
 		try {
 			let next = await this.options.ask(
 				this.options.url,
 				this.options.machine,
-				sent,
+				this.#credential,
 				AbortSignal.timeout(STORE_REQUEST_MS),
 			);
 			// An answer once the launch has stopped holds a login Chopin made or renewed meanwhile: it
@@ -480,8 +413,6 @@ export class LaunchStore implements SessionStore {
 				}
 				return;
 			}
-			// Handed over: its renewals show the Planner credential alone from now on.
-			if ("login" in sent && this.#handing === handing) this.#handing = undefined;
 			if (next.password !== this.#login.password) this.#seen.push(next.password);
 			this.#login = next;
 			// Atomic reads the password again for each new connection.
@@ -513,22 +444,19 @@ export class GuestStoreUnavailable extends Error {
 }
 
 /**
- * Where a managed launch keeps its Atomic sessions, for `keepSessionsIn` to write into its own
- * Atomic directory, `atomicDirectory`: a login of its own to its repository's database, asked for
- * with its credential, when Chopin keeps those; this machine's own database from a Chopin that
- * keeps none; undefined (its sessions stay on this machine) when there is no store, or Chopin
- * refused one or couldn't be asked, which it says. A `guest` launch, for someone other than the
- * machine's owner, never gets the machine's own database, which every launch here would share: its
- * sessions stay in its own agent state, which goes when it ends, where Chopin keeps no repository
- * databases, and where it does but couldn't give it a login of its own, it doesn't start
- * (`GuestStoreUnavailable`). A launch's own login ends with `stopLaunchStore`.
+ * Where a launch keeps its Atomic sessions, for `keepSessionsIn` to write into its own Atomic
+ * directory, `atomicDirectory`: a login of its own to its repository's database, asked for with its
+ * credential, when Chopin keeps those; undefined, its sessions staying in its own agent state, which
+ * goes when it ends, where there is no store or Chopin keeps no repository databases. Where Chopin
+ * keeps them but couldn't give it a login of its own, it doesn't start (`GuestStoreUnavailable`),
+ * rather than keep its sessions where no later launch finds them. Its login ends with
+ * `stopLaunchStore`.
  */
 export async function launchStore(
 	store: AgentStore | undefined,
 	credential: RepositoryStoreCredential,
 	atomicDirectory: string,
 	options: {
-		output?: Output;
 		signal?: AbortSignal;
 		ask?: typeof repositoryStoreLogin;
 		end?: typeof endRepositoryStore;
@@ -536,13 +464,9 @@ export async function launchStore(
 		refusedRetryMs?: number;
 		/** The first wait before a launch's first ask is tried again, doubled each time; for tests. */
 		startRetryMs?: number;
-		/** A launch for someone other than the machine's owner: never the machine's own database. */
-		guest?: boolean;
 	} = {},
 ): Promise<SessionStore | undefined> {
-	/** What it has where Chopin keeps no repository databases: the machine's, but never a guest's. */
-	let machineOwn = options.guest || store?.repositoriesOnly ? undefined : store;
-	if (!store?.chopin) return machineOwn;
+	if (!store) return undefined;
 	let ask = options.ask ?? repositoryStoreLogin;
 	let login: RepositoryStoreLogin | undefined;
 	let why: string | undefined;
@@ -561,8 +485,8 @@ export async function launchStore(
 					...options.signal ? [options.signal] : [],
 				]),
 			);
-			if (!login) return machineOwn;
-			// Only on the server this machine's own login names, which its sandbox lets agents reach.
+			if (!login) return undefined;
+			// Only on the server Chopin named for the machine, which its sandbox lets agents reach.
 			if (hostOf(login.url) !== store.host) why = "Chopin named another database server";
 			break;
 		} catch (error) {
@@ -582,34 +506,21 @@ export async function launchStore(
 			waited += wait;
 		}
 	}
-	if (login && !why) {
-		return new LaunchStore(
-			{
-				url: store.chopin.url,
-				machine: store.chopin.machine,
-				adapter: store.adapter,
-				directory: atomicDirectory,
-				ask,
-				end: options.end ?? endRepositoryStore,
-				...options.retryMs === undefined ? {} : { retryMs: options.retryMs },
-				...options.refusedRetryMs === undefined ? {} : { refusedRetryMs: options.refusedRetryMs },
-			},
-			credential,
-			login,
-		);
-	}
-	if (options.guest) throw new GuestStoreUnavailable(why ?? "Chopin refused");
-	try {
-		forgetAgentStore(atomicDirectory);
-	} catch {}
-	options.output?.say(
-		options.output.style.dim(
-			`  This agent keeps its sessions on this machine: no login to its repository's database (${
-				shownText(why ?? "")
-			}).`,
-		),
+	if (!login || why) throw new GuestStoreUnavailable(why ?? "Chopin refused");
+	return new LaunchStore(
+		{
+			url: store.chopin.url,
+			machine: store.chopin.machine,
+			adapter: store.adapter,
+			directory: atomicDirectory,
+			ask,
+			end: options.end ?? endRepositoryStore,
+			...options.retryMs === undefined ? {} : { retryMs: options.retryMs },
+			...options.refusedRetryMs === undefined ? {} : { refusedRetryMs: options.refusedRetryMs },
+		},
+		credential,
+		login,
 	);
-	return undefined;
 }
 
 /** Stops a launch's own store, once the launch has ended: its login ends with it. */
@@ -636,9 +547,13 @@ export function keepSessionsIn(store: SessionStore, atomicDirectory: string, out
 
 export type MachineStoreOutcome =
 	| { state: "off" }
-	| { state: "ready"; store: AgentStore; saved?: true }
+	| { state: "ready"; store: AgentStore }
 	| { state: "failed"; reason: string };
 
+/**
+ * Where this machine's launches keep their sessions: the database server Chopin names for them, and
+ * the adapter their agents reach it with, installed once; "off" from a Chopin that keeps none.
+ */
 export async function provideMachineStore(options: {
 	url: string;
 	token: string;
@@ -648,59 +563,34 @@ export async function provideMachineStore(options: {
 	ask?: typeof machineStoreLogin;
 }): Promise<MachineStoreOutcome> {
 	let ask = options.ask ?? machineStoreLogin;
-	let login: MachineStoreLogin | undefined;
-	let saved = false;
-	let repositoriesOnly = false;
+	let server: { url: string } | undefined;
 	try {
-		let answer = await ask(options.url, options.token, options.signal);
-		if (answer && "repositoriesOnly" in answer) {
-			// A pool machine's: no login of its own to save, only the server its launches ask theirs on.
-			forgetMachineStore(options.directory);
-			repositoriesOnly = true;
-			login = { url: answer.url, password: "" };
-		} else login = answer;
+		server = await ask(options.url, options.token, options.signal);
 	} catch (error) {
 		if (error instanceof ConnectorError && error.code === "machine-store-unavailable") {
 			return { state: "failed", reason: error.said ?? "Chopin couldn't make it" };
 		}
-		if (classifyConnectorError(error) !== "retry") {
-			return {
-				state: "failed",
-				reason: error instanceof Error ? redacted(error.message) : "Chopin refused",
-			};
-		}
-		try {
-			login = savedMachineStore(options.directory);
-		} catch (savedError) {
-			return { state: "failed", reason: (savedError as Error).message };
-		}
-		if (!login) {
-			return { state: "failed", reason: `Chopin couldn't be asked (${failureCause(error)})` };
-		}
-		saved = true;
+		return {
+			state: "failed",
+			reason: classifyConnectorError(error) === "retry"
+				? `Chopin couldn't be asked (${failureCause(error)})`
+				: error instanceof Error
+				? redacted(error.message)
+				: "Chopin refused",
+		};
 	}
-	if (!login) {
-		forgetMachineStore(options.directory);
-		return { state: "off" };
-	}
+	if (!server) return { state: "off" };
 	try {
-		if (!saved && !repositoriesOnly) saveMachineStore(options.directory, login);
 		let adapter = await storeAdapter(options.directory, options.install, options.signal);
 		return {
 			state: "ready",
-			store: new AgentStore(
-				login,
-				adapter,
-				{ url: options.url, machine: options.token },
-				repositoriesOnly,
-			),
-			...saved ? { saved: true } : {},
+			store: new AgentStore(server.url, adapter, { url: options.url, machine: options.token }),
 		};
 	} catch (error) {
 		return {
 			state: "failed",
 			reason: `its storage adapter couldn't be set up: ${
-				error instanceof Error ? redacted(error.message, [login.password]) : "unknown error"
+				error instanceof Error ? redacted(error.message) : "unknown error"
 			}`,
 		};
 	}
@@ -710,29 +600,18 @@ export function storeReport(
 	outcome: MachineStoreOutcome,
 ): { line: string; failed: boolean } | undefined {
 	if (outcome.state === "off") return undefined;
-	if (outcome.state === "ready" && outcome.store.repositoriesOnly) {
+	if (outcome.state === "ready") {
 		return {
 			failed: false,
 			line:
 				`Agents here keep their sessions in their repository's database at ${outcome.store.host}.`,
 		};
 	}
-	if (outcome.state === "ready") {
-		return {
-			failed: false,
-			line:
-				`Agents here keep their sessions in this machine's own database at ${outcome.store.host}${
-					outcome.saved ? ", with the login saved here, as Chopin couldn't be asked now" : ""
-				}.`,
-		};
-	}
 	return {
 		failed: true,
 		line:
-			`Chopin couldn't set up this machine's database for agent sessions: ${
-				shownText(outcome.reason)
-			}. `
-			+ "Pairing still worked. Agents here keep their sessions on this machine until a later "
-			+ "connect sets it up.",
+			`Chopin couldn't set up the database for agent sessions here: ${shownText(outcome.reason)}. `
+			+ "Pairing still worked. Agents here keep their sessions in their own folders until a "
+			+ "later connect sets it up.",
 	};
 }

@@ -29,7 +29,7 @@ async function checkout() {
 }
 
 test.skipIf(!binary)(
-	"the compiled binary says where this machine's agents run: each in its own microVM, or why it can't",
+	"the compiled binary says where this machine's agents run: each in a sandbox of its own, or why it can't",
 	() => {
 		let result = Bun.spawnSync([binary!, "status", "--json"], {
 			env: {
@@ -41,12 +41,11 @@ test.skipIf(!binary)(
 			stderr: "pipe",
 		});
 		expect(result.stderr.toString()).toBe("");
-		// It reads this machine as this process does: the same user, the same hypervisor device; and
-		// where agents run in microVMs, their images are built on a disk of their own.
+		// It reads this machine as this process does; a Windows machine's says the OS its tools are for.
 		let report = machineReport();
 		expect(JSON.parse(result.stdout.toString()).sandbox).toEqual({
 			...report,
-			...report.engine === "nvx" ? { imageBuild: "disk" } : {},
+			...report.engine === "windows" ? { imageBuild: "disk", guest: "windows" } : {},
 		});
 	},
 );
@@ -198,15 +197,29 @@ test.skipIf(!binary)(
 			join(root, "preload.js"),
 			`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");\n`,
 		);
+		// Paired with the default server, which `status` asks about the machine before anything else.
+		let state = await mkdtemp(join(scratch, "state-"));
+		await writeFile(
+			join(state, "machine.json"),
+			JSON.stringify({
+				servers: {
+					"https://chopin.githubnext.com": {
+						token: `chopin_m_${"T".repeat(43)}`,
+						label: "box",
+						pool: true,
+					},
+				},
+			}),
+			{ mode: 0o600 },
+		);
 		let env: Record<string, string | undefined> = {
 			...process.env,
-			CHOPIN_CONNECTOR_STATE_DIR: await mkdtemp(join(scratch, "state-")),
+			CHOPIN_CONNECTOR_STATE_DIR: state,
 			HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
 		};
 		let proxies = ["HTTP_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"];
 		for (let name of ["CHOPIN_URL", "NO_PROXY", "no_proxy", ...proxies]) delete env[name];
-		// `update` asks the server which chopin to install before anything else, wherever it runs.
-		let connector = Bun.spawn([binary!, "update", "--yes"], {
+		let connector = Bun.spawn([binary!, "status"], {
 			cwd: root,
 			env,
 			stdout: "pipe",
@@ -214,9 +227,7 @@ test.skipIf(!binary)(
 		});
 		try {
 			let code = await Promise.race([connector.exited, Bun.sleep(30_000).then(() => "timed out")]);
-			let output = await new Response(connector.stdout).text()
-				+ await new Response(connector.stderr).text();
-			expect(code, output).not.toBe(0);
+			expect(code).not.toBe("timed out");
 			expect(captured).toEqual([]);
 			// It asks the default server first, never the one the checkout's .env names.
 			expect(proxied[0]).toBe("CONNECT chopin.githubnext.com:443 HTTP/1.1");

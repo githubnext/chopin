@@ -1,6 +1,5 @@
 import { z } from "zod";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
-import { classifyIncoming } from "../incoming-reasons";
 import { APP_TOKEN_PROTOCOL, isPool, RESUME_PROTOCOL, serves } from "../experiments/connections";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
@@ -31,13 +30,13 @@ import { unapprovedContext } from "./open-decisions";
 
 import {
 	ARCHIVED,
+	connectorError,
 	DISCONNECTED,
 	MACHINE_GONE,
 	MACHINE_LOST,
 	NO_ROOM,
 	REBUILD_UNREPORTED,
 	RESTARTED,
-	ROOM_REFUSAL,
 	UNRESPONSIVE,
 	WITHDRAWN,
 } from "./build-reasons";
@@ -96,7 +95,7 @@ export function implementationSchemas(
 				 */
 				error: z.string().max(2000).transform(text =>
 					// A refusal for room names what the machine runs, someone else's too: never kept.
-					ROOM_REFUSAL.test(text) ? NO_ROOM : classifyIncoming(text, { from: "connector" })
+					connectorError(text)
 				).optional(),
 				/** A failed build's: when its agent's model provider's wait ends (see `BuildRequest`). */
 				retryAt: z.number().int().positive().optional(),

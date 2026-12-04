@@ -152,7 +152,7 @@ async function endRefusal(response: Response) {
 
 /**
  * Starts the relay on loopback. The base URLs it hands out name it by `reachedAs`, the name its
- * agents reach this machine's loopback by (a microVM's `HOST_NAME`, through its proxy), or else by
+ * agents reach this machine's loopback by (a sandbox's `HOST_NAME`, through its proxy), or else by
  * its loopback address.
  */
 export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string } = {}): AiRelay {

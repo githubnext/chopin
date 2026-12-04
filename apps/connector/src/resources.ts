@@ -20,19 +20,19 @@ import {
 	UNCAPPED_REASONS,
 	type UncappedReason,
 } from "@chopin/protocol/connector";
-import { NVX_RELEASE } from "./nvx";
+import { roomRefusal } from "@chopin/protocol/agent-failure";
+import { NoRoom } from "./sandbox";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
 import { type SessionHelper, sessionHelper } from "./windows-helper";
 import { every, later } from "./background";
 
 /**
- * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
- * limit in Chopin (unset, every logical processor and its memory less a reserve for the machine
- * itself, as `defaultLimits` works it out), and every agent's microVM runs in the one pool they
- * make. Each boots with the size its owner chose for its kind, a Planner's or a build's, held to the
- * limits; or, sized Auto, with the memory limit less 1 GiB (16 GiB at most), the 1 GiB being what
- * running its microVM costs the host, which the pool counts too, and, where the pinned NVX can boot
- * more than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
+ * A machine's resources, as Docker Desktop shares its VM: Chopin sets a CPU limit and a memory limit
+ * (unset, every logical processor and its memory less a reserve for the machine itself, as
+ * `defaultLimits` works it out), and every agent's sandbox runs in the one pool they make. Each is
+ * admitted with the size set for its kind, a Planner's or a build's, held to the limits; or, sized
+ * Auto, with the memory limit less a 1 GiB reserve (16 GiB at most), which the pool counts too, and as
+ * many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
  * limits together where the machine can (one cgroup on Linux), and a launch waits while the pool is
  * too full to boot it, `ADMIT_WAIT_MS` at most. A change applies to agents started after it: a
  * running agent keeps the pool it started in, which shrinks to a lower limit as the agents started
@@ -53,17 +53,18 @@ export function hostSize(): HostSize {
 	return {
 		processors: Math.max(1, availableParallelism()),
 		memoryMib: Math.max(1, Math.floor(totalmem() / MIB)),
-		multiVcpu: NVX_RELEASE.sandboxProcessors,
+		// A launch's sandbox may take more than one processor.
+		multiVcpu: true,
 	};
 }
 
 /**
- * How a launch's `nvx` joins the pool: by writing its process into a cgroup's `cgroup.procs`
- * before it starts anything.
+ * How a launch's process joins the pool: by writing itself into a cgroup's `cgroup.procs` before it
+ * starts anything.
  */
 export type PoolJoin = { procs: string };
 
-/** How the machine holds its agents to the limits together: their microVMs, or their sessions. */
+/** How the machine holds its agents to the limits together: their sandboxes, or their sessions. */
 export type PoolCap = {
 	/**
 	 * Holds the pool to `memoryBytes`, and to `cpus` processors where given. Throws where it can't.
@@ -73,7 +74,7 @@ export type PoolCap = {
 	used(): number | undefined;
 	/** Whether it holds the pool to a CPU limit too. */
 	cpu: boolean;
-	/** How a launch's `nvx` joins the pool, where it does so itself. */
+	/** How a launch's process joins the pool, where it does so itself. */
 	join?: PoolJoin;
 	/** Stops what it does in the background, where it does anything: as chopin stops. */
 	close?(): void;
@@ -87,9 +88,9 @@ export type WaitingLaunch = { what: string; since: number };
 
 /** One launch let into the pool, from its admission until it ends. */
 export type Admission = {
-	/** What its microVM boots with: its kind's size, held to the limits as it was admitted. */
+	/** What its sandbox starts with: its kind's size, held to the limits as it was admitted. */
 	size: AgentSize;
-	/** Its microVM booted, so what it takes is in the pool's own count now. More than once is once. */
+	/** Its sandbox started, so what it takes is in the pool's own count now. More than once is once. */
 	booted(): void;
 	/** It ended, or never started. More than once is once. */
 	ended(): void;
@@ -129,13 +130,13 @@ export type ResourcePool = {
 	 * launches wait for room.
 	 */
 	memory(): { total: number; available: number; waiting: number };
-	/** How a launch's `nvx` joins the pool, where the machine holds it to the limits. */
+	/** How a launch's process joins the pool, where the machine holds it to the limits. */
 	join?: PoolJoin;
 	/** How many launches wait for room. */
 	waiting(): number;
 	/**
 	 * Holds the room of an agent of `kind` booted with `memoryMib` that runs outside this pool's
-	 * launches, as a microVM a connector that died left and this one couldn't end (see
+	 * launches, as a launch a connector that died left and this one couldn't end (see
 	 * `endOrphans`), until the returned function releases it. Chopin hears it is held
 	 * (`AppliedResources.held`) and admits nothing into it, and the pool counts it as taken.
 	 */
@@ -316,10 +317,7 @@ export function resourcePool(options: {
 			} in its ${gib(limit / MIB)} memory limit. Free some of its memory${
 				names.length ? ", or stop one of its agents" : ""
 			}`;
-		let minutes = Math.max(1, Math.round(ms / 60_000));
-		return `Not run: for ${minutes} minute${
-			minutes === 1 ? "" : "s"
-		} this machine had no room for another agent's microVM: ${why}.`;
+		return roomRefusal(Math.max(1, Math.round(ms / 60_000)), why);
 	};
 	let reason = (now: Limits): UncappedReason | undefined => {
 		if (!cap) return options.uncapped;
@@ -388,7 +386,7 @@ export function resourcePool(options: {
 				// Room that came since the last look lets it in rather than end it.
 				let deadline = later("give up waiting for room", waitMs, () => {
 					pump();
-					if (queue.includes(waiter)) leave(new Error(full(waitMs)));
+					if (queue.includes(waiter)) leave(new NoRoom(full(waitMs)));
 				});
 				deadline.unref?.();
 				signal?.addEventListener("abort", abort, { once: true });
@@ -536,14 +534,13 @@ const CPU_PERIOD = 100_000;
  * run in a leaf of their own, `connector` (where systemd 254 and later put them, with
  * `DelegateSubgroup=`, or else where they move themselves), so the unit's cgroup can give `agents`
  * the memory controller, and the cpu controller where systemd has it, whose `memory.max` and
- * `cpu.max` hold every agent's microVM together. Anything else chopin starts (git, an image's build,
- * a disk's formatting) stays in `connector`, outside the pool. No other cgroup is ever divided, a
+ * `cpu.max` hold every agent's sandbox together. Anything else chopin starts (git, a tools build)
+ * stays in `connector`, outside the pool. No other cgroup is ever divided, a
  * delegated one of another unit included.
  *
- * `memory.max` is the limit itself, a backstop the agents reach only together: each boots with
- * 1 GiB less, what running its microVM costs the host. There is no `memory.high`: a guest's memory
- * is anonymous memory of OpenVMM's, which the kernel can't reclaim without swap, so a pool over
- * `memory.high` would only have its agents' vCPUs throttled, stalling them, never freed.
+ * `memory.max` is the limit itself, a backstop the agents reach only together. There is no
+ * `memory.high`: without swap the kernel can't reclaim an agent's anonymous memory, so a pool over
+ * `memory.high` would only have its agents throttled, stalling them, never freed.
  *
  * Why it can't, where it can't: chopin isn't its service (a terminal's `chopin connect`), its
  * service was installed before `Delegate=yes`, or systemd gives it no memory controller.

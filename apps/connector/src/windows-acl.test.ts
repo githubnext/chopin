@@ -212,7 +212,7 @@ test.skipIf(!windows || !administrator())(
 			.toBe(true);
 		execFileSync(ICACLS, [machineFile(state), "/setowner", "*S-1-5-32-545", "/q"]);
 		let refused = (await secureState(state).catch(error => error)) as Error;
-		expect(refused.message).toContain("Revoke this machine on Chopin's Machines page");
+		expect(refused.message).toContain("Have Chopin's operator revoke this machine");
 		expect(readdirSync(state)).toEqual([]);
 		let aside = refused.message.match(/it moved it to (.+?), for you/)![1]!;
 		made.push(aside);

@@ -3,6 +3,9 @@ import {
 	failureReason,
 	isConnectorReason,
 	isFixedReason,
+	NO_ROOM_RUN,
+	ROOM_REFUSAL,
+	roomRefusal,
 	tryAgainAt,
 	turnFailureKind,
 } from "./agent-failure";
@@ -220,4 +223,20 @@ test("every reason failureReason writes is one Chopin keeps as it is, whatever n
 			expect({ timed, kept: isFixedReason(timed) }).toEqual({ timed, kept: true });
 		}
 	}
+});
+
+test("a connector's own words for a launch with no room are a room refusal, as an older connector's were, and Chopin's sentence for it is one it keeps", () => {
+	for (let minutes of [1, 10, 99_999]) {
+		expect(ROOM_REFUSAL.test(roomRefusal(minutes, "2 agents use 8 GiB of its 8 GiB memory limit")))
+			.toBe(
+				true,
+			);
+	}
+	expect(
+		ROOM_REFUSAL.test(
+			"Not run: for 10 minutes this machine had no room for another agent's microVM: 2 agents use 8 GiB.",
+		),
+	).toBe(true);
+	expect(ROOM_REFUSAL.test(NO_ROOM_RUN)).toBe(false);
+	expect(isConnectorReason(NO_ROOM_RUN)).toBe(true);
 });

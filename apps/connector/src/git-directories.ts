@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 function isDirectory(path: string) {
 	try {
@@ -80,36 +80,4 @@ export function removePlantedRedirects(root: string): string[] {
 		} catch { /* Left where it is, and found again. */ }
 	}
 	return removed;
-}
-
-function real(path: string) {
-	try {
-		return realpathSync(path);
-	} catch {
-		return resolve(path);
-	}
-}
-
-/**
- * The directory in `<common>/worktrees` that belongs to the linked worktree at `place`: the one
- * whose `gitdir` file, which git wrote when the worktree was made, names `<place>/.git`. Found
- * from the repository's side, never from the `.git` file in the worktree, which an agent that
- * works there can write.
- */
-export function worktreeEntry(common: string, place: string): string | undefined {
-	let wanted = real(place);
-	let folder = join(common, "worktrees");
-	let names: string[] = [];
-	try {
-		names = readdirSync(folder);
-	} catch { /* No linked worktrees. */ }
-	for (let name of names) {
-		let entry = join(folder, name);
-		try {
-			let line = readFileSync(join(entry, "gitdir"), "utf8").split("\n")[0]?.trim() ?? "";
-			if (!line || basename(line) !== ".git") continue;
-			if (real(dirname(isAbsolute(line) ? line : resolve(entry, line))) === wanted) return entry;
-		} catch { /* Not an entry, or one without a gitdir. */ }
-	}
-	return undefined;
 }

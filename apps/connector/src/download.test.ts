@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { downloadChecked, fetchBytes, fetchTo } from "./download";
+import { downloadChecked, fetchTo } from "./download";
 import { fetches } from "./testing/fetches";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-download-"));
@@ -100,42 +100,6 @@ test("a download whose file can't be written lets its answer go at once, rather 
 	}
 });
 
-test("what is read rather than kept, as a release list, is bounded the same way", async () => {
-	let { url, server } = serve(path => path === "/list" ? new Response("[1,2]") : stalled("[1,"));
-	try {
-		expect(new TextDecoder().decode(await fetchBytes(url("/list")))).toBe("[1,2]");
-		let failed = await fetchBytes(url("/stalled"), { limits: { answerMs: 60_000, idleMs: 200 } })
-			.then(() => "read", (error: Error) => error.message);
-		expect(failed).toBe(
-			`Couldn't download ${url("/stalled")} (nothing came for 0.2 s after its first 3 bytes).`,
-		);
-	} finally {
-		await server.stop(true);
-	}
-});
-
-test("a download that follows redirects only to https refuses one to plain http, and fetches nothing from it", async () => {
-	let { url, asked, server } = serve(path =>
-		path === "/release"
-			? new Response(null, { status: 302, headers: { location: "/elsewhere" } })
-			: new Response("binary")
-	);
-	try {
-		let failed = await fetchBytes(url("/release"), { httpsOnly: true }).then(
-			() => "read",
-			(error: Error) => error.message,
-		);
-		expect(failed).toBe(
-			`${url("/release")} was redirected to ${
-				url("/elsewhere")
-			}, which is not HTTPS. Refusing to use it.`,
-		);
-		expect(asked).toEqual(["/release"]);
-	} finally {
-		await server.stop(true);
-	}
-});
-
 test("a pinned file comes from the next source when one stalls, and is checked against its SHA-256", async () => {
 	let { url, asked, server } = serve(path =>
 		path === "/archive/git.deb"
@@ -203,7 +167,6 @@ const REQUESTS = new Set([
 	"ai-relay.ts startAiRelay",
 	"github-token.ts revokeGitHubToken",
 	"machine.ts post",
-	"machine.ts plannerAiManaged",
 	"machine.ts takes",
 	"mcp.ts remote",
 	"status.ts check",

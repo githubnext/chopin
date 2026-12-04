@@ -24,7 +24,7 @@ import {
 	NESTED_USERNS_PROBE,
 } from "./mxc-sandbox";
 import { checkMxcPool, openMachineSandbox } from "./machine-sandbox";
-import { GUEST_WORK, type VmSpec } from "./nvx";
+import { GUEST_WORK, type VmSpec } from "./launch-spec";
 import { createOutput } from "./output";
 import { resourcePool } from "./resources";
 import { machineReport, MachineUnsupported } from "./sandbox";
@@ -35,13 +35,11 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 function spec(over: Partial<VmSpec> = {}): VmSpec {
 	return {
-		image: { layer: { path: "", uuid: "" }, user: "", path: [], environment: {} },
 		shares: [
 			{ host: "/base/guests/l1/launch", guest: "/base/guests/l1/launch", mode: "rw" },
 			{ host: "/base/guests/l1/launch.tokens", guest: "/base/guests/l1/launch.tokens", mode: "ro" },
 			{ host: "/src/app", guest: "/src/app", mode: "ro", denied: ["/src/app/.env"] },
 		],
-		proxyPort: 1234,
 		environment: {
 			HOME: "/base/guests/l1/launch.agent",
 			HTTPS_PROXY: "http://10.0.0.1:1234",
@@ -51,9 +49,6 @@ function spec(over: Partial<VmSpec> = {}): VmSpec {
 		},
 		command: ["/bin/sh", "-c", "echo 'it''s'", "chopin-launch", "atomic-acp"],
 		cwd: "/base/guests/l1/launch/app",
-		memoryMib: 0,
-		processors: 1,
-		hostname: "chopin-1",
 		...over,
 	};
 }
@@ -117,15 +112,15 @@ let answers =
 	(backends: unknown, probe: { code: number | null; stdout: string }) => async (args: string[]) =>
 		args[0] === "--available-backends" ? { code: 0, stdout: JSON.stringify(backends) } : probe;
 
-/** A Linux machine of `arch` with no hypervisor. */
+/** A Linux machine of `arch`. */
 function linux(arch: string) {
-	return { platform: "linux" as const, arch, exists: () => false, readWrite: () => false };
+	return { platform: "linux" as const, arch };
 }
 
-test("a Linux pool machine runs its launches in MXC on x86_64, without /dev/kvm, and another is refused saying why", async () => {
-	expect(machineReport(linux("x64"), { pool: true })).toEqual({ engine: "mxc" });
+test("a Linux machine runs its launches in MXC on x86_64, and another is refused saying why", async () => {
+	expect(machineReport(linux("x64"))).toEqual({ engine: "mxc" });
 	let why = "This machine is arm64; a Linux pool machine runs on x86_64.";
-	expect(machineReport(linux("arm64"), { pool: true })).toEqual({ engine: "none", reason: why });
+	expect(machineReport(linux("arm64"))).toEqual({ engine: "none", reason: why });
 	// Opening its sandboxes, or asking before it pairs, refuses before anything is installed.
 	let base = mkdtempSync(join(scratch, "arm-"));
 	let output = createOutput(new PassThrough(), new PassThrough(), {});
@@ -136,7 +131,6 @@ test("a Linux pool machine runs its launches in MXC on x86_64, without /dev/kvm,
 				server: "https://chopin.example",
 				recipes: new Map(),
 				output,
-				poolMachine: true,
 				host: linux("arm64"),
 			}),
 			checkMxcPool(base, output, linux("arm64")),
@@ -316,7 +310,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		}
 	});
 
-	test("a Planner's folder lasts between its launches, in place of a microVM's disk", async () => {
+	test("a Planner's folder lasts between its launches, as its disk", async () => {
 		let base = mkdtempSync(join(scratch, "planner-"));
 		let slot = join(base, "guests", "planners", "doc");
 		let seen: Array<{ request: MxcRequest }> = [];

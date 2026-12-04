@@ -316,7 +316,7 @@ export async function githubToken(
 		expired: lapsed.signal,
 		secrets: () => [...seen],
 		async stop() {
-			// A prototype's run stops its token before its agent starts, and again as it ends.
+			// Stopped more than once, as a run's end and its error both may: only the first does.
 			if (stopped) return;
 			stopped = true;
 			clearTimeout(timer);
@@ -396,8 +396,7 @@ export function githubEnvironment(
 /**
  * The part of `githubEnvironment` that doesn't depend on the token or whose it is: where gh's
  * configuration and the token file will be, git's credential helper reading that file, and the
- * repository's URL rules. A spare Planner starts with it before it has a token (see
- * `planner-spare.ts`); the files it names appear later.
+ * repository's URL rules.
  */
 export function githubPaths(
 	file: string,
@@ -466,7 +465,7 @@ export function githubUrlRules(repository: string): Array<[string, string]> {
  * Git configuration, through the environment, whose only credential helper for github.com reads
  * the token in `file`, so a renewed token is used as soon as it is written and the token itself is
  * never on a command line or in a repository's configuration. The helper names the file by
- * `CHOPIN_GITHUB_TOKEN_FILE`, set here too: a microVM's environment gives that the path its guest
+ * `CHOPIN_GITHUB_TOKEN_FILE`, set here too: a launch's environment gives that the path its sandbox
  * has the file at, which on Windows is not the host's. With `repository`, its URLs also stay on
  * https whatever `url.<base>.insteadOf` the person has (see `githubUrlRules`). The rest of the
  * person's Git configuration applies as it is.

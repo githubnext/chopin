@@ -1,6 +1,6 @@
 import { requestSchema } from "@chopin/experiment";
 import { activityText } from "@chopin/protocol/activity";
-import { clockTime, withoutRetryLimit } from "@chopin/protocol/provider-wait";
+import { clockTime } from "@chopin/protocol/provider-wait";
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { Chat } from "@chopin/protocol";
 import { ConnectorError, remote } from "./mcp";
@@ -18,6 +18,7 @@ import {
 	githubRefusal,
 	NO_AI_ACCOUNT,
 	NO_RESULT,
+	NO_ROOM,
 	outOfReach,
 	RESTARTED,
 	SESSIONS_UNAVAILABLE,
@@ -27,10 +28,9 @@ import {
 	type Told,
 	WORK_FAILED,
 } from "./told-chopin";
-import { guestRepositoryPath } from "./nvx";
+import { guestRepositoryPath } from "./launch-spec";
 import type { RunWorktrees } from "./implementation";
 import {
-	gitCredentials,
 	githubEnvironment,
 	GitHubLapsed,
 	GitHubRefused,
@@ -54,10 +54,10 @@ import {
 	tryAgainAt,
 } from "@chopin/protocol/agent-failure";
 import type { AgentInfo } from "./acp";
-import { blockedText, endingOf } from "./ending";
-import { createOutput, type JobKind, type Output } from "./output";
-import { ask, describePermission, permissionMemory, promptLines } from "./permission";
-import type { Sandbox } from "./sandbox";
+import { createOutput } from "./output";
+import { endingOf } from "./ending";
+import type { JobKind, Output } from "./output";
+import { NoRoom, type Sandbox } from "./sandbox";
 import {
 	type AgentStore,
 	GuestStoreUnavailable,
@@ -69,8 +69,6 @@ import {
 import {
 	agentFolder,
 	endWorkspace,
-	noPushEnvironment,
-	permissionFolder,
 	prepareWorkspace,
 	runAttempt,
 	type StartFailures,
@@ -78,17 +76,17 @@ import {
 } from "./workspace";
 import type { Checkouts } from "./checkouts";
 import { endGuestLaunch, type GuestFolder, guestFolder, makeGuestFolder } from "./guests";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunOutcome } from "./workspace";
-import { implementationPrompt, liveImplementationPrompt, rebuildPrompt } from "./implementation";
+import { implementationPrompt, rebuildPrompt } from "./implementation";
 import { background } from "./background";
 import { redacted, shownText } from "./terminal-text";
 
 type Options = {
 	/** Called with the agent's name and version once it has answered ACP initialize. */
 	onAgent?: (info: AgentInfo) => void;
-	/** The checkout each repository's work runs from: registered, or cloned on demand. */
+	/** Where each run's own clone of its repository is made (see `checkouts`). */
 	checkouts: Checkouts;
 	directory: string;
 	command: string[];
@@ -96,13 +94,6 @@ type Options = {
 	signal: AbortSignal;
 	heartbeatMs?: number;
 	output?: Output;
-	/** Ctrl-C at a permission prompt; it stops the connector as Ctrl-C anywhere else does. */
-	interrupt?: () => void;
-	/**
-	 * Shared across jobs so an "always allow" lasts for the connector's run, and one run asks in the
-	 * terminal at a time.
-	 */
-	permissions?: ReturnType<typeof permissionMemory>;
 	/** Whether other runs go beside this one now, so its terminal lines start with its name. */
 	alongside?: () => boolean;
 	/** How long the agent keeps running while Chopin is out of reach; ten minutes by default. */
@@ -112,7 +103,7 @@ type Options = {
 	 * connection does; two minutes by default. The connector then stops, as pairing is needed.
 	 */
 	forgetMs?: number;
-	/** How long an investigation's or prototype's agent may work, for tests; `INVESTIGATION_LIMIT_MS` by default. */
+	/** How long an investigation's agent may work, for tests; `INVESTIGATION_LIMIT_MS` by default. */
 	investigationLimitMs?: number;
 	/** The jitter source for retries, for tests. */
 	random?: () => number;
@@ -120,19 +111,11 @@ type Options = {
 	now?: () => number;
 	/** Where an agent that fails to start is recorded for `chopin status`. */
 	failures?: StartFailures;
-	/** The `--env` variables connect saved, for the agent. */
+	/**
+	 * The `--env` variables connect saved, for the agent: its operator's, the same for every launch,
+	 * holding no secret.
+	 */
 	env?: Record<string, string>;
-	/**
-	 * What a guest launch's agent gets of `env` on a machine a person owns: the built-in agent's own
-	 * variables, none of the owner's, which may hold their keys (see `guests.ts`). A pool machine's
-	 * `env` is its operator's, the same for every launch, and holds no secret.
-	 */
-	agentEnv?: Record<string, string>;
-	/**
-	 * The machine is a pool machine, which the server owns: every run on it is a guest launch,
-	 * whatever its claim says.
-	 */
-	pool?: boolean;
 	/** The machine token, to ask Chopin for the GitHub token every run needs. */
 	machine?: string;
 	/**
@@ -147,7 +130,7 @@ type Options = {
 	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
 	/** The soonest a credential is renewed after its last renewal, for tests; its retry wait by default. */
 	renewFloorMs?: number;
-	/** Where the agent starts: a microVM of its own. */
+	/** Where the agent starts: a sandbox of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
 	/**
@@ -167,21 +150,11 @@ class AiLaunchFailed extends Error {
 }
 
 /**
- * How long an investigation's or prototype's agent may work before it is stopped. A build's or
+ * How long an investigation's agent may work before it is stopped. A build's or
  * rebuild's has no limit: nobody can tell beforehand how long its proofs take, so it works until it
  * ends its turn, a person stops it, or it can no longer reach Chopin.
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
-/** The longest an agent's own words for a failed turn are shown and kept. */
-const AGENT_WORDS_MAX = 500;
-
-/** An agent's words for a failed turn: their first line that says anything, cut short. */
-function concise(text: string): string {
-	let line = text.split(/\r?\n/).map(part => part.trim()).find(Boolean);
-	if (!line) return "Its agent's turn failed.";
-	return line.length > AGENT_WORDS_MAX ? `${line.slice(0, AGENT_WORDS_MAX - 1)}…` : line;
-}
-
 /** Which failure an agent's turn that ended without finishing is, by its ACP stop reason. */
 const STOPPED_BY: Record<string, FailureKind> = {
 	refusal: "refused",
@@ -209,12 +182,6 @@ export async function runWork(
 	let claim = raw as {
 		build: BuildRequest;
 		documentId: string;
-		/** A living document's first build, whose run ends at its last complete_task. */
-		live?: boolean;
-		/** An unprompted prototype under a passage, run on a throwaway branch. */
-		spike?: boolean;
-		/** A spike's passage, which names it in the terminal instead of its internal brief. */
-		passage?: string;
 		/** The document's title, for the terminal. */
 		title?: string;
 		input: unknown;
@@ -238,27 +205,19 @@ export async function runWork(
 		}
 		: requestSchema.parse(claim.input);
 	/**
-	 * A guest launch, for someone other than the machine's owner: none of the owner's checkouts,
-	 * clones or session database, a folder of its own for what it leaves on the host, removed when it
-	 * ends, and nothing of what it is about or what its agent said in this terminal, the machine's log
-	 * or the run's journal: only what it is, by id, and how it ended, in Chopin's words.
+	 * Every run is a guest launch (see `guests.ts`): a folder of its own for what it leaves on the
+	 * host, removed when it ends, and nothing of what it is about or what its agent said in this
+	 * terminal, the machine's log or the run's journal: only what it is, by id, and how it ended, in
+	 * Chopin's words.
 	 */
-	let guest: GuestFolder | undefined = options.pool || claim.guest === true
-		? guestFolder(options.directory, runAttempt(input.id, implementation ? 1 : claim.generation))
-		: undefined;
-	/** What the terminal calls the run: its document, or its prototype's passage or brief. */
-	let name = guest
-		? input.id
-		: implementation
-		? claim.title ?? input.id
-		: claim.spike && claim.passage
-		? claim.passage
-		: (input as { brief: string }).brief;
+	let guest: GuestFolder = guestFolder(
+		options.directory,
+		runAttempt(input.id, implementation ? 1 : claim.generation),
+	);
+	/** What the terminal calls the run: its id, as what it is about stays in Chopin. */
+	let name = input.id;
 	let output = options.output ?? createOutput();
 	if (options.alongside) output = output.forRun(name, options.alongside);
-	let permissions = options.permissions ?? permissionMemory();
-	// Kept so a failed start can show why without echoing every agent log line.
-	let agentTail: string[] = [];
 	let agentMessage = "";
 	let identity = implementation
 		? { id: input.id, documentId: claim.documentId }
@@ -270,7 +229,6 @@ export async function runWork(
 	let latestProgress = "Preparing checkout";
 	/** Each tool call's ACP kind, which its later updates need not repeat. */
 	let toolKinds = new Map<string, string>();
-	let pendingPermissions = 0;
 	/** Why the connector stopped the agent itself, when Chopin ended the run or stayed out of reach. */
 	let ended: Told | undefined;
 	/** Chopin forgot this connection, so the connector must stop once the run has reported. */
@@ -331,9 +289,7 @@ export async function runWork(
 					implementation ? "renew_implementation_build" : "renew_experiment",
 					{
 						...identity,
-						progress: pendingPermissions
-							? "Waiting for permission in the owner's terminal"
-							: latestProgress,
+						progress: latestProgress,
 					},
 					beat,
 				);
@@ -372,18 +328,12 @@ export async function runWork(
 	let prepared: Awaited<ReturnType<typeof prepareWorkspace>> | undefined;
 	/**
 	 * Chopin's GitHub token for this run, which every run needs before anything starts: to clone or
-	 * fetch the repository, and for the agent to push with, though a spike's agent is given none.
+	 * fetch the repository, and for the agent to push with.
 	 * A refusal ends the run with the reason, and the machine never uses its own GitHub login.
 	 */
 	let issued: Promise<GitHubToken> | undefined;
 	let github: GitHubToken | undefined;
-	/** The run's own worktree, beside which its token folder is, and a guest launch's slot. */
-	let runPath = guest
-		? guest.slot
-		: join(options.directory, "runs", runAttempt(input.id, implementation ? 1 : claim.generation));
-	let tokens = tokenFolder(runPath);
-	/** How many permission questions too long to show were written out for the owner to read. */
-	let writtenOut = 0;
+	let tokens = tokenFolder(guest.slot);
 	let repository = input.source.repository;
 	let request: GitHubGrantRequest & { folder: string } = {
 		repository,
@@ -393,22 +343,21 @@ export async function runWork(
 		folder: tokens,
 	};
 	let token = () =>
-		issued ??= (guest ? makeGuestFolder(guest) : Promise.resolve()).then(() =>
-			mkdir(tokens, { recursive: true, mode: 0o700 })
-		).then(() =>
-			options.github
-				? options.github(request)
-				: options.machine
-				? githubToken({
-					...request,
-					url: options.url,
-					machine: options.machine,
-					keepTrying: implementation,
-					revoke: options.revokeGitHub ?? revokeGitHubToken,
-					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
-				})
-				: Promise.reject(new GitHubRefused("no-grant", repository))
-		);
+		issued ??= makeGuestFolder(guest).then(() => mkdir(tokens, { recursive: true, mode: 0o700 }))
+			.then(() =>
+				options.github
+					? options.github(request)
+					: options.machine
+					? githubToken({
+						...request,
+						url: options.url,
+						machine: options.machine,
+						keepTrying: implementation,
+						revoke: options.revokeGitHub ?? revokeGitHubToken,
+						...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+					})
+					: Promise.reject(new GitHubRefused("no-grant", repository))
+			);
 	// A token that lapsed without a renewal stops the agent, which could no longer push.
 	let lapsed = () => {
 		let reason: unknown = github?.expired.reason;
@@ -507,55 +456,36 @@ export async function runWork(
 			]);
 		})();
 	try {
-		let checkout = guest
-			? await options.checkouts.guest(repository, token, guest.repo)
-			: await options.checkouts.resolve(repository, token);
-		// A registered checkout needs no token to be found, but fetching the run's commit into it
-		// takes one, as an agent's push does: the connector's git runs no credential helper of the
-		// person's, so a prototype's fetch gets the machine's token too, in this command's
-		// environment and no one else's.
-		let credentials = Object.keys(checkout.env).length > 0
-			? checkout.env
-			: gitCredentials((await token()).file, repository);
-		let prepare = () =>
-			prepareWorkspace(
-				checkout.root,
-				options.directory,
-				input,
-				implementation ? undefined : claim.generation,
-				undefined,
-				credentials,
-				guest ? { journal: guest.journal } : undefined,
-			);
-		// Runs that go side by side in one repository fetch their commits into it one at a time; a
-		// guest launch's clone is its own.
-		prepared = guest ? await prepare() : await options.checkouts.serially(repository, prepare);
-		// A prototype never pushes and its agent is given no token, in its environment or on disk
-		// where it could read it: the one that fetched its commit is gone before the agent starts.
-		if (claim.spike) await issued?.then(value => value.stop()).catch(() => {});
-		let path = prepared.path;
-		// The agent works in its microVM's own clone of the repository, made as it starts.
+		let checkout = await options.checkouts.guest(repository, token, guest.repo);
+		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
+		// command's environment and no one else's.
+		prepared = await prepareWorkspace(
+			checkout.root,
+			options.directory,
+			input,
+			implementation ? undefined : claim.generation,
+			undefined,
+			checkout.env,
+			{ journal: guest.journal },
+		);
+		// The agent works in its sandbox's own clone of the repository, made as it starts.
 		let work = guestRepositoryPath(repository, options.sandbox.work);
 		let worktrees: RunWorktrees = { root: work, extras: options.sandbox.work };
 		// A rebuild commits onto the existing pull request branches the agent checks out itself.
 		let branch = implementation && !rebuild
 			? `chopin/implement-${input.id.slice(0, 8)}`
-			: claim.spike
-			? `chopin/spike-${input.id.slice(0, 8)}`
 			: undefined;
-		if (!claim.spike) {
-			github = await token();
-			github.expired.addEventListener("abort", lapsed, { once: true });
-			if (options.machine) {
-				mcp = await mcpTokenFile({
-					url: options.url,
-					machine: options.machine,
-					file: join(tokens, "mcp"),
-					credential: { run: claim.runToken },
-					scheduled: true,
-					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
-				});
-			}
+		github = await token();
+		github.expired.addEventListener("abort", lapsed, { once: true });
+		if (options.machine) {
+			mcp = await mcpTokenFile({
+				url: options.url,
+				machine: options.machine,
+				file: join(tokens, "mcp"),
+				credential: { run: claim.runToken },
+				scheduled: true,
+				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+			});
 		}
 		// The agent's models are reached with stand-ins through the relay, which adds the launch's own
 		// credential; it gets a state directory of its own and nothing of the owner's agent setup.
@@ -574,12 +504,12 @@ export async function runWork(
 				{ cause: error },
 			);
 		}
-		// A guest launch never runs on the machine owner's own models or environment: only on its
-		// requester's AI accounts, which Chopin gives as a launch.
-		if (guest && !launched) {
+		// A run never runs on models of the machine's: only on its requester's AI accounts, which
+		// Chopin gives as a launch.
+		if (!launched) {
 			throw new AiLaunchFailed(
 				"Chopin gave this run no AI models of the person who asked for it, and it never runs on "
-					+ "the machine owner's own.",
+					+ "the machine's own.",
 			);
 		}
 		let agentHome: string | undefined;
@@ -605,10 +535,10 @@ export async function runWork(
 				lost: aiEnded,
 				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 			});
-			agentHome = agentFolder(guest?.slot ?? path);
+			agentHome = agentFolder(guest.slot);
 			await rm(agentHome, { recursive: true, force: true });
 			await mkdir(agentHome, { recursive: true, mode: 0o700 });
-			// Every run here is a build's, an investigation's or a prototype's, which nobody watches.
+			// Every run here is a build's or an investigation's, which nobody watches.
 			agentAi = agentAiEnvironment({
 				command: options.command,
 				home: agentHome,
@@ -619,9 +549,7 @@ export async function runWork(
 			if (options.agentStore) {
 				let atomic = agentAi.ATOMIC_CODING_AGENT_DIR!;
 				sessions = await launchStore(options.agentStore, { run: claim.runToken }, atomic, {
-					output,
 					signal: abort.signal,
-					...guest ? { guest: true } : {},
 				});
 				if (sessions) keepSessionsIn(sessions, atomic, output);
 			}
@@ -630,10 +558,8 @@ export async function runWork(
 			? "rebuild"
 			: implementation
 			? "build"
-			: claim.spike
-			? "spike"
 			: "investigation";
-		output.job(kind, name, guest?.folder ?? path);
+		output.job(kind, name, guest.folder);
 		/** When its agent began to start: its start clears no failure that came after that. */
 		let starting = Date.now();
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
@@ -667,26 +593,13 @@ export async function runWork(
 			},
 			command: options.command,
 			cwd: work,
-			...guest ? { guest: true } : {},
 			env: {
-				// A guest launch gets none of an owner's `--env`, which they chose for their own agents.
 				...(agentHome
-					? managedEnvironment({}, guest && !options.pool ? options.agentEnv : options.env)
+					? managedEnvironment({}, options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
 				...(github ? githubEnvironment(github, repository) : {}),
 				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
-				// A spike's agent reaches GitHub with nothing: no gh login, credential helper or SSH key
-				// of the machine's, and it can't push.
-				...(claim.spike
-					? {
-						GH_CONFIG_DIR: join(tokens, "no-gh"),
-						GH_PROMPT_DISABLED: "1",
-						GIT_TERMINAL_PROMPT: "0",
-						GIT_SSH_COMMAND: "false",
-						...noPushEnvironment([["credential.helper", ""]]),
-					}
-					: {}),
 			},
 			onStart: failure =>
 				background(
@@ -694,10 +607,10 @@ export async function runWork(
 					() =>
 						failure
 							? options.failures?.failed(
-								// A guest launch's agent's own words stay out of the machine's records.
+								// Its agent's own words stay out of the machine's records.
 								{
 									kind: "agent",
-									...guest ? { how: failure.how } : failure,
+									how: failure.how,
 									run: input.id,
 									at: Date.now(),
 								},
@@ -708,13 +621,7 @@ export async function runWork(
 			prompt: rebuild
 				? rebuildPrompt(worktrees)
 				: implementation
-				? (claim.live ? liveImplementationPrompt : implementationPrompt)(worktrees)
-				: claim.spike
-				? "Use read_investigation from the Chopin MCP server to read the spike brief and "
-					+ "follow it: build the smallest prototype on this throwaway branch, take 1-3 "
-					+ "1280x800 PNG screenshots of the running prototype with Playwright, save them in "
-					+ "this worktree, upload each with upload_image_file({path}), and report with "
-					+ "submit_spike_result, then finish. Never push."
+				? implementationPrompt(worktrees)
 				: "Use read_investigation from the Chopin MCP server to read the authorized request. "
 					+ "Perform that investigation using your normal project instructions and tools. "
 					+ "Submit a bounded result with submit_investigation_result, then finish. "
@@ -723,8 +630,8 @@ export async function runWork(
 					+ "upload_image_file({path}), and embed the returned "
 					+ "paths as Markdown images in result.report. "
 					+ "Do not commit or push unless the authorized brief specifically requests it.",
-			// Chopin's tools come from the bridge in the run's microVM, through its proxy; an
-			// investigation's upload_image_file reads an image in the guest's repository.
+			// Chopin's tools come from the bridge in the run's sandbox, through its proxy; an
+			// investigation's upload_image_file reads an image in the sandbox's repository.
 			mcpServers() {
 				let name = implementation ? "chopin-implementation" : "chopin-investigation";
 				return [{
@@ -774,62 +681,10 @@ export async function runWork(
 					agentMessage = (agentMessage + value.update.content.text).slice(-1500);
 				}
 			},
-			async permission(request) {
-				// The owner never answers for a guest launch's agent, nor shows what it asks.
-				if (guest) return undefined;
-				let remembered = permissions.remembered(request);
-				if (remembered) return remembered;
-				if (!process.stdin.isTTY) return undefined;
-				pendingPermissions++;
-				try {
-					return await permissions.turn(async () => {
-						// Another run's question, answered while this one waited, may have settled it.
-						let settled = permissions.remembered(request);
-						if (settled || abort.signal.aborted) return settled;
-						// The agent wrote the command and the options, so they are shown as the agent's own
-						// output is, each line whole, as the person decides on all of it: in the terminal
-						// when they fit, else in a file of the owner's alone it names.
-						let whole = { limit: Infinity, masked: (text: string) => redacted(text, secrets()) };
-						let [heading = "", ...detail] = describePermission(request);
-						let lines = [
-							`Allow ${shownText(heading, whole)}?`,
-							...detail.map(line => `  ${shownText(line, whole)}`),
-							...request.options.map((option, index) =>
-								`${index + 1}. ${shownText(option.name, whole)}`
-							),
-						];
-						let file = join(permissionFolder(runPath), `${++writtenOut}.txt`);
-						let shown = promptLines(lines, file);
-						if (shown !== lines) {
-							await mkdir(permissionFolder(runPath), { recursive: true, mode: 0o700 });
-							await writeFile(file, `${lines.join("\n")}\n`, { mode: 0o600 });
-						}
-						let [first = "", ...rest] = shown;
-						output.say("", `  ${output.style.bold(first)}`, ...rest.map(line => `  ${line}`));
-						let answer = await ask("  Select option (blank cancels): ", {
-							input: process.stdin,
-							output: process.stdout,
-							signal: abort.signal,
-							interrupt: options.interrupt ?? (() => abort.abort()),
-						});
-						let chosen = request.options[Number(answer) - 1]?.optionId;
-						permissions.chose(request, chosen);
-						return chosen;
-					});
-				} finally {
-					pendingPermissions--;
-				}
-			},
-			stderr(text) {
-				if (guest) return;
-				agentTail = [...agentTail, ...text.split("\n").filter(Boolean)].slice(-10);
-				output.agent(
-					text.split("\n").map(line =>
-						shownText(line, { masked: line => redacted(line, secrets()) })
-					)
-						.join("\n"),
-				);
-			},
+			// Nobody answers for its agent, nor sees what it asks.
+			permission: async () => undefined,
+			// What its agent says stays out of this terminal and the machine's log.
+			stderr() {},
 		}).catch(async error => {
 			// A landed rebuild is done, whatever became of the turn its launch's end cut short.
 			await launchEnded;
@@ -854,10 +709,10 @@ export async function runWork(
 		);
 		// Chopin says how the build ended: blocked on a task, or the pull requests it opened.
 		let ending = endingOf(answer);
-		// What a guest launch's tasks and pull requests were stays in Chopin.
-		output.ended(guest ? undefined : ending);
+		// What its tasks and pull requests were stays in Chopin.
+		output.finished();
 		outcome = ending?.kind === "blocked"
-			? { state: "blocked", reason: guest ? GUEST_BLOCKED : blockedText(ending) }
+			? { state: "blocked", reason: GUEST_BLOCKED }
 			: { state: "finished" };
 	} catch (error) {
 		// Ctrl-C reports why before the connector disconnects, so Chopin knows at once. An agent
@@ -894,17 +749,6 @@ export async function runWork(
 		if (ended || stopped) retryAt = undefined;
 		/** When to try again, on this machine's clock. */
 		let again = () => retryAt === undefined ? "" : ` Try again at ${clockTime(retryAt, now())}.`;
-		/** The agent's own words for its failed turn, for this machine alone. */
-		let words = failedTurn && !failedTurn.facts.kind && !ended && !stopped
-			? ` Its agent said: ${
-				concise(
-					redacted(
-						retryAt === undefined ? failedTurn.message : withoutRetryLimit(failedTurn.message),
-						secrets(),
-					),
-				)
-			}`
-			: "";
 		// Chopin is told only sentences it keeps as they are, its fixed set's or `told-chopin.ts`'s:
 		// any other words, such as an error's or an agent's, stay on this machine. Where Chopin gave
 		// no GitHub token or AI account, or couldn't give AI models, its reason says what fixes it.
@@ -926,15 +770,16 @@ export async function runWork(
 			? error.message === AI_UNAVAILABLE ? AI_UNAVAILABLE : AI_REFUSED
 			: error instanceof GuestStoreUnavailable
 			? SESSIONS_UNAVAILABLE
+			: error instanceof NoRoom
+			? NO_ROOM
 			: implementation
 			? BUILD_FAILED
 			: WORK_FAILED;
 		/**
-		 * How the run failed, for this terminal and its journal: what the error and its agent said, or,
-		 * for a guest launch, only what Chopin is told, since an error's or an agent's words can quote
-		 * what the person's work holds.
+		 * How the run failed, for this terminal and its journal: only what Chopin is told, since an
+		 * error's or an agent's words can quote what the person's work holds.
 		 */
-		let said = guest ? told + again() : message + again() + words;
+		let said = told + again();
 		// A person's Stop in Chopin ended the build there already: nothing failed, and nothing is
 		// left to report.
 		let chopinStop = stopped ? undefined : stoppedInChopin;
@@ -946,11 +791,7 @@ export async function runWork(
 		if (stopped) output.stopped();
 		else if (chopinStop !== undefined) output.stopped(chopinStop);
 		else {
-			let masked = (text: string) => redacted(text, secrets());
-			output.failed(
-				shownText(said, { masked }),
-				agentTail.map(line => shownText(line, { masked })),
-			);
+			output.failed(shownText(said, { masked: text => redacted(text, secrets()) }));
 		}
 		background("let go of what a run held", release());
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
@@ -972,9 +813,9 @@ export async function runWork(
 	} finally {
 		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});
-		// Its tokens were revoked and its microVM is gone: what it left on the host goes too.
+		// Its tokens were revoked and its sandbox is gone: what it left on the host goes too.
 		// One Windows still holds open goes at the next start's sweep.
-		if (guest) await endGuestLaunch(guest).catch(() => {});
+		await endGuestLaunch(guest).catch(() => {});
 		await heartbeat;
 		// Its question to Chopin, if its launch ended meanwhile, is over before the run's reports.
 		await launchEnded;

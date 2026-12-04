@@ -13,7 +13,6 @@ import {
 	CONNECTOR_POOL_HEADER,
 	CONNECTOR_SANDBOX_FIX_HEADER,
 	CONNECTOR_SANDBOX_HEADER,
-	CONNECTOR_SANDBOX_HYPERVISOR_HEADER,
 	CONNECTOR_SANDBOX_REASON_HEADER,
 	CONNECTOR_SERVICE_HEADER,
 	CONNECTOR_STORE_PROBLEM_HEADER,
@@ -32,10 +31,10 @@ import {
 } from "@chopin/protocol/ai-credentials";
 import {
 	MACHINE_STORE_REASON_LIMIT,
-	type MachineStoreLogin,
 	type MachineStoreReport,
 	passwordlessStoreUrl,
 	type RepositoryStoreLogin,
+	storeServerUrl,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
 import {
@@ -61,16 +60,17 @@ export const SELF = Bun.isStandaloneExecutable
 	? "chopin"
 	: "bun --no-env-file --config=/dev/null connector.js";
 
+/**
+ * How a pool machine Chopin no longer takes comes back: its first boot paired it once, and it never
+ * pairs itself again.
+ */
+export const PAIR_AGAIN = "A new VM from the pool's image takes its place, or an operator's new "
+	+ "pool pairing key, in CHOPIN_POOL_KEY, pairs this one again as it connects.";
+
 const MESSAGES: Record<string, string> = {
-	"machine-revoked": `This machine is no longer paired with Chopin. Run \`${SELF} pair\`, `
-		+ "then connect again.",
-	"machine-reauthorize": "GitHub no longer accepts this machine's authorization. "
-		+ `Run \`${SELF} pair\` to authorize it again.`,
-	"pairing-key-invalid": "Chopin refused the pairing key: it was used, replaced by a newer one, "
-		+ "or expired. Copy a new command from Machines → Add a machine in Chopin, then run it again.",
-	"pairing-account-forbidden": "The account that made the pairing key isn't allowed to use this "
-		+ "Chopin any more. Ask whoever runs it to let your GitHub account or organization in, then "
-		+ "copy a new command from Machines → Add a machine.",
+	"machine-revoked": `Chopin no longer accepts this machine, so it stays stopped. ${PAIR_AGAIN}`,
+	"machine-reauthorize": "GitHub no longer accepts this machine's authorization, so it stays "
+		+ `stopped. ${PAIR_AGAIN}`,
 	"pool-key-invalid": "Chopin refused the pool pairing key: it was used, expired, or made for "
 		+ "another label. Have an operator of this Chopin make a new one for this machine's label, "
 		+ "then run this command again with it in CHOPIN_POOL_KEY.",
@@ -86,7 +86,6 @@ const MESSAGES: Record<string, string> = {
 		+ "set none up. Pair with a pool pairing key in CHOPIN_POOL_KEY instead.",
 };
 
-const PAIRING_KEY = /^chopin_k_[A-Za-z0-9_-]{43}$/;
 const POOL_KEY = /^chopin_pk_[A-Za-z0-9_-]{43}$/;
 
 /**
@@ -107,22 +106,6 @@ export function poolKey(): string {
 	}
 	if (!POOL_KEY.test(key)) {
 		throw new Error("CHOPIN_POOL_KEY isn't a pool pairing key, which starts chopin_pk_.");
-	}
-	return key;
-}
-
-/**
- * The pairing key from `--key`, else CHOPIN_PAIRING_KEY, which is then cleared so no process this
- * one starts inherits it. Something that isn't one is refused before Chopin is asked.
- */
-export function pairingKey(flag: string | undefined): string | undefined {
-	let key = flag ?? (process.env.CHOPIN_PAIRING_KEY || undefined);
-	delete process.env.CHOPIN_PAIRING_KEY;
-	if (key !== undefined && !PAIRING_KEY.test(key)) {
-		throw new Error(
-			"That isn't a pairing key, which starts chopin_k_. Copy the command again from Machines → "
-				+ "Add a machine in Chopin.",
-		);
 	}
 	return key;
 }
@@ -351,7 +334,7 @@ async function removeStranger(path: string) {
  * machine tokens, and config.json, which says what chopin runs. Where others could change the
  * folder, or either file, or another account owns one, nothing in it is trusted, whoever owns it: a
  * launch could have changed anything chopin reads or runs from it, the sessions database's adapter
- * and the microVMs' NVX and images included (`setAside`). Answers whether the tokens must be
+ * and the sandboxes' MXC and tools included (`setAside`). Answers whether the tokens must be
  * replaced (`rotate`): others could read the folder, or machine.json, or it had a second name
  * through which it could be read; and `settle`, to call once that is done.
  */
@@ -413,9 +396,9 @@ async function setAside(directory: string, access: StateAccess, found: Verdict):
 		`Other Windows accounts could change ${directory}, so chopin trusts nothing in it: it moved it to `
 			+ `${aside}, for you to look at, and keeps its state in a new folder there. `
 			+ (paired
-				? `Revoke this machine on Chopin's Machines page, then run \`${SELF} pair\` and connect again. `
+				? `Have Chopin's operator revoke this machine, as its token may have been read. ${PAIR_AGAIN} `
 				: "Run this command again. ")
-			+ "Its sessions database setup (agent-store), and its cached images and NVX, are set up again "
+			+ "Its sessions database setup (agent-store), and its cached tools and MXC, are set up again "
 			+ "as it connects.",
 	);
 }
@@ -559,12 +542,6 @@ export async function machineLabel(directory: string, origin: string) {
 	return entry?.token ? entry.label : undefined;
 }
 
-/** Whether this machine was paired into one Chopin server's pool (`pair --pool`). */
-export async function pairedAsPool(directory: string, origin: string) {
-	let entry = (await stored(directory)).servers[origin];
-	return !!entry?.token && entry.pool === true;
-}
-
 /** The machine token stored for one Chopin server. */
 export async function machineToken(directory: string, origin: string) {
 	return (await stored(directory)).servers[origin]?.token;
@@ -572,21 +549,14 @@ export async function machineToken(directory: string, origin: string) {
 
 /**
  * What this process says of its agents on every request: nothing but while a `chopin pair` or
- * `connect` that found they run in NVX microVMs here goes on, for Chopin hands its work and
- * credentials only to a connector that says they do.
+ * `connect` that found they run in sandboxes of their own here goes on, for Chopin hands its work
+ * and credentials only to a connector that says they do.
  */
 let agentsRun: Record<string, string> = {};
 
 /** Say on every request where this process runs its agents (see `SandboxReport`), or that it no longer does. */
 export function runAgentsIn(report: Exclude<SandboxReport, { engine: "none" }> | undefined) {
-	agentsRun = report?.engine === "nvx"
-		? {
-			[CONNECTOR_SANDBOX_HEADER]: "nvx",
-			[CONNECTOR_SANDBOX_HYPERVISOR_HEADER]: report.hypervisor,
-		}
-		: report
-		? { [CONNECTOR_SANDBOX_HEADER]: report.engine }
-		: {};
+	agentsRun = report ? { [CONNECTOR_SANDBOX_HEADER]: report.engine } : {};
 }
 
 async function post(
@@ -642,8 +612,7 @@ export async function pair(options: {
 	directory: string;
 	output: Output;
 	signal: AbortSignal;
-	key?: string;
-	/** A pool pairing key: this machine joins the server's pool, which owns it, at once (no browser). */
+	/** A pool pairing key: this machine joins the server's pool, which owns it. */
 	pool?: string;
 	/**
 	 * An attested identity of this VM's (see `vmIdentity`), with which it joins the server's pool at
@@ -661,10 +630,6 @@ export async function pair(options: {
 /** What stopped a pairing, in words that say what to do next. */
 function pairingFailure(error: unknown, url: string) {
 	let again = "then run this command again.";
-	let code = errorCode(error);
-	if (code === "owner-sign-in-required") {
-		return new Error(`Sign in to Chopin at ${url} in a browser, ${again}`);
-	}
 	if (!(error instanceof ConnectorError) && classifyConnectorError(error) === "retry") {
 		let cause = error instanceof Error ? errorLine(error) : "no answer";
 		return new Error(
@@ -695,33 +660,8 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 		);
 		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
 		token = paired.token;
-	} else if (options.key) {
-		let paired = await post(
-			options.url + "/api/connector/pairings",
-			{ label: options.label, key: options.key },
-			undefined,
-			options.signal,
-		);
-		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
-		token = paired.token;
 	} else {
-		let pairing = await post(
-			options.url + "/api/connector/pairings",
-			{ label: options.label },
-			undefined,
-			options.signal,
-		) as { id: string; secret: string; url: string; code: string };
-		options.output.pairing(options.label, String(pairing.url), String(pairing.code));
-		while (!options.signal.aborted && !token) {
-			let claim = await post(
-				`${options.url}/api/connector/pairings/${pairing.id}/claim`,
-				{ secret: pairing.secret },
-				undefined,
-				options.signal,
-			);
-			token = typeof claim.token === "string" ? claim.token : undefined;
-			if (!token) await delay(1000, options.signal);
-		}
+		throw new Error("A pool machine pairs with a pool pairing key or its VM's attested identity.");
 	}
 	if (!token) return undefined;
 	let paired = token;
@@ -729,8 +669,7 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 		value.servers[options.url] = {
 			token: paired,
 			label: options.label,
-			// Paired into the pool, it connects as a pool machine whatever a later connect says.
-			...options.pool || options.attestation ? { pool: true as const } : {},
+			pool: true as const,
 		};
 	});
 	return token;
@@ -743,7 +682,7 @@ export type About = {
 	/** It has a Planner command, so Chopin may ask it to run the Planner of a document. */
 	plannerCommand?: boolean;
 	agent?: { name: string; version?: string };
-	/** Its agents run in NVX microVMs, on which hypervisor; or why they can't, and the fix. */
+	/** Where its agents run (MXC sandboxes or Windows sessions); or why they can't, and the fix. */
 	sandbox?: SandboxReport;
 	storeProblem?: string;
 	/** It is a pool machine, which the server owns (see `CONNECTOR_POOL_HEADER`). */
@@ -762,9 +701,6 @@ function aboutHeaders(about: About): Record<string, string> {
 		[CONNECTOR_AGENT_HEADER]: about.agent?.name,
 		[CONNECTOR_AGENT_VERSION_HEADER]: about.agent?.version,
 		[CONNECTOR_SANDBOX_HEADER]: about.sandbox?.engine,
-		...(about.sandbox?.engine === "nvx"
-			? { [CONNECTOR_SANDBOX_HYPERVISOR_HEADER]: about.sandbox.hypervisor }
-			: {}),
 		...(about.sandbox?.engine === "none"
 			? {
 				[CONNECTOR_SANDBOX_REASON_HEADER]: about.sandbox.reason,
@@ -784,10 +720,9 @@ function aboutHeaders(about: About): Record<string, string> {
 }
 
 /**
- * Connect the machine with its token, naming the checkouts it registered; it serves every
- * repository its owner can push to. The returned token lasts while the server runs; `refused`
- * names any registered checkout's repository its owner can't push to, which Chopin left out, and
- * `resources` the limits its owner saved for its agents (`{}`, the defaults, where none are).
+ * Connect the machine with its token. A pool machine has no checkout of its own, so it names none.
+ * The returned token lasts while the server runs, and `resources` holds the limits saved for its
+ * agents (`{}`, the defaults, where none are).
  */
 export async function register(
 	url: string,
@@ -804,10 +739,7 @@ export async function register(
 		aboutHeaders(about),
 	);
 	if (typeof value.token !== "string") throw new Error("Missing connection token.");
-	let refused = Array.isArray(value.refused)
-		? value.refused.filter((item): item is string => typeof item === "string")
-		: [];
-	return { token: value.token, refused, resources: parseResourceLimits(value.resources) };
+	return { token: value.token, resources: parseResourceLimits(value.resources) };
 }
 
 /** Tell Chopin which agent a connection runs, learned at its first job; best-effort. */
@@ -847,24 +779,6 @@ export async function plannerCredential(
 		// It runs for someone other than the machine's owner: a guest launch (see `guests.ts`).
 		...(value.guest === true ? { guest: true as const } : {}),
 	};
-}
-
-/**
- * Whether the Planners `url`'s Chopin asks machines to run take their sessions' models from people's
- * AI accounts in it (`ai` on `/api/connector/version`), so spares start that way from the first. A
- * Chopin that says nothing of it, or can't be asked now, is taken not to; each Planner credential
- * says so again.
- */
-export async function plannerAiManaged(url: string, signal?: AbortSignal): Promise<boolean> {
-	try {
-		let response = await fetch(`${url}/api/connector/version`, {
-			headers: CONNECTOR_HEADERS,
-			signal: AbortSignal.any([AbortSignal.timeout(5_000), ...signal ? [signal] : []]),
-		});
-		return response.ok && (await jsonObject(response)).ai === "chopin";
-	} catch {
-		return false;
-	}
 }
 
 /** Why a document's Planner backend keeps failing to start, as the connector tells Chopin. */
@@ -915,7 +829,7 @@ export type GitHubAccount = { login: string; id: number; name: string; email: st
 export type GitHubGrantRequest = {
 	repository: string;
 	purpose: "planner" | "run";
-	/** The run's id, for a build, investigation or spike. */
+	/** The run's id, for a build or investigation. */
 	run?: string;
 	/** The document's id, when the launch knows it. */
 	document?: string;
@@ -952,30 +866,6 @@ export async function machineGitHubToken(
 		identity,
 		...(starter ? { starter } : {}),
 	};
-}
-
-/**
- * Whether Chopin would give this machine a token to push to `repository`, asked without one being
- * made: `ok`, the refusal's code, or `unknown` when Chopin couldn't be asked or doesn't know how.
- */
-export async function machineGitHubCheck(
-	url: string,
-	token: string,
-	repository: string,
-	signal?: AbortSignal,
-): Promise<string> {
-	try {
-		let value = await post(
-			url + "/api/connector/github-token",
-			{ repository, purpose: "check" },
-			token,
-			signal,
-		);
-		return value.ok === true ? "ok" : "unknown";
-	} catch (error) {
-		let code = errorCode(error);
-		return code && GITHUB_REFUSALS.has(code) ? code : "unknown";
-	}
 }
 
 /**
@@ -1121,32 +1011,20 @@ export async function machineStoreLogin(
 		}
 		throw error;
 	}
-	// A pool machine's: the database server alone, where its launches ask logins of their own.
-	if (value.repositoriesOnly === true && passwordlessStoreUrl(value.url)) {
-		return { url: value.url, repositoriesOnly: true };
-	}
-	if (!passwordlessStoreUrl(value.url) || typeof value.password !== "string" || !value.password) {
-		throw new Error(UNUSABLE_STORE_LOGIN);
-	}
-	return { url: value.url, password: value.password };
+	// The database server alone, where its launches ask logins of their own: the machine keeps none.
+	if (!storeServerUrl(value.url)) throw new Error(UNUSABLE_STORE_LOGIN);
+	return { url: value.url };
 }
 
 /**
- * What Chopin answers a machine about its database for agent sessions: a login of the machine's own,
- * or, for a pool machine, which has none, the database server alone (`repositoriesOnly`), where
- * each launch asks a login of its own to its repository's database.
+ * What Chopin answers a machine about its database for agent sessions: the database server alone,
+ * where each launch asks a login of its own to its repository's database. A pool machine has no
+ * login of its own.
  */
-export type MachineStoreAnswer = MachineStoreLogin | { url: string; repositoriesOnly: true };
+export type MachineStoreAnswer = { url: string };
 
-/**
- * What a launch shows Chopin for its login to its repository's database: its Planner credential
- * (with `login`, the spare's login it now holds), its run credential, or, for a spare Planner that
- * has neither yet, its own id and repository.
- */
-export type RepositoryStoreCredential =
-	| { planner: string; login?: string }
-	| { run: string }
-	| { spare: string; repository: string };
+/** What a launch shows Chopin for its login to its repository's database: its Planner credential or its run credential. */
+export type RepositoryStoreCredential = { planner: string } | { run: string };
 
 /**
  * A launch's login to its repository's database, the same on every ask for as long as the launch
@@ -1206,7 +1084,7 @@ export async function reportMachineStoreProblem(
 }
 
 /**
- * Tell Chopin this machine can't run agents in microVMs, and why, so its Machines page says so while
+ * Tell Chopin this machine can't run agents in sandboxes of their own, and why, so it says so while
  * the machine is away and Chopin never chooses it; one that can again says so as it connects.
  */
 export async function reportCapability(
@@ -1224,23 +1102,6 @@ export async function reportCapability(
 		token,
 		signal,
 	);
-}
-
-/**
- * Which of `documents`, whose Planners' disks this machine keeps, each with the reset its disk was
- * made after, Chopin says it may forget: `forget`, each archived or gone, and `reset`, each whose
- * Planner a writer reset since. Anything else it answers keeps them all.
- */
-export async function forgettablePlanners(
-	url: string,
-	token: string,
-	documents: Array<{ id: string; reset?: number }>,
-	signal?: AbortSignal,
-): Promise<{ forget: string[]; reset: string[] }> {
-	let answer = await post(url + "/api/connector/planner/kept", { documents }, token, signal);
-	let names = (value: unknown) =>
-		Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-	return { forget: names(answer.forget), reset: names(answer.reset) };
 }
 
 /** Ends a run's AI launch with its own credential, so its stand-ins stop working at once. */

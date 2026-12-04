@@ -9,9 +9,9 @@ let scratch = await mkdtemp(join(tmpdir(), "chopin-connector-build-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
 
 test(
-	"connector.js carries the bridge its microVMs run, and writes it from anywhere, the binary's own",
+	"connector.js carries the bridge its launches run, and writes it from anywhere, the binary's own",
 	async () => {
-		// What connector.js does to start its microVMs, bundled as connector.js is, then run alone.
+		// What connector.js does to start its launches, bundled as connector.js is, then run alone.
 		let entry = join(scratch, "probe.ts");
 		await writeFile(
 			entry,
@@ -27,7 +27,7 @@ test(
 		let run = Bun.spawnSync([process.execPath, join(alone, "probe.js"), base], { cwd: alone });
 		expect(run.stderr.toString()).toBe("");
 		let written = run.stdout.toString().trim();
-		expect(written.startsWith(join(base, "nvx", "bridge"))).toBe(true);
+		expect(written.startsWith(join(base, "bridge"))).toBe(true);
 		let expected = await readFile(await bridgeBundle(join(scratch)), "utf8");
 		expect(await readFile(written, "utf8")).toBe(expected);
 	},

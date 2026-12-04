@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readlink, rm, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { execFile } from "node:child_process";
@@ -8,7 +8,7 @@ import { type ConnectSettings, readConfig, updateConfig } from "./config";
 import { VERSION } from "./version";
 import { windowsArgument } from "./windows-argument";
 import { connectors, processStart } from "./workspace";
-import { programAt } from "./nvx";
+import { programAt } from "./launch-spec";
 import { every } from "./background";
 import { userHome } from "./home";
 import { redacted, shownText } from "./terminal-text";
@@ -16,8 +16,8 @@ export { programAt };
 
 /**
  * `chopin service`: run `chopin connect` as this user's background service, so the machine keeps
- * serving its owner's repositories after a reboot or logout. Linux uses a systemd user unit, macOS a
- * LaunchAgent and Windows a Task Scheduler task. Every service manager call goes through a
+ * serving the pool after a reboot or logout. Linux uses a systemd user unit and Windows a Task
+ * Scheduler task. Every service manager call goes through a
  * runner the caller supplies, and nothing here writes a secret: the service reads machine.json
  * when it starts.
  */
@@ -93,12 +93,11 @@ export const CONNECT_FIRST = "Run chopin connect once first, then chopin service
 export const UNIT = "chopin.service";
 /** The leaf of its cgroup chopin's own processes run in, beside its agents' (see `cgroupCap`). */
 export const CONNECTOR_CGROUP = "connector";
-export const LABEL = "com.github.chopin";
 /** How long a stopping service may take to report its runs stopped before it is killed. */
 export const STOP_SECONDS = 90;
 
 const DOCUMENTATION = "https://github.com/githubnext/chopin/blob/main/docs/local-experiments.md";
-const DESCRIPTION = "Chopin connector: runs the work you start in Chopin on this machine";
+const DESCRIPTION = "Chopin connector: runs the work Chopin places on this pool machine";
 
 function paths(platform: NodeJS.Platform) {
 	return platform === "win32" ? win32 : posix;
@@ -216,7 +215,7 @@ export function systemdUnit(program: ServiceProgram, path: string, version?: num
 		"Restart=always",
 		"RestartSec=5",
 		"KillMode=mixed",
-		// Its cgroup is its own to divide: its agents' microVMs share one held to the machine's
+		// Its cgroup is its own to divide: its agents' sandboxes share one held to the machine's
 		// limits (see `cgroupCap`). systemd 254 and later start chopin in its leaf of it themselves.
 		"Delegate=yes",
 		...version !== undefined && version >= DELEGATE_SUBGROUP_SYSTEMD
@@ -228,54 +227,6 @@ export function systemdUnit(program: ServiceProgram, path: string, version?: num
 		"",
 		"[Install]",
 		"WantedBy=default.target",
-		"",
-	].join("\n");
-}
-
-function xml(value: string) {
-	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;").replaceAll("'", "&apos;");
-}
-
-/** The LaunchAgent for `program`, starting in `home` with `path` as its PATH. */
-export function launchdPlist(program: ServiceProgram, home: string, path: string) {
-	let string = (value: string) => `<string>${xml(value)}</string>`;
-	let log = logPath("darwin", program.directory);
-	return [
-		'<?xml version="1.0" encoding="UTF-8"?>',
-		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-		+ '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-		'<plist version="1.0">',
-		"<dict>",
-		"\t<key>Label</key>",
-		`\t${string(LABEL)}`,
-		"\t<key>ProgramArguments</key>",
-		"\t<array>",
-		...[program.executable, ...serviceArguments(program)].map(word => `\t\t${string(word)}`),
-		"\t</array>",
-		"\t<key>WorkingDirectory</key>",
-		`\t${string(home)}`,
-		"\t<key>EnvironmentVariables</key>",
-		"\t<dict>",
-		"\t\t<key>PATH</key>",
-		`\t\t${string(path)}`,
-		"\t</dict>",
-		"\t<key>RunAtLoad</key>",
-		"\t<true/>",
-		"\t<key>KeepAlive</key>",
-		"\t<true/>",
-		"\t<key>ThrottleInterval</key>",
-		"\t<integer>10</integer>",
-		"\t<key>ExitTimeOut</key>",
-		`\t<integer>${STOP_SECONDS}</integer>`,
-		"\t<key>ProcessType</key>",
-		"\t<string>Interactive</string>",
-		"\t<key>StandardOutPath</key>",
-		`\t${string(log)}`,
-		"\t<key>StandardErrorPath</key>",
-		`\t${string(log)}`,
-		"</dict>",
-		"</plist>",
 		"",
 	].join("\n");
 }
@@ -358,8 +309,6 @@ export type ServiceHost = {
 	user: string;
 	/** Where systemd-logind records which users linger; its own state directory unless a test supplies one. */
 	lingerDirectory?: string;
-	/** The user id, for launchctl's gui/<uid> domain. */
-	uid: number;
 	env: Env;
 	run: Runner;
 	/** Finds `command` on a PATH; Bun.which unless a test supplies one. */
@@ -367,7 +316,7 @@ export type ServiceHost = {
 	sleep?: (ms: number) => Promise<void>;
 };
 
-export type ServiceManager = "systemd" | "launchd" | "task-scheduler";
+export type ServiceManager = "systemd" | "task-scheduler";
 
 /** A refusal or failure to show the person as it is, with nothing else to add. */
 export class ServiceError extends Error {
@@ -436,7 +385,7 @@ export function refuseUnderTest(
 
 /**
  * Refuses `host` under `bun test` when it is this machine's own (`systemHost`), before anything is
- * read, written or run: a LaunchAgent's plist is written before launchctl runs.
+ * read, written or run: a unit is written before systemctl runs.
  */
 function refuseRealUnderTest(host: ServiceHost) {
 	if (host.run === runProcess) refuseUnderTest();
@@ -466,11 +415,9 @@ export const runProcess: Runner = async (command, args) => {
 
 export function serviceManager(platform: NodeJS.Platform): ServiceManager {
 	if (platform === "linux") return "systemd";
-	if (platform === "darwin") return "launchd";
 	if (platform === "win32") return "task-scheduler";
 	throw new ServiceError(
-		"chopin can run as a service on Linux (systemd), macOS (launchd) and Windows (Task "
-			+ `Scheduler), not on ${platform}. Run chopin connect in a terminal instead.`,
+		`chopin can run as a service on Linux (systemd) and Windows (Task Scheduler), not on ${platform}.`,
 	);
 }
 
@@ -481,13 +428,10 @@ export function taskName(user: string) {
 	}`;
 }
 
-/** The unit or plist file, or on Windows the task's path in Task Scheduler. */
+/** The unit file, or on Windows the task's path in Task Scheduler. */
 export function definitionPath(host: ServiceHost) {
 	let manager = serviceManager(host.platform);
 	if (manager === "task-scheduler") return `\\${taskName(host.user)}`;
-	if (manager === "launchd") {
-		return posix.join(host.home, "Library", "LaunchAgents", `${LABEL}.plist`);
-	}
 	let config = host.env.XDG_CONFIG_HOME;
 	return posix.join(
 		config && posix.isAbsolute(config) ? config : posix.join(host.home, ".config"),
@@ -624,40 +568,9 @@ export type Installed = {
 	notes: string[];
 };
 
-/** What Windows needs in the environment to start a process and find a user's folders. */
-const WINDOWS_START = new Set([
-	"SYSTEMROOT",
-	"COMSPEC",
-	"PATHEXT",
-	"TEMP",
-	"TMP",
-	"USERPROFILE",
-	"APPDATA",
-	"LOCALAPPDATA",
-]);
-
-/**
- * The whole environment the start check gives the agent: the service's PATH, the saved --env,
- * HOME and the user's name, and on Windows the variables in `WINDOWS_START` from this shell.
- */
-export function startEnvironment(host: ServiceHost, env: Env | undefined, path: string): Env {
-	if (host.platform !== "win32") {
-		return { HOME: host.home, USER: host.user, LOGNAME: host.user, PATH: path, ...env };
-	}
-	let name = Object.keys(host.env).find(item => item.toUpperCase() === "PATH") ?? "Path";
-	let needed = Object.entries(host.env).filter(([key]) => WINDOWS_START.has(key.toUpperCase()));
-	return {
-		...Object.fromEntries(needed),
-		HOME: host.home,
-		USERNAME: host.user,
-		[name]: path,
-		...env,
-	};
-}
-
 /**
  * Refuses an agent that doesn't answer ACP initialize when started as the service starts it: in a
- * microVM of its image, with the service's own settings (`check`).
+ * sandbox, with the service's own settings (`check`).
  */
 async function checkStart(settings: ConnectSettings, check: StartCheck) {
 	let failed = await check(settings);
@@ -678,7 +591,7 @@ async function checkStart(settings: ConnectSettings, check: StartCheck) {
 }
 
 /**
- * Readies the microVMs the service will run, building any image they lack, and starts the agent the
+ * Readies the sandboxes the service will run, building any tools they lack, and starts the agent the
  * service would start in one unless told not to, saying how it failed if it did.
  */
 export type StartCheck = (settings: ConnectSettings) => Promise<AgentFailure | undefined>;
@@ -687,7 +600,7 @@ export type StartCheck = (settings: ConnectSettings) => Promise<AgentFailure | u
  * Install `program` as this user's service and start it, so it starts again by itself. It copies
  * what the last `chopin connect` ran, checked here first, server included, into config.json as
  * the service's own settings, which a later connect leaves alone. With `check`, it first readies
- * the service's microVMs, and refuses an agent that doesn't answer ACP initialize. A service
+ * the service's sandboxes, and refuses an agent that doesn't answer ACP initialize. A service
  * an older chopin than one already installed is refused without `allowDowngrade`.
  */
 export async function installService(
@@ -703,15 +616,9 @@ export async function installService(
 	if (!settings) throw new ServiceError(CONNECT_FIRST);
 	let unusable = unsupportedPath(host.platform, program);
 	if (unusable) throw new ServiceError(unusable);
-	// The agent and the Planner command run from their images in microVMs, never from this machine's
+	// The agent and the Planner command run from their tools in sandboxes, never from this machine's
 	// PATH; the service's PATH finds what the connector itself runs, as git and tar.
 	let path = pathVariable(host);
-	if (manager === "launchd" && hasControl(path)) {
-		throw new ServiceError(
-			"The PATH holds a control character, which a LaunchAgent cannot hold. Nothing was "
-				+ "installed.",
-		);
-	}
 	if (options.check) await checkStart(settings, options.check);
 	let previous = config.service?.version;
 	if (
@@ -720,7 +627,7 @@ export async function installService(
 	) {
 		throw new ServiceError(
 			`The installed service was set up by chopin ${previous}, which is newer than this chopin `
-				+ `${version}. Nothing was changed. Run \`chopin update\` first, or pass `
+				+ `${version}. Nothing was changed. Install chopin ${previous} or later first, or pass `
 				+ "--allow-downgrade to replace it anyway.",
 		);
 	}
@@ -777,25 +684,6 @@ export async function installService(
 						+ `${definition}.`,
 				);
 			}
-		}
-	} else if (manager === "launchd") {
-		let target = `gui/${host.uid}/${LABEL}`;
-		await record();
-		await writeDefinition(definition, launchdPlist(program, host.home, path));
-		if ((await host.run("launchctl", ["print", target])).code === 0) {
-			let unloaded = await host.run("launchctl", ["bootout", target]);
-			if (unloaded.code !== 0) {
-				throw new ServiceError(`launchctl bootout ${target} failed: ${why(unloaded)}`);
-			}
-		}
-		await host.run("launchctl", ["enable", target]);
-		let loaded = await host.run("launchctl", ["bootstrap", `gui/${host.uid}`, definition]);
-		if (loaded.code !== 0) {
-			throw new ServiceError(
-				`launchctl bootstrap gui/${host.uid} couldn't load ${definition}: ${why(loaded)}. `
-					+ "Over SSH with nobody logged in at the Mac there is no session to load it into; "
-					+ "it loads at your next login.",
-			);
 		}
 	} else {
 		let action = taskAction(program, path, windowsSystem(host.env, "cmd.exe"));
@@ -868,8 +756,8 @@ export function stopFile(directory: string) {
 }
 
 /**
- * Ask the service's connector to report its runs stopped and exit, as SIGTERM does on Linux and
- * macOS: Task Scheduler ends a task without a signal. Waits up to STOP_SECONDS for it to exit.
+ * Ask the service's connector to report its runs stopped and exit, as SIGTERM does on Linux: Task
+ * Scheduler ends a task without a signal. Waits up to STOP_SECONDS for it to exit.
  */
 async function requestStop(host: ServiceHost, directory: string) {
 	let probe = processStart(host.platform, host.run);
@@ -913,7 +801,7 @@ export type ServiceState = "running" | "stopped" | "restart-pending" | "not-inst
 export type ServiceStatus = {
 	state: ServiceState;
 	manager: ServiceManager;
-	/** The unit or plist file, or the task's path in Task Scheduler. */
+	/** The unit file, or the task's path in Task Scheduler. */
 	definition: string;
 	log: string;
 	pid?: number;
@@ -939,18 +827,6 @@ export function parseSystemd(text: string) {
 	};
 }
 
-/** Reads the top level of `launchctl print` output. */
-export function parseLaunchctl(text: string) {
-	let shown = values(text, /^\t([a-z][\w ]*?) = (.*)$/gm);
-	let pid = Number(shown.get("pid") ?? 0);
-	let exit = shown.get("last exit code");
-	return {
-		running: shown.get("state") === "running",
-		...(pid > 0 ? { pid } : {}),
-		...(exit ? { exit } : {}),
-	};
-}
-
 /** The version a chopin executable reports, or undefined when it can't be run. */
 async function executableVersion(host: ServiceHost, executable: string) {
 	let outcome = await host.run(executable, ["--version"]);
@@ -959,7 +835,8 @@ async function executableVersion(host: ServiceHost, executable: string) {
 
 /**
  * Whether the service is installed and running, and whether its connector runs the chopin now
- * installed at its path: after `chopin update` it is restart-pending until it restarts.
+ * installed at its path: after a new chopin is installed there it is restart-pending until it
+ * restarts.
  */
 export async function serviceStatus(host: ServiceHost, directory: string): Promise<ServiceStatus> {
 	refuseRealUnderTest(host);
@@ -1008,27 +885,6 @@ export async function serviceStatus(host: ServiceHost, directory: string): Promi
 			state: unit.running ? "running" : "stopped",
 			notes,
 			...(unit.pid ? { pid: unit.pid } : {}),
-		};
-	} else if (manager === "launchd") {
-		if (!existsSync(definition)) return { ...base, state: "not-installed", notes: [] };
-		let printed = await host.run("launchctl", ["print", `gui/${host.uid}/${LABEL}`]);
-		if (printed.code !== 0) {
-			return {
-				...base,
-				state: "stopped",
-				notes: [
-					"It is not loaded: it loads at your next login, or now with chopin service restart.",
-				],
-			};
-		}
-		let agent = parseLaunchctl(printed.stdout);
-		status = {
-			...base,
-			state: agent.running ? "running" : "stopped",
-			notes: agent.running || !agent.exit
-				? []
-				: [`It last exited with ${agent.exit}; launchd starts it again, and the log says why.`],
-			...(agent.pid ? { pid: agent.pid } : {}),
 		};
 	} else {
 		let task = await taskState(host);
@@ -1080,19 +936,6 @@ export async function restartService(host: ServiceHost, directory: string) {
 		if (restarted.code !== 0) {
 			throw new ServiceError(`systemctl --user restart ${UNIT} failed: ${why(restarted)}`);
 		}
-	} else if (manager === "launchd") {
-		if (!existsSync(definition)) notInstalled();
-		let target = `gui/${host.uid}/${LABEL}`;
-		if ((await host.run("launchctl", ["print", target])).code === 0) {
-			let unloaded = await host.run("launchctl", ["bootout", target]);
-			if (unloaded.code !== 0) {
-				throw new ServiceError(`launchctl bootout ${target} failed: ${why(unloaded)}`);
-			}
-		}
-		let loaded = await host.run("launchctl", ["bootstrap", `gui/${host.uid}`, definition]);
-		if (loaded.code !== 0) {
-			throw new ServiceError(`launchctl bootstrap gui/${host.uid} failed: ${why(loaded)}`);
-		}
 	} else {
 		if (!await taskState(host)) notInstalled();
 		await stopTask(host, directory);
@@ -1141,18 +984,6 @@ export async function uninstallService(host: ServiceHost, directory: string) {
 			'Linger stays as it was; sudo loginctl disable-linger "$(id -un)" turns it off if '
 				+ "nothing else needs it.",
 		);
-	} else if (manager === "launchd") {
-		if (!existsSync(definition)) return { manager, definition, removed: false, notes };
-		let target = `gui/${host.uid}/${LABEL}`;
-		if ((await host.run("launchctl", ["print", target])).code === 0) {
-			let unloaded = await host.run("launchctl", ["bootout", target]);
-			if (unloaded.code !== 0) {
-				throw new ServiceError(
-					`launchctl bootout ${target} failed: ${why(unloaded)}. Nothing was removed.`,
-				);
-			}
-		}
-		await remove();
 	} else {
 		if (!await taskState(host)) return { manager, definition, removed: false, notes };
 		await stopTask(host, directory);
@@ -1164,177 +995,8 @@ export async function uninstallService(host: ServiceHost, directory: string) {
 			);
 		}
 	}
-	notes.push(`The pairing, config.json and runs in ${directory} stay in place.`);
+	notes.push(`The pairing and config.json in ${directory} stay in place.`);
 	return { manager, definition, removed: true, notes };
-}
-
-/** The chopin and base dir an installed service definition runs. */
-export type InstalledRun = { executable: string; directory: string };
-
-/** Reads `<chopin> connect --base-dir <dir> --service` back from a definition's words. */
-function runOf(words: string[]): InstalledRun | undefined {
-	let at = words.indexOf("--base-dir");
-	let [executable, verb] = words;
-	let directory = at < 0 ? undefined : words[at + 1];
-	return executable && verb === "connect" && directory ? { executable, directory } : undefined;
-}
-
-/** Reads the run back from a systemd unit's ExecStart, undoing systemdQuote. */
-export function parseUnitRun(text: string) {
-	let line = text.match(/^ExecStart=(.*)$/m)?.[1];
-	if (!line) return undefined;
-	let words = [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match, index) => {
-		let value = match[1]!.replaceAll("%%", "%");
-		if (index > 0) value = value.replaceAll("$$", () => "$");
-		return value.replace(
-			/\\x([0-9a-fA-F]{2})|\\(.)/g,
-			(_, hex: string | undefined, character) =>
-				hex ? String.fromCharCode(Number.parseInt(hex, 16)) : character,
-		);
-	});
-	return runOf(words);
-}
-
-/** Reads the run back from a LaunchAgent's ProgramArguments. */
-export function parsePlistRun(text: string) {
-	let array = text.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1];
-	if (array === undefined) return undefined;
-	let entities: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
-	let words = [...array.matchAll(/<string>([\s\S]*?)<\/string>/g)].map(match =>
-		match[1]!.replace(/&(lt|gt|quot|apos|amp);/g, (_, name: string) => entities[name]!)
-	);
-	return runOf(words);
-}
-
-/** Splits a Windows command line the way a program's C runtime does. */
-function windowsSplit(line: string) {
-	let words: string[] = [];
-	let word: string | undefined;
-	let quoted = false;
-	let index = 0;
-	while (index < line.length) {
-		if (!quoted && /\s/.test(line[index]!)) {
-			if (word !== undefined) words.push(word);
-			word = undefined;
-			index++;
-			continue;
-		}
-		let slashes = 0;
-		while (line[index] === "\\") {
-			slashes++;
-			index++;
-		}
-		word = (word ?? "") + "\\".repeat(line[index] === '"' ? Math.floor(slashes / 2) : slashes);
-		if (line[index] === '"') {
-			if (slashes % 2) word += '"';
-			else quoted = !quoted;
-			index++;
-		} else if (!slashes && index < line.length) {
-			word += line[index++];
-		}
-	}
-	if (word !== undefined) words.push(word);
-	return words;
-}
-
-/** Reads the run back from a task's action, built by taskAction or running chopin directly. */
-export function parseTaskRun(execute: string, argument: string) {
-	let inner = argument.match(/^\/d \/v:off \/s \/c "([\s\S]*)"$/)?.[1];
-	if (inner === undefined) return runOf([execute, ...windowsSplit(argument)]);
-	let quoted = false;
-	let line = "";
-	for (let index = 0; index < inner.length; index++) {
-		let character = inner[index]!;
-		if (character === '"') quoted = !quoted;
-		else if (!quoted && character === "^") character = inner[++index] ?? "";
-		line += character;
-	}
-	let run = line.match(/^set "PATH=[^"]*" && ([\s\S]*)$/)?.[1];
-	return run === undefined ? undefined : runOf(windowsSplit(run));
-}
-
-function taskActionScript(name: string) {
-	return [
-		`$task = Get-ScheduledTask ${taskSelector(name)} -ErrorAction SilentlyContinue`,
-		"if ($null -eq $task) { 'not-installed' } else { $action = @($task.Actions)[0]; "
-		+ "[pscustomobject]@{ execute = [string]$action.Execute; arguments = [string]$action.Arguments } "
-		+ "| ConvertTo-Json -Compress }",
-	].join("; ");
-}
-
-/**
- * The chopin and base dir the installed service runs, read from its unit, plist or task rather
- * than config.json, which another base dir's install may have outdated; undefined when its
- * definition says something else.
- */
-async function installedRun(
-	host: ServiceHost,
-): Promise<InstalledRun | "not-installed" | undefined> {
-	refuseRealUnderTest(host);
-	if (serviceManager(host.platform) === "task-scheduler") {
-		let outcome = await powershell(host, taskActionScript(taskName(host.user)));
-		if (outcome.code !== 0) {
-			throw new ServiceError(
-				`Task Scheduler couldn't be asked about the ${definitionPath(host)} task: ${why(outcome)}`,
-			);
-		}
-		let text = outcome.stdout.trim();
-		if (text === "not-installed") return "not-installed";
-		let action: { execute?: unknown; arguments?: unknown };
-		try {
-			action = JSON.parse(text);
-		} catch {
-			return undefined;
-		}
-		return typeof action.execute === "string" && typeof action.arguments === "string"
-			? parseTaskRun(action.execute, action.arguments)
-			: undefined;
-	}
-	let definition = definitionPath(host);
-	if (!existsSync(definition)) return "not-installed";
-	let text = await readFile(definition, "utf8");
-	return host.platform === "darwin" ? parsePlistRun(text) : parseUnitRun(text);
-}
-
-function samePath(platform: NodeJS.Platform, one: string, other: string) {
-	return pathKey(platform, one) === pathKey(platform, other);
-}
-
-/**
- * After `chopin update` replaced `executable`, restart a running service whose definition runs
- * that chopin with this base dir, so it is not left restart-pending. A service that runs another
- * chopin or base dir is left alone. Returns what to tell the person, if anything; a failed
- * restart does not undo the update.
- */
-export async function restartAfterUpdate(host: ServiceHost, directory: string, executable: string) {
-	if (!["linux", "darwin", "win32"].includes(host.platform)) return undefined;
-	let run;
-	try {
-		run = await installedRun(host);
-	} catch (error) {
-		return `Could not check which chopin the service runs (${
-			error instanceof Error ? error.message : error
-		}). If it runs this one, run chopin service restart.`;
-	}
-	if (run === "not-installed") return undefined;
-	if (
-		!run || !samePath(host.platform, run.executable, executable)
-		|| !samePath(host.platform, run.directory, directory)
-	) {
-		return `The chopin service runs a different chopin${
-			run ? ` (${run.executable} with base dir ${run.directory})` : ""
-		}, so this update left it alone.`;
-	}
-	try {
-		let status = await serviceStatus(host, directory);
-		if (status.state !== "running" && status.state !== "restart-pending") return undefined;
-		await restartService(host, directory);
-		return "Restarted the chopin service, so it runs the new chopin.";
-	} catch (error) {
-		return `Could not restart the chopin service (${
-			error instanceof Error ? error.message : error
-		}). Run chopin service restart.`;
-	}
 }
 
 /**
@@ -1370,7 +1032,6 @@ export function systemHost(): ServiceHost {
 		platform: process.platform,
 		home: userHome(),
 		user: userInfo().username,
-		uid: process.getuid?.() ?? -1,
 		env: process.env,
 		run: runProcess,
 	};

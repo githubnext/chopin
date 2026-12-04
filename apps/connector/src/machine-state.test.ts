@@ -17,8 +17,6 @@ import type { Reach, Verdict } from "./windows-acl";
 import { createOutput } from "./output";
 import { COMMANDS, runCli } from "./main";
 import { storeAdapter } from "./machine-store";
-import { nvxDirectory } from "./nvx";
-import { installedArtifacts } from "./sandbox";
 import { SUPPORTED_HOST } from "./testing/host-sandbox";
 import { recordingHost } from "./testing/service-host";
 
@@ -192,19 +190,19 @@ test("a token is written to a file made at a new name, never into one put there 
 		directory: home,
 		output: createOutput(quiet, quiet, {}),
 		signal: new AbortController().signal,
-		key: `chopin_k_${"K".repeat(43)}`,
+		pool: `chopin_pk_${"K".repeat(43)}`,
 	});
-	expect(await saved(home)).toEqual({ [server.url]: { token: OLD, label: "box" } });
+	expect(await saved(home)).toEqual({ [server.url]: { token: OLD, label: "box", pool: true } });
 	expect(await readFile(outside, "utf8")).toBe("");
 	expect(lstatSync(machineFile(home)).nlink).toBe(1);
 });
 
-test("a machine.json another account owns is removed, and chopin stops saying to revoke and pair again", async () => {
+test("a machine.json another account owns is removed, and chopin stops saying to have it revoked", async () => {
 	let home = await scratch();
 	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
 	let error = await secureState(home, access([machineFile(home)])).catch(err => err);
 	expect(error).toBeInstanceOf(Error);
-	expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
+	expect((error as Error).message).toContain("Have Chopin's operator revoke this machine");
 	expect(await Bun.file(machineFile(home)).exists()).toBe(false);
 });
 
@@ -269,7 +267,7 @@ test("a state folder others could change is moved aside whole, for its owner to 
 	expect((error as Error).message).toContain(
 		`Other Windows accounts could change ${home}, so chopin trusts nothing in it: it moved it to ${aside}`,
 	);
-	expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
+	expect((error as Error).message).toContain("Have Chopin's operator revoke this machine");
 	expect((error as Error).message).toContain("agent-store");
 	expect(await readdir(home)).toEqual([]);
 	expect((await readdir(aside)).sort()).toEqual(["config.json", "machine.json", "runs"]);
@@ -357,7 +355,7 @@ test("a chopin that stopped after it moved the state folder aside finishes, neve
 			break;
 		}
 		expect((error as Error).message).toContain(`it moved it to ${aside}`);
-		expect((error as Error).message).toContain("Revoke this machine on Chopin's Machines page");
+		expect((error as Error).message).toContain("Have Chopin's operator revoke this machine");
 		expect(await readdir(home)).toEqual([]);
 		expect(await readdir(aside)).toEqual(["machine.json"]);
 		expect(await readdir(profile)).toEqual(["untrusted-1"]);
@@ -557,7 +555,6 @@ test("every command either keeps nothing in the state folder, saying why, or is 
 		"service",
 		"status",
 		"unpair",
-		"update",
 	]);
 });
 
@@ -647,22 +644,4 @@ test("an adapter left in agent-store/ of a state folder others could change is n
 			.exists(),
 	)
 		.toBe(false);
-});
-
-test("an NVX left in a state folder others could change is never run, but installed again", async () => {
-	let home = await scratch();
-	await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
-	let nvx = nvxDirectory(home);
-	await mkdir(join(nvx, "bin"), { recursive: true });
-	await mkdir(join(nvx, "guest"), { recursive: true });
-	await writeFile(join(nvx, "bin", "nvx"), "planted");
-	await writeFile(join(nvx, "guest", "ubuntu-distro.erofs"), "planted");
-	await writeFile(
-		join(nvx, "guest", "ubuntu-distro.erofs.manifest.json"),
-		JSON.stringify({ uuid: "01234567-89ab-cdef-0123-456789abcdef" }),
-	);
-	await writeFile(join(nvx, ".verified"), "planted");
-	expect(installedArtifacts(home, {})?.nvx).toBe(join(nvx, "bin", "nvx"));
-	await expect(secureState(home, access([], "write"))).rejects.toThrow("trusts nothing in it");
-	expect(installedArtifacts(home, {})).toBeUndefined();
 });

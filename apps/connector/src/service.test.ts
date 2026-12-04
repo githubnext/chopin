@@ -1,9 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-	launchdPlist,
-	parsePlistRun,
-	parseTaskRun,
-	parseUnitRun,
 	scheduledTaskScript,
 	servicePath,
 	systemdQuote,
@@ -23,7 +19,7 @@ test("the systemd unit runs connect --service with every word quoted and no secr
 	let unit = systemdUnit(PROGRAM, "/opt/agent/bin:/usr/bin");
 	expect(unit).toBe([
 		"[Unit]",
-		"Description=Chopin connector: runs the work you start in Chopin on this machine",
+		"Description=Chopin connector: runs the work Chopin places on this pool machine",
 		"Documentation=https://github.com/githubnext/chopin/blob/main/docs/local-experiments.md",
 		"StartLimitIntervalSec=0",
 		"",
@@ -61,51 +57,6 @@ test("an executable path systemd cannot run is refused with a way around it", ()
 		"control character",
 	);
 	expect(unsupportedPath("linux", PROGRAM)).toBeUndefined();
-});
-
-test("the LaunchAgent escapes each argument for XML and keeps the agent running", () => {
-	let plist = launchdPlist({ ...PROGRAM, executable: "/opt/<&'\">/chopin" }, "/home/ada", "/x:/y");
-	expect(plist).toBe([
-		'<?xml version="1.0" encoding="UTF-8"?>',
-		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-		+ '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-		'<plist version="1.0">',
-		"<dict>",
-		"\t<key>Label</key>",
-		"\t<string>com.github.chopin</string>",
-		"\t<key>ProgramArguments</key>",
-		"\t<array>",
-		"\t\t<string>/opt/&lt;&amp;&apos;&quot;&gt;/chopin</string>",
-		"\t\t<string>connect</string>",
-		"\t\t<string>--base-dir</string>",
-		"\t\t<string>/home/ada/My &quot;state&quot;/it&apos;s 100%</string>",
-		"\t\t<string>--service</string>",
-		"\t</array>",
-		"\t<key>WorkingDirectory</key>",
-		"\t<string>/home/ada</string>",
-		"\t<key>EnvironmentVariables</key>",
-		"\t<dict>",
-		"\t\t<key>PATH</key>",
-		"\t\t<string>/x:/y</string>",
-		"\t</dict>",
-		"\t<key>RunAtLoad</key>",
-		"\t<true/>",
-		"\t<key>KeepAlive</key>",
-		"\t<true/>",
-		"\t<key>ThrottleInterval</key>",
-		"\t<integer>10</integer>",
-		"\t<key>ExitTimeOut</key>",
-		"\t<integer>90</integer>",
-		"\t<key>ProcessType</key>",
-		"\t<string>Interactive</string>",
-		"\t<key>StandardOutPath</key>",
-		"\t<string>/home/ada/My &quot;state&quot;/it&apos;s 100%/chopin.log</string>",
-		"\t<key>StandardErrorPath</key>",
-		"\t<string>/home/ada/My &quot;state&quot;/it&apos;s 100%/chopin.log</string>",
-		"</dict>",
-		"</plist>",
-		"",
-	].join("\n"));
 });
 
 test("Windows arguments are quoted the way a program splits its command line", () => {
@@ -212,7 +163,7 @@ test("the scheduled task runs chopin through cmd with the service PATH set", () 
 	);
 	expect(parts.at(-2)).toBe(
 		"Register-ScheduledTask -TaskName 'chopin-O~0027Neil' -TaskPath '\\' -Description"
-			+ " 'Chopin connector: runs the work you start in Chopin on this machine' -Action $action"
+			+ " 'Chopin connector: runs the work Chopin places on this pool machine' -Action $action"
 			+ " -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null",
 	);
 	expect(parts.at(-1)).toBe("Start-ScheduledTask -TaskName 'chopin-O~0027Neil' -TaskPath '\\'");
@@ -270,32 +221,4 @@ test("the service PATH puts the agent's directory first and drops directories a 
 			"C:\\Tools",
 		),
 	).toBe("C:\\Tools;C:\\Program Files\\Tool;C:\\Git\\cmd");
-});
-
-test("each definition gives back the chopin and base dir it was written with", () => {
-	let posix = {
-		...PROGRAM,
-		executable: "/home/ada/bin $HOME 100%/chopin",
-		directory: '/home/ada/st "a" 100% $HOME\\x\t&<>',
-	};
-	let run = { executable: posix.executable, directory: posix.directory };
-	expect(parseUnitRun(systemdUnit(posix, "/usr/bin"))).toEqual(run);
-	expect(parsePlistRun(launchdPlist(posix, "/home/ada", "/usr/bin"))).toEqual(run);
-	let windows = {
-		executable: "C:\\Program Files (x86)\\chopin\\chopin.exe",
-		directory: "C:\\Users\\Ada\\R&D ^x\\state\\",
-	};
-	let action = taskAction(windows, "C:\\Tools", "C:\\Windows\\System32\\cmd.exe");
-	expect(parseTaskRun(action.execute, action.argument)).toEqual({
-		executable: windows.executable,
-		directory: windows.directory,
-	});
-	// A task that runs chopin directly, without cmd setting PATH.
-	expect(
-		parseTaskRun(
-			"C:\\chopin\\chopin.exe",
-			'connect --base-dir "C:\\st ate\\\\" --service',
-		),
-	).toEqual({ executable: "C:\\chopin\\chopin.exe", directory: "C:\\st ate\\" });
-	expect(parseUnitRun("[Service]\nExecStart=/bin/true\n")).toBeUndefined();
 });

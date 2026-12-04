@@ -3,22 +3,12 @@ import type { SandboxReport } from "@chopin/protocol/connector";
 import { type WindowsSetupReport, windowsSetupWords } from "./windows-setup";
 import { sandboxLabel } from "@chopin/protocol/connector";
 import { type ConnectSettings, readConfig } from "./config";
-import { machineGitHubCheck, machineLabel, machineToken, SELF } from "./machine";
+import { machineLabel, machineToken, PAIR_AGAIN, SELF } from "./machine";
 import { CONNECTOR_HEADERS, jsonObject, refusal } from "./mcp";
 import { logPath, type ServiceHost, type ServiceStatus, serviceStatus } from "./service";
-import { githubRefusal } from "./told-chopin";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
-import { clones } from "./checkouts";
 import { IMAGE_BUILD } from "./images";
-import {
-	connectors,
-	diskUsage,
-	plannerDisks,
-	processStart,
-	runs,
-	type SpareState,
-	type StartFailure,
-} from "./workspace";
+import { connectors, processStart, type StartFailure } from "./workspace";
 import { shownText } from "./terminal-text";
 
 /** Where the server origin came from: CHOPIN_URL, config.json, or Chopin's own default. */
@@ -57,27 +47,16 @@ export type StatusReport = {
 		/** Why the check did not succeed. */
 		detail?: string;
 	};
-	/**
-	 * Connectors holding the base dir, one at a time, or an older connector its checkout;
-	 * `running: false` is a stale lock.
-	 */
+	/** Connectors holding the base dir, one at a time; `running: false` is a stale lock. */
 	connectors: Array<{
 		pid: number;
-		/** An older connector's one checkout. */
-		checkout?: string;
-		/** The checkouts a connector registered, by repository (`owner/name`) to their root. */
-		checkouts?: Record<string, string>;
 		running: boolean;
 		service: boolean;
 		version?: string;
 		/** ISO 8601. */
 		started?: string;
-		/** The documents whose Planner backends it runs, as its lock records them. */
-		planners?: string[];
-		/** It has a Planner command, so it can run the Planner of a document that chooses this machine. */
+		/** It has a Planner command, so it can run the Planners Chopin asks for. */
 		canRunPlanners?: true;
-		/** The documents, by URL, whose Planners it runs because they chose this machine in Chopin. */
-		chosenPlanners?: string[];
 		/**
 		 * The latest failure to start of each run's agent and of each Planner backend, while it runs:
 		 * `kind` (`agent` or `planner`), `document` for a Planner, `run` for a run's agent where the
@@ -88,15 +67,6 @@ export type StatusReport = {
 		failures?: Array<
 			Omit<StartFailure, "at" | "retryAt"> & { at: string; retryAt?: string }
 		>;
-		/**
-		 * Its spare Planners, one per repository it recently ran a Planner in or has a registered
-		 * checkout of, as many as it keeps: `state` is `starting`, `ready` (since it printed ready),
-		 * `memory` (too little free in the machine's memory limit to start one, or another launch
-		 * waits for room in it, since it first tried), `unsupported` (the
-		 * Planner command never took spare mode, since then) or `off` (`--no-planner-spare`);
-		 * `command` names the Planner command's program. `since` is ISO 8601.
-		 */
-		spares?: Array<Omit<SpareState, "since"> & { since: string }>;
 		/**
 		 * The launches waiting for room in the machine's memory limit, in the order they will be let
 		 * in: `what` each is ("the Planner of <document>"), and `since` when, ISO 8601. Each ends
@@ -118,7 +88,7 @@ export type StatusReport = {
 	}>;
 	/**
 	 * Whether this is a pool machine, which the server owns and shares with every person it admits:
-	 * as its running connector says, else as the service or the last connect runs it.
+	 * every machine chopin runs is one.
 	 */
 	pool: boolean;
 	/** Whether its running connector drains, taking no new launches (see `connectors[].draining`). */
@@ -130,7 +100,7 @@ export type StatusReport = {
 	capabilities: string[];
 	service: ServiceStatus | { state: "unknown"; detail: string };
 	/**
-	 * Where agents run here (NVX microVMs, or Windows sessions), and if they can't, why and the one
+	 * Where agents run here (MXC sandboxes, or Windows sessions), and if they can't, why and the one
 	 * fix; where they do, how their tools are built (`imageBuild`), and on a Windows machine the OS
 	 * they run (`guest`), for tools that hand chopin large installs.
 	 */
@@ -143,31 +113,6 @@ export type StatusReport = {
 	serviceRuns: ConnectSettings | null;
 	/** What the last `chopin connect` that connected ran, which the next install copies. */
 	lastConnect: ConnectSettings | null;
-	/**
-	 * The runs in `<base>/runs`: how many finished runs are `kept` with something on disk (their
-	 * agent's state), how many are `running` or queued, and what is kept's size in `bytes`, absent
-	 * where it can't be read.
-	 */
-	runs: { kept: number; running: number; bytes?: number };
-	/**
-	 * The Planners' disks in `<base>/planners`, with their repository and document, and any worktree an
-	 * earlier release made there for one (`earlier`).
-	 */
-	plannerDisks: Array<{ path: string; repository: string; document: string; earlier?: true }>;
-	/**
-	 * The checkouts work in their repositories runs from, by repository (`owner/name`) to their
-	 * root: what the running connector registered, else what the next one runs with.
-	 */
-	checkouts: Record<string, string>;
-	/** The clones made on demand in `<base>/repos/<owner>/<repo>` for every other repository. */
-	clones: Array<{ repository: string; path: string }>;
-	/**
-	 * Whether Chopin would give this machine a GitHub token for each registered checkout's
-	 * repository, asked without one being made: `ok`, why not (`repository-forbidden`,
-	 * `app-cannot-push`, `no-grant`, …), or `unknown` when Chopin couldn't be asked. Nothing that
-	 * Chopin refuses runs there: the machine never uses its own GitHub login.
-	 */
-	github: Record<string, string>;
 };
 
 const CHECK_MS = 3000;
@@ -234,7 +179,7 @@ export async function collectStatus(options: {
 		}
 		: { paired: false, label: null, check: "not-paired", accepted: null };
 	let held = (await connectors(directory, processStart(host.platform, host.run))).sort((a, b) =>
-		Number(b.running) - Number(a.running) || (a.root ?? "").localeCompare(b.root ?? "")
+		Number(b.running) - Number(a.running)
 	);
 	let service: StatusReport["service"];
 	try {
@@ -243,11 +188,6 @@ export async function collectStatus(options: {
 		service = { state: "unknown", detail: error instanceof Error ? error.message : String(error) };
 	}
 	let config = await readConfig(directory);
-	let found = await runs(directory, processStart(host.platform, host.run));
-	let kept = found.filter(run => !run.active && run.stored.length);
-	let bytes = await diskUsage(kept.flatMap(run => run.stored));
-	let checkouts = held.find(item => item.running && item.checkouts)?.checkouts
-		?? registered(config.service?.settings ?? config.connect);
 	return {
 		version: VERSION,
 		protocol: CONNECTOR_PROTOCOL,
@@ -255,29 +195,17 @@ export async function collectStatus(options: {
 		machine,
 		connectors: held.map(item => ({
 			pid: item.pid,
-			...(item.root ? { checkout: item.root } : {}),
-			...(item.checkouts ? { checkouts: item.checkouts } : {}),
 			running: item.running,
 			service: item.service,
 			...(item.version ? { version: item.version } : {}),
 			...(item.started ? { started: new Date(item.started).toISOString() } : {}),
-			...(item.planners ? { planners: item.planners } : {}),
 			...(item.plannerCommand ? { canRunPlanners: true as const } : {}),
-			...(item.chosen ? { chosenPlanners: item.chosen } : {}),
 			...(item.failures
 				? {
 					failures: item.failures.map(({ at, retryAt, ...failure }) => ({
 						...failure,
 						at: new Date(at).toISOString(),
 						...(retryAt ? { retryAt: new Date(retryAt).toISOString() } : {}),
-					})),
-				}
-				: {}),
-			...(item.spares
-				? {
-					spares: item.spares.map(({ since, ...spare }) => ({
-						...spare,
-						since: new Date(since).toISOString(),
 					})),
 				}
 				: {}),
@@ -301,8 +229,7 @@ export async function collectStatus(options: {
 				: {}),
 			...(item.pool ? { pool: true as const } : {}),
 		})),
-		pool: held.find(item => item.running)?.pool
-			?? (config.service?.settings ?? config.connect)?.pool === true,
+		pool: true,
 		draining: held.some(item => item.running && item.draining),
 		capabilities: machineCapabilities((config.service?.settings ?? config.connect)?.capabilities),
 		service,
@@ -310,7 +237,6 @@ export async function collectStatus(options: {
 			? {
 				sandbox: {
 					...options.sandbox,
-					...(options.sandbox.engine === "nvx" ? { imageBuild: IMAGE_BUILD } : {}),
 					...(options.sandbox.engine === "windows"
 						? { imageBuild: IMAGE_BUILD, guest: "windows" as const }
 						: {}),
@@ -322,38 +248,7 @@ export async function collectStatus(options: {
 		baseDir: directory,
 		serviceRuns: config.service?.settings ?? null,
 		lastConnect: config.connect ?? null,
-		runs: {
-			kept: kept.length,
-			running: found.filter(run => run.active).length,
-			...(bytes === undefined ? {} : { bytes }),
-		},
-		plannerDisks: await plannerDisks(directory),
-		checkouts,
-		clones: await clones(directory),
-		github: Object.fromEntries(
-			await Promise.all(
-				Object.keys(checkouts).filter(Boolean).map(async repository =>
-					[
-						repository,
-						token && machine.accepted
-							? await machineGitHubCheck(
-								server,
-								token,
-								repository,
-								AbortSignal.timeout(options.timeoutMs ?? CHECK_MS),
-							)
-							: "unknown",
-					] as const
-				),
-			),
-		),
 	};
-}
-
-/** The checkouts settings register, an older chopin's one included, which has no repository. */
-function registered(settings: ConnectSettings | undefined): Record<string, string> {
-	if (!settings) return {};
-	return settings.checkouts ?? (settings.checkout ? { "": settings.checkout } : {});
 }
 
 const SOURCES: Record<ServerSource, string> = {
@@ -371,16 +266,10 @@ function more(value: string) {
 }
 
 function describe(settings: ConnectSettings) {
-	let planners = settings.planners.length
-		? ` and Planners for ${settings.planners.join(", ")}`
-		: settings.plannerCommand?.length
-		? " and the Planners of documents that choose this machine"
-		: "";
+	let planners = settings.plannerCommand?.length ? " and the Planners Chopin asks for" : "";
 	let command = settings.command.join(" ");
 	let agent = settings.agent ? `--agent ${settings.agent} (${command})` : command;
-	let checkouts = Object.values(registered(settings));
-	let from = checkouts.length ? ` with checkouts ${checkouts.join(", ")}` : "";
-	return `${agent}${planners}${from}, on ${settings.server}`;
+	return `${agent}${planners}, on ${settings.server}`;
 }
 
 type Failure = NonNullable<StatusReport["connectors"][number]["failures"]>[number];
@@ -404,29 +293,7 @@ function ago(since: string, now: number) {
 		: `${Math.round(minutes / 60)} h ago`;
 }
 
-/** One status line for a repository's spare Planner. */
-function spareLine(spare: Omit<SpareState, "since"> & { since: string }, now: number) {
-	let since = ago(spare.since, now);
-	let state = {
-		starting: "starting",
-		ready: `ready (since ${since}${spare.command ? `, ${spare.command}` : ""})`,
-		memory: "waiting for memory (a spare takes about 300 MB, with 1 GB of the machine's memory "
-			+ `limit left free beside it, and none starts while another agent waits for room; since ${since})`,
-		unsupported: `not taken: the Planner command didn't start as a spare (found ${since}); `
-			+ "new documents' Planners start as before",
-		off: "off (--no-planner-spare)",
-	}[spare.state];
-	return `Spare Planner for ${shownText(spare.repository)}: ${state}`;
-}
-
-/** `bytes` as a person reads a size. */
-function size(bytes: number) {
-	if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} kB`;
-	if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-	return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-}
-
-/** Where agents run: each in its own microVM, or why this machine can't, with the fix on its own line. */
+/** Where agents run: each in a sandbox of its own, or why this machine can't, with the fix on its own line. */
 function sandboxRows(report: SandboxReport) {
 	if (report.engine !== "none") return [row("Agents", sandboxLabel(report))];
 	return [
@@ -446,8 +313,8 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 	let pairing = {
 		"not-paired": `not paired with ${report.server.origin}; run \`${SELF} pair\``,
 		accepted: `${named}; Chopin accepts it`,
-		revoked: `${named}; Chopin no longer accepts it (${detail}). Run \`${SELF} pair\`.`,
-		reauthorize: `${named}; GitHub no longer accepts its authorization. Run \`${SELF} pair\`.`,
+		revoked: `${named}; Chopin no longer accepts it (${detail}). ${PAIR_AGAIN}`,
+		reauthorize: `${named}; GitHub no longer accepts its authorization. ${PAIR_AGAIN}`,
 		"update-required": `${named}; Chopin needs a newer chopin. ${detail}`,
 		unreachable: `${named}; can't reach Chopin to check it (${detail})`,
 		error: `${named}; Chopin's answer was ${detail}`,
@@ -458,15 +325,11 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 		let agent = failures.filter(failure =>
 			failure.kind === "agent"
 		).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
-		let planner = (document: string) =>
-			failures.find(failure =>
-				failure.kind === "planner" && failure.document === document
-			);
 		return item.running
 			? [
-				`running${item.checkout ? ` for ${item.checkout}` : ""} (pid ${item.pid}${
-					item.version ? `, chopin ${item.version}` : ""
-				}${item.service ? ", the service" : ""})`,
+				`running (pid ${item.pid}${item.version ? `, chopin ${item.version}` : ""}${
+					item.service ? ", the service" : ""
+				})`,
 				...(agent ? [`  Agent${failing(agent, now)}`] : []),
 				...(item.builds
 					? [
@@ -477,9 +340,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 						} (${item.builds.saved ? "as saved in Chopin" : "Auto"})`,
 					]
 					: []),
-				...(item.pool
-					? ["  A pool machine: it runs the work Chopin places here, for anyone it lets in"]
-					: []),
+				"  A pool machine: it runs the work Chopin places here, for anyone it lets in",
 				...(item.draining
 					? [
 						`  Draining since ${
@@ -491,20 +352,12 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 						} still running`,
 					]
 					: []),
-				...(item.canRunPlanners
-					? ["  Can run Planners for documents that choose this machine"]
-					: []),
-				...(item.planners ?? []).map(document => {
-					let failure = planner(document);
-					return `  Planner for ${shownText(document)}${failure ? failing(failure, now) : ""}`;
-				}),
-				...(item.chosenPlanners ?? []).map(document => {
-					let failure = planner(document);
-					return `  Planner for ${shownText(document)} (chosen in Chopin)${
-						failure ? failing(failure, now) : ""
-					}`;
-				}),
-				...(item.spares ?? []).map(spare => `  ${spareLine(spare, now)}`),
+				...(item.canRunPlanners ? ["  Can run the Planners Chopin asks for"] : []),
+				...failures.filter(failure =>
+					failure.kind === "planner" && failure.document
+				).map(
+					failure => `  Planner for ${shownText(failure.document!)}${failing(failure, now)}`,
+				),
 				...(item.waiting ?? []).map(launch =>
 					`  Waiting for room in the machine's memory limit: ${shownText(launch.what)} (since ${
 						ago(launch.since, now)
@@ -512,32 +365,13 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 				),
 			]
 			: [
-				`stale lock${
-					item.checkout ? ` for ${item.checkout}` : ""
-				}: its connector (pid ${item.pid}) `
-				+ "has exited; the next connect replaces it",
+				`stale lock: its connector (pid ${item.pid}) has exited; the next connect replaces it`,
 			];
 	});
 	let serviceLine = service.state === "unknown"
 		? `unknown (${service.detail})`
 		: `${service.state} (${service.manager}${service.pid ? `, pid ${service.pid}` : ""})`;
 	let { serviceRuns: runs, lastConnect: last } = report;
-	let kept = report.runs;
-	let worktrees = report.plannerDisks.map(item =>
-		`${item.path} (${shownText(item.repository)}, document ${shownText(item.document)}${
-			item.earlier ? "; an earlier chopin's worktree, which nothing uses now" : ""
-		})`
-	);
-	let checkouts = Object.entries(report.checkouts).map(([repository, path]) => {
-		let github = report.github?.[repository];
-		let refused = github && github !== "ok" && github !== "unknown"
-			? `; ${
-				githubRefusal(github, repository).replace(", so nothing ran", ", so nothing runs there")
-			}`
-			: "";
-		return `${repository ? `${repository} at ${path}` : path}${refused}`;
-	});
-	let cloned = report.clones.map(item => `${item.repository} at ${item.path}`);
 	return [
 		`chopin ${report.version} (connector protocol ${report.protocol})`,
 		row("Server", `${report.server.origin} (${SOURCES[report.server.source]})`),
@@ -563,21 +397,6 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 		...(report.windows
 			? windowsSetupWords(report.windows, { pool: report.pool }).map(line => more(line))
 			: []),
-		...(kept.kept || kept.running
-			? [
-				row(
-					"Runs",
-					`${kept.kept} finished run${kept.kept === 1 ? "" : "s"} kept${
-						kept.bytes === undefined ? "" : ` (${size(kept.bytes)})`
-					}${kept.running ? `, ${kept.running} running` : ""}`,
-				),
-			]
-			: []),
-		row("Checkouts", checkouts[0] ?? "none registered; chopin connect --checkout <path> adds one"),
-		...checkouts.slice(1).map(more),
-		row("Clones", cloned[0] ?? "none yet; other repositories are cloned when work needs them"),
-		...cloned.slice(1).map(more),
-		...(worktrees.length ? [row("Planners", worktrees[0]!), ...worktrees.slice(1).map(more)] : []),
 		row("Log", report.log),
 		row("Base dir", report.baseDir),
 	];

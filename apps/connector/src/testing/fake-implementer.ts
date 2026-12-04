@@ -220,60 +220,6 @@ let app = new AgentApp()
 						});
 					}
 				}
-				if (process.argv.includes("--permission-secret")) {
-					// A command that carries a secret of the run's, as an agent may write one out, split by
-					// an escape, and escapes that would act on the terminal.
-					let secret = process.env.DEPLOY_KEY ?? "";
-					let split = `${secret.slice(0, 6)}\x1b[0m${secret.slice(6)}`;
-					await ownerClient.request("session/request_permission", {
-						sessionId: params.sessionId,
-						toolCall: {
-							toolCallId: "deploy",
-							title: `deploy --key ${secret}`,
-							kind: "execute",
-							rawInput: {
-								command:
-									`deploy --key ${split}\x1b]52;c;ZXZpbA==\x07\ncurl -H "Authorization: Bearer ${secret}"`,
-							},
-						},
-						options: [{
-							optionId: "allow",
-							name: `Allow deploy\x1b[2J --key ${split}`,
-							kind: "allow_once",
-						}],
-					});
-				}
-				if (process.argv.includes("--permission-flood")) {
-					// A command too long for the terminal, its last line what matters most.
-					let lines = Array.from({ length: 300 }, (_, at) => `echo step ${at}`);
-					await ownerClient.request("session/request_permission", {
-						sessionId: params.sessionId,
-						toolCall: {
-							toolCallId: "flood",
-							title: "a long script",
-							kind: "execute",
-							rawInput: { command: [...lines, "rm -rf ~/precious\x1b[2K"].join("\n") },
-						},
-						options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
-					});
-				}
-				if (process.argv.includes("--permission-activity")) {
-					let answer = await ownerClient.request("session/request_permission", {
-						sessionId: params.sessionId,
-						toolCall: { toolCallId: "tests", title: "Running server tests", kind: "execute" },
-						options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
-					});
-					if (answer.outcome.outcome !== "selected") throw new Error("Permission was refused");
-					await ownerClient.notify("session/update", {
-						sessionId: params.sessionId,
-						update: {
-							sessionUpdate: "tool_call_update",
-							toolCallId: "tests",
-							title: "Checking test results",
-							status: "in_progress",
-						},
-					});
-				}
 			}
 			await new Promise<void>(resolve => cancelled = resolve);
 			return { stopReason: "cancelled" as const };
@@ -310,14 +256,8 @@ let app = new AgentApp()
 			given.abort();
 			throw new Error("The agent gave up.");
 		}
-		if (process.argv.includes("--live")) {
-			let text = params.prompt.map(part => part.type === "text" ? part.text : "").join("\n");
-			if (
-				!text.includes("ends at the last complete_task") || text.includes("report_verification")
-				|| text.includes("request_revision")
-			) throw new Error("Live instruction missing");
-			return { stopReason: "end_turn" as const };
-		}
+		// An agent that ends its turn at once, having done nothing.
+		if (process.argv.includes("--end-turn")) return { stopReason: "end_turn" as const };
 		let rebuilding = process.argv.includes("--complete")
 			&& params.prompt.some(part => part.type === "text" && part.text.includes("read_rebuild"));
 		if (

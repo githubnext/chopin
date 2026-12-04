@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
+import { storeServerUrl } from "@chopin/protocol/machine-store";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -4327,11 +4328,14 @@ test("a pool machine gets no database of its own, only the server its launches' 
 	let { token } = await auth.machines.pairPool("pool-linux-1");
 	let answer = await request("/api/connector/machine-store", {}, undefined, token);
 	expect(answer.status).toBe(200);
-	expect(await answer.json()).toEqual({
+	let said = await answer.json();
+	expect(said).toEqual({
 		url: "postgresql://db.example.com:5432/?sslmode=verify-full",
 		repositoriesOnly: true,
 	});
 	expect(server.passwords.size).toBe(0);
+	// The server a connector takes as one: what it checks Chopin's answer with.
+	expect(storeServerUrl(said.url)).toBe(true);
 });
 
 test("retiring a drained pool machine whose launches' logins stay on says so, and asking again finishes it", async () => {
