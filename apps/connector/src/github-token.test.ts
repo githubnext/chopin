@@ -745,6 +745,7 @@ test("a build's token whose renewal can't be written is still taken away the mom
 		expect(existsSync(hosts)).toBe(false);
 		expect(server.asked.length).toBeGreaterThanOrEqual(2);
 		// Not before it expired, as its renewal failed to be written.
+		expect(removed.asked.map(({ path }) => path)).toContain(github.file);
 		expect(removed.before(expiresAt)).toEqual([]);
 		answer.resolve();
 		removed.restore();
