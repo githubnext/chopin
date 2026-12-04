@@ -4866,6 +4866,12 @@ plannerAi = {
 	},
 	person: userId => connectedAi.personId(userId),
 };
+// A machine's token replaced: the launches its replaced token was handed end now.
+hostedAuth.machines.onReplaced(machine => {
+	void connectedAi.machineTokenReplaced(machine.id, machine.tokenHash).catch(err =>
+		console.error("chopin: could not end the AI placeholders of a replaced machine token -", err)
+	);
+});
 hostedAuth.machines.onEnded(machineId => {
 	void connectedAi.machineEnded(machineId).catch(err =>
 		console.error("chopin: could not end a machine's AI placeholders -", err)

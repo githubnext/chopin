@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
@@ -51,7 +51,14 @@ import {
 	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
-import { protectStateFolder, stateEntry } from "./windows-acl";
+import {
+	checkStatePath,
+	protectStateFolder,
+	type Reach,
+	type StateEntry,
+	stateEntry,
+} from "./windows-acl";
+import { configFile } from "./config";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -188,18 +195,28 @@ export function machineFile(directory: string) {
  */
 export type StateAccess = {
 	/**
-	 * Makes the folder `path` reachable by chopin's user, SYSTEM and the Administrators alone, and
-	 * what it holds with it; answers whether anyone else could reach it before.
+	 * Refuses the folder `path`, as given, where it, or a folder it is in that chopin may change, is
+	 * a link, which protecting it would follow.
 	 */
-	protect(path: string): boolean;
+	check(path: string): void;
+	/**
+	 * Makes the folder `path` reachable by chopin's user, SYSTEM and the Administrators alone, and
+	 * what it holds with it; answers how far others could reach it before.
+	 */
+	protect(path: string): Reach;
 	/**
 	 * Whether chopin's user, SYSTEM or the Administrators own what is at `path`, never what a link
-	 * there leads to, how many names it has, and whether it is a folder; none where nothing is.
+	 * there leads to, how many names it has, whether it is a folder, and how far its own access lets
+	 * others reach it; none where nothing is.
 	 */
-	entry(path: string): { owned: boolean; links: number; folder: boolean } | undefined;
+	entry(path: string): StateEntry | undefined;
 };
 
-const WINDOWS_STATE: StateAccess = { protect: protectStateFolder, entry: stateEntry };
+const WINDOWS_STATE: StateAccess = {
+	check: checkStatePath,
+	protect: protectStateFolder,
+	entry: stateEntry,
+};
 
 function stateAccess() {
 	return process.platform === "win32" ? WINDOWS_STATE : undefined;
@@ -219,15 +236,17 @@ async function stored(directory: string): Promise<Stored> {
  * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
  * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
  * profile included, where every signed-in account, a launch's among them, could read it otherwise.
- * What is directly in it that another account owns, or that has a second name, goes: a launch that
- * could write there before may have put it there, for chopin to write a token into or read as its
- * own. machine.json is left to `secureState`. Answers whether anyone else could reach the folder
- * before, so a token in it may have been read. Throws, saying why, where it can't.
+ * The folder is taken as given: one that is a link, or is in one chopin may change, is refused.
+ * What is directly in it that another account owns, or a file there with a second name, goes: a
+ * launch that could write there before may have put it there, for chopin to write a token into or
+ * read as its own. machine.json and config.json are left to `secureState`. Answers how far others
+ * could reach the folder before. Throws, saying why, where it can't.
  */
-export async function keepStatePrivate(directory: string, access = stateAccess()) {
+export async function keepStatePrivate(directory: string, access = stateAccess()): Promise<Reach> {
+	if (access) access.check(directory);
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	if (!access) return false;
-	let reached: boolean;
+	if (!access) return "none";
+	let reached: Reach;
 	try {
 		reached = access.protect(directory);
 	} catch (error) {
@@ -239,7 +258,7 @@ export async function keepStatePrivate(directory: string, access = stateAccess()
 		);
 	}
 	for (let name of await readdir(directory)) {
-		if (name === MACHINE_FILE) continue;
+		if (name === MACHINE_FILE || name === CONFIG_FILE) continue;
 		let entry = access.entry(join(directory, name));
 		if (entry && (!entry.owned || !entry.folder && entry.links > 1)) {
 			await removeStranger(join(directory, name));
@@ -247,6 +266,8 @@ export async function keepStatePrivate(directory: string, access = stateAccess()
 	}
 	return reached;
 }
+
+const CONFIG_FILE = basename(configFile("."));
 
 /** Removes the file, link or empty folder at `path`, never what a link there leads to. */
 async function removeStranger(path: string) {
@@ -271,30 +292,42 @@ async function removeStranger(path: string) {
 }
 
 /**
- * Makes chopin's state folder private (`keepStatePrivate`) and checks machine.json, which holds the
- * machine tokens, before connect runs anything. One another account owns, as a launch could have
- * put there, is removed and chopin stops: the machine is paired again, after its owner revoked it.
- * Where the folder was reachable by others, or machine.json had a second name through which it
- * could be read, every token in it is marked to be replaced (`rotate`), and it is written anew, with
- * one name.
+ * Makes chopin's state folder private (`keepStatePrivate`), then checks machine.json, which holds the
+ * machine tokens, and config.json, which says what chopin runs. Where others could change the
+ * folder, or either file, or another account owns one, neither is trusted, whoever owns them: a
+ * launch could have written in them. Both are removed and chopin stops, saying to revoke the
+ * machine in Chopin and pair it again. Answers whether the tokens must be replaced (`rotate`):
+ * others could read the folder, or machine.json, or it had a second name through which it could be
+ * read.
  */
-export async function secureState(directory: string, access = stateAccess()) {
+async function inspectState(directory: string, access: StateAccess | undefined) {
 	let reached = await keepStatePrivate(directory, access);
-	let file = machineFile(directory);
-	let entry = access?.entry(file);
-	if (!entry) return;
-	if (!entry.owned) {
-		await removeStranger(file);
+	if (!access) return false;
+	let token = access.entry(machineFile(directory));
+	let config = access.entry(configFile(directory));
+	let untrusted = [[machineFile(directory), token], [configFile(directory), config]] as const;
+	if (
+		untrusted.some(([, entry]) =>
+			entry && (reached === "write" || !entry.owned || entry.reach === "write")
+		)
+	) {
+		for (let [path, entry] of untrusted) if (entry) await removeStranger(path);
 		throw new Error(
-			`${file}, which holds this machine's token, belonged to another Windows account, so chopin `
-				+ "removed it: a launch may have put it there, or read the token in it. Revoke this machine "
-				+ `on Chopin's Machines page, then run \`${SELF} pair\` and connect again.`,
+			`Other Windows accounts could change ${directory}, or what chopin keeps in it, so chopin removed `
+				+ "this machine's token and settings there: a launch could have changed them. Revoke this "
+				+ `machine on Chopin's Machines page, then run \`${SELF} pair\` and connect again.`,
 		);
 	}
-	if (!reached && entry.links === 1) return;
-	await update(directory, value => {
-		for (let server of Object.values(value.servers)) server.rotate = true;
-	}, access);
+	return !!token && (reached === "read" || token.reach === "read" || token.links > 1);
+}
+
+/**
+ * Makes chopin's state folder private and checks what it keeps there (`inspectState`), before a
+ * command reads or writes anything in it: every command runs it first. Tokens that may have been
+ * read are marked to be replaced (`rotate`), and machine.json is written anew, with one name.
+ */
+export async function secureState(directory: string, access = stateAccess()) {
+	if (await inspectState(directory, access)) await update(directory, () => {}, access, true);
 }
 
 /**
@@ -326,12 +359,18 @@ const LOCK_STALE_MS = 30_000;
 
 /**
  * Change machine.json under a lock file beside it, so connectors pairing or unpairing at once
- * never lose each other's tokens: the file is read again inside the lock and written whole, in a
- * state folder kept private (`keepStatePrivate`). Tokens it held while others could reach it are
- * marked to be replaced.
+ * never lose each other's tokens: the file is read again inside the lock and written whole. The
+ * state folder is made private, and what it keeps checked (`inspectState`), before the lock is
+ * taken, so a lock another account left goes first. Tokens that may have been read, or all with
+ * `rotate`, are marked to be replaced.
  */
-async function update(directory: string, change: (value: Stored) => void, access = stateAccess()) {
-	await mkdir(directory, { recursive: true, mode: 0o700 });
+async function update(
+	directory: string,
+	change: (value: Stored) => void,
+	access = stateAccess(),
+	rotate = false,
+) {
+	let replace = await inspectState(directory, access) || rotate;
 	let lock = `${machineFile(directory)}.lock`;
 	let deadline = Date.now() + LOCK_WAIT_MS;
 	let file;
@@ -356,9 +395,8 @@ async function update(directory: string, change: (value: Stored) => void, access
 	}
 	try {
 		await file.writeFile(JSON.stringify({ pid: process.pid, time: Date.now() }));
-		let reached = await keepStatePrivate(directory, access);
 		let value = await stored(directory);
-		if (reached) { for (let server of Object.values(value.servers)) server.rotate = true; }
+		if (replace) { for (let server of Object.values(value.servers)) server.rotate = true; }
 		change(value);
 		await save(directory, value);
 	} finally {

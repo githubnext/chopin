@@ -8,3 +8,10 @@ ALTER TABLE machines
 	ADD CONSTRAINT machines_pending_token CHECK (
 		(pending_token_hash IS NULL) = (pending_token_issued_at IS NULL)
 	);
+-- The machine token each Planner credential and AI placeholder was handed out under, by its hash:
+-- replacing a machine's token ends what its replaced token was handed. None on those handed out
+-- before machine tokens were replaced.
+ALTER TABLE planner_credentials
+	ADD COLUMN machine_token_hash bytea CHECK (octet_length(machine_token_hash) = 32);
+ALTER TABLE ai_placeholders
+	ADD COLUMN machine_token_hash bytea CHECK (octet_length(machine_token_hash) = 32);

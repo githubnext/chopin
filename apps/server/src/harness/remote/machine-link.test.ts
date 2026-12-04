@@ -278,6 +278,55 @@ describe("a paired machine's Planner", () => {
 		raw.socket.close();
 	});
 
+	it("is closed, and its credentials refused, once the machine token they were handed under is replaced", async () => {
+		for (let elsewhere of [false, true]) {
+			let { pair, credential, channel, server, machines, planners, storage, auth } =
+				await machineServer({ revalidateEveryMs: 20 });
+			let member = await pair("member", "U_member");
+			let stolen = (await credential(member.token, channel.id)).body.token;
+			let unused = (await credential(member.token, channel.id)).body.token;
+			let raw = await rawLink(server.url, stolen);
+			raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+			await raw.next("attached");
+			let replacement = "chopin_m_" + "R".repeat(43);
+			let hash = new Uint8Array(new Bun.CryptoHasher("sha256").update(replacement).digest());
+			await storage.machines.issueToken(
+				member.machine.id,
+				{ tokenHash: member.machine.tokenHash },
+				{
+					hash,
+					issuedAt: new Date(),
+				},
+			);
+			let replacing = elsewhere
+				? new Machines(storage, () => new Date(), {
+					key: new Uint8Array(32).fill(7),
+					origin: auth.config.origin,
+					clientId: "client",
+				})
+				: machines;
+			await replacing.authenticate(replacement);
+			expect(await upgrade(server.url, unused)).toBe(401);
+			expect(await upgrade(server.url, stolen)).toBe(401);
+			expect((await raw.next("refused")).code).toBe("access-revoked");
+			expect(server.attachments.attached(channel.id)).toBe(false);
+			if (!elsewhere) {
+				let digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(unused).digest());
+				for (
+					let wait = 0;
+					wait < 100 && await storage.plannerCredentials.find(digest, new Date());
+					wait++
+				) {
+					await Bun.sleep(5);
+				}
+				expect(await storage.plannerCredentials.find(digest, new Date())).toBeUndefined();
+			}
+			let renewed = (await credential(replacement, channel.id)).body.token;
+			expect(await planners.redeem(renewed)).toMatchObject({ channelId: channel.id });
+			raw.socket.close();
+		}
+	});
+
 	it("is closed with access-revoked as soon as the machine is disconnected", async () => {
 		let { pair, credential, channel, server, machines, owner } = await machineServer();
 		let member = await pair("member", "U_member");

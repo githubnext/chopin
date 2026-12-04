@@ -2148,6 +2148,90 @@ test("a machine asks with its own token for a new one, which alone works from it
 	expect((await ask(token)).status).toBe(200);
 });
 
+test("a connection a machine's replaced token opened ends, here and where another process replaced it", async () => {
+	for (let elsewhere of [false, true]) {
+		let { alice, request, pair, clock, storage, config } = await setup();
+		let stolen = await pair(alice.cookie);
+		let ping = async (token: string) => {
+			let answer = await request(
+				"/connector/mcp",
+				{ jsonrpc: "2.0", id: 1, method: "ping" },
+				undefined,
+				token,
+			);
+			return answer.status === 200 ? "ok" : (await answer.json()).error;
+		};
+		expect(await ping(stolen.token)).toBe("ok");
+		clock.offset = 30_000;
+		let { token } = await (await request(
+			"/api/connector/machine/token",
+			{},
+			undefined,
+			stolen.machineToken,
+		)).json();
+		expect(await ping(stolen.token)).toBe("ok");
+		if (elsewhere) {
+			let other = new Machines(storage, () => new Date(Date.now() + clock.offset), {
+				key: config.encryptionKey,
+				origin: config.origin,
+				clientId: config.clientId,
+			});
+			await other.authenticate(token);
+		} else {
+			let versioned = await request(
+				"/api/connector/connections",
+				{ repository: "org/repo", commit: "a".repeat(40), label: "Laptop" },
+				undefined,
+				stolen.machineToken,
+				{ ...CURRENT, [CONNECTOR_VERSION_HEADER]: "0.1.2" },
+			);
+			expect(versioned.status).toBe(200);
+			let connected = async () =>
+				(await (await request("/api/connector/machines", undefined, alice.cookie)).json())
+					.machines[0].version;
+			expect(await connected()).toBe("0.1.2");
+			expect((await request("/api/connector/machine", undefined, undefined, token)).status)
+				.toBe(200);
+			// Ended as the token was replaced, before anything used them.
+			expect(await connected()).toBeNull();
+		}
+		expect(await ping(stolen.token)).toBe("connection-unavailable");
+		let reopened = await request(
+			"/api/connector/connections",
+			{ repository: "org/repo", commit: "a".repeat(40), label: "Laptop" },
+			undefined,
+			token,
+		);
+		expect(reopened.status).toBe(200);
+		expect(await ping((await reopened.json()).token)).toBe("ok");
+	}
+});
+
+test("a pending token revokes its machine only while it could still become its token", async () => {
+	let { alice, request, pair, clock } = await setup();
+	let paired = await pair(alice.cookie);
+	let issue = async () =>
+		(await (await request("/api/connector/machine/token", {}, undefined, paired.machineToken))
+			.json()).token as string;
+	let revoke = (token: string) => request("/api/connector/machine/revoke", {}, undefined, token);
+	clock.offset = 30_000;
+	let expired = await issue();
+	clock.offset = 30_000 + 10 * 60_000;
+	let refused = await revoke(expired);
+	expect(refused.status).toBe(401);
+	expect((await refused.json()).error).toBe("machine-revoked");
+	expect(
+		(await request("/api/connector/machine", undefined, undefined, paired.machineToken)).status,
+	)
+		.toBe(200);
+	let pending = await issue();
+	expect((await revoke(pending)).status).toBe(200);
+	expect(
+		(await request("/api/connector/machine", undefined, undefined, paired.machineToken)).status,
+	)
+		.toBe(401);
+});
+
 test("GitHub refusing a machine's authorization asks for pairing again", async () => {
 	let { alice, request, pair, open, refresh, clock } = await setup();
 	let paired = await pair(alice.cookie);
@@ -3860,6 +3944,9 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 	expect(launched).toEqual([{
 		userId: "bob",
 		machineId: connection.machine,
+		machineTokenHash: new Uint8Array(
+			new Bun.CryptoHasher("sha256").update(connection.machineToken).digest(),
+		),
 		channelId: documentId,
 		expiresAt: expect.any(Date),
 		owner: `run:${id}`,
@@ -3989,6 +4076,51 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 		);
 	expect((await caller())?.user).toMatchObject({ id: "bob", login: "bob" });
 	builds.delete(`${documentId} ${id}`);
+	expect(await caller()).toBeUndefined();
+});
+
+test("a build's MCP token minted with a machine token replaced since acts as nobody", async () => {
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { alice, documentId, request, pair, runtime, auth, clock } = await setup(undefined, {
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pair(alice.cookie);
+	let id = crypto.randomUUID();
+	builds.set(`${documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let runToken = runtime.connections.runToken(connection.id, documentId, id, 1, "implementation");
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ run: runToken },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = () =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: `Bearer ${minted.token}` },
+			}),
+		);
+	expect((await caller())?.user).toMatchObject({ id: "bob" });
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		connection.machineToken,
+	)).json();
+	expect((await caller())?.user).toMatchObject({ id: "bob" });
+	await request("/api/connector/machine", undefined, undefined, token);
 	expect(await caller()).toBeUndefined();
 });
 

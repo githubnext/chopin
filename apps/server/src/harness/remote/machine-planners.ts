@@ -19,7 +19,7 @@
 import { createHash, randomBytes } from "node:crypto";
 
 import { ownOrigin } from "../../auth/config";
-import { MachineError } from "../../auth/machines";
+import { MachineError, sameToken } from "../../auth/machines";
 import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
@@ -86,6 +86,7 @@ export class MachinePlanners {
 	constructor(auth: MachinePlannerAuth) {
 		this.#auth = auth;
 		auth.machines.onEnded(machineId => void this.#ended(machineId));
+		auth.machines.onReplaced(machine => void this.#replaced(machine));
 	}
 
 	#now(): number {
@@ -95,7 +96,8 @@ export class MachinePlanners {
 	/**
 	 * A credential for `machine` to attach as `channelId`'s Planner. Only its digest is kept, in
 	 * storage and written before the credential is handed out, so a process that starts after a
-	 * restart accepts it while it lasts.
+	 * restart accepts it while it lasts, and only while the machine token `machine` was read with is
+	 * still its token.
 	 */
 	async issue(
 		machine: StoredMachine,
@@ -114,6 +116,7 @@ export class MachinePlanners {
 			channelId,
 			expiresAt: new Date(expiresAt),
 			...(requester === undefined ? {} : { requester }),
+			machineTokenHash: machine.tokenHash,
 		});
 		return { token, expiresAt };
 	}
@@ -142,22 +145,27 @@ export class MachinePlanners {
 		if (!issued) return undefined;
 		let requester = issued.requester === undefined ? {} : { requester: issued.requester };
 		let machine = await this.current({
-			machine: { id: issued.machineId } as StoredMachine,
+			machine: {
+				id: issued.machineId,
+				...issued.machineTokenHash ? { tokenHash: issued.machineTokenHash } : {},
+			} as StoredMachine,
 			...requester,
 		});
 		return { machine, channelId: issued.channelId, ...requester };
 	}
 
 	/**
-	 * The machine as stored now, once it is still paired and authorized and whoever holds its
-	 * Planner still may: its owner, who still passes admission with the machine's own token, or a
-	 * teammate's Planner's requester, who still has a live sign-in here (which is rechecked for
+	 * The machine as stored now, once it is still paired and authorized, its token is still the one
+	 * the holder's credential was handed out under (`holder.machine.tokenHash`), and whoever holds
+	 * its Planner still may: its owner, who still passes admission with the machine's own token, or
+	 * a teammate's Planner's requester, who still has a live sign-in here (which is rechecked for
 	 * admission as every sign-in is). A pool machine has no owner and no token of its own: only a
 	 * requester's Planner runs there. Otherwise throws `MachineError`, or a terminal
 	 * `GitHubTokenError` (401) when the requester has no sign-in.
 	 */
 	async current(holder: Holder): Promise<StoredMachine> {
 		let stored = await this.#auth.machines.current(holder.machine.id);
+		if (!sameToken(stored, holder.machine.tokenHash)) throw new MachineError("machine-revoked");
 		if (machineUser(stored) === undefined) {
 			if (holder.requester === undefined) throw new MachineError("machine-revoked");
 		} else {
@@ -344,6 +352,27 @@ export class MachinePlanners {
 		let delegated = this.#delegated.get(machineId) ?? new Set<string>();
 		this.#delegated.delete(machineId);
 		await Promise.all([...delegated].map(id => this.#end(machineId, id)));
+	}
+
+	/**
+	 * A machine's token was replaced: the credentials its replaced token was handed go, and the
+	 * logins its links attach through end, closing them; a link of its new token attaches again.
+	 */
+	async #replaced(machine: StoredMachine): Promise<void> {
+		let current = [...this.#logins].filter(([key]) =>
+			key === machine.id || key.startsWith(`${machine.id}\u0000`)
+		);
+		for (let [key] of current) this.#logins.delete(key);
+		try {
+			await this.#auth.storage.plannerCredentials.deleteReplaced(machine.id, machine.tokenHash);
+		} catch (error) {
+			console.error(
+				"[agent] withdrawing a replaced machine token's Planner credentials failed:",
+				error,
+			);
+		}
+		let ids = await Promise.all(current.map(([, login]) => login.catch(() => undefined)));
+		await Promise.all(ids.map(id => id && this.#end(machine.id, id)));
 	}
 
 	async #end(machineId: string, id: string): Promise<void> {

@@ -90,6 +90,15 @@ function same(a: Uint8Array, b: Uint8Array) {
 	return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/**
+ * Whether what was opened or handed out under the machine token `opened` (its hash) still holds for
+ * `machine` as stored now: only while that is still its token. Without one, as for what was handed
+ * out before machine tokens were replaced, only while the machine's token never was.
+ */
+export function sameToken(machine: StoredMachine, opened: Uint8Array | undefined) {
+	return opened ? same(machine.tokenHash, opened) : !machine.tokenIssuedAt;
+}
+
 /** What `issueToken` answers: the new token, or how long until one may be issued. */
 export type IssuedToken = { token: string } | { retryAfterMs: number };
 
@@ -106,6 +115,7 @@ export class Machines {
 	readonly #refreshes = new Map<string, Promise<Grant>>();
 	readonly #seen = new Map<string, number>();
 	readonly #ended = new Set<(machineId: string) => void>();
+	readonly #replaced = new Set<(machine: StoredMachine) => void>();
 	#migrated = false;
 
 	constructor(storage: StorageAdapter, clock: Clock, options: Options) {
@@ -211,7 +221,7 @@ export class Machines {
 		);
 		if (issued) return { token };
 		let found = await this.#storage.machines.get(machine.id);
-		if (!found || !same(found.tokenHash, machine.tokenHash)) {
+		if (!found || found.revokedAt || !same(found.tokenHash, machine.tokenHash)) {
 			throw new MachineError("machine-revoked");
 		}
 		return { retryAfterMs: MACHINE_TOKEN_ISSUE_MS };
@@ -258,13 +268,37 @@ export class Machines {
 				)
 			) {
 				if (next) this.#grants.set(machine.id, next);
-				return { ...promoted, ...credentials ? { credentials } : {} };
+				let replaced = { ...promoted, ...credentials ? { credentials } : {} };
+				for (let listener of this.#replaced) {
+					try {
+						listener(replaced);
+					} catch (error) {
+						console.error("[machines] reporting a replaced machine token failed:", error);
+					}
+				}
+				return replaced;
 			}
 			// Changed since it was read: its credentials by a refresh, or its tokens by another call.
 			this.#grants.delete(machine.id);
 			machine = await this.#storage.machines.get(machine.id);
 		}
 		return undefined;
+	}
+
+	/**
+	 * The machine a bearer token may revoke, revoked already or not: the one whose token it is, or
+	 * whose pending token it is while that could still become its token.
+	 */
+	async revoker(token: string): Promise<StoredMachine | undefined> {
+		if (!TOKEN.test(token)) return undefined;
+		let hash = digest(token);
+		let machine = await this.#storage.machines.byToken(hash);
+		if (!machine || same(machine.tokenHash, hash)) return machine;
+		let pending = machine.pendingToken;
+		return pending && same(pending.hash, hash)
+				&& pending.issuedAt.getTime() + MACHINE_TOKEN_PENDING_MS > this.#clock().getTime()
+			? machine
+			: undefined;
 	}
 
 	/** Reload a machine by id, refusing it once revoked or awaiting re-authorization. */
@@ -345,6 +379,16 @@ export class Machines {
 	onEnded(listener: (machineId: string) => void): () => void {
 		this.#ended.add(listener);
 		return () => this.#ended.delete(listener);
+	}
+
+	/**
+	 * Calls `listener` with a machine once its token was replaced (`authenticate`), so what its
+	 * replaced token opened or was handed here ends at once. Elsewhere it ends as it is next used,
+	 * which is checked against the machine's token as stored (`sameToken`).
+	 */
+	onReplaced(listener: (machine: StoredMachine) => void): () => void {
+		this.#replaced.add(listener);
+		return () => this.#replaced.delete(listener);
 	}
 
 	#end(id: string): void {

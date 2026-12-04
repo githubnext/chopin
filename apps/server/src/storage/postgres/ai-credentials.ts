@@ -26,6 +26,7 @@ type PlaceholderRow = {
 	userId: string;
 	provider: AiPlaceholder["provider"];
 	machineId: string | null;
+	machineTokenHash: Uint8Array | null;
 	channelId: string | null;
 	generation: number | null;
 	owner: string | null;
@@ -37,7 +38,8 @@ const CREDENTIAL_COLUMNS = `user_id AS "userId", provider, kind, ciphertext, tok
 	updated_at AS "updatedAt", last_used_at AS "lastUsedAt", rejected_at AS "rejectedAt"`;
 const PLACEHOLDER_COLUMNS = `digest, launch_id AS "launchId",
 	launch_digest AS "launchDigest", user_id AS "userId", provider,
-	machine_id AS "machineId", channel_id AS "channelId", archive_generation AS "generation",
+	machine_id AS "machineId", machine_token_hash AS "machineTokenHash", channel_id AS "channelId",
+	archive_generation AS "generation",
 	owner, account, expires_at AS "expiresAt"`;
 const PROVIDER_ORDER = `CASE provider WHEN 'github-copilot' THEN 0 WHEN 'openai' THEN 1
 	WHEN 'anthropic' THEN 2 WHEN 'chatgpt' THEN 3 ELSE 4 END`;
@@ -64,6 +66,7 @@ function placeholder(row: PlaceholderRow): AiPlaceholder {
 		userId: row.userId,
 		provider: row.provider,
 		...(row.machineId ? { machineId: row.machineId } : {}),
+		...(row.machineTokenHash ? { machineTokenHash: new Uint8Array(row.machineTokenHash) } : {}),
 		...(row.channelId ? { channelId: row.channelId } : {}),
 		...(row.generation !== null ? { generation: row.generation } : {}),
 		...(row.owner !== null ? { owner: row.owner } : {}),
@@ -263,13 +266,14 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 				for (let value of placeholders) {
 					await transaction`
 						INSERT INTO ai_placeholders (
-							digest, launch_id, launch_digest, user_id, provider, machine_id, channel_id,
-							archive_generation, owner, account, expires_at
+							digest, launch_id, launch_digest, user_id, provider, machine_id, machine_token_hash,
+							channel_id, archive_generation, owner, account, expires_at
 						)
 						VALUES (
 							${value.digest}, ${value.launchId}, ${value.launchDigest}, ${value.userId},
 							${value.provider},
-							${value.machineId ?? null}, ${value.channelId ?? null},
+							${value.machineId ?? null}, ${value.machineTokenHash ?? null},
+							${value.channelId ?? null},
 							${value.channelId === undefined ? null : value.generation ?? null},
 							${value.owner ?? null}, ${value.account ?? null}, ${value.expiresAt}
 						)
@@ -361,6 +365,21 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 			`;
 				return removed.length;
 			})).finally(() => this.counted.cut());
+	}
+	deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array) {
+		return this.run(
+			"end a machine's AI placeholders of a replaced token",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let removed = await transaction<{ launchId: string }[]>`
+				DELETE FROM ai_placeholders
+				WHERE machine_id = ${machineId} AND machine_token_hash IS DISTINCT FROM ${tokenHash}
+				RETURNING launch_id AS "launchId"
+			`;
+					return removed.length;
+				}),
+		).finally(() => this.counted.cut());
 	}
 	deleteExpired(now: Date) {
 		return this.run("remove expired AI placeholders", async () => {

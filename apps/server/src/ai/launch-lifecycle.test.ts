@@ -485,3 +485,35 @@ test("a Planner session's live launch names its person and session, and no longe
 	endLaunch(credentials, held.launchId);
 	expect(await credentials.sessionLaunch(held.launchToken)).toBeUndefined();
 });
+
+test("a launch asked for with a machine token replaced since is given nothing more, and its placeholders go", async () => {
+	let { storage, credentials, launch, machine: paired } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let stolen = await launch({ machineTokenHash: paired.tokenHash });
+	let served = (launched: AiLaunchGrants) =>
+		credentials.forLaunch(launched.grants[0]!.placeholder, launched.launchToken, () => "served");
+	expect(await served(stolen)).toBe("served");
+	let replacement = new Uint8Array(32).fill(9);
+	await storage.machines.issueToken(paired.id, { tokenHash: paired.tokenHash }, {
+		hash: replacement,
+		issuedAt: new Date(),
+	});
+	await storage.machines.replaceToken(paired.id, {
+		tokenHash: paired.tokenHash,
+		pendingHash: replacement,
+		issuedAfter: new Date(0),
+		revision: 1,
+	}, { ciphertext: new Uint8Array(48).fill(2), revision: 2 });
+	expect(await served(stolen)).toEqual({ refused: "launch-ended" });
+	let renewed = await launch({ machineTokenHash: replacement });
+	expect(await served(renewed)).toBe("served");
+	await credentials.machineTokenReplaced(paired.id, replacement);
+	expect(await storage.aiPlaceholders.find(digest(stolen.grants[0]!.placeholder), new Date()))
+		.toBeUndefined();
+	expect(await storage.aiPlaceholders.find(digest(renewed.grants[0]!.placeholder), new Date()))
+		.toBeDefined();
+});
+
+function digest(placeholder: string) {
+	return new Uint8Array(new Bun.CryptoHasher("sha256").update(placeholder).digest());
+}

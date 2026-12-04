@@ -8,7 +8,12 @@ function hex(value: Uint8Array): string {
 }
 
 function copy(value: PlannerCredential): PlannerCredential {
-	return { ...value, digest: new Uint8Array(value.digest), expiresAt: new Date(value.expiresAt) };
+	return {
+		...value,
+		digest: new Uint8Array(value.digest),
+		expiresAt: new Date(value.expiresAt),
+		...value.machineTokenHash ? { machineTokenHash: new Uint8Array(value.machineTokenHash) } : {},
+	};
 }
 
 export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
@@ -56,6 +61,19 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		for (let [key, value] of this.#credentials) {
 			if (
 				value.machineId === machineId && (channelId === undefined || value.channelId === channelId)
+			) {
+				this.#credentials.delete(key);
+				removed++;
+			}
+		}
+		return removed;
+	}
+	async deleteReplaced(machineId: string, tokenHash: Uint8Array) {
+		let removed = 0;
+		for (let [key, value] of this.#credentials) {
+			if (
+				value.machineId === machineId
+				&& (!value.machineTokenHash || hex(value.machineTokenHash) !== hex(tokenHash))
 			) {
 				this.#credentials.delete(key);
 				removed++;

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	checkOwnFolder,
+	checkStatePath,
 	currentUserSid,
 	makePrivateFolder,
 	protectStateFolder,
@@ -129,8 +130,8 @@ test.skipIf(!windows || !administrator())(
 		writeFileSync(join(state, "machine.json"), "{}");
 		expect(access(join(state, "machine.json"))).toMatch(/Authenticated Users/);
 		await icaclsFolders().lend(join(state, "lent"), "S-1-5-32-545", "read");
-		expect(protectStateFolder(state)).toBe(true);
-		expect(protectStateFolder(state)).toBe(false);
+		expect(protectStateFolder(state)).toBe("write");
+		expect(protectStateFolder(state)).toBe("none");
 		let folder = access(state);
 		expect(folder).not.toContain("(I)");
 		expect(folder).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
@@ -166,20 +167,24 @@ test.skipIf(!windows)(
 		writeFileSync(file, "{}");
 		mkdirSync(join(state, "runs"));
 		symlinkSync(join(state, "runs"), join(state, "link"), "junction");
-		expect(stateEntry(file)).toEqual({ owned: true, links: 1, folder: false });
-		expect(stateEntry(join(state, "runs"))).toEqual({ owned: true, links: 1, folder: true });
-		expect(stateEntry(join(state, "link"))).toEqual({ owned: true, links: 1, folder: true });
+		let mine = { owned: true, links: 1, folder: false, reach: "none" as const };
+		expect(stateEntry(file)).toEqual(mine);
+		expect(stateEntry(join(state, "runs"))).toEqual({ ...mine, folder: true });
+		expect(stateEntry(join(state, "link"))).toEqual({ ...mine, folder: true });
 		expect(stateEntry(join(state, "gone"))).toBeUndefined();
 		linkSync(file, join(base(), "second"));
-		expect(stateEntry(file)).toEqual({ owned: true, links: 2, folder: false });
+		expect(stateEntry(file)).toEqual({ ...mine, links: 2 });
+		execFileSync(ICACLS, [file, "/grant", "*S-1-5-32-545:(R)", "/q"]);
+		expect(stateEntry(file)?.reach).toBe("read");
+		execFileSync(ICACLS, [file, "/grant", "*S-1-5-32-545:(M)", "/q"]);
+		expect(stateEntry(file)?.reach).toBe("write");
 	},
 );
 
 test.skipIf(!windows || !administrator())(
 	"what another account owns in chopin's state folder goes, and its machine.json stops chopin",
 	async () => {
-		let state = join("C:\\", `chopin-state-owners-${process.pid}`);
-		made.push(state);
+		let state = join(base(), "state");
 		mkdirSync(join(state, "runs"), { recursive: true });
 		let planted = join(state, "machine.json.4242.tmp");
 		writeFileSync(planted, "");
@@ -199,8 +204,62 @@ test.skipIf(!windows || !administrator())(
 		)
 			.toBe(true);
 		execFileSync(ICACLS, [machineFile(state), "/setowner", "*S-1-5-32-545", "/q"]);
-		await expect(secureState(state)).rejects.toThrow("belonged to another Windows account");
+		await expect(secureState(state)).rejects.toThrow(
+			"Revoke this machine on Chopin's Machines page",
+		);
 		expect(readdirSync(state)).toEqual(["runs"]);
+	},
+);
+
+test.skipIf(!windows)(
+	"a state folder others could change keeps no token or settings of before, and one they could read has its tokens replaced",
+	async () => {
+		let token = JSON.stringify({
+			servers: { "https://chopin.test": { token: "t", label: "box" } },
+		});
+		let changeable = join("C:\\", `chopin-state-written-${process.pid}`);
+		made.push(changeable);
+		mkdirSync(join(changeable, "runs"), { recursive: true });
+		writeFileSync(machineFile(changeable), token);
+		writeFileSync(join(changeable, "config.json"), "{}");
+		await expect(secureState(changeable)).rejects.toThrow("Other Windows accounts could change");
+		expect(readdirSync(changeable)).toEqual(["runs"]);
+		await secureState(changeable);
+
+		let readable = join(base(), "state");
+		mkdirSync(readable);
+		execFileSync(ICACLS, [readable, "/grant", "*S-1-5-32-545:(OI)(CI)(RX)", "/q"]);
+		writeFileSync(machineFile(readable), token);
+		writeFileSync(join(readable, "config.json"), "{}");
+		await secureState(readable);
+		expect(
+			JSON.parse(readFileSync(machineFile(readable), "utf8")).servers["https://chopin.test"].rotate,
+		)
+			.toBe(true);
+		expect(readdirSync(readable).sort()).toEqual(["config.json", "machine.json"]);
+		execFileSync(ICACLS, [join(readable, "config.json"), "/grant", "*S-1-5-32-545:(M)", "/q"]);
+		await expect(secureState(readable)).rejects.toThrow("Other Windows accounts could change");
+		expect(readdirSync(readable)).toEqual([]);
+	},
+);
+
+test.skipIf(!windows)(
+	"a state folder that is a link, or is in one chopin may change, is refused before anything in it is touched",
+	async () => {
+		let root = base();
+		let target = join(root, "someone's");
+		mkdirSync(target);
+		let before = access(target);
+		let link = join(root, "state-link");
+		symlinkSync(target, link, "junction");
+		for (let state of [link, join(link, "chopin", "connector")]) {
+			expect(() => checkStatePath(state)).toThrow("is a link");
+			await expect(secureState(state)).rejects.toThrow("is a link");
+		}
+		expect(readdirSync(target)).toEqual([]);
+		expect(access(target)).toBe(before);
+		checkStatePath(join(root, "not-there-yet", "connector"));
+		checkStatePath(join(process.env.SystemRoot || "C:\\Windows", "System32"));
 	},
 );
 

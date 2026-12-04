@@ -38,6 +38,8 @@ export type McpLaunch =
 		/** Who it acts as: the machine's owner, or the requester of a teammate's Planner there. */
 		userId: string;
 		expiresAt: number;
+		/** The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). */
+		machineToken?: string;
 	}
 	| {
 		kind: "run";
@@ -47,6 +49,8 @@ export type McpLaunch =
 		/** Who it acts as: the person who started the run. */
 		userId: string;
 		expiresAt: number;
+		/** The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). */
+		machineToken?: string;
 	};
 
 /** The SHA-256 a Planner credential is stored under. */
@@ -71,12 +75,22 @@ export class McpTokens {
 		return createHmac("sha256", this.#key).update(payload).digest();
 	}
 
+	/**
+	 * A token for `launch`. Its `machineToken` binds it to the machine token it was minted with: once
+	 * that is replaced, the token names no live launch. One minted before machine tokens were
+	 * replaced has none.
+	 */
 	mint(launch: McpLaunch): string {
 		let fields = launch.kind === "planner"
 			? ["planner", launch.machineId, launch.documentId, launch.credential]
 			: ["run", launch.machineId, launch.documentId, launch.runId];
 		let payload = Buffer.from(
-			[...fields, launch.userId, String(launch.expiresAt)].join("\n"),
+			[
+				...fields,
+				launch.userId,
+				String(launch.expiresAt),
+				...launch.machineToken ? [launch.machineToken] : [],
+			].join("\n"),
 		).toString("base64url");
 		// The signature first, at its fixed length, keeps the whole token one base64url word.
 		return `${PREFIX}${this.#sign(payload).toString("base64url")}${payload}`;
@@ -93,7 +107,7 @@ export class McpTokens {
 		if (!payload || given.length !== expected.length || !timingSafeEqual(given, expected)) {
 			return undefined;
 		}
-		let [kind, machineId, documentId, which, userId, expires, rest] = Buffer.from(
+		let [kind, machineId, documentId, which, userId, expires, machineToken, rest] = Buffer.from(
 			payload,
 			"base64url",
 		).toString("utf8").split("\n");
@@ -102,10 +116,13 @@ export class McpTokens {
 			!machineId || !documentId || !which || !userId || rest !== undefined
 			|| !Number.isSafeInteger(expiresAt) || expiresAt <= now
 		) return undefined;
+		let bound = machineToken ? { machineToken } : {};
 		if (kind === "planner") {
-			return { kind, machineId, documentId, credential: which, userId, expiresAt };
+			return { kind, machineId, documentId, credential: which, userId, expiresAt, ...bound };
 		}
-		if (kind === "run") return { kind, machineId, documentId, runId: which, userId, expiresAt };
+		if (kind === "run") {
+			return { kind, machineId, documentId, runId: which, userId, expiresAt, ...bound };
+		}
 		return undefined;
 	}
 }
@@ -141,9 +158,10 @@ export type McpTokenSources = {
  */
 export async function mintMcpToken(
 	sources: McpTokenSources,
-	machine: { id: string; owner: MachineOwner },
+	machine: { id: string; owner: MachineOwner; tokenHash: Uint8Array },
 	from: { planner: string } | { run: string },
 ): Promise<{ token: string; expiresAt: number }> {
+	let machineToken = Buffer.from(machine.tokenHash).toString("base64url");
 	let now = sources.now();
 	if ("planner" in from) {
 		let digest = credentialDigest(from.planner);
@@ -167,13 +185,20 @@ export async function mintMcpToken(
 			credential: Buffer.from(digest).toString("base64url"),
 			userId,
 			expiresAt,
+			machineToken,
 		});
 		return { token, expiresAt };
 	}
 	let run = await liveRun(sources, machine, from.run);
 	await sources.vouch?.(run.userId);
 	let expiresAt = now + RUN_MCP_TOKEN_MS;
-	let token = sources.tokens.mint({ kind: "run", machineId: machine.id, ...run, expiresAt });
+	let token = sources.tokens.mint({
+		kind: "run",
+		machineId: machine.id,
+		...run,
+		expiresAt,
+		machineToken,
+	});
 	return { token, expiresAt };
 }
 

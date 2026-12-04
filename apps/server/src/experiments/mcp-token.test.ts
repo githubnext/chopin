@@ -12,7 +12,11 @@ import {
 import type { McpTokenSources } from "./mcp-token";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
-const MACHINE = { id: "M_1", owner: { kind: "user" as const, userId: "U_owner" } };
+const MACHINE = {
+	id: "M_1",
+	owner: { kind: "user" as const, userId: "U_owner" },
+	tokenHash: new Uint8Array(32).fill(3),
+};
 
 /** One Planner credential issued to M_1 for D_1, and one build B_1 of D_1 started by U_alice. */
 function sources(overrides: Partial<McpTokenSources> = {}) {
@@ -92,7 +96,11 @@ describe("a launch's MCP token", () => {
 
 	it("is refused for another machine's credential or a run Chopin no longer has", async () => {
 		let { value, state } = sources();
-		let other = { id: "M_2", owner: { kind: "user" as const, userId: "U_owner" } };
+		let other = {
+			id: "M_2",
+			owner: { kind: "user" as const, userId: "U_owner" },
+			tokenHash: new Uint8Array(32).fill(4),
+		};
 		expect((await refused(mintMcpToken(value, other, { planner: "chopin_p_live" }))).code)
 			.toBe("credential-invalid");
 		expect((await refused(mintMcpToken(value, other, { run: "run-credential" }))).code)

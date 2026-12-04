@@ -20,6 +20,11 @@ export type Connection = {
 	login: string;
 	/** The paired machine that connected; revoking it ends the connection. */
 	machineId: string;
+	/**
+	 * The hash of the machine token it was opened with: replacing the machine's token ends it
+	 * (`sameToken`).
+	 */
+	tokenHash?: Uint8Array;
 	label: string;
 	/** The checkouts it said it has, one per repository; an older connector's only one. */
 	checkouts: Source[];
@@ -365,6 +370,7 @@ export class Connections {
 			owner: string;
 			login: string;
 			autoRun: boolean;
+			tokenHash?: Uint8Array;
 			version?: string;
 			protocol?: number;
 		},
@@ -389,6 +395,7 @@ export class Connections {
 			owner: machine.owner,
 			login: machine.login,
 			machineId: machine.id,
+			...machine.tokenHash ? { tokenHash: new Uint8Array(machine.tokenHash) } : {},
 			label,
 			checkouts,
 			anyRepository,

@@ -41,7 +41,7 @@ By default, `chopin` stores its state in `~/.local/state/chopin/connector`, or `
 
 On the server side, Chopin stores only a cryptographic hash of the machine token, plus the machine's GitHub authorization encrypted like a browser login.
 
-A machine replaces its token when it may have been read, as on Windows when its state folder was reachable by other accounts. It asks with the token for a new one, at most every 30 seconds. The old token keeps working until the new one is first used, then stops. A new token that is never used stops working after 10 minutes, and the old one keeps working. See [Not `chopin`'s own folder](windows-sessions.md#what-a-launch-gets).
+A machine replaces its token when it may have been read, as on Windows when its state folder was reachable by other accounts. It asks with the token for a new one, at most every 30 seconds. The old token keeps working until the new one is first used, then stops, and so does everything it opened or was given: its connections, its Planners' credentials and links, its AI launches and its MCP tokens. A new token that is never used stops working after 10 minutes, and the old one keeps working; it can't revoke the machine either. See [Not `chopin`'s own folder](windows-sessions.md#what-a-launch-gets).
 
 ## Install a particular version
 

@@ -27,6 +27,7 @@ function copyPlaceholder(value: AiPlaceholder): AiPlaceholder {
 		digest: new Uint8Array(value.digest),
 		launchDigest: new Uint8Array(value.launchDigest),
 		expiresAt: new Date(value.expiresAt),
+		...value.machineTokenHash ? { machineTokenHash: new Uint8Array(value.machineTokenHash) } : {},
 	};
 }
 
@@ -199,6 +200,15 @@ export class MemoryAiPlaceholderStore implements AiPlaceholderStore {
 	async deleteForMachine(lease: Lease, machineId: string) {
 		this.deps.assertLease(lease);
 		return this.#cut(this.#deleteWhere(value => value.machineId === machineId));
+	}
+	async deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array) {
+		this.deps.assertLease(lease);
+		return this.#cut(
+			this.#deleteWhere(value =>
+				value.machineId === machineId
+				&& (!value.machineTokenHash || !sameBytes(value.machineTokenHash, tokenHash))
+			),
+		);
 	}
 	async deleteExpired(now: Date) {
 		return this.#deleteWhere(value => value.expiresAt <= now);
