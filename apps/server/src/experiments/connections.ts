@@ -151,10 +151,21 @@ export function serves(connection: Connection, repositoryId: string) {
 /**
  * Whether a connection may take a guest launch, one whose requester isn't its machine's owner: its
  * connector said it runs one apart from everything of the owner's (P3), it isn't draining, and it
- * isn't a Windows machine, which takes none yet whatever its connector says (P2).
+ * isn't a person's own Windows machine, which takes none whatever its connector says (P2,
+ * `refusesGuests`).
  */
 export function takesGuests(connection: Connection) {
-	return !!connection.about?.guests && !connection.about.draining && !windows(connection);
+	return !!connection.about?.guests && !connection.about.draining && !refusesGuests(connection);
+}
+
+/**
+ * Whether a connection's machine takes no guest launch whatever its connector says (P2): a person's
+ * own Windows machine, where a launch's account reaches whatever Windows opens to every signed-in
+ * account, the owner's folders among them. A Windows pool machine has no owner and holds no one's
+ * folders, so it takes them where its connector runs them apart.
+ */
+export function refusesGuests(connection: Pick<Connection, "about" | "owner">) {
+	return windows(connection) && !isPool(connection);
 }
 
 /** Whether a connection's machine runs Windows, as its sandbox or capabilities say. */

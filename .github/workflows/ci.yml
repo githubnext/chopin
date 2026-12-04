@@ -628,6 +628,13 @@ jobs:
         env:
           CHOPIN_TEST_WINDOWS_ADMIN: "1"
 
+      # Two launches on one pool machine, two local accounts standing in for their sessions' agent
+      # accounts: each reaches its own lent folders, and neither chopin's state nor the other's.
+      - name: Launches' accounts apart on one machine, as an administrator
+        run: bun test --timeout 180000 apps/connector/src/windows-tenancy-admin.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_ADMIN: "1"
+
       - uses: actions/download-artifact@v8
         with:
           name: chopin-session-helper-windows-x64

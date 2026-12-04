@@ -73,6 +73,8 @@ function fakeSessions(
 		execThrows?: string;
 		/** A launch's repository's preparing never ends, as a hung git would. */
 		prepareHangs?: boolean;
+		/** Each launch's environment, as its session is given it. */
+		environments?: Record<string, string | undefined>[];
 	} = {},
 ) {
 	let made = 0;
@@ -97,6 +99,7 @@ function fakeSessions(
 			session: Session,
 			launch: { command: string[]; cwd: string; env: Record<string, string | undefined> },
 		) {
+			ends.environments?.push(launch.env);
 			let there = existsSync(launch.cwd.replaceAll("\\", "/"));
 			log.push(`exec ${session.agentUserName} in ${launch.cwd}${there ? "" : " (missing)"}`);
 			let launched = launch.env.CHOPIN_LAUNCH;
@@ -229,6 +232,7 @@ async function sandboxFor(
 		/** The machine's pool, a real one; a stand-in that logs unless said. */
 		pool?: ResourcePool;
 		mxc?: { version: string; sha256: string };
+		environments?: Record<string, string | undefined>[];
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
@@ -889,6 +893,31 @@ test("a sandbox names what it staged, its MXC and its tools by key, for --prepar
 	let mxc = { version: "1.1.0", sha256: "0".repeat(64) };
 	let { sandbox } = await sandboxFor([], { mxc });
 	expect(sandbox.staged).toEqual({ mxc, tools: ["k"] });
+});
+
+test("each launch's temporary files go to a folder of its own, lent to its account alone, never one every account shares", async () => {
+	let log: Log = [];
+	let environments: Record<string, string | undefined>[] = [];
+	let { sandbox, launches } = await sandboxFor(log, { environments });
+	let launch: Launch = {
+		kind: "build",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: { TEMP: "C:\\Windows\\Temp", TMP: "C:\\Users\\Public" },
+		stdin: "ignore",
+	};
+	await ran(sandbox, launch);
+	await ran(sandbox, launch);
+	let first = join(launches, "0000000000000001", "tmp");
+	let second = join(launches, "0000000000000002", "tmp");
+	expect(environments.map(env => [env.TEMP, env.TMP])).toEqual([[first, first], [second, second]]);
+	expect(
+		log.filter(line => line.startsWith(`lend ${first} `) || line.startsWith(`lend ${second} `)),
+	).toEqual([
+		`lend ${first} S-1-5-21-1-2-3-1001 change`,
+		`lend ${second} S-1-5-21-1-2-3-1002 change`,
+	]);
+	expect([existsSync(first), existsSync(second)]).toEqual([false, false]);
 });
 
 test("a launch the helper found must end is ended, saying why on its stderr", async () => {

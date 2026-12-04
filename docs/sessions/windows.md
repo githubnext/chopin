@@ -204,9 +204,13 @@ A machine token that may have been read is replaced before `chopin` connects (se
 
 ### Guest launches
 
-A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)). Windows machines do not accept guest launches yet (`chopin-connector-guests: 1` is not sent, and Chopin's server refuses guest launches on Windows machines whatever their connector sends), because a launch account can still reach folders Windows opens to every account. Until that closes, someone else's work stays off Windows machines, and `chopin status` says why under "Teammates' launches".
+A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)).
 
-How Windows prepares and cleans up a guest launch once enabled:
+- **A person's own Windows machine takes none.** It doesn't send `chopin-connector-guests: 1`, and Chopin's server places no guest launch on it whatever its connector sends, because a launch account can still reach folders Windows opens to every account, the owner's among them. `chopin status` says why under "Teammates' launches".
+- **A Windows pool machine takes them** (`chopin connect --pool`). It has no owner and holds no one's folders: it runs one document's launches, each in an isolation session of its own, whose account is lent that launch's folders alone. Another launch's folders and tokens, and `chopin`'s state folder with the machine token, are closed to it.
+- **What remains on a pool machine:** a launch account still reaches what Windows opens to every signed-in account, such as a folder made at the top of `C:\` (where every account gets Modify). Something one launch leaves there, another launch of the same document on that machine can read. Nothing of `chopin`'s or of another launch's own folders is reachable that way, and the machine is replaced once the document's runner is spent.
+
+How Windows prepares and cleans up a guest launch:
 
 - **Own clone, no owner checkouts:** Repository source and a guest Planner's checkout come from its own clone in `<base>\guests\<launch>`, made with its own GitHub token. That folder also holds its tokens and agent state, and deletes at exit.
 - **Per-launch grants:** Each folder the launch uses inside `<base>\guests\<launch>` is lent to that launch account alone and revoked at exit.
@@ -214,7 +218,7 @@ How Windows prepares and cleans up a guest launch once enabled:
 
 ### Pool machines
 
-A server-owned Windows pool machine (`chopin connect --pool`) runs every launch as a guest launch and has no interactive user signing in. Set it up as a headless machine with [`chopin windows setup --for`](#one-time-setup) under a dedicated non-administrator local user configured for Windows auto-logon so agents resume automatically after reboots.
+A server-owned Windows pool machine (`chopin connect --pool --capability size:<cores>`) runs every launch as a guest launch (see [Guest launches](#guest-launches)) and has no interactive user signing in. Set it up as a headless machine with [`chopin windows setup --for`](#one-time-setup) under a dedicated non-administrator local user configured for Windows auto-logon so agents resume automatically after reboots.
 
 `chopin` checks its sign-in state when connecting, and `chopin status` displays it on the `Sign-in` line (and under `windows.signIn` in `chopin status --json`):
 
