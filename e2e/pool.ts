@@ -36,7 +36,7 @@ export const GOOD_OPENAI_KEY = "sk-e2e-good-openai-pool";
 type Child = ReturnType<typeof spawn>;
 
 /** A port nothing listens on now, for a Chopin of a test's own. */
-function freePort(): number {
+export function freePort(): number {
 	let probe = Bun.serve({ hostname: HOST, port: 0, fetch: () => new Response(null) });
 	let port = probe.port!;
 	probe.stop(true);
@@ -96,20 +96,18 @@ export async function poolChopin(port: number, name: string) {
 		DEV_COMMENTS: "",
 		CHOPIN_SETUP_AGENTS: "",
 	};
-	let migration = Bun.spawn(["bun", "apps/server/src/storage/migrate.ts"], {
-		cwd: ROOT,
-		env: { ...process.env, ...env },
-		stdout: "ignore",
-		stderr: "pipe",
-	});
-	if (await migration.exited !== 0) {
-		throw new Error(
-			`migration failed: ${(await new Response(migration.stderr).text()).slice(-800)}`,
-		);
-	}
-	registerTestDatabase(port, own.href);
 	let log = { text: "" };
 	let child: Child | undefined;
+	/** Its process stopped, and its database dropped. */
+	async function remove() {
+		if (child) await stopped(child);
+		let admin = new SQL(cluster.href);
+		try {
+			await admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
+		} finally {
+			await admin.close();
+		}
+	}
 	async function start() {
 		let started = spawn(process.execPath, [
 			"--preload",
@@ -140,7 +138,25 @@ export async function poolChopin(port: number, name: string) {
 		}
 		throw new Error("Chopin did not become ready");
 	}
-	await start();
+	// One that never comes up leaves no process or database behind.
+	try {
+		let migration = Bun.spawn(["bun", "apps/server/src/storage/migrate.ts"], {
+			cwd: ROOT,
+			env: { ...process.env, ...env },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		if (await migration.exited !== 0) {
+			throw new Error(
+				`migration failed: ${(await new Response(migration.stderr).text()).slice(-800)}`,
+			);
+		}
+		registerTestDatabase(port, own.href);
+		await start();
+	} catch (error) {
+		await remove();
+		throw error;
+	}
 	return {
 		origin,
 		log,
@@ -149,15 +165,7 @@ export async function poolChopin(port: number, name: string) {
 			if (child) await stopped(child);
 		},
 		/** Stops it, and drops its database. */
-		async remove() {
-			if (child) await stopped(child);
-			let admin = new SQL(cluster.href);
-			try {
-				await admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
-			} finally {
-				await admin.close();
-			}
-		},
+		remove,
 	};
 }
 
@@ -283,8 +291,20 @@ export async function poolMachine(
 		})
 			.toContain("✓ Connected.");
 	}
-	launch(key);
-	await connected();
+	/** Its connector stopped, and its folders removed. */
+	async function remove() {
+		if (run.child) await stopped(run.child);
+		await rm(state, { recursive: true, force: true });
+		await rm(repositories, { recursive: true, force: true });
+	}
+	// One that never connects leaves no process or folder behind.
+	try {
+		launch(key);
+		await connected();
+	} catch (error) {
+		await remove();
+		throw error;
+	}
 	async function machineId(): Promise<string> {
 		let listed = await (await operator.request.get(`${origin}/api/pool/machines`)).json() as Array<
 			{ id: string; label: string }
@@ -330,10 +350,6 @@ export async function poolMachine(
 			}, { message: `pool machine ${label} holds no live runner` }).toEqual([]);
 		},
 		/** Its connector stopped, and its folders removed. */
-		async remove() {
-			if (run.child) await stopped(run.child);
-			await rm(state, { recursive: true, force: true });
-			await rm(repositories, { recursive: true, force: true });
-		},
+		remove,
 	};
 }
