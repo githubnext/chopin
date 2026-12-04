@@ -1288,19 +1288,26 @@ export async function restartAfterUpdate(host: ServiceHost, directory: string, e
 
 /**
  * Call `stop` once the stop request names this process, as `service restart` and `uninstall`
- * write it on Windows. Returns a function that stops watching.
+ * write it on Windows. Returns a function that stops watching. A check whose read comes back after
+ * another check heard the request, or after watching stopped (a disk slower than the interval),
+ * calls nothing: a second `stop` would force the exit a first one lets finish.
  */
 export function onStopRequest(directory: string, stop: () => void, intervalMs = 1000) {
 	let file = stopFile(directory);
+	let watching = true;
+	let unwatch = () => {
+		watching = false;
+		clearInterval(timer);
+	};
 	let timer = every("check for a stop request", intervalMs, async () => {
 		let pid = await Bun.file(file).text().catch(() => "");
-		if (pid.trim() === String(process.pid)) {
-			clearInterval(timer);
+		if (watching && pid.trim() === String(process.pid)) {
+			unwatch();
 			stop();
 		}
 	});
 	timer.unref?.();
-	return () => clearInterval(timer);
+	return unwatch;
 }
 
 /** This machine and user, with the real service manager behind runProcess. */

@@ -14,18 +14,25 @@ export function drainFile(directory: string) {
 
 /**
  * Call `drain` once the drain request names this process. Returns a function that stops watching.
+ * A check whose read comes back after another check heard the request, or after watching stopped
+ * (a disk slower than the interval), calls nothing.
  */
 export function onDrainRequest(directory: string, drain: () => void, intervalMs = 1000) {
 	let file = drainFile(directory);
+	let watching = true;
+	let stop = () => {
+		watching = false;
+		clearInterval(timer);
+	};
 	let timer = every("check for a drain request", intervalMs, async () => {
 		let pid = await readFile(file, "utf8").catch(() => "");
-		if (pid.trim() === String(process.pid)) {
-			clearInterval(timer);
+		if (watching && pid.trim() === String(process.pid)) {
+			stop();
 			drain();
 		}
 	});
 	timer.unref?.();
-	return () => clearInterval(timer);
+	return stop;
 }
 
 /** `chopin service drain --wait` timed out with launches still running: try again later (EX_TEMPFAIL). */
