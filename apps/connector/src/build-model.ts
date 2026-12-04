@@ -6,6 +6,7 @@
  */
 
 import type { Chat } from "@chopin/protocol";
+import { shownText } from "./terminal-text";
 
 /** Why the build runs the model it does. */
 export type ModelReason = "chosen" | "default" | "unavailable";
@@ -42,26 +43,6 @@ export function buildLevel(
 /** The most characters of a model, a level or an agent's reason the connector's line shows. */
 const FIELD_CHARS = 200;
 
-// A choice comes from the catalog of whichever Planner it was made against, and a reason from the
-// agent, so their colors, control characters and line breaks never reach the terminal.
-// oxlint-disable-next-line no-control-regex
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-// oxlint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
-
-/**
- * `text` on one line, without terminal escapes or control characters, and `masked` before it is cut
- * to at most `FIELD_CHARS`, so a cut never leaves part of a secret: as given, and again once the
- * escapes that split one are gone.
- */
-function plain(text: string, masked: (text: string) => string): string {
-	let line = masked(
-		masked(text).replace(ANSI, "").replace(CONTROL, " ").replace(/\s+/g, " ").trim(),
-	);
-	let shown = [...line];
-	return shown.length > FIELD_CHARS ? `${shown.slice(0, FIELD_CHARS - 1).join("")}…` : line;
-}
-
 /**
  * The connector's line for what a build runs and why: as chosen in its document's Chat, or its
  * agent's default because the document has no choice, Chopin sent none (`choice` undefined), or
@@ -74,7 +55,9 @@ export function modelWords(
 	refused: { model?: string; level?: string } = {},
 	masked: (text: string) => string = text => text,
 ): string {
-	let shown = (text: string) => plain(text, masked);
+	// A choice comes from the catalog of whichever Planner it was made against, and a reason from the
+	// agent.
+	let shown = (text: string) => shownText(text, { limit: FIELD_CHARS, masked });
 	let runs = `The build runs ${
 		ran.model === undefined ? "its agent's default model" : shown(ran.model)
 	}${ran.level === undefined ? "" : ` at thinking level ${shown(ran.level)}`}`;

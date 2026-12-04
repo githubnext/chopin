@@ -4,7 +4,6 @@ import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "nod
 import { freemem, totalmem } from "node:os";
 import { basename, join } from "node:path";
 import { clonePath } from "./checkouts";
-import { redacted } from "./connection";
 import { gitAsync } from "./git-host";
 import { githubPaths } from "./github-token";
 import type { Output } from "./output";
@@ -29,6 +28,7 @@ import {
 	tokenFolder,
 } from "./workspace";
 import { background, every, later as after, removeQuietly } from "./background";
+import { errorLine, shownText } from "./terminal-text";
 
 /**
  * Spare Planners: one Planner command per repository the machine recently ran a Planner in, its
@@ -667,8 +667,8 @@ export function plannerSpares(options: {
 			await releaseDisk();
 			if (!current()) return;
 			dim(
-				`… Couldn't make a spare Planner's disk for ${entry.repository} (${
-					redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+				`… Couldn't make a spare Planner's disk for ${shownText(entry.repository)} (${
+					errorLine(error)
 				}); new documents' Planners start as before.`,
 			);
 			later(entry, lane, backoff(lane.attempt++));

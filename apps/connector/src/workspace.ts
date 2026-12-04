@@ -15,12 +15,12 @@ import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import type { RunInput } from "@chopin/experiment";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { redacted } from "./connection";
 import { userHome } from "./home";
 import { gitAsync, gitSync, type Repository, repositoryAt } from "./git-host";
 import { removePlantedRedirects } from "./git-directories";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import type { WaitingLaunch } from "./resources";
+import { redacted } from "./terminal-text";
 
 export function git(cwd: string, ...args: string[]): string {
 	let result = gitSync(args, { cwd, timeout: 120_000 });

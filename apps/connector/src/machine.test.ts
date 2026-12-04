@@ -372,7 +372,7 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	expect(await pairedAsPool(home, url)).toBe(false);
 });
 
-test("a refusal chopin has no words of its own for says what Chopin said of it, its first line and masked, else names its code", async () => {
+test("a refusal chopin has no words of its own for says what Chopin said of it, as the terminal shows it, else names its code", async () => {
 	let home = await scratch("chopin-home-");
 	let answer: Response | undefined;
 	let server = Bun.serve({
@@ -392,7 +392,10 @@ test("a refusal chopin has no words of its own for says what Chopin said of it, 
 			output: createOutput(sink, sink, {}),
 			signal: new AbortController().signal,
 			pool: `chopin_pk_${"K".repeat(43)}`,
-		}).then(() => undefined, (error: Error) => error.message);
+		}).then(
+			() => undefined,
+			(error: ConnectorError) => ({ message: error.message, said: error.said }),
+		);
 	};
 	let token = `ghs_${"S".repeat(36)}`;
 	expect(
@@ -401,22 +404,50 @@ test("a refusal chopin has no words of its own for says what Chopin said of it, 
 			message:
 				`size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.\nnot this ${token}`,
 		}, { status: 422 })),
-	).toBe("size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.");
+	).toEqual({
+		message:
+			"size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32. not this [redacted]",
+		said:
+			"size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32. not this [redacted]",
+	});
+	// Its escapes and controls never reach the terminal, nor a token they split.
+	let split = `${token.slice(0, 8)}\x1b[0m${token.slice(8)}`;
+	expect(
+		await refused(Response.json({
+			error: "pool-labels-invalid",
+			message: `\x1b[2J\x1b]52;c;ZXZpbA==\x07size:3\x07 is\r wrong ${split}`,
+		}, { status: 422 })),
+	).toEqual({ message: "size:3 is wrong [redacted]", said: "size:3 is wrong [redacted]" });
+	// Without words, or with nothing left of them, its code, as the terminal shows it.
+	expect(await refused(Response.json({ error: "pool-labels-invalid" }, { status: 422 }))).toEqual({
+		message: "Chopin refused the request (pool-labels-invalid).",
+		said: undefined,
+	});
 	expect(
 		await refused(
-			Response.json({ error: "pool-labels-invalid", message: `not ${token}` }, { status: 422 }),
+			Response.json({ error: "pool-\x1b]0;x\x07labels", message: "\x1b[2J\r\x07" }, {
+				status: 422,
+			}),
 		),
-	)
-		.not.toContain(token);
-	// Without its words, its code.
-	expect(await refused(Response.json({ error: "pool-labels-invalid" }, { status: 422 }))).toBe(
-		"Chopin refused the request (pool-labels-invalid).",
+	).toEqual({ message: "Chopin refused the request (pool-labels).", said: undefined });
+	// A long one is cut to 500 characters.
+	let long = await refused(
+		Response.json({ error: "pool-labels-invalid", message: "x".repeat(900) }, { status: 422 }),
 	);
-	// A refusal chopin has words for keeps them.
+	expect([...(long as { message: string }).message].length).toBe(500);
+	// A refusal chopin has words for keeps them; a code that only names what every object has has none.
 	expect(
 		await refused(Response.json({ error: "pool-key-invalid", message: "theirs" }, { status: 403 })),
 	)
-		.toStartWith("Chopin refused the pool pairing key");
+		.toMatchObject({ message: expect.stringMatching(/^Chopin refused the pool pairing key/) });
+	expect(
+		await refused(Response.json({ error: "constructor", message: "theirs" }, { status: 403 })),
+	)
+		.toEqual({ message: "theirs", said: "theirs" });
+	expect(await refused(Response.json({ error: "toString" }, { status: 403 }))).toEqual({
+		message: "Chopin refused the request (toString).",
+		said: undefined,
+	});
 });
 
 test("the test harness pairs and connects as a pool machine, saying it runs guest launches apart in MXC sandboxes, as a Linux pool machine does", async () => {

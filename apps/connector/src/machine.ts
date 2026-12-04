@@ -23,7 +23,6 @@ import {
 	SANDBOX_TEXT_LIMIT,
 	type SandboxReport,
 } from "@chopin/protocol/connector";
-import { redacted } from "./connection";
 import { CONNECTOR_HEADERS, ConnectorError, jsonObject, refusal, reportedHeaders } from "./mcp";
 import {
 	AI_ACCOUNT_UNCHECKED_RUN,
@@ -52,6 +51,7 @@ import {
 import { writeWholeLater } from "./whole-file";
 import { configFile } from "./config";
 import { every, later } from "./background";
+import { errorLine, shownText } from "./terminal-text";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -612,23 +612,23 @@ async function post(
 	let refused = await refusal(response);
 	if (refused) throw refused;
 	let value = await jsonObject(response);
-	if (!response.ok) {
-		let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
-		let said = typeof value.message === "string" ? value.message : undefined;
-		throw new ConnectorError(code, refusedWords(code, said), response.status, said);
-	}
+	if (!response.ok) throw chopinRefusal(response, value);
 	return value;
 }
 
 /**
- * What the person is told of a refusal with `code`: chopin's own words for it; else what Chopin
- * said of it (`said`), its first line, masked, as a refusal chopin has no words for yet names what
- * to fix there; else that Chopin refused it, naming its code.
+ * Chopin's refusal of a request, which answered `response` with `value`: its code, else its HTTP
+ * status; what Chopin said of it, as the terminal shows it; and what the person is told of it:
+ * chopin's own words for its code; else what Chopin said, as a refusal chopin has no words for yet
+ * names what to fix there; else that Chopin refused it, naming its code.
  */
-function refusedWords(code: string, said: string | undefined) {
-	let line = said?.split("\n")[0]?.trim();
-	return MESSAGES[code]
-		?? (line ? redacted(line).slice(0, 500) : `Chopin refused the request (${code}).`);
+function chopinRefusal(response: Response, value: Record<string, unknown>) {
+	let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
+	let said = (typeof value.message === "string" && shownText(value.message)) || undefined;
+	let words = Object.hasOwn(MESSAGES, code)
+		? MESSAGES[code]!
+		: said ?? `Chopin refused the request (${shownText(code) || `http-${response.status}`}).`;
+	return new ConnectorError(code, words, response.status, said);
 }
 
 /**
@@ -666,7 +666,7 @@ function pairingFailure(error: unknown, url: string) {
 		return new Error(`Sign in to Chopin at ${url} in a browser, ${again}`);
 	}
 	if (!(error instanceof ConnectorError) && classifyConnectorError(error) === "retry") {
-		let cause = error instanceof Error ? redacted(error.message).split("\n")[0] : "no answer";
+		let cause = error instanceof Error ? errorLine(error) : "no answer";
 		return new Error(
 			`Can't reach Chopin at ${url} (${cause}). Check CHOPIN_URL, your network and any proxy, `
 				+ again,
@@ -711,11 +711,7 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 			undefined,
 			options.signal,
 		) as { id: string; secret: string; url: string; code: string };
-		options.output.pairing(
-			options.label,
-			pairing.url,
-			pairing.code,
-		);
+		options.output.pairing(options.label, String(pairing.url), String(pairing.code));
 		while (!options.signal.aborted && !token) {
 			let claim = await post(
 				`${options.url}/api/connector/pairings/${pairing.id}/claim`,
@@ -1376,8 +1372,7 @@ async function takes(url: string, token: string, signal: AbortSignal) {
 	let value = await jsonObject(response);
 	let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
 	if (code === "machine-revoked") return false;
-	let said = typeof value.message === "string" ? value.message : undefined;
-	throw new ConnectorError(code, refusedWords(code, said), response.status, said);
+	throw chopinRefusal(response, value);
 }
 
 /**
@@ -1423,7 +1418,7 @@ export function errorCode(error: unknown) {
 /** What to tell the person when the server refused this machine, wherever the refusal came from. */
 export function connectorMessage(error: unknown): string | undefined {
 	let code = errorCode(error);
-	return code ? MESSAGES[code] : undefined;
+	return code && Object.hasOwn(MESSAGES, code) ? MESSAGES[code] : undefined;
 }
 
 /**

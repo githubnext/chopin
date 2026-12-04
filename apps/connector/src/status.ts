@@ -19,6 +19,7 @@ import {
 	type SpareState,
 	type StartFailure,
 } from "./workspace";
+import { shownText } from "./terminal-text";
 
 /** Where the server origin came from: CHOPIN_URL, config.json, or Chopin's own default. */
 export type ServerSource = "CHOPIN_URL" | "config" | "default";
@@ -385,9 +386,10 @@ function describe(settings: ConnectSettings) {
 type Failure = NonNullable<StatusReport["connectors"][number]["failures"]>[number];
 
 function failing(failure: Failure, now: number) {
-	if (failure.stopped) return `: stopped: ${failure.how}`;
+	let how = shownText(failure.how);
+	if (failure.stopped) return `: stopped: ${how}`;
 	let wait = failure.retryAt ? Math.ceil((Date.parse(failure.retryAt) - now) / 1000) : undefined;
-	return `: failing (${failure.how}${failure.stderr ? `: ${failure.stderr}` : ""})${
+	return `: failing (${how}${failure.stderr ? `: ${shownText(failure.stderr)}` : ""})${
 		wait === undefined ? "" : wait > 0 ? `, retrying in ${wait}s` : ", retrying now"
 	}`;
 }
@@ -414,7 +416,7 @@ function spareLine(spare: Omit<SpareState, "since"> & { since: string }, now: nu
 			+ "new documents' Planners start as before",
 		off: "off (--no-planner-spare)",
 	}[spare.state];
-	return `Spare Planner for ${spare.repository}: ${state}`;
+	return `Spare Planner for ${shownText(spare.repository)}: ${state}`;
 }
 
 /** `bytes` as a person reads a size. */
@@ -437,16 +439,18 @@ function sandboxRows(report: SandboxReport) {
 export function formatStatus(report: StatusReport, now = Date.now()) {
 	let { machine, service } = report;
 	let named = `paired as ${machine.label ?? "this machine"}${
-		machine.login ? ` (${machine.login})` : ""
+		machine.login ? ` (${shownText(machine.login)})` : ""
 	}`;
+	// What Chopin answered, or how asking it failed.
+	let detail = shownText(machine.detail ?? "");
 	let pairing = {
 		"not-paired": `not paired with ${report.server.origin}; run \`${SELF} pair\``,
 		accepted: `${named}; Chopin accepts it`,
-		revoked: `${named}; Chopin no longer accepts it (${machine.detail}). Run \`${SELF} pair\`.`,
+		revoked: `${named}; Chopin no longer accepts it (${detail}). Run \`${SELF} pair\`.`,
 		reauthorize: `${named}; GitHub no longer accepts its authorization. Run \`${SELF} pair\`.`,
-		"update-required": `${named}; Chopin needs a newer chopin. ${machine.detail}`,
-		unreachable: `${named}; can't reach Chopin to check it (${machine.detail})`,
-		error: `${named}; Chopin's answer was ${machine.detail}`,
+		"update-required": `${named}; Chopin needs a newer chopin. ${detail}`,
+		unreachable: `${named}; can't reach Chopin to check it (${detail})`,
+		error: `${named}; Chopin's answer was ${detail}`,
 	}[machine.check];
 	let held = report.connectors.flatMap(item => {
 		let failures = item.failures ?? [];
@@ -492,11 +496,11 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 					: []),
 				...(item.planners ?? []).map(document => {
 					let failure = planner(document);
-					return `  Planner for ${document}${failure ? failing(failure, now) : ""}`;
+					return `  Planner for ${shownText(document)}${failure ? failing(failure, now) : ""}`;
 				}),
 				...(item.chosenPlanners ?? []).map(document => {
 					let failure = planner(document);
-					return `  Planner for ${document} (chosen in Chopin)${
+					return `  Planner for ${shownText(document)} (chosen in Chopin)${
 						failure ? failing(failure, now) : ""
 					}`;
 				}),
@@ -520,7 +524,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 	let { serviceRuns: runs, lastConnect: last } = report;
 	let kept = report.runs;
 	let worktrees = report.plannerDisks.map(item =>
-		`${item.path} (${item.repository}, document ${item.document}${
+		`${item.path} (${shownText(item.repository)}, document ${shownText(item.document)}${
 			item.earlier ? "; an earlier chopin's worktree, which nothing uses now" : ""
 		})`
 	);

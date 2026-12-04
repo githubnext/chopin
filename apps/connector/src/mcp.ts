@@ -6,6 +6,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "@chopin/protocol/connector";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
+import { shownText } from "./terminal-text";
 
 export class ConnectorError extends Error {
 	constructor(
@@ -67,8 +68,9 @@ export async function jsonObject(response: Response) {
 export async function refusal(response: Response) {
 	if (response.status !== 409) return;
 	let body = await jsonObject(response.clone());
-	if (body.error === CONNECTOR_UPDATE_REQUIRED && typeof body.message === "string") {
-		return new ConnectorError(CONNECTOR_UPDATE_REQUIRED, body.message, 409);
+	let message = typeof body.message === "string" ? shownText(body.message) : "";
+	if (body.error === CONNECTOR_UPDATE_REQUIRED && message) {
+		return new ConnectorError(CONNECTOR_UPDATE_REQUIRED, message, 409);
 	}
 }
 
@@ -136,7 +138,10 @@ export async function remote(origin: string, token: string, signal?: AbortSignal
 				let message = (response.content as Array<{ type: string; text?: string }>).find(item =>
 					item.type === "text"
 				)?.text ?? "Connector tool failed";
-				throw new ConnectorError(refusalCode(message), message);
+				throw new ConnectorError(
+					refusalCode(message),
+					shownText(message) || "Connector tool failed",
+				);
 			}
 			let content = response.content as Array<{ type: string; text?: string }>;
 			let text = content.find(item => item.type === "text")?.text;

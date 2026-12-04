@@ -9,7 +9,7 @@ import { checkAgent } from "./acp";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
-import { ConnectorStopped, redacted, serveWork } from "./connection";
+import { ConnectorStopped, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
 import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
 import { runsGuestLaunches, sweepGuests } from "./guests";
@@ -115,6 +115,7 @@ import {
 	workspace,
 } from "./workspace";
 import { background, every, later } from "./background";
+import { redacted, shownText } from "./terminal-text";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -958,7 +959,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 				let entry = `${host}:${port}`;
 				if (told.has(entry)) return;
 				told.add(entry);
-				output.say(output.style.dim(`  ${refusalWords(host, port, why)}`));
+				// The host and port are what an agent asked for.
+				output.say(output.style.dim(`  ${shownText(refusalWords(host, port, why))}`));
 			},
 		});
 		// What guest launches of a connector that died left goes before any work is taken: no later
@@ -1053,13 +1055,14 @@ export async function connect(args: string[], injected: Injected = {}) {
 			});
 			if (failed) {
 				let secrets = Object.values(env);
+				let masked = (text: string) => redacted(text, secrets);
 				throw new Error(
 					[
 						`${command[programAt(command)]} didn't answer ACP initialize (${
-							redacted(failed.how, secrets)
+							shownText(failed.how, { masked })
 						}${
 							failed.stderr
-								? `: ${redacted(failed.stderr, secrets).split("\n")[0]!.slice(0, 200)}`
+								? `: ${shownText(failed.stderr.split("\n")[0]!, { limit: 200, masked })}`
 								: ""
 						}), so nothing was paired.`,
 						"Check that it starts in its microVM (with your --install commands, for an agent that "
@@ -1375,7 +1378,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 							sweeping.unref();
 							for (let repository of registration.refused) {
 								output.error(
-									`You can't push to ${repository} on GitHub, so Chopin won't run its work here.`,
+									`You can't push to ${
+										shownText(repository)
+									} on GitHub, so Chopin won't run its work here.`,
 								);
 							}
 							// Only a connect that got this far saves its settings for service install.

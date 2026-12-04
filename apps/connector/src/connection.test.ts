@@ -6,10 +6,11 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ConnectorStopped, failureCause, failureKind, redacted, serveWork } from "./connection";
+import { ConnectorStopped, failureCause, failureKind, serveWork } from "./connection";
 import { SELF } from "./machine";
 import { ConnectorError, refusalCode, remote, reportOnRequests } from "./mcp";
 import { createOutput } from "./output";
+import { redacted } from "./terminal-text";
 
 type Tool = (args: Record<string, unknown>) => unknown | Promise<unknown>;
 

@@ -3,6 +3,7 @@
  * as errors; failures go to stderr. ANSI styling only reaches a TTY and honours `NO_COLOR`.
  */
 import { blockedText, type BuildEnding } from "./ending";
+import { shownText } from "./terminal-text";
 
 type Stream = { write(text: string): unknown; isTTY?: boolean };
 
@@ -40,8 +41,7 @@ const VERBS: Record<JobKind, string> = {
 
 /** A brief can be paragraphs long; the terminal names it by its first line. */
 function headline(text: string) {
-	let line = text.trim().split("\n")[0]!.trim();
-	return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+	return shownText(text.trim().split("\n")[0]!, { limit: 80 });
 }
 
 /** A short duration for the terminal: `40 s`, or `2 min 5 s` from a minute up. */
@@ -54,8 +54,7 @@ function span(ms: number) {
 
 /** A run's name before its lines: its first line, cut to 32 characters. */
 function runName(text: string) {
-	let line = text.trim().split("\n")[0]!.trim();
-	return line.length > 32 ? `${line.slice(0, 31)}…` : line;
+	return shownText(text.trim().split("\n")[0]!, { limit: 32 });
 }
 
 /** `stream`, with `mark()` before each line that has text, while it gives one. */
@@ -108,10 +107,10 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 				s.bold(`Chopin connector for ${repository}`),
 				"",
 				"1. Open this link and sign in:",
-				`   ${s.underline(s.cyan(url))}`,
+				`   ${s.underline(s.cyan(shownText(url)))}`,
 				"",
 				"2. Check the page shows:",
-				`   ${s.bold(code)}`,
+				`   ${s.bold(shownText(code))}`,
 				"",
 			);
 		},
@@ -133,7 +132,11 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		},
 		/** `dropped` when a working connection failed, rather than the first attempt to connect. */
 		unreachable(cause: string, dropped: boolean) {
-			say(`${s.dim("…")} ${dropped ? "Lost the connection to" : "Can't reach"} Chopin (${cause}).`);
+			say(
+				`${s.dim("…")} ${dropped ? "Lost the connection to" : "Can't reach"} Chopin (${
+					shownText(cause)
+				}).`,
+			);
 		},
 		reconnecting(ms: number) {
 			say(s.dim(ms ? `  Reconnecting in ${Math.ceil(ms / 1000)}s.` : "  Reconnecting now."));
@@ -158,7 +161,9 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		runConnectionLost(cause: string) {
 			say(
 				s.dim(
-					`  … Lost the connection to Chopin during a run (${cause}). Registering this machine `
+					`  … Lost the connection to Chopin during a run (${
+						shownText(cause)
+					}). Registering this machine `
 						+ "again; the agent keeps working.",
 				),
 			);
@@ -181,7 +186,9 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		stillTrying(attempt: number, ms: number, kind: string) {
 			say(
 				s.dim(
-					`  … Still trying to reach Chopin (attempt ${attempt}, ${span(ms)}, ${kind}), the run `
+					`  … Still trying to reach Chopin (attempt ${attempt}, ${span(ms)}, ${
+						shownText(kind)
+					}), the run `
 						+ "keeps going.",
 				),
 			);
@@ -200,7 +207,7 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		 */
 		ended(ending?: BuildEnding) {
 			if (ending?.kind === "blocked") {
-				return say(`  ${s.dim(`✗ Blocked: ${blockedText(ending)}.`)}`, "");
+				return say(`  ${s.dim(`✗ Blocked: ${shownText(blockedText(ending))}.`)}`, "");
 			}
 			if (ending?.kind === "unfinished") {
 				return say(
@@ -210,25 +217,32 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 			}
 			if (ending?.kind === "returned") {
 				return say(
-					`  ${s.dim(`✗ Returned for changes: ${ending.reason.replace(/[.\s]+$/, "")}.`)}`,
+					`  ${s.dim(`✗ Returned for changes: ${shownText(ending.reason).replace(/\.+$/, "")}.`)}`,
 					"",
 				);
 			}
 			if (ending?.kind === "finished") {
 				let tasks = `${ending.tasks} ${ending.tasks === 1 ? "task" : "tasks"}`;
-				let opened = ending.pullRequests.length ? `, ${ending.pullRequests.join(", ")}` : "";
+				let opened = ending.pullRequests.length
+					? `, ${ending.pullRequests.map(pull => shownText(pull)).join(", ")}`
+					: "";
 				return say(`  ${s.green("✓")} Finished: ${tasks}${opened}`, "");
 			}
 			say(`  ${s.green("✓")} Finished`, "");
 		},
 		/** Ctrl-C here, or `why`: a person's Stop in Chopin, which names them. */
 		stopped(why = "Stopped from the connector terminal.") {
-			say(`  ${s.dim(`✗ ${why}`)}`, "");
+			say(`  ${s.dim(`✗ ${shownText(why)}`)}`, "");
 		},
-		/** `agent` is the agent's last stderr lines, shown when debugging didn't already show them. */
+		/**
+		 * How a run failed, in its error's and its agent's words, and the agent's last stderr lines,
+		 * shown when debugging didn't already show them.
+		 */
 		failed(message: string, agent: string[] = []) {
-			let tail = env.CHOPIN_DEBUG === "1" ? [] : agent.map(line => e.dim(`  agent │ ${line}`));
-			err.write([`  ${e.red(`✗ Failed: ${message}`)}`, ...tail, "", ""].join("\n"));
+			let tail = env.CHOPIN_DEBUG === "1"
+				? []
+				: agent.map(line => e.dim(`  agent │ ${shownText(line)}`));
+			err.write([`  ${e.red(`✗ Failed: ${shownText(message)}`)}`, ...tail, "", ""].join("\n"));
 		},
 		error(message: string) {
 			err.write(`${e.red(message)}\n`);
@@ -237,7 +251,7 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		agent(text: string) {
 			if (env.CHOPIN_DEBUG !== "1") return;
 			let lines = text.replace(/\n$/, "").split("\n");
-			err.write(lines.map(line => e.dim(`  agent │ ${line}`)).join("\n") + "\n");
+			err.write(lines.map(line => e.dim(`  agent │ ${shownText(line)}`)).join("\n") + "\n");
 		},
 		say,
 	};
