@@ -1760,6 +1760,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !channel.archivedAt && !channel.parentChannelId
 			&& (inUse.has(channel.id) || !!options.attachments?.()?.keeping(channel.id));
 	}
+	/**
+	 * Whether a document's Planner may wait in the pool's line for a machine: its document still
+	 * wants one (`wantsPoolPlanner`), and it hasn't stalled for missing its start too often
+	 * (`startStalledAt`), which only someone asking for it again lifts (`plannerUsed`). Every path
+	 * that puts a Planner in the line asks this: placing it (`poolPlannerMachine`), and putting it
+	 * back when its machine was lost (`poolItemLost`). Adopting one a machine already runs, after a
+	 * restart, puts nothing new in the line, and needn't.
+	 */
+	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
+		return !!channel && wantsPoolPlanner(channel) && !startStalledAt.has(channel.id);
+	}
 	/** What a document's people are told when its Planner gave its machine up after hours idle. */
 	const PLANNER_DROPPED =
 		"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved there were dropped.";
@@ -1838,7 +1849,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// fresh runner at once, and release it again.
 		if (runnerReleased.has(channel.id)) return undefined;
 		// Nor once it missed its start too often, until someone asks for it again.
-		if (startStalledAt.has(channel.id)) return undefined;
+		if (!mayQueuePlanner(channel)) return undefined;
 		if (!poolRecovery) void recoverPool().catch(() => {});
 		// It waits while some machine could take it, even while none is connected, so the pool's
 		// demand shows it.
@@ -2874,10 +2885,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
 			poolIdle.delete(item.id);
 			let channel = await auth.storage.channels.get(item.documentId);
-			// It needs what its document needs now, which may have changed since it was asked for.
-			if (channel && wantsPoolPlanner(channel)) {
-				poolQueue.enqueue({ ...item, needs: channel.needs ?? [] });
-			}
+			// It needs what its document needs now, which may have changed since it was asked for. One
+			// that stalled waits for someone to ask, as any stalled Planner does: never a runner nobody
+			// asked for.
+			if (mayQueuePlanner(channel)) poolQueue.enqueue({ ...item, needs: channel.needs ?? [] });
 			return;
 		}
 		let investigation = await service.store.get(item.id);

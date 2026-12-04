@@ -1552,6 +1552,90 @@ describe("a Planner whose backend fails to start on its runner", () => {
 	});
 });
 
+describe("a Planner that stalled for missing its start twice", () => {
+	it("takes no runner nobody asked for when its last runner goes before its copy there ends, and says it stalled until someone asks", async () => {
+		let failWithdrawn = false;
+		let env = await poolServer({ failWithdrawn: () => failWithdrawn });
+		let demand = () => env.req("GET", "/api/pool/demand", { login: "member" });
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			await startFailed(env, m1, doc);
+			await demand();
+			// The second miss: its copy on that runner can't end yet.
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			failWithdrawn = true;
+			await startFailed(env, m2, doc);
+			await demand();
+			expect(env.runtime.runnerState(m2.id)).toMatchObject({ vm: "closing", stopping: true });
+			// That runner goes before its copy ends; once the copy does, the Planner isn't put back in
+			// line: it stalled, and waits for someone to ask.
+			await m2.disconnect();
+			await Bun.sleep(20);
+			failWithdrawn = false;
+			env.advance(60_000);
+			await demand();
+			let spare = await env.connectPool("pool-3");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			expect(await env.runtime.runnerStatus(doc)).toEqual({ os: "linux" });
+			expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
+			let asked = await (await demand()).json();
+			expect(asked.unplaceable).toEqual([]);
+			// Someone asks: it is placed again.
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("a Planner that stalled, while the pool's start breaker is open", () => {
+	it("says only that it stalled, never that the pool holds it back, once its last runner goes", async () => {
+		let failWithdrawn = false;
+		let env = await poolServer({ failWithdrawn: () => failWithdrawn });
+		let demand = async () =>
+			await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+		try {
+			let doc = env.channel.id;
+			let index = 0;
+			let runner = async (of: string) => {
+				let machine = await env.connectPool(`pool-${++index}`);
+				await env.runtime.plannerUsed(of, false, "U_member");
+				expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+					.toEqual([of]);
+				return machine;
+			};
+			await startFailed(env, await runner(doc), doc);
+			await demand();
+			let last = await runner(doc);
+			failWithdrawn = true;
+			await startFailed(env, last, doc);
+			await demand();
+			// Another document misses too: three runners in a row for two documents open the breaker.
+			let two = await document(env, "Two");
+			await startFailed(env, await runner(two), two);
+			expect((await demand()).startBreaker).toMatchObject({ state: "open" });
+			await last.disconnect();
+			await Bun.sleep(20);
+			failWithdrawn = false;
+			env.advance(60_000);
+			await demand();
+			expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
+			expect(await env.runtime.runnerStatus(doc)).toEqual({ os: "linux" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
 describe("a Planner whose start fails for its person's sake, their AI account", () => {
 	it("keeps its runner, which no other machine would fix it on, and says why from the second exit", async () => {
 		let env = await poolServer();
