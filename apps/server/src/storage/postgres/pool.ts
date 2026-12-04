@@ -1,6 +1,14 @@
 import type { SQL, TransactionSQL } from "bun";
 
-import type { Lease, PoolCaps, PoolPairingKey, PoolScalerToken, PoolStatusToken } from "../model";
+import type {
+	Lease,
+	PoolCaps,
+	PoolOs,
+	PoolPairingKey,
+	PoolScalerToken,
+	PoolSize,
+	PoolStatusToken,
+} from "../model";
 import type { PoolStore } from "../port";
 
 type TokenRow = {
@@ -132,6 +140,34 @@ export class PostgresPoolStore implements PoolStore {
 				INSERT INTO pool_caps (user_id, planners, runs)
 				VALUES (${caps.userId}, ${caps.planners}, ${caps.runs})
 				ON CONFLICT (user_id) DO UPDATE SET planners = EXCLUDED.planners, runs = EXCLUDED.runs
+			`;
+		});
+	}
+	sizes() {
+		return this.run("read the pool sizes", async () => {
+			let rows = await this.sql<
+				{ os: PoolOs; cores: number; updatedAt: Date | string | null; updatedBy: string | null }[]
+			>`
+				SELECT os, cores, updated_at AS "updatedAt", updated_by AS "updatedBy" FROM pool_size
+			`;
+			let size = (os: PoolOs): PoolSize => {
+				let row = rows.find(value => value.os === os);
+				return {
+					cores: row?.cores ?? 8,
+					...(row?.updatedAt ? { updatedAt: new Date(row.updatedAt) } : {}),
+					...(row?.updatedBy ? { updatedBy: row.updatedBy } : {}),
+				};
+			};
+			return { linux: size("linux"), windows: size("windows") };
+		});
+	}
+	setSize(os: PoolOs, cores: number, userId: string, now: Date) {
+		return this.run("set a pool size", async () => {
+			await this.sql`
+				INSERT INTO pool_size (os, cores, updated_at, updated_by)
+				VALUES (${os}, ${cores}, ${now}, ${userId})
+				ON CONFLICT (os) DO UPDATE SET
+					cores = EXCLUDED.cores, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
 			`;
 		});
 	}

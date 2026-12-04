@@ -37,6 +37,11 @@ type MachineRow = {
 	capabilities: string[] | string | null;
 	drainingAt: Date | string | null;
 	resourceId: string | null;
+	runnerKey: string | null;
+	leasedDocument: string | null;
+	leasedTo: string | null;
+	leasedAt: Date | string | null;
+	spentAt: Date | string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
@@ -46,7 +51,8 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
-	resource_id AS "resourceId"`;
+	resource_id AS "resourceId", runner_key AS "runnerKey", leased_document AS "leasedDocument",
+	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -91,7 +97,24 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.capabilities ? { capabilities: parsed(row.capabilities) } : {}),
 		...(row.drainingAt ? { drainingAt: new Date(row.drainingAt) } : {}),
 		...(row.resourceId ? { resourceId: row.resourceId } : {}),
+		...(row.runnerKey && row.leasedDocument && row.leasedTo && row.leasedAt
+			? {
+				lease: {
+					key: row.runnerKey,
+					document: row.leasedDocument,
+					userId: row.leasedTo,
+					at: new Date(row.leasedAt),
+				},
+			}
+			: {}),
+		...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
 	};
+}
+
+/** Whether `error` is PostgreSQL's unique violation. */
+function unique(error: unknown): boolean {
+	return (error as { errno?: unknown; code?: unknown } | undefined)?.errno === "23505"
+		|| (error as { code?: unknown } | undefined)?.code === "23505";
 }
 
 export class PostgresMachineStore implements MachineStore {
@@ -292,6 +315,43 @@ export class PostgresMachineStore implements MachineStore {
 			return updated.length > 0;
 		});
 	}
+	lease(
+		lease: Lease,
+		id: string,
+		runner: { key: string; document: string; userId: string },
+		now: Date,
+	) {
+		return this.run("lease pool machine", async () => {
+			try {
+				return await this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let updated = await transaction<{ id: string }[]>`
+						UPDATE machines
+						SET runner_key = ${runner.key}, leased_document = ${runner.document},
+							leased_to = ${runner.userId}, leased_at = ${now}
+						WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL AND runner_key IS NULL
+							AND spent_at IS NULL
+						RETURNING id
+					`;
+					return updated.length > 0;
+				});
+			} catch (error) {
+				// The key has a live runner already.
+				if (unique(error)) return false;
+				throw error;
+			}
+		});
+	}
+	spend(id: string, now: Date) {
+		return this.run("spend pool machine", async () => {
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines SET spent_at = ${now}
+				WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
 	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		return this.run("record machine capabilities", async () => {
 			await this.sql`
@@ -346,7 +406,9 @@ export class PostgresMachineStore implements MachineStore {
 				await this.fence(transaction, lease);
 				let updated = await transaction<{ id: string }[]>`
 					UPDATE machines
-					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now}
+					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now},
+						-- A revoked pool machine is spent: its runner, if any, is no longer live.
+						spent_at = CASE WHEN kind = 'pool' THEN COALESCE(spent_at, ${now}) ELSE spent_at END
 					WHERE id = ${id} AND revoked_at IS NULL AND kind = ${userId === null ? "pool" : "user"}
 						AND user_id IS NOT DISTINCT FROM ${userId}
 						${

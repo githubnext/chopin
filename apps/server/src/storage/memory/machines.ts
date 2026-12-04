@@ -185,6 +185,29 @@ export class MemoryMachineStore implements MachineStore {
 		else delete found.drainingAt;
 		return true;
 	}
+	async lease(
+		lease: Lease,
+		id: string,
+		runner: { key: string; document: string; userId: string },
+		now: Date,
+	) {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (
+			!found || found.revokedAt || found.owner.kind !== "pool" || found.lease || found.spentAt
+		) return false;
+		for (let other of this.#machines.values()) {
+			if (other.lease?.key === runner.key && !other.spentAt) return false;
+		}
+		found.lease = { ...runner, at: new Date(now) };
+		return true;
+	}
+	async spend(id: string, now: Date) {
+		let found = this.#machines.get(id);
+		if (!found || found.owner.kind !== "pool" || found.spentAt) return false;
+		found.spentAt = new Date(now);
+		return true;
+	}
 	async reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
 		if (!found || !this.holds(id, tokenHash)) return;
@@ -227,6 +250,8 @@ export class MemoryMachineStore implements MachineStore {
 	#revoke(found: StoredMachine, now: Date) {
 		delete found.credentials;
 		found.revokedAt = new Date(now);
+		// A revoked pool machine is spent: its runner, if any, is no longer live.
+		if (found.owner.kind === "pool") found.spentAt ??= new Date(now);
 		this.revoked();
 		return true;
 	}
