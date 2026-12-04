@@ -493,3 +493,27 @@ test("every issuer hears both a machine's end and its token's replacement", asyn
 	await machines.revoke(paired.machine.id, "alice");
 	expect(heard.slice(2)).toEqual(["first ended true", "second ended true"]);
 });
+
+test("a pool machine spent ends what every issuer handed out under it, and keeps its token", async () => {
+	let { machines } = await setup();
+	let { machine, token } = await machines.pairPool("pool-1");
+	let heard: string[] = [];
+	let failing = true;
+	for (let name of ["logins", "launches"]) {
+		machines.issuer({
+			name,
+			ended: async machineId => {
+				heard.push(`${name} ended ${machineId === machine.id}`);
+				if (name === "logins" && failing) throw new Error("the database is out of reach");
+			},
+			replaced: () => void heard.push("replaced"),
+		});
+	}
+	machines.onEnded(machineId => void heard.push(`listener ${machineId === machine.id}`));
+	// One that can't end what it handed out fails the spend, once every other was asked.
+	await expect(machines.spent(machine.id)).rejects.toThrow("the database is out of reach");
+	expect(heard).toEqual(["listener true", "logins ended true", "launches ended true"]);
+	failing = false;
+	await machines.spent(machine.id);
+	expect((await machines.authenticate(token)).id).toBe(machine.id);
+});

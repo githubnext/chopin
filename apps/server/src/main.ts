@@ -69,6 +69,7 @@ import { registerImageRoutes } from "./images/routes";
 import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
+import type { MachineMay } from "./experiments/machine-may";
 import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
@@ -325,6 +326,12 @@ const requests = new Requests({
 	},
 });
 let experiments: ExperimentRuntime | undefined;
+/**
+ * The one gate every credential a machine is handed, and every use of a live one, passes (see
+ * `MachineMay`), as the connector routes decide it; nothing before they are registered.
+ */
+let machineMay: MachineMay = async (machine, purpose, documentId, requester) =>
+	await experiments?.machineMay(machine, purpose, documentId, requester) ?? false;
 let implementations: ReturnType<typeof registerImplementationRoutes> | undefined;
 let experimentTimer: ReturnType<typeof setInterval> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
@@ -372,6 +379,7 @@ let repositoryStores = machineStoreServer
 		server: machineStoreServer,
 		key: config.auth.encryptionKey,
 		clock: () => new Date(),
+		machineMay,
 		live: async record => {
 			if (record.slot.kind === "run") {
 				try {
@@ -4201,12 +4209,7 @@ let hostedAuth = registerAuthRoutes(router, {
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
 machinePlanners = config.agent && config.harness === "remote"
-	? new MachinePlanners({
-		...hostedAuth,
-		// A pool machine's Planner attaches only while the machine is that document's runner.
-		runner: async (machineId, documentId, userId) =>
-			await experiments?.runnerHolds(machineId, documentId, userId) ?? false,
-	})
+	? new MachinePlanners({ ...hostedAuth, machineMay })
 	: undefined;
 experiments = registerExperimentRoutes(router, hostedAuth, {
 	ai: () => aiCredentials,
@@ -4288,6 +4291,7 @@ if (config.agent && config.harness === "remote") {
 		}),
 		endAi: launchId => plannerAi?.end(launchId),
 		aiHeld: (launchId, holding) => plannerAi?.held?.(launchId, holding),
+		machineMay,
 		// A question a rebuilt hold's client asks keeps its document open until it is answered.
 		openDocument: async channelId => {
 			if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) {
@@ -4870,6 +4874,7 @@ let unpaidJobs = new Set<string>();
 let heldPlannerLaunches = new Set<string>();
 let connectedAi = new AiCredentials({
 	storage,
+	machineMay,
 	key: config.auth.encryptionKey,
 	origin: config.auth.origin,
 	clock: hostedAuth.clock,

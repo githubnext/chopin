@@ -99,7 +99,8 @@ import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
-import { runnerHoldsOf } from "./runner-holds";
+import { machineMayOf } from "./machine-may";
+import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
@@ -2295,23 +2296,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return lease && { key: lease.key, document: lease.document, userId: lease.userId };
 	}
 	/**
-	 * Whether a machine may hold credentials for `userId`'s launch of `documentId` now: a person's
-	 * machine as its own checks decide, a pool machine only while it is leased as that launch's
-	 * runner (`runnerKey`), open or closing, and never once it is spent, revoked or unleased. Every
-	 * credential a launch on a pool machine gets or renews is asked this first.
+	 * The one gate for every credential a machine is handed and every use of a live one (see
+	 * `MachineMay`): never an unknown or revoked machine; a person's machine as its own checks
+	 * decide; a pool machine only for a launch of the document it is leased as the runner of, open
+	 * or closing, and never once it is spent. A pool machine refused is said in the log, by purpose.
 	 */
-	async function runnerHolds(machineId: string, documentId: string, userId: string) {
-		let machine = await auth.storage.machines.get(machineId);
-		return runnerHoldsOf(
-			machine && {
-				pool: machine.owner.kind === "pool",
-				revoked: !!machine.revokedAt,
-				spent: !!machine.spentAt,
-				leaseKey: machine.lease?.key,
-			},
-			documentId,
-			userId,
-		);
+	async function machineMay(
+		machine: string | StoredMachine,
+		purpose: CredentialPurpose,
+		documentId?: string,
+		requester?: string,
+	): Promise<boolean> {
+		let stored = typeof machine === "string" ? await auth.storage.machines.get(machine) : machine;
+		let may = machineMayOf(stored, documentId, requester);
+		if (!may && stored?.owner.kind === "pool") {
+			console.info(
+				`chopin: pool machine ${stored.id} is not ${documentId ?? "a document"}'s runner, so it `
+					+ `gets no ${purpose}`,
+			);
+		}
+		return may;
 	}
 	/**
 	 * Ends the copy of a launch a machine had, in the step Chopin takes the launch from that machine
@@ -3489,7 +3493,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let requester = plannerRequester(machine.id, channel);
 		if (
 			pooled
-			&& (requester === undefined || !await runnerHolds(machine.id, channel.id, requester))
+			&& (requester === undefined
+				|| !await machineMay(machine, "planner-credential", channel.id, requester))
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		let teammates = `${machine.id}\u0000${channel.id}`;
 		if (requester !== undefined) withdrawnGuests.delete(teammates);
@@ -3761,7 +3766,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		},
 		run: (id: string, documentId: string) => launchRun(id, documentId),
-		runner: runnerHolds,
+		machineMay,
 		async vouch(userId: string) {
 			let user = await auth.storage.users.get(userId);
 			if (!user) fail("starter-cannot-push", "Chopin doesn't know whom this launch is for.");
@@ -3807,7 +3812,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { run } = z.object({ run: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
-		let live = await liveRun(mcpSources, machine, run);
+		let live = await liveRun(mcpSources, machine, run, "ai-launch");
 		let expiresAt = auth.clock().getTime() + RUN_AI_LAUNCH_MS;
 		let handed;
 		try {
@@ -4142,7 +4147,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					planner: plannerHolder,
 					admitted: stillAdmitted,
 					ownerCannotPush: ownerLostPushTo,
-					runner: runnerHolds,
+					machineMay,
 				},
 				machine,
 				{
@@ -4309,7 +4314,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// Whom the Planner runs for: a pool machine's always has a requester.
 			let userId = issued.requester ?? machineUser(machine);
 			let runs = async () =>
-				userId !== undefined && await runnerHolds(machine.id, documentId, userId);
+				userId !== undefined
+				&& await machineMay(machine.id, "repository-login", documentId, userId);
 			if (!await runs()) {
 				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 			}
@@ -4328,7 +4334,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		if ("run" in asked) {
-			let live = await liveRun(mcpSources, machine, asked.run);
+			let live = await liveRun(mcpSources, machine, asked.run, "repository-login");
 			let channel = await auth.storage.channels.get(live.documentId);
 			if (!channel) fail("run-unknown", "Chopin has no such run on this machine now.");
 			return {
@@ -4338,6 +4344,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		let slot = { kind: "spare" as const, spareId: asked.spare };
+		// A spare is for no document, so a pool machine, whose every launch is a document's, holds none.
+		if (!await machineMay(machine, "repository-login")) {
+			fail("run-unknown", "Chopin runs no spare Planner on this machine.");
+		}
 		try {
 			// A spare holds its repository's login only while the machine could run its Planners, checked
 			// on every ask, its renewals' too.
@@ -4350,6 +4360,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						slug: auth.config.appSlug,
 						run: launchRun,
 						user: id => auth.storage.users.get(id),
+						machineMay,
 					},
 					machine,
 					{ repository: asked.repository, purpose: "check" },
@@ -6787,7 +6798,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),
-		runnerHolds,
+		machineMay,
 		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
 		buildEnded: (documentId: string) => void appTokens?.check(documentId),
 		route,

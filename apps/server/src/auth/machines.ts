@@ -431,12 +431,33 @@ export class Machines {
 		return () => this.#issuers.delete(issuer);
 	}
 
+	/**
+	 * A pool machine was spent: everything handed out under it ends now, as its revocation would end
+	 * it, rather than at its next use. Every `onEnded` listener hears it, and every issuer ends what
+	 * it handed out (`MachineIssuer.ended`); once each was asked, rejects if one couldn't, so the step
+	 * that spends the machine is tried again. Its token still says who it is while it is retired.
+	 */
+	async spent(id: string): Promise<void> {
+		this.#heardEnded(id);
+		let ended = await Promise.allSettled([...this.#issuers].map(async issuer => issuer.ended(id)));
+		let failed = ended.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+		if (failed.length === 1) throw failed[0];
+		if (failed.length) {
+			throw new AggregateError(failed, "some of what a spent machine was handed stays");
+		}
+	}
+
 	/** The names of the issuers registered (`issuer`). */
 	issuers(): string[] {
 		return [...this.#issuers].map(issuer => issuer.name);
 	}
 
 	#end(id: string): void {
+		this.#heardEnded(id);
+		for (let issuer of this.#issuers) tell(issuer, "ended", () => issuer.ended(id));
+	}
+
+	#heardEnded(id: string): void {
 		for (let listener of this.#ended) {
 			try {
 				listener(id);
@@ -444,7 +465,6 @@ export class Machines {
 				console.error("[machines] reporting an ended machine failed:", error);
 			}
 		}
-		for (let issuer of this.#issuers) tell(issuer, "ended", () => issuer.ended(id));
 	}
 
 	/**

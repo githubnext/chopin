@@ -13,6 +13,7 @@ import { fail } from "./service";
 import { MachineError, sameToken } from "../auth/machines";
 import type { Machines } from "../auth/machines";
 import type { IssuedTokens } from "./issued-tokens";
+import type { MachineMay } from "./machine-may";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
 import type { GitHub } from "../github/client";
 import { machineUser } from "../storage/model";
@@ -122,11 +123,8 @@ export type LaunchGitHub = MachineGitHub & {
 	 * one else's launch there may run on it any more (G7).
 	 */
 	ownerCannotPush?: (machineId: string, owner: string, name: string) => void;
-	/**
-	 * Whether the machine may hold `userId`'s launch of `documentId` now: a pool machine only while
-	 * it is leased as that launch's runner, never once it is spent. Without it, every machine may.
-	 */
-	runner?: (machineId: string, documentId: string, userId: string) => Promise<boolean>;
+	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
+	machineMay: MachineMay;
 	log?: (line: string) => void;
 };
 
@@ -294,9 +292,7 @@ export async function launchGitHubToken(
 	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machineOwner);
 	if (starterId === undefined) fail("invalid-request");
 	let documentId = run ? run.documentId : request.document;
-	if (
-		documentId !== undefined && deps.runner && !await deps.runner(machine.id, documentId, starterId)
-	) {
+	if (!await deps.machineMay(machine.id, "github-token", documentId, starterId)) {
 		if (!run) notPlaced();
 		fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}

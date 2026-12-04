@@ -40,6 +40,7 @@ function sources(overrides: Partial<McpTokenSources> = {}) {
 				? { runId: "B_1", documentId: "D_1", machineId: "M_1" }
 				: undefined,
 		run: async id => (id === "B_1" ? state.run : undefined),
+		machineMay: async () => true,
 		...overrides,
 	};
 	return { value, state };
@@ -127,8 +128,8 @@ describe("a launch's MCP token", () => {
 		let runner = { holds: true };
 		let asked: string[] = [];
 		let { value } = sources({
-			runner: async (machineId, documentId, userId) => {
-				asked.push(`${machineId} ${documentId} ${userId}`);
+			machineMay: async (machine, purpose, documentId, requester) => {
+				asked.push(`${machine} ${purpose} ${documentId} ${requester}`);
 				return runner.holds;
 			},
 		});
@@ -137,12 +138,12 @@ describe("a launch's MCP token", () => {
 				let issued = await value.plannerCredential(digest);
 				return issued && { ...issued, requester: "U_bob" };
 			},
-			runner: value.runner!,
+			machineMay: value.machineMay,
 		}).value;
 		let pool = { ...MACHINE, owner: { kind: "pool" as const } };
 		let planner = (await mintMcpToken(pooled, pool, { planner: "chopin_p_live" })).token;
 		let run = (await mintMcpToken(pooled, pool, { run: "run-credential" })).token;
-		expect(asked).toEqual(["M_1 D_1 U_bob", "M_1 D_1 U_alice"]);
+		expect(asked).toEqual(["M_1 mcp-token D_1 U_bob", "M_1 mcp-token D_1 U_alice"]);
 		expect(await liveMcpLaunch(pooled, planner)).toMatchObject({ userId: "U_bob" });
 		// Spent, or leased to another document: nothing more, and what it was given stops.
 		runner.holds = false;
