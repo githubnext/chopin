@@ -192,11 +192,6 @@ export function isPool(connection: Pick<Connection, "owner">) {
 	return connection.owner === POOL_OWNER;
 }
 
-/** The checkout a connection said it has of a repository, if any. */
-export function checkoutOf(connection: Connection, repositoryId: string) {
-	return connection.checkouts.find(value => value.repositoryId === repositoryId);
-}
-
 /** Every repository's connector waits on this key too, when it serves any repository. */
 const ANY = "*";
 /** The key a machine's polls wait under beside its repositories', which no repository id takes. */
@@ -264,7 +259,6 @@ export class Connections {
 	 * build asked for now waits in line, and those found join it by when they were asked for.
 	 */
 	#recovering = false;
-	#used = new Map<string, string>();
 	#locks = new Map<string, Promise<unknown>>();
 	/** What each machine's newest connection said about it, kept once it disconnects. */
 	#about = new Map<string, About>();
@@ -743,24 +737,6 @@ export class Connections {
 		}
 		if (starting.length) this.wakeMachine(machineId);
 	}
-	/** Remember the connection that last ran work for a document, to prefer it next time. */
-	use(documentId: string, connectionId: string) {
-		this.#used.set(documentId, connectionId);
-	}
-	/**
-	 * `owner`'s own live connections that serve a repository and take new work (none that drains),
-	 * the one last used for `documentId` first: where work Chopin starts by itself runs, never on
-	 * anyone else's machine (P4).
-	 */
-	candidates(repositoryId: string, owner: string, documentId: string) {
-		let last = this.#used.get(documentId);
-		return this.list(repositoryId, owner).filter(value => !value.about?.draining)
-			.sort((a, b) => Number(b.id === last) - Number(a.id === last));
-	}
-	/** Whether a connection takes `person`'s own work Chopin starts by itself: theirs, not draining. */
-	allows(connection: Connection, person = connection.owner) {
-		return connection.owner === person && !connection.about?.draining;
-	}
 	runToken(
 		connectionId: string,
 		documentId: string,
@@ -813,7 +789,6 @@ export class Connections {
 	 */
 	rebind(from: string, to: Connection, documentId: string, runId: string) {
 		this.hold(to.id, documentId);
-		if (this.#used.get(documentId) === from) this.#used.set(documentId, to.id);
 		for (let [key, token] of this.#runTokens) {
 			if (!key.startsWith(`${from}:${runId}:`)) continue;
 			this.#runTokens.delete(key);
@@ -829,7 +804,6 @@ export class Connections {
 		this.#ownDraining.delete(id);
 		this.#opened.delete(id);
 		if (connection) this.#ended.set(id, this.now());
-		for (let [document, used] of this.#used) if (used === id) this.#used.delete(document);
 		for (let key of this.#runTokens.keys()) {
 			if (key.startsWith(`${id}:`)) this.#runTokens.delete(key);
 		}

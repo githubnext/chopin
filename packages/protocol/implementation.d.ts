@@ -114,11 +114,6 @@ export type LiveSnapshot = {
 	outOfSync: boolean;
 	/** Top-level blocks added, removed or changed since that source; at least 1 when out of sync. */
 	changes?: number;
-	/**
-	 * A workspace of the live build's user is connected for this document. Sent only to the
-	 * builder, so others never learn when someone's laptop is online.
-	 */
-	builderConnected?: boolean;
 };
 /** The machine a build runs or ran on, as everyone who can see the build sees it. */
 export type BuildMachine = {

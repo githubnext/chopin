@@ -22,7 +22,6 @@ import { unapprovedDecisions } from "./open-decisions";
 import { planningReadiness } from "./plan-graphs";
 import { planSourceFor } from "./plan-source";
 import { exclusive } from "../plan/service";
-import { checkoutOf, serves } from "../experiments/connections";
 
 import type { Source } from "@chopin/experiment";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
@@ -126,9 +125,11 @@ export type BuildStarterDeps = {
 	withPlan<T>(id: string, action: (plan: Plan) => Promise<T>): Promise<T>;
 	connections: Connections;
 	connector: Pick<ImplementationConnector, "room" | "settle" | "track">;
-	busy?: (connectionId: string) => Promise<boolean>;
-	/** A paired machine's name as its owner sees it, to say where a build waits. */
-	machineLabel?: (machineId: string) => Promise<string | undefined>;
+	/**
+	 * Where a build of a document waits: the pool's line (a connection with `POOL_CHOICE` for its
+	 * id), while some pool machine could ever take it; none otherwise. Throws `no-capable-machine`
+	 * where only the document's needs stand in the way.
+	 */
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
 	sourceFor?: (
 		connection: Connection,
@@ -141,7 +142,7 @@ export type BuildStarterDeps = {
 	refusedNotice?: (channelId: string, text: string) => Promise<void>;
 	/**
 	 * The pool, which `takers` gives as a connection with `POOL_CHOICE` for its id: a build asked
-	 * for there waits in the pool's line until a pool machine admits it; its place in that line.
+	 * for waits in the pool's line until a pool machine admits it; its place in that line.
 	 */
 	pool?: {
 		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
@@ -175,7 +176,6 @@ export type ExplicitRebuildInput = {
 };
 
 export type BuildStarter = {
-	available(owner: string, repositoryId: string, id: string): Promise<Connection[]>;
 	unavailable(owner: string, repositoryId: string, id: string): Promise<void>;
 	queueExplicitBuild(
 		input: ExplicitBuildInput,
@@ -207,50 +207,11 @@ export type BuildStarter = {
 };
 
 export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
-	let takers = deps.takers
-		?? (async (owner: string, repositoryId: string, id: string) =>
-			deps.connections.candidates(repositoryId, owner, id));
+	let takers = deps.takers ?? (async () => []);
 
-	/**
-	 * The live connections that can take the caller's build for `id`: those whose machine has a slot
-	 * free first, then those still running a prototype, then those whose machine runs as many builds
-	 * as it can, where the build waits in line for a slot. Within each, the one last used for this
-	 * document first, then the most recently heard from. A build already holding or waiting for a
-	 * slot on a connection puts that one first, so a repeated request returns that build. Each machine
-	 * counts once, as the connection its connector polls on now.
-	 */
-	async function available(owner: string, repositoryId: string, id: string): Promise<Connection[]> {
-		let free: Connection[] = [];
-		let prototyping: Connection[] = [];
-		let full: Connection[] = [];
-		let seen = new Set<string>();
-		for (let candidate of await takers(owner, repositoryId, id)) {
-			let newest = deps.connections.newest(candidate.machineId);
-			let connection = newest && serves(newest, repositoryId) ? newest : candidate;
-			if (seen.has(connection.id)) continue;
-			seen.add(connection.id);
-			let here = deps.connections.holding(connection.id, id)
-				|| deps.connections.queued(connection.id).includes(id);
-			let list = !here && !await deps.connector.room(connection)
-				? full
-				: await deps.busy?.(connection.id)
-				? prototyping
-				: free;
-			if (here) list.unshift(connection);
-			else list.push(connection);
-		}
-		return [...free, ...prototyping, ...full];
-	}
-
-	/** Where a build that waits for a slot on `connection`'s machine stands in line. */
-	async function waiting(connection: Connection, id: string): Promise<BuildWaiting | undefined> {
-		let { ahead } = deps.connections.place(connection.id, id);
-		if (ahead === undefined) return undefined;
-		return {
-			position: ahead + 1,
-			machine: await deps.machineLabel?.(connection.machineId).catch(() => undefined)
-				?? connection.label,
-		};
+	/** The pool's line, where a build of `id` waits for a pool machine, while one could take it. */
+	async function line(owner: string, repositoryId: string, id: string) {
+		return (await takers(owner, repositoryId, id)).find(value => value.id === POOL_CHOICE);
 	}
 
 	/**
@@ -296,24 +257,27 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	async function queueExplicitBuild(
 		input: ExplicitBuildInput,
 	): ReturnType<BuildStarter["queueExplicitBuild"]> {
-		let queued = await queueInLine(input);
-		if (!queued.ok || queued.build.connectionId !== POOL_CHOICE || !deps.pool?.admitNow) {
-			return queued;
-		}
+		return admitted(input.documentId, await queueInLine(input));
+	}
+
+	/**
+	 * Every connected machine takes what it can from the line now, as their polls would; the build
+	 * as it stands then, with its place in the line while it still waits there.
+	 */
+	async function admitted<T extends { ok: true; build: BuildRequest; waiting?: BuildWaiting }>(
+		documentId: string,
+		queued: T | Exclude<Awaited<ReturnType<BuildStarter["queueExplicitRebuild"]>>, { ok: true }>,
+	) {
+		if (!queued.ok || !deps.pool?.admitNow) return queued;
 		await deps.pool.admitNow();
 		let now = await deps.withPlan(
-			input.documentId,
+			documentId,
 			async plan => structuredClone(plan.builds.find(value => value.id === queued.build.id)),
 		);
-		if (!now || now.connectionId === POOL_CHOICE) {
-			let position = deps.pool.position?.(queued.build.id);
-			let { waiting: _waiting, ...rest } = queued;
-			return { ...rest, ...(position ? { waiting: { position, machine: POOL_LABEL } } : {}) };
-		}
-		let connection = deps.connections.get(now.connectionId);
-		let place = connection ? await waiting(connection, input.documentId) : undefined;
 		let { waiting: _waiting, ...rest } = queued;
-		return { ...rest, build: now, ...(place ? { waiting: place } : {}) };
+		if (now && now.connectionId !== POOL_CHOICE) return { ...rest, build: now };
+		let position = deps.pool.position?.(queued.build.id);
+		return { ...rest, ...(position ? { waiting: { position, machine: POOL_LABEL } } : {}) };
 	}
 
 	async function queueInLine(
@@ -322,7 +286,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let { documentId: id, repositoryId, userId } = input;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
-		let [connection] = await available(userId, repositoryId, id);
+		let connection = await line(userId, repositoryId, id);
 		if (!connection) {
 			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
@@ -333,12 +297,6 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let source: Source | undefined;
 		try {
 			if (deps.sourceFor) source = await deps.sourceFor(connection, id, planSource, userId);
-			else if (connection.owner === userId) {
-				source = checkoutOf(connection, repositoryId);
-				if (source && planSource) {
-					source = { ...source, commit: planSource.commit, branch: planSource.branch };
-				}
-			}
 		} catch (error) {
 			let code = (error as { code?: unknown } | undefined)?.code;
 			let name = typeof code === "string" ? code : "no-workspace";
@@ -361,71 +319,46 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			commit: source.commit,
 			...(source.branch ? { branch: source.branch } : {}),
 		};
-		// On the pool it waits in the pool's line, for no machine yet.
-		let pool = connection.id === POOL_CHOICE;
-		// Under the machine's admission, so its slots, a claim, a new limit or its disconnection never
-		// cross this build taking its place.
-		return deps.connections.admitting(connection.machineId, async () => {
-			if (!pool && !deps.connections.get(connection.id)) {
-				return {
-					ok: false as const,
-					code: "no-workspace" as BuildPlanRefusalCode,
-					message: "no-workspace",
-					httpStatus: 409,
-				};
+		// It waits in the pool's line, for no machine yet.
+		return deps.withPlan(id, async plan => {
+			try {
+				let build = await queueBuild(plan, {
+					...(input.retryOf ? { retryOf: input.retryOf } : {}),
+					planRevision: input.planRevision,
+					graphVersion: input.graphVersion,
+					graphRevision: input.graphRevision,
+					user: userId,
+					machineOwner: connection.owner,
+					connectionId: connection.id,
+					repositoryId,
+					checkout,
+					...(planSource ? { planSource } : {}),
+					...(input.approvedBy ? { approvedBy: input.approvedBy } : {}),
+					...(input.operationKey ? { operationKey: input.operationKey } : {}),
+					...(input.requireBuildRequestedBy !== undefined
+						? { requireBuildRequestedBy: input.requireBuildRequestedBy }
+						: {}),
+				});
+				return { ok: true as const, build, ...await waits(build, id) };
+			} catch (error) {
+				let message = error instanceof Error ? error.message : "build refused";
+				let code: BuildPlanRefusalCode = message === "implementation is already active"
+					? "implementation-active"
+					: message === "plan source has changed"
+					? "plan-source-unavailable"
+					: message === "reviewed graph has changed"
+					? "revision-conflict"
+					: "not-ready";
+				return { ok: false as const, code, message, httpStatus: 409 };
 			}
-			return deps.withPlan(id, async plan => {
-				try {
-					let build = await queueBuild(plan, {
-						...(input.retryOf ? { retryOf: input.retryOf } : {}),
-						planRevision: input.planRevision,
-						graphVersion: input.graphVersion,
-						graphRevision: input.graphRevision,
-						user: userId,
-						...(connection.owner !== userId ? { machineOwner: connection.owner } : {}),
-						connectionId: connection.id,
-						...(pool ? {} : { machineId: connection.machineId }),
-						...(connection.about?.service ? { machineService: true as const } : {}),
-						repositoryId,
-						checkout,
-						...(planSource ? { planSource } : {}),
-						...(input.approvedBy ? { approvedBy: input.approvedBy } : {}),
-						...(input.operationKey ? { operationKey: input.operationKey } : {}),
-						...(input.requireBuildRequestedBy !== undefined
-							? { requireBuildRequestedBy: input.requireBuildRequestedBy }
-							: {}),
-					});
-					if (pool) {
-						deps.connector.track(id);
-						let position = await deps.pool?.asked(build, id);
-						return {
-							ok: true as const,
-							build,
-							...(position ? { waiting: { position, machine: POOL_LABEL } } : {}),
-						};
-					}
-					// Watched from its commit, under the document's lock, before it takes a place: a sweep
-					// between them would forget it and leave it in line with nobody to move it.
-					deps.connector.track(id, connection.machineId);
-					// It holds a slot on the machine, or waits in line until a build there finishes.
-					deps.connections.take(connection.id, id, Date.parse(build.createdAt), false, userId);
-					deps.connections.use(id, connection.id);
-					deps.connections.wakeMachine(connection.machineId);
-					let place = await waiting(connection, id);
-					return { ok: true as const, build, ...(place ? { waiting: place } : {}) };
-				} catch (error) {
-					let message = error instanceof Error ? error.message : "build refused";
-					let code: BuildPlanRefusalCode = message === "implementation is already active"
-						? "implementation-active"
-						: message === "plan source has changed"
-						? "plan-source-unavailable"
-						: message === "reviewed graph has changed"
-						? "revision-conflict"
-						: "not-ready";
-					return { ok: false as const, code, message, httpStatus: 409 };
-				}
-			});
 		});
+	}
+
+	/** A build queued in the pool's line is watched from its commit, and its place there. */
+	async function waits(build: BuildRequest, id: string) {
+		deps.connector.track(id);
+		let position = await deps.pool?.asked(build, id);
+		return position ? { waiting: { position, machine: POOL_LABEL } } : {};
 	}
 
 	async function queueExplicitRebuild(
@@ -434,33 +367,11 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let { documentId: id, repositoryId, userId } = input;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
-		// A pressed rebuild runs on the person's own machine, as every rebuild does, waiting for a slot
-		// there; finished builds give theirs.
-		let allowed = deps.connections.candidates(repositoryId, userId, id);
-		for (let connection of allowed) await deps.connector.room(connection);
-		let ids = new Set(allowed.map(connection => connection.id));
-		let result = await deps.withPlan(
-			id,
-			plan =>
-				queueRebuild(plan, {
-					get: connectionId =>
-						ids.has(connectionId) ? deps.connections.get(connectionId) : undefined,
-					list: (repoId, owner) =>
-						deps.connections.list(repoId, owner).filter(item => ids.has(item.id)),
-					// Watched from its commit, as a build is, before it takes a place.
-					take: (connectionId, documentId, at, existed, user) => {
-						deps.connector.track(documentId, deps.connections.get(connectionId)?.machineId);
-						return deps.connections.take(connectionId, documentId, at, existed, user);
-					},
-					room: connectionId => deps.connections.room(connectionId),
-					holding: (connectionId, documentId) => deps.connections.holding(connectionId, documentId),
-					newest: machineId => {
-						let newest = deps.connections.newest(machineId);
-						return newest && ids.has(newest.id) ? newest : undefined;
-					},
-					allows: (connection, person) => deps.connections.allows(connection, person),
-				}, { by: userId }),
-		);
+		// A pressed rebuild waits in the pool's line, as a build does.
+		if (!await line(userId, repositoryId, id)) {
+			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
+		}
+		let result = await deps.withPlan(id, plan => queueRebuild(plan, { by: userId }));
 		if (result.kind === "busy") {
 			return {
 				ok: false,
@@ -489,10 +400,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (result.kind === "unavailable") {
 			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
-		let connection = deps.connections.get(result.build.connectionId);
-		if (connection) deps.connections.wakeMachine(connection.machineId);
-		let place = connection && await waiting(connection, id);
-		return { ok: true, build: result.build, ...(place ? { waiting: place } : {}) };
+		return admitted(id, { ok: true, build: result.build, ...await waits(result.build, id) });
 	}
 
 	/** A one-click Build that won't start is never dropped silently: Chat says why. */
@@ -787,9 +695,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (inspection.kind === "immediate") {
 			let { result } = inspection;
 			if (result.status !== "already-building" || result.build.state !== "queued") return result;
-			let connection = deps.connections.get(result.build.connectionId);
-			let place = connection && await waiting(connection, channel.id);
-			return place ? { ...result, ...place } : result;
+			let position = result.build.connectionId === POOL_CHOICE
+				? deps.pool?.position?.(result.build.id)
+				: undefined;
+			return position ? { ...result, position, machine: POOL_LABEL } : result;
 		}
 
 		if (inspection.kind === "rebuild") {
@@ -880,7 +789,6 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	}
 
 	return {
-		available,
 		unavailable,
 		queueExplicitBuild,
 		queueExplicitRebuild,

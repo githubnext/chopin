@@ -95,7 +95,7 @@ While no client is attached, `@chopin` and `invoke_planner` fail immediately wit
 
 ### Local investigations and builds
 
-A paired machine runs the `chopin` connector, which talks to coding agents via ACP and claims work over a scoped `/connector/mcp` endpoint. Work runs only for an authorized user who started it. Investigations and builds persist their records, results, and evidence in PostgreSQL, displayed in the document via `<Investigation id>` cards, `<Experiment>` views, and the Build view. Completed investigations publish atomically as child documents. See [Local investigations](local-experiments.md) and [Experimental implementation lifecycle](implementation-lifecycle.md#running-builds-on-a-paired-machine).
+A paired machine runs the `chopin` connector, which talks to coding agents via ACP and claims work over a scoped `/connector/mcp` endpoint. Work runs only for an authorized user who started it. Investigations and builds persist their records, results, and evidence in PostgreSQL, displayed in the document via `<Investigation id>` cards, `<Experiment>` views, and the Build view. Completed investigations publish atomically as child documents. See [Local investigations](local-experiments.md) and [Experimental implementation lifecycle](implementation-lifecycle.md#running-builds-on-the-pool).
 
 ### Durable PostgreSQL state
 

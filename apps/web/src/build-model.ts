@@ -41,7 +41,7 @@ export type SyncStatus =
 	| { kind: "building" }
 	| { kind: "in-sync" }
 	| { kind: "needs-attention"; outstanding: number }
-	| { kind: "out-of-sync"; reason: "pending" | "waiting" | "failed"; outstanding: number };
+	| { kind: "out-of-sync"; reason: "pending" | "failed"; outstanding: number };
 
 const RUNNING = new Set(["queued", "starting", "running"]);
 
@@ -65,30 +65,7 @@ export function syncStatus(snapshot: Snapshot | undefined): SyncStatus | undefin
 	if (live.rebuild?.state === "failed") {
 		return { kind: "out-of-sync", reason: "failed", outstanding };
 	}
-	return {
-		kind: "out-of-sync",
-		reason: live.builderConnected ? "pending" : "waiting",
-		outstanding,
-	};
-}
-
-/** Why the pull requests lag the document, naming the builder whose agent must run them. */
-export function syncHint(
-	status: SyncStatus | undefined,
-	snapshot: Snapshot | undefined,
-	userId: string | undefined,
-): string | undefined {
-	if (status?.kind === "needs-attention") return attentionHint(snapshot);
-	if (status?.kind !== "out-of-sync") return;
-	let retry = status.outstanding
-		? `. ${plural(status.outstanding, "blocked task", "blocked tasks")} will retry too`
-		: "";
-	if (status.reason === "pending") return `Changes will build shortly${retry}`;
-	if (status.reason === "failed") return `The last rebuild failed${retry}`;
-	if (snapshot?.live?.user === userId) return `Waiting for your agent${retry}`;
-	return snapshot?.builtBy
-		? `Waiting for @${snapshot.builtBy}’s agent${retry}`
-		: `Waiting for the builder’s agent${retry}`;
+	return { kind: "out-of-sync", reason: "pending", outstanding };
 }
 
 /** The longest blocker a tooltip quotes; the Build view's task row shows all of it. */

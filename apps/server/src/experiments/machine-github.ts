@@ -75,11 +75,6 @@ export type LaunchGitHub = MachineGitHub & {
 	planner?: (machineId: string, documentId: string, repository: string) => Promise<PlannerHolder>;
 	/** Whether Chopin still admits a person a launch is for; without it, everyone it knows. */
 	admitted?: (user: { id: string; login: string }) => Promise<Admitted>;
-	/**
-	 * Hears that GitHub, asked fresh, said a machine's owner can't push to `owner/name`, so no
-	 * one else's launch there may run on it any more (G7).
-	 */
-	ownerCannotPush?: (machineId: string, owner: string, name: string) => void;
 	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
 	machineMay: MachineMay;
 	log?: (line: string) => void;
@@ -289,9 +284,6 @@ export async function launchGitHubToken(
 				throw error;
 			},
 		);
-		if (!found || !found.permissions.push && !found.permissions.admin) {
-			deps.ownerCannotPush?.(machine.id, owner, name);
-		}
 		if (!found) fail("repository-forbidden", `${ownerLogin} can't see ${repository}.`);
 		if (!found.permissions.push && !found.permissions.admin) {
 			fail(

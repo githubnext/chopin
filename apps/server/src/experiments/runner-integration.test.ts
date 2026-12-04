@@ -15,7 +15,6 @@ import {
 	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_SWITCH_SAVE_MS,
 } from "./runner-machine";
-import { runnerKey } from "./runner-key";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 /**
@@ -87,32 +86,6 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			await m1.poll([env.channel.id]);
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
 			expect(await env.runtime.runnerTurnHeld(env.channel.id)).toBe(true);
-		} finally {
-			await env.cleanup();
-		}
-	});
-
-	it("C2. after a restart, a person's machine takes nothing of a document whose pool runner storage still has live (Rule 1 across Restart: Rule3Mirror, OneRunner; Restart_held, Load_wait)", async () => {
-		let env = await poolServer();
-		try {
-			let laptop = await env.connectPersonal("laptop");
-			let poolVm = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
-			expect((await laptop.poll([])).planners).toHaveLength(1);
-			await laptop.credential();
-			expect(
-				await env.storage.machines.lease(env.lease, poolVm.id, {
-					key: runnerKey(env.channel.id, "U_member"),
-					document: env.channel.id,
-					userId: "U_member",
-				}, new Date(env.now())),
-			).toBe(true);
-			env.advance(1_000);
-			await env.restart();
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
-			await laptop.reconnect();
-			let laptopPoll = await laptop.poll([]);
-			expect(laptopPoll.planners?.map((p: { id: string }) => p.id) ?? []).toEqual([]);
 		} finally {
 			await env.cleanup();
 		}

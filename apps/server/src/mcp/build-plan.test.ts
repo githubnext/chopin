@@ -4,7 +4,7 @@ import { chopinWords } from "@chopin/protocol/agent-failure";
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
-import { Connections } from "../experiments/connections";
+import { Connections, POOL_OWNER } from "../experiments/connections";
 import { Experiments } from "../experiments/service";
 import { GitHubError } from "../github/client";
 import { handler } from "../mcp";
@@ -19,8 +19,10 @@ import { implementationGraphs } from "../tasks/plan-graphs";
 import { createBuildStarter } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 
 import type { HostedAuth } from "../auth/routes";
+import type { Connection } from "../experiments/connections";
 import type {
 	GitHub,
 	GitHubTokenGrant,
@@ -163,22 +165,22 @@ async function setupBuildFixture(options: {
 	};
 
 	let connections = new Connections();
-	let laptop = options.connectAgent === false ? undefined : connections.open(
-		{
-			id: "M_alice",
-			owner: "U_alice",
-			login: "alice",
-			autoRun: false,
-			protocol: 8,
-		},
-		"Alice laptop",
-		[{
-			repositoryId: channel.repositoryId,
-			repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
-			branch: "main",
-			commit: HEAD,
-		}],
-	).connection;
+	/**
+	 * The pool's line, as `takers` gives it: builds wait there for a pool machine. `ahead` is how
+	 * many wait in front of the next one asked for.
+	 */
+	let pool: Connection = {
+		id: POOL_CHOICE,
+		owner: POOL_OWNER,
+		login: "Chopin pool",
+		machineId: POOL_CHOICE,
+		label: "Chopin pool",
+		checkouts: [],
+		anyRepository: true,
+		expiresAt: Number.MAX_SAFE_INTEGER,
+		about: { guests: true },
+	};
+	let line = { ahead: 0, places: new Map<string, number>() };
 
 	/** The documents builds reach, by id: this one, and any a test adds. */
 	let plans = new Map([[channel.id, opened.plan]]);
@@ -197,6 +199,22 @@ async function setupBuildFixture(options: {
 		withPlan,
 		connections,
 		connector,
+		takers: async () => options.connectAgent === false ? [] : [pool],
+		// The App reads the repository's head, or the plan's pushed files.
+		sourceFor: async (_connection, _documentId, plan) => ({
+			repositoryId: channel.repositoryId,
+			repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
+			branch: plan?.branch ?? "main",
+			commit: plan?.commit ?? HEAD,
+		}),
+		pool: {
+			asked: async build => {
+				if (!line.ahead) return undefined;
+				line.places.set(build.id, line.ahead + 1);
+				return line.ahead + 1;
+			},
+			position: id => line.places.get(id),
+		},
 		draftBuild: options.draftBuild,
 		refusedNotice: async (_id, text) => {
 			notices.push(text);
@@ -288,7 +306,7 @@ async function setupBuildFixture(options: {
 		storage,
 		github,
 		connections,
-		laptop,
+		line,
 		plans,
 		starter,
 		call,
@@ -491,46 +509,24 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(otherUser.result?.structuredContent).toMatchObject({ code: "implementation-active" });
 	});
 
-	it("queues the build in line on a machine whose every slot is taken, saying where, and starts it when one frees", async () => {
+	it("queues the build in the pool's line, saying where, while others wait ahead of it", async () => {
 		let ctx = await setupBuildFixture();
 		await ctx.draftGraph();
-		// Another document's build runs in the machine's only slot.
-		let other = await openPlan("# Other plan\n");
-		plansToClose.push(other.plan);
-		other.plan.builds = [
-			{
-				...structuredClone(ctx.opened.plan.builds.at(-1)),
-				id: crypto.randomUUID(),
-				state: "running",
-				machineId: "M_alice",
-				connectionId: ctx.laptop!.id,
-			} as Plan.Plan["builds"][number],
-		];
-		ctx.plans.set(other.channel.id, other.plan);
-		ctx.connections.hold(ctx.laptop!.id, other.channel.id);
-
+		ctx.line.ahead = 1;
 		let queued = await ctx.call({ id: ctx.channel.id });
 		expect(queued.result?.isError).toBeUndefined();
 		expect(queued.result?.structuredContent).toMatchObject({
 			status: "queued",
-			position: 1,
-			machine: "Alice laptop",
-			build: { state: "queued", connectionId: ctx.laptop!.id },
+			position: 2,
+			machine: "Chopin pool",
+			build: { state: "queued", connectionId: POOL_CHOICE },
 		});
 		let repeat = await ctx.call({ id: ctx.channel.id });
 		expect(repeat.result?.structuredContent).toMatchObject({
 			status: "already-building",
-			position: 1,
-			machine: "Alice laptop",
+			position: 2,
+			machine: "Chopin pool",
 		});
-
-		// The other build ends: this one holds the slot, so it no longer waits.
-		other.plan.builds = [{ ...other.plan.builds[0]!, state: "failed" }];
-		ctx.connections.release(other.channel.id);
-		expect(ctx.connections.heldBy(ctx.laptop!.id)).toEqual([ctx.channel.id]);
-		let again = await ctx.call({ id: ctx.channel.id });
-		expect(again.result?.structuredContent).toMatchObject({ status: "already-building" });
-		expect(again.result?.structuredContent).not.toHaveProperty("position");
 	});
 
 	it("enforces revision-conflict, optional requireSettledDecisions gate, and readiness blockers", async () => {
@@ -711,7 +707,7 @@ describe("MCP build_plan and shared build starter", () => {
 				.build;
 		await reportBuild(
 			ctx.opened.plan,
-			"U_alice",
+			POOL_OWNER,
 			firstBuild.connectionId,
 			firstBuild.id,
 			{ state: "failed", error: chopinWords("network") },
@@ -737,7 +733,7 @@ describe("MCP build_plan and shared build starter", () => {
 		}).build;
 		await reportBuild(
 			ctx.opened.plan,
-			"U_alice",
+			POOL_OWNER,
 			secondBuild.connectionId,
 			secondBuild.id,
 			{ state: "failed", error: chopinWords("done") },

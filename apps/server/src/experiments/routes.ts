@@ -6,7 +6,7 @@ import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
-import type { GitHubTokenGrant, Repository } from "../github/client";
+import type { GitHubTokenGrant } from "../github/client";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
 import type { AuthenticatedSession } from "../auth/session";
@@ -74,7 +74,6 @@ import {
 import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
-	checkoutOf,
 	connectionOwner,
 	Connections,
 	isPool,
@@ -395,8 +394,7 @@ const connectionSchema = z.union([
 type ReachRepository = { id: string; owner: string; name: string };
 
 /**
- * The key of a held access check: who was asked, a machine, `viewer:` and a person, or the App for
- * a person (`appReader`), and what.
+ * The key of a held access check: who was asked (the App for a person, `appReader`), and what.
  */
 function reachKey(who: string, repositoryId: string) {
 	return `${who}\n${repositoryId}`;
@@ -405,14 +403,6 @@ function reachKey(who: string, repositoryId: string) {
 /** Who a held check of what the App reads for a person was asked as. */
 function appReader(userId: string) {
 	return `app:${userId}`;
-}
-
-/** The repository as GitHub names it when `access` lets its account push to it, else none. */
-function pushing(access: Repository | undefined, repository: ReachRepository) {
-	return access && access.id === repository.id && access.permissions.pull
-			&& (access.permissions.push || access.permissions.admin)
-		? { id: access.id, owner: access.owner, name: access.name }
-		: undefined;
 }
 
 /** Whoever a GitHub repository check runs for: a browser login or a paired machine. */
@@ -1243,32 +1233,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !!state && closingAt(state, auth.clock().getTime(), true);
 	}
 	/**
-	 * Whether a document's Planner lives on a person's own machine: placed, attached or held there.
-	 * Until people's own machines go, such a document takes no runner, so it never runs both on a
-	 * machine of someone's and on the pool.
-	 */
-	function plannerOnPersonal(documentId: string) {
-		let personal = (machineId: string | undefined) => !!machineId && !isPoolMachine(machineId);
-		let id = plannerItem(documentId);
-		return personal(options.attachments?.()?.holding(documentId)?.machineId)
-			|| personal(defaults.get(documentId))
-			|| personal(poolQueue.machineOf(id))
-			// One a person's machine ran before a start, until it keeps it or its copy there ends.
-			|| personal(poolUnclaimed.get(id)?.machineId)
-			|| personal(poolCopies.get(id)?.machineId);
-	}
-	/**
 	 * Whether a pool machine may take `item` as a runner: never once spent; as a document's runner,
 	 * only its own key's items, and nothing new once it closes or is gone; as a spare, not draining,
 	 * an item whose key has no live runner (its last one is spent, every copy taken from it ended),
-	 * whose document's Planner lives on no person's machine, if the spare was made at the pool's
-	 * size for the item's OS.
+	 * if the spare was made at the pool's size for the item's OS.
 	 */
 	function runnerTakes(machineId: string, connection: Connection, item: PoolItem) {
 		let state = runnerOf(machineId);
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
-		return !liveRunner(key) && !plannerOnPersonal(item.documentId)
+		return !liveRunner(key)
 			&& madeAt(connection.about?.capabilities, osOf(item.needs), poolCores[osOf(item.needs)]);
 	}
 	/**
@@ -1300,62 +1274,45 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		takes: (machineId, item) => lineTakes(machineId, item),
 	}, userId => poolCaps.get(userId) ?? connections.caps);
 	/**
-	 * Whether a machine may take an item from the line: its connection serves the repository, has
-	 * every capability the item's document needs (a pool machine adding its default OS), and runs
-	 * Planners where the item is one; and the item is its owner's own, or the machine runs a guest
-	 * launch apart from its owner's (the guests header, P3, which no Windows connector sends, P2)
-	 * and is a pool machine or one whose owner can push to the repository, as GitHub last said (P1,
-	 * asked before admission: `knowReach`). A build or investigation goes to someone else's machine
-	 * only where the App reads the repository for its requester, as it starts from what the App read
-	 * (`sourceFor`, `appReaches`).
+	 * Whether a machine may take an item from the line: it is a pool machine, the item's runner (or
+	 * a spare it may lease), whose connection serves the repository, runs launches apart from one
+	 * another (the guests header), has every capability the item's document needs (with the pool's
+	 * default OS), and runs Planners where the item is one. A build or investigation goes there only
+	 * where the App reads the repository for its requester, as it starts from what the App read
+	 * (`sourceFor`, `appReaches`, asked before admission: `knowReach`).
 	 */
 	function lineTakes(machineId: string, item: PoolItem) {
 		let connection = connections.newest(machineId);
-		if (!connection || connection.about?.draining || !serves(connection, item.repositoryId)) {
-			return false;
-		}
-		// A document with a live runner runs only there (before people's own machines go).
 		if (
-			isPool(connection) ? !runnerTakes(machineId, connection, item) : liveRunner(
-				runnerKey(item.documentId, item.userId),
-			)
+			!connection || !isPool(connection) || !takesGuests(connection)
+			|| !serves(connection, item.repositoryId) || !runnerTakes(machineId, connection, item)
 		) return false;
-		let needs = isPool(connection) ? needsOnPool(item.needs) : item.needs;
-		if (lacking(connection.about?.capabilities, needs).length) return false;
+		if (lacking(connection.about?.capabilities, needsOnPool(item.needs)).length) return false;
 		if (item.kind === "planner" && !runsPlanners(connection)) return false;
-		if (connection.owner === item.userId) return true;
-		if (item.kind === "run" && !reaches(reachKey(appReader(item.userId), item.repositoryId))) {
-			return false;
-		}
-		return takesGuests(connection)
-			&& (isPool(connection) || reaches(reachKey(machineId, item.repositoryId)));
+		return item.kind === "planner"
+			|| reaches(reachKey(appReader(item.userId), item.repositoryId));
 	}
 	/**
-	 * Ask GitHub, with a machine's own token, whether its owner can push to the repositories of the
-	 * items waiting in the line or admitted to it that are someone else's (P1), once each while the
-	 * answer is held, so the line can tell what the machine may take and keep; and with the App,
-	 * whether it reads each repository
-	 * for the person a build or investigation waits for (`appReaches`). A pool machine need not ask
-	 * the first, and one whose connector runs no guest launch neither.
+	 * Ask GitHub, with the App, whether it reads each repository for the person a build or
+	 * investigation waiting in the line or admitted to it waits for (`appReaches`), once each while
+	 * the answer is held, so the line can tell what the machine may take and keep.
 	 */
 	async function knowReach(connection: Connection) {
-		if (!takesGuests(connection)) return;
+		if (!isPool(connection) || !takesGuests(connection)) return;
 		let asked = new Set<string>();
 		// What it runs already too: someone's work stays only while it may still take it.
 		for (let item of [...poolQueue.admittedTo(connection.machineId), ...poolQueue.waiting()]) {
-			if (item.userId === connection.owner) continue;
-			let key = `${item.kind === "run" ? item.userId : ""}\n${item.repositoryId}`;
+			if (item.kind !== "run") continue;
+			let key = `${item.userId}\n${item.repositoryId}`;
 			if (asked.has(key)) continue;
 			asked.add(key);
 			let channel = await auth.storage.channels.get(item.documentId);
 			if (!channel) continue;
-			let repository = {
+			await appReaches(item.userId, {
 				id: channel.repositoryId,
 				owner: channel.repositoryOwner,
 				name: channel.repositoryName,
-			};
-			if (item.kind === "run") await appReaches(item.userId, repository);
-			if (!isPool(connection)) await ownerReaches(connection.machineId, repository);
+			});
 		}
 	}
 	/**
@@ -1390,12 +1347,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				return false;
 			}
 		}
-		// A connector from before resources sizes nothing: on a pool machine, one Planner and its build
-		// slots; on someone's own machine, its build slots and every Planner, as before the line.
-		if (!applied) {
-			return item.kind === "run" || !isPool(connections.newest(machineId) ?? poolPlace)
-				|| !admitted.some(value => value.kind === "planner");
-		}
+		// A connector from before resources sizes nothing: one Planner and its build slots.
+		if (!applied) return item.kind === "run" || !admitted.some(value => value.kind === "planner");
 		let memory = (value: PoolItem) =>
 			(value.kind === "planner" ? applied.sizes?.planner : applied.sizes?.build)?.memoryMib
 				?? applied.agentMemoryMib;
@@ -1524,36 +1477,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return repository;
 	}
 	/**
-	 * Whether a machine's owner can push to a document's repository, as GitHub last said with the
-	 * machine's own token: someone else's launch goes only to such a machine, which keeps a
-	 * repository's code and tokens off the hosts of people who can't already reach it (P1).
+	 * Whether a connection may take work on a document now: a pool machine that takes new work (it
+	 * isn't draining), runs launches apart from one another (the guests header), and has every
+	 * capability the document needs.
 	 */
-	async function sharedReaches(machineId: string, documentId: string) {
-		let channel = await auth.storage.channels.get(documentId);
-		return !!channel && await ownerReaches(machineId, {
-			id: channel.repositoryId,
-			owner: channel.repositoryOwner,
-			name: channel.repositoryName,
-		});
+	async function mayTake(connection: Connection, documentId: string) {
+		return isPool(connection) && takesGuests(connection) && await covers(connection, documentId);
 	}
-	/**
-	 * Whether a connection may take `person`'s work on a document now: it takes new work (it isn't
-	 * draining) and has every capability the document needs; and it is one of their own machines, a
-	 * pool machine, or someone else's whose owner can push to the repository (P1), whose connector
-	 * runs a guest launch apart from its owner's (the guests header, P3, which no Windows connector
-	 * sends, P2).
-	 */
-	async function mayTake(connection: Connection, person: string, documentId: string) {
-		if (connection.about?.draining || !await covers(connection, documentId)) return false;
-		if (connection.owner === person) return true;
-		return takesGuests(connection)
-			&& (isPool(connection) || await sharedReaches(connection.machineId, documentId));
-	}
-	/** Whether a connection's machine has every capability a document needs. */
+	/** Whether a pool connection's machine has every capability a document needs. */
 	async function covers(connection: Connection, documentId: string) {
 		let channel = await auth.storage.channels.get(documentId);
-		let needs = isPool(connection) ? needsOnPool(channel?.needs) : channel?.needs ?? [];
-		return !!channel && !lacking(connection.about?.capabilities, needs).length;
+		return !!channel && !lacking(connection.about?.capabilities, needsOnPool(channel.needs)).length;
 	}
 	/** What a pool launch of a document with `needs` needs: theirs and the pool's default OS. */
 	function needsOnPool(needs: readonly string[] | undefined) {
@@ -1564,48 +1498,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !machine.spentAt && !spentMachine(machine.id);
 	}
 	/**
-	 * Where `owner`'s build or investigation of a document waits: the line every machine takes from
-	 * (`poolPlace`), while some machine could ever take it. That is a machine of theirs, or with the
-	 * App, a paired pool machine or a connected one of someone else's whose owner can push to the
-	 * repository, any of them with every capability the document needs; connected or not, so it
-	 * waits there for one. Refused up front otherwise: `no-capable-machine`, naming what none has,
-	 * when only the document's needs stand in the way, else `no-workspace`.
+	 * Where a build or investigation of a document waits: the line every pool machine takes from
+	 * (`poolPlace`), while some pool machine could ever take it, with the App, which it starts from
+	 * what it read for its requester: a paired one, connected or not, so it waits there for one, with
+	 * every capability the document needs. Refused up front otherwise: `no-capable-machine`, naming
+	 * what none has, when only the document's needs stand in the way, else `no-workspace`.
 	 */
-	async function takers(owner: string, repositoryId: string, documentId: string) {
+	async function takers(_owner: string, _repositoryId: string, documentId: string) {
 		await readPoolRunners();
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel) fail("not-found");
-		// Someone else's machine runs a build or investigation only from what the App read for them.
-		let guests = !!options.app;
 		// A spent pool machine takes nothing ever again.
-		let pool = (guests ? await auth.storage.machines.pool() : []).filter(unspent).map(machine => ({
-			capabilities: machine.capabilities,
-			needs: needsOnPool(channel.needs),
-		}));
-		let own = (await auth.machines.list(owner)).map(machine => ({
-			capabilities: connections.newest(machine.id)?.about?.capabilities ?? machine.capabilities,
-			needs: channel.needs ?? [],
-		}));
-		let others: Array<{ capabilities: string[] | undefined; needs: readonly string[] }> = [];
-		for (let connection of connections.list(repositoryId)) {
-			if (isPool(connection)) continue;
-			// Their own connected machines count whether or not storage keeps machines.
-			if (connection.owner === owner) {
-				own.push({ capabilities: connection.about?.capabilities, needs: channel.needs ?? [] });
-				continue;
-			}
-			if (
-				!guests || !takesGuests(connection)
-				|| !await sharedReaches(connection.machineId, documentId)
-			) continue;
-			others.push({ capabilities: connection.about?.capabilities, needs: channel.needs ?? [] });
-		}
-		let able = [...pool, ...own, ...others];
+		let able = options.app ? (await auth.storage.machines.pool()).filter(unspent) : [];
 		if (!able.length) return [];
-		if (able.some(value => !lacking(value.capabilities, value.needs).length)) return [poolPlace];
-		// The pool's default OS is named only where the pool could take it.
-		let needs = pool.length ? needsOnPool(channel.needs) : channel.needs ?? [];
-		let missing = needs.filter(need => !able.some(value => value.capabilities?.includes(need)));
+		let needs = needsOnPool(channel.needs);
+		if (able.some(machine => !lacking(machine.capabilities, needs).length)) return [poolPlace];
+		let missing = needs.filter(need => !able.some(machine => machine.capabilities?.includes(need)));
 		fail("no-capable-machine", noCapableMessage(needs, missing.length ? missing : needs));
 	}
 	/** Where `owner`'s work on a document waits, or `no-workspace` when nothing could take it. */
@@ -1732,10 +1640,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * Whether someone can push to a repository, by who was asked and the repository id, as GitHub
-	 * last said: each machine's owner, with the machine's own token (someone else's work runs on a
-	 * machine only for a repository its owner could work on themselves, P1); and, as `appReader`,
-	 * whether the App reads a repository for a person.
+	 * Whether the App reads a repository for a person (`appReader`), by the repository id, as GitHub
+	 * last said.
 	 */
 	let reach = new Map<string, { ok: boolean; until: number; repository?: ReachRepository }>();
 	/**
@@ -1748,11 +1654,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	let reaching = new Map<string, Promise<ReachRepository | undefined>>();
 	/**
-	 * Whether a machine can run a document's Planner for `user` now: connected for its repository,
-	 * able to run Planners, with every capability the document needs, and taking new work (or
-	 * draining while it keeps a busy one there). Someone else's machine runs it only as a guest
-	 * launch: a pool machine, or one whose owner can push to the repository as GitHub last said
-	 * (P1), whose connector runs guest launches apart (P2, P3).
+	 * Whether a pool machine can run a document's Planner for `user` now: connected for its
+	 * repository, able to run Planners, running launches apart from one another (the guests header),
+	 * with every capability the document needs, and taking new work (or draining while it keeps a
+	 * busy one there).
 	 */
 	function readyFor(machineId: string, channel: ChannelRecord, user: string) {
 		// A document's runner keeps its Planner, whatever the document needs now: once the runner no
@@ -1761,18 +1666,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (spent(runner)) return false;
 		let ours = runnerOfKey(runner, runnerKey(channel.id, user));
 		return connections.machine(machineId).some(value =>
-			serves(value, channel.repositoryId) && runsPlanners(value)
+			isPool(value) && serves(value, channel.repositoryId) && runsPlanners(value)
 			// A runner's own Planner stays while its runner keeps it: a drain closes the runner, which
 			// stops it once saved or past its save bound (`runner-machine.ts`).
 			&& (ours || !value.about?.draining || drainingKeeps(machineId, channel.id))
-			&& (ours || !lacking(
-				value.about?.capabilities,
-				isPool(value) ? needsOnPool(channel.needs) : channel.needs ?? [],
-			).length)
-			&& (value.owner === user
-				// A draining machine keeps a busy guest Planner, so its draining doesn't count here.
-				|| !!value.about?.guests && !refusesGuests(value)
-					&& (isPool(value) || reaches(reachKey(machineId, channel.repositoryId))))
+			&& (ours || !lacking(value.about?.capabilities, needsOnPool(channel.needs)).length)
+			// A draining machine keeps a busy Planner, so its draining doesn't count here.
+			&& !!value.about?.guests
 		);
 	}
 	/**
@@ -1802,7 +1702,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		}
 		let held = options.attachments?.()?.holding(channel.id);
-		if (held?.disconnected && held.machineId && !forfeited(held.machineId, held.userId, channel)) {
+		if (held?.disconnected && held.machineId) {
 			defaults.set(channel.id, held.machineId);
 			return held.machineId;
 		}
@@ -1814,21 +1714,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Whether a machine's connection dropped with a document's Planner work kept for it there. */
 	function keptOn(machineId: string, channel: ChannelRecord) {
 		let held = options.attachments?.()?.holding(channel.id);
-		return !!held?.disconnected && held.machineId === machineId
-			&& !forfeited(machineId, held.userId, channel);
-	}
-	/**
-	 * Whether someone else's Planner work kept for a machine that went quiet may no longer stay
-	 * there, as the machine said when it connected again: its connector no longer runs guest
-	 * launches apart, or its owner can no longer push to the repository, as GitHub last said (P1).
-	 * Then it moves, its copy there ended first. Unknown while the machine stays away: it is kept.
-	 */
-	function forfeited(machineId: string, userId: string, channel: ChannelRecord) {
-		let connection = connections.newest(machineId);
-		if (!connection || connection.owner === userId || isPool(connection)) return false;
-		if (!connection.about?.guests || refusesGuests(connection)) return true;
-		let known = reach.get(reachKey(machineId, channel.repositoryId));
-		return !!known && !known.ok && known.until > auth.clock().getTime();
+		return !!held?.disconnected && held.machineId === machineId;
 	}
 	/**
 	 * Whether a document's Planner is wanted on some machine: it's a top one, and someone uses it, or
@@ -2006,55 +1892,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 	}
 	/**
-	 * GitHub, asked fresh, just said a machine's owner can't push to a repository: what was held of
-	 * that goes, so the line places no one else's work of it there and a Planner of someone else's
-	 * leaves at the machine's next poll, which is woken (G7).
-	 */
-	function ownerLostPush(machineId: string, repositoryId: string) {
-		reach.set(reachKey(machineId, repositoryId), {
-			ok: false,
-			until: auth.clock().getTime() + SHARED_RETRY_MS,
-		});
-		connections.wakeMachine(machineId);
-	}
-	/** As `ownerLostPush`, for a repository GitHub named by owner and name. */
-	function ownerLostPushTo(machineId: string, owner: string, name: string) {
-		let prefix = `${machineId}\n`;
-		for (let [key, known] of reach) {
-			let repository = known.repository;
-			if (
-				key.startsWith(prefix) && repository
-				&& repository.owner.toLowerCase() === owner.toLowerCase()
-				&& repository.name.toLowerCase() === name.toLowerCase()
-			) ownerLostPush(machineId, repository.id);
-		}
-	}
-	/**
-	 * Whether a machine's owner can push to a repository, as GitHub last said with the machine's own
-	 * token.
-	 */
-	async function ownerReaches(
-		machineId: string,
-		repository: ReachRepository,
-	): Promise<boolean> {
-		return !!await reached(reachKey(machineId, repository.id), async () => {
-			try {
-				let machine = await auth.machines.current(machineId);
-				return pushing(
-					await (await machineCaller(machine)).use(token =>
-						auth.github.repositoryAccess(token, repository.owner, repository.name)
-					),
-					repository,
-				);
-			} catch (error) {
-				if (!(error instanceof ExperimentError || error instanceof MachineError)) {
-					console.error("chopin: could not check a machine owner's repository access -", error);
-				}
-				return undefined;
-			}
-		});
-	}
-	/**
 	 * The person a document's Planner on a machine runs for, its requester: whoever holds it there
 	 * now, else whoever the line admitted it there for. Undefined when the machine isn't asked to
 	 * run it. A requester who isn't the machine's owner makes it a guest launch.
@@ -2066,12 +1903,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			?.userId;
 	}
 	/**
-	 * The documents whose Planner a connection should run, in the repositories it serves: those the
-	 * line placed on its machine, each for whom it was placed, and those held for the machine, each
-	 * for whom it is held. Never one whose Planner another machine holds.
+	 * The documents whose Planner a pool connection should run, in the repositories it serves: those
+	 * the line placed on its machine, each for whom it was placed, and those held for the machine,
+	 * each for whom it is held, while its connector runs launches apart (the guests header). Never
+	 * one whose Planner another machine holds.
 	 */
 	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
-		if (!runsPlanners(connection)) return [];
+		if (!isPool(connection) || !runsPlanners(connection) || !connection.about?.guests) return [];
 		let documents: Array<PlannerAssignment & { repositoryId: string; requester: string }> = [];
 		let seen = new Set<string>();
 		/** Ask for a document's Planner, placed here for `requester`. */
@@ -2097,8 +1935,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			) continue;
 			let requester = plannerRequester(connection.machineId, channel);
 			if (requester === undefined) continue;
-			// Someone else's, only while it may run there, as for one kept for a quiet machine.
-			if (requester !== connection.owner && !await guestMay(connection, channel)) continue;
 			// Never one another account holds, which is never taken over; nor one another machine
 			// holds: its Planner attached, or dropped with its work kept there.
 			let holder = options.attachments?.()?.holding(documentId);
@@ -2114,10 +1950,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
 			let holder = options.attachments?.()?.holding(documentId);
 			if (holder && holder.machineId !== connection.machineId) continue;
-			let requester = holder?.userId ?? channel.createdBy;
-			// Someone else's Planner held for the machine goes back to it only while it may run there.
-			if (requester !== connection.owner && !await guestMay(connection, channel)) continue;
-			await add(channel, requester);
+			await add(channel, holder?.userId ?? channel.createdBy);
 		}
 		// A machine that drains starts no Planner, and keeps one only while it is busy there, or, as a
 		// runner, while the runner keeps its own (`readyFor`).
@@ -2148,20 +1981,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		else dispatched.delete(connection.machineId);
 		return documents.map(({ id, url }) => ({ id, url }));
 	}
-	/**
-	 * Whether someone else's Planner may run on a connection's machine now: its connector runs guest
-	 * launches apart and it isn't a Windows machine (P2, P3; a draining one may still keep a busy
-	 * one), and on someone's machine only while its owner can push to the repository, as GitHub says
-	 * when asked again (P1).
-	 */
-	async function guestMay(connection: Connection, channel: ChannelRecord) {
-		return !!connection.about?.guests && !refusesGuests(connection) && (isPool(connection)
-			|| await ownerReaches(connection.machineId, {
-				id: channel.repositoryId,
-				owner: channel.repositoryOwner,
-				name: channel.repositoryName,
-			}));
-	}
+
 	/**
 	 * Someone uses a document: they opened it, or asked its Planner for something. Its Planner waits
 	 * in the line for a machine, if none runs it yet, placed for whoever asked first while it had no
@@ -3574,19 +3394,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A pool machine reads GitHub as nobody: it reaches only a document the pool placed on it,
 		// whose requester's own access is checked below.
 		let pooled = machineUser(machine) === undefined;
-		let documentId = id;
 		let channel = pooled
 			? await placedDocument(id)
-			: (await documentAccess(await machineCaller(machine), id, true).catch(
-				async (error: unknown) => {
-					// Its owner can no longer push there, so no one else's work of it runs here either (G7).
-					if (error instanceof ExperimentError && error.code === "repository-forbidden") {
-						let gone = await auth.storage.channels.get(documentId);
-						if (gone) ownerLostPush(machine.id, gone.repositoryId);
-					}
-					throw error;
-				},
-			)).channel;
+			: (await documentAccess(await machineCaller(machine), id, true)).channel;
 		// A teammate's Planner here (a guest launch) runs as the person whose request placed it, who
 		// must be able to write the document too, asked with their own live sign-in, never the
 		// owner's; the owner's own access above keeps the machine to repositories they can push to.
@@ -4228,7 +4038,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					...(appTokens ? { issued: appTokens } : {}),
 					planner: plannerHolder,
 					admitted: stillAdmitted,
-					ownerCannotPush: ownerLostPushTo,
 					machineMay,
 				},
 				machine,
@@ -4652,11 +4461,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel) continue;
 			let person = user ? await auth.storage.users.get(user) : undefined;
-			let named = owner !== undefined && (user === owner || await ownerReaches(machineId, {
-				id: channel.repositoryId,
-				owner: channel.repositoryOwner,
-				name: channel.repositoryName,
-			}));
+			let named = owner !== undefined && user === owner;
 			shown.push({
 				...work,
 				login: person?.login ?? null,
@@ -4918,16 +4723,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * The documents whose work waits for a new runner, in the order the line admits them (by their
-	 * item admission takes first, `PoolQueue.admissionOrder`): none open for them (no live runner, or a closing one), and their Planner on
-	 * no person's machine. Each with that item, its OS, and what a spare needs to take it: the
-	 * document's needs, its OS (the pool's default where it names none) and the pool's size for it.
+	 * item admission takes first, `PoolQueue.admissionOrder`): none open for them (no live runner, or
+	 * a closing one). Each with that item, its OS, and what a spare needs to take it: the document's
+	 * needs, its OS (the pool's default where it names none) and the pool's size for it.
 	 */
 	function runnerWaits() {
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
 		for (let item of poolQueue.admissionOrder()) {
 			if (found.has(item.documentId)) continue;
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
-			if (open && !closing(open) || plannerOnPersonal(item.documentId)) continue;
+			if (open && !closing(open)) continue;
 			let os = osOf(item.needs);
 			let needs = [...needsOnPool(item.needs), sizeLabel(poolCores[os])].toSorted();
 			found.set(item.documentId, { item, os, needs });
@@ -5887,25 +5692,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		// It waits in the line until a machine admits it: a new attempt anew, wherever an earlier
 		// attempt of it was admitted.
-		if (connection === poolPlace) {
-			poolQueue.release(result.id);
-			poolQueue.enqueue({
-				id: result.id,
-				kind: "run",
-				userId: session.user.id,
-				documentId: params.id,
-				repositoryId: channel.repositoryId,
-				at: auth.clock().getTime(),
-				needs: channel.needs ?? [],
-				alone: true,
-			});
-			options.runnerChanged?.(params.id);
-			// A machine with room takes it now, as its next poll would.
-			await admitNow();
-			return json(publicInvestigation(await service.store.get(result.id) ?? result));
-		}
-		connections.use(params.id, connection.id);
-		return json(publicInvestigation(result));
+		poolQueue.release(result.id);
+		poolQueue.enqueue({
+			id: result.id,
+			kind: "run",
+			userId: session.user.id,
+			documentId: params.id,
+			repositoryId: channel.repositoryId,
+			at: auth.clock().getTime(),
+			needs: channel.needs ?? [],
+			alone: true,
+		});
+		options.runnerChanged?.(params.id);
+		// A machine with room takes it now, as its next poll would.
+		await admitNow();
+		return json(publicInvestigation(await service.store.get(result.id) ?? result));
 	});
 	route("POST", "/api/documents/:id/experiments/:experiment/retry", async (request, params) => {
 		await access(await auth.sessions.authenticate(request), params.id, true);
@@ -6082,9 +5883,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (error instanceof ExperimentError && error.code.startsWith("machine-")) {
 				await disconnectMachine(machine.id, error.code);
 			}
-			if (
-				repositoryId && error instanceof ExperimentError && error.code === "repository-forbidden"
-			) ownerLostPush(machine.id, repositoryId);
 			// Without push access the machine's owner can no longer run its Planners there.
 			if (
 				repositoryId && error instanceof ExperimentError && error.code === "repository-forbidden"
@@ -6141,18 +5939,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return channel;
 	}
 	/**
-	 * The checkout a connection's work on a document starts from: the plan source's commit when the
-	 * Planner pushed the plan's files (`plan`), else the one the connection said it has of the
-	 * document's repository, else the head of the repository's default branch on GitHub. GitHub is
-	 * read with the machine's own authorization, as its connector clones or fetches; a plan source
-	 * it can't find there refuses the work with `plan-source-unavailable`. A teammate's work there
-	 * (`requester` isn't the machine's owner) never starts from the owner's own checkout, and reads
-	 * GitHub as the requester may, with the App's reader for the repository.
-	 *
-	 * Work asked for in the line (`poolPlace`) may run on any machine that takes it, so it starts
-	 * from GitHub, read as the requester with the App's reader. Without the App, or where it can't
-	 * read the repository, it starts as it would on the requester's own connected machine, and only
-	 * their own machines take it (`appReaches`).
+	 * The checkout work on a document starts from: the plan source's commit when the Planner pushed
+	 * the plan's files (`plan`), else the head of the repository's default branch on GitHub. It waits
+	 * in the line (`poolPlace`) and runs on whichever pool machine takes it, so GitHub is read as its
+	 * requester may, with the App's reader for the repository; a plan source it can't find there
+	 * refuses the work with `plan-source-unavailable`.
 	 */
 	async function sourceFor(
 		connection: Connection,
@@ -6162,60 +5953,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<Source> {
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel) fail("not-found");
-		if (connection === poolPlace) {
-			// Of their own, one with a checkout of the repository first.
-			let mine = connections.list(channel.repositoryId, requester);
-			let own = mine.find(value => !!checkoutOf(value, channel.repositoryId)) ?? mine[0];
-			if (!own) return sourceAs(connection, channel, plan, requester);
-			if (options.app) {
-				try {
-					return await sourceAs(connection, channel, plan, requester);
-				} catch (error) {
-					if (!(error instanceof ExperimentError) || error.code !== "repository-forbidden") {
-						throw error;
-					}
-				}
-			}
-			return sourceAs(own, channel, plan, requester);
-		}
-		return sourceAs(connection, channel, plan, requester);
-	}
-	async function sourceAs(
-		connection: Connection,
-		channel: ChannelRecord,
-		plan: PlanSource | undefined,
-		requester: string,
-	): Promise<Source> {
 		let repository = {
 			id: channel.repositoryId,
 			owner: channel.repositoryOwner,
 			name: channel.repositoryName,
 		};
-		let guest = requester !== connection.owner;
-		let checkout = guest ? undefined : checkoutOf(connection, repository.id);
-		if (checkout && !plan) return checkout;
-		if (!checkout && !connection.anyRepository && !guest) fail("repository-forbidden");
-		let read: <T>(operation: (token: string) => Promise<T>) => Promise<T | undefined>;
-		let found;
-		if (guest) {
-			let app = options.app;
-			let person = await auth.storage.users.get(requester);
-			if (!app || !person) fail("repository-forbidden");
-			read = operation => withRepositoryReader(app, repository.owner, repository.name, operation);
-			found = await launchRepository(app, repository.owner, repository.name, {
-				login: person.login,
-				nodeId: person.id,
-			});
-			if (!found?.permissions.pull) found = undefined;
-		} else {
-			let caller = await machineCaller(
-				await machineRefusal(() => auth.machines.current(connection.machineId)),
-			);
-			read = caller.use;
-			found = await caller.use(token =>
-				auth.github.repositoryAccess(token, repository.owner, repository.name)
-			);
-		}
+		let app = options.app;
+		let person = await auth.storage.users.get(requester);
+		if (!app || !person) fail("repository-forbidden");
+		let read = <T>(operation: (token: string) => Promise<T>) =>
+			withRepositoryReader(app, repository.owner, repository.name, operation);
+		let found = await launchRepository(app, repository.owner, repository.name, {
+			login: person.login,
+			nodeId: person.id,
+		});
+		if (!found?.permissions.pull) found = undefined;
 		if (!found || found.id !== repository.id) fail("repository-forbidden");
 		let github = auth.github;
 		if (plan) {
@@ -6503,7 +6255,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						a.createdAt - b.createdAt
 					);
 					for (let item of waiting) {
-						if (await mayTake(connection, requesterOf(item), item.documentId)) {
+						if (await mayTake(connection, item.documentId)) {
 							return { id: item.id, kind: "experiment" };
 						}
 					}
@@ -6538,7 +6290,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// machine's slot, offered first, forever.
 					if (error.code === "repository-forbidden" && id) {
 						let gone = await auth.storage.channels.get(documentId);
-						if (gone) ownerLostPush(connection.machineId, gone.repositoryId);
 						let why = chopinWords(
 							gone
 								? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`
@@ -6585,7 +6336,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// that drains, nor a teammate's on a machine that no longer takes it.
 					if (offered.state === "queued") {
 						if (connection.about?.draining) fail("workspace-busy");
-						if (!await mayTake(connection, requesterOf(offered), offered.documentId)) {
+						if (!await mayTake(connection, offered.documentId)) {
 							await service.stop(
 								id,
 								"interrupted",

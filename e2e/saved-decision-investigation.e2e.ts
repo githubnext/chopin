@@ -1,69 +1,20 @@
-import { MICROVMS } from "../apps/server/src/testing/microvms";
-import { CONNECTOR_PROTOCOL_HEADER } from "../packages/protocol/connector";
 import { ulid } from "../packages/dialect/src";
-import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
 import { writtenSeed } from "./decision-deck-fixtures";
 import { testChannelPath } from "./database";
-import { expect, test } from "./room";
+import { expect } from "./room";
+import { poolConnection, poolTest as test } from "./pool";
 
-const CONNECTOR = { [CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL), ...MICROVMS };
 const QUESTION = "Where should onboarding progress live?";
 
 test(
 	"saving a decision keeps its running investigation reachable without reopening the answer",
-	async ({ baseURL, join, room, seed }, info) => {
+	async ({ join, pool, room, seed }, info) => {
 		let decision = writtenSeed(QUESTION, undefined, ulid());
 		await seed(decision.source, decision.state);
 		let page = await join(`ana-${crypto.randomUUID().slice(0, 8)}`);
-		let pairing = await (await fetch(`${baseURL}/api/connector/pairings`, {
-			method: "POST",
-			headers: { "content-type": "application/json", ...CONNECTOR },
-			body: JSON.stringify({
-				repository: "octo-org/score",
-				commit: "a".repeat(40),
-				label: "Decision investigation fixture",
-			}),
-		})).json();
-		await page.goto(pairing.url);
-		await page.getByRole("button", { name: "Add machine", exact: true }).click();
-		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
-		let machine = await (await fetch(`${baseURL}/api/connector/pairings/${pairing.id}/claim`, {
-			method: "POST",
-			headers: { "content-type": "application/json", ...CONNECTOR },
-			body: JSON.stringify({ secret: pairing.secret }),
-		})).json();
-		let paired = await (await fetch(`${baseURL}/api/connector/connections`, {
-			method: "POST",
-			headers: {
-				"content-type": "application/json",
-				authorization: `Bearer ${machine.token}`,
-				...CONNECTOR,
-			},
-			body: JSON.stringify({
-				repository: "octo-org/score",
-				commit: "a".repeat(40),
-				label: "Decision investigation fixture",
-			}),
-		})).json();
-		let tool = async (name: string, args: unknown) => {
-			let response = await fetch(`${baseURL}/connector/mcp`, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					authorization: `Bearer ${paired.token}`,
-					...CONNECTOR,
-				},
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 1,
-					method: "tools/call",
-					params: { name, arguments: args },
-				}),
-			});
-			let body = await response.json();
-			expect(body.result?.isError, JSON.stringify(body)).not.toBe(true);
-			return JSON.parse(body.result.content[0].text);
-		};
+		// A pool machine an operator paired, whose connector's part the test plays.
+		let machine = await poolConnection(pool);
+		let { tool } = machine;
 		try {
 			await page.goto(testChannelPath(room));
 			let decisions = () =>
@@ -115,6 +66,7 @@ test(
 			await expect(investigation.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		} finally {
 			await tool("disconnect_workspace", {});
+			await machine.revoke();
 		}
 	},
 );

@@ -388,61 +388,6 @@ export async function poolServer(opts: {
 		return vm;
 	};
 
-	let connectPersonal = async (label: string, caps = "os:linux,arch:x64") => {
-		let accessToken = (await sessions.forUser("U_member"))!.access.token;
-		let { machine, token } = await machines.pair({
-			userId: "U_member",
-			label,
-			repositories: [],
-			autoRun: false,
-			grant: {
-				accessToken,
-				accessExpiresIn: 28_800,
-				refreshToken: `ref-${label}`,
-				refreshExpiresIn: 15_897_600,
-			},
-		});
-		let headers = {
-			[CONNECTOR_GUESTS_HEADER]: "1",
-			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
-			[CONNECTOR_CAPABILITIES_HEADER]: caps,
-		};
-		let open = async () => {
-			let res = await req("POST", "/api/connector/connections", {
-				token,
-				body: { label, checkouts: [] },
-				headers,
-			});
-			expect(res.status).toBe(200);
-			return (await res.json()).token as string;
-		};
-		let conn = await open();
-		return {
-			id: machine.id,
-			token,
-			reconnect: async () => {
-				conn = await open();
-				return conn;
-			},
-			poll: async (plannersList: string[] = [], waitMs = 80) => {
-				let res = await req("POST", "/connector/mcp", {
-					token: conn,
-					headers,
-					body: {
-						jsonrpc: "2.0",
-						id: 1,
-						method: "tools/call",
-						params: { name: "wait_for_work", arguments: { planners: plannersList } },
-					},
-					signal: AbortSignal.timeout(waitMs),
-				});
-				return answered((await res.json()).result.content[0].text);
-			},
-			credential: async (docId = channel.id) =>
-				(await req("POST", "/api/connector/planner", { token, body: { document: docId } })).json(),
-		};
-	};
-
 	return {
 		auth,
 		storage,
@@ -460,7 +405,6 @@ export async function poolServer(opts: {
 		req,
 		pairPool,
 		connectPool,
-		connectPersonal,
 		/**
 		 * The server's process is replaced. A hand-over (the default), as a deploy's: the old process
 		 * freezes and writes its Planner holds, and the new one rebuilds them and asks again for the

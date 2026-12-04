@@ -51,7 +51,6 @@ export const PORTS = {
 	"chat-agent-commands": { port: 8804, files: ["e2e/chat-agent-commands.e2e.ts"] },
 	"chat-attachments-planner": { port: 8805, files: ["e2e/chat-attachments-planner.e2e.ts"] },
 	"chat-thread-replies": { port: 8806, files: ["e2e/chat-thread-replies.e2e.ts"] },
-	"planner-spare": { port: 8807, files: ["e2e/planner-spare.e2e.ts"] },
 	"model-picker": { port: 8808, files: ["e2e/model-picker.e2e.ts"] },
 } as const satisfies Record<string, { port: number; files: readonly string[] }>;
 
