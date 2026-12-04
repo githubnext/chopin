@@ -140,6 +140,35 @@ test("a row's shade and toolbar fade in at the pointer's pace and out quicker; a
 	expect(rolled.every(item => item.duration === pop)).toBe(true);
 });
 
+test("a short history is drawn as it is, on opening and after a reload, and only a message said since enters", async ({ join, seed }) => {
+	await seed("# Motion\nRows that move.\n", { transcript: ROWS });
+	let ana = await join("ana", { viewport: { width: 1600, height: 900 } });
+	// Marks and rows land in one render, so once a row shows, so would its mark.
+	let entering = chatOf(ana).locator("[data-chat-enter]");
+	let second = row(ana, "motion-second");
+	await expect(second).toBeVisible();
+	await expect(entering).toHaveCount(0);
+	await ana.reload();
+	await expect(second).toBeVisible();
+	await expect(entering).toHaveCount(0);
+	// Rows that are not rising in take the pointer where they are drawn.
+	await second.locator("[data-chat-message-text]").hover();
+	await second.getByRole("button", { name: "Reply in thread" }).click();
+	await expect(ana.locator("[data-thread-panel]")).toBeVisible();
+
+	let ben = await join("ben", { viewport: { width: 1600, height: 900 } });
+	let input = chatOf(ben).locator(".chat-split-main").getByRole("combobox", { name: "Message" });
+	await input.click();
+	await ben.keyboard.type("The dashboards are up.");
+	await ben.keyboard.press("Enter");
+	let said = chatOf(ana).locator(".chat-split-main [data-chat-message-id]").filter({
+		hasText: "The dashboards are up.",
+	});
+	await expect(said).toBeVisible();
+	await expect(entering).toHaveCount(1);
+	await expect(entering).toContainText("The dashboards are up.");
+});
+
 test("the picker grows from its button, a thread slides in and the hint fades back after a send", async ({ join, seed }) => {
 	await seed("# Motion\nRows that move.\n", { transcript: ROWS });
 	let ana = await join("ana", { viewport: { width: 1600, height: 900 } });

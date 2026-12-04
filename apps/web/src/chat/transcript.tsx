@@ -910,7 +910,13 @@ export let Transcript = memo(function Transcript(
 	// The animation frame in which the transcript next moves to its newest line.
 	let pin = useRef(0);
 	let previous = useRef<
-		{ groups: Set<string>; atoms: Set<string>; planned: boolean; keys: Map<string, string> }
+		{
+			groups: Set<string>;
+			atoms: Set<string>;
+			planned: boolean;
+			keys: Map<string, string>;
+			live: boolean;
+		}
 	>(undefined);
 	let entered = useRef(new Set<string>());
 	let places = useRef(new Map<string, OfferPlace>());
@@ -1019,8 +1025,10 @@ export let Transcript = memo(function Transcript(
 	// bring both.
 	let heldUntil = before ? lastHeld(flat, before.atoms) : -1;
 	let arrived = before ? arrivals(flat, before.atoms, entering) : { above: 0, after: atoms.size };
-	// History, reconnects and document switches arrive in bulk; only live arrivals move.
-	let animate = !!live && !!before && entering.size <= 3;
+	// History, reconnects and document switches arrive in bulk; only live arrivals move. A history
+	// comes in the very render that makes the transcript live, so only what comes once it already
+	// was is an arrival: a history of a few messages is not news.
+	let animate = !!live && !!before?.live && entering.size <= 3;
 	// Marks stay for the row's lifetime: dropping one on the next render would cut its fade short.
 	if (animate) {
 		for (let { item, key } of keyed) {
@@ -1196,6 +1204,7 @@ export let Transcript = memo(function Transcript(
 			atoms,
 			planned: !!conversationPlan,
 			keys: new Map(keyed.flatMap(({ key }, index) => rowAtoms[index]!.map(atom => [atom, key]))),
+			live: !!live,
 		};
 		for (let mark of entered.current) {
 			if (!atoms.has(mark) && !rows.has(mark.slice(4))) entered.current.delete(mark);
