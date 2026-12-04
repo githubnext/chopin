@@ -165,6 +165,9 @@ test("Copy writes the Markdown of a person's message and of the Planner's reply 
 		let menu = await openMenu(page, message(page, item.id));
 		let copy = menu.getByRole("menuitem", { name: "Copy", exact: true });
 		await expect(menu.getByRole("menuitem")).toHaveText(["Copy", "Copy as plain text"]);
+		// The page's clock stands still from the copy on, so the moment Copied lasts is the time the
+		// test moves it on, not the time a busy runner takes to read the clipboard and the menu.
+		await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1_000);
 		await copy.click();
 
 		await expect.poll(() => clipboard(page)).toBe(item.text);
@@ -176,6 +179,8 @@ test("Copy writes the Markdown of a person's message and of the Planner's reply 
 		await page.clock.fastForward(1_400);
 		await expect(menu.getByRole("menuitem", { name: "Copied", exact: true })).toBeVisible();
 		await page.clock.fastForward(200);
+		// Its time is up; the menu leaves as the clock goes on.
+		await page.clock.resume();
 		await expect(page.getByRole("menu")).toHaveCount(0);
 		await expect(message(page, item.id).getByRole("status")).toHaveText("");
 		await expect(toolbar(message(page, item.id)).getByRole("button", { name: "Message actions" }))
