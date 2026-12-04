@@ -584,10 +584,10 @@ test("status says, on Windows, what chopin windows setup did", async () => {
 	expect(text).toContain("Session helper: running (0.1.0)");
 	expect(text).toContain("Checkout projection: installed");
 	expect(text).toContain(
-		"Projected File System: off, so a Planner can't read your checkout. Run `chopin windows setup`.",
+		"Projected File System: off, so a launch can't read its repository's source. Run `chopin windows setup --for <user>` as an administrator.",
 	);
 	expect(text).toContain(
-		"NTLM sign-ins to file shares: refused, except to nas.example.com; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+		"NTLM sign-ins to file shares: refused, except to nas.example.com; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
 	);
 	expect(text).toContain("Teammates' launches: taken here, each in a Windows session of its own");
 	// Nothing of it anywhere but Windows.
@@ -604,7 +604,7 @@ const NO_AUTO_LOGON = async () => ({
 	signIn: { account: "VM1\\chopin", computer: "VM1", session: 1 },
 });
 
-test("a Windows pool machine's status says when chopin's sign-in isn't Windows' own at boot", async () => {
+test("a Windows machine's status says when chopin's sign-in isn't Windows' own at boot", async () => {
 	let { directory, host } = await machine();
 	let windows = NO_AUTO_LOGON;
 	let text = async () =>

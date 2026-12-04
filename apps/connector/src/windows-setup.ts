@@ -3,12 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
-import {
-	runAsAdministrator,
-	runElevated,
-	systemDirectory,
-	windowsPowerShell,
-} from "./windows-elevate";
+import { runElevated, systemDirectory, windowsPowerShell } from "./windows-elevate";
 import { setExitCode } from "./exit";
 import { sessionHelper } from "./windows-helper";
 import {
@@ -44,7 +39,7 @@ export type WindowsSetupReport = {
 	helper: { running: true; version: string } | { running: false; detail: string };
 	/** Whether the checkout projection is installed beside it. */
 	projection: boolean;
-	/** Whether Windows' Projected File System, which shows a launch the person's checkout, is on. */
+	/** Whether Windows' Projected File System, which shows a launch its repository's source, is on. */
 	projectedFileSystem: boolean;
 	/**
 	 * Whether this Windows refuses NTLM sign-ins to file shares (`Set-SmbClientConfiguration
@@ -177,14 +172,11 @@ export async function windowsSetupReport(): Promise<WindowsSetupReport> {
 	};
 }
 
-/**
- * The lines `chopin status` says of the Windows setup, and on a pool machine of the sign-in its
- * chopin runs in.
- */
-export function windowsSetupWords(
-	report: WindowsSetupReport,
-	machine: { pool?: boolean } = {},
-): string[] {
+/** What an administrator runs where the Windows setup isn't whole. */
+const SETUP_AGAIN = "Run `chopin windows setup --for <user>` as an administrator.";
+
+/** The lines `chopin status` says of the Windows setup, and of the sign-in its chopin runs in. */
+export function windowsSetupWords(report: WindowsSetupReport): string[] {
 	let smb = report.smbNtlm;
 	let ntlm = smb.state === "unsupported"
 		? "this Windows can't refuse NTLM sign-ins to file shares (it needs Windows 11 24H2 or later), so a launch could write files to a share somewhere"
@@ -193,31 +185,31 @@ export function windowsSetupWords(
 		: smb.state === "blocked"
 		? `refused${smb.exceptions.length ? `, except to ${smb.exceptions.join(", ")}` : ""}${
 			smb.changedByChopin
-				? "; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before"
+				? "; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before"
 				: ""
 		}`
-		: `allowed: a launch could write files to a share somewhere. Run \`chopin windows setup --block-ntlm\` to refuse them`;
+		: `allowed: a launch could write files to a share somewhere. Run \`chopin windows setup --for <user> --block-ntlm\` as an administrator to refuse them`;
 	return [
 		`Session helper: ${
 			report.helper.running
 				? `running (${report.helper.version})`
 				: report.helper.detail.includes("chopin windows setup")
 				? report.helper.detail
-				: `${report.helper.detail} Run \`chopin windows setup\`.`
+				: `${report.helper.detail} ${SETUP_AGAIN}`
 		}`,
 		`Checkout projection: ${
 			report.projection
 				? "installed"
-				: "not installed, so a Planner can't read your checkout. Run `chopin windows setup`."
+				: `not installed, so a launch can't read its repository's source. ${SETUP_AGAIN}`
 		}`,
 		`Projected File System: ${
 			report.projectedFileSystem
 				? "on"
-				: "off, so a Planner can't read your checkout. Run `chopin windows setup`."
+				: `off, so a launch can't read its repository's source. ${SETUP_AGAIN}`
 		}`,
 		`NTLM sign-ins to file shares: ${ntlm}`,
-		`Teammates' launches: ${machine.pool ? WINDOWS_POOL_GUESTS : WINDOWS_GUESTS}`,
-		...machine.pool && report.signIn
+		`Teammates' launches: ${WINDOWS_POOL_GUESTS}`,
+		...report.signIn
 			? [
 				`Sign-in: ${
 					poolSignInWords(report.signIn).join(" ")
@@ -227,13 +219,6 @@ export function windowsSetupWords(
 			: [],
 	];
 }
-
-/**
- * Why a Windows machine takes no teammate's launch (`runsGuestLaunches`), as `chopin status` says it:
- * a launch's account reaches what the machine lets every signed-in account reach.
- */
-export const WINDOWS_GUESTS =
-	"not taken here. On Windows, a launch's account can read and write the folders this machine lets every signed-in account reach (C:\\ gives every account Modify on each folder made at its top), so a teammate's launch could reach yours. Teammates' work runs on their own machines, or on a Linux one; your own launches here run as before.";
 
 /**
  * Why a pool machine takes them, as its `chopin status` says it (`runsGuestLaunches`): it holds no
@@ -255,8 +240,8 @@ export type WindowsCommand =
 		action: "setup";
 		blockNtlm: boolean;
 		devPrograms?: string;
-		/** `--for <user>`: an administrator sets it up for that local user, with no prompt. */
-		forUser?: string;
+		/** `--for <user>`: the local user chopin runs as, whom the session helper serves. */
+		forUser: string;
 	}
 	| { action: "allow-ntlm"; force: boolean }
 	| { action: "uninstall"; devPrograms?: string }
@@ -264,7 +249,7 @@ export type WindowsCommand =
 	| { action: "smb-exception-list" };
 
 export const WINDOWS_USAGE =
-	"Usage: chopin windows setup [--block-ntlm] [--for <local user>] | allow-ntlm [--force] | uninstall | smb-exception add <server> | smb-exception remove <server> | smb-exception list";
+	"Usage, as an administrator: chopin windows setup --for <local user> [--block-ntlm] | allow-ntlm [--force] | uninstall | smb-exception add <server> | smb-exception remove <server> | smb-exception list";
 
 /** Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice. */
 export function parseWindowsCommand(args: string[]): WindowsCommand {
@@ -282,27 +267,18 @@ export function parseWindowsCommand(args: string[]): WindowsCommand {
 		rest = rest.filter((_, index) => index !== at && index !== at + 1);
 	}
 	if (action === "setup") {
-		let forUser: string | undefined;
 		let named = rest.indexOf("--for");
-		if (named >= 0) {
-			let user = rest[named + 1];
-			if (user === undefined || rest.lastIndexOf("--for") !== named) throw usage();
-			if (!LOCAL_USER.test(user)) {
-				throw new Error(
-					`${user} isn't a local account's name: give it as <name>, .\\<name> or <computer>\\<name>.`,
-				);
-			}
-			forUser = user;
-			rest = rest.filter((_, index) => index !== named && index !== named + 1);
+		let user = named >= 0 ? rest[named + 1] : undefined;
+		if (user === undefined || rest.lastIndexOf("--for") !== named) throw usage();
+		if (!LOCAL_USER.test(user)) {
+			throw new Error(
+				`${user} isn't a local account's name: give it as <name>, .\\<name> or <computer>\\<name>.`,
+			);
 		}
+		rest = rest.filter((_, index) => index !== named && index !== named + 1);
 		let blockNtlm = rest.length === 1 && rest[0] === "--block-ntlm";
 		if (rest.length && !blockNtlm) throw usage();
-		return {
-			action,
-			blockNtlm,
-			...devPrograms ? { devPrograms } : {},
-			...forUser === undefined ? {} : { forUser },
-		};
+		return { action, blockNtlm, ...devPrograms ? { devPrograms } : {}, forUser: user };
 	}
 	if (action === "allow-ntlm" && (!rest.length || rest.length === 1 && rest[0] === "--force")) {
 		return { action, force: rest.length === 1 };
@@ -481,13 +457,13 @@ export function saidWords(
 			return {
 				line: said.on
 					? `NTLM sign-ins to ${said.server} are allowed again. A launch can reach it too.`
-					: `${said.server} is on the list, which counts once NTLM sign-ins to file shares are refused (\`chopin windows setup --block-ntlm\`).`,
+					: `${said.server} is on the list, which counts once NTLM sign-ins to file shares are refused (\`chopin windows setup --for <user> --block-ntlm\`).`,
 			};
 		case "exception-remove":
 			return {
 				line: said.on
 					? `NTLM sign-ins to ${said.server} are refused again.`
-					: `${said.server} is off the list. NTLM sign-ins to file shares aren't refused on this Windows, though: \`chopin windows setup --block-ntlm\` refuses them.`,
+					: `${said.server} is off the list. NTLM sign-ins to file shares aren't refused on this Windows, though: \`chopin windows setup --for <user> --block-ntlm\` refuses them.`,
 			};
 		case "uninstalled":
 			return {
@@ -549,9 +525,6 @@ async function forAccount(user: string) {
 	return { name: account.name, sid: account.sid };
 }
 
-/** `ERROR_CANCELLED`'s exit, for a person who said no to Windows' prompt. */
-export const DECLINED_EXIT = 2;
-
 /**
  * `ERROR_SUCCESS_REBOOT_REQUIRED`'s exit, as Windows' own installers end: done, and what it turned
  * on works once Windows restarts, which setup never does itself.
@@ -563,7 +536,7 @@ export function setupCommand(command: Extract<WindowsCommand, { action: "setup" 
 	let quoted = (word: string) => /\s/.test(word) ? `"${word}"` : word;
 	return [
 		"chopin windows setup",
-		...command.forUser === undefined ? [] : [`--for ${quoted(command.forUser)}`],
+		`--for ${quoted(command.forUser)}`,
 		...command.blockNtlm ? ["--block-ntlm"] : [],
 		...command.devPrograms === undefined ? [] : [`--dev-programs ${quoted(command.devPrograms)}`],
 	].join(" ");
@@ -579,7 +552,7 @@ export function elevatedOutcome(
 	result: ElevatedResult,
 	action: ElevatedRequest["action"],
 	who?: string,
-	again = "chopin windows setup",
+	again = "chopin windows setup --for <user>",
 ): { lines: Array<{ text: string; error?: true }>; code: number } {
 	let lines: Array<{ text: string; error?: true }> = [];
 	let refused = false;
@@ -615,10 +588,9 @@ export function elevatedOutcome(
 }
 
 /**
- * Asks Windows to run the elevated step for `request` (see `windows-setup-elevated.ts`), which the
- * person allows or not, and says what it did; a chopin elevated already runs it itself, with no
- * prompt. The session helper serves `owner`: the person who asked, unless `--for` named another.
- * Answers the exit code.
+ * Runs the elevated step for `request` (see `windows-setup-elevated.ts`) from this administrator's
+ * chopin, and says what it did. The session helper serves `owner`, the user `--for` named. Answers
+ * the exit code.
  */
 async function elevate(
 	request: Omit<ElevatedRequest, "nonce" | "steps" | "system32" | "owner">,
@@ -635,31 +607,21 @@ async function elevate(
 		system32,
 		owner: owner.sid,
 	};
-	let ran = await (info.elevated ? runElevated : runAsAdministrator)(
-		windowsPowerShell(system32),
-		elevatedParameters(full),
-		system32,
-	);
-	if (ran.declined) {
-		console.error(
-			"Windows setup needs an administrator's approval, which wasn't given, so nothing was changed.",
-		);
-		return DECLINED_EXIT;
-	}
-	if (ran.code === 4) {
+	let ran = await runElevated(windowsPowerShell(system32), elevatedParameters(full), system32);
+	if (ran === 4) {
 		console.error(
 			"The setup script chopin wrote was changed before Windows ran it, so nothing was changed.",
 		);
 		return 1;
 	}
 	// Before C:\Program Files\Chopin is chopin's, the elevated step has nowhere to say why it stopped.
-	if (ran.code === 5) {
+	if (ran === 5) {
 		console.error(
 			"Windows' PowerShell refused what chopin asked of it, so nothing was changed. Install chopin again from its release, then run the same command again.",
 		);
 		return 1;
 	}
-	if (ran.code === 6) {
+	if (ran === 6) {
 		console.error(
 			"chopin couldn't make C:\\Program Files\\Chopin its own: it, or Program Files, is a link, or something there stopped it. Have an administrator look at that folder, then run the same command again.",
 		);
@@ -674,7 +636,7 @@ async function elevate(
 	} catch { /* It ended before it could say. */ }
 	if (!result) {
 		console.error(
-			`Windows' PowerShell ended (exit ${ran.code}) before it could say what it did, so chopin can't tell what changed. Run the same command again.`,
+			`Windows' PowerShell ended (exit ${ran}) before it could say what it did, so chopin can't tell what changed. Run the same command again.`,
 		);
 		return 1;
 	}
@@ -716,19 +678,13 @@ export async function windowsCommand(args: string[]): Promise<void> {
 		setExitCode(1);
 		return;
 	}
-	let forUser = command.action === "setup" ? command.forUser : undefined;
-	if (command.action === "setup" && forUser === undefined && info.elevated) {
+	if (!info.elevated) {
 		throw new Error(
-			"Run chopin windows setup from your own shell, not an elevated one: the session helper serves whoever runs it, and Windows asks an administrator to approve the setup. To set it up for a local user of chopin's own from an administrator's shell, give --for <user>.",
-		);
-	}
-	if (forUser !== undefined && !info.elevated) {
-		throw new Error(
-			"chopin windows setup --for <user> runs in an administrator's elevated shell, or as SYSTEM, where Windows asks nothing. Run it there, or run chopin windows setup from that user's own shell.",
+			`chopin windows ${command.action} runs in an administrator's elevated shell, or as SYSTEM, as a pool machine's provisioning runs it. Run it there.`,
 		);
 	}
 	// Before anything is written or asked of Windows.
-	let owner = forUser === undefined ? undefined : await forAccount(forUser);
+	let owner = command.action === "setup" ? await forAccount(command.forUser) : undefined;
 	let withPrograms = command.action === "setup" || command.action === "uninstall";
 	let files = await given(
 		withPrograms,

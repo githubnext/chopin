@@ -4,7 +4,6 @@ import {
 	parseWindowsCommand,
 	saidWords,
 	setupCommand,
-	WINDOWS_GUESTS,
 	WINDOWS_POOL_GUESTS,
 	WINDOWS_USAGE,
 	windowsCommand,
@@ -25,12 +24,9 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 		"Session helper: running (0.1.0)",
 		"Checkout projection: installed",
 		"Projected File System: on",
-		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
-		`Teammates' launches: ${WINDOWS_GUESTS}`,
+		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5; chopin windows setup --for <user> --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+		`Teammates' launches: ${WINDOWS_POOL_GUESTS}`,
 	]);
-	// Why, plainly: a teammate's launch could reach the owner's folders.
-	expect(WINDOWS_GUESTS).toStartWith("not taken here.");
-	expect(WINDOWS_GUESTS).toContain("a teammate's launch could reach yours");
 	let missing = windowsSetupWords({
 		helper: { running: false, detail: "Chopin's session helper isn't running." },
 		projection: false,
@@ -38,10 +34,10 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 		smbNtlm: { state: "unsupported" },
 	});
 	expect(missing[0]).toBe(
-		"Session helper: Chopin's session helper isn't running. Run `chopin windows setup`.",
+		"Session helper: Chopin's session helper isn't running. Run `chopin windows setup --for <user>` as an administrator.",
 	);
-	expect(missing[1]).toContain("not installed, so a Planner can't read your checkout");
-	expect(missing[2]).toContain("off, so a Planner can't read your checkout");
+	expect(missing[1]).toContain("not installed, so a launch can't read its repository's source");
+	expect(missing[2]).toContain("off, so a launch can't read its repository's source");
 	// Where Windows can't refuse them, status says the gap stays.
 	expect(missing[3]).toContain("needs Windows 11 24H2 or later");
 	expect(missing[3]).toContain("a launch could write files to a share somewhere");
@@ -50,7 +46,7 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 		helper: {
 			running: false,
 			detail:
-				"Chopin's session helper isn't running. Run `chopin windows setup`; Windows asks an administrator to approve it.",
+				"Chopin's session helper isn't running. Run `chopin windows setup --for <the local user chopin runs as>` as an administrator.",
 		},
 		projection: true,
 		projectedFileSystem: true,
@@ -67,10 +63,10 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 			projectedFileSystem: true,
 			smbNtlm: { state: "allowed", exceptions: [], changedByChopin: false },
 		})[3],
-	).toContain("chopin windows setup --block-ntlm");
+	).toContain("chopin windows setup --for <user> --block-ntlm");
 });
 
-test("a pool machine's status says whether chopin's sign-in is an auto-logon one of a local user", () => {
+test("status says whether chopin's sign-in is an auto-logon one of a local user, and that each launch is taken in a session of its own", () => {
 	let report = {
 		helper: { running: true as const, version: "0.1.0" },
 		projection: true,
@@ -78,38 +74,26 @@ test("a pool machine's status says whether chopin's sign-in is an auto-logon one
 		smbNtlm: { state: "blocked" as const, exceptions: [], changedByChopin: false },
 		signIn: { account: "VM1\\pool", computer: "VM1", session: 1, autoLogon: "VM1\\pool" },
 	};
-	expect(windowsSetupWords(report, { pool: true }).at(-1)).toBe(
+	expect(windowsSetupWords(report).at(-1)).toBe(
 		"Sign-in: VM1\\pool, a local account Windows signs in by itself when it starts",
 	);
 	let { autoLogon: _, ...manual } = report.signIn;
-	expect(windowsSetupWords({ ...report, signIn: manual }, { pool: true }).at(-1)).toBe(
+	expect(windowsSetupWords({ ...report, signIn: manual }).at(-1)).toBe(
 		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
 	);
-	// A pool machine takes the launches of the document it runs; a person's own Windows machine none.
-	expect(
-		windowsSetupWords(report, { pool: true }).find(line => line.startsWith("Teammates' launches")),
-	).toBe(`Teammates' launches: ${WINDOWS_POOL_GUESTS}`);
-	expect(WINDOWS_POOL_GUESTS).toStartWith("taken here");
+	// It takes the launches of the document it runs.
 	expect(windowsSetupWords(report).find(line => line.startsWith("Teammates' launches"))).toBe(
-		`Teammates' launches: ${WINDOWS_GUESTS}`,
+		`Teammates' launches: ${WINDOWS_POOL_GUESTS}`,
 	);
-	// A machine of a person's own says nothing of it: they sign in themselves.
-	expect(
-		windowsSetupWords({ ...report, signIn: manual }).filter(line => line.startsWith("Sign-in")),
-	)
-		.toEqual([]);
+	expect(WINDOWS_POOL_GUESTS).toStartWith("taken here");
 });
 
 test("chopin windows takes each command whole, and refuses an argument it doesn't take or one left hanging", () => {
-	expect(parseWindowsCommand(["setup"])).toEqual({ action: "setup", blockNtlm: false });
-	expect(parseWindowsCommand(["setup", "--block-ntlm"])).toEqual({
-		action: "setup",
-		blockNtlm: true,
-	});
-	expect(parseWindowsCommand(["setup", "--dev-programs", "C:\\build"])).toEqual({
+	expect(parseWindowsCommand(["setup", "--for", "chopin", "--dev-programs", "C:\\build"])).toEqual({
 		action: "setup",
 		blockNtlm: false,
 		devPrograms: "C:\\build",
+		forUser: "chopin",
 	});
 	expect(parseWindowsCommand(["allow-ntlm"])).toEqual({ action: "allow-ntlm", force: false });
 	expect(parseWindowsCommand(["allow-ntlm", "--force"])).toEqual({
@@ -117,7 +101,8 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 		force: true,
 	});
 	expect(parseWindowsCommand(["uninstall"])).toEqual({ action: "uninstall" });
-	// An administrator sets it up for a local user of its own, as a pool machine is set up.
+	// An administrator sets it up for a local user of its own, as a pool machine is set up, and for
+	// no one else: there is no setup of the caller's own.
 	expect(parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"])).toEqual({
 		action: "setup",
 		blockNtlm: true,
@@ -139,7 +124,10 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 	for (
 		let args of [
 			[],
-			["setup", "--block-ntlm", "--block-ntlm"],
+			["setup"],
+			["setup", "--block-ntlm"],
+			["setup", "--dev-programs", "C:\\build"],
+			["setup", "--for", "chopin", "--block-ntlm", "--block-ntlm"],
 			["setup", "--owner", "S-1-5-21-1-2-3-4"],
 			["setup", "--said", "C:\\x"],
 			["allow-ntlm", "now"],
@@ -200,7 +188,10 @@ test("setup that turned on Containers-HNS asks for a restart, says to run it aga
 					"Whether Windows makes each launch a network of its own is checked once Windows restarts.",
 			},
 			{ text: "Turned on the Projected File System." },
-			{ text: "Restart Windows to finish setting up, then run `chopin windows setup` again." },
+			{
+				text:
+					"Restart Windows to finish setting up, then run `chopin windows setup --for <user>` again.",
+			},
 		],
 	});
 	// Run again, it is the command as it was given, so it runs where it ran, for whom it ran.

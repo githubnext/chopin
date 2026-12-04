@@ -20,17 +20,13 @@ Agents never edit your host checkout directly through Chopin. Before the agent s
 - **Secured parent folders:** Before creating, listing, or removing anything under `C:\ProgramData\chopin-<id>`, `chopin` takes ownership of that root folder. It restricts `launches` and `planners` inside to your user, `SYSTEM`, and Administrators, refusing symlinks or folders owned by another user.
 - **Sealed launch folder:** Temporary files, seeded tool homes, and run clones live in `C:\ProgramData\chopin-<id>\launches\<session>`. `chopin` creates it granting access only to your user, `SYSTEM`, and Administrators. It then grants the launch account each required subfolder one by one, so the launch cannot swap one for a symlink. Of the launch folder itself, the launch may only read its attributes, which Git needs to start a repository in its work folder and a program needs to find the real path of where it runs. Nothing the launch creates inside can shut `chopin` out.
 - **Persistent Planner folder:** A Planner's repository stays in `C:\ProgramData\chopin-<id>\planners\<id>` across launches, like a Planner disk on Linux. `chopin` grants that folder once to a local Windows group made for that Planner. Each launch joins the group before signing in and leaves at exit. Resetting a Planner empties the folder and deletes the group; forgetting a Planner removes both on the next `chopin` start. A guest Planner's folder and group delete as soon as it leaves the machine (see [Guest launches](#guest-launches)).
-- **Live read-only checkout (owner's Planners):** The owner's own Planner reads the owner's checkout (including uncommitted files). `chopin-checkout-projection` runs as your user (never `SYSTEM`) to expose your checkout inside the launch folder. It uses Windows's **Projected File System** (`Client-ProjFS`), which serves files on demand without copying them:
-  - Edits, new or deleted files, atomic saves, and folder renames appear on the launch's next read.
-  - The launch cannot write to the projected checkout.
-  - Symlinks leading outside the checkout are hidden.
-  - Permissions on your real checkout never change.
+- **Read-only view of its repository's source:** `chopin-checkout-projection` runs as `chopin`'s user (never `SYSTEM`) to show the launch its repository's source (its own clone in `<base>\guests\<launch>`) inside the launch folder, from which the launch's own Git clones. It uses Windows's **Projected File System** (`Client-ProjFS`), which serves files on demand without copying them. The launch cannot write to the view, symlinks leading outside the source are hidden, and the source's own permissions never change.
 - **`chopin`'s own state folder:** It holds this machine's token and its settings. Every command (`connect`, the service's included, `pair`, `unpair`, `status`, `service` and `update`) first makes it reachable by only your user, `SYSTEM` and Administrators, protected from what is around it, before it reads or writes anything there, so no launch can read the token even with `--base-dir` or `CHOPIN_HOME` outside your profile:
   - It takes the folder as given. It refuses one that is a link (a junction or a symbolic link), or is in one, and one in a folder another account could rename, replace or change the access of, up to the drive. A folder made under `C:\`'s top, such as `C:\tools`, lets every account do that: keep the state under your profile, as it is by default, or in its own folder at `C:\`'s top.
   - It removes whatever is directly in the folder that another account owns, and any file there with a second name, and writes the token and its settings to new files it makes, never ones already there.
   - Where others could change the folder (even an empty one, which another account may hold open), `machine.json` or `config.json`, or another account owns one of them, `chopin` trusts nothing in it: a launch could have changed anything it reads or runs from there, the sessions database's adapter (`agent-store`), its cached images and NVX included. It moves the whole folder aside, into a private folder in your profile (`%LOCALAPPDATA%\chopin\state-verdicts`), or beside it under a new name when it is on another drive, where it never reads it and you can look at it. It moves only a folder your user owns, made yours alone first, and checks by its identity that the folder it moved is the one it found. It then makes a new private one in its place, and stops, saying where the old one went and to revoke the machine in Chopin and pair it again. A `chopin` already running, such as the service, stops too, since it no longer trusts what it read there, as it does when it can't check. Everything in it is set up again as it connects: the sessions database with a new password for the new pairing, and NVX and images from downloads checked against the hashes `chopin` pins. What it found is kept in that private folder until it acted on it, so a `chopin` stopped halfway finishes the move at its next start. It is written whole, as `machine.json` and `config.json` are (a new file, flushed to disk, renamed over the old), and one that can't be read is taken to say others could change the folder.
   - Where others could only read the folder or `machine.json`, or `machine.json` had a second name, it replaces the token before it connects (see [Credentials](#credentials)), and Chopin replaces the machine's database password with it.
-- **Other folders on disk:** Keep checkouts under your user profile. See [Known limits](#known-limits) for how standard Windows ACLs affect folders outside `C:\ProgramData\chopin-<id>` and your profile.
+- **Other folders on disk:** See [Known limits](#known-limits) for how standard Windows ACLs affect folders outside `C:\ProgramData\chopin-<id>` and `chopin`'s user profile.
 
 ### Its network
 
@@ -81,13 +77,12 @@ A Windows machine uses the same resource pool as Linux (see [Machine resources](
 
 ## What the machine needs
 
-| Requirement                    | Details                                                                                                        |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| Windows version                | Windows 11 26H2, build 26300.9550 or later, on x64 or Arm64                                                    |
-| Interactive sign-in            | `chopin` running in an interactive sign-in (`chopin service install` starts it at sign-in)                     |
-| Headless machines (auto-logon) | A dedicated non-admin local user signed in automatically at boot (see below)                                   |
-| One-time admin setup           | Session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` installed via `chopin windows setup` |
-| MXC runtime                    | Downloaded automatically on first start (`@microsoft/mxc-sdk`, SHA-256 verified)                               |
+| Requirement          | Details                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Windows version      | Windows 11 26H2, build 26300.9550 or later, on x64 or Arm64                                                                 |
+| Interactive sign-in  | `chopin` running in the auto-logon sign-in of a dedicated non-admin local user (see below)                                  |
+| One-time admin setup | Session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` installed via `chopin windows setup --for <user>` |
+| MXC runtime          | Downloaded automatically on first start (`@microsoft/mxc-sdk`, SHA-256 verified)                                            |
 
 When connecting, `chopin` probes Windows (`wxc-exec --probe`) for isolation-session support. If unavailable, `chopin` runs nothing and prints the reason and fix. Run `chopin status` to check setup status.
 
@@ -97,39 +92,31 @@ Chopin servers enforce connector protocol 8 and accept work only from connectors
 
 ## One-time setup
 
-Run this command once from your normal (non-elevated) shell:
-
-```powershell
-chopin windows setup
-```
-
-Do not start from an elevated shell: the session helper binds to whoever runs it. Windows prompts an administrator to approve elevation; if no one approves, nothing changes. Your `chopin` binary bundles both programs, so setup downloads nothing.
-
-Once approved, setup runs Windows's own PowerShell from `System32`. Before running any command, it stops using your `PATH`, PowerShell modules, and temporary folder so nothing of yours runs as an administrator. It performs these steps in order:
-
-1. **Secures `C:\Program Files\Chopin`:** Sets ownership to Administrators, allows writes only by `SYSTEM` and Administrators, and removes symlinks, foreign-owned entries, and unknown files. Re-running setup repairs a damaged install.
-2. **Copies and verifies both programs:** Copies both programs into a private subfolder there, checks each SHA-256 against `chopin`'s bundled checksum, and moves them into place. Setup never runs files from a folder you can write to.
-3. **Installs and starts the session helper:** Configures the service for your account, or leaves it running if it already serves you with these binaries.
-4. **Turns on the Host Networking Service where Windows has none:** HNS gives each launch its network. Where its service is missing, setup turns on the Windows feature `Containers-HNS`, which works once Windows restarts.
-5. **Checks that Windows makes each launch a network of its own:** The helper makes one and deletes it again. Right after setup turned `Containers-HNS` on, this check waits for the restart.
-6. **Enables the Projected File System (`Client-ProjFS`).**
-
-Setup never restarts Windows itself. When something it turned on works only after a restart, it says "Restart Windows to finish setting up, then run `chopin windows setup` again", repeating the command as it was given (with `--for` and `--block-ntlm`), and exits `3010`, Windows' code for "done, restart required". The run after the restart checks the network. If a step fails, setup reports what finished and what remains; run `chopin windows setup` again to complete it. Only one setup runs at a time. Run `chopin windows uninstall` to remove both programs (this leaves `Client-ProjFS` enabled).
-
-**Unattended machine setup (`--for`):** On a machine no person uses, an administrator runs setup from an elevated shell or as `SYSTEM` with no prompt:
+A Windows machine that runs Chopin's work is a pool machine no person signs in to (see [Pool machines](#pool-machines)). Its provisioning creates a dedicated non-admin local user for `chopin`, then an administrator, from an elevated shell or as `SYSTEM`, runs once:
 
 ```powershell
 chopin windows setup --for <user> [--block-ntlm]
 ```
 
-This runs the same steps so the session helper serves `<user>` instead of the caller. `<user>` must be a local non-admin account on this computer (`<name>`, `.\<name>`, or `<computer>\<name>`). `chopin` refuses domain accounts, Microsoft accounts, unknown accounts, and Administrators members before changing anything. It takes no password; auto-logon setup is handled by machine provisioning. It exits `0` when done, `3010` when Windows must restart to finish (restart, then run it again), or `1` naming the failing step and what remains. Run the same command again to finish.
+Windows asks nothing: setup runs only in an administrator's elevated shell or as `SYSTEM`, and refuses to run anywhere else, as do `chopin windows uninstall`, `allow-ntlm` and `smb-exception add` or `remove`. The session helper serves `<user>`, which must be a local non-admin account on this computer (`<name>`, `.\<name>`, or `<computer>\<name>`). `chopin` refuses domain accounts, Microsoft accounts, unknown accounts, and Administrators members before changing anything. It takes no password; auto-logon setup is handled by machine provisioning. The `chopin` binary bundles both programs, so setup downloads nothing.
 
-**Elevation hardening:** Once Chopin's elevated PowerShell script starts, it sets `PATH` to `System32`, `PATHEXT` to `.EXE`, and `PSModulePath` to `System32`'s modules. It points `TEMP` and `TMP` to a folder readable only by `SYSTEM` and Administrators. It also disables the PowerShell module analysis cache and module autoloading. (See [Known limits](#known-limits) regarding UAC self-elevation.)
+Setup runs Windows's own PowerShell from `System32`. Before running any command, it stops using the caller's `PATH`, PowerShell modules, and temporary folder so nothing of theirs runs as an administrator. It performs these steps in order:
+
+1. **Secures `C:\Program Files\Chopin`:** Sets ownership to Administrators, allows writes only by `SYSTEM` and Administrators, and removes symlinks, foreign-owned entries, and unknown files. Re-running setup repairs a damaged install.
+2. **Copies and verifies both programs:** Copies both programs into a private subfolder there, checks each SHA-256 against `chopin`'s bundled checksum, and moves them into place. Setup never runs files from a folder another account can write to.
+3. **Installs and starts the session helper:** Configures the service for `<user>`, or leaves it running if it already serves that user with these binaries.
+4. **Turns on the Host Networking Service where Windows has none:** HNS gives each launch its network. Where its service is missing, setup turns on the Windows feature `Containers-HNS`, which works once Windows restarts.
+5. **Checks that Windows makes each launch a network of its own:** The helper makes one and deletes it again. Right after setup turned `Containers-HNS` on, this check waits for the restart.
+6. **Enables the Projected File System (`Client-ProjFS`).**
+
+Setup never restarts Windows itself. When something it turned on works only after a restart, it says "Restart Windows to finish setting up, then run `chopin windows setup --for <user>` again", repeating the command as it was given, and exits `3010`, Windows' code for "done, restart required". The run after the restart checks the network. It exits `0` when done, or `1` naming the failing step and what remains; run the same command again to finish. Only one setup runs at a time. Run `chopin windows uninstall` to remove both programs (this leaves `Client-ProjFS` enabled).
+
+**Elevation hardening:** Once Chopin's elevated PowerShell script starts, it sets `PATH` to `System32`, `PATHEXT` to `.EXE`, and `PSModulePath` to `System32`'s modules. It points `TEMP` and `TMP` to a folder readable only by `SYSTEM` and Administrators. It also disables the PowerShell module analysis cache and module autoloading.
 
 **Optional: block NTLM file shares:** By default, a launch could write to an SMB file share accepting **NTLM** sign-ins (an older auth protocol used by IP shares and local-account shares). To block NTLM machine-wide (`Set-SmbClientConfiguration -BlockNTLM`), add `--block-ntlm`:
 
 ```powershell
-chopin windows setup --block-ntlm
+chopin windows setup --for <user> --block-ntlm
 ```
 
 - **Domain shares by hostname keep working** (they use Kerberos).
@@ -178,11 +165,10 @@ A checkout projection never outlives `chopin`: `chopin-checkout-projection` exit
 
 ## Known limits
 
-- **Host file access follows standard Windows ACLs:** `chopin` seals only its own folders under `C:\ProgramData\chopin-<id>` (launches, Planners, and tools). Windows' default profile ACL protects your user profile (`%USERPROFILE%`). That same profile ACL protects `chopin`'s state folder only while it stays inside `%USERPROFILE%`. `chopin` adds no deny ACLs elsewhere on disk. A launch account can read and write any folder Windows grants to all signed-in users (`Users` or `Authenticated Users`). For example, folders at `C:\` root inherit `Authenticated Users: Modify`. That makes `C:\src\repo` writable, and exposes your machine token if `--base-dir` or `CHOPIN_HOME` points outside your profile (such as `C:\chopin`). Keep checkouts and any custom `--base-dir` or `CHOPIN_HOME` inside `%USERPROFILE%`.
+- **Host file access follows standard Windows ACLs:** `chopin` seals only its own folders under `C:\ProgramData\chopin-<id>` (launches, Planners, and tools). Windows' default profile ACL protects your user profile (`%USERPROFILE%`). That same profile ACL protects `chopin`'s state folder only while it stays inside `%USERPROFILE%`. `chopin` adds no deny ACLs elsewhere on disk. A launch account can read and write any folder Windows grants to all signed-in users (`Users` or `Authenticated Users`). For example, folders at `C:\` root inherit `Authenticated Users: Modify`. That would expose the machine token if `--base-dir` or `CHOPIN_HOME` pointed outside `chopin`'s user profile (such as `C:\chopin`). Keep any custom `--base-dir` or `CHOPIN_HOME` inside `%USERPROFILE%`, and see [Guest launches](#guest-launches) for what one launch can leave another there.
 - **Windows 11 26H2+ and interactive sign-in:** Older Windows builds cannot make isolation sessions. The Task Scheduler task runs only while signed in; running at boot without auto-logon starts no agents.
 - **Processes outside the job object:** Programs started outside `chopin-session-helper launch` (such as via COM or WMI) run outside the job for up to 250 ms until the next sweep. Windows-protected processes for that account (such as Defender's session helper) cannot be opened and stay outside. Nothing sweeps while the session helper is stopped.
 - **SMB file shares below the network compartment:** Without `--block-ntlm` (requires Windows 11 24H2+), a launch can reach NTLM file shares that accept its sign-in. See [One-time setup](#one-time-setup).
-- **UAC self-elevation is not a security boundary:** When you approve your own elevation (default UAC), Windows starts PowerShell with your environment and registry settings before Chopin's hardening script runs. `.NET` reads `COR_*` and `COMPLUS_*` variables and PowerShell reads your execution policy then. Microsoft does not treat self-elevation as a security boundary because a program already running as you could act through it. Approving with a separate administrator account avoids inheriting your user environment.
 - **First-time Defender scanning:** Large tools directories take several minutes on first publish under real-time scanning; see [Its tools](#its-tools).
 
 ## Where the code is
@@ -210,11 +196,9 @@ A machine token that may have been read is replaced before `chopin` connects (se
 
 ### Guest launches
 
-A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)).
+A **guest launch** is work for someone other than the machine's owner (see [Guest launches on Linux](linux.md#guest-launches)). Every launch on a Windows machine is one: a Windows machine is a pool machine (`chopin connect --pool`), which has no owner and holds no one's folders. It runs one document's launches, each in an isolation session of its own, whose account is lent that launch's folders alone. Another launch's folders and tokens, and `chopin`'s state folder with the machine token, are closed to it. `chopin status` says so under "Teammates' launches".
 
-- **A person's own Windows machine takes none.** It doesn't send `chopin-connector-guests: 1`, and Chopin's server places no guest launch on it whatever its connector sends, because a launch account can still reach folders Windows opens to every account, the owner's among them. `chopin status` says why under "Teammates' launches".
-- **A Windows pool machine takes them** (`chopin connect --pool`). It has no owner and holds no one's folders: it runs one document's launches, each in an isolation session of its own, whose account is lent that launch's folders alone. Another launch's folders and tokens, and `chopin`'s state folder with the machine token, are closed to it.
-- **What remains on a pool machine:** a launch account still reaches what Windows opens to every signed-in account, such as a folder made at the top of `C:\` (where every account gets Modify). Something one launch leaves there, another launch of the same document on that machine can read. Nothing of `chopin`'s or of another launch's own folders is reachable that way, and the machine is replaced once the document's runner is spent.
+- **What remains:** a launch account still reaches what Windows opens to every signed-in account, such as a folder made at the top of `C:\` (where every account gets Modify). Something one launch leaves there, another launch of the same document on that machine can read. Nothing of `chopin`'s or of another launch's own folders is reachable that way, and the machine is replaced once the document's runner is spent.
 
 How Windows prepares and cleans up a guest launch:
 

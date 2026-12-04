@@ -11,7 +11,7 @@ import { later } from "./background";
 export const HELPER_PIPE = "\\\\.\\pipe\\chopin-session-helper";
 
 /**
- * The program that shows a launch a folder of the person's, read-only and live, installed beside the
+ * The program that shows a launch its repository's source, read-only and live, installed beside the
  * helper: `chopin-checkout-projection <folder> <where>`, run as the person, until its stdin closes.
  */
 export const PROJECTION_PROGRAM = join(
@@ -24,9 +24,9 @@ export const PROJECTION_PROGRAM = join(
 export const HELPER_SERVICE = "ChopinSessionHelper";
 export const HELPER_PROGRAM = join(dirname(PROJECTION_PROGRAM), "chopin-session-helper.exe");
 
-/** What the person does about a session helper that isn't there, or isn't Chopin's. */
+/** What an administrator does about a session helper that isn't there, or isn't Chopin's. */
 const HELPER_FIX =
-	"Run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.";
+	"Run `chopin windows setup --for <the local user chopin runs as>` as an administrator.";
 
 /**
  * The least version of the helper this chopin works with: the first that says whether Windows gives
