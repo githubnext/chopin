@@ -66,8 +66,9 @@ export function plannerHost(state: MachinePlacement | undefined): OwnMachine | u
 	return id ? state?.machines.find(machine => machine.id === id) : undefined;
 }
 
-/** The name of the machine the document's Planner runs on: the person's own, someone else's, or the pool's. */
+/** The name of the machine the document's Planner runs on: the person's own, someone else's, or the pool. */
 function hostName(state: MachinePlacement | undefined) {
+	if (state?.planner?.pool) return "the pool";
 	return plannerHost(state)?.label ?? state?.planner?.label;
 }
 

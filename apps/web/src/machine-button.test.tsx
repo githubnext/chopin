@@ -76,7 +76,7 @@ test("a Planner on someone else's machine or the pool names it; waiting or none 
 			pool: true,
 		}),
 	}));
-	expect(pool).toContain('aria-label="Runs on Chopin pool"');
+	expect(pool).toContain('aria-label="Runs on the pool"');
 	let waiting = renderToStaticMarkup(createElement(MachineButton, {
 		placement: elsewhere({ state: "waiting", login: null, machine: null, place: 2 }),
 	}));
@@ -101,7 +101,7 @@ test("the menu says where the line placed the Planner, read-only, and offers no 
 				state: "starting",
 				login: null,
 				machine: null,
-				label: "pool-3",
+				label: "Chopin pool",
 				pool: true,
 			}).state,
 		),
@@ -111,7 +111,7 @@ test("the menu says where the line placed the Planner, read-only, and offers no 
 	expect(sentences).toEqual([
 		"Replies come from your build-box.",
 		"Replies come from @rival's rack.",
-		"Replies come from the pool's pool-3.",
+		"Replies come from the pool.",
 		"Replies wait for a machine, 2 ahead.",
 		"Chopin runs replies, builds and runs on any machine that can take them.",
 	]);
