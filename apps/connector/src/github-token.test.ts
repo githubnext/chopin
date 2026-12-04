@@ -292,18 +292,22 @@ test("a build's token Chopin refuses to renew for good stops the build, saying w
 
 test("a build's token that can't be removed as it expires, or as Chopin refuses it for good, is said and left, and the build goes on", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-github-busy-"));
-	// Each token's life starts as Chopin hands it out.
+	// Nothing either launch's files are in can be removed, from before its first token is written.
+	let busy = busyRemoving(join(folder, "expiring"), join(folder, "refused"));
+	// Each token's life starts as Chopin hands it out. Chopin is out of reach until the first has
+	// expired and its removal was refused, then renews it: the expiry is never raced by the renewal.
+	let expired = () => busy.said.some(line => line.includes(join(folder, "expiring", "github")));
 	let expiring = chopin([
 		() => issued(`ghs_${"B".repeat(36)}`, Date.now() + 200)(),
-		() => new Response("unavailable", { status: 503 }),
-		issued(`ghs_${"N".repeat(36)}`),
+		() =>
+			expired()
+				? issued(`ghs_${"N".repeat(36)}`)()
+				: new Response("unavailable", { status: 503 }),
 	]);
 	let refused = chopin([
 		() => issued(`ghs_${"R".repeat(36)}`, Date.now() + 150)(),
 		() => Response.json({ error: "repository-forbidden", message: "refused" }, { status: 403 }),
 	]);
-	// Nothing either launch's files are in can be removed, from before its first token is written.
-	let busy = busyRemoving(join(folder, "expiring"), join(folder, "refused"));
 	let within = async (check: () => boolean | Promise<boolean>) => {
 		for (let i = 0; i < 500 && !await check(); i++) await Bun.sleep(10);
 	};
