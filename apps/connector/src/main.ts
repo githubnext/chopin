@@ -162,6 +162,8 @@ export type Injected = {
 	state?: StateAccess;
 	/** Whether a Linux pool machine's MXC runs launches apart, before `pair --pool` pairs it. */
 	checkPool?: (directory: string, output: Output) => Promise<void>;
+	/** Where its work's repositories come from, which a stand-in clones from no GitHub. */
+	checkouts?: typeof machineCheckouts;
 };
 
 /**
@@ -1086,7 +1088,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	await prune();
 	let chosen = chosenPlanners(directory, directory);
 	let spareStatus = spareStates(directory, directory);
-	let checkouts = machineCheckouts({ directory, registered });
+	let checkouts = (injected.checkouts ?? machineCheckouts)({ directory, registered });
 	let abort = new AbortController();
 	/**
 	 * What failed that nothing caught, as in a timer's callback: chopin stops as when asked to, letting

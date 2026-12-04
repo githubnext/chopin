@@ -1,8 +1,10 @@
 import { CONNECTOR_GUESTS_HEADER, CONNECTOR_POOL_HEADER } from "@chopin/protocol/connector";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { mkdir, realpath, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { runCli } from "../main";
+import { type Checkouts, checkouts as machineCheckouts } from "../checkouts";
 import { deviceDenied, unsupportedWords } from "../nvx";
 import type { Spawned } from "../sandbox";
 import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
@@ -19,7 +21,9 @@ import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
  * say so, as its NVX stand-in would, for tests of someone else's work on it. A pool machine
  * (`connect --pool --capability size:<cores>` with CHOPIN_POOL_KEY, or one paired as `pair --pool`)
  * says so always, as a Linux pool machine does, its launches in MXC sandboxes, which its stand-in
- * reports. `CHOPIN_TEST_TIMER_FAILS=<file>`
+ * reports. `CHOPIN_TEST_REPOSITORIES=<folder>` has each guest launch clone `owner/name` from the
+ * repository at `<folder>/owner/name` rather than GitHub, which tests don't reach, with its own
+ * token asked for as it would be. `CHOPIN_TEST_TIMER_FAILS=<file>`
  * makes a timer of its own throw, uncaught, once the file is there, as any of chopin's could. Never
  * built into a `chopin`, which reads the machine itself and starts agents only in NVX.
  */
@@ -46,6 +50,7 @@ if (failsFile) {
 	}, 20);
 	failing.unref();
 }
+let repositories = process.env.CHOPIN_TEST_REPOSITORIES;
 let denied = process.env.CHOPIN_TEST_KVM === "denied";
 let lostFile = process.env.CHOPIN_TEST_KVM_LOST;
 let lost = () => !!lostFile && existsSync(lostFile);
@@ -56,6 +61,9 @@ await runCli(process.argv.slice(2), {
 	recipes: hostRecipes,
 	// Its agents start on the host, so there is no MXC to ask.
 	checkPool: async () => {},
+	...repositories
+		? { checkouts: options => fromFolder(machineCheckouts(options), repositories) }
+		: {},
 	// Its guests' repositories are in `work` in the state directory, where tests find them.
 	openSandbox: async options => {
 		let sandbox = hostSandbox({
@@ -81,3 +89,39 @@ await runCli(process.argv.slice(2), {
 	},
 	...lostFile ? { runsAgainMs: 100 } : {},
 });
+
+/**
+ * `made`, with each guest launch's clone of `owner/name` made from the repository at
+ * `<folder>/owner/name`, its origin GitHub's as a real clone's is, after its token is asked for.
+ */
+function fromFolder(made: Checkouts, folder: string): Checkouts {
+	return {
+		...made,
+		async guest(repository, token, path, files = false) {
+			await token();
+			await rm(path, { recursive: true, force: true });
+			await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+			let source = join(folder, ...repository.split("/"));
+			let cloned = Bun.spawnSync([
+				"git",
+				"clone",
+				"--quiet",
+				...files ? [] : ["--no-checkout"],
+				"--",
+				source,
+				path,
+			]);
+			if (cloned.exitCode !== 0) throw new Error(`Couldn't clone ${source}: ${cloned.stderr}`);
+			Bun.spawnSync([
+				"git",
+				"-C",
+				path,
+				"remote",
+				"set-url",
+				"origin",
+				`https://github.com/${repository}.git`,
+			]);
+			return { root: await realpath(path), env: {} };
+		},
+	};
+}
