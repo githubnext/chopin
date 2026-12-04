@@ -2133,6 +2133,30 @@ test("a machine checks with its own token that Chopin still accepts it", async (
 	expect((await revoked.json()).error).toBe("machine-revoked");
 });
 
+test("a machine asks with its own token for a new one, which alone works from its first use", async () => {
+	let { alice, request, pair, clock } = await setup();
+	let paired = await pair(alice.cookie);
+	let check = async (token: string) =>
+		(await request("/api/connector/machine", undefined, undefined, token)).status;
+	let ask = (token: string) => request("/api/connector/machine/token", {}, undefined, token);
+	let early = await ask(paired.machineToken);
+	expect(early.status).toBe(429);
+	expect(early.headers.get("retry-after")).toBe("30");
+	expect(await early.json()).toEqual({ error: "token-rate-limited" });
+	clock.offset = 30_000;
+	let issued = await ask(paired.machineToken);
+	expect(issued.status).toBe(200);
+	let { token } = await issued.json();
+	expect(token).toMatch(/^chopin_m_[A-Za-z0-9_-]{43}$/);
+	expect(await check(paired.machineToken)).toBe(200);
+	expect(await check(token)).toBe(200);
+	expect(await check(paired.machineToken)).toBe(401);
+	expect((await ask(paired.machineToken)).status).toBe(401);
+	expect((await ask("chopin_m_" + "A".repeat(43))).status).toBe(401);
+	clock.offset = 60_000;
+	expect((await ask(token)).status).toBe(200);
+});
+
 test("GitHub refusing a machine's authorization asks for pairing again", async () => {
 	let { alice, request, pair, open, refresh, clock } = await setup();
 	let paired = await pair(alice.cookie);

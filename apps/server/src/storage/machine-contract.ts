@@ -282,6 +282,179 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("issues a token to replace a live machine's, found by either, in place of any issued before", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				let first = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
+				let second = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:05:05.000Z") };
+				let tokens = { tokenHash: input.tokenHash };
+				expect(await storage.machines.issueToken(input.id, tokens, first)).toBe(true);
+				// Of two issues that read the same tokens, only the first is written.
+				expect(await storage.machines.issueToken(input.id, tokens, second)).toBe(false);
+				let issued = { ...structuredClone(input), pendingToken: first };
+				expect(await storage.machines.get(input.id)).toEqual(issued);
+				expect(await storage.machines.byToken(input.tokenHash)).toEqual(issued);
+				expect(await storage.machines.byToken(first.hash)).toEqual(issued);
+				// A machine that never stored the first asks again with its token, which still works.
+				expect(
+					await storage.machines.issueToken(
+						input.id,
+						{ ...tokens, pendingHash: first.hash },
+						second,
+					),
+				).toBe(true);
+				expect(await storage.machines.byToken(first.hash)).toBeUndefined();
+				expect((await storage.machines.byToken(second.hash))?.id).toBe(input.id);
+				expect((await storage.machines.byToken(input.tokenHash))?.pendingToken).toEqual(second);
+				await storage.machines.revoke(await testLease(storage), input.id, userId, new Date());
+				expect(
+					await storage.machines.issueToken(
+						input.id,
+						{ ...tokens, pendingHash: second.hash },
+						{ hash: bytes(32), issuedAt: new Date() },
+					),
+				).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("replaces a machine's token with its pending one and its credentials in one write, once", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				let pending = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
+				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, pending);
+				let expected = { tokenHash: input.tokenHash, pendingHash: pending.hash, revision: 1 };
+				let credentials = { ciphertext: bytes(48, 2), revision: 2 };
+				let refused = await storage.machines.replaceToken(input.id, expected, {
+					...credentials,
+					revision: 3,
+				})
+					.catch(err => err);
+				expect((refused as StorageError).failure).toBe("conflict");
+				expect(
+					await storage.machines.replaceToken(
+						input.id,
+						{ ...expected, pendingHash: bytes(32) },
+						credentials,
+					),
+				).toBe(false);
+				expect(
+					await storage.machines.replaceToken(input.id, { ...expected, revision: 2 }, {
+						...credentials,
+						revision: 3,
+					}),
+				).toBe(false);
+				expect(await storage.machines.replaceToken(input.id, expected, credentials)).toBe(true);
+				// Of two that read the same tokens, only the first replaces them.
+				expect(await storage.machines.replaceToken(input.id, expected, credentials)).toBe(false);
+				let replaced = {
+					...structuredClone(input),
+					tokenHash: pending.hash,
+					tokenIssuedAt: pending.issuedAt,
+					credentials,
+				};
+				expect(await storage.machines.get(input.id)).toEqual(replaced);
+				expect(await storage.machines.byToken(pending.hash)).toEqual(replaced);
+				expect(await storage.machines.byToken(input.tokenHash)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps a machine's token while the one issued to replace it goes unused, a refresh meanwhile included", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				let lost = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
+				let stored = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:20:05.000Z") };
+				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, lost);
+				// The machine stopped before it stored `lost`: its token still names it, and asks again.
+				expect((await storage.machines.byToken(input.tokenHash))?.tokenHash).toEqual(
+					input.tokenHash,
+				);
+				await storage.machines.issueToken(
+					input.id,
+					{ tokenHash: input.tokenHash, pendingHash: lost.hash },
+					stored,
+				);
+				expect(
+					await storage.machines.replaceToken(
+						input.id,
+						{ tokenHash: input.tokenHash, pendingHash: lost.hash, revision: 1 },
+						{ ciphertext: bytes(48, 2), revision: 2 },
+					),
+				).toBe(false);
+				// GitHub's refresh stored revision 2 first, so a replacement that read revision 1 waits for it.
+				let refreshed = { ciphertext: bytes(48, 3), revision: 2 };
+				expect(await storage.machines.rotate(input.id, 1, refreshed)).toBe(true);
+				let tokens = { tokenHash: input.tokenHash, pendingHash: stored.hash };
+				let credentials = { ciphertext: bytes(48, 4), revision: 3 };
+				expect(
+					await storage.machines.replaceToken(input.id, { ...tokens, revision: 1 }, {
+						...credentials,
+						revision: 2,
+					}),
+				).toBe(false);
+				expect((await storage.machines.get(input.id))?.credentials).toEqual(refreshed);
+				expect(
+					await storage.machines.replaceToken(input.id, { ...tokens, revision: 2 }, credentials),
+				)
+					.toBe(true);
+				expect(await storage.machines.get(input.id)).toMatchObject({
+					tokenHash: stored.hash,
+					tokenIssuedAt: stored.issuedAt,
+					credentials,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("replaces the token of a machine without credentials, giving it none", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId, { credentials: undefined });
+				await storage.machines.create(input);
+				let pending = { hash: bytes(32), issuedAt: new Date("2026-01-05T03:04:05.000Z") };
+				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, pending);
+				let expected = { tokenHash: input.tokenHash, pendingHash: pending.hash };
+				let given = await storage.machines.replaceToken(input.id, expected, {
+					ciphertext: bytes(48, 2),
+					revision: 2,
+				})
+					.catch(err => err);
+				expect((given as StorageError).failure).toBe("conflict");
+				expect(await storage.machines.replaceToken(input.id, expected)).toBe(true);
+				let found = await storage.machines.get(input.id);
+				expect(found?.tokenHash).toEqual(pending.hash);
+				expect(found?.credentials).toBeUndefined();
+				await storage.machines.issueToken(input.id, { tokenHash: pending.hash }, {
+					hash: bytes(32),
+					issuedAt: new Date("2026-01-05T03:05:05.000Z"),
+				});
+				let next = (await storage.machines.get(input.id))!.pendingToken!;
+				await storage.machines.revoke(await testLease(storage), input.id, userId, new Date());
+				expect(
+					await storage.machines.replaceToken(input.id, {
+						tokenHash: pending.hash,
+						pendingHash: next.hash,
+					}),
+				).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("marks a machine for re-authorization and drops its dead credentials", async () => {
 			let storage = await openedStorage(factory);
 			try {

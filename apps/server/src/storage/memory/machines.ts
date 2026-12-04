@@ -5,8 +5,11 @@ import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
+	MachineCredentials,
 	MachineRepository,
+	MachineTokens,
 	MachineVmProblem,
+	PendingMachineToken,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -17,6 +20,13 @@ function copy(value: StoredMachine): StoredMachine {
 
 function hex(value: Uint8Array): string {
 	return Buffer.from(value).toString("hex");
+}
+
+/** Whether a machine's token and pending token are `expected`'s. */
+function holds(found: StoredMachine, expected: MachineTokens) {
+	return hex(found.tokenHash) === hex(expected.tokenHash)
+		&& (found.pendingToken && hex(found.pendingToken.hash))
+			=== (expected.pendingHash && hex(expected.pendingHash));
 }
 
 export class MemoryMachineStore implements MachineStore {
@@ -96,6 +106,36 @@ export class MemoryMachineStore implements MachineStore {
 		if (!found || found.revokedAt || found.credentials?.revision !== expectedRevision) return false;
 		delete found.credentials;
 		found.reauthorizeAt = new Date(now);
+		return true;
+	}
+	async issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken) {
+		let found = this.#machines.get(id);
+		if (!found || found.revokedAt || !holds(found, expected)) return false;
+		if (this.#tokens.has(hex(pending.hash))) throw conflict("machine token already exists");
+		if (found.pendingToken) this.#tokens.delete(hex(found.pendingToken.hash));
+		found.pendingToken = structuredClone(pending);
+		this.#tokens.set(hex(pending.hash), id);
+		return true;
+	}
+	async replaceToken(
+		id: string,
+		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		credentials?: MachineCredentials,
+	) {
+		if (
+			(credentials === undefined) !== (expected.revision === undefined)
+			|| credentials && credentials.revision !== expected.revision! + 1
+		) throw conflict("invalid credential revision");
+		let found = this.#machines.get(id);
+		if (
+			!found || found.revokedAt || !found.pendingToken || !holds(found, expected)
+			|| found.credentials?.revision !== expected.revision
+		) return false;
+		this.#tokens.delete(hex(found.tokenHash));
+		found.tokenHash = new Uint8Array(found.pendingToken.hash);
+		found.tokenIssuedAt = new Date(found.pendingToken.issuedAt);
+		delete found.pendingToken;
+		if (credentials) found.credentials = structuredClone(credentials);
 		return true;
 	}
 	async rename(id: string, userId: string, label: string) {

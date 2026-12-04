@@ -3371,6 +3371,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.revokedAt) fail("machine-revoked");
 		return json({ revoked: true });
 	});
+	/**
+	 * A machine that found its token may have been read asks for a new one with it, or with the one
+	 * pending: the new token replaces it at its first use (`Machines.issueToken`).
+	 */
+	route("POST", "/api/connector/machine/token", async request => {
+		compatible(request, auth.config.origin, recommended);
+		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let issued = await auth.machines.issueToken(machine);
+		if ("token" in issued) return json({ token: issued.token });
+		let response = json({ error: "token-rate-limited" }, 429);
+		response.headers.set("retry-after", String(Math.ceil(issued.retryAfterMs / 1000)));
+		return response;
+	});
 	let privateOrigin = (() => {
 		let origin = new URL(auth.config.origin);
 		return origin.protocol === "https:"

@@ -1,6 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,7 +17,9 @@ import {
 	currentUserSid,
 	makePrivateFolder,
 	protectStateFolder,
+	stateEntry,
 } from "./windows-acl";
+import { machineFile, secureState } from "./machine";
 import { icaclsFolders } from "./windows-sandbox";
 
 const windows = process.platform === "win32";
@@ -23,12 +34,11 @@ function base() {
 	return folder;
 }
 
+const ICACLS = join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe");
+
 /** `icacls`' account of `path`'s access, by SID. */
 function access(path: string) {
-	return execFileSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "icacls.exe"), [
-		path,
-		"/q",
-	]).toString();
+	return execFileSync(ICACLS, [path, "/q"]).toString();
 }
 
 test.skipIf(!windows)(
@@ -119,7 +129,8 @@ test.skipIf(!windows || !administrator())(
 		writeFileSync(join(state, "machine.json"), "{}");
 		expect(access(join(state, "machine.json"))).toMatch(/Authenticated Users/);
 		await icaclsFolders().lend(join(state, "lent"), "S-1-5-32-545", "read");
-		protectStateFolder(state);
+		expect(protectStateFolder(state)).toBe(true);
+		expect(protectStateFolder(state)).toBe(false);
 		let folder = access(state);
 		expect(folder).not.toContain("(I)");
 		expect(folder).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
@@ -145,4 +156,94 @@ test.skipIf(!windows)("a launch may see its own folder, and nothing in it by tha
 	let said = access(folder);
 	expect(said).toContain("BUILTIN\\Users:(RA)");
 	expect(said).not.toMatch(/BUILTIN\\Users:\(OI\)|BUILTIN\\Users:\(CI\)/);
+});
+
+test.skipIf(!windows)(
+	"what is in chopin's state folder is read as itself: who owns it, its names, a folder",
+	() => {
+		let state = base();
+		let file = join(state, "machine.json");
+		writeFileSync(file, "{}");
+		mkdirSync(join(state, "runs"));
+		symlinkSync(join(state, "runs"), join(state, "link"), "junction");
+		expect(stateEntry(file)).toEqual({ owned: true, links: 1, folder: false });
+		expect(stateEntry(join(state, "runs"))).toEqual({ owned: true, links: 1, folder: true });
+		expect(stateEntry(join(state, "link"))).toEqual({ owned: true, links: 1, folder: true });
+		expect(stateEntry(join(state, "gone"))).toBeUndefined();
+		linkSync(file, join(base(), "second"));
+		expect(stateEntry(file)).toEqual({ owned: true, links: 2, folder: false });
+	},
+);
+
+test.skipIf(!windows || !administrator())(
+	"what another account owns in chopin's state folder goes, and its machine.json stops chopin",
+	async () => {
+		let state = join("C:\\", `chopin-state-owners-${process.pid}`);
+		made.push(state);
+		mkdirSync(join(state, "runs"), { recursive: true });
+		let planted = join(state, "machine.json.4242.tmp");
+		writeFileSync(planted, "");
+		writeFileSync(
+			machineFile(state),
+			JSON.stringify({ servers: { "https://chopin.test": { token: "t", label: "box" } } }),
+		);
+		let other = join(base(), "second-name");
+		linkSync(machineFile(state), other);
+		execFileSync(ICACLS, [planted, "/setowner", "*S-1-5-32-545", "/q"]);
+		expect(stateEntry(planted)?.owned).toBe(false);
+		await secureState(state);
+		expect(readdirSync(state).sort()).toEqual(["machine.json", "runs"]);
+		expect(stateEntry(machineFile(state))?.links).toBe(1);
+		expect(
+			JSON.parse(readFileSync(machineFile(state), "utf8")).servers["https://chopin.test"].rotate,
+		)
+			.toBe(true);
+		execFileSync(ICACLS, [machineFile(state), "/setowner", "*S-1-5-32-545", "/q"]);
+		await expect(secureState(state)).rejects.toThrow("belonged to another Windows account");
+		expect(readdirSync(state)).toEqual(["runs"]);
+	},
+);
+
+const LINK_WITHOUT_PRIVILEGES = `
+const { dlopen, FFIType, ptr } = require("bun:ffi");
+const { GetCurrentProcess } = dlopen("kernel32.dll", {
+	GetCurrentProcess: { args: [], returns: FFIType.ptr },
+}).symbols;
+const { OpenProcessToken, AdjustTokenPrivileges } = dlopen("advapi32.dll", {
+	OpenProcessToken: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+	AdjustTokenPrivileges: {
+		args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.i32,
+	},
+}).symbols;
+const token = new BigUint64Array(1);
+if (!OpenProcessToken(GetCurrentProcess(), 0x28, ptr(token))) throw new Error("no token");
+if (!AdjustTokenPrivileges(Number(token[0]), 1, null, 0, null, null)) throw new Error("privileges kept");
+try {
+	require("fs").linkSync(process.env.CHOPIN_LINK_FROM, process.env.CHOPIN_LINK_TO);
+	console.log("linked");
+} catch (error) {
+	console.log(error.code);
+}
+`;
+
+test.skipIf(!windows)("a file its account may only read can't be given a second name", () => {
+	let folder = base();
+	let file = join(folder, "read-only");
+	writeFileSync(file, "token");
+	execFileSync(ICACLS, [file, "/inheritance:r", "/grant:r", "*S-1-1-0:(R)", "/q"]);
+	execFileSync(ICACLS, [
+		file,
+		"/remove",
+		"*S-1-5-18",
+		"*S-1-5-32-544",
+		`*${currentUserSid()}`,
+		"/q",
+	]);
+	let linked = Bun.spawnSync([process.execPath, "-e", LINK_WITHOUT_PRIVILEGES], {
+		env: { ...process.env, CHOPIN_LINK_FROM: file, CHOPIN_LINK_TO: join(folder, "second") },
+	});
+	expect(linked.stderr.toString()).toBe("");
+	expect(linked.stdout.toString().trim()).toBe("EPERM");
+	expect(readdirSync(folder)).toEqual(["read-only"]);
 });

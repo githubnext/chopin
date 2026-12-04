@@ -1,4 +1,17 @@
-import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import {
+	chmod,
+	mkdir,
+	open,
+	readdir,
+	readFile,
+	rename,
+	rm,
+	rmdir,
+	stat,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
 import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -17,6 +30,7 @@ import {
 	CONNECTOR_SERVICE_HEADER,
 	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
+	MACHINE_TOKEN_ISSUE_MS,
 	parseResourceLimits,
 	SANDBOX_TEXT_LIMIT,
 	type SandboxReport,
@@ -37,7 +51,7 @@ import {
 	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
-import { protectStateFolder } from "./windows-acl";
+import { protectStateFolder, stateEntry } from "./windows-acl";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -160,11 +174,42 @@ export function vmIdentity(
 /** What a checkout tells Chopin when it connects. */
 export type Checkout = { repository: string; commit: string; branch?: string; label: string };
 
-type Stored = { servers: Record<string, { token: string; label: string; pool?: true }> };
+/**
+ * The machine token for one Chopin server. `rotate`: it may have been read, so it is replaced before
+ * it is used (`machineTokenToUse`). `previous`: the token `token` was issued to replace, kept until
+ * Chopin took `token`.
+ */
+type Server = { token: string; label: string; pool?: true; rotate?: true; previous?: string };
+type Stored = { servers: Record<string, Server> };
+
+const MACHINE_FILE = "machine.json";
 
 /** The machine token file; it lives in the state directory and only its owner can read it. */
 export function machineFile(directory: string) {
-	return join(directory, "machine.json");
+	return join(directory, MACHINE_FILE);
+}
+
+/**
+ * What chopin reads and sets of its state folder where other accounts share the disk with it: on
+ * Windows, where every launch runs as an account of its own.
+ */
+export type StateAccess = {
+	/**
+	 * Makes the folder `path` reachable by chopin's user, SYSTEM and the Administrators alone, and
+	 * what it holds with it; answers whether anyone else could reach it before.
+	 */
+	protect(path: string): boolean;
+	/**
+	 * Whether chopin's user, SYSTEM or the Administrators own what is at `path`, never what a link
+	 * there leads to, how many names it has, and whether it is a folder; none where nothing is.
+	 */
+	entry(path: string): { owned: boolean; links: number; folder: boolean } | undefined;
+};
+
+const WINDOWS_STATE: StateAccess = { protect: protectStateFolder, entry: stateEntry };
+
+function stateAccess() {
+	return process.platform === "win32" ? WINDOWS_STATE : undefined;
 }
 
 async function stored(directory: string): Promise<Stored> {
@@ -181,13 +226,17 @@ async function stored(directory: string): Promise<Stored> {
  * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
  * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
  * profile included, where every signed-in account, a launch's among them, could read it otherwise.
- * Throws, saying why, where it can't.
+ * What is directly in it that another account owns, or that has a second name, goes: a launch that
+ * could write there before may have put it there, for chopin to write a token into or read as its
+ * own. machine.json is left to `secureState`. Answers whether anyone else could reach the folder
+ * before, so a token in it may have been read. Throws, saying why, where it can't.
  */
-export async function keepStatePrivate(directory: string, platform = process.platform) {
+export async function keepStatePrivate(directory: string, access = stateAccess()) {
 	await mkdir(directory, { recursive: true, mode: 0o700 });
-	if (platform !== "win32") return;
+	if (!access) return false;
+	let reached: boolean;
 	try {
-		protectStateFolder(directory);
+		reached = access.protect(directory);
 	} catch (error) {
 		throw new Error(
 			`chopin keeps this machine's token in ${directory}, and couldn't make that folder yours alone (${
@@ -196,19 +245,87 @@ export async function keepStatePrivate(directory: string, platform = process.pla
 			{ cause: error },
 		);
 	}
+	for (let name of await readdir(directory)) {
+		if (name === MACHINE_FILE) continue;
+		let entry = access.entry(join(directory, name));
+		if (entry && (!entry.owned || !entry.folder && entry.links > 1)) {
+			await removeStranger(join(directory, name));
+		}
+	}
+	return reached;
+}
+
+/** Removes the file, link or empty folder at `path`, never what a link there leads to. */
+async function removeStranger(path: string) {
+	try {
+		await unlink(path);
+		return;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+	}
+	try {
+		await rmdir(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw new Error(
+			`${path}, in chopin's state folder, is another Windows account's or has a second name, and `
+				+ `chopin couldn't remove it (${
+					error instanceof Error ? error.message : String(error)
+				}). Remove it as an administrator, then start chopin again.`,
+			{ cause: error },
+		);
+	}
 }
 
 /**
- * Written to a private temporary file and renamed, so the token is never readable by others even
- * for a moment, in a state folder kept private (`keepStatePrivate`).
+ * Makes chopin's state folder private (`keepStatePrivate`) and checks machine.json, which holds the
+ * machine tokens, before connect runs anything. One another account owns, as a launch could have
+ * put there, is removed and chopin stops: the machine is paired again, after its owner revoked it.
+ * Where the folder was reachable by others, or machine.json had a second name through which it
+ * could be read, every token in it is marked to be replaced (`rotate`), and it is written anew, with
+ * one name.
+ */
+export async function secureState(directory: string, access = stateAccess()) {
+	let reached = await keepStatePrivate(directory, access);
+	let file = machineFile(directory);
+	let entry = access?.entry(file);
+	if (!entry) return;
+	if (!entry.owned) {
+		await removeStranger(file);
+		throw new Error(
+			`${file}, which holds this machine's token, belonged to another Windows account, so chopin `
+				+ "removed it: a launch may have put it there, or read the token in it. Revoke this machine "
+				+ `on Chopin's Machines page, then run \`${SELF} pair\` and connect again.`,
+		);
+	}
+	if (!reached && entry.links === 1) return;
+	await update(directory, value => {
+		for (let server of Object.values(value.servers)) server.rotate = true;
+	}, access);
+}
+
+/**
+ * Written to a new private file and renamed over machine.json, so the token is never readable by
+ * others even for a moment. The file is made, never opened: one already at its random name, as a
+ * launch could have put there to read what is written into it, is passed over for another name.
  */
 async function save(directory: string, value: Stored) {
-	await keepStatePrivate(directory);
 	let path = machineFile(directory);
-	let temporary = `${path}.${process.pid}.tmp`;
-	await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", { mode: 0o600 });
-	await chmod(temporary, 0o600);
-	await rename(temporary, path);
+	for (;;) {
+		let temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+		try {
+			await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", {
+				mode: 0o600,
+				flag: "wx",
+			});
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+			throw error;
+		}
+		await chmod(temporary, 0o600);
+		await rename(temporary, path);
+		return;
+	}
 }
 
 const LOCK_WAIT_MS = 10_000;
@@ -216,9 +333,11 @@ const LOCK_STALE_MS = 30_000;
 
 /**
  * Change machine.json under a lock file beside it, so connectors pairing or unpairing at once
- * never lose each other's tokens: the file is read again inside the lock and written whole.
+ * never lose each other's tokens: the file is read again inside the lock and written whole, in a
+ * state folder kept private (`keepStatePrivate`). Tokens it held while others could reach it are
+ * marked to be replaced.
  */
-async function update(directory: string, change: (value: Stored) => void) {
+async function update(directory: string, change: (value: Stored) => void, access = stateAccess()) {
 	await mkdir(directory, { recursive: true, mode: 0o700 });
 	let lock = `${machineFile(directory)}.lock`;
 	let deadline = Date.now() + LOCK_WAIT_MS;
@@ -244,7 +363,9 @@ async function update(directory: string, change: (value: Stored) => void) {
 	}
 	try {
 		await file.writeFile(JSON.stringify({ pid: process.pid, time: Date.now() }));
+		let reached = await keepStatePrivate(directory, access);
 		let value = await stored(directory);
+		if (reached) { for (let server of Object.values(value.servers)) server.rotate = true; }
 		change(value);
 		await save(directory, value);
 	} finally {
@@ -988,17 +1109,121 @@ export const GITHUB_REFUSALS = new Set([
 	"no-grant",
 ]);
 
-/** Revoke this machine on the server and forget its token, even if the server already had. */
+/**
+ * Revoke this machine on the server and forget its token, even if the server already had. A token
+ * that replaced another Chopin never took is refused, and the one it replaced asks instead.
+ */
 export async function unpair(url: string, directory: string): Promise<"unpaired" | "not-paired"> {
-	let token = (await stored(directory)).servers[url]?.token;
-	if (!token) return "not-paired";
-	try {
-		await post(url + "/api/connector/machine/revoke", {}, token);
-	} catch (error) {
-		if (classifyConnectorError(error) !== "revoked") throw error;
+	let server = (await stored(directory)).servers[url];
+	if (!server?.token) return "not-paired";
+	for (let token of [server.token, ...server.previous ? [server.previous] : []]) {
+		try {
+			await post(url + "/api/connector/machine/revoke", {}, token);
+			break;
+		} catch (error) {
+			if (classifyConnectorError(error) !== "revoked") throw error;
+		}
 	}
-	await forget(url, directory, token);
+	await forget(url, directory, server.token);
 	return "unpaired";
+}
+
+/**
+ * The machine token to connect to `url` with. One marked to be replaced (`rotate`), as it may have
+ * been read, is replaced first: Chopin issues a new token, which is stored with the old one beside
+ * it, then used once, which makes it the machine's token and the old one stop working; only then is
+ * the old one forgotten. A new token Chopin never took, as one stored after it went unused too long,
+ * gives way to the old one, which is replaced again. A Chopin that can't replace tokens yet gets the
+ * token as it is, replaced at a later start. Chopin out of reach is waited for, as connecting does.
+ */
+export async function machineTokenToUse(
+	url: string,
+	directory: string,
+	output: Output,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	for (let wait = 1000;; wait = Math.min(wait * 2, 60_000)) {
+		try {
+			return await replaceIfDue(url, directory, output, signal);
+		} catch (error) {
+			if (signal.aborted || classifyConnectorError(error) !== "retry") throw error;
+			await delay(Math.floor(wait * (0.5 + Math.random() / 2)), signal);
+		}
+	}
+}
+
+async function replaceIfDue(url: string, directory: string, output: Output, signal: AbortSignal) {
+	for (;;) {
+		let server = (await stored(directory)).servers[url];
+		if (!server || signal.aborted) return server?.token;
+		if (server.previous) {
+			let taken: boolean;
+			try {
+				taken = await takes(url, server.token, signal);
+			} catch (error) {
+				// A machine Chopin revoked, or must authorize again, is told so as it connects.
+				if (classifyConnectorError(error) === "revoked") return server.token;
+				throw error;
+			}
+			await update(directory, value => {
+				let now = value.servers[url];
+				if (now?.token !== server.token || !now.previous) return;
+				let { previous, ...rest } = now;
+				value.servers[url] = taken ? rest : { ...rest, token: previous, rotate: true };
+			});
+			continue;
+		}
+		if (!server.rotate) return server.token;
+		let token: string;
+		try {
+			let issued = await post(`${url}/api/connector/machine/token`, {}, server.token, signal);
+			if (typeof issued.token !== "string") throw new Error("Chopin issued no machine token.");
+			token = issued.token;
+		} catch (error) {
+			if (error instanceof ConnectorError && error.status === 429) {
+				await delay(MACHINE_TOKEN_ISSUE_MS, signal);
+				continue;
+			}
+			if (error instanceof ConnectorError && error.status === 404) {
+				output.say(
+					`${url} can't replace this machine's token yet, which may have been read. chopin uses `
+						+ "it as it is, and replaces it once Chopin can.",
+				);
+				return server.token;
+			}
+			if (classifyConnectorError(error) === "revoked") return server.token;
+			throw error;
+		}
+		await update(directory, value => {
+			let now = value.servers[url];
+			if (now?.token === server.token) {
+				let { rotate: _replaced, ...rest } = now;
+				value.servers[url] = { ...rest, token, previous: now.token };
+			}
+		});
+	}
+}
+
+/**
+ * Whether Chopin takes `token` as this machine's, asked with it: a new token's first use makes it
+ * the machine's token.
+ */
+async function takes(url: string, token: string, signal: AbortSignal) {
+	let response = await fetch(`${url}/api/connector/machine`, {
+		headers: { ...CONNECTOR_HEADERS, authorization: `Bearer ${token}` },
+		signal,
+	});
+	let refused = await refusal(response);
+	if (refused) throw refused;
+	if (response.ok) return true;
+	let value = await jsonObject(response);
+	let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
+	if (code === "machine-revoked") return false;
+	throw new ConnectorError(
+		code,
+		MESSAGES[code] ?? `Chopin refused the request (${code}).`,
+		response.status,
+	);
 }
 
 /**

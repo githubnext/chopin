@@ -19,9 +19,9 @@ import {
 	connectorMessage,
 	forget,
 	forgettablePlanners,
-	keepStatePrivate,
 	machineGitHubCheck,
 	machineToken,
+	machineTokenToUse,
 	pair,
 	pairedAsPool,
 	pairingKey,
@@ -32,6 +32,7 @@ import {
 	reportCapability,
 	reportMachineStoreProblem,
 	runAgentsIn,
+	secureState,
 	SELF,
 	unpair,
 	vmIdentity,
@@ -745,8 +746,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
-		// Its state folder, which holds this machine's token, is its user's alone before anything runs.
-		await keepStatePrivate(directory);
+		// Its state folder, which holds this machine's token, is its user's alone before anything runs,
+		// and a token in it that may have been read is replaced before it is used.
+		await secureState(directory);
 		// One connector runs for a base dir: it is the machine, serving every repository. It holds the
 		// base dir before it opens the microVMs, whose images it builds and prunes there.
 		release = await lockWorkspace(directory, directory, {
@@ -999,7 +1001,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				output.say("This machine can run microVMs again, so chopin connects to Chopin again.");
 			}
 			// A machine paired once reconnects with its stored token; an unpaired one pairs first.
-			let stored = await machineToken(directory, url);
+			let stored = await machineTokenToUse(url, directory, output, abort.signal);
 			// The service has no terminal to pair on, so it stops rather than wait on a browser.
 			if (!stored && service && !(process.stdin.isTTY && process.stdout.isTTY)) {
 				throw new Error(

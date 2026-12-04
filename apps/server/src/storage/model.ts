@@ -267,6 +267,12 @@ export type MachineCredentials = {
 	revision: number;
 };
 
+/** A token issued to replace a machine's, by its hash, and when it was issued. */
+export type PendingMachineToken = { hash: Uint8Array; issuedAt: Date };
+
+/** A machine's token and the one pending to replace it, if any, by their hashes. */
+export type MachineTokens = { tokenHash: Uint8Array; pendingHash?: Uint8Array };
+
 /**
  * Who a machine belongs to: the person who paired it, or the server, for a pool machine an operator
  * paired, which every admitted person may use and nobody owns.
@@ -289,6 +295,13 @@ export type StoredMachine = {
 	repositories: MachineRepository[];
 	autoRun: boolean;
 	tokenHash: Uint8Array;
+	/** When its token was issued, where one replaced the token it was paired with. */
+	tokenIssuedAt?: Date;
+	/**
+	 * A token issued to replace its token, which becomes its token once first used; until then the
+	 * token it replaces still works.
+	 */
+	pendingToken?: PendingMachineToken;
 	credentials?: MachineCredentials;
 	createdAt: Date;
 	lastSeenAt: Date;
@@ -332,6 +345,8 @@ export type CreateMachine = Omit<
 	| "resourceReport"
 	| "capabilities"
 	| "drainingAt"
+	| "tokenIssuedAt"
+	| "pendingToken"
 >;
 /**
  * A one-time key an operator minted to pair one pool machine under `label`, kept only as its

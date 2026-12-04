@@ -297,3 +297,114 @@ test("a machine whose grant was stored under an origin not listed as previous is
 	expect(await failure(moved.use(machine, async token => token))).toBe("machine-reauthorize");
 	expect((await storage.machines.get(paired.machine.id))!.credentials?.revision).toBe(1);
 });
+
+async function issued(machines: Machines, token: string) {
+	let answer = await machines.issueToken(await machines.authenticate(token));
+	if (!("token" in answer)) throw new Error(`no token issued: wait ${answer.retryAfterMs} ms`);
+	return answer.token;
+}
+
+test("a token issued to replace a machine's works beside it until its first use, then alone", async () => {
+	let { storage, machines, create, paired, advance } = await setup();
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	expect(token).toMatch(/^chopin_m_[A-Za-z0-9_-]{43}$/);
+	expect((await machines.authenticate(paired.token)).id).toBe(paired.machine.id);
+	let machine = await create(unexpectedRefresh).authenticate(token);
+	expect(machine.id).toBe(paired.machine.id);
+	expect(await failure(machines.authenticate(paired.token))).toBe("machine-revoked");
+	expect(await failure(create().authenticate(paired.token))).toBe("machine-revoked");
+	// Its GitHub grant was stored again for the new token, and only that.
+	let stored = (await storage.machines.get(paired.machine.id))!;
+	expect(stored.credentials?.revision).toBe(2);
+	expect(stored.pendingToken).toBeUndefined();
+	for (let reader of [machines, create(unexpectedRefresh)]) {
+		expect(await reader.use(await reader.authenticate(token), async github => github))
+			.toBe("ghu_machine_1");
+	}
+});
+
+test("a machine that never stored its new token keeps its old one, and the new one stops working", async () => {
+	let { machines, paired, advance } = await setup();
+	advance(30_000);
+	let lost = await issued(machines, paired.token);
+	advance(10 * 60_000);
+	expect(await failure(machines.authenticate(lost))).toBe("machine-revoked");
+	let machine = await machines.authenticate(paired.token);
+	expect(await machines.use(machine, async github => github)).toBe("ghu_machine_1");
+	// Asked again with its old token, it is issued one that replaces the first.
+	let token = await issued(machines, paired.token);
+	expect(await failure(machines.authenticate(lost))).toBe("machine-revoked");
+	expect((await machines.authenticate(token)).id).toBe(paired.machine.id);
+	expect(await failure(machines.authenticate(paired.token))).toBe("machine-revoked");
+});
+
+test("a machine is issued a token at most every 30 seconds, and one of concurrent asks", async () => {
+	let { machines, create, paired, advance } = await setup();
+	let machine = await machines.authenticate(paired.token);
+	// Its token was issued as it was paired.
+	expect(await machines.issueToken(machine)).toEqual({ retryAfterMs: 30_000 });
+	advance(30_000);
+	let answers = await Promise.all([machines.issueToken(machine), create().issueToken(machine)]);
+	expect(answers.filter(answer => "token" in answer)).toHaveLength(1);
+	expect(answers.filter(answer => "retryAfterMs" in answer)).toEqual([{ retryAfterMs: 30_000 }]);
+	advance(10_000);
+	expect(await machines.issueToken(await machines.authenticate(paired.token))).toEqual({
+		retryAfterMs: 20_000,
+	});
+});
+
+test("instances first using a new token at once replace the machine's token once", async () => {
+	let { storage, machines, create, paired, advance } = await setup();
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	let found = await Promise.all(
+		[machines, create(), create()].map(each => each.authenticate(token)),
+	);
+	expect(found.map(machine => machine.id)).toEqual(Array(3).fill(paired.machine.id));
+	let stored = (await storage.machines.get(paired.machine.id))!;
+	expect(stored.credentials?.revision).toBe(2);
+	let reader = create(unexpectedRefresh);
+	expect(await reader.use(await reader.authenticate(token), async github => github))
+		.toBe("ghu_machine_1");
+});
+
+test("a GitHub refresh racing the token's replacement keeps the grant GitHub issued, for the new token", async () => {
+	let { storage, machines, create, paired, advance, refreshed } = await setup();
+	advance(28_800_000 - 60_000);
+	let token = await issued(machines, paired.token);
+	let reached = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<void>();
+	let slow = create(async refresh => {
+		reached.resolve();
+		await held.promise;
+		refreshed.push(refresh);
+		return grant("ghu_machine_2", "ghr_machine_2");
+	});
+	let late = slow.use(await slow.authenticate(paired.token), async github => github);
+	await reached.promise;
+	// Another instance replaces the token, storing the grant at revision 1 again as revision 2.
+	await create(unexpectedRefresh).authenticate(token);
+	held.resolve();
+	expect(await late).toBe("ghu_machine_2");
+	let stored = (await storage.machines.get(paired.machine.id))!;
+	expect(stored.credentials?.revision).toBe(3);
+	expect(stored.reauthorizeAt).toBeUndefined();
+	let reader = create(unexpectedRefresh);
+	expect(await reader.use(await reader.authenticate(token), async github => github))
+		.toBe("ghu_machine_2");
+	expect(refreshed).toEqual(["ghr_machine_1"]);
+});
+
+test("a refresh for a caller that read the machine before its token was replaced is stored for the new token", async () => {
+	let { machines, create, paired, advance } = await setup();
+	let before = await machines.authenticate(paired.token);
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	await machines.authenticate(token);
+	advance(28_800_000);
+	expect(await machines.use(before, async github => github)).toBe("ghu_machine_2");
+	let reader = create(unexpectedRefresh);
+	expect(await reader.use(await reader.authenticate(token), async github => github))
+		.toBe("ghu_machine_2");
+});
