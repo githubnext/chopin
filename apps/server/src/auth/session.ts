@@ -67,6 +67,11 @@ type MemorySession = {
 	refreshToken: string;
 	refreshExpiresAt: Date;
 	revision: number;
+	/**
+	 * When GitHub last took this login's authorization: its sign-in, a refresh, or a check its token
+	 * passed. A refusal GitHub gives it later says nothing about a sign-in of theirs after this.
+	 */
+	validAt: Date;
 	/** A delegated login's GitHub token comes from here instead of its own refresh token. */
 	source?: DelegatedSource;
 };
@@ -278,7 +283,7 @@ export class Sessions {
 		let user = await this.#storage.users.get(userId);
 		if (!user) throw new Error("cannot create a session for a missing user");
 		// Signing in is GitHub authorizing them anew.
-		await this.#storage.githubRefusals.clear(userId);
+		await this.#storage.githubRefusals.signedIn(userId, createdAt);
 		let session = { id, userId, expiresAt, createdAt };
 		let current = this.#fromGrant(session, user, hash(secret), grant, 1, createdAt);
 		let credentials = this.#key ? await this.#encrypt(current) : undefined;
@@ -445,6 +450,8 @@ export class Sessions {
 			refreshToken: value.refreshToken,
 			refreshExpiresAt: new Date(value.refreshExpiresAt),
 			revision: credentials.revision,
+			// Nothing kept says when GitHub last took it, so no later than its sign-in.
+			validAt: new Date(session.createdAt),
 		};
 		if (moved) {
 			// Stored again under the current origin as the next revision: one concurrent move wins,
@@ -596,6 +603,7 @@ export class Sessions {
 				await this.#revokeExact(fresh, "not-admitted");
 				return undefined;
 			}
+			fresh.validAt = this.#clock();
 		}
 		return this.#sessions.get(fresh.session.id) === fresh
 			? this.#authenticated(fresh)
@@ -798,6 +806,7 @@ export class Sessions {
 			refreshToken: grant.refreshToken,
 			refreshExpiresAt: new Date(now.getTime() + grant.refreshExpiresIn * 1_000),
 			revision,
+			validAt: new Date(now),
 		};
 	}
 
@@ -853,15 +862,27 @@ export class Sessions {
 		this.#options.invalidate?.(current.accessToken);
 		let userId = current.session.userId;
 		// A browser sign-in's refusal is GitHub refusing the person's authorization of the App, which
-		// nothing of theirs is vouched for through until they sign in again. A delegated login's
-		// token is a machine's, refused for that machine alone.
+		// nothing of theirs is vouched for through until they sign in again; unless they signed in
+		// after GitHub last took this one, as a tab left open elsewhere is refused after they did. A
+		// delegated login's token is a machine's, refused for that machine alone.
 		let unrecorded: unknown;
-		if (because === "refused" && !current.source) {
-			await this.#storage.githubRefusals.refuse(userId, this.#clock()).catch(err => {
-				unrecorded = err ?? new Error("GitHub's refusal couldn't be recorded");
-			});
+		if (because === "refused") {
+			let refused = !current.source && await this.#storage.githubRefusals
+				.refuse(userId, this.#clock(), current.validAt)
+				.catch(err => {
+					unrecorded = err ?? new Error("GitHub's refusal couldn't be recorded");
+					return true;
+				});
+			if (!refused) because = undefined;
 		}
 		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) });
+		// Their other sign-ins here hold the same authorization GitHub refused: they end too.
+		if (because === "refused") {
+			// A copy: a sign-in made meanwhile is a new authorization, and isn't ended.
+			for (let other of Array.from(this.#sessions.values())) {
+				if (other.session.userId === userId && !other.source) await this.#revokeExact(other);
+			}
+		}
 		// The login is gone either way; what asked about it fails rather than going on unrecorded.
 		if (unrecorded) throw unrecorded;
 		return "revoked";

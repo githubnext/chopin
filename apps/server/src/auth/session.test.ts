@@ -411,6 +411,83 @@ describe("hosted login sessions", () => {
 		]);
 	});
 
+	it("never takes a sign-in GitHub refused after the person signed in again for GitHub refusing them now", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let refused = new Set<string>();
+		let ended: unknown[] = [];
+		/** A Chopin process: two serve the same people while one hands over to the other. */
+		let process = (name: string) =>
+			new Sessions(storage, false, () => now, {
+				refresh: async () => {
+					throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+				},
+				authorize: async (_user, token) => {
+					if (refused.has(token)) throw new GitHubError("Bad credentials", 401);
+					return true;
+				},
+				onRevoked: async (id, end) => void ended.push({ process: name, id, ...end }),
+			});
+		let first = process("first");
+		let second = process("second");
+		// Signed in on a laptop, whose tab the second process serves, then on a desktop; both were
+		// checked since. Then the App was revoked on GitHub.
+		let laptop = await second.issue("U_test", grant("ghu_laptop"));
+		now = new Date(now.getTime() + 60_000);
+		let desktop = await first.issue("U_test", grant("ghu_desktop"));
+		let phone = await first.issue("U_test", grant("ghu_phone"));
+		now = new Date(now.getTime() + 60_000);
+		expect(await second.authenticate(request(pair(laptop.cookie)))).toBeDefined();
+		refused.add("ghu_laptop").add("ghu_desktop").add("ghu_phone");
+
+		// The desktop is refused: recorded, and the phone's sign-in here, the same authorization, ends.
+		now = new Date(now.getTime() + 60_000);
+		expect(await first.authenticate(request(pair(desktop.cookie)))).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+		expect(await first.authenticate(request(pair(phone.cookie)))).toBeUndefined();
+
+		// Signed in again on the desktop; the laptop's tab, left open, is refused only now.
+		now = new Date(now.getTime() + 60_000);
+		let again = await first.issue("U_test", grant("ghu_again"));
+		now = new Date(now.getTime() + 60_000);
+		expect(await second.authenticate(request(pair(laptop.cookie)))).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await first.authenticate(request(pair(again.cookie)))).toBeDefined();
+		expect(ended).toEqual([
+			{ process: "first", id: desktop.id, userId: "U_test", because: "refused" },
+			{ process: "first", id: phone.id, userId: "U_test" },
+			{ process: "second", id: laptop.id, userId: "U_test" },
+		]);
+	});
+
+	it("takes a sign-in refused after a newer one for GitHub refusing the person, when GitHub took it since", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let refused = new Set<string>();
+		let first = new Sessions(storage, false, () => now, {
+			authorize: async (_user, token) => {
+				if (refused.has(token)) throw new GitHubError("Bad credentials", 401);
+				return true;
+			},
+			refresh: async () => {
+				throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+			},
+		});
+		let second = new Sessions(storage, false, () => now);
+		let desktop = await first.issue("U_test", grant("ghu_desktop"));
+		now = new Date(now.getTime() + 60_000);
+		await second.issue("U_test", grant("ghu_laptop"));
+		// The desktop, older than the laptop's sign-in, is used after it: GitHub took it then.
+		now = new Date(now.getTime() + 60_000);
+		expect(await first.authenticate(request(pair(desktop.cookie)))).toBeDefined();
+		refused.add("ghu_desktop");
+		now = new Date(now.getTime() + 60_000);
+		expect(await first.authenticate(request(pair(desktop.cookie)))).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+	});
+
 	it("retains a session when external admission is temporarily unavailable", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");

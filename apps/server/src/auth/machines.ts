@@ -38,6 +38,8 @@ type Grant = {
 	refreshToken: string;
 	refreshExpiresAt: number;
 	revision: number;
+	/** When GitHub last took it: issued, refreshed, or a call it made answered. Never stored. */
+	validAt: number;
 };
 
 type Options = {
@@ -58,6 +60,11 @@ type Options = {
 	 */
 	lease?: () => Lease;
 	revoked?: (machineId: string) => Promise<void>;
+	/**
+	 * GitHub refused a machine's authorization (its refresh token ended, or a refreshed token was
+	 * answered with 401), which GitHub last took at `validAt`: its owner may have revoked the App.
+	 */
+	refused?: (userId: string, validAt: Date) => Promise<void>;
 };
 
 function noLease(): Lease {
@@ -289,15 +296,20 @@ export class Machines {
 		}
 		await this.#admitted(machine, grant);
 		try {
-			return await operation(grant.accessToken);
+			let answer = await operation(grant.accessToken);
+			grant.validAt = this.#clock().getTime();
+			return answer;
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
 		}
 		let refreshed = await this.#rotate(machine, grant);
 		try {
-			return await operation(refreshed.accessToken);
+			let answer = await operation(refreshed.accessToken);
+			refreshed.validAt = this.#clock().getTime();
+			return answer;
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
+			await this.#refusedBy(machine, refreshed);
 			return await this.#reauthorize(machine, refreshed);
 		}
 	}
@@ -340,7 +352,8 @@ export class Machines {
 			typeof grant?.accessToken !== "string" || typeof grant.refreshToken !== "string"
 			|| typeof grant.accessExpiresAt !== "number" || typeof grant.refreshExpiresAt !== "number"
 		) throw new MachineError("machine-reauthorize");
-		let restored = { ...grant, revision } as Grant;
+		// Nothing kept says when GitHub last took it, so no later than the machine's pairing.
+		let restored = { ...grant, revision, validAt: stored.createdAt.getTime() } as Grant;
 		if (moved) return this.#move(stored, restored);
 		this.#grants.set(machine.id, restored);
 		return restored;
@@ -424,6 +437,7 @@ export class Machines {
 	async #refused(machine: StoredMachine, from: Grant): Promise<Grant> {
 		let newer = await this.#newer(machine, from);
 		if (newer) return newer;
+		await this.#refusedBy(machine, from);
 		if (!await this.#storage.machines.reauthorize(machine.id, from.revision, this.#clock())) {
 			// Rotated between the read and the mark.
 			newer = await this.#newer(machine, from);
@@ -439,6 +453,13 @@ export class Machines {
 		this.#forget(machine.id);
 		let stored = await this.#grant(machine);
 		return stored.revision > from.revision ? stored : undefined;
+	}
+
+	/** Tells whoever listens that GitHub refused `grant`, never failing what heard the refusal. */
+	async #refusedBy(machine: StoredMachine, grant: Grant): Promise<void> {
+		await this.#options.refused?.(machine.userId, new Date(grant.validAt)).catch(error =>
+			console.error(`[machines] recording GitHub's refusal of machine ${machine.id} failed:`, error)
+		);
 	}
 
 	async #reauthorize(machine: StoredMachine, grant: Grant): Promise<never> {
@@ -462,6 +483,7 @@ export class Machines {
 			refreshToken: grant.refreshToken,
 			refreshExpiresAt: now + grant.refreshExpiresIn * 1_000,
 			revision,
+			validAt: now,
 		};
 	}
 
@@ -478,7 +500,7 @@ export class Machines {
 	}
 
 	async #encrypt(machine: StoredMachine, grant: Grant): Promise<MachineCredentials> {
-		let { revision, ...payload } = grant;
+		let { revision, validAt: _validAt, ...payload } = grant;
 		return {
 			revision,
 			ciphertext: await encrypted(await this.#key!, this.#aad(machine, revision), payload),

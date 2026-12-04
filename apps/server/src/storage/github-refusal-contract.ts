@@ -4,26 +4,37 @@ import { openedStorage } from "./contract-support";
 
 import type { StorageFactory } from "./contract-support";
 
+const SIGNED_IN = new Date("2026-01-03T03:00:00.000Z");
 const AT = new Date("2026-01-03T03:04:05.000Z");
+const SIGNED_IN_AGAIN = new Date("2026-01-03T03:10:00.000Z");
 const LATER = new Date("2026-01-03T03:34:05.000Z");
 
 export function githubRefusalContract(name: string, factory: StorageFactory) {
 	describe(`${name} GitHub refusals`, () => {
-		test("keeps when GitHub refused a person's authorization until it is cleared", async () => {
+		test("keeps when GitHub refused a person's authorization until they sign in again", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let id = `U_${crypto.randomUUID()}`;
-				await storage.users.put({ id, login: id, avatarUrl: "", now: AT });
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
 				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
-				await storage.githubRefusals.refuse(id, AT);
-				await storage.githubRefusals.refuse(id, LATER);
+				expect(await storage.githubRefusals.refuse(id, AT, SIGNED_IN)).toBe(true);
+				expect(await storage.githubRefusals.refusedAt(id)).toEqual(AT);
+				await storage.githubRefusals.signedIn(id, SIGNED_IN_AGAIN);
+				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+
+				// A sign-in older than their latest, refused later, says nothing about them now.
+				expect(await storage.githubRefusals.refuse(id, LATER, SIGNED_IN)).toBe(false);
+				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+				// Their latest is refused, or one begun at once with it.
+				expect(await storage.githubRefusals.refuse(id, LATER, SIGNED_IN_AGAIN)).toBe(true);
 				expect(await storage.githubRefusals.refusedAt(id)).toEqual(LATER);
-				await storage.githubRefusals.clear(id);
-				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
-				await storage.githubRefusals.clear(id);
+				// An older sign-in heard of late never moves their latest back.
+				await storage.githubRefusals.signedIn(id, SIGNED_IN);
+				expect(await storage.githubRefusals.refuse(id, LATER, SIGNED_IN)).toBe(false);
 
 				let unknown = `U_${crypto.randomUUID()}`;
-				await storage.githubRefusals.refuse(unknown, AT);
+				expect(await storage.githubRefusals.refuse(unknown, AT, SIGNED_IN)).toBe(false);
+				await storage.githubRefusals.signedIn(unknown, AT);
 				expect(await storage.githubRefusals.refusedAt(unknown)).toBeUndefined();
 			} finally {
 				await storage.close();

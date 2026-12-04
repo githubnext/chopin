@@ -4109,6 +4109,8 @@ let hostedAuth = registerAuthRoutes(router, {
 	liveBuild: !!config.liveBuild,
 	setupAgents: config.setupAgents,
 	onSessionRevoked: sessionRevoked,
+	// GitHub refused a person's authorization through their machine: as when it refuses a sign-in.
+	onUserRefused: async userId => experiments?.userEnded(userId),
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
 	onMachineRevoked: async id => {

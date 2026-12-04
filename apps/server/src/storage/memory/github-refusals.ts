@@ -1,16 +1,22 @@
 import type { GitHubRefusalStore } from "../port";
 
 export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
-	#refused = new Map<string, Date>();
+	#people = new Map<string, { refusedAt?: Date; signedInAt?: Date }>();
 	constructor(private deps: { userExists: (id: string) => boolean }) {}
-	async refuse(userId: string, at: Date) {
-		if (this.deps.userExists(userId)) this.#refused.set(userId, new Date(at));
+	async refuse(userId: string, at: Date, signedInAt: Date) {
+		if (!this.deps.userExists(userId)) return false;
+		let person = this.#people.get(userId) ?? {};
+		if (person.signedInAt && person.signedInAt > signedInAt) return false;
+		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
+		return true;
 	}
 	async refusedAt(userId: string) {
-		let at = this.#refused.get(userId);
+		let at = this.#people.get(userId)?.refusedAt;
 		return at && new Date(at);
 	}
-	async clear(userId: string) {
-		this.#refused.delete(userId);
+	async signedIn(userId: string, at: Date) {
+		if (!this.deps.userExists(userId)) return;
+		let before = this.#people.get(userId)?.signedInAt;
+		this.#people.set(userId, { signedInAt: new Date(before && before > at ? before : at) });
 	}
 }

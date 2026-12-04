@@ -3207,6 +3207,79 @@ test("a person Chopin no longer vouches for has the App tokens minted on their w
 	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
+test("a person found no longer admitted, signed out, has the App tokens minted on their word revoked", async () => {
+	let member = true;
+	let { app, revoked } = fakeApp(new Set(["bob"]));
+	app.memberOf = async () => member;
+	let world = await setup(undefined, {
+		app,
+		allowed: { users: ["alice"], organizations: ["org"] },
+	});
+	let { id, machine } = await bobsRunOnAlicesMachine(world);
+	let ask = () =>
+		machine("/api/connector/github-token", { repository: "org/repo", purpose: "run", run: id });
+	let { token } = await ask();
+	expect(token).toStartWith("ghs_");
+	await world.sessions.end(world.bob.id);
+	member = false;
+	expect(await ask()).toMatchObject({ error: "starter-cannot-push" });
+	expect(await revokedSoon(revoked, [token])).toEqual([token]);
+});
+
+test("an MCP call relies on the App's yes for 30 seconds, never on one asked for before the person was ended", async () => {
+	let answer = Promise.withResolvers<boolean>();
+	let asked = 0;
+	let { app } = fakeApp(new Set(["bob"]));
+	app.memberOf = async () => {
+		asked++;
+		return answer.promise;
+	};
+	let world = await setup(undefined, {
+		app,
+		allowed: { users: ["alice"], organizations: ["org"] },
+	});
+	let { claim, machine } = await bobsRunOnAlicesMachine(world);
+	let { token } = await machine("/api/connector/mcp-token", { run: claim.runToken });
+	await world.sessions.end(world.bob.id);
+
+	// Asked before bob was ended, answered after: that call goes on, but its yes isn't kept.
+	let during = world.runtime.mcpCaller(token);
+	while (asked === 0) await Bun.sleep(1);
+	world.runtime.userEnded("bob");
+	answer.resolve(true);
+	expect(await during).toBeDefined();
+	answer = Promise.withResolvers<boolean>();
+	answer.resolve(false);
+	expect(await world.runtime.mcpCaller(token)).toBeUndefined();
+
+	// A yes asked for after it is kept for 30 seconds.
+	answer = Promise.withResolvers<boolean>();
+	answer.resolve(true);
+	expect(await world.runtime.mcpCaller(token)).toBeDefined();
+	asked = 0;
+	answer = Promise.withResolvers<boolean>();
+	answer.resolve(false);
+	expect(await world.runtime.mcpCaller(token)).toBeDefined();
+	expect(asked).toBe(0);
+	world.clock.offset += 30_000;
+	expect(await world.runtime.mcpCaller(token)).toBeUndefined();
+});
+
+test("an MCP call made for someone signed in relies on their sign-in's check alone, never on a second 30 seconds", async () => {
+	let refusing = new Set<string>();
+	let { app } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, {
+		app,
+		refusing,
+		allowed: { users: ["alice"], organizations: ["org"] },
+	});
+	let { claim, machine } = await bobsRunOnAlicesMachine(world);
+	let { token } = await machine("/api/connector/mcp-token", { run: claim.runToken });
+	expect(await world.runtime.mcpCaller(token)).toBeDefined();
+	refusing.add("bob");
+	expect(await world.runtime.mcpCaller(token)).toBeUndefined();
+});
+
 /**
  * No token is minted for a person whose authorization of the App GitHub revoked, until they sign
  * in again (review M-C2), whatever else would admit them: not a run's GitHub token, not its MCP

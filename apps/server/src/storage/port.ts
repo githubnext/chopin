@@ -779,11 +779,15 @@ export interface AiCredentialStore {
  * through the App for them until they sign in again.
  */
 export interface GitHubRefusalStore {
-	refuse(userId: string, at: Date): Promise<void>;
+	/**
+	 * GitHub refused the sign-in of theirs that began at `signedInAt`: recorded, and true, unless
+	 * they signed in after it began, which a refusal of an older sign-in says nothing about.
+	 */
+	refuse(userId: string, at: Date, signedInAt: Date): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
 	refusedAt(userId: string): Promise<Date | undefined>;
-	/** They signed in again: GitHub authorized them anew. */
-	clear(userId: string): Promise<void>;
+	/** They signed in at `at`: GitHub authorized them anew. */
+	signedIn(userId: string, at: Date): Promise<void>;
 }
 
 /** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
