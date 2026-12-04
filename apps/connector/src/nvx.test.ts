@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
@@ -22,6 +22,7 @@ import {
 	vmSpec,
 	within,
 } from "./nvx";
+import { WINDOWS_PREPARE } from "./windows-prepare";
 
 function host(values: Partial<SupportHost> & { devices?: Record<string, boolean> }): SupportHost {
 	let devices = values.devices ?? {};
@@ -651,5 +652,91 @@ describe("a guest's environment", () => {
 			// The owner's own variable is kept, and the connector's SHELL too.
 			expect(spec.environment).toMatchObject({ FOO: "1", SHELL: "/bin/bash" });
 		}
+	});
+});
+
+describe.skipIf(process.platform === "win32")("a Planner's clone", () => {
+	let scratch = mkdtempSync(join(tmpdir(), "chopin-prepare-"));
+	afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+	let env = {
+		...process.env,
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_NAME: "Mona",
+		GIT_AUTHOR_EMAIL: "mona@example.test",
+		GIT_COMMITTER_NAME: "Mona",
+		GIT_COMMITTER_EMAIL: "mona@example.test",
+	};
+	let git = (cwd: string, ...args: string[]) => {
+		let done = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+		if (done.status !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr}`);
+		return done.stdout.trim();
+	};
+	/**
+	 * A person's checkout of a repository whose GitHub is `github.git`: `main` and `pushed` are on
+	 * GitHub, `local-only` only in the checkout, which has fetched. Its HEAD is on `local-only`.
+	 */
+	let person = (name: string) => {
+		let root = join(scratch, name);
+		mkdirSync(root);
+		git(root, "init", "-q", "--bare", "-b", "main", "github.git");
+		git(root, "clone", "-q", "github.git", "checkout");
+		let checkout = join(root, "checkout");
+		git(checkout, "commit", "-q", "--allow-empty", "-m", "base");
+		git(checkout, "push", "-q", "origin", "HEAD:main");
+		git(checkout, "checkout", "-q", "-b", "pushed");
+		git(checkout, "commit", "-q", "--allow-empty", "-m", "pushed");
+		git(checkout, "push", "-q", "origin", "pushed");
+		git(checkout, "checkout", "-q", "-b", "local-only");
+		git(checkout, "commit", "-q", "--allow-empty", "-m", "never pushed");
+		git(checkout, "fetch", "-q");
+		return { root, checkout, head: git(checkout, "rev-parse", "HEAD") };
+	};
+	let prepared = (
+		run: (environment: Record<string, string | undefined>) => ReturnType<typeof spawnSync>,
+		name: string,
+	) => {
+		let { root, checkout, head } = person(name);
+		let repository = join(root, "work", "app");
+		let done = run({
+			...env,
+			CHOPIN_GUEST_REPOSITORY: repository,
+			CHOPIN_GUEST_SOURCE: join(checkout, ".git"),
+			CHOPIN_GUEST_DISSOCIATE: "1",
+			CHOPIN_GUEST_ORIGIN: "https://github.com/mona/app.git",
+			CHOPIN_GUEST_COMMIT: head,
+		});
+		expect({ status: done.status, stderr: String(done.stderr) }).toEqual({ status: 0, stderr: "" });
+		return {
+			remotes: git(repository, "for-each-ref", "--format=%(refname)", "refs/remotes/").split("\n"),
+			github: git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/"),
+			cloned: git(repository, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/"),
+			// What Atomic's snapshot bundles: the commits of HEAD no remote-tracking ref reaches.
+			unpushed: git(repository, "log", "--format=%s", "HEAD", "--not", "--remotes"),
+		};
+	};
+
+	test("takes GitHub's branches as the person last fetched them, never their local branches, so a commit never pushed is bundled", () => {
+		let linux = prepared(
+			environment =>
+				spawnSync("/bin/sh", ["-c", PREPARE, "chopin-launch", "true"], { env: environment }),
+			"linux",
+		);
+		expect(linux.cloned).toBe(linux.github);
+		expect(linux.remotes).toContain("refs/remotes/origin/pushed");
+		expect(linux.remotes).not.toContain("refs/remotes/origin/local-only");
+		expect(linux.unpushed).toBe("never pushed");
+
+		// A Windows session's start does the same.
+		let script = join(scratch, "prepare.cjs");
+		writeFileSync(script, WINDOWS_PREPARE);
+		let windows = prepared(
+			environment => spawnSync(process.execPath, [script], { env: environment }),
+			"windows",
+		);
+		expect(windows.cloned).toBe(windows.github);
+		expect(windows.remotes).toContain("refs/remotes/origin/pushed");
+		expect(windows.remotes).not.toContain("refs/remotes/origin/local-only");
+		expect(windows.unpushed).toBe("never pushed");
 	});
 });
