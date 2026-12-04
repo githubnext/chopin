@@ -59,6 +59,7 @@ import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
 import { SessionStatusView } from "../session-status-view";
+import { stripStatus } from "../session-status";
 import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
@@ -181,7 +182,7 @@ import type { ComposerModel } from "./use-model-choice";
 import type { PlannerPlace } from "./model-picker-state";
 import type { Typists } from "./typists";
 import type { RunnerOs } from "./os-chip";
-import type { SessionStatus } from "../session-status";
+import type { SessionAsked, SessionStatus } from "../session-status";
 
 export type ChatProps = {
 	/** The child document open beside this Chat, sent with a Planner message as its focus. */
@@ -542,7 +543,17 @@ export function Chat(
 	let [sendError, setSendError] = useState<SendFailure & { code?: string }>();
 	// chopin's ephemeral row: a message to it it could not take, said to this person alone.
 	let [note, setNote] = useState<{ text: string; code: string; ts: number }>();
+	// What asking for the session last answered, while no machine holds its Planner: a Retry's
+	// `chat:wake`, or a message refused because no machine will start it.
+	let [asked, setAsked] = useState<SessionAsked>();
+	useEffect(() => setAsked(undefined), [room]);
+	useEffect(() => {
+		if (plannerPlace !== "none") setAsked(undefined);
+	}, [plannerPlace]);
 	let noteRefusal = (failure: SendFailure & { code?: string }) => {
+		if (failure.code === "planner-not-attached" && plannerPlace === "none") {
+			setAsked({ asked: false, why: "no-machine" });
+		}
 		if (!refusedByChopin(failure.code)) return;
 		setNote({ text: failure.text, code: failure.code, ts: Math.floor(Date.now() / 1000) });
 	};
@@ -634,11 +645,12 @@ export function Chat(
 	let retrying = !!failed && retried?.entry === failed.entry && retried.refusal === undefined;
 	// Retry on a session that couldn't start asks for it again (`chat:wake`), sending nothing; the
 	// room's next word of it takes the strip's place, and the button waits for it.
+	let strip = stripStatus(session, plannerPlace === "none", asked);
 	let [waking, setWaking] = useState<SessionStatus>();
 	let wakeSession = wire
 		? () => {
-			setWaking(session);
-			wire.ask<Wire.Woke>("chat:wake").catch(() => setWaking(undefined));
+			setWaking(strip);
+			wire.ask<Wire.Woke>("chat:wake").then(setAsked, () => setWaking(undefined));
 		}
 		: undefined;
 	let failedView = failed
@@ -1537,7 +1549,7 @@ export function Chat(
 		!!sendBanner && !refusedByChopin(shownSend?.code),
 		!!failed,
 		!readonly && !archived,
-		!!agent && !!session,
+		!!agent && !!strip,
 	);
 	let leadNode = slot.lead === "send" && sendBanner
 		? (
@@ -1563,14 +1575,14 @@ export function Chat(
 				title={failedView.title}
 			/>
 		)
-		: slot.lead === "session" && session
+		: slot.lead === "session" && strip
 		? (
 			<SessionStatusView
 				density="strip"
 				id={bannerId}
 				onRetry={wakeSession}
-				retryDisabled={!composerReady || waking === session}
-				status={session}
+				retryDisabled={!composerReady || waking === strip}
+				status={strip}
 			/>
 		)
 		: undefined;

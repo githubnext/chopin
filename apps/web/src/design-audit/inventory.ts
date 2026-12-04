@@ -217,6 +217,7 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 					"machine-coming",
 					"no-machine",
 					"no-machine-of-size",
+					"unplaced",
 					"starting",
 					"moved",
 					"resumed",

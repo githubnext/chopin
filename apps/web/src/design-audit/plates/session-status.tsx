@@ -12,6 +12,7 @@ const STATES: Array<{ label: string; state: SessionState }> = [
 	{ label: "A machine coming", state: { kind: "machine-coming", os: "linux" } },
 	{ label: "No machine of its system", state: { kind: "no-machine", os: "windows" } },
 	{ label: "No machine of its size", state: { kind: "no-machine-of-size", os: "linux" } },
+	{ label: "No machine will start it", state: { kind: "unplaced" } },
 	{ label: "Starting", state: { kind: "starting" } },
 	{
 		label: "Starting, after a stop",
