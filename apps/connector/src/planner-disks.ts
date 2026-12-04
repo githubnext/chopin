@@ -13,6 +13,7 @@ import {
 	tokenFolder,
 } from "./workspace";
 import { removeQuietly } from "./background";
+import { shownText } from "./terminal-text";
 
 /** How long a Planner's disk is kept after its Planner last ran, when Chopin says nothing of it. */
 export const PLANNER_DISK_DAYS = 30;
@@ -212,7 +213,9 @@ function sayRemoved(
 ) {
 	output?.say(
 		output.style.dim(
-			`… Removed the disk of ${item.document}'s Planner (${item.repository}): ${why}. `
+			`… Removed the disk of ${shownText(item.document)}'s Planner (${
+				shownText(item.repository)
+			}): ${why}. `
 				+ "Any commits on it that were never pushed went with it.",
 		),
 	);

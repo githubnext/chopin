@@ -5,13 +5,13 @@ import { join, posix, win32 } from "node:path";
 import { execFile } from "node:child_process";
 import type { AgentFailure } from "./acp";
 import { type ConnectSettings, readConfig, updateConfig } from "./config";
-import { redacted } from "./connection";
 import { VERSION } from "./version";
 import { windowsArgument } from "./windows-argument";
 import { connectors, processStart } from "./workspace";
 import { programAt } from "./nvx";
 import { every } from "./background";
 import { userHome } from "./home";
+import { redacted } from "./terminal-text";
 export { programAt };
 
 /**

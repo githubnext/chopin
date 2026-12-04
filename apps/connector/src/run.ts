@@ -4,7 +4,7 @@ import { clockTime, withoutRetryLimit } from "@chopin/protocol/provider-wait";
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { Chat } from "@chopin/protocol";
 import { ConnectorError, remote } from "./mcp";
-import { ConnectorStopped, failureKind, redacted } from "./connection";
+import { ConnectorStopped, failureKind } from "./connection";
 import { errorCode } from "./machine";
 import { backoff, delay, RUN_GRACE_MS, runReports } from "./reconnect";
 import {
@@ -54,9 +54,8 @@ import {
 	tryAgainAt,
 } from "@chopin/protocol/agent-failure";
 import type { AgentInfo } from "./acp";
-import { createOutput } from "./output";
 import { blockedText, endingOf } from "./ending";
-import type { JobKind, Output } from "./output";
+import { createOutput, type JobKind, type Output } from "./output";
 import { ask, describePermission, permissionMemory } from "./permission";
 import type { Sandbox } from "./sandbox";
 import {
@@ -83,6 +82,7 @@ import { join } from "node:path";
 import type { RunOutcome } from "./workspace";
 import { implementationPrompt, liveImplementationPrompt, rebuildPrompt } from "./implementation";
 import { background } from "./background";
+import { redacted, shownText } from "./terminal-text";
 
 type Options = {
 	/** Called with the agent's name and version once it has answered ACP initialize. */
@@ -809,7 +809,12 @@ export async function runWork(
 			stderr(text) {
 				if (guest) return;
 				agentTail = [...agentTail, ...text.split("\n").filter(Boolean)].slice(-10);
-				output.agent(redacted(text, secrets()));
+				output.agent(
+					text.split("\n").map(line =>
+						shownText(line, { masked: line => redacted(line, secrets()) })
+					)
+						.join("\n"),
+				);
 			},
 		}).catch(async error => {
 			// A landed rebuild is done, whatever became of the turn its launch's end cut short.
@@ -927,9 +932,10 @@ export async function runWork(
 		if (stopped) output.stopped();
 		else if (chopinStop !== undefined) output.stopped(chopinStop);
 		else {
+			let masked = (text: string) => redacted(text, secrets());
 			output.failed(
-				redacted(said, secrets()),
-				agentTail.map(line => redacted(line, secrets())),
+				shownText(said, { masked }),
+				agentTail.map(line => shownText(line, { masked })),
 			);
 		}
 		background("let go of what a run held", release());

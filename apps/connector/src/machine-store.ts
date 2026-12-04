@@ -15,7 +15,7 @@ import {
 	passwordlessStoreUrl,
 	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
-import { failureCause, redacted } from "./connection";
+import { failureCause } from "./connection";
 import {
 	classifyConnectorError,
 	endRepositoryStore,
@@ -30,6 +30,7 @@ import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
 import { loopbackUrlInGuest } from "./nvx";
 import { background, later } from "./background";
+import { redacted, shownText } from "./terminal-text";
 
 /** The adapter releases agents here are given, as the Atomic they run. */
 export const STORE_ADAPTER_RANGE = "^0.10.30";
@@ -603,7 +604,9 @@ export async function launchStore(
 	} catch {}
 	options.output?.say(
 		options.output.style.dim(
-			`  This agent keeps its sessions on this machine: no login to its repository's database (${why}).`,
+			`  This agent keeps its sessions on this machine: no login to its repository's database (${
+				shownText(why ?? "")
+			}).`,
 		),
 	);
 	return undefined;
@@ -725,7 +728,10 @@ export function storeReport(
 	}
 	return {
 		failed: true,
-		line: `Chopin couldn't set up this machine's database for agent sessions: ${outcome.reason}. `
+		line:
+			`Chopin couldn't set up this machine's database for agent sessions: ${
+				shownText(outcome.reason)
+			}. `
 			+ "Pairing still worked. Agents here keep their sessions on this machine until a later "
 			+ "connect sets it up.",
 	};

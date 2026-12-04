@@ -5,7 +5,6 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { PlannerAssignment } from "@chopin/protocol/connector";
 import { checkedHow, startFailureKind } from "@chopin/protocol/planner-start";
-import { redacted } from "./connection";
 import { userHome } from "./home";
 import {
 	classifyConnectorError,
@@ -64,6 +63,7 @@ import {
 	stopLaunchStore,
 } from "./machine-store";
 import { background, later } from "./background";
+import { errorLine, redacted, shownText } from "./terminal-text";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
@@ -280,10 +280,9 @@ export function dispatchedPlanners(options: {
 		}
 		if (!backend.own && !options.signal.aborted) {
 			options.output.say(
-				`Stopped the Planner for ${named(backend)}: ${
-					typeof reason === "string" && reason.trim()
-						? reason.trim()
-						: "Chopin no longer asks this machine to run it."
+				`Stopped the Planner for ${shownText(named(backend))}: ${
+					(typeof reason === "string" && shownText(reason))
+					|| "Chopin no longer asks this machine to run it."
 				}`,
 			);
 		}
@@ -348,7 +347,9 @@ export function dispatchedPlanners(options: {
 							let now = () =>
 								options.output.say(
 									options.output.style.dim(
-										`… Starting the Planner for ${named(backend)} again now, as someone asked.`,
+										`… Starting the Planner for ${
+											shownText(named(backend))
+										} again now, as someone asked.`,
 									),
 								);
 							if (backend.hurried) {
@@ -517,7 +518,7 @@ async function leavePlanner(slot: string, sandbox: Sandbox, output: Output) {
 		output.say(
 			output.style.dim(
 				`… Couldn't remove the disk of a Planner that left this machine (${
-					redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+					errorLine(error)
 				}); chopin removes it when it starts again.`,
 			),
 		);
@@ -579,11 +580,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			coming?.();
 			if (signal.aborted) return;
 			if (!transient(classifyConnectorError(error))) {
-				let reason = redacted(
+				let reason = shownText(
 					connectorMessage(error) ?? (error instanceof Error ? error.message : String(error)),
-					values,
-				);
-				output.error(`Stopped the Planner for ${document}: ${reason}`);
+					{ masked: text => redacted(text, values) },
+				) || "Chopin refused.";
+				output.error(`Stopped the Planner for ${shownText(document)}: ${reason}`);
 				// Status shows it stopped, not still retrying an earlier failed start.
 				await options.failures?.failed({
 					kind: "planner",
@@ -596,7 +597,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			}
 			let wait = backoff(attempt++);
 			output.say(
-				output.style.dim(`… Can't get a Planner credential for ${document}; retrying in `)
+				output.style.dim(
+					`… Can't get a Planner credential for ${shownText(document)}; retrying in `,
+				)
 					+ output.style.dim(`${Math.ceil(wait / 1000)}s.`),
 			);
 			await pause(wait);
@@ -663,7 +666,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				{ ...options, document, id, repository, credential },
 				spare,
 				() => {
-					output.say(`› Planner for ${document} started.`);
+					output.say(`› Planner for ${shownText(document)} started.`);
 					return later("record a Planner that stayed up", healthyMs, () => {
 						let recorded = options.failures?.started(document);
 						if (reported) {
@@ -680,7 +683,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			if (ran.kind === "refused") {
 				// The machine can't push there: no spare is kept for the repository either.
 				options.spares?.refused(repository);
-				output.error(`Stopped the Planner for ${document}: ${ran.error.message}`);
+				output.error(
+					`Stopped the Planner for ${shownText(document)}: ${shownText(ran.error.message)}`,
+				);
 				await options.failures?.failed({
 					kind: "planner",
 					document,
@@ -700,7 +705,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			} else {
 				output.say(
 					output.style.dim(
-						`… Couldn't hand ${document} to the spare Planner (${ran.why}); starting it as before.`,
+						`… Couldn't hand ${shownText(document)} to the spare Planner (${
+							shownText(ran.why)
+						}); starting it as before.`,
 					),
 				);
 				launched = Date.now();
@@ -804,7 +811,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				if (signal.aborted) return;
 				if (error instanceof GitHubRefused) {
 					options.spares?.refused(repository);
-					output.error(`Stopped the Planner for ${shown}: ${error.message}`);
+					output.error(
+						`Stopped the Planner for ${shownText(shown)}: ${shownText(error.message)}`,
+					);
 					await options.failures?.failed({
 						kind: "planner",
 						document: shown,
@@ -851,7 +860,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				}
 			}
 			if (checkout) {
-				output.say(`› Planner for ${shown} started.`);
+				output.say(`› Planner for ${shownText(shown)} started.`);
 				// Its repository, cloned or registered, keeps a spare for the next new document; a guest's
 				// is no reason for the machine to keep one.
 				if (!guest) options.spares?.served(repository, tokenAsked);
@@ -904,7 +913,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				await stopLaunchStore(store);
 				clearTimeout(healthy);
 			} else {
-				output.error(`Can't start the Planner for ${shown}: ${outcome!.how}`);
+				output.error(
+					`Can't start the Planner for ${shownText(shown)}: ${shownText(outcome!.how)}`,
+				);
 			}
 		}
 		let { how, stderr, reason } = outcome!;
@@ -934,6 +945,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			...(await sessions)?.secrets() ?? [],
 			...values,
 		];
+		let masked = (text: string) => redacted(text, secrets);
 		let ended = Date.now();
 		let early = ended - launched < healthyMs;
 		streak = early ? streak + 1 : 0;
@@ -964,8 +976,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		}
 		output.say(
 			output.style.dim(
-				`… Planner for ${shown} exited (${redacted(how, secrets)})${
-					why ? `: ${plain(redacted(why, secrets))}` : ""
+				`… Planner for ${shownText(shown)} exited (${shownText(how, { masked })})${
+					why ? `: ${plain(shownText(why, { masked }))}` : ""
 				}; starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
@@ -1110,8 +1122,8 @@ async function onSpare(
 				let wait = backoff(attempt++);
 				output.say(
 					output.style.dim(
-						`… Couldn't get a GitHub token for ${repository} from Chopin (${
-							redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+						`… Couldn't get a GitHub token for ${shownText(repository)} from Chopin (${
+							errorLine(error)
 						}); its Planner runs without one meanwhile, trying again in ${
 							Math.ceil(wait / 1000)
 						}s.`,
@@ -1225,9 +1237,7 @@ async function prepareDisk(
 		error =>
 			options.output.say(
 				options.output.style.dim(
-					`… Couldn't make the disk for ${document}'s Planner: ${
-						redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
-					}`,
+					`… Couldn't make the disk for ${shownText(document)}'s Planner: ${errorLine(error)}`,
 				),
 			),
 	);
@@ -1240,11 +1250,6 @@ const REPORT_MS = 10_000;
 /** The longest reason or `how` told to Chopin, in characters. */
 const REASON_CHARS = 300;
 
-// Terminal colors and other control characters are what a backend's colored output adds.
-// oxlint-disable-next-line no-control-regex
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-// oxlint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/g;
 const TIMESTAMP =
 	/^\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s*/;
 /** A line that only announces the backend is leaving, which is never why. */
@@ -1252,12 +1257,12 @@ const LEAVING = /^(?:exiting|exited|shutting down|terminating|aborting|quitting)
 
 /**
  * The line of a backend's last stderr output that says why it exited: the last one that is not
- * blank and does not merely announce that it is exiting, without its colors or leading time, else
- * the last line. Undefined when it printed nothing.
+ * blank and does not merely announce that it is exiting, as the terminal shows it (see `shownText`)
+ * and without its leading time, else the last line. Undefined when it printed nothing.
  */
 export function startFailureReason(lines: string[]): string | undefined {
 	let cleaned = lines
-		.map(line => line.replace(ANSI, "").replace(TIMESTAMP, "").replace(CONTROL, " ").trim())
+		.map(line => shownText(line, { limit: Infinity }).replace(TIMESTAMP, "").trim())
 		.filter(Boolean);
 	return cleaned.findLast(line => !LEAVING.test(line)) ?? cleaned.at(-1);
 }
@@ -1272,10 +1277,10 @@ function plain(text: string, home = userHome()) {
 const LONGEST_LINE = 65_536;
 
 /**
- * Pass a backend's stdout or stderr on to this process's own a line at a time, with `secrets` and
- * anything token-shaped masked; `heard` hears the text as passed on. A line too long to hold whole
- * is dropped, a marker in its place, since a secret split across it could not be masked. Resolves
- * once the stream closes.
+ * Pass a backend's stdout or stderr on to this process's own a line at a time, each as the terminal
+ * shows it (see `shownText`), with `secrets` and anything token-shaped masked; `heard` hears the
+ * text as it came. A line too long to hold whole is dropped, a marker in its place, since a secret
+ * split across it could not be masked. Resolves once the stream closes.
  */
 export function passMasked(
 	stream: Readable,
@@ -1290,7 +1295,11 @@ export function passMasked(
 	let dropped = `[chopin: dropped a ${name} line longer than ${LONGEST_LINE} characters]`;
 	let pass = (text: string) => {
 		heard?.(text);
-		if (text && shown) process[name].write(redacted(text, secrets()));
+		if (!text || !shown) return;
+		let masked = (line: string) => redacted(line, secrets());
+		process[name].write(
+			text.replace(/[^\n]+/g, line => shownText(line, { limit: Infinity, masked })),
+		);
 	};
 	let pending = "";
 	let dropping = false;
@@ -1579,10 +1588,10 @@ export async function forgetPlannerDocument(options: {
 		...store ? [store.login.password] : [],
 	];
 	let fail = (detail: string) => {
-		let line = redacted(detail, secrets).replace(/\s+/g, " ").trim();
+		let line = shownText(detail, { masked: text => redacted(text, secrets) });
 		options.output?.say(
 			options.output.style.dim(
-				`… Couldn't let the Planner of ${options.document} clean up: ${line}`,
+				`… Couldn't let the Planner of ${shownText(options.document)} clean up: ${line}`,
 			),
 		);
 	};

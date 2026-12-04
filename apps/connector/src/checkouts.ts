@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { redacted } from "./connection";
 import { removePlantedRedirects } from "./git-directories";
 import { gitAsync, gitSync } from "./git-host";
 import { gitCredentials, type GitHubToken } from "./github-token";
 import { CLONES } from "./sandbox-policy";
 import { segment, workspace } from "./workspace";
+import { redacted } from "./terminal-text";
 
 /** What git says when it reached GitHub over SSH and had nothing to authenticate with. */
 const SSH_FAILURE =

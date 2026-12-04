@@ -22,6 +22,7 @@ import {
 } from "./reconnect";
 import { forgottenMessage } from "./told-chopin";
 import { background, later } from "./background";
+import { shownText } from "./terminal-text";
 
 type Api = Awaited<ReturnType<typeof remote>>;
 /** The calls a run makes; they go to whichever connection is current. */
@@ -74,39 +75,26 @@ function stopped(reason: Exclude<ErrorClass, "retry" | "forgotten">, error: unkn
 				: "This Chopin server needs a newer connector. Update it, then connect again."
 			: code === "repository-forbidden"
 			? "Chopin refused the connection: you no longer have push access to this repository."
-			: error instanceof Error
-			? redacted(error.message)
-			: "Connector failed");
+			: (error instanceof Error && shownText(error.message)) || "Connector failed");
 	return new ConnectorStopped(reason, message);
 }
 
-const USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
-const TOKEN =
-	/\b(?:gh[opsur]_|github_pat_|chopin_(?:[kmpr]|pk|ps|sc|mcp|launch)_|sk-)[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\b(Bearer\s+)\S{8,}/g;
-
 /**
- * `text` with URL credentials, token-shaped strings and each of the `secrets` it knows, such as
- * --env values and a Planner credential, masked, for the terminal. Secrets shorter than 8
- * characters are left, since they would mask ordinary words.
+ * An error message's first sentence, as the terminal shows it, since it can quote the server's
+ * words, and without the MCP client's prefixes.
  */
-export function redacted(text: string, secrets: string[] = []) {
-	// The longest first, so one that contains another is masked whole.
-	for (let secret of [...secrets].sort((a, b) => b.length - a.length)) {
-		if (secret.length >= 8) text = text.replaceAll(secret, "[redacted]");
-	}
-	return text
-		.replace(USERINFO, "$1[redacted]@")
-		.replace(TOKEN, (_match, bearer?: string) => `${bearer ?? ""}[redacted]`);
-}
-
-/** An error message's first sentence, without the MCP client's prefixes or any credentials. */
 function sentence(message: string) {
-	return redacted(message).split("\n")[0]!
+	return shownText(message.split("\n")[0]!)
 		.replace(/^Streamable HTTP error:\s*/, "")
 		.replace(/^Error POSTing to endpoint:\s*/, "")
 		.replace(/\.(\s.*)?$/, "")
 		.trim()
 		.slice(0, 120);
+}
+
+/** The server's error code for `error`, as the terminal shows it, where it has one. */
+function shownCode(error: unknown) {
+	return shownText(errorCode(error) ?? "") || undefined;
 }
 
 /**
@@ -115,7 +103,7 @@ function sentence(message: string) {
  * a restarting server sends no body, so the MCP client's own message can be empty.
  */
 export function failureCause(error: unknown) {
-	let code = errorCode(error);
+	let code = shownCode(error);
 	if (code) return code;
 	let fallback: string | undefined;
 	let current = error;
@@ -145,10 +133,10 @@ export function failureCause(error: unknown) {
  * error or anything it wraps as its `cause`.
  */
 export function failureKind(error: unknown) {
-	let code = errorCode(error);
+	let code = shownCode(error);
 	let current = error;
 	for (let depth = 0; current instanceof Error && depth < 5; depth++) {
-		code ??= errorCode(current);
+		code ??= shownCode(current);
 		let own = (current as { code?: unknown }).code;
 		// The MCP client's HTTP error carries its status as `code`; a refused registration as `status`.
 		let status = current instanceof StreamableHTTPError
