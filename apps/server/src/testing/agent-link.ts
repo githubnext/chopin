@@ -9,6 +9,7 @@ import { Sessions } from "../auth/session";
 import { PlannerAttachments } from "../harness/remote/attachments";
 import { admitAgent, AGENT_UPGRADE_HEADERS, openAgentSocket } from "../harness/remote/endpoint";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { holdsMachineMay } from "./machine-may";
 
 import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link/client";
 import type { AddressInfo, Socket } from "node:net";
@@ -256,7 +257,8 @@ export function linkServer(
 	planners?: MachinePlanners,
 	holds: {
 		attachments?: PlannerAttachments;
-		options?: PlannerAttachmentOptions;
+		/** Without a gate of their own, a test's holds ask storage's (`holdsMachineMay`). */
+		options?: Omit<PlannerAttachmentOptions, "machineMay"> & Partial<PlannerAttachmentOptions>;
 		catalogChanged?: AgentHooks["catalogChanged"];
 		turnHeld?: AgentHooks["turnHeld"];
 		flushed?: AgentHooks["flushed"];
@@ -272,7 +274,10 @@ export function linkServer(
 ) {
 	let links: AgentLink[] = [];
 	let sockets = new Set<ServerWebSocket<AgentSocketData>>();
-	let attachments = holds.attachments ?? new PlannerAttachments(auth, graceMs, holds.options);
+	let attachments = holds.attachments ?? new PlannerAttachments(auth, graceMs, {
+		...holds.options,
+		machineMay: holds.options?.machineMay ?? holdsMachineMay(auth.storage),
+	});
 	let server = Bun.serve<AgentSocketData>({
 		hostname: "127.0.0.1",
 		port: 0,

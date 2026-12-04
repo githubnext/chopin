@@ -5,6 +5,9 @@ import { GitHubTokenError } from "../../github/client";
 import { MachinePlanners } from "../../harness/remote/machine-planners";
 import { contractId, userAndChannel } from "../contract-support";
 import { PostgresStorage } from "./adapter";
+import { storedMachineMay } from "../../testing/machine-may";
+
+import type { MachinePlannerAuth } from "../../harness/remote/machine-planners";
 
 let url = process.env.TEST_DATABASE_URL;
 
@@ -76,12 +79,16 @@ if (url) {
 					refreshExpiresIn: 15_897_600,
 				},
 			});
+			/** What Planner credentials never ask of the hosted auth here: its config, sign-ins and GitHub. */
+			let unasked = {} as Pick<MachinePlannerAuth, "config" | "sessions" | "github">;
 			let planners = (storage: PostgresStorage, clock?: () => Date) =>
 				new MachinePlanners({
+					...unasked,
 					machines: machines(storage, []),
 					storage,
-					clock,
-				} as never);
+					...clock ? { clock } : {},
+					machineMay: storedMachineMay(storage.machines),
+				});
 			let withdrawn = await planners(first).issue(paired.machine, channelId);
 			let kept = await planners(first).issue(paired.machine, channelId);
 			await planners(first).withdraw(paired.machine.id, "another-document");

@@ -26,6 +26,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { handOut, RUN_AI_LAUNCH_MS } from "./launches";
 import { aiProxy } from "./proxy";
+import { storedMachineMay } from "../testing/machine-may";
 
 /**
  * A run on a paired machine handed its AI launch, end to end: Chopin's own credential store and
@@ -167,6 +168,7 @@ test.skipIf(!usable)(
 		let lease = await testLease(storage);
 		let credentials = new AiCredentials({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			lease: () => lease,
 			key: new Uint8Array(32).fill(5),
 			origin,

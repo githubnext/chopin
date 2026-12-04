@@ -1,7 +1,6 @@
 import { runnerHoldsOf } from "./runner-holds";
 
 import type { StoredMachine } from "../storage/model";
-import type { StorageAdapter } from "../storage/port";
 
 /**
  * Every kind of credential a machine is handed for a launch, or honoured with while the launch
@@ -37,7 +36,9 @@ export type MachineMay = (
  * person's machine as its own checks decide; a pool machine only for a launch that names its
  * document, while the machine is leased as that document's runner (`runnerHoldsOf`), and never
  * once it is spent. Where the launch's requester isn't known, as for a login a sweep finds, the
- * runner's own requester stands for it.
+ * runner's own requester stands for it. It is not the whole gate for a pool machine: from the step
+ * that owes a runner's spend until storage has it, storage still says yes, and only the runner
+ * state machine (`holds`, which the connector routes' gate asks too) says no.
  */
 export function machineMayOf(
 	machine: Pick<StoredMachine, "owner" | "revokedAt" | "spentAt" | "lease"> | undefined,
@@ -57,17 +58,4 @@ export function machineMayOf(
 		documentId,
 		requester ?? machine.lease?.userId ?? "",
 	);
-}
-
-/**
- * `MachineMay` as storage alone decides it (`machineMayOf`): what a module given no gate of its
- * own asks, so leaving the gate out never lets a machine hold more.
- */
-export function storedMachineMay(machines: Pick<StorageAdapter["machines"], "get">): MachineMay {
-	return async (machine, _purpose, documentId, requester) =>
-		machineMayOf(
-			typeof machine === "string" ? await machines.get(machine) : machine,
-			documentId,
-			requester,
-		);
 }

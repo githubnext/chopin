@@ -14,6 +14,7 @@ import { runnerKey } from "../experiments/runner-key";
 import { AiCredentials } from "./credentials";
 import { endLaunch } from "./launches";
 import { aiProxy } from "./proxy";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiProvider } from "@chopin/protocol/ai-credentials";
 import type { AiCredentialsOptions, AiLaunch, AiLaunchGrants } from "./credentials";
@@ -79,6 +80,7 @@ async function world(options: Partial<AiCredentialsOptions> = {}) {
 	let upstream = provider();
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		lease: () => lease,
 		key: new Uint8Array(32).fill(7),
 		origin: ORIGIN,
@@ -404,6 +406,7 @@ test("a run that ended without its end reaching Chopin sends nothing more, and i
 	// Moments later, once the launch is no longer one being taken up, the lease holder ends it.
 	let later = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		lease: (await testLeaseOf(storage))!,
 		key: new Uint8Array(32).fill(7),
 		origin: ORIGIN,
@@ -469,6 +472,7 @@ test("after a hand-over, the next process admits nothing for a run that ended or
 	let submitted: string[] = [];
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		lease: (await testLeaseOf(storage))!,
 		key: new Uint8Array(32).fill(7),
 		origin: ORIGIN,

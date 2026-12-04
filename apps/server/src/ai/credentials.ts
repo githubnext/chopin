@@ -16,7 +16,6 @@ import {
 	CopilotUnavailable,
 } from "./copilot";
 import { catalogOnly } from "./launches";
-import { storedMachineMay } from "../experiments/machine-may";
 import { AI_UPSTREAMS } from "./proxy";
 import {
 	beginSignIn,
@@ -366,10 +365,9 @@ export type AiCredentialsOptions = {
 	/**
 	 * The one gate every credential a machine is handed, and every use of a live one, passes
 	 * (`MachineMay`): a launch on a pool machine is given AI accounts, and its proxy calls answered,
-	 * only while the machine is its document's runner. Without it, storage alone decides
-	 * (`storedMachineMay`).
+	 * only while the machine is its document's runner.
 	 */
-	machineMay?: MachineMay;
+	machineMay: MachineMay;
 	/** The deployment's SESSION_ENCRYPTION_KEY, from which this store's own key is derived. */
 	key: Uint8Array;
 	/** Chopin's origin, where each provider's base URL points. */
@@ -658,7 +656,7 @@ export class AiCredentials {
 		this.#writer = options.writer ?? (() => true);
 		this.#lease = options.lease;
 		this.#ownerLive = options.ownerLive ?? (() => true);
-		this.#machineMay = options.machineMay ?? storedMachineMay(options.storage.machines);
+		this.#machineMay = options.machineMay;
 	}
 
 	/** The time by the clock deadlines are kept on, which the proxy's transport reads by default. */

@@ -4,7 +4,6 @@ import { decrypted, encrypted, imported } from "../auth/session";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
 import { StorageError } from "../storage/errors";
-import { storedMachineMay } from "../experiments/machine-may";
 
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { MachineMay } from "../experiments/machine-may";
@@ -71,10 +70,9 @@ type Options = {
 	/**
 	 * The one gate every credential a machine is handed, and every use of a live one, passes
 	 * (`MachineMay`): a login lasts only while its machine is not revoked, and one on a pool machine
-	 * only while the machine is its document's runner. Without it, storage alone decides
-	 * (`storedMachineMay`).
+	 * only while the machine is its document's runner.
 	 */
-	machineMay?: MachineMay;
+	machineMay: MachineMay;
 };
 
 /** The document a slot's launch is of; none for a spare, which serves no document yet. */
@@ -112,7 +110,7 @@ export class RepositoryStores {
 
 	constructor(options: Options) {
 		this.#options = options;
-		this.#machineMay = options.machineMay ?? storedMachineMay(options.storage.machines);
+		this.#machineMay = options.machineMay;
 		this.#started = options.clock().getTime();
 		this.#key = imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32)));
 	}

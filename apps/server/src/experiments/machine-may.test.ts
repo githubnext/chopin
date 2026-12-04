@@ -1,9 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { testLease } from "../storage/contract-support";
-import { machine } from "../storage/machine-contract";
-import { MemoryStorage } from "../storage/memory/adapter";
-import { machineMayOf, storedMachineMay } from "./machine-may";
+import { machineMayOf } from "./machine-may";
 import { runnerKey } from "./runner-key";
 
 import type { StoredMachine } from "../storage/model";
@@ -46,22 +43,5 @@ describe("whether a machine may hold a launch's credential", () => {
 	it("is no on a pool machine that is a spare, or spent", () => {
 		expect(machineMayOf({ owner: { kind: "pool" } } as StoredMachine, "D_1", "U_1")).toBe(false);
 		expect(machineMayOf(runner("D_1", { spentAt: NOW }), "D_1", "U_1")).toBe(false);
-	});
-
-	it("reads the machine from storage when it is given by id, as storage has it now", async () => {
-		let storage = new MemoryStorage();
-		let pooled = machine("U_1", { owner: { kind: "pool" }, repositories: [], autoRun: false });
-		delete pooled.credentials;
-		await storage.machines.create(pooled);
-		let may = storedMachineMay(storage.machines);
-		expect(await may("M_unknown", "ai-launch", "D_1", "U_1")).toBe(false);
-		expect(await may(pooled.id, "ai-launch", "D_1", "U_1")).toBe(false);
-		let lease = { key: runnerKey("D_1", "U_1"), document: "D_1", userId: "U_1" };
-		expect(await storage.machines.lease(await testLease(storage), pooled.id, lease, NOW)).toBe(
-			true,
-		);
-		expect(await may(pooled.id, "ai-launch", "D_1", "U_1")).toBe(true);
-		expect(await storage.machines.spend(pooled.id, NOW)).toBe(true);
-		expect(await may(pooled.id, "ai-launch", "D_1", "U_1")).toBe(false);
 	});
 });

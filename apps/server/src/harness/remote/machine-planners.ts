@@ -24,7 +24,6 @@ import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
 import { machineUser } from "../../storage/model";
-import { storedMachineMay } from "../../experiments/machine-may";
 
 import type { HostedAuth } from "../../auth/routes";
 import type { MachineMay } from "../../experiments/machine-may";
@@ -49,9 +48,9 @@ export type MachinePlannerAuth =
 		/**
 		 * The one gate every credential a machine is handed, and every use of a live one, passes
 		 * (`MachineMay`): a pool machine holds a Planner only while it is that document's runner, and
-		 * never once it is spent. Without it, storage alone decides (`storedMachineMay`).
+		 * never once it is spent.
 		 */
-		machineMay?: MachineMay;
+		machineMay: MachineMay;
 	};
 
 /**
@@ -97,7 +96,7 @@ export class MachinePlanners {
 
 	constructor(auth: MachinePlannerAuth) {
 		this.#auth = auth;
-		this.#machineMay = auth.machineMay ?? storedMachineMay(auth.storage.machines);
+		this.#machineMay = auth.machineMay;
 		auth.machines.issuer({
 			name: "Planner credentials and logins",
 			ended: machineId =>

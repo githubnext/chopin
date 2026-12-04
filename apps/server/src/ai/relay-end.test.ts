@@ -13,6 +13,7 @@ import { machine } from "../storage/machine-contract";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { aiProxy } from "./proxy";
+import { storedMachineMay } from "../testing/machine-may";
 
 const KEY = "sk-mona-openai-key-0123456789";
 
@@ -62,6 +63,7 @@ async function chopin() {
 	let upstream = `http://127.0.0.1:${openai.port}`;
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		lease: () => lease,
 		key: new Uint8Array(32).fill(4),
 		origin,

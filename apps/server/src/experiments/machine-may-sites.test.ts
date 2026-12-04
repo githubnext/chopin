@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { machineSites, unexcused } from "../testing/machine-may-sites";
+import { castOptions, machineSites, unexcused } from "../testing/machine-may-sites";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 import type { CredentialPurpose } from "./machine-may";
@@ -160,6 +160,35 @@ function serverSources(folder = ROOT): Array<{ file: string; text: string }> {
 	});
 }
 
+/**
+ * What issues or honours a machine's credential and must be handed the gate (`machineMay`): each
+ * class by the argument that holds its options, and each function by the argument that holds the
+ * sources it checks against.
+ */
+const GATED = {
+	classes: new Map([
+		["AiCredentials", 0],
+		["RepositoryStores", 0],
+		["MachinePlanners", 0],
+		["PlannerAttachments", 2],
+	]),
+	functions: new Map([["launchGitHubToken", 0], ["mintMcpToken", 0], ["liveMcpLaunch", 0], [
+		"liveRun",
+		0,
+	]]),
+};
+
+/** All of the server's TypeScript, its tests and what they stand in with included. */
+function everySource(folder = ROOT): Array<{ file: string; text: string }> {
+	return readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+		let path = join(folder, entry.name);
+		if (entry.isDirectory()) return everySource(path);
+		return entry.name.endsWith(".ts")
+			? [{ file: relative(ROOT, path), text: readFileSync(path, "utf8") }]
+			: [];
+	});
+}
+
 const CALLS = new Map(
 	Object.entries(CREDENTIAL_CALLS).flatMap(([purpose, calls]) =>
 		calls.map(call => [call, purpose] as const)
@@ -239,4 +268,33 @@ test("a site passes machineMay through its own function, or one of the same file
 	// Writing the field is no read of it.
 	expect(check("function write(m) { m.revokedAt = new Date(); return { spentAt: 1 }; }"))
 		.toEqual(clean);
+});
+
+test("nothing builds a module that issues or honours a machine's credential, nor hands one its sources, with a cast on its options, which would let its gate be left out", () => {
+	expect(castOptions(everySource(), GATED)).toEqual([]);
+});
+
+test("a cast on a gated module's options is found there, through the variable it comes from, and on a class that extends it", () => {
+	let found = castOptions([{
+		file: "a.ts",
+		text: `
+			new AiCredentials({ storage } as never);
+			let options = { storage } as unknown as AiCredentialsOptions;
+			new AiCredentials(options);
+			class Runner extends AiCredentials {}
+			new Runner(<never> { storage });
+			new PlannerAttachments(auth as never, 60_000, { machineMay });
+			new PlannerAttachments(auth, 60_000, { machineMay } as never);
+			launchGitHubToken(deps as never, machine, request);
+			launchGitHubToken(deps, machine as never, request);
+			new AiCredentials({ storage, machineMay });
+		`,
+	}], GATED);
+	expect(found).toEqual([
+		"a.ts:2: AiCredentials",
+		"a.ts:4: AiCredentials",
+		"a.ts:6: Runner",
+		"a.ts:8: PlannerAttachments",
+		"a.ts:9: launchGitHubToken",
+	]);
 });

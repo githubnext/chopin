@@ -71,6 +71,7 @@ import {
 } from "../../ai/launches";
 import { aiProxy } from "../../ai/proxy";
 import { turnFailureOf } from "../../chat/turn-failure";
+import { storedMachineMay } from "../../testing/machine-may";
 
 import type { AgentClient, AgentHandlers, TurnContext } from "@chopin/agent-link/client";
 import type { ActiveOwnerBinding } from "../../agent/active-owner";
@@ -3715,6 +3716,7 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		let upstream = `http://127.0.0.1:${openai.port}`;
 		let options: ConstructorParameters<typeof AiCredentials>[0] = {
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			lease: () => lease,
 			key: new Uint8Array(32).fill(3),
 			origin: "https://chopin.test",

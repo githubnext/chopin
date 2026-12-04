@@ -260,3 +260,69 @@ export function unexcused(sites: readonly MachineSite[], exceptions: ReadonlyMap
 		),
 	};
 }
+
+/** A class whose options must name the gate, or a function given its sources, by which argument. */
+export type GatedTakers = {
+	classes: ReadonlyMap<string, number>;
+	functions: ReadonlyMap<string, number>;
+};
+
+/**
+ * Where `files` build a module that issues or honours a machine's credential, or hand one its
+ * sources, with a cast on those options (`as`, or `<T>`), there or on the variable they come from:
+ * a cast lets a required gate be left out with no error. A class that extends one of `takers`'s is
+ * one of them too. Each as `file:line: name`.
+ */
+export function castOptions(
+	files: ReadonlyArray<{ file: string; text: string }>,
+	takers: GatedTakers,
+) {
+	let casts = new Set(["TSAsExpression", "TSTypeAssertion"]);
+	let unwrapped = (node: Node | undefined) => {
+		while (node?.type === "ParenthesizedExpression") node = node.expression as Node;
+		return node;
+	};
+	let named = [...takers.classes.keys(), ...takers.functions.keys()];
+	// A file that names none of them builds none, nor extends one.
+	return files.filter(({ text }) => named.some(name => text.includes(name))).flatMap(
+		({ file, text }) => {
+			let program = parse(text, { sourceType: "module", plugins: ["typescript"] })
+				.program as unknown as Node;
+			let classes = new Map(takers.classes);
+			let initial = new Map<string, Node>();
+			let visit = (node: Node, each: (node: Node) => void) => {
+				each(node);
+				for (let [, child] of children(node)) visit(child, each);
+			};
+			visit(program, node => {
+				if (
+					node.type === "VariableDeclarator" && (node.id as Node).type === "Identifier" && node.init
+				) {
+					initial.set((node.id as Node).name as string, node.init as Node);
+				}
+				let base = node.superClass as Node | undefined;
+				let at = base?.type === "Identifier" ? classes.get(base.name as string) : undefined;
+				if (at !== undefined && node.id) classes.set(keyName(node.id as Node)!, at);
+			});
+			let found: string[] = [];
+			visit(program, node => {
+				let callee = node.callee as Node | undefined;
+				let name = callee?.type === "Identifier" ? callee.name as string : undefined;
+				let at = name === undefined
+					? undefined
+					: node.type === "NewExpression"
+					? classes.get(name)
+					: node.type === "CallExpression"
+					? takers.functions.get(name)
+					: undefined;
+				if (at === undefined) return;
+				let given = unwrapped((node.arguments as Node[])[at]);
+				let from = given?.type === "Identifier"
+					? unwrapped(initial.get(given.name as string))
+					: given;
+				if (from && casts.has(from.type)) found.push(`${file}:${node.loc?.start.line}: ${name}`);
+			});
+			return found;
+		},
+	);
+}
