@@ -26,7 +26,11 @@ import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
  * token asked for as it would be. `CHOPIN_TEST_TIMER_FAILS=<file>`
  * makes a timer of its own throw, uncaught, once the file is there, as any of chopin's could. Never
  * built into a `chopin`, which reads the machine itself and starts agents only in NVX.
+ *
+ * It never runs this machine's service manager, whatever environment it was started with:
+ * CHOPIN_TEST_NO_REAL_SERVICE makes `chopin service`, `status` and `update` refuse it (`underTest`).
  */
+process.env.CHOPIN_TEST_NO_REAL_SERVICE = "1";
 if (process.env.CHOPIN_TEST_GUESTS !== "1") {
 	let send = globalThis.fetch;
 	globalThis.fetch = Object.assign(

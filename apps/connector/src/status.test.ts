@@ -674,7 +674,8 @@ test("status reports the HTTP status of a gateway that answers with an empty bod
 	);
 });
 
-// Run under a temporary HOME, so the service check sees no unit and runs nothing.
+// Under a temporary HOME; and chopin-on-host refuses this machine's service manager, so the service
+// is unknown, saying why, and nothing is read or run.
 test.skipIf(process.platform === "win32")(
 	"chopin status --json reads the base dir it is given and prints the report",
 	async () => {
@@ -704,7 +705,13 @@ test.skipIf(process.platform === "win32")(
 		expect(report).toMatchObject({
 			server: { origin: server.url, source: "CHOPIN_URL" },
 			machine: { paired: true, label: "build-box", check: "accepted" },
-			service: { state: "not-installed" },
+			service: {
+				state: "unknown",
+				detail: "chopin doesn't run this machine's service manager under bun test "
+					+ "(CHOPIN_TEST_NO_REAL_SERVICE is set). A test gives chopin a stand-in for it, as "
+					+ "Injected.host or the host it passes to installService and the rest: "
+					+ "recordingHost() in apps/connector/src/testing/service-host.ts.",
+			},
 			baseDir: directory,
 		});
 		expect(stdout).not.toContain(TOKEN);

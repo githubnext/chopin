@@ -57,18 +57,35 @@ function loads(node: Node, file: string) {
 	return moduleOf((node.arguments as Node[])[0], file);
 }
 
-/** Whether a call's injected argument is an object written out with a `host` that is something. */
+/**
+ * Whether a call's injected argument is an object written out whose `host`, as the object ends up,
+ * is something: its last `host`, with no spread or key only known as it runs after it, not a getter,
+ * and neither null nor undefined.
+ */
 function injectsHost(call: Node) {
 	let [argv, injected] = call.arguments as Node[];
 	if (argv?.type === "SpreadElement" || !injected) return false;
 	let object = bare(injected);
-	return object.type === "ObjectExpression" && (object.properties as Node[]).some(property => {
-		if (property.type !== "ObjectProperty") return false;
-		if (keyName(property.key as Node, !!property.computed) !== "host") return false;
-		let value = bare(property.value as Node);
-		return !(value.type === "Identifier" && value.name === "undefined")
-			&& !(value.type === "UnaryExpression" && value.operator === "void");
-	});
+	if (object.type !== "ObjectExpression") return false;
+	let properties = object.properties as Node[];
+	let named = (property: Node) =>
+		property.type === "SpreadElement"
+			? undefined
+			: keyName(property.key as Node, !!property.computed);
+	let at = properties.findLastIndex(property => named(property) === "host");
+	if (at < 0 || properties[at]!.type !== "ObjectProperty") return false;
+	if (properties.slice(at + 1).some(property => named(property) === undefined)) return false;
+	let value = bare(properties[at]!.value as Node);
+	return value.type !== "NullLiteral"
+		&& !(value.type === "Identifier" && value.name === "undefined")
+		&& !(value.type === "UnaryExpression" && value.operator === "void");
+}
+
+/** A pattern a name is given a value by, which `held` follows: a name, or a module's names taken. */
+function bindable(pattern: Node) {
+	let at = bare(pattern);
+	if (at.type === "AssignmentPattern") at = bare(at.left as Node);
+	return at.type === "Identifier" || at.type === "ObjectPattern";
 }
 
 /** What wraps an expression without changing its value: parentheses and TypeScript's assertions. */
@@ -98,8 +115,11 @@ function unwrapped(node: Node, parents: Node[]) {
  * Any name counts: imported, renamed, kept in another name, the module's namespace (`import * as`,
  * `import()` or `require()`, destructured or not), or a property of one by any key, computed or not.
  *
- * What it doesn't see, by design: it reads one module's syntax. A program it starts (`chopin
- * service …` in a child process) is refused by the real service manager under `bun test` instead.
+ * What it doesn't see, by design: it reads one module's syntax, never what a value is as it runs.
+ * - A wrapper in the module that passes on a host it is given (`(args, host?) => runCli(args,
+ *   { host })`) passes one, to this; whether its own callers give it one isn't followed.
+ * - A program it starts (`chopin service …` in a child process) is refused by the real service
+ *   manager under `bun test` (CHOPIN_TEST_NO_REAL_SERVICE) instead.
  */
 export function unhosted(source: string, file: string): string[] {
 	let program = parse(source, {
@@ -190,10 +210,13 @@ export function unhosted(source: string, file: string): string[] {
 			&& node.source && node.exportKind !== "type"
 			&& moduleOf(node.source as Node, file) !== undefined
 		) say("main.ts or service.ts re-exported:", node);
-		if (node.type === "VariableDeclarator" && node.init) {
+		// A property given a value is no name: what it holds is handed on, never followed.
+		if (node.type === "VariableDeclarator" && node.init && bindable(node.id as Node)) {
 			sites.push({ pattern: node.id as Node, value: node.init as Node });
 		}
-		if (node.type === "AssignmentExpression" && node.operator === "=") {
+		if (
+			node.type === "AssignmentExpression" && node.operator === "=" && bindable(node.left as Node)
+		) {
 			sites.push({ pattern: node.left as Node, value: node.right as Node });
 		}
 		for (let [, child] of children(node)) collect(child);
