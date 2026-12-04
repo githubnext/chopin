@@ -90,15 +90,13 @@ export function inspect(file: string, extracted: Extraction, policy: TokenPolicy
 /** The dark theme's token definitions, which own their literals as `@theme`'s do. */
 const NIGHT = 'CSS > :root[data-theme="dark"]';
 
-export function scan(
-	root: string,
-	read = (path: string) => readFileSync(path, "utf8"),
-): {
-	findings: Finding[];
-	files: number;
-	policy: TokenPolicy;
-	recorded: ReturnType<typeof verifyRecordedSources>;
-} {
+type Read = (path: string) => string;
+
+/**
+ * Every source of the design contract under `root`, each with what it declares, and the diagrams'
+ * typography foundation.
+ */
+function extractAll(root: string, read: Read) {
 	let recorded = verifyRecordedSources(root);
 	let files = sourceFiles(root, recorded.files);
 	let contents = files.map(path => ({ file: relative(root, path), content: read(path) }));
@@ -127,6 +125,11 @@ export function scan(
 			),
 		};
 	});
+	return { recorded, files, sources, foundation };
+}
+
+/** The tokens and utilities a declaration may use, from what every source declares. */
+function policyOf({ sources, foundation }: ReturnType<typeof extractAll>): TokenPolicy {
 	let canonical = new Map<string, string>();
 	for (let [name, value] of Object.entries(foundation?.variables ?? {})) canonical.set(name, value);
 	let aliases = new Map<string, string[]>();
@@ -147,7 +150,26 @@ export function scan(
 			utilities.add(rule.params);
 		});
 	}
-	let policy = { canonical, aliases, utilities, typographyProperties: foundation?.properties };
+	return { canonical, aliases, utilities, typographyProperties: foundation?.properties };
+}
+
+/** The policy `scan` checks every source against, without checking any. */
+export function loadPolicy(root: string): TokenPolicy {
+	return policyOf(extractAll(root, path => readFileSync(path, "utf8")));
+}
+
+export function scan(
+	root: string,
+	read: Read = path => readFileSync(path, "utf8"),
+): {
+	findings: Finding[];
+	files: number;
+	policy: TokenPolicy;
+	recorded: ReturnType<typeof verifyRecordedSources>;
+} {
+	let all = extractAll(root, read);
+	let { recorded, files, sources, foundation } = all;
+	let policy = policyOf(all);
 	let findings = sources.flatMap(({ file, extracted }) => {
 		if (file !== "packages/visuals/theme.css") return inspect(file, extracted, policy);
 		// Only direct token definitions own literals, the light theme's and the dark theme's;
