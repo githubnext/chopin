@@ -119,6 +119,8 @@ export class MemoryAiPlaceholderStore implements AiPlaceholderStore {
 			/** Throws unless `lease` is held now, as every cutoff must be written under it. */
 			assertLease: (lease: Lease) => void;
 			machineExists: (id: string) => boolean;
+			/** Whether `id` is a live machine whose token is `tokenHash`'s. */
+			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 			channelExists: (id: string) => boolean;
 			/** A document's archive generation while it is open, else undefined. */
 			generation: (channelId: string) => number | undefined;
@@ -146,7 +148,9 @@ export class MemoryAiPlaceholderStore implements AiPlaceholderStore {
 		if (
 			placeholders.some(placeholder =>
 				placeholder.channelId
-				&& this.deps.generation(placeholder.channelId) !== placeholder.generation
+					&& this.deps.generation(placeholder.channelId) !== placeholder.generation
+				|| placeholder.machineId && placeholder.machineTokenHash
+					&& !this.deps.machineHolds(placeholder.machineId, placeholder.machineTokenHash)
 			)
 		) return false;
 		for (let placeholder of placeholders) {

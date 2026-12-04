@@ -4,7 +4,7 @@ import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/pro
 import { MICROVMS } from "../../testing/microvms";
 
 import { ActiveOwnerBindings } from "../../agent/active-owner";
-import { Machines } from "../../auth/machines";
+import { MachineError, Machines } from "../../auth/machines";
 import { Sessions } from "../../auth/session";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../../experiments/routes";
 import { Router } from "../../http/router";
@@ -325,6 +325,38 @@ describe("a paired machine's Planner", () => {
 			expect(await planners.redeem(renewed)).toMatchObject({ channelId: channel.id });
 			raw.socket.close();
 		}
+	});
+
+	it("is handed no credential, and opens no link, for a machine token replaced while it was asked", async () => {
+		let { pair, credential, channel, machines, planners, storage } = await machineServer();
+		let member = await pair("member", "U_member");
+		let read = await machines.authenticate(member.token);
+		let issued = (await credential(member.token, channel.id)).body.token;
+		let replacement = "chopin_m_" + "R".repeat(43);
+		let hash = new Uint8Array(new Bun.CryptoHasher("sha256").update(replacement).digest());
+		await storage.machines.issueToken(member.machine.id, { tokenHash: member.machine.tokenHash }, {
+			hash,
+			issuedAt: new Date(),
+		});
+		let find = storage.plannerCredentials.find.bind(storage.plannerCredentials);
+		let reached = Promise.withResolvers<void>();
+		let held = Promise.withResolvers<void>();
+		storage.plannerCredentials.find = async (...args) => {
+			let found = await find(...args);
+			reached.resolve();
+			await held.promise;
+			return found;
+		};
+		let redeeming = planners.redeem(issued).catch(error => error);
+		await reached.promise;
+		await machines.authenticate(replacement);
+		held.resolve();
+		expect(await redeeming).toBeInstanceOf(MachineError);
+		storage.plannerCredentials.find = find;
+		let late = await planners.issue(read, channel.id).catch(error => error);
+		expect(late).toBeInstanceOf(MachineError);
+		expect(await storage.plannerCredentials.forDocument(member.machine.id, channel.id, new Date()))
+			.toEqual([]);
 	});
 
 	it("is closed with access-revoked as soon as the machine is disconnected", async () => {

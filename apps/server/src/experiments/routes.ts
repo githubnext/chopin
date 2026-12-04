@@ -816,9 +816,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
-	/** Revoke one of a person's machines. */
-	function revokeMachine(machineId: string, userId: string) {
-		return auth.machines.revoke(machineId, userId).catch((error: unknown) => {
+	/** Revoke one of a person's machines; with `token`, as the machine revoking itself with it. */
+	function revokeMachine(machineId: string, userId: string, token?: string) {
+		return auth.machines.revoke(machineId, userId, token).catch((error: unknown) => {
 			if (error instanceof MachineCutoffError) return error;
 			throw error;
 		});
@@ -2540,15 +2540,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				: about.sandbox?.engine === "none"
 				? { reason: about.sandbox.reason, ...about.sandbox.fix ? { fix: about.sandbox.fix } : {} }
 				: undefined;
-			if (problem) await auth.storage.machines.vmProblem(machine.id, problem);
+			if (problem) await auth.storage.machines.vmProblem(machine.id, problem, machine.tokenHash);
 			microvmsOnly(request, auth.config.origin, recommended);
 		}
 		let input = connectionSchema.parse(await body(request));
-		if (machine.vmProblem) await auth.storage.machines.vmProblem(machine.id);
+		if (machine.vmProblem) {
+			await auth.storage.machines.vmProblem(machine.id, undefined, machine.tokenHash);
+		}
 		// A connection says what its machine has and applies; one from before machine resources
 		// says nothing, and the Machines page asks to update it rather than offer limits it ignores.
 		if (!sameResources(about.resources, machine.resourceReport)) {
-			await auth.storage.machines.reportResources(machine.id, about.resources);
+			await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
 		}
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
@@ -2631,7 +2633,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				repository: checkout.repository,
 				commit: checkout.commit,
 				...(checkout.branch ? { branch: checkout.branch } : {}),
-			});
+			}, machine.tokenHash);
 		}
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
 		// opens whatever happens to them, and the sweep tries again.
@@ -3365,15 +3367,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** `chopin unpair`: the machine revokes itself with its own token. */
 	route("POST", "/api/connector/machine/revoke", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let machine = await auth.machines.revoker(bearer(request));
+		let token = bearer(request);
+		let machine = await auth.machines.revoker(token);
 		if (!machine) fail("machine-revoked");
+		// Revoked only while the token still is the machine's, checked in the write: one replaced since
+		// it was read here revokes nothing, and disconnects nothing.
 		let owner = machineUser(machine);
 		let revoked = owner === undefined
-			? await auth.machines.revokePool(machine.id).catch((error: unknown) => {
+			? await auth.machines.revokePool(machine.id, token).catch((error: unknown) => {
 				if (error instanceof MachineCutoffError) return error;
 				throw error;
 			})
-			: await revokeMachine(machine.id, owner);
+			: await revokeMachine(machine.id, owner, token);
+		if (!revoked) fail("machine-revoked");
 		await disconnectMachine(machine.id);
 		if (revoked instanceof MachineCutoffError) {
 			return cutoffIncomplete(revoked, "run `chopin unpair` again");
@@ -3420,7 +3426,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let reason = plainText(said.reason).slice(0, SANDBOX_TEXT_LIMIT);
 		let fix = said.fix && plainText(said.fix).slice(0, SANDBOX_TEXT_LIMIT);
 		if (!reason) fail("invalid-request");
-		await auth.storage.machines.vmProblem(machine.id, { reason, ...fix ? { fix } : {} });
+		await auth.storage.machines.vmProblem(
+			machine.id,
+			{ reason, ...fix ? { fix } : {} },
+			machine.tokenHash,
+		);
 		return json({ reported: true });
 	});
 	route("POST", "/api/connector/machine-store", async request => {
@@ -4608,7 +4618,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
 		if (!report || sameResources(report, connection.about?.resources)) return;
 		try {
-			await auth.storage.machines.reportResources(connection.machineId, report);
+			await auth.storage.machines.reportResources(
+				connection.machineId,
+				report,
+				connection.tokenHash,
+			);
 		} catch (error) {
 			console.error(
 				`chopin: could not record the resources of machine ${connection.machineId} -`,
@@ -5090,6 +5104,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					({ machine } = await connector(token));
 					control = await changed();
 				}
+				// Checked again just before it answers: a token replaced meanwhile gets no answer.
+				({ machine } = await connector(token));
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
 				let queued = async () => {
@@ -5124,6 +5140,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					({ machine } = await connector(token));
 					offered = await queued();
 				}
+				// Checked again just before it answers: a token replaced meanwhile gets no work.
+				({ machine } = await connector(token));
 				value = { ...offered ?? { waiting: true }, ...told(connection, machine) };
 			} else if (implementationRun || Object.hasOwn(implementationSchemas(false), name)) {
 				if (!implementation) fail("tool-forbidden");
@@ -5177,6 +5195,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					await connector(token);
 					value = await queued();
 				}
+				// Checked again just before it answers: a token replaced meanwhile gets no work.
+				await connector(token);
 				value = value ? { id: (value as { id: string }).id } : { waiting: true };
 			} else if (name === "claim_experiment") {
 				let id = z.string().uuid().parse(args.id);

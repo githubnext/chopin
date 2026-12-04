@@ -110,7 +110,7 @@ export class MachinePlanners {
 		);
 		let token = PREFIX + randomBytes(32).toString("base64url");
 		let expiresAt = now + PLANNER_CREDENTIAL_MS;
-		await this.#auth.storage.plannerCredentials.put({
+		let stored = await this.#auth.storage.plannerCredentials.put({
 			digest: digest(token),
 			machineId: machine.id,
 			channelId,
@@ -118,6 +118,7 @@ export class MachinePlanners {
 			...(requester === undefined ? {} : { requester }),
 			machineTokenHash: machine.tokenHash,
 		});
+		if (!stored) throw new MachineError("machine-revoked");
 		return { token, expiresAt };
 	}
 

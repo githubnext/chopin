@@ -300,6 +300,7 @@ export class MemoryStorage implements StorageAdapter {
 	readonly chatThreads: ChatThreadStore = this.#chatThreads;
 	readonly #plannerCredentials = new MemoryPlannerCredentialStore({
 		machineExists: id => this.#machines.has(id),
+		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
 		channelExists: id => this.#channels.has(id),
 		userExists: id => this.#users.has(id),
 	});
@@ -320,6 +321,7 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
+		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
 		channelExists: id => this.#channels.has(id),
 		generation: id => {
 			let found = this.#channels.get(id);

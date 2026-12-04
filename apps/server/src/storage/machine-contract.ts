@@ -47,6 +47,29 @@ export function machine(userId: string, overrides: Partial<CreateMachine> = {}):
 }
 
 const EPOCH = new Date(0);
+const AT = new Date("2026-01-07T03:04:05.000Z");
+
+/** Replaces a stored machine's token, as the first use of a new one does; answers its hash. */
+export async function replacedToken(storage: StorageAdapter, id: string) {
+	let found = (await storage.machines.get(id))!;
+	let hash = bytes(32);
+	await storage.machines.issueToken(id, { tokenHash: found.tokenHash }, {
+		hash,
+		issuedAt: new Date(),
+	});
+	let revision = found.credentials?.revision;
+	await storage.machines.replaceToken(
+		id,
+		{
+			tokenHash: found.tokenHash,
+			pendingHash: hash,
+			issuedAfter: EPOCH,
+			...revision === undefined ? {} : { revision },
+		},
+		revision === undefined ? undefined : { ciphertext: bytes(48, 9), revision: revision + 1 },
+	);
+	return hash;
+}
 
 export function machineContract(name: string, factory: StorageFactory) {
 	describe(`${name} machines`, () => {
@@ -429,6 +452,89 @@ export function machineContract(name: string, factory: StorageFactory) {
 					tokenIssuedAt: stored.issuedAt,
 					credentials,
 				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("revokes a machine for its own token only while it is its token, or its pending one in time", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				let lease = await testLease(storage);
+				let issuedAt = new Date("2026-01-05T03:04:05.000Z");
+				let pending = bytes(32);
+				await storage.machines.issueToken(input.id, { tokenHash: input.tokenHash }, {
+					hash: pending,
+					issuedAt,
+				});
+				let before = new Date(issuedAt.getTime() - 1_000);
+				let after = new Date(issuedAt.getTime() + 1_000);
+				let revoke = (hash: Uint8Array, pendingAfter: Date) =>
+					storage.machines.revoke(lease, input.id, userId, AT, { hash, pendingAfter });
+				expect(await revoke(bytes(32), before)).toBe(false);
+				expect(await revoke(pending, after)).toBe(false);
+				expect((await storage.machines.get(input.id))?.revokedAt).toBeUndefined();
+				expect(await revoke(pending, before)).toBe(true);
+				expect((await storage.machines.get(input.id))?.revokedAt).toEqual(AT);
+				let other = machine(userId);
+				await storage.machines.create(other);
+				let replaced = await replacedToken(storage, other.id);
+				expect(
+					await storage.machines.revoke(lease, other.id, userId, AT, {
+						hash: other.tokenHash,
+						pendingAfter: EPOCH,
+					}),
+				)
+					.toBe(false);
+				expect(
+					await storage.machines.revoke(lease, other.id, userId, AT, {
+						hash: replaced,
+						pendingAfter: EPOCH,
+					}),
+				)
+					.toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("records what a machine's token asks for only while it is still the live machine's token", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				let stale = input.tokenHash;
+				let token = await replacedToken(storage, input.id);
+				let seen = new Date("2026-01-06T03:04:05.000Z");
+				let problem = { reason: "No KVM." };
+				let report = { host: { processors: 8, memoryMib: 16_384 } } as never;
+				let repository = {
+					repositoryId: id("repository"),
+					repository: "octo-org/other",
+					commit: "b".repeat(40),
+				};
+				await storage.machines.seen(input.id, seen, stale);
+				await storage.machines.vmProblem(input.id, problem, stale);
+				await storage.machines.reportResources(input.id, report, stale);
+				await storage.machines.serve(input.id, repository, stale);
+				let unchanged = await storage.machines.get(input.id);
+				expect(unchanged?.lastSeenAt).toEqual(input.lastSeenAt);
+				expect(unchanged?.vmProblem).toBeUndefined();
+				expect(unchanged?.resourceReport).toBeUndefined();
+				expect(unchanged?.repositories).toEqual(input.repositories);
+				await storage.machines.seen(input.id, seen, token);
+				await storage.machines.vmProblem(input.id, problem, token);
+				await storage.machines.reportResources(input.id, report, token);
+				await storage.machines.serve(input.id, repository, token);
+				let changed = await storage.machines.get(input.id);
+				expect(changed?.lastSeenAt).toEqual(seen);
+				expect(changed?.vmProblem).toEqual(problem);
+				expect(changed?.resourceReport).toEqual(report);
+				expect(changed?.repositories).toEqual([...input.repositories, repository]);
 			} finally {
 				await storage.close();
 			}

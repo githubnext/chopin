@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { contractId as id, openedStorage, userAndChannel } from "./contract-support";
 import { StorageError } from "./errors";
 import { machineUser } from "./model";
-import { machine, owner } from "./machine-contract";
+import { machine, owner, replacedToken } from "./machine-contract";
 
 import type { StorageFactory } from "./contract-support";
 import type { AiCredentialRecord, AiPlaceholder } from "./model";
@@ -41,6 +41,8 @@ async function launched(storage: StorageAdapter) {
 		userId,
 		channelId,
 		machineId: input.id,
+		tokenHash: input.tokenHash,
+		replace: () => replacedToken(storage, input.id),
 		machineOwner: machineUser(input)!,
 		launchId,
 		launchDigest,
@@ -330,7 +332,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 		test("ends a launch, a machine's launches, and expired placeholders", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { placeholder, machineId, lease } = await launched(storage);
+				let { placeholder, machineId, lease, tokenHash, replace } = await launched(storage);
 				let first = placeholder();
 				let second = placeholder({ provider: "anthropic" });
 				let elsewhere = placeholder({ launchId: id("launch") });
@@ -347,11 +349,17 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiPlaceholders.find(second.digest, AT)).toBeUndefined();
 				expect(await storage.aiPlaceholders.find(elsewhere.digest, AT)).toEqual(elsewhere);
 
-				let token = bytes(32);
-				let replaced = placeholder({ launchId: id("launch"), machineTokenHash: bytes(32) });
+				let replaced = placeholder({ launchId: id("launch"), machineTokenHash: tokenHash });
 				let older = placeholder({ launchId: id("launch") });
+				expect(await storage.aiPlaceholders.put([replaced])).toBe(true);
+				expect(await storage.aiPlaceholders.put([older])).toBe(true);
+				let token = await replace();
+				// A launch asked for with the replaced token, written after it was replaced, stores nothing.
+				let late = placeholder({ launchId: id("launch"), machineTokenHash: tokenHash });
+				expect(await storage.aiPlaceholders.put([late])).toBe(false);
+				expect(await storage.aiPlaceholders.find(late.digest, AT)).toBeUndefined();
 				let current = placeholder({ launchId: id("launch"), machineTokenHash: token });
-				for (let stored of [replaced, older, current]) await storage.aiPlaceholders.put([stored]);
+				expect(await storage.aiPlaceholders.put([current])).toBe(true);
 				expect(await storage.aiPlaceholders.find(current.digest, AT)).toEqual(current);
 				let before = storage.aiPlaceholders.cutoffs();
 				expect(await storage.aiPlaceholders.deleteReplaced(lease, machineId, token)).toBe(2);

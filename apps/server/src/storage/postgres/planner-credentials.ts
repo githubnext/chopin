@@ -32,16 +32,22 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	) {}
 	put(credential: PlannerCredential) {
 		return this.run("save a Planner credential", async () => {
-			await this.sql`
+			let tokenHash = credential.machineTokenHash ?? null;
+			let stored = await this.sql<{ digest: Uint8Array }[]>`
 				INSERT INTO planner_credentials (
 					digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash
 				)
-				VALUES (
+				SELECT
 					${credential.digest}, ${credential.machineId}, ${credential.channelId},
-					${credential.expiresAt}, ${credential.requester ?? null},
-					${credential.machineTokenHash ?? null}
+					${credential.expiresAt}, ${credential.requester ?? null}, ${tokenHash}::bytea
+				WHERE ${tokenHash}::bytea IS NULL OR EXISTS (
+					SELECT 1 FROM machines
+					WHERE id = ${credential.machineId} AND token_hash = ${tokenHash}::bytea
+						AND revoked_at IS NULL
 				)
+				RETURNING digest
 			`;
+			return stored.length > 0;
 		});
 	}
 	find(digest: Uint8Array, now: Date) {

@@ -22,6 +22,16 @@ function hex(value: Uint8Array): string {
 	return Buffer.from(value).toString("hex");
 }
 
+/**
+ * Whether `token`, which asks for a write, is still the machine's token, or its pending one issued
+ * after `token.pendingAfter`; any write asks without one.
+ */
+function asks(found: StoredMachine, token?: { hash: Uint8Array; pendingAfter: Date }) {
+	return !token || hex(found.tokenHash) === hex(token.hash)
+		|| !!found.pendingToken && hex(found.pendingToken.hash) === hex(token.hash)
+			&& found.pendingToken.issuedAt > token.pendingAfter;
+}
+
 /** Whether a machine's token and pending token are `expected`'s. */
 function holds(found: StoredMachine, expected: MachineTokens) {
 	return hex(found.tokenHash) === hex(expected.tokenHash)
@@ -84,9 +94,13 @@ export class MemoryMachineStore implements MachineStore {
 			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 			.map(copy);
 	}
-	async seen(id: string, now: Date) {
+	/** Whether `id` is a live machine whose token, with `tokenHash`, is still that one. */
+	holds(id: string, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
-		if (found && !found.revokedAt) found.lastSeenAt = new Date(now);
+		return !!found && !found.revokedAt && (!tokenHash || hex(found.tokenHash) === hex(tokenHash));
+	}
+	async seen(id: string, now: Date, tokenHash?: Uint8Array) {
+		if (this.holds(id, tokenHash)) this.#machines.get(id)!.lastSeenAt = new Date(now);
 	}
 	async rotate(
 		id: string,
@@ -145,9 +159,9 @@ export class MemoryMachineStore implements MachineStore {
 		found.label = label;
 		return true;
 	}
-	async vmProblem(id: string, problem?: MachineVmProblem) {
+	async vmProblem(id: string, problem?: MachineVmProblem, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
-		if (!found || found.revokedAt) return;
+		if (!found || !this.holds(id, tokenHash)) return;
 		if (problem) found.vmProblem = { ...problem };
 		else delete found.vmProblem;
 	}
@@ -158,9 +172,9 @@ export class MemoryMachineStore implements MachineStore {
 		else found.resourceLimits = structuredClone(limits);
 		return true;
 	}
-	async reportResources(id: string, report?: ResourcesReport) {
+	async reportResources(id: string, report?: ResourcesReport, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
-		if (!found || found.revokedAt) return;
+		if (!found || !this.holds(id, tokenHash)) return;
 		if (report) found.resourceReport = structuredClone(report);
 		else delete found.resourceReport;
 	}
@@ -183,16 +197,31 @@ export class MemoryMachineStore implements MachineStore {
 			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 			.map(copy);
 	}
-	async revoke(lease: Lease, id: string, userId: string, now: Date) {
+	async revoke(
+		lease: Lease,
+		id: string,
+		userId: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	) {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
-		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
+		if (!found || machineUser(found) !== userId || found.revokedAt || !asks(found, token)) {
+			return false;
+		}
 		return this.#revoke(found, now);
 	}
-	async revokePool(lease: Lease, id: string, now: Date) {
+	async revokePool(
+		lease: Lease,
+		id: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	) {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
-		if (!found || found.owner.kind !== "pool" || found.revokedAt) return false;
+		if (!found || found.owner.kind !== "pool" || found.revokedAt || !asks(found, token)) {
+			return false;
+		}
 		return this.#revoke(found, now);
 	}
 	#revoke(found: StoredMachine, now: Date) {
@@ -201,9 +230,9 @@ export class MemoryMachineStore implements MachineStore {
 		this.revoked();
 		return true;
 	}
-	async serve(id: string, repository: MachineRepository) {
+	async serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
-		if (!found || found.revokedAt) return;
+		if (!found || !this.holds(id, tokenHash)) return;
 		if (found.repositories.some(value => value.repositoryId === repository.repositoryId)) return;
 		found.repositories.push(structuredClone(repository));
 	}

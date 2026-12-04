@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
 import { StorageError } from "./errors";
-import { machine, owner } from "./machine-contract";
+import { machine, owner, replacedToken } from "./machine-contract";
 
 import type { StorageFactory } from "./contract-support";
 import type { PlannerCredential } from "./model";
@@ -29,7 +29,14 @@ async function paired(storage: StorageAdapter) {
 		expiresAt,
 		...overrides,
 	});
-	return { channelId, machineId: input.id, credential, userId };
+	return {
+		channelId,
+		machineId: input.id,
+		credential,
+		userId,
+		tokenHash: input.tokenHash,
+		replace: () => replacedToken(storage, input.id),
+	};
 }
 
 export function plannerCredentialContract(name: string, factory: StorageFactory) {
@@ -84,7 +91,7 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 		test("forgets one credential, one machine's credentials for a document, or all of its own", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { channelId, machineId, credential } = await paired(storage);
+				let { channelId, machineId, credential, tokenHash, replace } = await paired(storage);
 				let other = (await userAndChannel(storage)).channelId;
 				let a = credential(later(900));
 				let b = credential(later(900));
@@ -99,10 +106,15 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.find(b.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.find(c.digest, AT)).toEqual(c);
 
-				let token = new Uint8Array(32).fill(5);
-				let replaced = credential(later(900), { machineTokenHash: new Uint8Array(32).fill(6) });
+				let replaced = credential(later(900), { machineTokenHash: tokenHash });
+				expect(await storage.plannerCredentials.put(replaced)).toBe(true);
+				let token = await replace();
+				// One asked for with the replaced token, written after it was replaced, is not stored.
+				let late = credential(later(900), { machineTokenHash: tokenHash });
+				expect(await storage.plannerCredentials.put(late)).toBe(false);
+				expect(await storage.plannerCredentials.find(late.digest, AT)).toBeUndefined();
 				let current = credential(later(900), { machineTokenHash: token });
-				for (let stored of [replaced, current]) await storage.plannerCredentials.put(stored);
+				expect(await storage.plannerCredentials.put(current)).toBe(true);
 				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
 				expect(await storage.plannerCredentials.deleteReplaced(machineId, token)).toBe(2);
 				expect(await storage.plannerCredentials.find(replaced.digest, AT)).toBeUndefined();

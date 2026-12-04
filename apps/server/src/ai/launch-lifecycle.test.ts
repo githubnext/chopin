@@ -505,6 +505,10 @@ test("a launch asked for with a machine token replaced since is given nothing mo
 		revision: 1,
 	}, { ciphertext: new Uint8Array(48).fill(2), revision: 2 });
 	expect(await served(stolen)).toEqual({ refused: "launch-ended" });
+	// One asked for with the replaced token before it was replaced, and stored after, gets nothing.
+	let late = await launch({ machineTokenHash: paired.tokenHash });
+	expect(late.grants).toEqual([]);
+	expect(late.ended).toBe(true);
 	let renewed = await launch({ machineTokenHash: replacement });
 	expect(await served(renewed)).toBe("served");
 	await credentials.machineTokenReplaced(paired.id, replacement);

@@ -57,6 +57,7 @@ import {
 	type Reach,
 	type StateEntry,
 	stateEntry,
+	stateVerdicts,
 } from "./windows-acl";
 import { configFile } from "./config";
 
@@ -202,15 +203,21 @@ export function machineFile(directory: string) {
  */
 export type StateAccess = {
 	/**
-	 * Refuses the folder `path`, as given, where it, or a folder it is in that chopin may change, is
-	 * a link, which protecting it would follow.
+	 * Refuses the folder `path`, as given, where it or a folder it is in is a link, or another account
+	 * may take a folder it is in away, or put another in its place.
 	 */
 	check(path: string): void;
 	/**
 	 * Makes the folder `path` reachable by chopin's user, SYSTEM and the Administrators alone, and
-	 * what it holds with it; answers how far others could reach it before.
+	 * what it holds with it; answers how far others could reach it before, and tells `before` so
+	 * before it changes it.
 	 */
-	protect(path: string): Reach;
+	protect(path: string, before: (reach: Reach) => void): Reach;
+	/** What was found of `path` before it was protected, by a chopin that stopped before it acted on it. */
+	recall(path: string): Reach;
+	/** Keeps `reach` for `path`, where only chopin's user may change it, until it is `forget`-ten. */
+	remember(path: string, reach: Reach): void;
+	forget(path: string): void;
 	/**
 	 * Whether chopin's user, SYSTEM or the Administrators own what is at `path`, never what a link
 	 * there leads to, how many names it has, whether it is a folder, and how far its own access lets
@@ -223,6 +230,7 @@ const WINDOWS_STATE: StateAccess = {
 	check: checkStatePath,
 	protect: protectStateFolder,
 	entry: stateEntry,
+	...stateVerdicts,
 };
 
 function stateAccess() {
@@ -243,19 +251,26 @@ async function stored(directory: string): Promise<Stored> {
  * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
  * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
  * profile included, where every signed-in account, a launch's among them, could read it otherwise.
- * The folder is taken as given: one that is a link, or is in one chopin may change, is refused.
- * What is directly in it that another account owns, or a file there with a second name, goes: a
- * launch that could write there before may have put it there, for chopin to write a token into or
- * read as its own. machine.json and config.json are left to `secureState`. Answers how far others
- * could reach the folder before. Throws, saying why, where it can't.
+ * The folder is taken as given (`StateAccess.check`), before it is made and once it is: one that is
+ * a link, or is in one, or that another account could take away or replace, is refused. What is
+ * directly in it that another account owns, or a file there with a second name, goes: a launch that
+ * could write there before may have put it there, for chopin to write a token into or read as its
+ * own. machine.json and config.json are left to `secureState`. Answers how far others could reach
+ * the folder before, or a chopin that stopped before it acted on that found they could, which is
+ * kept until it is (`StateAccess.remember`). Throws, saying why, where it can't.
  */
 export async function keepStatePrivate(directory: string, access = stateAccess()): Promise<Reach> {
-	if (access) access.check(directory);
+	access?.check(directory);
 	await mkdir(directory, { recursive: true, mode: 0o700 });
 	if (!access) return "none";
-	let reached: Reach;
+	access.check(directory);
+	let reached: Reach = "none";
 	try {
-		reached = access.protect(directory);
+		let kept = access.recall(directory);
+		access.protect(directory, found => {
+			reached = found === "write" || kept === "write" ? "write" : found === "read" ? "read" : kept;
+			if (reached !== "none") access.remember(directory, reached);
+		});
 	} catch (error) {
 		throw new Error(
 			`chopin keeps this machine's token in ${directory}, and couldn't make that folder yours alone (${
@@ -309,7 +324,8 @@ async function removeStranger(path: string) {
  */
 async function inspectState(directory: string, access: StateAccess | undefined) {
 	let reached = await keepStatePrivate(directory, access);
-	if (!access) return false;
+	let settle = () => access?.forget(directory);
+	if (!access) return { rotate: false, settle };
 	let token = access.entry(machineFile(directory));
 	let config = access.entry(configFile(directory));
 	let untrusted = [[machineFile(directory), token], [configFile(directory), config]] as const;
@@ -319,13 +335,17 @@ async function inspectState(directory: string, access: StateAccess | undefined) 
 		)
 	) {
 		for (let [path, entry] of untrusted) if (entry) await removeStranger(path);
+		settle();
 		throw new Error(
 			`Other Windows accounts could change ${directory}, or what chopin keeps in it, so chopin removed `
 				+ "this machine's token and settings there: a launch could have changed them. Revoke this "
 				+ `machine on Chopin's Machines page, then run \`${SELF} pair\` and connect again.`,
 		);
 	}
-	return !!token && (reached === "read" || token.reach === "read" || token.links > 1);
+	return {
+		rotate: !!token && (reached === "read" || token.reach === "read" || token.links > 1),
+		settle,
+	};
 }
 
 /**
@@ -334,7 +354,9 @@ async function inspectState(directory: string, access: StateAccess | undefined) 
  * read are marked to be replaced (`rotate`), and machine.json is written anew, with one name.
  */
 export async function secureState(directory: string, access = stateAccess()) {
-	if (await inspectState(directory, access)) await update(directory, () => {}, access, true);
+	let { rotate, settle } = await inspectState(directory, access);
+	if (rotate) await update(directory, () => {}, access, true);
+	settle();
 }
 
 /**
@@ -377,7 +399,8 @@ async function update(
 	access = stateAccess(),
 	rotate = false,
 ) {
-	let replace = await inspectState(directory, access) || rotate;
+	let inspected = await inspectState(directory, access);
+	let replace = inspected.rotate || rotate;
 	let lock = `${machineFile(directory)}.lock`;
 	let deadline = Date.now() + LOCK_WAIT_MS;
 	let file;
@@ -406,6 +429,7 @@ async function update(
 		if (replace) { for (let server of Object.values(value.servers)) server.rotate = true; }
 		change(value);
 		await save(directory, value);
+		inspected.settle();
 	} finally {
 		await file.close().catch(() => {});
 		await rm(lock, { force: true });

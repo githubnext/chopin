@@ -1,6 +1,16 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
-import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import {
+	closeSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 /**
  * Folders the connector keeps on Windows, made and checked without following links: a folder is
@@ -477,71 +487,33 @@ function othersReach(handle: number, path: string): Reach {
 	});
 }
 
-let mine: Set<string> | undefined;
+/** TrustedInstaller, which owns Windows' own folders, as C:\'s may be. */
+const INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-/** The SIDs this process acts as: its user's, and its token's enabled groups'. */
-function mySids(): Set<string> {
-	if (mine) return mine;
-	let k = api();
-	let token = new BigUint64Array(1);
-	// TOKEN_QUERY.
-	if (!k.OpenProcessToken(k.GetCurrentProcess(), 0x8, ptr(token))) {
-		throw new Error(`Couldn't read which Windows groups chopin runs in (${k.GetLastError()}).`);
-	}
-	try {
-		let size = new Uint32Array(1);
-		// TokenGroups.
-		k.GetTokenInformation(Number(token[0]) as never, 2, null, 0, ptr(size));
-		let groups = new BigUint64Array(Math.ceil(size[0]! / 8));
-		if (
-			!k.GetTokenInformation(
-				Number(token[0]) as never,
-				2,
-				ptr(groups),
-				groups.byteLength,
-				ptr(size),
-			)
-		) {
-			throw new Error(`Couldn't read which Windows groups chopin runs in (${k.GetLastError()}).`);
-		}
-		let sids = new Set([currentUserSid()]);
-		// TOKEN_GROUPS: how many, then each group's SID_AND_ATTRIBUTES, its SID's address and its
-		// attributes, from the eighth byte.
-		let at = ptr(groups);
-		for (let index = 0; index < read.u32(at, 0); index++) {
-			let attributes = read.u32(at, 8 + index * 16 + 8);
-			// SE_GROUP_ENABLED, and not SE_GROUP_USE_FOR_DENY_ONLY.
-			if (!(attributes & 0x4) || attributes & 0x10) continue;
-			let sid = sidText(read.ptr(at, 8 + index * 16));
-			if (sid) sids.add(sid);
-		}
-		return mine = sids;
-	} finally {
-		k.CloseHandle(Number(token[0]) as never);
-	}
-}
+/** What takes a folder away: DELETE, WRITE_DAC, WRITE_OWNER and GENERIC_ALL. */
+const REMOVES = 0x10000 | 0x40000 | 0x80000 | 0x10000000;
 
 /**
- * Whether this process may change the folder `path`, or what it holds: it owns it, so may change
- * its access, or its access lets this process's user or one of its groups change it. A folder it
- * can't read the access of is not.
+ * Whether an account other than chopin's user, SYSTEM, the Administrators or TrustedInstaller may do
+ * any of `rights` to the folder `path` itself: it owns it, so may change its access, or an entry of
+ * its access that applies to the folder itself lets it. One whose access chopin may not read
+ * counts as letting them.
  */
-function changeable(path: string) {
+function othersMay(path: string, rights: number) {
 	let k = api();
 	let name = wide(path);
 	// READ_CONTROL; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
 	// FILE_FLAG_OPEN_REPARSE_POINT.
 	let handle = k.CreateFileW(ptr(name), 0x20000, 0x7, null, 3, 0x02000000 | 0x00200000, null);
-	if (!valid(handle)) return false;
+	if (!valid(handle)) return true;
 	try {
-		let sids = mySids();
+		let trusted = new Set([currentUserSid(), ...TRUSTED, INSTALLER, "S-1-3-4"]);
 		return withSecurity(handle as number, path, (owner, acl) => {
-			if (!acl || owner && sids.has(owner)) return true;
+			if (!acl || !owner || !trusted.has(owner)) return true;
 			for (let entry of entries(acl, path)) {
 				// INHERIT_ONLY_ACE applies to what the folder holds, not to it.
-				if (entry.flags & 0x8 || !(entry.mask & WRITES)) continue;
-				if (entry.type !== 0 && entry.type !== 1) return true;
-				if (entry.type === 0 && entry.sid && sids.has(entry.sid)) return true;
+				if (entry.flags & 0x8 || !(entry.mask & rights) || entry.type === 1) continue;
+				if (entry.type !== 0 || !entry.sid || !trusted.has(entry.sid)) return true;
 			}
 			return false;
 		});
@@ -551,28 +523,48 @@ function changeable(path: string) {
 }
 
 /**
- * Refuses chopin's state folder `path`, as given, where it, or a folder it is in that this process
- * may change, is a link (a junction or a symbolic link): protecting it, and keeping the token in
- * it, would land in what the link leads to. A link where this process may change nothing, as
- * Windows' own are, is followed.
+ * Refuses chopin's state folder `path`, as given, unless nothing on its way can lead chopin, or
+ * the token, anywhere else: neither it nor any folder it is in is a link (a junction or a symbolic
+ * link), and no other account may take any folder it is in away, nor put another in its place. That
+ * is, none may delete, rename, or change the access of a folder it is in (DELETE, WRITE_DAC,
+ * WRITE_OWNER, owning it), nor delete what that folder's own parent holds (FILE_DELETE_CHILD), up to
+ * the volume. A folder under C:\'s top made by a person, as C:\tools, lets every account change it,
+ * so it is refused; one at C:\'s top itself, or under the profile, is not. What isn't there yet is
+ * checked once it is made.
  */
 export function checkStatePath(path: string) {
 	let k = api();
-	for (let at = resolve(path), first = true;; first = false) {
-		let parent = dirname(at);
-		let attributes = k.GetFileAttributesW(ptr(wide(at)));
+	let chain: string[] = [];
+	for (let at = resolve(path);; at = dirname(at)) {
+		chain.push(at);
+		if (dirname(at) === at) break;
+	}
+	let there = chain.map(at => k.GetFileAttributesW(ptr(wide(at))));
+	for (let [index, at] of chain.entries()) {
 		// INVALID_FILE_ATTRIBUTES for what isn't there yet; FILE_ATTRIBUTE_REPARSE_POINT.
-		if (
-			attributes !== 0xffffffff && attributes & 0x400
-			&& (first || parent === at || changeable(parent))
-		) {
+		if (there[index] !== 0xffffffff && there[index]! & 0x400) {
 			throw new Error(
 				`${at} is a link, which chopin never follows to keep this machine's token. Give a folder `
-					+ "of your own with --base-dir or CHOPIN_HOME.",
+					+ "under your profile with --base-dir or CHOPIN_HOME.",
 			);
 		}
-		if (parent === at) return;
-		at = parent;
+	}
+	for (let [index, at] of chain.entries()) {
+		let parent = chain[index + 1];
+		if (!parent || there[index] === 0xffffffff) continue;
+		// The state folder's own access is replaced as it is protected.
+		let taken = index > 0 && othersMay(at, REMOVES)
+			? at
+			: othersMay(parent, 0x40 | REMOVES)
+			? parent
+			: "";
+		if (taken) {
+			throw new Error(
+				`Other Windows accounts may rename or replace ${taken}, which ${path} is in, so chopin won't `
+					+ "keep this machine's token there. Give a folder under your profile with --base-dir or "
+					+ "CHOPIN_HOME.",
+			);
+		}
 	}
 }
 
@@ -583,9 +575,9 @@ export function checkStatePath(path: string) {
  * account among them). Made where it isn't there yet. Set through a handle to the folder itself,
  * never what a link in its place leads to; Windows carries the change to what is inside, which
  * keeps its own entries (what chopin lends there). Answers how far others could reach it, or what
- * it holds, before (`Reach`).
+ * it holds, before (`Reach`), and tells `before` so before it changes it.
  */
-export function protectStateFolder(path: string): Reach {
+export function protectStateFolder(path: string, before?: (reach: Reach) => void): Reach {
 	let k = api();
 	try {
 		mkdirSync(path, { recursive: true });
@@ -602,6 +594,7 @@ export function protectStateFolder(path: string): Reach {
 		// PROTECTED_DACL_SECURITY_INFORMATION, carried to what is inside.
 		return asOwnFolder(path, 0x20000 | 0x40000, handle => {
 			let reached = othersReach(handle, path);
+			before?.(reached);
 			let error = k.SetSecurityInfo(
 				handle as never,
 				1,
@@ -664,4 +657,45 @@ export function stateEntry(path: string): StateEntry | undefined {
 	} finally {
 		k.CloseHandle(handle);
 	}
+}
+
+/**
+ * What chopin found of each state folder before it protected it (`Reach`), kept until it acted on
+ * it, so a chopin that stopped in between acts on it at its next start: in a folder of its own in
+ * the profile, which only its user, SYSTEM and the Administrators may change.
+ */
+export const stateVerdicts = {
+	recall(path: string): Reach {
+		let kept: string;
+		try {
+			kept = readFileSync(verdictFile(path), "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "none";
+			throw error;
+		}
+		return kept === "read" ? "read" : "write";
+	},
+	remember(path: string, reach: Reach) {
+		let file = openSync(verdictFile(path), "w", 0o600);
+		try {
+			writeSync(file, reach);
+			fsyncSync(file);
+		} finally {
+			closeSync(file);
+		}
+	},
+	forget(path: string) {
+		rmSync(verdictFile(path), { force: true });
+	},
+};
+
+function verdictFile(path: string) {
+	let folder = join(
+		process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"),
+		"chopin",
+		"state-verdicts",
+	);
+	mkdirSync(dirname(folder), { recursive: true });
+	makePrivateFolder(folder, true);
+	return join(folder, createHash("sha256").update(resolve(path).toLowerCase()).digest("hex"));
 }
