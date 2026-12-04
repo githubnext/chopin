@@ -68,6 +68,12 @@ import {
 const STOP_GRACE_MS = 5000;
 /** The longest a launch holds its gate slot without hearing its workload start. */
 const BOOT_SLOT_MS = 60_000;
+/**
+ * How long a Planner Chopin withdrew as it yields (see `PlannerControl.yielded`) has to exit by
+ * itself before it is stopped. Chopin has closed its link, which a backend closes its sessions and
+ * exits on; a microVM's backend hears no signal of the connector's (`stopBackend` ends the VM).
+ */
+export const YIELD_CLOSE_MS = 30_000;
 
 /**
  * Split a `--planner-command` line into its words as a POSIX shell would, without expanding
@@ -168,6 +174,12 @@ function named(backend: { url: string; guest?: string }) {
  * `unchanged` hears an answer that changed nothing, so one that leaves it out withdraws it.
  * `retry` names the documents a person asked to have started again now: one that exited starts
  * without waiting out its backoff, and one that is running is left as it is.
+ *
+ * A Planner Chopin withdraws as it yields (`yielded`) has `YIELD_CLOSE_MS` to exit by itself before
+ * it is stopped, and its slot goes once it has (see `servePlanner`). `leaving` names each withdrawn
+ * document until its launch here has gone; a document placed here again meanwhile starts after it.
+ * `changed` has the Planner poll asked again at once when a backend exits by itself or a withdrawn
+ * one has gone, so Chopin hears it without waiting out the poll.
  */
 export function dispatchedPlanners(options: {
 	url: string;
@@ -199,6 +211,8 @@ export function dispatchedPlanners(options: {
 	 * was deleted, rather than at the next hourly sweep.
 	 */
 	withdrawn?: (id: string) => void;
+	/** How long a yielded Planner has to exit by itself (`YIELD_CLOSE_MS`); for tests. */
+	yieldCloseMs?: number;
 }) {
 	type Backend = {
 		url: string;
@@ -213,6 +227,8 @@ export function dispatchedPlanners(options: {
 		hurried?: boolean;
 		/** Its document's id where its Planner runs as a guest's, whose address names its title. */
 		guest?: string;
+		/** Chopin withdrew it as it yields: it doesn't start again, and its slot goes with it. */
+		yielded?: boolean;
 	};
 	let running = new Map<string, Backend>();
 	let own = new Set(options.documents);
@@ -221,11 +237,34 @@ export function dispatchedPlanners(options: {
 	 * among them, which a drain waits for.
 	 */
 	let serving = new Set<Promise<void>>();
-	let withdraw = (id: string, backend: Backend, reason?: string) => {
+	/** Withdrawn backends whose launch hasn't gone yet, by document id: what the poll's `leaving` names. */
+	let departing = new Map<string, Backend>();
+	let changes = new AbortController();
+	/** The Planner poll is asked again at once (see `changed`). */
+	let changed = () => {
+		let now = changes;
+		changes = new AbortController();
+		now.abort();
+	};
+	let withdraw = (id: string, backend: Backend, reason?: string, yielded = false) => {
 		running.delete(id);
-		backend.stop.abort();
+		let late: ReturnType<typeof setTimeout> | undefined;
+		if (yielded && !backend.own) {
+			backend.yielded = true;
+			// One that exited by itself waits on Chopin's answer, which this is.
+			if (backend.exited) backend.exited(false);
+			else if (backend.hurry) backend.stop.abort();
+			else {
+				late = setTimeout(() => backend.stop.abort(), options.yieldCloseMs ?? YIELD_CLOSE_MS);
+				late.unref?.();
+			}
+		} else backend.stop.abort();
 		if (!backend.own) {
+			departing.set(id, backend);
 			void backend.served.catch(() => {}).then(() => {
+				clearTimeout(late);
+				if (departing.get(id) === backend) departing.delete(id);
+				changed();
 				if (!options.signal.aborted) options.withdrawn?.(id);
 			});
 		}
@@ -245,13 +284,21 @@ export function dispatchedPlanners(options: {
 		);
 	return {
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
-		assign(planners: PlannerAssignment[], stopped?: Record<string, string>, retry?: string[]) {
+		leaving: () => [...departing.keys()],
+		changed: () => changes.signal,
+		assign(
+			planners: PlannerAssignment[],
+			stopped?: Record<string, string>,
+			retry?: string[],
+			yielded?: string[],
+		) {
 			let wanted = new Map(planners.map(value => [value.id, value]));
 			let now = new Set(retry);
+			let yielding = new Set(yielded);
 			for (let [id, backend] of running) {
 				let planner = wanted.get(id);
 				if (!planner) {
-					withdraw(id, backend, stopped?.[id]);
+					withdraw(id, backend, stopped?.[id], yielding.has(id));
 					continue;
 				}
 				// A renamed document keeps its id; Chopin names its new address.
@@ -269,6 +316,8 @@ export function dispatchedPlanners(options: {
 				let mine = own.has(id) || own.has(planner.url);
 				let backend: Backend = { url: planner.url, own: mine, stop, served: Promise.resolve() };
 				let signal = AbortSignal.any([options.signal, stop.signal]);
+				// Placed here again while its last launch here is still going: it starts once that has.
+				let before = departing.get(id)?.served.catch(() => {});
 				if (!mine) {
 					backend.served = servePlanner({
 						...options,
@@ -276,6 +325,8 @@ export function dispatchedPlanners(options: {
 						address: () => backend.url,
 						id: planner.id,
 						signal,
+						yielded: () => backend.yielded === true,
+						...before ? { after: before } : {},
 						heardGuest: guest => {
 							let was = backend.guest;
 							backend.guest = guest ? planner.id : undefined;
@@ -312,6 +363,8 @@ export function dispatchedPlanners(options: {
 								backend.exited = answer;
 								signal.addEventListener("abort", stopped, { once: true });
 								if (signal.aborted) stopped();
+								// The poll no longer names it: Chopin hears so now.
+								else changed();
 							}),
 					});
 				}
@@ -343,8 +396,9 @@ export function dispatchedPlanners(options: {
 			if (withdrawn) record();
 		},
 		async stop() {
-			for (let backend of running.values()) backend.stop.abort();
-			await Promise.all([...running.values()].map(backend => backend.served));
+			let all = [...running.values(), ...departing.values()];
+			for (let backend of all) backend.stop.abort();
+			await Promise.all(all.map(backend => backend.served));
 			running.clear();
 			await options.chosen?.record([]);
 		},
@@ -393,11 +447,19 @@ type ServedPlanner = {
 	pause?: (ms: number) => Promise<void>;
 	/** Hears whether each of its launches is a guest's, as its credential says. */
 	heardGuest?: (guest: boolean) => void;
+	/** Its last launch here, withdrawn and still going: it starts once that has gone. */
+	after?: Promise<void>;
+	/**
+	 * Whether Chopin withdrew it as it yields: once its backend exits it doesn't start again, and its
+	 * slot goes, an owner's too, as it goes on elsewhere from its repository's session store.
+	 */
+	yielded?: () => boolean;
 };
 
 /**
- * Guest Planners' disks still being removed, by slot: the next guest Planner of the same document
- * here, as one Chopin asks for again at once, starts once its predecessor's disk is gone.
+ * Planners' slots still being removed (a guest's, or one that yielded), by slot: the next guest
+ * Planner of the same document here, as one Chopin asks for again at once, starts once its
+ * predecessor's disk is gone.
  */
 let leaving = new Map<string, Promise<void>>();
 
@@ -406,17 +468,20 @@ let leaving = new Map<string, Promise<void>>();
  * other than the machine's owner, keeps its disk in `<base>/guests/planners` (see `guests.ts`), which
  * goes once it no longer runs here: Chopin stopped asking this machine for it, the machine left
  * Chopin, or the connector stops. It starts again on any machine from its sessions in its
- * repository's database.
+ * repository's database. An owner's Planner's slot goes too once Chopin withdrew it as it yields:
+ * it goes on elsewhere from its repository's session store, and a disk kept here would be behind it
+ * when it comes back.
  */
 async function servePlanner(options: ServedPlanner) {
-	let place: GuestPlace = {};
+	await options.after;
+	let place: PlannerPlace = {};
 	try {
 		await runPlanner(options, place);
 	} finally {
 		if (place.launch) await endGuestLaunch(place.launch).catch(() => {});
-		let slot = place.guest;
+		let slot = place.guest ?? (options.yielded?.() ? place.slot : undefined);
 		if (slot) {
-			let left = leaveGuestPlanner(slot, options.sandbox, options.output);
+			let left = leavePlanner(slot, options.sandbox, options.output);
 			leaving.set(slot, left);
 			await left;
 			if (leaving.get(slot) === left) leaving.delete(slot);
@@ -424,8 +489,11 @@ async function servePlanner(options: ServedPlanner) {
 	}
 }
 
-/** Removes a guest Planner's disk, once it no longer runs on this machine, holding it meanwhile. */
-async function leaveGuestPlanner(slot: string, sandbox: Sandbox, output: Output) {
+/**
+ * Removes a Planner's slot (its disk, and its tokens and agents' state where they are beside it) once
+ * it no longer runs on this machine, holding its disk meanwhile.
+ */
+async function leavePlanner(slot: string, sandbox: Sandbox, output: Output) {
 	let disk = plannerDisk(slot);
 	let release = existsSync(disk) ? await holdDisk(disk).catch(() => undefined) : undefined;
 	try {
@@ -443,10 +511,13 @@ async function leaveGuestPlanner(slot: string, sandbox: Sandbox, output: Output)
 	}
 }
 
-/** What a document's guest Planner has on this machine: its disk's slot, and its launch's folder. */
-type GuestPlace = { guest?: string; launch?: GuestFolder };
+/**
+ * What a document's Planner has on this machine: a guest's disk's slot and its launch's folder, or
+ * the slot an owner's last ran in.
+ */
+type PlannerPlace = { guest?: string; launch?: GuestFolder; slot?: string };
 
-async function runPlanner(options: ServedPlanner, place: GuestPlace) {
+async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 	let { output, signal } = options;
 	let healthyMs = options.healthyMs ?? HEALTHY_MS;
 	let values = Object.values(options.env ?? {});
@@ -813,6 +884,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 			}
 		}
 		let { how, stderr, reason } = outcome!;
+		if (!guest) place.slot = worktree;
 		booted();
 		await releaseDisk?.();
 		await github?.stop();
@@ -825,7 +897,8 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		// the kind of failure it tells (see `toldChopin`), as of anyone's.
 		if (guest) stderr = undefined;
 		let why = guest ? undefined : reason;
-		if (signal.aborted) return;
+		// Withdrawn as it yields, it exited by itself, as its link closed: it goes on elsewhere.
+		if (signal.aborted || options.yielded?.()) return;
 		// Renamed while it ran: say so by its new address.
 		document = current();
 		if (!guest) shown = document;

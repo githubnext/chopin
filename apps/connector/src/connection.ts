@@ -2,6 +2,7 @@ import {
 	parseResourceLimits,
 	type PlannerAssignment,
 	type PlannerControl,
+	type PlannerPoll,
 	type ResourceLimits,
 } from "@chopin/protocol/connector";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -484,10 +485,26 @@ export type Planners = {
 	/** The documents whose Planners it runs because Chopin asked, by id. */
 	running(): string[];
 	/**
-	 * Run exactly these, starting the new ones and stopping the others; those in `retry` a person
-	 * asked to have started again now, if they are not running.
+	 * The documents Chopin withdrew whose launch here hasn't gone yet: its microVM, its credentials
+	 * and repository login, or its slot.
 	 */
-	assign(planners: PlannerAssignment[], stopped?: Record<string, string>, retry?: string[]): void;
+	leaving?(): string[];
+	/**
+	 * Aborts once what the poll names changed without an answer of Chopin's: a backend exited by
+	 * itself, or a withdrawn one's launch has gone. The poll is asked again at once.
+	 */
+	changed?(): AbortSignal;
+	/**
+	 * Run exactly these, starting the new ones and stopping the others; those in `retry` a person
+	 * asked to have started again now, if they are not running; those in `yielded` Chopin withdraws
+	 * as their Planner yields (see `PlannerControl.yielded`).
+	 */
+	assign(
+		planners: PlannerAssignment[],
+		stopped?: Record<string, string>,
+		retry?: string[],
+		yielded?: string[],
+	): void;
 	/** Chopin answered a poll that named `asked` without a change, so it wants exactly those. */
 	unchanged?(asked: string[]): void;
 	/**
@@ -576,10 +593,11 @@ async function serveBoth(
 }
 
 /**
- * The Planner poll (protocol 4): `wait_for_work` naming the Planners this connector runs, which
- * Chopin answers with the ones it should run once they differ, or else, when the wait ends, says
- * it is still waiting: it wants exactly the ones named. A transient failure is retried on the
- * reconnect backoff; another is thrown. It returns when `signal` aborts.
+ * The Planner poll (protocol 4): `wait_for_work` naming the Planners this connector runs, and the
+ * withdrawn ones whose launch here hasn't gone yet, which Chopin answers with the ones it should
+ * run once they differ, or else, when the wait ends, says it is still waiting: it wants exactly the
+ * ones named. It is asked again at once when what it names changes here. A transient failure is
+ * retried on the reconnect backoff; another is thrown. It returns when `signal` aborts.
  */
 async function pollPlanners(
 	api: Link,
@@ -598,12 +616,16 @@ async function pollPlanners(
 		if (signal.aborted || options.ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
-		let poke = options.poked();
+		let leaving = planners.leaving?.() ?? [];
+		let poll: PlannerPoll = { planners: asked, ...leaving.length ? { leaving } : {} };
+		let poke = planners.changed
+			? AbortSignal.any([options.poked(), planners.changed()])
+			: options.poked();
 		try {
 			answer = await either(
 				signal,
 				poke,
-				both => api.call("wait_for_work", { planners: asked }, both),
+				both => api.call("wait_for_work", poll, both),
 			) as Partial<PlannerControl>;
 			options.answered();
 			attempt = 0;
@@ -620,10 +642,11 @@ async function pollPlanners(
 			let stopped = answer.stopped && typeof answer.stopped === "object"
 				? answer.stopped
 				: undefined;
-			let retry = Array.isArray(answer.retry)
-				? answer.retry.filter((id): id is string => typeof id === "string")
-				: undefined;
-			planners.assign(answer.planners, stopped, retry);
+			let ids = (value: unknown) =>
+				Array.isArray(value)
+					? value.filter((id): id is string => typeof id === "string")
+					: undefined;
+			planners.assign(answer.planners, stopped, ids(answer.retry), ids(answer.yielded));
 			if (planners.paused?.()) await delay(PAUSED_POLL_MS, signal);
 		} else planners.unchanged?.(asked);
 	}

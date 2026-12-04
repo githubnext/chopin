@@ -1563,6 +1563,7 @@ test.skipIf(process.platform === "win32")(
 			"@modelcontextprotocol/sdk/types.js"
 		);
 		let polls: string[][] = [];
+		let told = false;
 		let document = "";
 		let directory = await mkdtemp(join(scratch, "withdrawn-"));
 		let script = join(directory, "backend.ts");
@@ -1602,11 +1603,13 @@ test.skipIf(process.platform === "win32")(
 						polls.push(args.planners);
 						if (polls.length === 1) {
 							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
-						} else if (polls.length === 2) {
+						} else if (!told) {
 							// Its owner chooses Automatic: Chopin closes the backend's link, which exits 0, and
-							// this answer, later than a restart's first backoff, stops asking for it.
+							// this answer, later than a restart's first backoff, stops asking for it. It goes to
+							// every poll asked before then: the one out when it exited is asked again at once.
 							await until(async () => (await entries(log)).some(entry => entry.exited), 10_000);
 							await Bun.sleep(1_500);
+							told = true;
 							value = { kind: "planners", planners: [] };
 						} else await new Promise(() => {});
 					} else if (call.params.name === "wait_for_work") await new Promise(() => {});
@@ -1678,6 +1681,7 @@ test.skipIf(process.platform === "win32")(
 			"@modelcontextprotocol/sdk/types.js"
 		);
 		let polls: string[][] = [];
+		let told = false;
 		let document = "";
 		let directory = await mkdtemp(join(scratch, "asked-"));
 		let script = join(directory, "backend.ts");
@@ -1717,11 +1721,13 @@ test.skipIf(process.platform === "win32")(
 						polls.push(args.planners);
 						if (polls.length === 1) {
 							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
-						} else if (polls.length === 2) {
+						} else if (!told) {
 							// Once the backend has exited, and the connector waits on this answer, Chopin still
-							// asks for it, because a person asked now.
+							// asks for it, because a person asked now. It goes to every poll asked before then:
+							// the one out when it exited is asked again at once.
 							await until(async () => (await entries(log)).some(entry => entry.exited), 10_000);
 							await Bun.sleep(500);
+							told = true;
 							value = {
 								kind: "planners",
 								planners: [{ id: "D_1", url: document }],
@@ -1822,9 +1828,12 @@ test.skipIf(process.platform === "win32")(
 		try {
 			planners.assign([{ id: "D_1", url: "http://x/plan" }]);
 			expect(planners.running()).toEqual(["D_1"]);
+			let poke = planners.changed!();
 			await until(async () => await exits() === 1, 10_000);
 			// Until Chopin answers, the Planner poll no longer names it, and it waits.
 			await until(async () => planners.running().length === 0, 5_000);
+			// The poll is asked again at once, so Chopin hears it now.
+			expect(poke.aborted).toBe(true);
 			await Bun.sleep(1_500);
 			expect(await launches()).toBe(1);
 
@@ -2058,6 +2067,164 @@ test.skipIf(process.platform === "win32")(
 			abort.abort();
 			await planners.stop();
 			await chopin.stop(true);
+		}
+	},
+	40_000,
+);
+
+/**
+ * A Planner backend that exits by itself once `close` exists, as one whose link Chopin closed does
+ * once its sessions are closed, and otherwise runs until it is told to stop.
+ */
+const YIELDING_BACKEND = `
+import { appendFileSync, existsSync } from "node:fs";
+let [log, close] = process.argv.slice(2);
+appendFileSync(log, JSON.stringify({ pid: process.pid }) + "\\n");
+process.on("SIGTERM", () => {
+	appendFileSync(log, JSON.stringify({ stopped: process.pid }) + "\\n");
+	process.exit(0);
+});
+setInterval(() => {
+	if (!existsSync(close)) return;
+	appendFileSync(log, JSON.stringify({ exited: process.pid }) + "\\n");
+	process.exit(0);
+}, 100);
+`;
+
+/** A connector's dispatched Planners for one document of octo-org/score, run by `YIELDING_BACKEND`. */
+async function yielding(name: string) {
+	const DOCUMENT = "00000000-0000-4000-8000-0000000000e1";
+	let chopin = serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: request =>
+			new URL(request.url).pathname === "/api/connector/planner"
+				? Response.json({
+					token: `chopin_p_${"P".repeat(43)}`,
+					expiresAt: Date.now() + 15 * 60_000,
+					document: { id: DOCUMENT, repository: "octo-org/score", url: "http://x/plan" },
+				})
+				: new Response(null, { status: 404 }),
+	});
+	let directory = await mkdtemp(join(scratch, name));
+	repository(directory);
+	let script = join(directory, "backend.ts");
+	let log = join(directory, "launches.jsonl");
+	let close = join(directory, "close");
+	await writeFile(script, YIELDING_BACKEND);
+	let abort = new AbortController();
+	let said = "";
+	let sink = {
+		write: (text: string) => {
+			said += text;
+			return true;
+		},
+	};
+	let planners = dispatchedPlanners({
+		sandbox: HOST_SANDBOX,
+		url: `http://127.0.0.1:${chopin.port}`,
+		machine: MACHINE,
+		documents: [],
+		command: [process.execPath, script, log, close],
+		checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
+		directory,
+		output: createOutput(sink, sink, {}),
+		signal: abort.signal,
+		yieldCloseMs: 1_500,
+	});
+	let slot = await plannerSlot(directory, "octo-org/score", DOCUMENT);
+	return {
+		DOCUMENT,
+		planners,
+		slot,
+		close,
+		said: () => said,
+		launches: async () => (await entries(log)).filter(entry => entry.pid).length,
+		stopped: async () => (await entries(log)).filter(entry => entry.stopped).length,
+		exited: async () => (await entries(log)).filter(entry => entry.exited).length,
+		/** Its launch has started, and has its disk, as its microVM's would be. */
+		started: async (count = 1) => {
+			await until(
+				async () => (await entries(log)).filter(entry => entry.pid).length === count,
+				10_000,
+			);
+			await writeFile(plannerDisk(slot), "");
+			await writeFile(plannerServer(slot), `http://127.0.0.1:${chopin.port}\n`);
+		},
+		async end() {
+			abort.abort();
+			await planners.stop();
+			await chopin.stop(true);
+		},
+	};
+}
+
+test.skipIf(process.platform === "win32")(
+	"a Planner Chopin withdraws as it yields exits by itself, isn't started again, and its slot goes, an owner's too, while the poll names it as leaving",
+	async () => {
+		let it = await yielding("yield-");
+		let { planners, DOCUMENT, slot } = it;
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			await it.started();
+			expect(existsSync(`${slot}.tokens`)).toBe(true);
+			let poke = planners.changed!();
+
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			expect(planners.running()).toEqual([]);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			// It has its time to close its sessions and exit: nothing stops it, and its disk stays.
+			await Bun.sleep(700);
+			expect(await it.stopped()).toBe(0);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			expect(existsSync(plannerDisk(slot))).toBe(true);
+			expect(poke.aborted).toBe(false);
+
+			// Its link closed: it exits by itself, and once its slot is gone it is no longer leaving.
+			await writeFile(it.close, "");
+			await until(async () => planners.leaving!().length === 0, 10_000);
+			expect(await it.exited()).toBe(1);
+			expect(await it.stopped()).toBe(0);
+			expect(existsSync(plannerDisk(slot))).toBe(false);
+			expect(existsSync(plannerServer(slot))).toBe(false);
+			expect(existsSync(`${slot}.tokens`)).toBe(false);
+			// The Planner poll is asked again at once, so Chopin hears it has gone.
+			expect(poke.aborted).toBe(true);
+			await Bun.sleep(1_500);
+			expect(await it.launches()).toBe(1);
+		} finally {
+			await it.end();
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a yielded Planner that doesn't exit in its time is stopped, and one placed here again meanwhile starts once it has gone",
+	async () => {
+		let it = await yielding("yield-late-");
+		let { planners, DOCUMENT, slot } = it;
+		try {
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			await it.started();
+			let yielded = Date.now();
+			planners.assign([], undefined, undefined, [DOCUMENT]);
+			// Chopin places it here again before the last launch has gone: both are named.
+			planners.assign([{ id: DOCUMENT, url: "http://x/plan" }]);
+			expect(planners.running()).toEqual([DOCUMENT]);
+			expect(planners.leaving!()).toEqual([DOCUMENT]);
+			await Bun.sleep(700);
+			expect(await it.launches()).toBe(1);
+
+			await until(async () => await it.stopped() === 1, 10_000);
+			expect(Date.now() - yielded).toBeGreaterThanOrEqual(1_400);
+			await until(async () => planners.leaving!().length === 0, 10_000);
+			// The new launch started only after the last had gone, on a slot of its own.
+			await it.started(2);
+			expect(await it.exited()).toBe(0);
+			expect(planners.running()).toEqual([DOCUMENT]);
+		} finally {
+			await it.end();
 		}
 	},
 	40_000,
