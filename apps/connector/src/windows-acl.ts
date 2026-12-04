@@ -1,8 +1,8 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
+import { userHome } from "./home";
 import { writeWhole } from "./whole-file";
 
 /**
@@ -770,7 +770,7 @@ export function writeVerdict(file: string, verdict: Verdict) {
 
 function verdictFile(path: string) {
 	let folder = join(
-		process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"),
+		process.env.LOCALAPPDATA || join(userHome(), "AppData", "Local"),
 		"chopin",
 		"state-verdicts",
 	);

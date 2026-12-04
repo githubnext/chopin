@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
-import { homedir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { execFile } from "node:child_process";
 import type { AgentFailure } from "./acp";
@@ -11,6 +11,7 @@ import { windowsArgument } from "./windows-argument";
 import { connectors, processStart } from "./workspace";
 import { programAt } from "./nvx";
 import { every } from "./background";
+import { userHome } from "./home";
 export { programAt };
 
 /**
@@ -1366,7 +1367,7 @@ export function onStopRequest(directory: string, stop: () => void, intervalMs = 
 export function systemHost(): ServiceHost {
 	return {
 		platform: process.platform,
-		home: homedir(),
+		home: userHome(),
 		user: userInfo().username,
 		uid: process.getuid?.() ?? -1,
 		env: process.env,

@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, utimes, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { PlannerAssignment } from "@chopin/protocol/connector";
 import { checkedHow, startFailureKind } from "@chopin/protocol/planner-start";
 import { redacted } from "./connection";
+import { userHome } from "./home";
 import {
 	classifyConnectorError,
 	connectorMessage,
@@ -1263,7 +1263,7 @@ export function startFailureReason(lines: string[]): string | undefined {
 }
 
 /** Text told to Chopin: the home directory as `~`, and short. Mask secrets before this. */
-function plain(text: string, home = homedir()) {
+function plain(text: string, home = userHome()) {
 	let shown = home.length > 1 ? text.replaceAll(home, "~") : text;
 	return shown.length > REASON_CHARS ? `${shown.slice(0, REASON_CHARS - 1)}…` : shown;
 }

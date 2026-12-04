@@ -11,7 +11,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	checkOwnFolder,
@@ -26,6 +26,7 @@ import {
 	stateVerdicts,
 	writeVerdict,
 } from "./windows-acl";
+import { userHome } from "./home";
 import { machineFile, secureState } from "./machine";
 import { icaclsFolders } from "./windows-sandbox";
 
@@ -286,7 +287,7 @@ test.skipIf(!windows)(
 		expect(access(target)).toBe(before);
 		checkStatePath(join(root, "not-there-yet", "connector"));
 		checkStatePath(join(process.env.SystemRoot || "C:\\Windows", "System32"));
-		checkStatePath(join(homedir(), ".local", "state", "chopin", "connector"));
+		checkStatePath(join(userHome(), ".local", "state", "chopin", "connector"));
 	},
 );
 

@@ -1,9 +1,13 @@
+import { parse } from "@babel/parser";
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { homedir, tmpdir, userInfo } from "node:os";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
-import { definitionPath, type ServiceHost } from "./service";
+import { userHome } from "./home";
+import { definitionPath, systemHost } from "./service";
 import { unhosted } from "./testing/unhosted";
+import { children, type Node } from "./testing/unwatched";
 import { stateDirectory } from "./workspace";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
@@ -34,6 +38,13 @@ const EXEMPT: Array<{ file: string; finding: string; why: string }> = [
 			+ "as it runs: it sets CHOPIN_TEST_NO_REAL_SERVICE first, so its service manager refuses "
 			+ "whatever environment it was started with.",
 	},
+	{
+		file: "apps/connector/src/service-hosts.test.ts",
+		finding: "systemHost, the real service manager:",
+		why:
+			"reads where the real host would write its unit or plist (definitionPath), and runs nothing; "
+			+ "under bun test anything it ran would be refused.",
+	},
 ];
 
 test("every test that runs chopin in this process gives it a stand-in for this machine's service manager, and none reaches the real one", async () => {
@@ -62,15 +73,97 @@ test("each test process keeps a user's services and chopin's state in folders of
 	expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
 	expect(process.env.XDG_RUNTIME_DIR).toBe(join(root, "runtime"));
 	// Where installing the service on this machine would write its unit or plist.
-	let here: ServiceHost = {
-		platform: process.platform,
-		home: homedir(),
-		user: userInfo().username,
-		uid: 501,
-		env: process.env,
-		run: async () => ({ code: -1, stdout: "", stderr: "never run" }),
+	expect(relative(root, definitionPath(systemHost()))).not.toStartWith("..");
+});
+
+// The test preload sets HOME on macOS after Bun read it for homedir(); a person may set it too.
+test.skipIf(process.platform === "win32")(
+	"every per-user place chopin derives is under the HOME this process has now",
+	async () => {
+		let names = ["HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CHOPIN_HOME"] as const;
+		let saved = Object.fromEntries(names.map(name => [name, process.env[name]]));
+		let fresh = await realpath(await mkdtemp(join(tmpdir(), "chopin-home-")));
+		process.env.HOME = fresh;
+		for (let name of names.slice(1)) delete process.env[name];
+		delete process.env.CHOPIN_CONNECTOR_STATE_DIR;
+		try {
+			expect(userHome()).toBe(fresh);
+			expect(stateDirectory()).toBe(join(fresh, ".local", "state", "chopin", "connector"));
+			expect(definitionPath(systemHost())).toBe(
+				process.platform === "darwin"
+					? join(fresh, "Library", "LaunchAgents", "com.github.chopin.plist")
+					: join(fresh, ".config", "systemd", "user", "chopin.service"),
+			);
+		} finally {
+			for (let name of names) {
+				if (saved[name] === undefined) delete process.env[name];
+				else process.env[name] = saved[name];
+			}
+			await rm(fresh, { recursive: true, force: true });
+		}
+	},
+);
+
+/** Every TypeScript module of the apps and packages, with their tests, scripts and the e2e suite. */
+async function modules() {
+	let files: string[] = [];
+	for await (
+		let file of new Bun.Glob("{apps,packages,scripts,e2e}/**/*.{ts,tsx,mts,cts}").scan({
+			cwd: ROOT,
+		})
+	) {
+		let parts = file.split(/[\\/]/);
+		if (!parts.includes("node_modules") && !parts.includes("dist")) files.push(join(ROOT, file));
+	}
+	return files.sort();
+}
+
+/** Where `source`, of `file`, names `homedir`, by any name, key or string; never a comment. */
+function homedirs(source: string, file: string) {
+	let program = parse(source, {
+		sourceType: "module",
+		plugins: file.endsWith("x") ? ["typescript", "jsx"] : ["typescript"],
+	}).program as unknown as Node;
+	let found: string[] = [];
+	let visit = (node: Node) => {
+		let named = node.type === "Identifier"
+			? node.name
+			: node.type === "StringLiteral"
+			? node.value
+			: "";
+		if (named === "homedir") found.push(`${file}:${node.loc?.start.line}`);
+		for (let [, child] of children(node)) visit(child);
 	};
-	expect(relative(root, definitionPath(here))).not.toStartWith("..");
+	visit(program);
+	return found;
+}
+
+/** `source`'s code without its comments: each statement as written. */
+function code(source: string) {
+	let program = parse(source, { sourceType: "module", plugins: ["typescript"] }).program;
+	return program.body.map(statement => source.slice(statement.start!, statement.end!));
+}
+
+test("every per-user place is found from one home: only the two twin home.ts read homedir(), and they are the same but their comments", async () => {
+	let twins = ["apps/connector/src/home.ts", "apps/server/src/home.ts"].map(file =>
+		join(ROOT, file)
+	);
+	let files = await modules();
+	expect(files).toEqual(expect.arrayContaining([...twins, join(ROOT, "apps/server/src/main.ts")]));
+	let found: string[] = [];
+	for (let file of files) {
+		// The twins, and this file, which names it only to look for it.
+		if (twins.includes(file) || file === import.meta.path) continue;
+		let text = await Bun.file(file).text();
+		// A name by any spelling holds these letters in this order; a comment names it harmlessly.
+		if (text.includes("homedir")) found.push(...homedirs(text, file));
+	}
+	expect(found).toEqual([]);
+	let [connector, server] = await Promise.all(
+		twins.map(async file => code(await Bun.file(file).text())),
+	);
+	expect(connector).toEqual(server);
+	expect(connector.join("\n")).toContain("homedir()");
 });
 
 /** Where `source` would be: beside main.ts and service.ts. */
