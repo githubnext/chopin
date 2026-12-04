@@ -20,7 +20,7 @@ test("the systemd unit runs connect --service with every word quoted and no secr
 	expect(unit).toBe([
 		"[Unit]",
 		"Description=Chopin connector: runs the work Chopin places on this pool machine",
-		"Documentation=https://github.com/githubnext/chopin/blob/main/docs/local-experiments.md",
+		"Documentation=https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md",
 		"StartLimitIntervalSec=0",
 		"",
 		"[Service]",

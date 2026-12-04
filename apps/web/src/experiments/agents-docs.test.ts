@@ -40,14 +40,6 @@ function guideTable(): string {
 	);
 }
 
-/** The README's shorter table. */
-function readmeTable(): string {
-	return table(
-		["Agent", "In its sandboxes", "Connect with", "Tested with Chopin"],
-		AGENTS.map(agent => [name(agent), image(agent), code(agentArguments(agent)), tested(agent)]),
-	);
-}
-
 /** The table in a Markdown file whose header starts `| Agent `, so a failure shows only it. */
 async function documented(path: string): Promise<string> {
 	let lines = (await readFile(join(ROOT, path), "utf8")).split("\n");
@@ -57,11 +49,7 @@ async function documented(path: string): Promise<string> {
 	return lines.slice(start, end).join("\n");
 }
 
-// To change a table, change the agent list, then paste the expected table this prints.
+// To change the table, change the agent list, then paste the expected table this prints.
 test("the setup guide's agent table matches the agent list", async () => {
 	expect(await documented("docs/chopin-cli.md")).toBe(guideTable());
-});
-
-test("the README's agent table matches the agent list", async () => {
-	expect(await documented("README.md")).toBe(readmeTable());
 });

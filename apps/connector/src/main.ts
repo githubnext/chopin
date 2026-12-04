@@ -1005,7 +1005,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 }
 
 const NOT_INSTALLED = "--install-service needs the installed chopin, not connector.js. "
-	+ "Install it with install.sh or install.ps1 (see docs/local-experiments.md), then run it from "
+	+ "Install it with install.sh or install.ps1 (see docs/chopin-cli.md), then run it from "
 	+ "there.";
 
 /** This chopin's path when it is the installed binary, which the service runs. */

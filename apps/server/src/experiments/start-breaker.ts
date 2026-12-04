@@ -174,7 +174,7 @@ export function leasable(state: StartBreaker, document: string): boolean {
 	return state.probe === undefined || state.probe === document;
 }
 
-/** The breaker as the pool's demand and the Machines page tell it. */
+/** The breaker as the pool's demand and the Runners page tell it. */
 export function view(state: StartBreaker) {
 	if (state.phase === "closed") return { state: "closed" as const };
 	return {

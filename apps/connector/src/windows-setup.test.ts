@@ -78,7 +78,7 @@ test("status says whether chopin's sign-in is an auto-logon one of a local user,
 	);
 	let { autoLogon: _, ...manual } = report.signIn;
 	expect(windowsSetupWords({ ...report, signIn: manual }).at(-1)).toBe(
-		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
+		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/sessions/windows.md).",
 	);
 	// It takes the launches of the document it runs.
 	expect(windowsSetupWords(report).find(line => line.startsWith("Teammates' launches"))).toBe(

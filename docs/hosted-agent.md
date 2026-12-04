@@ -1,118 +1,61 @@
 # Hosted agent (Planner)
 
-The **Planner** is Chopin's AI collaborator: it reads the repository, edits the document, and asks the team through Decision cards.
+The **Planner** is Chopin's AI collaborator: it reads the repository, edits documents, and opens Decision cards.
 
-Chopin runs the Planner through `@ai-sdk/harness` using one of three configured backends (`HARNESS`):
+`HARNESS` selects where the Planner runs (`@ai-sdk/harness`):
 
-| `HARNESS`     | Where the Planner runs                                           | Isolation and access                                                                                                                                |
-| ------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Read-only GitHub/repo tools + Chopin doc tools; no shell, checkout, or host filesystem access                                                       |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK       | **Server-user host access:** reads host files and loads operator extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked on turns) |
-| `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs the model and local tools; Chopin keeps docs, Decisions, and AI proxy keys                                                              |
+| `HARNESS`     | Where it runs                                                          | Isolation and access                                                                                                      |
+| ------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)           | Read-only GitHub/repo tools + Chopin doc tools; no shell or host files                                                    |
+| `remote`      | On the hosted runner pool (or an external client over `/api/v1/agent`) | Runs in isolated pool VMs; Chopin keeps docs, Decisions, and AI proxy keys                                                |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK             | **Server-user host access:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 > [!WARNING]
-> **Choosing `HARNESS=atomic` runs every Planner session as the server process's user with no sandbox.** Direct writing tools (`bash`, `edit`, `write`) are blocked on Planner turns, but local file reads, operator extensions, operator MCP servers, and verified checkout packages act with the server process's own authority—on hosted instances as well as local ones. Operators who want strict repository-only isolation should use `copilot-sdk`. See [Self-hosting](self-hosting.md#choose-and-trust-a-harness).
-
-Although the product role supports any repository-connected technical document, the current Planner prompt and internal tool names (`read_plan`, `edit_plan`) remain planning-oriented.
+> **`HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox.** Direct write tools stay blocked on Planner turns, while local file reads, operator extensions, MCP servers, and verified checkout packages use the server user's authority. See [Self-hosting](self-hosting.md#choose-and-trust-a-harness).
 
 ## Choosing the model and reasoning level
 
-Writers can pick the Planner's model and reasoning (thinking) level directly in the Chat composer. Choices belong to the document (saved in PostgreSQL `planner_model_choices`), sync to everyone in the room, survive reloads and server restarts, and also apply to builds of that document (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
+Writers pick the Planner's model and reasoning level in the Chat composer (saved per document in `planner_model_choices`, synced live, and applied to builds; see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs) and [Chat](chat.md)).
 
-The server builds the authoritative catalog from the active harness and sends it in `chat:model` on join and on any catalog change:
+| Harness       | Catalog source (`chat:model`)                                                                               | How choices apply                                                                                    |
+| ------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `copilot-sdk` | Each person's Copilot `GET /models` (cached 1 min; empty if signed out)                                     | Chosen from the payer's list (else their default); passed as `model` + `reasoningEffort`.            |
+| `remote`      | Live [capability catalog](agent-connection.md#capability-catalog) from the attached runner (`MODEL` if set) | Sent on `turn` (`thinkingLevel` with `capability-catalog`; on `start`/`fork` with `session-choice`). |
+| `atomic`      | Atomic runtime models with valid `HARNESS_AUTH` credentials (`provider/model`)                              | Set per turn (`MODEL` default).                                                                      |
 
-| Harness       | Catalog source                                                                                                                       | How choices apply                                                                                                                                                                              |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `atomic`      | Models in the Atomic runtime with valid credentials for `HARNESS_AUTH` (`provider/model`), with thinking levels and sizes.           | Set per turn on the session (`MODEL` is default; omitting a level uses the model's default, not prior turn).                                                                                   |
-| `remote`      | Live [capability catalog](agent-connection.md#capability-catalog) reported by the attached client (`MODEL` if set).                  | Sent as `model` in `turn`; `thinkingLevel` is sent only when the client negotiated `capability-catalog` (and on `start`/`fork` with `session-choice`).                                         |
-| `copilot-sdk` | Each person's own: Copilot's `GET /models` for their GitHub sign-in (cached 1 minute per account; none while they aren't signed in). | Named from the turn's person's own list (the choice where offered, else their default); passed as session `model` and `reasoningEffort`, falling back once to the built-in default if refused. |
-| Any other     | None (model picker hidden).                                                                                                          | Not applicable.                                                                                                                                                                                |
+- **Validation & instant preview:** Choices validate against the live catalog (child docs inherit their root). While a remote Planner starts, Chopin previews each user's account models from `models.dev` + Copilot (`ai/account-models.ts`) or `planner_catalogs`. Account changes invalidate prior catalogs until the client reports a fresh `catalogLaunch` ([When the person's accounts change](agent-connection.md#when-the-persons-accounts-change)).
+- **Slash commands:** `chat:model` carries `commands` offered in Chat's `/` menu (`atomic` prompts/skills cached 30 s; `remote` client-reported commands; none for `copilot-sdk`). A command opens the message verbatim as `/<name> <args>`.
 
-Key rules:
+## Ownership, coaching, and runtime isolation
 
-- **Validation and fallbacks:** Choices are validated strictly against the live catalog (child documents inherit their root's choice). Picking a model while the catalog is unknown and no client is attached (or before an attached client reports) is refused. If a saved model or level later disappears from the catalog, Chopin runs the default, keeps the saved choice in case it returns, and posts one fallback notice in Chat. If storage cannot read the choice, Chopin runs the default and signals `chat:model-unreadable`.
-- **Instant picker while a remote Planner starts:** While a remote client is still attaching or reporting, Chopin builds a temporary per-user preview list in-process (`ai/account-models.ts`, using the cached `models.dev` catalog and that user's Copilot list) or falls back to their last saved catalog (`planner_catalogs`). Actual picks still validate against the live client catalog (waiting up to 10 seconds if attached).
-- **Account changes:** Connecting, replacing, or removing an AI account invalidates the link's previous catalog until the client reports again through a fresh catalog launch (`catalog-launches`; see [When the person's accounts change](agent-connection.md#when-the-persons-accounts-change)).
+The first eligible writer whose message triggers title maintenance, a Planner turn, or model-backed research becomes that document's Planner owner for the server process (`copilot-sdk`/`atomic` hold the GitHub token for repo tools; under `remote`, only attaching a client claims ownership). Ownership clears on sign-out, expiry, restart (except remote handover holds), or reset.
 
-### Commands the Planner offers
-
-`chat:model` also carries `commands` offered in Chat's `/` menu alongside `/research`:
-
-- Under `atomic`: prompt templates (`prompt`) and skills (`skill`, named `skill:<name>`) discovered in the Planner's working directory (cached 30 seconds; extension commands excluded).
-- Under `remote`: commands reported in the attached client's `capabilities` (cleared when the client leaves).
-- Under `copilot-sdk`: none.
-
-A command must open the message (at most one per message), goes only to the Planner, and is validated against the currently reported list. Its turn prompt starts directly with `/<name> <args>` so Atomic invokes the skill or template verbatim.
-
-## Coaching in an invoked turn
-
-The Planner drafts provisional prose and opens structured inline Decision cards with `open_decisions` (up to 10 independent questions per batch) rather than asking open questions in plain Chat prose.
-
-- **Reply check:** After streaming a Planner reply, Chopin runs its decisions classifier. If the reply asks for human input in Chat prose, Chopin runs one automatic continuation to move those questions into inline cards. Cards are reused by stable key without recreating discarded or cancelled ones; if the check fails or times out, the reply stands and a warning is logged.
-- **Answering anchored cards:** Saving an anchored Planner Decision queues a scoped prose update (applying only when the target passage is unchanged) and batches nearby Saves into a single Planner turn under the earliest human saver's authority (see [What happens when you save a decision](decisions.md#what-happens-when-you-save-a-decision)).
-- **Blocking `ask`:** Remains available when a turn explicitly waits for an answer before continuing.
-
-See the [coaching evaluation suite](../evals/planner-coach/README.md) for behavioral testing (its synthetic fixture decision interface is not Chopin's actual UI).
-
-## Ownership
-
-The first eligible writer (admitted, with repository push or admin access) whose message triggers title maintenance, a Planner turn, or model-backed research becomes that document's Planner owner for the server process:
-
-- **`copilot-sdk`:** The owner supplies the GitHub App token for repository tools. Each turn's Copilot runs on the GitHub token of the person who caused it (see [Whose account each model call runs on](#whose-account-each-model-call-runs-on)).
-- **`atomic`:** The owner supplies the GitHub token; model access comes from `HARNESS_AUTH`.
-- **`remote`:** Only attaching an agent client claims ownership (the client supplies the model; the owner's GitHub session or paired machine credential supplies repository tools).
-
-Ownership is stored by session ID and guarded by a generation counter. It clears on sign-out, expiry, server restart (except remote Planner handover holds), or an explicit reset.
-
-**Title maintenance:** After any saved Chat message (when `AGENT=on`), an isolated heading job may refine a blank, auto-generated, or Planner-drafted title (`plannerTitle`). Once a person explicitly sets or edits the title (`titleChosen`), Chopin never overwrites it, and title jobs pause while anyone is actively editing the title field (`plan:titling`) plus a 1-minute cooldown.
-
-**MCP `invoke_planner`:** Posts the instruction as the caller's message (or as a quiet system notice with `as: "system"`, limited to the document creator or Planner owner, max 10/hour). Keyed calls (`idempotencyKey`) prevent duplicate posts across retries; see [Hand an instruction to the Planner](local-agent-mcp.md#hand-an-instruction-to-the-planner).
-
-## Runtime isolation
-
-Under `copilot-sdk`, the Planner has **no shell, checkout, host filesystem, skills, plugins, or GitHub write access**. Each disposable session receives only Chopin's server-executed tools bound to the channel's repository:
-
-- Document, question, relationship, and implementation-graph tools (`read_plan`, `edit_plan`, `anchor_plan`, `open_decisions`, `ask`, etc.).
-- Child document tools (`list_children`, `read_child`, `edit_child`, `anchor_child`), strictly scoped to direct children of the root document (never separate documents created via `create_document`).
-- `create_document` and `orchestrate` (offered only on person-requested turns, never background jobs; see [Creating documents](#creating-documents)).
-- Bounded read-only repository file, tree, commit, and code-search tools (filtered by repository node ID) plus read-only GitHub pull request tools via GitHub's remote MCP server.
-- `reply_comment` (offered only on comment-triggered turns, strictly scoped to that single comment thread; child document comments run in the root's Chat with the child in focus).
-
-Issue and general GitHub search tools are blocked so queries cannot cross repositories. Document writes validate strictly against the MDX dialect with no server-side visual admission gate. Under `copilot-sdk`, the adapter runs the Copilot SDK in `mode: "empty"` (`useLoggedInUser: false`)—each turn's Copilot session uses only its payer's GitHub token (while repository tools use the Planner owner's token), with no client-level service token or fallback login—and the Copilot CLI child process inherits only proxy and custom CA variables from the server environment.
-
-Even under `HARNESS=atomic`, background summary and research workers always run in isolated, tool-stripped sessions with empty private temp directories and zero extensions, skills, or coding tools.
+- **Coaching:** The Planner drafts provisional prose and opens inline cards with `open_decisions` (up to 10 per batch). A post-reply classifier check triggers one automatic continuation if the Planner asked open questions in Chat prose. Saving anchored cards queues scoped prose updates and batches nearby Saves into one turn ([What happens when you save a decision](decisions.md#what-happens-when-you-save-a-decision)).
+- **Title maintenance:** Updates blank or auto-generated titles after Chat messages without overwriting human-set titles.
+- **MCP `invoke_planner`:** Posts under the caller (or `as: "system"`, max 10/hr, creator/owner only) with `idempotencyKey` deduplication ([Hand an instruction to the Planner](local-agent-mcp.md#hand-an-instruction-to-the-planner)).
+- **Permission rechecks:** Before every Chopin host tool or repo GitHub tool runs, Chopin rechecks admission, session validity, credential revision, ownership generation, write role, and App installation.
+- **`copilot-sdk` isolation:** No shell, checkout, host files, skills, or GitHub write access. Exposes only document/question/child/task-graph tools, `create_document`/`orchestrate` (human turns only), bounded repo-read tools, read-only PR MCP tools, and `reply_comment`. Runs in `mode: "empty"` (`useLoggedInUser: false`) on each turn's payer GitHub token; child CLI inherits only proxy and CA env vars.
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, every Planner session runs Atomic `0.10.30` in-process **as the server process's user** (not sandboxed). Both `HARNESS_AUTH=auto` (loopback only) and `ai-gateway` are supported (see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)).
+Under `HARNESS=atomic`, Planner sessions run Atomic `0.10.30` in-process as the server user (`HARNESS_AUTH=auto` on loopback only, or `ai-gateway` anywhere; see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)):
 
-- **Tools:** Allows Chopin's host tools plus `read`, `find`, `search`, Atomic web tools, `ask_user_question`, `codemode`, `tell_chat_planner` (in Chat threads), and any read-only tools listed under `chopin.plannerTools` in the operator's Atomic `settings.json`. Blocks `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom` (even via `codemode` or project settings).
-- **Resource and package loading:** The operator's Atomic directory (`ATOMIC_CODING_AGENT_DIR` or `~/.atomic/agent`), `HARNESS_EXTENSIONS`, and any verified checkout's `.atomic/settings.json` (loaded with `projectTrusted: true`) supply extensions, skills, prompt templates, and packages that run as the server process's user. Background summary and research workers stay isolated and never load them.
-- **Working directory:** Uses a verified local checkout passed via MCP `invoke_planner`'s `checkout` argument, or otherwise an isolated per-document directory under `$XDG_STATE_HOME/chopin/planner/<document-id>` (mode `0700`).
-- **Host input (`ask_user_question` and dialogs):** Bound via Atomic's `HostInput` and rendered as shared Decision cards with no time limit. Single-select choice cards without previews map written answers to Atomic's `custom` kind; multi-select or preview cards map them to `chat`. Aborting or clicking **Stop** withdraws still-open cards; network drops leave cards open in the document.
-
-### What a thread decided reaches the Chat
-
-A Chat thread's Planner session forks from the main Chat at the thread root. Under `HARNESS=atomic`, thread turns receive `tell_chat_planner` so the thread Planner can send concise decision summaries (naming the thread, decider, and any answered Decision card asked in that thread) back to the same document's main Chat Planner.
-
-- Notes are validated (participants checked, max 20 unread per document, one note per card) and saved in `chat_session_state` without starting an automatic turn.
-- The main Chat Planner's next turn receives all unread notes quoted as untrusted data (preserving them across Retries and restarts). `copilot-sdk` and `remote` Planners do not expose `tell_chat_planner`.
+- **Tools:** Chopin host tools + `read`, `find`, `search`, Atomic web tools, `ask_user_question`, `codemode`, `tell_chat_planner` (threads only; passes concise decision summaries to the main Chat Planner, max 20 unread), and read-only `chopin.plannerTools`. Blocks `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`.
+- **Working dir & extensions:** Uses a verified `checkout` from `invoke_planner` or private `$XDG_STATE_HOME/chopin/planner/<doc-id>` (`0700`), loading `ATOMIC_CODING_AGENT_DIR`, `HARNESS_EXTENSIONS`, and checkout `.atomic/settings.json` (`projectTrusted: true`). Background workers stay isolated and load none of these.
+- **Host input:** `ask_user_question` and dialogs render as shared Decision cards with no timeout.
 
 ## Remote Planner
 
-Under `HARNESS=remote`, an external client or paired machine connects over WebSocket to `/api/v1/agent` (`chopin.agent.v1`) and runs the AI model, while Chopin keeps the document, Decisions, room writes, and host tools.
+Under `HARNESS=remote`, a pool runner (or external client) connects over `/api/v1/agent` (`chopin.agent.v1`; full wire spec in [Agent connection](agent-connection.md)):
 
-- **Wire protocol and features:** [Agent connection](agent-connection.md) is the complete specification for handshakes, frames, capabilities, streaming parts, questions, and backend commands.
-- **Authentication and ownership:** Clients connect with a GitHub bearer token (requiring an active Chopin browser sign-in with repository push access) or a paired machine's `chopin_p_` Planner credential. A machine's own Planner uses its owner's GitHub authorization for the machine. A guest Planner (placed on someone else's machine or a pool machine) is held by the person whose request placed it there, through their own live Chopin sign-in—never the owner's authorization—and its credential is refused with `requester-sign-in-required` while they are signed out (see [Guest launches](github-app-identity.md#guest-launches)). One client holds a document at a time; permissions recheck before every turn and every 5 minutes.
-- **Trust boundary:** The attached client sees the conversation, the document, and the results of repository tools executed with the Planner owner's GitHub App token (limited to the document's repository). It decides what the Planner writes during turns, and attaching also lends that client's model to the document's background summary and research jobs.
-- **Drops, restarts, and handover:** Clean detaches keep ownership for `PLANNER_ATTACH_GRACE_MS` (default 2 minutes). Unexpected drops on `resumable-sessions` clients keep open questions and unacknowledged answers indefinitely until reattached or ended. During zero-downtime deploys, active links and `turn-handover` turns persist in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (default 10 seconds) so members see no disconnect (see [Agent connection](agent-connection.md#resuming-after-a-dropped-link) and [Deploys nobody can see](zero-downtime-deploys.md#a-remote-planner-and-its-machine)).
-- **Status UI:** A healthy attached Planner shows no banner. Connecting, waiting in the line (`"Waiting for a machine, Nth in line"`), pool status (`"Connecting to the pool"` / `"Can't connect to the pool"`), offline, and repeated startup failures appear in Chat's status, with copyable fix steps under **How to fix** when a message can't be taken; **Show details** shows only the classified failure kind, how the backend ended, and when it was last tried. Startup failures are reported by `chopin` 0.0.23+ (`POST /api/connector/planner/failure`) or inferred after 2 minutes (`PLANNER_PATIENCE_MS`). Where Chopin says it takes them (`takesLines`), the report also carries the last lines the backend printed (`lines`): its sandbox launcher's own first, scrubbed of the launch's secrets, as `chopin status` shows them on the machine.
-- **Unattached documents:** `@chopin` and `invoke_planner` never claim ownership or queue messages when no client is attached—they wait up to 30 seconds if a paired machine is starting, then fail with `planner-not-attached` and return the draft to the composer.
-- **Isolated workers:** Background jobs (descriptions, History summaries, research) run as `isolated` sessions on the attached client with no client tools and no Decisions, waiting while unattached.
+- **Auth & ownership:** Connects with a GitHub bearer token (requiring live browser sign-in + write access) or a pool runner's `chopin_p_` credential (held by the requester's live sign-in; refused with `requester-sign-in-required` if signed out; see [Guest launches](github-app-identity.md#guest-launches)). One client holds a document at a time; permissions recheck before every turn and every 5 minutes.
+- **Drops & handover:** Clean detaches hold ownership for `PLANNER_ATTACH_GRACE_MS` (2 min); unexpected drops on `resumable-sessions` hold open questions indefinitely. During zero-downtime deploys, active links and `turn-handover` turns persist in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (10 s; [Agent connection](agent-connection.md#resuming-after-a-dropped-link), [Deploys nobody can see](zero-downtime-deploys.md#a-remote-planner-and-its-machine)).
+- **Status UI:** Healthy attached Planners show no banner. Waiting in line (`"Waiting for a machine, Nth in line"`), pool status (`"Connecting to the pool"` / `"Can't connect to the pool"`), and repeated failures appear in Chat status with classified failure kind and exit code. `POST /api/connector/planner/failure` also sends up to 5 scrubbed `stderr` `lines` (sandbox launcher lines first, matching `chopin status`) when Chopin accepts them (`takesLines`). Unattached `@chopin`/`invoke_planner` waits up to 30 s while a runner starts, then returns `planner-not-attached` without queueing.
+- **Background jobs:** Run as `isolated` sessions (no client tools or Decisions) on the attached runner.
 
 ## AI credentials
 
-Users connect their AI accounts once on `/ai-accounts`: GitHub Copilot (via their existing GitHub sign-in or a separate token), ChatGPT or Claude subscriptions (via OAuth), or OpenAI and Anthropic API keys. Chopin stores credentials encrypted with AES-256-GCM under `SESSION_ENCRYPTION_KEY` (`ai_credentials`) and proxies every model request server-side so raw keys never leave Chopin.
+Users connect AI accounts once on `/ai-accounts`: `github-copilot` (GitHub sign-in or token), `chatgpt` / `claude` (PKCE OAuth subscriptions), or `openai` / `anthropic` API keys. Credentials store AES-256-GCM encrypted in `ai_credentials` under `SESSION_ENCRYPTION_KEY`, and Chopin proxies every model call so raw keys never leave the server.
 
 ```text
 GET    /api/ai/credentials
@@ -121,254 +64,76 @@ POST   /api/ai/credentials/github-copilot/check
 POST   /api/ai/sign-ins/:subscription             returns {"url":"…"}
 POST   /api/ai/sign-ins/:subscription/finish      {"input":"…"}
 DELETE /api/ai/credentials/:provider
-GET    /api/ai/usage                              7-day per-provider/model request and token summary
+GET    /api/ai/usage                              7-day per-provider/model usage summary
 ```
 
-Providers: `github-copilot`, `openai`, `anthropic`, `chatgpt`, and `claude`.
-
-- **API keys:** Keys must be 8 to 4,096 printable ASCII characters with no spaces and are verified against the provider's `/models` endpoint before saving (stored with last-4 `suffix` and `lastUsedAt`). A provider auth refusal (401/403) returns `422`, and an unreachable provider returns `502`; neither overwrites an already-connected key. A later 401 (`invalid_api_key` / `authentication_error`) marks `rejectedAt` and stops issuing grants until reconnected. Stored credentials that cannot be decrypted (for example after `SESSION_ENCRYPTION_KEY` changes) are listed with `unusable: true` until reconnected.
-- **Subscriptions (`chatgpt`, `claude`):** Connect via PKCE OAuth (pasting the redirect URL or copy-code back into Chopin). Access tokens refresh automatically under the single-writer lease before expiry (3 min margin for ChatGPT, 5 min for Claude) or on a 401; permanent refresh refusals (`invalid_grant`, etc.) mark `rejectedAt`. Proxied Claude subscription requests inject the required Claude CLI headers and system block, and Claude stand-ins use the format `chopin_ai_sk-ant-oat01-` plus 30 base64url characters so agents recognize them as OAuth tokens; ChatGPT routes to `https://api.openai.com`.
-- **GitHub Copilot:** Sent with the person's GitHub user token (`Authorization: Bearer`, `Copilot-Integration-Id: copilot-developer-cli`) directly to `https://api.githubcopilot.com` (never hitting GitHub's rate-limited API). A single `GET /models` check determines both access (`access`, `none`, or `unknown` on transient errors) and the account's model list, cached for 30 minutes in `copilot_answers` (keyed by token/account SHA-256). Transient check errors fall back to the last confirmed access for up to a day rather than revoking access.
-- **No AI account:** Under `HARNESS=remote`, sending to the Planner without any usable provider fails before saving with `no-ai-account`, returns the draft to the composer, and links to `/ai-accounts`.
+- **API keys:** Validated against `/models` before saving (401/403 → `422`, unreachable → `502`, never overwriting an existing valid key). Later 401s set `rejectedAt` until reconnected.
+- **Subscriptions:** Refresh automatically under the writer lease before expiry (3 min margin ChatGPT, 5 min Claude) or on 401; permanent refusals set `rejectedAt`. Claude stand-ins use `chopin_ai_sk-ant-oat01-` + 30 base64url chars.
+- **GitHub Copilot:** Calls `https://api.githubcopilot.com/models` directly with the user's GitHub token (`Copilot-Integration-Id: copilot-developer-cli`), cached 30 min in `copilot_answers` (transient errors keep last confirmed access up to 1 day).
 
 ### Credential proxy and usage
 
-`/api/v1/ai/<provider>/…` proxies only allow-listed model routes (blocking non-model endpoints such as Copilot MCP):
+`/api/v1/ai/<provider>/…` proxies only allow-listed model routes:
 
-| Provider         | Base URL                            | Key variable           | Upstream origin                 | Credential header | Allowed routes                                                                                                                                            |
-| ---------------- | ----------------------------------- | ---------------------- | ------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `github-copilot` | `<origin>/api/v1/ai/github-copilot` | `COPILOT_GITHUB_TOKEN` | `https://api.githubcopilot.com` | `Authorization`   | `GET /models`, `POST /models/<id>/policy`, `/chat/completions`, `/responses`, `/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/systemone` |
-| `openai`         | `<origin>/api/v1/ai/openai/v1`      | `OPENAI_API_KEY`       | `https://api.openai.com`        | `Authorization`   | `GET /v1/models[/<id>]`, `GET`/`POST /v1/responses[/…]`, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`                                 |
-| `anthropic`      | `<origin>/api/v1/ai/anthropic`      | `ANTHROPIC_API_KEY`    | `https://api.anthropic.com`     | `x-api-key`       | `GET /v1/models[/<id>]`, `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/complete`                                                                 |
+| Provider         | Base URL                            | Key variable           | Upstream                        | Allowed routes                                                                                                                                            |
+| ---------------- | ----------------------------------- | ---------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `github-copilot` | `<origin>/api/v1/ai/github-copilot` | `COPILOT_GITHUB_TOKEN` | `https://api.githubcopilot.com` | `GET /models`, `POST /models/<id>/policy`, `/chat/completions`, `/responses`, `/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/systemone` |
+| `openai`         | `<origin>/api/v1/ai/openai/v1`      | `OPENAI_API_KEY`       | `https://api.openai.com`        | `GET /v1/models[/<id>]`, `GET`/`POST /v1/responses[/…]`, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`                                 |
+| `anthropic`      | `<origin>/api/v1/ai/anthropic`      | `ANTHROPIC_API_KEY`    | `https://api.anthropic.com`     | `GET /v1/models[/<id>]`, `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/complete`                                                                 |
 
-Security guarantees on every proxied request:
-
-- **Dual credential binding:** Requires both a live provider placeholder (`chopin_ai_…` in `Authorization: Bearer` or `x-api-key`) and its matching launch secret (`chopin_launch_…` in `x-chopin-launch`, kept outside the agent sandbox by the runner). Placeholders found in dropped headers (`Cookie`, `Referer`, `Forwarded`, etc.) fail with `400 dropped-header`.
-- **Fenced cutoff enforcement:** Immediately before dispatching upstream, the proxy rechecks the launch deadline, machine revocation, document archive state (`archive_generation`, bumped whenever a document is archived), credential revision (bumped on every account change), and single-writer database lease (see [Writer lease](self-hosting.md#writer-lease)). Cutoffs take effect immediately in memory; requests already in flight upstream finish normally.
-- **Response scrubbing:** Redirects are never followed with credentials. Only allow-listed response headers return (with `Cache-Control: no-store`), undecodable encodings fail closed (`502 upstream-encoding`), and any echoed real credential in headers or streamed body chunks is redacted or aborted (`502 upstream-headers` if a Chopin-added header would contain it).
-- **Model catalog proxy:** `GET /api/v1/ai/models.dev/api.json` (`ATOMIC_MODEL_CATALOG_URL=<origin>/api/v1/ai/models.dev`) serves a 10-minute cached copy of `models.dev` (with `ETag`) exclusively to live launches.
-- **Usage accounting (`ai_usage`):** Every proxied request records `pending` before dispatch (refusing with `503 unrecorded` if storage fails) and updates once on completion (`ok`, `error`, `unsent`, or `unknown` after crash recovery) with provider token counts, retained for 90 days and summarized per user at `GET /api/ai/usage`.
-
-Proxy refusals return JSON `{ "error": { "type": "chopin_proxy", "code": "<code>", "message": "..." } }`:
-
-| Status | Codes                                                                                                  | Retryable | Meaning                                                                                             |
-| ------ | ------------------------------------------------------------------------------------------------------ | --------- | --------------------------------------------------------------------------------------------------- |
-| `400`  | `dropped-header`, `dropped-query`, `unreadable-query`                                                  | No        | Placeholder found in a dropped header or catalog query string, or undecodable catalog query params. |
-| `401`  | `no-placeholder`, `no-launch`, `unknown-placeholder`, `other-provider`, `other-launch`, `launch-ended` | No        | Missing, mismatched, unknown, or ended launch/placeholder credentials.                              |
-| `403`  | `not-connected`, `sign-in-unavailable`, `no-copilot-access`, `sign-in-ended`, `catalog-only`           | No        | Provider disconnected, sign-in invalid, no Copilot seat, or catalog-only launch used for inference. |
-| `404`  | `route`, `not-found`                                                                                   | No        | Non-allowlisted provider path or unknown catalog/launch route.                                      |
-| `405`  | `method`                                                                                               | No        | Unsupported HTTP method on the catalog (`GET`/`HEAD` only) or launch-status (`GET` only) route.     |
-| `409`  | `credential-changed`                                                                                   | Yes       | User changed this provider credential while the request was admitted.                               |
-| `410`  | `account-changed`                                                                                      | No        | Catalog launch's provider connection was replaced; request a new one.                               |
-| `413`  | `too-large`                                                                                            | No        | Request body exceeded the proxy's size limit.                                                       |
-| `499`  | `cancelled`                                                                                            | No        | Client disconnected or shutdown handover cancelled before dispatch.                                 |
-| `502`  | `copilot-unavailable`, `renew-unavailable`, `upstream`, `upstream-encoding`, `upstream-headers`        | Transient | Upstream provider/renewal unreachable, undecodable, or unsafe headers.                              |
-| `503`  | `restarting`, `busy`, `unrecorded`                                                                     | Yes       | Server restarting, concurrent credential churn, or usage DB write failed.                           |
+- **Dual binding & cutoffs:** Every request requires both a live placeholder (`chopin_ai_…`) and matching `x-chopin-launch` secret (`chopin_launch_…`, kept outside the sandbox). Before upstream dispatch, the proxy rechecks launch deadline, machine revocation, `archive_generation`, credential revision, and `chopin:writer` ([Writer lease](self-hosting.md#writer-lease)).
+- **Scrubbing, catalog & usage:** No credential-bearing redirects; undecodable encodings fail `502 upstream-encoding`; any echoed secret in headers or streams redacts/aborts. `GET /api/v1/ai/models.dev/api.json` serves a 10-min cached catalog to live launches. `ai_usage` records `pending` before dispatch (`503 unrecorded` on DB failure) and purges ended rows after 90 days.
+- **Refusal statuses (`{ "error": { "type": "chopin_proxy", "code", "message" } }`):** `400` (`dropped-header`/`dropped-query`/`unreadable-query`), `401` (`no-placeholder`/`no-launch`/`unknown-placeholder`/`other-provider`/`other-launch`/`launch-ended`), `403` (`not-connected`/`sign-in-unavailable`/`no-copilot-access`/`sign-in-ended`/`catalog-only`), `404` (`route`/`not-found`), `405` (`method`), `409` (`credential-changed`, retryable), `410` (`account-changed`), `413` (`too-large`), `499` (`cancelled`), `502` (`copilot-unavailable`/`renew-unavailable`/`upstream`/`upstream-encoding`/`upstream-headers`), `503` (`restarting`/`busy`/`unrecorded`, retryable).
 
 ### Handing launches to runners
 
-`handOut` (`apps/server/src/ai/launches.ts`) creates scoped launches storing only SHA-256 digests in `ai_placeholders`. If a user has no usable provider, `handOut` throws `no-ai-account` and never substitutes the machine owner's personal keys.
+`handOut` (`apps/server/src/ai/launches.ts`) creates scoped launches storing only SHA-256 digests in `ai_placeholders` (failing with `no-ai-account` if the payer has no usable provider):
 
-- **Planner sessions (`ai-credentials`):** 12-hour launches prepared for the person who caused each turn, whoever's machine runs it (see [Whose account each model call runs on](#whose-account-each-model-call-runs-on)):
-  - `start` and `fork` carry the opening turn's launch in `ai`.
-  - Before any turn caused by another person, Chopin sends that person's launch in an `ai` frame and ends every prior launch for the previous person immediately—including launches in their renewal grace window (`launchStep` in `apps/server/src/ai/payer.ts`). Same-person turns reuse their launch.
-  - If the payer has no usable provider, or their accounts do not offer the requested model (`grantsModel` / `offersModel`, allowing the provider to decide if the model list is not ready within 2 seconds), no launch is sent, the client gets empty `providers`, and the turn fails with `no-ai-account` naming the payer (with an AI accounts link). Turns nobody caused run no model.
-  - Account changes, 30-minute renewals, and resumes also send updated `ai` frames. Same-person renewals keep a 2-minute `REPLACED_LAUNCH_GRACE_MS` grace window; session teardown or document archive ends them immediately.
-  - Restart holds record `aiLaunchId` and `aiUserId` so the new server replaces the launch for the same person on resume (holds from older releases name no person, so their launch ends and the next turn gets its payer's). With `account-ids`, each provider carries an opaque `account` digest identifying that connection.
-- **Link catalog launches (`ai-catalog`):** 12-hour read-only launches for the account that attached, allowing a freshly attached remote client to list models before opening a session (`403 catalog-only` on any inference call; `410 account-changed` if the user replaces the connection).
-- **Builds and investigations:** Pool machines request 5-hour launches for the run's requester via `POST /api/connector/ai-launch` (renewed automatically for long builds) and end them via `POST /api/connector/ai-launch/end`. `ai-launch` refuses with `409` (`no-ai-account` or `launch-ended` if the document or machine ended), `503` (`unavailable` if accounts keep changing), or `404` (if AI credentials or durable machines are disabled). Runners can probe `GET /api/v1/ai/launch` (`live` | `ended`) to distinguish ended launches from upstream 401s. A run's launch ends with its run; a rebuild's ends as its `report_rebuild` lands, so `chopin` asks once whether it landed (`renew_implementation_build` answers `state: "stopped"`) before treating the end as a failure.
-- **Sweep:** Unowned launches (from crashed runners or lost leases) are swept every 5 minutes after a 2-minute grace window.
+- **Planner sessions (`ai-credentials`):** 12-hour launches on `start`/`fork` and replaced via `ai` frames before another person's turn (ending the prior person's launch immediately), on account changes, 30 min before expiry, or on `resume` (2-min grace for same-person renewals).
+- **Catalog launches (`ai-catalog`):** 12-hour read-only launches for listing models (`403 catalog-only` on inference).
+- **Builds and investigations:** Pool runners request 5-hour launches for the requester via `POST /api/connector/ai-launch` (renewed automatically for long builds) and end them via `POST /api/connector/ai-launch/end`. Runners probe `GET /api/v1/ai/launch` (`live`/`ended`). Unowned launches sweep every 5 min after 2 min grace.
 
 ### Whose account each model call runs on
 
-A model call runs on the AI accounts of the person who caused it—on whoever's machine it runs—and never on another person's. A machine running Planners and builds for repository members lends none of its owner's accounts and never lends one member's accounts to another.
+Every model call runs on the AI accounts of the person who caused it—never on another person's:
 
-| Call                                                                     | Whose AI accounts                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A Planner turn a message starts, or its Retry                            | The sender's                                                                                                                                                                                                                                      |
-| A turn a Build plan, a comment sent to Chopin or `invoke_planner` starts | Whoever pressed it, sent it or called it                                                                                                                                                                                                          |
-| A turn handing saved Decision answers over                               | Whoever saved the first of them; an agent's answer, through `/mcp` or `orchestrate`, its caller's                                                                                                                                                 |
-| A reply to a reaction, or Chopin joining in after a message              | The person who reacted, or who wrote the message                                                                                                                                                                                                  |
-| A background job (heading, cards, prose, a decision's follow-up)         | Whoever's message, Save or Retry set it off; a follow-up, whoever answered its decision                                                                                                                                                           |
-| A turn after a build or an investigation                                 | Whoever started the build or the latest investigation                                                                                                                                                                                             |
-| A review of a plan changed after it was ready, or of build readiness     | Whoever made the edit                                                                                                                                                                                                                             |
-| `orchestrate` `open`, `instruct` and `build` in the documents it made    | The person whose request the orchestrating turn carries                                                                                                                                                                                           |
-| A build or an investigation on a machine                                 | Whoever started it (`/api/connector/ai-launch`)                                                                                                                                                                                                   |
-| A research turn's evidence and answer                                    | Whoever asked the research turn; its public web search (Copilot's AI research agent), their own GitHub sign-in, and none while they aren't signed in                                                                                              |
-| A Planner's own `/mcp` call (`build_plan`, `invoke_planner`, …)          | The person whose turn made it, named by its session's live launch in `x-chopin-launch`; a call no live launch names starts no model or build (`turn-required`)                                                                                    |
-| A document's description                                                 | Whoever caused the revision it describes: its editor, its MCP author, whoever answered the Decision it records, or whoever caused the turn that wrote it, kept with the job (`payerId`); nobody, and no description, for a revision nobody caused |
-| History's summaries                                                      | Whoever opened History and asked for them first, kept with the job; a summary written is every reader's, and nobody pays to write it again                                                                                                        |
-| A research brief                                                         | Nobody asks for one: on a remote Planner whose launches are each person's it runs no model                                                                                                                                                        |
-| The decisions classifier (`DECISIONS_MODEL`) and dictation               | The deployment's own keys (`OPENAI_API_KEY`, `JEV_API_KEY`), never a person's                                                                                                                                                                     |
+| Call                                                                                                | Payer's AI accounts                                                        |
+| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Chat message, Retry, **Build plan**, comment to Chopin, `invoke_planner`, reaction, automatic reply | The sender / requester                                                     |
+| Saved Decision answers turn                                                                         | Whoever saved the first answer (or MCP/orchestrate caller)                 |
+| Turn after a build or investigation; plan-edit readiness review                                     | Whoever started the run or made the edit                                   |
+| `orchestrate` `open`/`instruct`/`build` in created documents                                        | Requester of the orchestrating turn                                        |
+| Build or investigation on a pool VM                                                                 | Starter (`/api/connector/ai-launch`)                                       |
+| Research evidence & answer                                                                          | Whoever asked (public web search uses their GitHub sign-in)                |
+| Planner `/mcp` call (`build_plan`, `invoke_planner`, …)                                             | Session's live launch in `x-chopin-launch` (`turn-required` if absent)     |
+| Document description / History summaries                                                            | Editor/requester who caused the revision / first person who opened History |
+| `DECISIONS_MODEL` classifier, dictation                                                             | Server keys (`OPENAI_API_KEY`, `JEV_API_KEY`), never a user's              |
 
-Key per-person rules:
+Only the running turn's payer can steer it; others wait in line. Each member sees their own models in the composer; if the document's chosen model is unavailable on their accounts, their turn runs their own default and notes it in Chat. Pool Planners require `ai-credentials` + `turn-launches` (`unsupported-version` otherwise). Under `HARNESS=copilot-sdk`, each turn and worker runs on the payer's GitHub token (waiting while signed out). Under `HARNESS=atomic`, turns run on `HARNESS_AUTH`.
 
-- **Steering and composer lists:** Only the running turn's own person can steer it in Chat or a thread; anyone else's message waits in line for its own turn on their accounts. Each member's composer lists the models of their own AI accounts (only the machine's owner sees the machine's list), while the document's model choice is shared. If a payer's accounts do not offer the chosen model or level, their turn runs their own default (at its default level) and Chat notes which model ran and why.
-- **Clients without per-turn launches:** A machine whose Planner client predates `turn-launches`—or takes no launches and runs its own model setup (such as a Planner bridge started without `ai-credentials`)—serves only its own person's turns. Anyone else's turn is refused in their name, saying the machine needs an update. Such a client never holds a guest Planner (on someone else's machine or a pool machine) at all: its attach is refused with `unsupported-version`, so none of that Planner's turns can run on the machine's own setup.
-- **Pre-turn checks and refusals:** Before opening a session or consuming room context, Chopin checks that the turn can run (refusing non-owners first on owner-only machines), then picks the turn's model from the payer's list. If that list cannot be read and the document names no model, Chopin tells someone with no AI account to add one (with a link), tells someone whose account check failed that the check could not finish, and asks anyone else to retry shortly.
-- **Failed turns and Retries:** A turn that fails before its prompt reaches its model (on a remote Planner, before the client sends any frame of the turn) returns its room messages and thread notes to the next turn. A Retry receives the failed attempt's room context and thread notes first again so nothing is lost or read twice.
-- **Background workers and unattributed work:** Descriptions, History summaries, and research pick a model from the payer's accounts (using `MODEL` or `HISTORY_MODEL` only when offered; the machine owner's workers use the machine's catalog until their accounts change and omit `model` when unknown so the machine picks its default). Research records which model ran. Revisions or turns nobody caused run no model: old descriptions stay unchanged, unattributed background jobs wait and log once, and Chat posts `"chopin answers on the AI account of whoever asked, and nobody asked for this, so it ran no model."`
-- **History panel, logging, and `HARNESS=atomic`:** Opening History without an AI account shows a quiet note linking to `/ai-accounts` (`version-summaries` returns `unavailable` with `no-ai-account`). Server logs record payer switches (`[agent] Planner session … runs its models on the AI accounts of @<login> (<id>), launch …`) and usage rows link to launches without logging credentials. Under `HARNESS=atomic`, turns run on the operator's `HARNESS_AUTH`.
-- **Copilot SDK (`HARNESS=copilot-sdk`):** Each turn's Copilot session runs on the GitHub token of whoever caused it (`Chat.payerToken`), never the Planner owner's (which still supplies repository tools). A signed-out payer runs no model and is asked to sign in again. Each member sees their own Copilot models in the composer; if the list cannot be read when a turn starts, the turn still runs on their token using Copilot's default. Background workers follow the same rule and wait while their person is signed out. History checks Copilot access at most once per token every 30 minutes (`heldCopilotRefusals`).
+## Reading a large document
 
-## Permission checks
-
-Before every Chopin host tool or repository GitHub MCP tool runs, Chopin rechecks instance admission, owner session validity, ownership generation, credential revision/expiry, repository push/admin access, and GitHub App installation access. Refusals happen before execution and appear explicitly in Chat.
-
-These checks do **not** mediate the `atomic` Planner's own Atomic tools, operator extensions, or operator-configured MCP servers; those act with the server process's own authority.
-
-Under `copilot-sdk` and `atomic`, sessions are bound to one credential revision and abort cleanly before an 8-hour token refresh so the next turn opens fresh. Under `remote`, routine credential renewals rebind live sessions seamlessly.
-
-## Files in Chat
-
-Messages can attach images (PNG, JPEG, WebP, GIF) and plain UTF-8 text files (never HTML or SVG), validated strictly by file bytes rather than filename or declared MIME type.
-
-- **Upload and limits:** `POST /api/channels/:channelId/attachments` requires write access and matching origin. Defaults: `CHAT_ATTACHMENT_MAX_BYTES=1 MiB`, `CHAT_ATTACHMENT_MAX_COUNT=5`, `CHAT_ATTACHMENT_MAX_TOTAL_BYTES=4 MiB` (capped at 1 MiB total under `HARNESS=remote`). Unsent uploads belong only to the uploader (`DELETE` removes them) and expire after 1 day.
-- **Serving (`GET /api/channels/:channelId/attachments/:id`):** Requires read access to the document (and a sent message). Serves images inline and text files as downloads with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
-- **Passing to the Planner:** Text files always reach the Planner. Images are sent only when the active model's catalog entry lists `image` in `inputTypes`; otherwise sending an image to the Planner is refused (it can still be posted to the room). See [Images and files in a turn](agent-connection.md#images-and-files-in-a-turn).
-
-## Dictating a message
-
-The composer's **Dictate** button (`Alt+Shift+M` / `⌥⇧M`) records audio only while active and stops automatically on second press, Escape, send, tab hide, or navigation.
-
-- **Server transcription (`TRANSCRIPTION_MODEL` set, e.g. `openai/gpt-transcribe`):** Streams recorded audio (up to `TRANSCRIPTION_MAX_BYTES`, default 5 MiB) to `POST /api/channels/:channelId/transcriptions` and writes `{ "delta" }` / `{ "text" }` chunks directly into the draft at the user's caret.
-- **On-device fallback (`TRANSCRIPTION_MODEL=off`):** Uses the browser's `SpeechRecognition` API only when the browser confirms local on-device processing (`processLocally`), hiding the button otherwise so audio is never silently sent to a third-party speech service.
-
-## Chat context
-
-- **Backscroll and bootstrap:** New turns receive immediate backscroll since the last turn (up to 40 entries / 8,000 characters; one oversized message is never split). Recreated Copilot sessions bootstrap from up to 100 entries / 50,000 characters. Participant GitHub handles are always preserved.
-- **Document reads and `current_plan`:** The Planner reads documents through `read_plan` (including `document`, canonical `url`, `earlier urls`, and `revision`). Answered `ask` and `open_decisions` calls include an optional `current_plan` snapshot (within a 50 ms budget; omitting `source`/`blocks` above 8,000 bytes with `source_omitted`).
-- **Typed mentions (`#` and `@`):** `#` references same-repo documents, document headings (`anchor`), Decisions (`decisionId`), repository files (`path`), and research cards (`workspaceId`), served via `GET /api/channels/:channelId/mentions`. `@` lists readable repository collaborators via `GET /api/channels/:channelId/people`. All references are validated server-side when sent and passed as typed metadata rather than executable URLs.
-
-### Reading a large document
-
-To prevent agent harnesses from truncating large tool outputs (for example Atomic's 20 KiB MCP limit), `read_plan`, `read_child`, `orchestrate read`, and MCP `read_document` format model-facing output (`withModelOutput`) as verbatim paginated Markdown capped at **16,000 UTF-8 bytes** (`READ_BYTES`):
-
-```text
-document: <id>
-url: /documents/<owner>/<repository>/<slug>
-revision: 7
-size: 168421 characters, 5566 lines, 2214 blocks
-lines: 1-120 of 5566
-next: read_plan {"offset":121}
-...
-Outline (line, heading):
-L1 # Quarterly field notes
-...
-Blocks starting on lines 1-120 (index type lines digest):
-0 heading L1-1 sha256:...
-
---- source lines 1-120 of 5566 ---
-# Quarterly field notes
-...
-```
-
-- Documents fitting within 16,000 bytes return whole (`lines: all N`). Larger documents return a heading outline (up to 2,500 bytes), trimmed decision/comment/brief lists, block digests, and the first slice with an exact `next:` call.
-- Supports 1-based `offset`, `limit` (clamped to the byte budget), and 1-based Unicode code-point `column` for very long single lines. Following `next:` yields every character verbatim with zero gaps or overlap.
+`read_plan`, `read_child`, `orchestrate read`, and MCP `read_document` paginate text output at **16,000 UTF-8 bytes** with a heading outline, block digests, and a `next:` call (`offset`, `limit`, `column`) so agents read large documents verbatim without truncation.
 
 ## Messages while the Planner works
 
-People can keep sending messages to the Planner while a turn is running:
+Idle Planners start immediately; steerable active turns (`atomic`, or `remote` with `steer-turn`) accept mid-turn messages from the turn's own payer; all other messages queue in `chat_queue` (up to 50, human messages ahead of `orchestrate instruct` ahead of background jobs; editable/removable until started). Legacy `planner_deferred_turns` rows retire at startup ([Storage](storage.md#a-live-database-from-an-earlier-release)).
 
-1. **Idle Planner:** Starts a turn immediately.
-2. **Active steerable turn (nothing queued):** Under `atomic` or a `remote` client with `steer-turn`, the message delivers into the running turn before its next model step as `@handle: text`. On a remote Planner running each person's turns on their own accounts, only the turn's own person can steer it (`ownTurn` in `apps/server/src/chat/service.ts`); anyone else's message waits in line. If steering races with turn end, the message falls back into the queue; if delivery was unconfirmed, Chat marks _"chopin may not have read this."_ with **Send again** (never double-delivering).
-3. **Queued in line:** Under `copilot-sdk`, non-steerable remote clients, finishing turns, or when messages already wait, the message enters a durable queue (`chat_queue`, up to 50 messages; further messages return `queue-full`).
-
-**Queue priority and persistence:**
-
-- Human messages run first (FIFO), ahead of `orchestrate instruct` messages, ahead of background jobs and server-authored turns. Active background jobs yield to waiting human messages (up to 3 times per job).
-- Queued messages survive server restarts and Chat closes. Senders can **Edit** or **Remove from queue** until their turn starts. Write access is rechecked before starting each queued turn (archiving or losing write access drops the message with a Chat explanation; transient GitHub errors hold only that sender's messages).
-- Comment notes to Chopin, `invoke_planner` with `as: "system"`, and Build task drafts require a free turn and return `planner-busy` while a turn runs or messages wait.
-- Offline/unattached or `no-ai-account` refusals save nothing and return the draft (with references and files) to the composer.
-
-Legacy `planner_deferred_turns` rows from older releases are retired automatically at startup (see [Storage](storage.md#a-live-database-from-an-earlier-release)).
-
-## When the model's provider asks to wait
-
-Because someone is waiting in Chat, a Planner turn waits on a model provider for at most Atomic's 60 seconds.
-
-If the provider asks for a longer wait (`429` or `503` with `Retry-After`), the turn fails immediately. The failure banner shows:
-
-- **Reason in Chopin's words:** for example, `"The AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)."`
-- **Retry time on the reader's clock:** `"Try again at 3:45 PM"` (from `retryAt`). **Retry** stays disabled in Chat and threads until that time, and the server refuses `chat:retry` until then too.
-
-Every other reply or background-job failure follows the same rule. Because raw provider messages can echo keys or credentials, Chat never displays or stores them. Banners, transcript lines, stored entries, background-job failures, and Decision write-up cards (`"Couldn't write this up. …"`) use only Chopin's fixed set of reasons (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Under `HARNESS=atomic`, the reason also includes HTTP status and the Planner's provider and model. Raw words stay in server logs with recognized credentials masked.
-
-Under `HARNESS=remote`, a machine's Planner client sends only failure text without a reset time. Chopin maps it to a reason from the fixed set (with no status, model, or retry time) and enables **Retry** immediately. If the provider's wait has not ended, that Retry fails again the same way.
-
-Builds and investigations wait up to 10 minutes instead of 60 seconds (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)).
-
-## Session lifecycle
-
-Harness sessions are disposable unless they hold an open question or an unacknowledged answer:
-
-- **Credential renewal:** Rebindable harnesses (`remote`) adopt renewed GitHub tokens without interrupting turns or retained sessions. Logout, permanent revocation, or Planner reset ends the session.
-- **Stop Planner:** Stops a running turn (or, when idle, withdraws open questions on a retained session). Any `edit_plan` / `edit_child` write already in progress gets up to 5 seconds (`EDIT_SETTLE_MS`) to finish cleanly; calls started after Stop are rejected, and unfinished calls show their exact cutoff state in Chat.
-- **Atomic session isolation:** Chopin stops unsolicited self-started Atomic turns and stores transcript history in PostgreSQL rather than Atomic's local session store (though invalid `ATOMIC_STORAGE` env vars still fail session creation).
-- **`AGENT=off`:** Disables Planner turns and background jobs (avoiding Copilot CLI startup) while leaving `/mcp` enabled.
+- **Provider waits:** Planner turns wait at most 60 seconds on a provider `Retry-After` (builds/investigations wait up to 10 minutes; [Building from a plan](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Longer waits fail immediately with a fixed Chopin reason and `retryAt` on each reader's clock (disabling **Retry** until then); raw upstream text stays in server logs masked.
+- **Stop Planner & files:** Clicking **Stop** gives in-flight `edit_plan` writes 5 s to finish and withdraws open questions. Chat files (`POST /api/channels/:channelId/attachments`) validate magic bytes (`PNG`/`JPEG`/`WebP`/`GIF` and UTF-8 text; images pass to the Planner only when `inputTypes` includes `"image"` — [Images and files in a turn](agent-connection.md#images-and-files-in-a-turn)). See [Chat](chat.md) for dictation and attachments.
 
 ## Creating documents
 
-When a request spans multiple workstreams, the Planner can create separate top-level documents in the same repository via `create_document` (`idempotencyKey`, `title`, `brief`, `document`, optional `instruction`):
+- **Creating and orchestrating (`create_document` / `orchestrate`):** Allowed only on human-initiated turns (Chat, `invoke_planner`, or browser Save within 1 h), creating separate top-level documents in the same repository (`createdFrom`, up to 200 per umbrella; see [Orchestrating created documents](local-agent-mcp.md#orchestrating-created-documents-with-orchestrate)).
 
-- **Authorization:** Allowed only on turns initiated by a human (a Chat message, thread reply, `invoke_planner` message, or a browser Decision Save within 1 hour). Chopin rechecks that person's live browser write access—never authorizing creation with the Planner owner's token, a background job, or an agent-submitted Decision answer.
-- **Behavior:** Inherits the creating document's base commit and model/thinking-level choice, records `createdFrom` (migration 054), announces a link in Chat, and posts any optional `instruction` to the new document's Chat as the creator. Retries with the same `idempotencyKey` are idempotent.
+### Layouts, build status, and background jobs
 
-### Working with created documents
-
-`orchestrate` (`apps/server/src/agent/orchestrate.ts`) lets a Planner or `/mcp` caller manage direct, unarchived, same-repository top-level documents created from the current document (`createdFrom`, up to 200 documents; `open` up to 20 per call):
-
-- **`open`**, **`list`**, **`read`** (paged like `read_plan`), **`decisions`**, **`answer`**, **`instruct`** (interrupts non-human turns, queues behind human turns/earlier instructions), **`build`** (uses the shared `build_plan` path), and **`index`** (maintains `## Documents created from this one`).
-- Paired-machine Planner MCP tokens can reach their document, direct children, and direct same-repo `createdFrom` documents (non-transitive, cannot call `open` / `create_document`); run tokens reach only their own document.
-
-See [Orchestrating created documents with `orchestrate`](local-agent-mcp.md#orchestrating-created-documents-with-orchestrate) for complete parameters and refusal codes.
-
-## Background jobs
-
-Background jobs are durable PostgreSQL requests running in fresh, isolated model sessions—never inside the Planner's live Chat session. Public web search (`research-evidence@1`) sees only the exact submitted brief with zero document context; private workers (`research-answer@1`, `document-summary@1`, `version-summary@1`, `research-brief@1`) have zero web or repository tools. Jobs with `credential: "active-planner"` use the channel's existing owner without claiming ownership. See [Background jobs and workers](background-jobs.md).
-
-## Diagrams, wireframes, and layouts
-
-Documents support three visual fence languages alongside Markdown tables, uploaded images, and two-column layouts:
-
-- **`seecode`**: JSON specifications for SeeCode diagrams and charts.
-- **`mermaid`**: Mermaid diagrams and charts (`pie`, `xychart-beta`, etc.).
-- **`wireframe`**: Indented outlines for low-fidelity UI mockups (`lines`, `image`, `grid`, `w=`, `flush`).
-
-`edit_plan` and MCP `update_document` reject edits that introduce invalid `seecode` or `wireframe` fences while preserving pre-existing malformed fences untouched during unrelated edits.
-
-### Two-column layouts (`<Columns>`)
-
-Authors (via `/columns`) and the Planner can arrange ordinary Markdown blocks and images side by side in a borderless two-column section (`packages/dialect/src/dialect.ts`). A top-level `<Columns>` block must contain exactly two `<Column>` children, each with a unique ULID `id`. Columns hold standard Markdown blocks (a paragraph directly beneath an image gets compact caption styling) and cannot nest layouts, other block components (`Tabs`, `Callout`), or record-owned components (`Decision`, `Questionnaire`, `Research`, `Investigation`, `Experiment`):
-
-```mdx
-<Columns id="01K0N4W3B7P27CBAEC7A8C8WEA">
-<Column id="01K0N4W3B7P27CBAEC7A8C8WEB">
-
-![Document outline](https://example.com/outline.png)
-
-Caption or prose in the left column.
-
-</Column>
-<Column id="01K0N4W3B7P27CBAEC7A8C8WEC">
-
-![Spatial layout](https://example.com/layout.png)
-
-Caption or prose in the right column.
-
-</Column>
-</Columns>
-```
-
-## Implementation graph status
-
-The Planner drafts and updates task graphs with `read_implementation_graph` and `edit_implementation_graph`, and marks plan readiness with `set_plan_state` (`draft` or `ready`; see [Draft or ready to build](implementation-lifecycle.md#draft-or-ready-to-build)). Only a person (via **Build plan** in the header) or a write-authorized `/mcp` caller approves and starts builds; child documents do not expose implementation builds.
-
-Remote Planner backends that commit specification or proof files in their worktree record them via MCP `record_plan_source` so builds check out that exact commit (see [Plan sources](agent-connection.md#plan-sources)).
+- **Visual fences & `<Columns>`:** Supports `seecode`, `mermaid`, `wireframe`, and borderless two-column `<Columns>` blocks containing two ULID-keyed `<Column>` blocks (standard Markdown/images only; no nested `<Columns>`, `Tabs`, `Callout`, or record-owned components).
+- **Task graphs & plan sources:** The Planner drafts task graphs and marks `set_plan_state` ([Draft or ready to build](implementation-lifecycle.md#draft-or-ready-to-build)); remote backends commit spec/proof files and call MCP `record_plan_source` ([Plan sources](agent-connection.md#plan-sources)).
+- **Background jobs:** Run in fresh isolated workers outside the Planner session ([Background jobs and workers](background-jobs.md)).
 
 ## Main implementation points
 
-- Harness selection and adapters: `apps/server/src/harness/` (`harnesses.ts`, `agents.ts`, `session.ts`, `github-tools.ts`, `copilot-sdk/adapter.ts`, `atomic/adapter.ts`, `remote/`)
-- Planner tools and prompts: `apps/server/src/agent/` (`planner.ts`, `tools.ts`, `repository.ts`, `new-documents.ts`, `orchestrate.ts`)
-- AI credentials and proxy: `apps/server/src/ai/` (`credentials.ts`, `launches.ts`, `proxy.ts`, `copilot.ts`, `subscriptions.ts`, `account-models.ts`)
-- Chat, auth, and jobs: `apps/server/src/chat/service.ts`, `apps/server/src/auth/session.ts`, `apps/server/src/jobs/`
+- Harnesses & AI proxy: `apps/server/src/harness/`, `apps/server/src/ai/`
+- Planner tools & orchestration: `apps/server/src/agent/{planner.ts,tools.ts,repository.ts,new-documents.ts,orchestrate.ts}`
+- Chat, auth & jobs: `apps/server/src/chat/service.ts`, `apps/server/src/auth/session.ts`, `apps/server/src/jobs/`

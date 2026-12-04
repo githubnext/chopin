@@ -1,28 +1,30 @@
-# Agents in Linux MXC sandboxes
+# Linux pool sandboxes (MXC)
 
-Every Linux machine that runs Chopin's work is a pool machine of the server's (`chopin connect --pool`). On it, `chopin` runs every Planner, build, investigation and agent check in an **MXC sandbox** of its own: Microsoft eXecution Container's `lxc-exec` (from the pinned `@microsoft/mxc-sdk`, its SHA-256 checked) runs the launch under bubblewrap, with its own mount, process, IPC, hostname and network namespaces. It needs no hardware virtualization. A sandbox sees only the folders given to it and reaches the network only through `chopin`'s allow-list proxy. There is no unsandboxed fallback.
+On a Linux pool VM (x86_64), `chopin` runs every Planner, build, investigation, and startup check inside its own **MXC sandbox**. Microsoft eXecution Container's `lxc-exec` (from pinned `@microsoft/mxc-sdk` `1.1.0`, SHA-256 verified) runs each launch under `bubblewrap` with its own mount, process, IPC, hostname, and network namespaces. No hardware virtualization is required, and there is no unsandboxed fallback.
 
-For a Linux-vs-Windows comparison, see [Isolated agent sessions](README.md). For Windows machines, see [Agents in Windows sessions](windows.md). For the CLI, see [Run a pool machine](../chopin-cli.md#run-a-pool-machine).
+For Linux vs. Windows comparison, see [Isolated agent sessions](README.md). For pool operations and CLI usage, see [Hosted runner pool and `chopin` CLI](../chopin-cli.md).
 
 ## What a launch gets
 
-- **Files, default-deny:** the sandbox has the machine's program folders read-only (`/usr`'s `bin`, `sbin`, `lib`, `lib64`, `libexec` and `share`, and `/etc`), `/usr/include` and `/usr/local` read-only, its own `/dev`, `/proc` and an empty `/tmp`, and the agents' tools read-only (below). Beyond that it sees only its own folders: its token folder (read-only), its agent state, and a working folder of its own for its repositories and scratch (`TMPDIR`). Everything else is absent from it, including the home folder, `chopin`'s state directory with the machine token, and every other launch's folders, tokens and processes.
-- **Its working folder:** a run's is `<base>/mxc/launches/<id>` and goes when it ends. A Planner's is a folder of its document's (`<slot>.disk`): it lasts between the Planner's launches on that machine, and goes when the Planner leaves it. Repositories are cloned in it inside the sandbox.
-- **Network:** its own network namespace, where `lxc-exec`'s supervisor installs firewall rules that drop everything but its relay to `chopin`'s allow-list proxy (`HTTPS_PROXY`). There is no DNS, no IPv6 and no route to the machine's loopback. The proxy refuses cloud metadata addresses (`169.254.169.254`, the WireServer `168.63.129.16`) in every form, including IPv4-mapped IPv6 and an allowed name that resolves to one.
-- **No capabilities of its own:** what runs in the sandbox can't make a user namespace with capabilities (see the profiles below).
-- **Processes:** it ends with `chopin`, which ends bubblewrap and everything in the sandbox. A stop ends the sandbox at once: the workload gets no signal and no grace. Each launch joins the machine's `agents` cgroup (see [Its CPU and memory share](#its-cpu-and-memory-share)).
-- **Its programs:** each agent's install commands (its built-in recipe, or `--install`) run once on the machine, as `chopin`'s user, into a folder of their own, `<base>/mxc/tools/<key>`, with the pinned Node.js and npm installing there and `--install-from`'s folder read-only at `/install-from`. A launch finds them first on its `PATH` and only reads them.
+- **Files (default-deny):** Read-only system binaries and libraries (`/usr/{bin,sbin,lib,lib64,libexec,share,include}`, `/usr/local`, `/etc`), read-only agent tools (`<base>/mxc/tools/<key>`), private `/dev`, `/proc`, and empty `/tmp`, plus only this launch's folders: read-only token folder, writable agent state, and private working folder (`TMPDIR` and repo clone). The home folder, `CHOPIN_HOME` (`machine.json`), and every other launch's folders, tokens, and processes are absent.
+- **Working folder and clones:** Runs use `<base>/mxc/launches/<id>` (deleted at exit); Planners keep `<base>/guests/planners/<document>.disk` across launches until the Planner leaves or the VM stops. Clones run inside the sandbox using the launch's 1-hour GitHub App token, ignoring host Git config (`alone` in `git-host.ts`).
+- **Network:** Isolated network namespace where `lxc-exec`'s supervisor drops all direct egress, DNS, IPv6, and host loopback traffic except its relay to `chopin`'s allow-list proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NODE_USE_ENV_PROXY=1`). The proxy blocks cloud metadata and wire servers (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::/32`, `168.63.129.16`) in every IPv4/IPv6 form, including DNS answers.
+- **Capabilities and teardown:** Launches run under `mxc-unpriv-bwrap`, which denies every Linux capability so nested `unshare -Ur` fails. Stopping a launch kills bubblewrap and everything inside at once (no grace signal).
+- **Tools:** Each agent recipe (built-in `copilot`/`atomic`, or `--install`/`--planner-install`) installs once into read-only `<base>/mxc/tools/<key>` using pinned x86_64 Node.js 24 (`NODE_RELEASE`), with `--install-from` mounted read-only at `/install-from` during build only.
+
+### The sandbox's loopback and the machine's
+
+A launch's `localhost` and `127.0.0.1` are private to its own network namespace (local dev servers and WebDrivers answer without hitting the proxy). The proxy refuses all loopback literals; allow-listed host services (AI relay, local Chopin server, session database, or `--sandbox-host host.chopin.internal:<port>`) are reached only as `host.chopin.internal:<port>`.
 
 ## What a pool machine's image needs
 
-Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), which bubblewrap and `lxc-exec`'s network supervisor need. The image installs, as root:
+Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). Install three things as root when building the Linux pool image:
 
-1. **Packages:** `apt-get install -y bubblewrap slirp4netns uidmap` (`iptables` and util-linux are there already).
-2. **Two AppArmor profiles,** then `apparmor_parser -r` on each. `mxc-lxc-exec` gives user namespaces to `lxc-exec` and the network supervisor it starts. `mxc-bwrap` follows Ubuntu's own `bwrap-userns-restrict`: bubblewrap keeps its capabilities to set the sandbox up, and everything it starts is confined to `mxc-unpriv-bwrap`, which denies every capability. That way a nested `unshare -Ur` in a launch fails, and no launch gets the kernel's namespaced interfaces.
+1. **Packages:** `apt-get install -y bubblewrap slirp4netns uidmap` (`iptables` and `util-linux` are standard).
+2. **Root-owned MXC binary:** Extract the pinned `lxc-exec` from `@microsoft/mxc-sdk` `1.1.0` (verified by SHA-256) to `/opt/chopin/mxc/1.1.0/x64/lxc-exec`, owned by root. `chopin` uses that path when valid and never writes to it (otherwise it installs under `<base>/mxc/1.1.0/bin/x64/lxc-exec`, requiring the AppArmor profile to name that path instead).
+3. **Two AppArmor profiles,** loaded with `apparmor_parser -r`:
 
-3. **MXC itself, root's:** the pinned `lxc-exec` (from `@microsoft/mxc-sdk` 1.1.0's npm tarball, its SHA-256 checked) at `/opt/chopin/mxc/1.1.0/x64/lxc-exec`, owned by root. `chopin` runs the one there when it is the pinned one, and never writes it; without it, `chopin` installs MXC in its own state directory (`<base>/mxc/1.1.0/bin/x64/lxc-exec`), and the profile must name that path instead.
-
-`/etc/apparmor.d/mxc-lxc-exec`:
+`/etc/apparmor.d/mxc-lxc-exec` (allows `lxc-exec` and its network supervisor to create user namespaces; bound to the root-owned path so the connector user cannot substitute another binary):
 
 ```text
 abi <abi/4.0>,
@@ -32,9 +34,7 @@ profile mxc-lxc-exec /opt/chopin/mxc/*/*/lxc-exec flags=(unconfined) {
 }
 ```
 
-The profile attaches by path, so it names a folder only root can change: the connector's user can't put another program where the profile lets it make user namespaces. A start check that finds the profile missing names the path of the `lxc-exec` it runs.
-
-`/etc/apparmor.d/mxc-bwrap`:
+`/etc/apparmor.d/mxc-bwrap` (lets `bwrap` construct the sandbox, then confines every child to `mxc-unpriv-bwrap` with all capabilities denied):
 
 ```text
 abi <abi/4.0>,
@@ -73,94 +73,45 @@ profile mxc-unpriv-bwrap flags=(attach_disconnected,mediate_deleted) {
 }
 ```
 
-## The start check
+### Start check
 
-As it starts, before it pairs or connects, a pool connector asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. It fails closed, starting nothing and saying what the image must add, if:
-
-- bubblewrap can't hold a launch to the proxy;
-- a launch could make a user namespace of its own;
-- `unshare` is missing in the sandbox or couldn't run, so whether a launch could make one is unknown.
-
-It reports the machine as `chopin-connector-sandbox: mxc` only once both checks pass. `chopin status` names MXC as where its agents run. A Linux pool machine runs on x86_64 only, as the agents' tools run on the pinned x86_64 Node.js; on another architecture it starts nothing.
-
-The connector names its state directory, and every folder it gives a launch, by its real path, so a state directory reached through a symbolic link works the same.
+Before pairing or connecting, `chopin` runs `lxc-exec --available-backends` to verify proxy-confined bubblewrap support, then launches one probe sandbox attempting `unshare -Ur`. It fails closed (starting nothing and printing the exact missing package/profile) if bubblewrap cannot enforce proxy egress, if `unshare -Ur` succeeds, if `unshare` is missing, or on non-x86_64 hosts. Once both pass, `chopin` advertises `chopin-connector-sandbox: mxc`.
 
 ## Preparing a pool machine's image
 
-`chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
+During image build, run `chopin connect --prepare` with `CHOPIN_URL` and the pool's agent, Planner, `--env`, `--install`, `--install-from`, `--sandbox-host`, and non-size `--capability` flags. It installs MXC (if not at `/opt/chopin/mxc`), runs the start check, builds every agent's tools directory, records checksums/versions, and saves settings without pairing or contacting Chopin.
 
-At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed. The service it installs (`connect --service`) checks the same, and builds nothing either.
+At boot, run:
 
-## What an MXC sandbox can't separate
+```sh
+chopin connect --attest <audience> --attest-client-id <client-id> \
+  --name <name> --capability size:<cores> --install-service
+```
 
-MXC on Linux shares the machine's kernel. Chopin keeps the exposure narrow:
-
-- each launch has its own folders, deleted after use;
-- a pool machine serves one document at a time;
-- credentials exist only while that document's launches run;
-- spent machines are deleted.
-
-Even so, a kernel escape from one launch would reach the live credentials of that document's other launches running on the machine at that moment, and the machine's own secrets. Those launches are the same repository's writers: their per-launch App tokens are for that one repository, but each one's AI token is that person's own.
-
-## Its network
-
-- **Proxy-only egress:** the sandbox reaches only its relay to `chopin`'s loopback allow-list proxy. Direct internet egress, UDP, DNS, IPv6 and LAN traffic are dropped.
-- **Proxy environment:** a launch gets `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (upper and lowercase), `NO_PROXY=localhost,127.0.0.1,::1,[::1]` (and `no_proxy`; bracketed `[::1]` matches Node and Python URL parsing), and `NODE_USE_ENV_PROXY=1`.
-- **Allowed destinations:** Chopin's origin, GitHub, the loopback AI relay, the repository's session database (if enabled), built-in package and toolchain registries, and `--sandbox-host` entries.
-
-### The sandbox's loopback and the machine's
-
-A sandbox's `localhost`, `127.0.0.1` and `::1` are its own. Local test servers, dev servers and WebDrivers answer inside it without the proxy (`NO_PROXY` lists loopback, and Chromium never proxies loopback).
-
-The machine's loopback services are reached only as `host.chopin.internal`, through the proxy:
-
-- **Allow-listed loopback ports:** the proxy forwards `host.chopin.internal:<port>` only to allow-listed loopback ports: the AI relay, a local Chopin server, the session database, and `--sandbox-host host.chopin.internal:<port>`. Every other port is refused.
-- **No loopback bypass:** even for clients ignoring `NO_PROXY`, the proxy refuses every loopback literal or alias (`localhost`, `127.0.0.0/8` in decimal, hex or octal, `::1`, `0.0.0.0`, `::`, and IPv4-mapped forms). `--sandbox-host` refuses them too.
-- **Rewritten for the sandbox:** `chopin` names its own loopback services as `host.chopin.internal` before passing them to a launch: the AI relay, the MCP bridge, a local `CHOPIN_URL`, and a loopback session database (adding `sslmode=disable` unless an `sslmode` is already set).
+Boot takes only `--capability` (adding the VM's size so one image serves every runner size) and installs nothing. It refuses to start if given other settings, if `chopin` or MXC changed since `--prepare`, or if tools or `--install-from` are missing/modified. `--install-service` also refuses if another `chopin` connector is already running in the same `CHOPIN_HOME`.
 
 ## Its CPU and memory share
 
-A machine's agents share one resource pool (see [Machine resources](../self-hosting.md#machine-resources); `apps/connector/src/resources.ts`, kept in `<base>/resources.json`):
+A pool VM's launches share one resource pool (`apps/connector/src/resources.ts`):
 
-- **Pool limits:** the CPU and memory limits Chopin saved for the machine, or by default every logical processor and the machine's memory less a [GKE-style system reserve](https://cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes#memory_and_cpu_reservations).
-- **Admission and waiting:** each launch is sized as it is let in. Lowering a limit never stops a running agent; the lower limit holds as the agents let in before it exit. When the pool or the machine has less than about 1 GiB left, launches wait in the order they came for up to 10 minutes (`ADMIT_WAIT_MS`). Tool builds run outside the pool.
-- **One cgroup:** under `chopin`'s delegated `systemd` service (`Delegate=yes`, `DelegateSubgroup=connector`), `chopin` runs in `connector` and every launch joins one `agents` subgroup that holds `memory.max` and `cpu.max`. `chopin` never divides another unit's cgroup. If the pool fills anyway, the kernel's OOM killer stops the largest agent. A foreground `chopin connect` holds no shared cap and says so (`not-service`).
+- **Shared cgroup v2 cap:** `chopin connect --install-service` creates a delegated `systemd` user service (`Delegate=yes`, `DelegateSubgroup=connector`). `chopin` runs in `connector` while every launch joins one `agents` subgroup enforcing `memory.max` and `cpu.max` (foreground runs size launches individually without a shared cgroup).
+- **Admission:** Default memory limit reserves OS overhead using GKE-style tiers (25% of first 4 GiB, 20% of next 4 GiB, 10% of next 8 GiB, 6% of next 112 GiB, 2% above 128 GiB). When headroom drops below ~1 GiB, new launches queue FIFO up to 10 minutes.
+- **Crash cleanup:** On startup, `chopin connect` takes the state lock, ends orphaned process groups, and sweeps `<base>/guests/` before accepting work. Terminal and `chopin.log` stay metadata-only (launch IDs only, never titles, briefs, or raw output); a launch that fails to start keeps up to 5 recent `stderr` lines (sandbox launcher lines first, scrubbed of secrets) for `chopin status` and reports them when Chopin accepts them.
 
-## Credentials
+## Known limits
 
-A launch receives only what its own work needs:
-
-- short-lived AI stand-ins, usable only through the loopback AI relay (the real `x-chopin-launch` secret stays in the connector's memory);
-- its own Planner credential, MCP token, and single-repository 1-hour GitHub App token;
-- its own login to its repository's session database.
-
-A launch never sees the machine token, a raw AI key, or another launch's tokens. Windows-only variables (`APPDATA`, `USERPROFILE`, `USERNAME`) are stripped too, whatever the machine's environment or `--env`.
-
-## Guest launches
-
-Nobody owns a pool machine, so every launch on it is a **guest launch** (`apps/connector/src/guests.ts`), and the connector says so (`chopin-connector-guests: 1`):
-
-- **Private folder:** it lives in `<base>/guests/<launch>/` (`0700`), removed with `rm -rf` (never following symbolic links) as it ends. It holds the launch's own GitHub clone (`repo/`, cloned with its own token), its tokens (`launch.tokens`), its agent state (`launch.agent`) and its run journal.
-- **Isolated host Git:** cloning and fetching ignore the machine's Git configuration (`http.extraHeader`, `url.*.insteadOf`, filters) and the connector's Git variables (`alone` in `git-host.ts`). Only the launch's own token reaches Git.
-- **Repository sessions only:** a launch uses only its own login to its repository's database. If Chopin keeps repository databases and can't issue one, the launch doesn't start.
-- **A Planner's folder:** kept at `<base>/guests/planners/<document>.disk` while the Planner runs here, and removed once it moves, is withdrawn, the machine is revoked, or it stops. The repository's session store keeps its history, so it resumes on any pool machine.
-- **Startup and revoke sweep:** `chopin connect` removes all of `<base>/guests` once it holds the state lock and its sandbox has ended what a connector that died left running, before it takes any work. Revoking the machine sweeps it once its launches stop.
-- **Metadata-only logs:** the terminal and `chopin.log` name launches by ID only, never a title, URL, brief, or agent or Planner output, and record no stderr line of a failure. A launch that fails to start keeps its last stderr lines, the launcher's own first, scrubbed of its secrets, in the failures `chopin status` reads, and Chopin receives the failure's kind and, where it takes them, those lines.
+- **Shared kernel:** MXC sandboxes share the VM's Linux kernel. Exposure is bounded because each VM serves one document at a time, credentials live only during active launches, and spent VMs are deleted. Even so, a kernel escape during concurrent launches of the same document could reach live tokens of those launches and the VM's own secrets.
+- **x86_64 only:** Tools run on pinned x86_64 Node.js; Arm64 Linux VMs are refused.
+- **Proxy-aware tools only:** Tools that ignore `HTTP_PROXY` / `HTTPS_PROXY` cannot reach the network.
 
 ## Where the code is
 
-Every launch passes through one seam: `Sandbox.spawn(launch)` in `apps/connector/src/sandbox.ts`, returning standard `stdin`, `stdout` and `stderr` pipes. `vmSpec()` (`apps/connector/src/launch-spec.ts`) decides what a launch is given, and `mxcRequest` (`mxc-sandbox.ts`) turns it into an `lxc-exec` request.
-
-| File                                                              | Responsibility                                                         |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `apps/connector/src/sandbox.ts`                                   | `Sandbox.spawn` seam, the support check, waiting for room              |
-| `apps/connector/src/launch-spec.ts`                               | What each launch is given: its folders, environment and loopback names |
-| `apps/connector/src/mxc-sandbox.ts`, `machine-sandbox.ts`         | MXC launches, the start check, `--prepare`                             |
-| `apps/connector/src/mxc-tools.ts`, `images.ts`                    | Agents' tools: the pinned Node.js, install recipes, `--install-from`   |
-| `apps/connector/src/sandbox-proxy.ts`, `sandbox-policy.ts`        | Allow-list HTTP proxy and `host.chopin.internal` loopback rules        |
-| `apps/connector/src/guests.ts`, `git-host.ts`                     | Guest launch folders, the sweep, and isolated host Git (`alone`)       |
-| `apps/connector/src/guest-bridge.ts`                              | The MCP bridge a launch runs, for run tools and screenshot uploads     |
-| `apps/connector/src/resources.ts`                                 | Resource pool sizing, the admission queue, and the cgroup v2 cap       |
-| `apps/connector/src/testing/host-sandbox.ts`, `chopin-on-host.ts` | Test-only stand-ins (left out of compiled `chopin` binaries)           |
-
-`apps/connector/src/mxc-vm.test.ts` runs real MXC launches when `CHOPIN_MXC_REQUIRED=1`: what a launch can reach and read, that it can't make a user namespace of its own, proxy-only egress with cloud metadata refused, and two launches at once that can't see each other.
+| File                                                       | Responsibility                                                                                 |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `apps/connector/src/mxc-sandbox.ts`                        | Linux MXC sandbox (`lxc-exec` + `bubblewrap`), AppArmor start check, tools build, launch setup |
+| `apps/connector/src/sandbox.ts`, `machine-sandbox.ts`      | `Sandbox.spawn` seam, orphan cleanup, sandbox startup                                          |
+| `apps/connector/src/sandbox-proxy.ts`, `sandbox-policy.ts` | Allow-list HTTP proxy, cloud metadata and loopback blocks                                      |
+| `apps/connector/src/guests.ts`, `git-host.ts`              | Private `guests/<launch>/` folders, crash sweep, isolated host Git                             |
+| `apps/connector/src/guest-bridge.ts`                       | Read-only MCP bridge inside launches                                                           |
+| `apps/connector/src/resources.ts`                          | Pool sizing, FIFO admission, `systemd` cgroup v2 caps                                          |
+| `apps/connector/src/mxc-vm.test.ts`                        | Real-host MXC verification (`CHOPIN_MXC_REQUIRED=1`)                                           |
