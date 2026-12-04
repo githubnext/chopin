@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { POOL_OWNER } from "../experiments/connections";
 import { activityText } from "@chopin/protocol/activity";
 import { classifyIncoming } from "../incoming-reasons";
 import { BUILD_REASONS } from "./build-reasons";
@@ -88,7 +90,7 @@ let buildSchema = z.object({
 	"invalid rebuild revisions",
 );
 
-/** Whose connection runs a build: its requester's, or the teammate's whose shared machine it went to. */
+/** Whose connection runs a build: its requester's, or the owner's of the machine the line gave it. */
 export function runner(build: Pick<BuildRequest, "user" | "machineOwner">): string {
 	return build.machineOwner ?? build.user;
 }
@@ -292,9 +294,11 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 				&& existing.graphRevision === buildFields.graphRevision
 				&& existing.planRevision === buildFields.planRevision
 			) {
+				// Asked for again in the line: the same, wherever the line has placed it since.
+				let line = buildFields.connectionId === POOL_CHOICE;
 				let sameOwnerAndCheckout = existing.user === buildFields.user
-					&& existing.machineOwner === buildFields.machineOwner
-					&& existing.connectionId === buildFields.connectionId
+					&& (line || existing.machineOwner === buildFields.machineOwner
+							&& existing.connectionId === buildFields.connectionId)
 					&& existing.repositoryId === buildFields.repositoryId
 					&& existing.checkout.repository === buildFields.checkout.repository
 					&& existing.checkout.commit === buildFields.checkout.commit
@@ -373,13 +377,8 @@ export type RebuildConnections = {
 	holding: (connectionId: string, documentId: string) => boolean;
 	/** The live connection a machine's connector polls on now. */
 	newest?: (machineId: string) => Connection | undefined;
-	/** Whether the connection may take `person`'s work on this document: their machine choice. */
-	allows?: (documentId: string, connection: Connection, person: string) => boolean;
-	/**
-	 * The live connections of the teammate's shared machine that is `person`'s favorite, while they
-	 * chose no machine for the document: what Automatic prefers for work they press.
-	 */
-	favoriteShared?: (repositoryId: string, person: string, documentId: string) => Connection[];
+	/** Whether the connection takes `person`'s rebuild now: theirs, and not draining. */
+	allows?: (connection: Connection, person: string) => boolean;
 };
 
 export type RebuildResult =
@@ -407,11 +406,10 @@ export function stoppedForRevision(plan: Plan, revision = plan.revision): boolea
  *
  * Under LIVE_BUILD the live build's user keeps ownership; its original connection is preferred,
  * and another of the same user's connections for this repository stands in once that one has gone.
- * A person who presses Build instead (`by`) builds the edits on their own connection, or on the
- * teammate's shared machine they chose for the document, or made their favorite while they chose
- * none, which comes before the original connection; automatic work never leaves its owner's
+ * A person who presses Build instead (`by`) builds the edits on their own connection; a rebuild,
+ * pushed onto the pull requests its builder's connection opened, never leaves its owner's
  * machines. Automatic work takes only a machine with a slot free; a pressed rebuild prefers one, and
- * otherwise waits in line for a slot on the first machine that may take it.
+ * otherwise waits for a slot on the first machine that may take it.
  */
 /** The checkout a connection says it has of a repository, else `fallback`. */
 function checkoutFor(
@@ -451,12 +449,10 @@ export async function queueRebuild(
 		}
 		let owner = options.by ?? live.user;
 		let original = plan.builds.find(build => build.id === live.buildId);
+		// A rebuild runs only on its person's own machines, as anything Chopin starts by itself must.
 		let usable = (connection: Connection | undefined): connection is Connection =>
-			!!connection
-			&& (connection.owner === owner
-				? connections.allows?.(plan.id, connection, owner) ?? true
-				: !options.automatic && !!connection.shared
-					&& !!connections.allows?.(plan.id, connection, owner))
+			!!connection && connection.owner === owner
+			&& (connections.allows?.(connection, owner) ?? true)
 			&& serves(connection, live.repositoryId)
 			&& (!options.automatic || connection.autoRun === true);
 		let free = (connection: Connection) =>
@@ -466,13 +462,9 @@ export async function queueRebuild(
 			let newest = connection && connections.newest?.(connection.machineId);
 			return newest && serves(newest, live.repositoryId) ? newest : connection;
 		};
-		// Their favorite shared machine, where it can take the work, is what Automatic now prefers;
-		// then the machine the first build ran on, whichever of its connections is live now.
+		// The machine the first build ran on first, whichever of its connections is live now.
 		let first = original?.machineId && connections.newest?.(original.machineId);
 		let order = [
-			...options.automatic
-				? []
-				: connections.favoriteShared?.(live.repositoryId, owner, plan.id) ?? [],
 			original && connections.get(original.connectionId),
 			first && serves(first, live.repositoryId) ? first : undefined,
 			...connections.list(live.repositoryId, owner),
@@ -613,7 +605,7 @@ export function renewQueued(plan: Plan, id: string): Promise<void> {
 
 /**
  * Persist pickup before the companion receives permission to spawn a process. `user` owns the
- * connection that picks it up: the build's requester, or the owner of the shared machine it runs on.
+ * connection that picks it up: the build's requester, or the owner of the machine the line gave it.
  */
 export function pickBuild(
 	plan: Plan,
@@ -690,7 +682,7 @@ export function placeBuild(
 	plan: Plan,
 	id: string,
 	from: string,
-	to: { connectionId: string; machineId?: string },
+	to: { connectionId: string; machineId?: string; machineOwner?: string },
 ): Promise<boolean> {
 	return exclusive(plan, async () => {
 		let build = plan.builds.at(-1);
@@ -698,11 +690,15 @@ export function placeBuild(
 			return false;
 		}
 		let previous = plan.builds;
-		let { machineId: _machine, ...rest } = build;
+		let { machineId: _machine, machineOwner: _owner, ...rest } = build;
+		// Back in the line, it is the pool's until a machine takes it; on a machine, whose machine
+		// it is when that isn't its requester's own.
+		let owner = to.connectionId === POOL_CHOICE ? POOL_OWNER : to.machineOwner;
 		plan.builds = [...previous.slice(0, -1), {
 			...rest,
 			connectionId: to.connectionId,
 			...(to.machineId ? { machineId: to.machineId } : {}),
+			...(owner ? { machineOwner: owner } : {}),
 			expiresAt: Date.now() + 90_000,
 		}];
 		try {
@@ -728,12 +724,14 @@ export function unclaimBuild(plan: Plan, id: string, from: string, to: string): 
 			return false;
 		}
 		let previous = plan.builds;
-		let { machineId, resumable: _resumable, ...rest } = build;
+		let { machineId, resumable: _resumable, machineOwner, ...rest } = build;
+		let owner = to === POOL_CHOICE ? POOL_OWNER : machineOwner;
 		plan.builds = [...previous.slice(0, -1), {
 			...rest,
 			state: "queued",
 			connectionId: to,
 			...(to === from && machineId ? { machineId } : {}),
+			...(owner ? { machineOwner: owner } : {}),
 			expiresAt: Date.now() + 90_000,
 		}];
 		try {

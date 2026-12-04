@@ -124,8 +124,10 @@ export type LiveSnapshot = {
 export type BuildMachine = {
 	/** The machine's paired name, as its owner last renamed it. */
 	label: string;
-	/** Whose machine it is, when it is a teammate's shared machine the build's starter chose. */
+	/** Whose machine it is, when the line placed the build on a teammate's machine. */
 	owner?: string;
+	/** It is one of the server's pool machines, or the build waits in the line for any machine. */
+	pool?: true;
 	/** It ran as a background service rather than an interactive session. */
 	service: boolean;
 	/**
@@ -195,10 +197,12 @@ export type ImplementationSnapshot = {
 	/** `build` is queued on a connection that starts it once its running prototype finishes. */
 	waitingForPrototype?: true;
 	/**
-	 * `build` is queued behind other documents' builds on the same agent, which runs as many builds
-	 * at once as its machine's builds at once allow; it starts when one of them finishes. `title`
-	 * names the other document when exactly one holds the agent and it is known, `ahead` counts the
-	 * builds queued on that agent before this one, and `running` the builds the agent holds now.
+	 * `build` is queued behind other work. In the line every machine takes from (its connection is
+	 * `POOL_CHOICE`), `ahead` counts what the line serves before it, and there is no `running`. On a
+	 * machine, it waits behind other documents' builds there, which runs as many builds at once as
+	 * its builds at once allow, and starts when one of them finishes: `title` names the other
+	 * document when exactly one holds the machine and it is known, `ahead` counts the builds queued
+	 * there before this one, and `running` the builds the machine holds now.
 	 */
 	waitingForDocument?: { title?: string; ahead?: number; running?: number };
 	/**

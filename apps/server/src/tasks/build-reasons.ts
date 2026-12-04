@@ -15,9 +15,9 @@ export const MACHINE_GONE = chopinWords(
 export const MACHINE_LOST = chopinWords(
 	"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
 );
-/** A pool build whose document came to need what no pool machine has before it started. */
+/** A build waiting for a machine whose document came to need what no machine has. */
 export const NO_CAPABLE = chopinWords(
-	"No pool machine has what this document needs now. Change what it needs, or ask an operator for a machine that has it.",
+	"No machine has what this document needs now. Change what it needs, or connect a machine that has it.",
 );
 /**
  * A build its machine claimed but had no room to start, as its connector said (`ROOM_REFUSAL`),
@@ -31,7 +31,10 @@ export const ROOM_REFUSAL =
 	/^Not run: for [1-9]\d{0,4} minutes? this machine had no room for another agent's microVM: /;
 /** A queued build whose document was archived before it started. */
 export const ARCHIVED = chopinWords("The document was archived before this build started.");
-/** A queued build on a teammate's shared machine that stopped taking it. */
+/**
+ * A queued build on a machine that stopped taking it, as Chopin said before every machine took work
+ * from one line; saved builds may still say it.
+ */
 export const WITHDRAWN = chopinWords(
 	"The machine stopped taking this build: it is no longer shared, its owner can no longer push to this repository, or another machine was chosen.",
 );

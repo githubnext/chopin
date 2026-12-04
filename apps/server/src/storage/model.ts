@@ -288,12 +288,6 @@ export type StoredMachine = {
 	label: string;
 	repositories: MachineRepository[];
 	autoRun: boolean;
-	/**
-	 * The owner lets teammates choose this machine for a document: its Planner, builds and runs
-	 * then run here as the owner, and Default machine may run the Planner of a teammate's document
-	 * whose creator has no machine of their own that can. Off unless the owner turns it on.
-	 */
-	shared?: boolean;
 	tokenHash: Uint8Array;
 	credentials?: MachineCredentials;
 	createdAt: Date;
@@ -373,14 +367,6 @@ export type PoolCaps = { userId: string; planners: number; runs: number };
 
 /** What a connector said a machine lacks to run agents in microVMs, in its own words. */
 export type MachineVmProblem = { reason: string; fix?: string };
-
-/**
- * Which of a person's machines works on one document for them. No row is the automatic choice:
- * their live connection last used for the document, else the first idle one.
- */
-export type MachineChoice = { channelId: string; userId: string; machineId: string };
-/** The one machine a person prefers when a document is on Automatic. */
-export type MachineFavorite = { userId: string; machineId: string };
 
 export type ChannelDescription = {
 	value: string;

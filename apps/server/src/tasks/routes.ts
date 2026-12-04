@@ -1,6 +1,7 @@
 import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
+import { POOL_OWNER } from "../experiments/connections";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
@@ -39,22 +40,14 @@ type Options = {
 	/** CHOPIN_BUILD_RESUME_MS: how long after a restart a build's machine may come back to it. */
 	resumeMs?: number;
 	/**
-	 * Throws `machine-offline` naming the machine the person chose, `machine-unavailable` when it is
-	 * a teammate's that no longer takes their work, else `no-workspace`.
-	 */
-	refuseOffline?: (owner: string, documentId: string) => Promise<never>;
-	/**
-	 * The live connections that may take the work `owner` asks for on a document: their own, and
-	 * the teammate's shared machine they chose while its owner can push to the repository. Without
-	 * it, only their own.
+	 * Where the work `owner` asks for on a document waits: the line, while some machine could ever
+	 * take it. Without it, their own live connections.
 	 */
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
 	/** Whether a connection may take `person`'s work on a document now, as `takers` decides. */
 	mayTake?: (connection: Connection, person: string, documentId: string) => Promise<boolean>;
 	/** The GitHub name and noreply email of a person a launch token was issued for, when known. */
 	identity?: (userId: string) => { name: string; email: string } | undefined;
-	/** Reads the stored machine choices, or throws `machine-choice-unavailable`. */
-	machineChoices?: () => Promise<void>;
 	/**
 	 * The checkout a connection's build of a document starts from: the plan source's commit when
 	 * there is one, checked on GitHub (else `plan-source-unavailable`). Without it, only a checkout
@@ -91,6 +84,8 @@ type Options = {
 		waiting(build: BuildRequest, documentId: string): Promise<void>;
 		running(build: BuildRequest, documentId: string): Promise<void>;
 		handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
+		admitNow?(): Promise<void>;
+		connected?(userId: string, repositoryId: string): boolean;
 		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
 		requeue(buildId: string): void;
 		position(id: string): number | undefined;
@@ -175,8 +170,8 @@ async function pullRequestStates(
 }
 
 /**
- * A browser build runs on the machine the clicker chose for the document: their own connection for
- * its repository, or a teammate's shared machine whose owner can push there.
+ * A browser build waits in the line every machine takes from, and runs on the machine that takes
+ * it: one of the clicker's own, a pool machine, or someone else's whose owner can push there.
  */
 export function registerImplementationRoutes(router: Router, auth: HostedAuth, options: Options) {
 	let connector = implementationConnector(
@@ -226,9 +221,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		connector,
 		busy: options.busy,
 		machineLabel: async id => (await auth.storage.machines.get(id))?.label,
-		refuseOffline: options.refuseOffline,
 		takers: options.takers,
-		machineChoices: options.machineChoices,
 		sourceFor: options.sourceFor,
 		draftBuild: options.draftBuild,
 		refusedNotice: options.refusedNotice,
@@ -268,12 +261,10 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let { session, channel } = await browser(request, id);
 			connector.track(id);
 			// Cheap on purpose: whether one is free is decided when Build is pressed.
-			let localAgent = options.connections.list(channel.repositoryId, session.user.id).length > 0
-				|| options.connections.chosenShared(channel.repositoryId, session.user.id, id).length > 0
-				|| options.connections.favoriteShared(channel.repositoryId, session.user.id, id).length
-					> 0
-				// A connected pool machine takes the build of someone with no machine of their own.
-				|| !!options.pool && options.connections.pooled().length > 0;
+			// A connected machine of the person's may take it, or one of anyone's that takes their work,
+			// the line deciding which.
+			let localAgent = options.pool?.connected?.(session.user.id, channel.repositoryId)
+				?? options.connections.list(channel.repositoryId, session.user.id).length > 0;
 			// Read before the plan lock; the experiment store has its own.
 			let queued = await options.withPlan(id, async plan => plan.builds.at(-1));
 			let pooled = queued?.state === "queued" && queued.connectionId === POOL_CHOICE
@@ -286,7 +277,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				: undefined;
 			let behind = place?.ahead !== undefined ? place : undefined;
 			// Its title only when the other document is in this repository, which the viewer can read:
-			// a shared machine also runs other repositories' builds.
+			// a machine also runs other repositories' builds.
 			let only = behind?.holding.length === 1 ? behind.holding[0] : undefined;
 			let holder = only ? await auth.storage.channels.get(only) : undefined;
 			let aheadTitle = holder?.repositoryId === channel.repositoryId ? holder.title : undefined;
@@ -323,7 +314,8 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 								waitingForDocument: {
 									...(aheadTitle ? { title: aheadTitle } : {}),
 									ahead: behind.ahead!,
-									running: behind.holding.length,
+									// In the line it is on no machine yet, so nothing runs ahead of it there.
+									...(pooled === undefined ? { running: behind.holding.length } : {}),
 								},
 							}
 							: {}),
@@ -352,17 +344,19 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let builder = current.snapshot.live
 				&& (await auth.storage.users.get(current.snapshot.live.user))?.login;
 			let buildMachines: Record<string, BuildMachine> = {};
-			// One waiting in the pool's line runs on the pool, on no machine yet.
+			// One waiting in the line runs on whichever machine takes it, on none yet.
 			let pooledBuild = current.snapshot.build;
 			if (pooledBuild?.connectionId === POOL_CHOICE && pooledBuild.state === "queued") {
-				buildMachines[pooledBuild.id] = { label: POOL_LABEL, service: true };
+				buildMachines[pooledBuild.id] = { label: POOL_LABEL, service: true, pool: true };
 			}
 			for (let build of current.named) {
 				let machine = await auth.storage.machines.get(build.machineId!);
 				if (!machine) continue;
+				let pool = build.machineOwner === POOL_OWNER;
 				buildMachines[build.id] = {
 					label: machine.label,
-					...(build.machineOwner !== undefined
+					...(pool ? { pool: true as const } : {}),
+					...(build.machineOwner !== undefined && !pool
 						? { owner: (await auth.storage.users.get(build.machineOwner))?.login }
 						: {}),
 					service: build.machineService === true,

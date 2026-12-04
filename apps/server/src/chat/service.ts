@@ -1639,7 +1639,7 @@ export type Room = {
 	 * Under `HARNESS=remote`, waits a bounded time for a Planner a machine is starting for this
 	 * document, before an `@chopin` message or `invoke_planner` is checked for one.
 	 */
-	plannerStarting?: () => Promise<void>;
+	plannerStarting?: (by?: string) => Promise<void>;
 	/** The Planner changed what its document needs of a machine (`set_document_needs`). */
 	needsChanged?: (channel: ChannelRecord) => void;
 	/**
@@ -2013,7 +2013,7 @@ export async function send(context: Room, ws: Socket, msg: Request<Wire.Send>): 
 	// A message to the Planner waits, a bounded time, for one a machine is starting before it is
 	// checked for one, so the room's messages never wait with it.
 	if (to !== "planner" || !context.plannerStarting) return enqueue();
-	return context.plannerStarting().catch(() => {}).then(enqueue);
+	return context.plannerStarting(ws.data.principalId).catch(() => {}).then(enqueue);
 }
 
 /** The member who sent what came in on `ws`. */
@@ -2913,7 +2913,7 @@ export async function invoke(
 	// It waits, a bounded time, for a Planner that is starting before it is checked for one, as
 	// `@chopin` does.
 	if (!context.plannerStarting) return enqueue();
-	return context.plannerStarting().catch(() => {}).then(enqueue);
+	return context.plannerStarting(user.id).catch(() => {}).then(enqueue);
 }
 
 /**
@@ -3324,7 +3324,7 @@ export async function retry(context: Room, ws: Socket, msg: Request<Wire.Retry>)
 		return completed;
 	};
 	if (!context.plannerStarting) return enqueue();
-	return context.plannerStarting().catch(() => {}).then(enqueue);
+	return context.plannerStarting(ws.data.principalId).catch(() => {}).then(enqueue);
 }
 
 /**

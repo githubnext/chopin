@@ -1,12 +1,7 @@
 import { z } from "zod";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { classifyIncoming } from "../incoming-reasons";
-import {
-	APP_TOKEN_PROTOCOL,
-	POOL_OWNER,
-	RESUME_PROTOCOL,
-	serves,
-} from "../experiments/connections";
+import { APP_TOKEN_PROTOCOL, RESUME_PROTOCOL, serves } from "../experiments/connections";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
@@ -212,8 +207,9 @@ export function implementationConnector(
 		retries?: number;
 		resumeMs?: number;
 		/**
-		 * Whether a connection may take `person`'s work on a document now: their own machine, or the
-		 * teammate's shared machine they chose while its owner can push. Without it, only their own.
+		 * Whether a connection may take `person`'s work on a document now: their own machine, a pool
+		 * machine, or someone else's whose owner can push and that runs guest launches. Without it,
+		 * only their own.
 		 */
 		mayTake?: (connection: Connection, person: string, documentId: string) => Promise<boolean>;
 		/** The GitHub login of a person, for the agent to credit in the pull requests it opens. */
@@ -294,7 +290,7 @@ export function implementationConnector(
 	 * every pull request it opens. A connector that takes the GitHub App's installation tokens
 	 * (protocol 7) pushes as the App's bot, so every build credits the person who asked: in each
 	 * pull request, its reviewers and each commit's co-author. An older one pushes with the machine
-	 * owner's account, so only a build on a teammate's shared machine says whose request it was.
+	 * owner's account, so only a build on someone else's machine says whose request it was.
 	 */
 	let requestedBy = async (plan: Plan, build: BuildRequest, connection: Connection) => {
 		if ((connection.protocol ?? 1) >= APP_TOKEN_PROTOCOL) {
@@ -327,10 +323,10 @@ export function implementationConnector(
 			requestedBy: {
 				login: asked,
 				instructions:
-					`${asked} asked for this build, which runs on ${owner}'s shared machine with ${owner}'s GitHub account, so its pull requests come from ${owner}. Put pullRequestNote, unchanged, at the end of the body of every pull request you open or update.`,
+					`${asked} asked for this build, which runs on ${owner}'s machine with ${owner}'s GitHub account, so its pull requests come from ${owner}. Put pullRequestNote, unchanged, at the end of the body of every pull request you open or update.`,
 				pullRequestNote: `Requested by ${asked} in ${await documentUrl(
 					plan.id,
-				)}. Built by a coding agent on ${owner}'s shared machine, with ${owner}'s GitHub account.`,
+				)}. Built by a coding agent on ${owner}'s machine, with ${owner}'s GitHub account.`,
 			},
 		};
 	};
@@ -485,9 +481,8 @@ export function implementationConnector(
 	 */
 	let unstarted = new Map<string, { buildId: string; connectionId: string }>();
 	/**
-	 * Put a build its machine claimed but had no room to start back in line at its place, once its
-	 * copy there has ended: the pool's in the pool's line, a teammate's in the same machine's. Kept
-	 * in `unstarted` while the copy can't be ended.
+	 * Put a build its machine claimed but had no room to start back in the line at its place, once
+	 * its copy there has ended, for any machine. Kept in `unstarted` while the copy can't be ended.
 	 */
 	let notRun = async (plan: Plan, build: BuildRequest, connectionId: string) => {
 		if (!await options.pool!.endCopy(build, plan.id)) {
@@ -495,15 +490,10 @@ export function implementationConnector(
 			return;
 		}
 		unstarted.delete(plan.id);
-		let pooled = build.machineOwner === POOL_OWNER;
-		if (!await unclaimBuild(plan, build.id, connectionId, pooled ? POOL_CHOICE : connectionId)) {
-			return;
-		}
+		if (!await unclaimBuild(plan, build.id, connectionId, POOL_CHOICE)) return;
 		connections.release(plan.id, build.machineId);
-		if (pooled) {
-			bound.delete(plan.id);
-			options.pool!.requeue(build.id);
-		} else connections.take(connectionId, plan.id, Date.parse(build.createdAt), true, build.user);
+		bound.delete(plan.id);
+		options.pool!.requeue(build.id);
 	};
 	let sweepOne = async (id: string, homeless: Array<{ id: string; at: number }>) => {
 		if (!await documentExists(id)) {
@@ -525,15 +515,13 @@ export function implementationConnector(
 				return;
 			}
 			let connected = !!connections.get(build.connectionId);
-			// A teammate's machine that stopped taking it would only let it expire unclaimed.
-			if (connected && build.state === "queued" && build.machineOwner !== undefined) {
+			// One the line gave a machine that no longer takes it (it drains, or lacks what the
+			// document now needs) would only expire there unclaimed: it goes back in the line for
+			// another, never withdrawn, and ends only when no machine could take it now.
+			if (connected && build.state === "queued" && build.kind !== "rebuild") {
 				let held = connections.get(build.connectionId)!;
 				if (!await mayTake(held, build.user, id)) {
-					// A pool machine's goes back in the pool's line for another, never withdrawn; it ends
-					// only when no pool machine has what it needs now.
-					let refused = build.machineOwner === POOL_OWNER && options.pool
-						? await options.pool.handBack(build, id)
-						: WITHDRAWN;
+					let refused = options.pool ? await options.pool.handBack(build, id) : WITHDRAWN;
 					connections.release(id, build.machineId);
 					bound.delete(id);
 					if (
@@ -552,13 +540,14 @@ export function implementationConnector(
 				await withdraw(plan, build);
 				return;
 			}
-			// One that waits in the pool's line keeps its place there until a pool machine admits it.
+			// One that waits in the line keeps its place there until a machine admits it.
 			if (build.state === "queued" && build.connectionId === POOL_CHOICE) {
 				await renewQueued(plan, build.id);
 				await options.pool?.waiting(build, id);
 				return;
 			}
-			if (build.machineOwner === POOL_OWNER) await options.pool?.running(build, id);
+			// One the line gave a machine counts there, as after a restart.
+			if (build.kind !== "rebuild" && build.machineId) await options.pool?.running(build, id);
 			if (build.state === "queued") {
 				let newest = build.machineId ? connections.newest(build.machineId) : undefined;
 				if (!connected || newest && newest.id !== build.connectionId) {
@@ -764,7 +753,11 @@ export function implementationConnector(
 			return withPlan(documentId, async plan => {
 				let build = plan.builds.at(-1);
 				if (build?.id !== buildId) return false;
-				let to = { connectionId: connection.id, machineId: connection.machineId };
+				let to = {
+					connectionId: connection.id,
+					machineId: connection.machineId,
+					...(connection.owner !== build.user ? { machineOwner: connection.owner } : {}),
+				};
 				if (!await placeBuild(plan, buildId, POOL_CHOICE, to)) return false;
 				tracked.add(documentId);
 				bound.set(documentId, connection.machineId);
@@ -889,6 +882,18 @@ export function implementationConnector(
 		 */
 		async recover(found: Array<{ id: string; machineId?: string }>) {
 			for (let { id, machineId } of found) api.track(id, machineId);
+			// Those waiting in the line take their places back there first, by when they were asked for.
+			for (let { id, machineId } of found) {
+				if (machineId !== undefined || !await documentExists(id).catch(() => false)) continue;
+				await withPlan(id, async plan => {
+					let build = plan.builds.at(-1);
+					if (build?.state === "queued" && build.connectionId === POOL_CHOICE) {
+						await options.pool?.waiting(build, id);
+					}
+				}).catch(error =>
+					console.error(`chopin: could not put the build of document ${id} back in line -`, error)
+				);
+			}
 			let machines = new Set(found.flatMap(({ machineId }) => machineId ? [machineId] : []));
 			for (let machineId of machines) {
 				let builds = await connections.admitting(machineId, async () => {
@@ -1045,9 +1050,9 @@ export function implementationConnector(
 					fail("build-stopped", stoppedIn(build.stoppedBy));
 				}
 				// Chopin restarted since the build's connection opened. Its machine may carry on with a
-				// resumable build for a while; any other is over.
+				// resumable build for a while; any other is over. One in the line is on no connection.
 				let restarted = !!build && !grant.run && build.id === args.id
-					&& !connections.known(build.connectionId);
+					&& build.connectionId !== POOL_CHOICE && !connections.known(build.connectionId);
 				if (restarted && !resuming(build!)) {
 					// One that ended since, as when someone stopped it in Chopin, says so instead.
 					if (build!.resumable && !["starting", "running"].includes(build!.state)) {
@@ -1291,7 +1296,7 @@ export function implementationConnector(
 					// storage can't end it): never ended for that (G16).
 					if (
 						report.state === "failed" && report.error === NO_ROOM && build.state === "starting"
-						&& build.machineOwner !== undefined && options.pool
+						&& build.kind !== "rebuild" && options.pool
 					) {
 						await notRun(plan, build, connection.id);
 						return { accepted: true };

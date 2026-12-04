@@ -1,14 +1,11 @@
 import type { SQL, TransactionSQL } from "bun";
-import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
-import { conflict, missing } from "../errors";
+import { conflict } from "../errors";
 import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
-	MachineChoice,
 	MachineCredentials,
-	MachineFavorite,
 	MachineRepository,
 	MachineVmProblem,
 	StoredMachine,
@@ -22,7 +19,6 @@ type MachineRow = {
 	label: string;
 	repositories: MachineRepository[] | string;
 	autoRun: boolean;
-	shared: boolean;
 	tokenHash: Uint8Array;
 	ciphertext: Uint8Array | null;
 	revision: string | number | null;
@@ -38,7 +34,7 @@ type MachineRow = {
 	resourceId: string | null;
 };
 
-const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
+const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
@@ -61,7 +57,6 @@ function machine(row: MachineRow): StoredMachine {
 			? JSON.parse(row.repositories)
 			: row.repositories,
 		autoRun: row.autoRun,
-		...(row.shared ? { shared: true } : {}),
 		tokenHash: new Uint8Array(row.tokenHash),
 		...(row.ciphertext && row.revision !== null
 			? {
@@ -97,15 +92,13 @@ export class PostgresMachineStore implements MachineStore {
 			this.sql.begin(async transaction => {
 				await transaction`
 				INSERT INTO machines (
-					id, kind, user_id, label, repositories, auto_run, shared, token_hash,
+					id, kind, user_id, label, repositories, auto_run, token_hash,
 					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id
 				) VALUES (
 					${input.id}, ${input.owner.kind}, ${machineUser(input) ?? null}, ${input.label}, ${
 					JSON.stringify(input.repositories)
 				}::text::jsonb,
-					${input.autoRun}, ${input.shared ?? false}, ${input.tokenHash}, ${
-					input.credentials?.ciphertext ?? null
-				},
+					${input.autoRun}, ${input.tokenHash}, ${input.credentials?.ciphertext ?? null},
 					${input.credentials?.revision ?? null}, ${input.createdAt}, ${input.lastSeenAt},
 					${input.resourceId ?? null}
 				)
@@ -165,16 +158,6 @@ export class PostgresMachineStore implements MachineStore {
 			let rows = await this.sql<MachineRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines
 				WHERE kind = 'pool' AND revoked_at IS NULL
-				ORDER BY created_at DESC, id
-			`;
-			return rows.map(machine);
-		});
-	}
-	shared() {
-		return this.run("list shared machines", async () => {
-			let rows = await this.sql<MachineRow[]>`
-				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines
-				WHERE shared AND revoked_at IS NULL
 				ORDER BY created_at DESC, id
 			`;
 			return rows.map(machine);
@@ -275,10 +258,7 @@ export class PostgresMachineStore implements MachineStore {
 	revokePool(lease: Lease, id: string, now: Date) {
 		return this.#revoke(lease, id, now, null);
 	}
-	/**
-	 * Revoke a live machine of `userId`'s, or a pool machine for null, with its choices and
-	 * favorites, under `lease`.
-	 */
+	/** Revoke a live machine of `userId`'s, or a pool machine for null, under `lease`. */
 	#revoke(lease: Lease, id: string, now: Date, userId: string | null) {
 		return this.run("revoke machine", () =>
 			this.sql.begin(async transaction => {
@@ -290,28 +270,8 @@ export class PostgresMachineStore implements MachineStore {
 						AND user_id IS NOT DISTINCT FROM ${userId}
 					RETURNING id
 				`;
-				if (updated.length) {
-					await transaction`DELETE FROM machine_choices WHERE machine_id = ${id}`;
-					await transaction`DELETE FROM machine_favorites WHERE machine_id = ${id}`;
-				}
 				return updated.length > 0;
 			})).finally(() => this.revoked());
-	}
-	share(id: string, userId: string, shared: boolean) {
-		return this.run("share machine", () =>
-			this.sql.begin(async transaction => {
-				let updated = await transaction<{ id: string }[]>`
-					UPDATE machines SET shared = ${shared}
-					WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
-					RETURNING id
-				`;
-				if (updated.length && !shared) {
-					await transaction`
-						DELETE FROM machine_favorites WHERE machine_id = ${id} AND user_id <> ${userId}
-					`;
-				}
-				return updated.length > 0;
-			}));
 	}
 	serve(id: string, repository: MachineRepository) {
 		return this.run("record a machine's repository", async () => {
@@ -323,89 +283,6 @@ export class PostgresMachineStore implements MachineStore {
 				JSON.stringify([{ repositoryId: repository.repositoryId }])
 			}::text::jsonb
 			`;
-		});
-	}
-	choices() {
-		return this.run("list machine choices", async () => {
-			let rows = await this.sql<MachineChoice[]>`
-				SELECT c.channel_id AS "channelId", c.user_id AS "userId",
-					coalesce(c.machine_id, ${POOL_CHOICE}) AS "machineId"
-				FROM machine_choices c LEFT JOIN machines m ON m.id = c.machine_id
-				WHERE c.pool OR m.revoked_at IS NULL AND m.id IS NOT NULL
-			`;
-			return rows.map(row => ({ ...row }));
-		});
-	}
-	choose(choice: Omit<MachineChoice, "machineId"> & { machineId?: string }, now: Date) {
-		return this.run("choose a machine", async () => {
-			if (!choice.machineId) {
-				await this.sql`
-					DELETE FROM machine_choices
-					WHERE channel_id = ${choice.channelId} AND user_id = ${choice.userId}
-				`;
-				return;
-			}
-			if (choice.machineId === POOL_CHOICE) {
-				await this.sql`
-					INSERT INTO machine_choices (channel_id, user_id, machine_id, pool, chosen_at)
-					VALUES (${choice.channelId}, ${choice.userId}, NULL, true, ${now})
-					ON CONFLICT (channel_id, user_id)
-					DO UPDATE SET machine_id = NULL, pool = true, chosen_at = EXCLUDED.chosen_at
-				`;
-				return;
-			}
-			// The person's own unrevoked machine, or one its owner shares with teammates; anything
-			// else is missing.
-			let inserted = await this.sql<{ machineId: string }[]>`
-				INSERT INTO machine_choices (channel_id, user_id, machine_id, chosen_at)
-				SELECT ${choice.channelId}, ${choice.userId}, id, ${now} FROM machines
-				WHERE id = ${choice.machineId} AND (user_id = ${choice.userId} OR shared)
-					AND revoked_at IS NULL
-				ON CONFLICT (channel_id, user_id)
-				DO UPDATE SET machine_id = EXCLUDED.machine_id, pool = false, chosen_at = EXCLUDED.chosen_at
-				RETURNING machine_id AS "machineId"
-			`;
-			if (!inserted.length) throw missing(`machine ${choice.machineId} is not the person's`);
-		});
-	}
-	favorites() {
-		return this.run("list favorite machines", async () => {
-			let rows = await this.sql<MachineFavorite[]>`
-				SELECT f.user_id AS "userId", coalesce(f.machine_id, ${POOL_CHOICE}) AS "machineId"
-				FROM machine_favorites f LEFT JOIN machines m ON m.id = f.machine_id
-				WHERE f.pool OR m.revoked_at IS NULL AND m.id IS NOT NULL
-			`;
-			return rows.map(row => ({ ...row }));
-		});
-	}
-	favor(favorite: Omit<MachineFavorite, "machineId"> & { machineId?: string }, now: Date) {
-		return this.run("choose a favorite machine", async () => {
-			if (!favorite.machineId) {
-				await this.sql`DELETE FROM machine_favorites WHERE user_id = ${favorite.userId}`;
-				return;
-			}
-			if (favorite.machineId === POOL_CHOICE) {
-				await this.sql`
-					INSERT INTO machine_favorites (user_id, machine_id, pool, chosen_at)
-					VALUES (${favorite.userId}, NULL, true, ${now})
-					ON CONFLICT (user_id)
-					DO UPDATE SET machine_id = NULL, pool = true, chosen_at = EXCLUDED.chosen_at
-				`;
-				return;
-			}
-			// The person's own unrevoked machine, or one its owner shares with teammates; anything
-			// else is missing.
-			let inserted = await this.sql<{ machineId: string }[]>`
-				INSERT INTO machine_favorites (user_id, machine_id, chosen_at)
-				SELECT ${favorite.userId}, id, ${now} FROM machines
-				WHERE id = ${favorite.machineId} AND (user_id = ${favorite.userId} OR shared)
-					AND revoked_at IS NULL
-				FOR SHARE
-				ON CONFLICT (user_id)
-				DO UPDATE SET machine_id = EXCLUDED.machine_id, pool = false, chosen_at = EXCLUDED.chosen_at
-				RETURNING machine_id AS "machineId"
-			`;
-			if (!inserted.length) throw missing(`machine ${favorite.machineId} is not the person's`);
 		});
 	}
 }

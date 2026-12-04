@@ -264,7 +264,6 @@ export class MemoryStorage implements StorageAdapter {
 	readonly #aiCutoffs = new AiCutoffs();
 	readonly #machines = new MemoryMachineStore(
 		id => this.#users.has(id),
-		id => this.#channels.has(id),
 		held => this.#assertLease(held),
 		() => this.#aiCutoffs.cut(),
 	);
@@ -907,7 +906,6 @@ export class MemoryStorage implements StorageAdapter {
 			this.#plannerCredentials.deleteChannel(id);
 			this.#aiPlaceholders.deleteChannel(id);
 			this.#mcpInvocations.deleteChannel(id);
-			this.#machines.deleteChannel(id);
 			this.#archiveGenerations.delete(id);
 			this.#snapshots.delete(id);
 			this.#sequences.delete(id);

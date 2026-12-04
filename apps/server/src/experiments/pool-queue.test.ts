@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Connections } from "./connections";
+import { lacking } from "./needs";
 import { PoolQueue } from "./pool-queue";
 import type { Caps } from "./fair-share";
 import type { PoolItem } from "./pool-queue";
@@ -18,7 +18,7 @@ function pool(
 			admitted.filter(value => value.kind === item.kind).length
 				< (item.kind === "run" ? sizes[machineId]!.runs : sizes[machineId]!.planners),
 		live: machineId => machineId in sizes && !down.has(machineId),
-		capabilities: machineId => sizes[machineId]?.has ?? ["os:linux"],
+		takes: (machineId, item) => !lacking(sizes[machineId]?.has ?? ["os:linux"], item.needs).length,
 	}, () => caps);
 	return { queue, down };
 }
@@ -151,29 +151,6 @@ describe("PoolQueue", () => {
 		expect(queue.yieldFor("b", queue.admittedTo("b"))).toBeUndefined();
 	});
 
-	test("turns on a Shared machine are its own: someone served there keeps their turn on the pool", () => {
-		let connections = new Connections(() => 0);
-		let s1 = connections.open(
-			{ id: "s1", owner: "alice", login: "alice", autoRun: false, shared: true },
-			"Workstation",
-			[{ repository: "org/repo", repositoryId: "repo", commit: "a".repeat(40) }],
-		).connection;
-		// Dan is served on the pool; then Cat on alice's shared machine, again and again.
-		let { queue } = pool({ a: { runs: 1, planners: 0 } });
-		queue.enqueue(run("dan", 1));
-		expect(queue.admit("a")?.id).toBe("dan-1");
-		queue.release("dan-1");
-		for (let at of [2, 3, 4]) {
-			connections.take(s1.id, `cat-s1-${at}`, at, false, "cat");
-			connections.release(`cat-s1-${at}`);
-		}
-		// On the pool Cat was never served, and Dan was: Cat's goes first.
-		queue.enqueue(run("dan", 5));
-		queue.enqueue(run("cat", 6));
-		expect(queue.position("cat-6")).toBe(1);
-		expect(queue.admit("a")?.id).toBe("cat-6");
-	});
-
 	test("caps Planners apart from runs, and fits each kind to the machine's room", () => {
 		let { queue } = pool({ a: { runs: 1, planners: 2 } }, CAPPED);
 		queue.enqueue(planner("ann", 1));
@@ -242,6 +219,15 @@ describe("PoolQueue", () => {
 		queue.requeue("ann-1");
 		expect(queue.position("ann-1")).toBe(1);
 		expect(queue.admit("a")?.id).toBe("ann-1");
+	});
+
+	test("an item given back goes ahead of one of the same person's asked for in the same millisecond", () => {
+		let { queue } = pool({ a: { runs: 1, planners: 0 } });
+		queue.enqueue(run("ann", 1, "first"));
+		queue.enqueue(run("ann", 1, "second"));
+		expect(queue.admit("a")?.id).toBe("first");
+		queue.requeue("first");
+		expect(queue.waiting().map(item => item.id)).toEqual(["first", "second"]);
 	});
 
 	test("a machine lost gives back what it was admitted, which goes back ahead of later work", () => {

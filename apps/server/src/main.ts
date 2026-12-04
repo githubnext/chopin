@@ -1064,7 +1064,7 @@ function conversation(
 				);
 			}
 			: undefined,
-		plannerStarting: plannerAttachments ? () => plannerStarting(room.id) : undefined,
+		plannerStarting: plannerAttachments ? by => plannerStarting(room.id, by) : undefined,
 		...(experiments ? { needsChanged: experiments.needsChanged } : {}),
 		aiAccount: plannerAttachments
 			? userId =>
@@ -1616,11 +1616,11 @@ async function plannerNotAttached(channelId: string, url: string, repository: st
  * An `@chopin` message or `invoke_planner` call: the document is in use, so a machine starts its
  * Planner if none runs it, and the request waits a bounded time for it to attach.
  */
-async function plannerStarting(channelId: string): Promise<void> {
+async function plannerStarting(channelId: string, by?: string): Promise<void> {
 	// A Planner a cut closed is shown as attached through its window and is on its way back.
 	if (!plannerAttachments || plannerAttachments.attached(channelId) || !experiments) return;
 	if (plannerAttachments.status(channelId).state === "attached") return;
-	await experiments.plannerUsed(channelId);
+	await experiments.plannerUsed(channelId, false, by);
 	let starting = await experiments.plannerStarting(channelId);
 	// One that waits its turn on the machine isn't started by asking, so nothing waits for it.
 	if (starting && starting.waiting === undefined) {
@@ -2154,6 +2154,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				room.plan!,
 				() => plannerWritable(room, ws, frame.rid),
 				{ attachments: plannerAttachments, experiments },
+				ws.data.principalId,
 			);
 			return;
 
@@ -2747,9 +2748,10 @@ function openRoomSocket(ws: Socket): void {
 	});
 	if (plannerAttachments) {
 		tell(ws, { kind: "session:planner", ts: 0, planner: plannerAttachments.status(room.id) });
-		// Opening a document on Default machine asks its creator's machine to start its Planner.
+		// Opening a document puts its Planner in the line for a machine, placed for whoever opens it
+		// first while none runs it.
 		void (async () => {
-			await experiments?.plannerUsed(room.id);
+			await experiments?.plannerUsed(room.id, false, ws.data.principalId);
 			let planner = await plannerStatus(room.id);
 			if (planner.state === "starting") void plannerAiReady(room.id);
 			if (!ws.data.closed && planner.state === "starting") {
@@ -3415,13 +3417,13 @@ function announceCatalogue(channel: Pick<ChannelRecord, "id" | "repositoryId">):
 }
 
 /**
- * Someone made a document with New document and opens it next: it is in use now, so on Default
- * machine its creator's machine is asked to start its Planner at once, while the page is still
- * loading, rather than once the page has joined the document.
+ * Someone made a document with New document and opens it next: it is in use now, so its Planner
+ * goes in the line for a machine at once, placed for its creator, while the page is still loading,
+ * rather than once the page has joined the document.
  */
 function documentCreated(channel: ChannelRecord): void {
 	announceCatalogue(channel);
-	void experiments?.plannerUsed(channel.id).catch(err =>
+	void experiments?.plannerUsed(channel.id, false, channel.createdBy).catch(err =>
 		console.error("chopin: could not start a new document's Planner -", err)
 	);
 }
@@ -4498,12 +4500,10 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 	}),
 	resumeMs: config.buildResumeMs,
 	connections: experiments.connections,
-	refuseOffline: experiments.refuseOffline,
 	takers: experiments.takers,
 	mayTake: experiments.mayTake,
 	pool: experiments.pool,
 	identity: experiments.identity,
-	machineChoices: experiments.machineChoices,
 	sourceFor: experiments.sourceFor,
 	launchRead: experiments.launchRead,
 	busy: async connectionId =>

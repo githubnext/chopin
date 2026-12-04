@@ -783,8 +783,8 @@ export const documentTools = {
 
 	set_document_needs: tool({
 		contextSchema: roomContext,
-		description: "Say what a machine must have to run this document's work for someone on a "
-			+ "teammate's shared machine or on the pool: capability labels such as os:windows or "
+		description: "Say what a machine must have to run this document's work: capability labels "
+			+ "such as os:windows or "
 			+ "tool:verus, at most 16. The list replaces what it needed; an empty one needs nothing. A "
 			+ "pool launch needs os:linux unless this names another os: label.",
 		inputSchema: jsonSchema({

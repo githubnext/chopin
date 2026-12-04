@@ -36,8 +36,8 @@ import type { ImplementationConnector } from "./connector";
 import type { UnapprovedDecision } from "./open-decisions";
 
 /**
- * The person's machine choice refuses the work: the machine they chose is offline or no longer
- * takes their work (409), or their choice cannot be read right now (503). The message says which.
+ * No machine could ever take the work (409): `no-capable-machine` when only the document's needs
+ * stand in the way, naming what none has, else `no-workspace`.
  */
 export class MachineRefused extends Error {
 	constructor(readonly code: string, message: string, readonly status: number) {
@@ -60,10 +60,7 @@ export type BuildPlanRefusalCode =
 	| "already-built"
 	| "nothing-to-build"
 	| "no-workspace"
-	| "machine-offline"
-	| "machine-unavailable"
 	| "no-capable-machine"
-	| "machine-choice-unavailable"
 	| "plan-source-unavailable"
 	| "planner-not-attached"
 	| "planner-unavailable";
@@ -132,9 +129,7 @@ export type BuildStarterDeps = {
 	busy?: (connectionId: string) => Promise<boolean>;
 	/** A paired machine's name as its owner sees it, to say where a build waits. */
 	machineLabel?: (machineId: string) => Promise<string | undefined>;
-	refuseOffline?: (owner: string, documentId: string) => Promise<never>;
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
-	machineChoices?: () => Promise<void>;
 	sourceFor?: (
 		connection: Connection,
 		documentId: string,
@@ -150,6 +145,10 @@ export type BuildStarterDeps = {
 	 */
 	pool?: {
 		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
+		/** Every connected machine takes what it can from the line now, as its next poll would. */
+		admitNow?(): Promise<void>;
+		/** Where a waiting launch stands in the line, from 1. */
+		position?(id: string): number | undefined;
 	};
 };
 
@@ -187,6 +186,7 @@ export type BuildStarter = {
 			code: BuildPlanRefusalCode;
 			message: string;
 			httpStatus: number;
+			/** Refused with a sentence of its own, which the response carries beside its code. */
 			machineRefused?: boolean;
 		}
 	>;
@@ -254,25 +254,17 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	}
 
 	/**
-	 * Refuse a Build that nothing can take: `machine-offline` naming the machine the person chose
-	 * for the document, never silently another, `machine-unavailable` when it is a teammate's that
-	 * no longer takes their work, `machine-choice-unavailable` while that choice cannot be read, or
-	 * else `no-workspace`.
+	 * Refuse a Build that no machine could ever take: `no-capable-machine` when only the document's
+	 * needs stand in the way, naming what none has, else `no-workspace`.
 	 */
 	async function unavailable(owner: string, repositoryId: string, id: string): Promise<void> {
 		try {
-			await deps.machineChoices?.();
 			if ((await takers(owner, repositoryId, id)).length) return;
-			await deps.refuseOffline?.(owner, id);
 		} catch (error) {
-			let code = (error as { code?: unknown } | undefined)?.code;
-			if (
-				code === "machine-offline" || code === "machine-unavailable"
-				|| code === "machine-choice-unavailable" || code === "no-capable-machine"
-			) {
-				let message = (error as Error).message;
-				throw new MachineRefused(code, message, code === "machine-choice-unavailable" ? 503 : 409);
+			if ((error as { code?: unknown } | undefined)?.code === "no-capable-machine") {
+				throw new MachineRefused("no-capable-machine", (error as Error).message, 409);
 			}
+			throw error;
 		}
 		throw new MachineRefused("no-workspace", "no-workspace", 409);
 	}
@@ -283,10 +275,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			return undefined;
 		} catch (error) {
 			if (error instanceof MachineRefused) {
-				let machineRefused = error.code === "machine-offline"
-					|| error.code === "machine-unavailable"
-					|| error.code === "machine-choice-unavailable"
-					|| error.code === "no-capable-machine";
+				let machineRefused = error.code === "no-capable-machine";
 				return {
 					ok: false as const,
 					code: error.code as BuildPlanRefusalCode,
@@ -299,7 +288,35 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		}
 	}
 
+	/**
+	 * Queue a build in the line, then let every connected machine take what it can from it at once,
+	 * as their polls would: a build a machine with room may take goes there now, the line deciding
+	 * whose comes first. Answers the build as it stands then.
+	 */
 	async function queueExplicitBuild(
+		input: ExplicitBuildInput,
+	): ReturnType<BuildStarter["queueExplicitBuild"]> {
+		let queued = await queueInLine(input);
+		if (!queued.ok || queued.build.connectionId !== POOL_CHOICE || !deps.pool?.admitNow) {
+			return queued;
+		}
+		await deps.pool.admitNow();
+		let now = await deps.withPlan(
+			input.documentId,
+			async plan => structuredClone(plan.builds.find(value => value.id === queued.build.id)),
+		);
+		if (!now || now.connectionId === POOL_CHOICE) {
+			let position = deps.pool.position?.(queued.build.id);
+			let { waiting: _waiting, ...rest } = queued;
+			return { ...rest, ...(position ? { waiting: { position, machine: POOL_LABEL } } : {}) };
+		}
+		let connection = deps.connections.get(now.connectionId);
+		let place = connection ? await waiting(connection, input.documentId) : undefined;
+		let { waiting: _waiting, ...rest } = queued;
+		return { ...rest, build: now, ...(place ? { waiting: place } : {}) };
+	}
+
+	async function queueInLine(
 		input: ExplicitBuildInput,
 	): ReturnType<BuildStarter["queueExplicitBuild"]> {
 		let { documentId: id, repositoryId, userId } = input;
@@ -325,11 +342,15 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		} catch (error) {
 			let code = (error as { code?: unknown } | undefined)?.code;
 			let name = typeof code === "string" ? code : "no-workspace";
+			let plan = name === "plan-source-unavailable";
+			let said = plan && error instanceof Error && error.message !== name;
 			return {
 				ok: false,
-				code: (name === "plan-source-unavailable" ? name : "no-workspace") as BuildPlanRefusalCode,
-				message: name,
+				code: (plan ? name : "no-workspace") as BuildPlanRefusalCode,
+				// A plan whose commit isn't on GitHub says which, and what to do.
+				message: said ? (error as Error).message : name,
 				httpStatus: 409,
+				...(said ? { machineRefused: true } : {}),
 			};
 		}
 		if (!source) {
@@ -413,8 +434,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let { documentId: id, repositoryId, userId } = input;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
-		// Like Build, a pressed rebuild waits for a slot on its machine; finished builds give theirs.
-		let allowed = await takers(userId, repositoryId, id);
+		// A pressed rebuild runs on the person's own machine, as every rebuild does, waiting for a slot
+		// there; finished builds give theirs.
+		let allowed = deps.connections.candidates(repositoryId, userId, id);
 		for (let connection of allowed) await deps.connector.room(connection);
 		let ids = new Set(allowed.map(connection => connection.id));
 		let result = await deps.withPlan(
@@ -424,11 +446,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					get: connectionId =>
 						ids.has(connectionId) ? deps.connections.get(connectionId) : undefined,
 					list: (repoId, owner) =>
-						[
-							...owner ? deps.connections.favoriteShared(repoId, owner, id) : [],
-							...deps.connections.list(repoId, owner),
-							...owner ? deps.connections.chosenShared(repoId, owner, id) : [],
-						].filter(item => ids.has(item.id)),
+						deps.connections.list(repoId, owner).filter(item => ids.has(item.id)),
 					// Watched from its commit, as a build is, before it takes a place.
 					take: (connectionId, documentId, at, existed, user) => {
 						deps.connector.track(documentId, deps.connections.get(connectionId)?.machineId);
@@ -440,12 +458,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						let newest = deps.connections.newest(machineId);
 						return newest && ids.has(newest.id) ? newest : undefined;
 					},
-					allows: (documentId, connection, person) =>
-						deps.connections.allows(documentId, connection, person),
-					favoriteShared: (repoId, person, documentId) =>
-						deps.connections.favoriteShared(repoId, person, documentId).filter(item =>
-							ids.has(item.id)
-						),
+					allows: (connection, person) => deps.connections.allows(connection, person),
 				}, { by: userId }),
 		);
 		if (result.kind === "busy") {

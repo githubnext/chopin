@@ -1,10 +1,9 @@
 /**
- * How many launches one person may have at once on machines that aren't their own: a teammate's
- * shared machine, or the pool. None unless the operator sets them; a machine's owner is never held
- * to them on their own machine. Turns decide who goes next whatever they are.
+ * How many launches one person may have at once from the line, on any machine, their own included.
+ * None unless the operator sets them. Turns decide who goes next whatever they are.
  */
 export type Caps = {
-	/** Planners whose host is a machine that isn't the person's own; none unless set. */
+	/** Planners; none unless set. */
 	planners?: number;
 	/** Builds and investigations together; none unless set. */
 	runs?: number;
@@ -22,9 +21,9 @@ export function under(cap: number | undefined, count: number) {
 export type Turn = { before: number; after: number };
 
 /**
- * Whose turn it is on a group of machines that take several people's work: one shared machine, or
- * every pool machine together. Each admission is numbered, and of the people waiting, the one
- * served longest ago goes next.
+ * Whose turn it is on the machines that take people's work: the line every machine takes from, or
+ * one machine's own builds. Each admission is numbered, and of the people waiting, the one served
+ * longest ago goes next.
  */
 export class Turns {
 	#count = 0;
@@ -51,22 +50,19 @@ export class Turns {
 }
 
 /**
- * The order a machine's line is served in: its owner's work first, in line order, then everyone
- * else's in turn, the person served longest ago first (one never served before anyone served,
- * then whoever has waited longest), each person's own work in line order. With one person waiting
- * it is the line itself.
+ * The order a line is served in: everyone's work in turn, whoever owns the machine, the person
+ * served longest ago first (one never served before anyone served, then whoever has waited
+ * longest), each person's own work in line order. With one person waiting it is the line itself.
  */
 export function fairOrder<T>(
 	line: readonly T[],
-	owner: string | undefined,
 	last: (user: string) => number,
 	userOf: (entry: T) => string,
 ): T[] {
-	let order = line.filter(entry => userOf(entry) === owner);
+	let order: T[] = [];
 	let people = new Map<string, T[]>();
 	for (let entry of line) {
 		let user = userOf(entry);
-		if (user === owner) continue;
 		let theirs = people.get(user) ?? [];
 		theirs.push(entry);
 		people.set(user, theirs);
@@ -88,27 +84,4 @@ export function fairOrder<T>(
 		turns.set(next, ++clock);
 	}
 	return order;
-}
-
-/**
- * Which of a line's work starts now, in `order`, into `free` slots: its owner's always, anyone
- * else's while `room` says they have room under their cap, counting what this pass starts for
- * them.
- */
-export function admit<T extends { user: string }>(
-	order: readonly T[],
-	owner: string | undefined,
-	free: number,
-	room: (user: string, starting: number) => boolean,
-): T[] {
-	let started: T[] = [];
-	let counts = new Map<string, number>();
-	for (let entry of order) {
-		if (started.length >= free) break;
-		let starting = counts.get(entry.user) ?? 0;
-		if (entry.user !== owner && !room(entry.user, starting)) continue;
-		started.push(entry);
-		counts.set(entry.user, starting + 1);
-	}
-	return started;
 }

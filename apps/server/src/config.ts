@@ -111,8 +111,8 @@ export type Config = {
 	buildResumeMs: number;
 	/**
 	 * POOL_PLANNERS_PER_USER and POOL_RUNS_PER_USER: how many Planners, and builds and
-	 * investigations together, one person may run at once on a machine that isn't theirs (a
-	 * teammate's shared machine). Unset: no cap.
+	 * investigations together, one person may run at once from the line, on any machine. Unset: no
+	 * cap.
 	 */
 	caps: Caps;
 	/**

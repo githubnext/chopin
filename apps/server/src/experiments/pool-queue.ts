@@ -1,8 +1,7 @@
 import { DEFAULT_CAPS, fairOrder, Turns, under } from "./fair-share";
-import { lacking } from "./needs";
 import type { Caps, Turn } from "./fair-share";
 
-/** A Planner, or a build, rebuild or investigation (a run), waiting for a pool machine or on one. */
+/** A Planner, or a build or investigation (a run), waiting in the line for a machine, or on one. */
 export type PoolItem = {
 	/** A run's id, or `planner:<documentId>` for a document's Planner. */
 	id: string;
@@ -13,21 +12,24 @@ export type PoolItem = {
 	repositoryId: string;
 	/** When it was asked for, in milliseconds. */
 	at: number;
-	/** The capability labels a machine must have to take it, the pool's default OS included. */
+	/** The capability labels its document needs of a machine (a pool machine adds its default OS). */
 	needs: string[];
-	/** The pool machine holding this Planner's disk, if one does. */
+	/** The machine holding this Planner's disk, if one does. */
 	affinity?: string;
 	/** It runs alone on its machine, as an investigation does. */
 	alone?: true;
 };
 
 export type PoolMachines = {
-	/** Whether a pool machine has room for `item` beside `admitted` already there. */
+	/** Whether a machine has room for `item` beside `admitted` already there. */
 	room(machineId: string, item: PoolItem, admitted: readonly PoolItem[]): boolean;
-	/** Whether a pool machine is connected, takes guest launches and isn't draining. */
+	/** Whether a machine is connected and takes new work (it isn't draining). */
 	live(machineId: string): boolean;
-	/** The capability labels a pool machine has. */
-	capabilities(machineId: string): readonly string[] | undefined;
+	/**
+	 * Whether a machine may take `item` at all: it has every capability the item needs, and the rules
+	 * of whose work may run where let it.
+	 */
+	takes(machineId: string, item: PoolItem): boolean;
 };
 
 /** The id of a document's Planner as a pool item. */
@@ -36,12 +38,13 @@ export function plannerItem(documentId: string) {
 }
 
 /**
- * Every pool machine's work in one line, which the server keeps in memory and rebuilds as it
- * starts from what it stored. An item is bound to a machine only once that machine admits it. Each
+ * Every machine's work in one line, the pool's and each person's, which the server keeps in memory
+ * and rebuilds as it starts from what it stored. An item is bound to a machine only once that
+ * machine admits it. Each
  * kind is served in turn by person, the one served longest ago first, each while they run fewer of
  * that kind than their cap, and each person's own items oldest first: a newer one never takes their
  * cap while their older one waits for a machine that can serve it. A machine admits only what fits
- * the room it reports and has every capability the item needs, and leaves a Planner whose disk
+ * the room it reports and may take (`takes`), and leaves a Planner whose disk
  * another live machine with room holds for that machine.
  */
 export class PoolQueue {
@@ -59,11 +62,14 @@ export class PoolQueue {
 	/**
 	 * Put an item in line by when it was asked for, after those asked for at the same time: one
 	 * asked for again, such as one whose machine was lost, goes ahead of everything asked for after
-	 * it. Nothing changes for an item already in line or admitted.
+	 * it, and with `again`, of what was asked for at the same time too, which it was ahead of. Nothing
+	 * changes for an item already in line or admitted.
 	 */
-	enqueue(item: PoolItem): { position: number | undefined } {
+	enqueue(item: PoolItem, again = false): { position: number | undefined } {
 		if (!this.#admitted.has(item.id) && !this.#waiting.some(value => value.id === item.id)) {
-			let after = this.#waiting.findIndex(value => value.at > item.at);
+			let after = this.#waiting.findIndex(value =>
+				again ? value.at >= item.at : value.at > item.at
+			);
 			if (after < 0) this.#waiting.push(item);
 			else this.#waiting.splice(after, 0, item);
 		}
@@ -145,7 +151,6 @@ export class PoolQueue {
 	admit(machineId: string): PoolItem | undefined {
 		if (!this.machines.live(machineId)) return undefined;
 		let here = this.admittedTo(machineId);
-		let has = this.machines.capabilities(machineId);
 		let candidates = (["planner", "run"] as const).flatMap(kind => {
 			let seen = new Set<string>();
 			let found = this.#order(kind).find(item => {
@@ -155,7 +160,7 @@ export class PoolQueue {
 				let cap = kind === "planner"
 					? this.caps(item.userId).planners
 					: this.caps(item.userId).runs;
-				return under(cap, this.running(item.userId, kind)) && !lacking(has, item.needs).length
+				return under(cap, this.running(item.userId, kind)) && this.machines.takes(machineId, item)
 					&& this.machines.room(machineId, item, here) && !this.#elsewhere(item, machineId);
 			});
 			return found ? [found] : [];
@@ -182,7 +187,6 @@ export class PoolQueue {
 	 */
 	yieldFor(machineId: string, idle: readonly PoolItem[]): PoolItem | undefined {
 		let here = this.admittedTo(machineId);
-		let has = this.machines.capabilities(machineId);
 		let next = (["planner", "run"] as const)
 			.flatMap(kind => {
 				let seen = new Set<string>();
@@ -192,7 +196,7 @@ export class PoolQueue {
 					let cap = kind === "planner"
 						? this.caps(item.userId).planners
 						: this.caps(item.userId).runs;
-					return under(cap, this.running(item.userId, kind)) && !lacking(has, item.needs).length
+					return under(cap, this.running(item.userId, kind)) && this.machines.takes(machineId, item)
 						&& !this.#elsewhere(item, machineId);
 				});
 			})
@@ -226,7 +230,7 @@ export class PoolQueue {
 		if (!admitted) return;
 		this.#admitted.delete(id);
 		if (admitted.turn) this.#turns[admitted.item.kind].undo(admitted.item.userId, admitted.turn);
-		this.enqueue(admitted.item);
+		this.enqueue(admitted.item, true);
 	}
 
 	/** A document's needs changed: what of it waits needs them from now on, at the same place. */
@@ -245,7 +249,6 @@ export class PoolQueue {
 		let turns = this.#turns[kind];
 		let fair = fairOrder(
 			this.#waiting.filter(item => item.kind === kind),
-			undefined,
 			user => turns.last(user),
 			item => item.userId,
 		);
@@ -264,7 +267,7 @@ export class PoolQueue {
 	#elsewhere(item: PoolItem, machineId: string) {
 		let other = item.affinity;
 		return !!other && other !== machineId && this.machines.live(other)
-			&& !lacking(this.machines.capabilities(other), item.needs).length
+			&& this.machines.takes(other, item)
 			&& this.machines.room(other, item, this.admittedTo(other));
 	}
 }

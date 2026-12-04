@@ -399,10 +399,10 @@ export class PlannerAttachments {
 	}
 
 	/**
-	 * The Planner backend of paired machine `machineId` stops being the document's Planner, as its
-	 * owner chose another machine or it disconnected: an attached link is refused with `message`
-	 * and closed, and the ownership released without a grace period, ending what a disconnected
-	 * link kept as well, since a person chose that. A hold through any other login, or one
+	 * The Planner backend of paired machine `machineId` stops being the document's Planner, as the
+	 * line moved it off that machine or the machine disconnected: an attached link is refused with
+	 * `message` and closed, and the ownership released without a grace period, ending what a
+	 * disconnected link kept as well. A hold through any other login, or one
 	 * already in its grace period, is left as it is.
 	 */
 	stopMachine(channelId: string, machineId: string, message: string): Promise<void> {
