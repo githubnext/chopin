@@ -716,6 +716,37 @@ export function placeBuild(
 	});
 }
 
+/**
+ * Put a build its machine claimed on `from` but had no room to start back in line, as if never
+ * claimed: on the pool (`POOL_CHOICE`, with no machine) or on the same connection. False when it
+ * isn't starting there any more.
+ */
+export function unclaimBuild(plan: Plan, id: string, from: string, to: string): Promise<boolean> {
+	return exclusive(plan, async () => {
+		let build = plan.builds.at(-1);
+		if (!build || build.id !== id || build.connectionId !== from || build.state !== "starting") {
+			return false;
+		}
+		let previous = plan.builds;
+		let { machineId, resumable: _resumable, ...rest } = build;
+		plan.builds = [...previous.slice(0, -1), {
+			...rest,
+			state: "queued",
+			connectionId: to,
+			...(to === from && machineId ? { machineId } : {}),
+			expiresAt: Date.now() + 90_000,
+		}];
+		try {
+			await persistExclusive(plan, true);
+		} catch (error) {
+			plan.builds = previous;
+			throw error;
+		}
+		announceImplementation(plan);
+		return true;
+	});
+}
+
 /** `user` owns the connection that reports it, as for pickBuild(). */
 export function reportBuild(
 	plan: Plan,

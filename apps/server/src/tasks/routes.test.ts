@@ -20,7 +20,7 @@ import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
 import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage } from "../experiments/routes";
-import { MACHINE_LOST, NO_CAPABLE } from "./build-reasons";
+import { MACHINE_LOST, NO_CAPABLE, NO_ROOM } from "./build-reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
 import type { RepositoryStores } from "../machine-store/repositories";
 import type { GitHubApp } from "../github/app";
@@ -4555,6 +4555,78 @@ test("a pool build its machine can no longer take goes back in the pool's line, 
 		});
 	} finally {
 		await Plan.close(context.plan);
+	}
+});
+
+/** What a connector reports when its machine's pool had no room for a launch in time. */
+const NOT_RUN_FOR_ROOM =
+	"Not run: for 10 minutes this machine had no room for another agent's microVM: 2 agents (the build 1a2b3c4d, the Planner of Secret plans) use 30 GiB of its 30 GiB memory limit. Raise the limit on its page in Chopin, or stop one of its agents.";
+
+test("a build its pool or teammate's machine had no room to start goes back in line at its place", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let pool = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		let report = (token: string) =>
+			tool(context, token, "report_implementation_build", {
+				id: built.id,
+				state: "failed",
+				error: NOT_RUN_FOR_ROOM,
+			});
+		expect(await report(pool.token)).toEqual({ accepted: true });
+		// Back in the pool's line, never failed, and offered again.
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		expect(context.plan.builds.at(-1)!.machineId).toBeUndefined();
+		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a teammate's build its shared machine had no room to start waits there again; the owner's own ends, saying only that", async () => {
+	let context = await setup();
+	try {
+		let { theirs } = await shared(context);
+		let built = await (await context.call(context.path, review)).json();
+		expect(built.machineId).toBe(theirs.machine);
+		await tool(context, theirs.token, "claim_implementation_build", { id: built.id });
+		expect(
+			await tool(context, theirs.token, "report_implementation_build", {
+				id: built.id,
+				state: "failed",
+				error: NOT_RUN_FOR_ROOM,
+			}),
+		).toEqual({ accepted: true });
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: theirs.connection.id,
+			machineId: theirs.machine,
+		});
+		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([context.plan.id]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+	let own = await setup();
+	try {
+		let connection = await paired(own);
+		let built = await (await own.call(own.path, review)).json();
+		await tool(own, connection.token, "claim_implementation_build", { id: built.id });
+		await tool(own, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: NOT_RUN_FOR_ROOM,
+		});
+		// The owner's own machine is theirs to make room on; what runs there is never repeated.
+		expect(own.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "failed", error: NO_ROOM });
+	} finally {
+		await Plan.close(own.plan);
 	}
 });
 

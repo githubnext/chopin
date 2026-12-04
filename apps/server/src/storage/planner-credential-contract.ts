@@ -48,6 +48,9 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				let found = (await storage.plannerCredentials.find(stored.digest, AT))!;
 				found.digest[0] = found.digest[0]! ^ 0xff;
 				expect(await storage.plannerCredentials.find(stored.digest, AT)).toEqual(stored);
+				// A starting server lists those not expired.
+				expect(await storage.plannerCredentials.live(later(899))).toEqual([stored]);
+				expect(await storage.plannerCredentials.live(later(900))).toEqual([]);
 			} finally {
 				await storage.close();
 			}

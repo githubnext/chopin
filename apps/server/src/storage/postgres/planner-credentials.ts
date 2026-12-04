@@ -57,6 +57,14 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			return rows.map(credential);
 		});
 	}
+	live(now: Date) {
+		return this.run("read the live Planner credentials", async () => {
+			let rows = await this.sql<CredentialRow[]>`
+				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials WHERE expires_at > ${now}
+			`;
+			return rows.map(credential);
+		});
+	}
 	delete(digest: Uint8Array) {
 		return this.run("remove a Planner credential", async () => {
 			let removed = await this.sql<{ machineId: string }[]>`

@@ -45,6 +45,9 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			)
 			.map(copy);
 	}
+	async live(now: Date) {
+		return [...this.#credentials.values()].filter(value => value.expiresAt > now).map(copy);
+	}
 	async delete(digest: Uint8Array) {
 		return this.#credentials.delete(hex(digest));
 	}

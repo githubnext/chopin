@@ -28,6 +28,7 @@ import {
 	reportBuild,
 	reportRebuild,
 	runner,
+	unclaimBuild,
 } from "./builds";
 import type { PullRequestState } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
@@ -38,8 +39,10 @@ import {
 	DISCONNECTED,
 	MACHINE_GONE,
 	MACHINE_LOST,
+	NO_ROOM,
 	REBUILD_UNREPORTED,
 	RESTARTED,
+	ROOM_REFUSAL,
 	UNRESPONSIVE,
 	WITHDRAWN,
 } from "./build-reasons";
@@ -94,8 +97,10 @@ export function implementationSchemas(
 				 * set, or the connector's own sentence. Anything else, such as an older connector's
 				 * agent's words, is told by its kind (`classifyIncoming`).
 				 */
-				error: z.string().max(2000).transform(text => classifyIncoming(text, { from: "connector" }))
-					.optional(),
+				error: z.string().max(2000).transform(text =>
+					// A refusal for room names what the machine runs, someone else's too: never kept.
+					ROOM_REFUSAL.test(text) ? NO_ROOM : classifyIncoming(text, { from: "connector" })
+				).optional(),
 				/** A failed build's: when its agent's model provider's wait ends (see `BuildRequest`). */
 				retryAt: z.number().int().positive().optional(),
 				/** Kept across the connector's retries of one report, so a repeat is recognized. */
@@ -247,6 +252,13 @@ export function implementationConnector(
 			 * again; or, when no pool machine has what it needs, the words it ends with.
 			 */
 			handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
+			/**
+			 * End the copy a build its machine claimed left there (its tokens, AI launches and
+			 * database login); false while it can't be ended.
+			 */
+			endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
+			/** A pool build back in the pool's line goes back in its queue too, at its place. */
+			requeue(buildId: string): void;
 		};
 	} = {},
 ) {
@@ -1241,6 +1253,33 @@ export function implementationConnector(
 							},
 						});
 						if (claim.kind !== "started") fail("build-claim-refused");
+					}
+					// A teammate's or the pool's build its machine claimed but had no room to start goes back
+					// in line at its place, once its copy there has ended: the pool's to the pool's line, a
+					// teammate's to the same machine's (G16). Never ended for that.
+					if (
+						report.state === "failed" && report.error === NO_ROOM && build.state === "starting"
+						&& build.machineOwner !== undefined && options.pool
+						&& await options.pool.endCopy(build, plan.id)
+					) {
+						let pooled = build.machineOwner === POOL_OWNER;
+						let to = pooled ? POOL_CHOICE : connection.id;
+						if (await unclaimBuild(plan, build.id, connection.id, to)) {
+							connections.release(plan.id, connection.machineId);
+							if (pooled) {
+								bound.delete(plan.id);
+								options.pool.requeue(build.id);
+							} else {
+								connections.take(
+									connection.id,
+									plan.id,
+									Date.parse(build.createdAt),
+									true,
+									build.user,
+								);
+							}
+							return { accepted: true };
+						}
 					}
 					await reportBuild(plan, connection.owner, connection.id, build.id, report);
 					// Its slot goes to the next build waiting on the machine now, not at the next poll.
