@@ -100,18 +100,19 @@ import { isRunnerCores } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
-import { holds } from "./runner-holds";
 import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
 	closingAt,
+	holds,
 	launched,
 	mayRevoke,
 	owed,
 	owes,
 	restore,
 	runnerDocument,
+	runnerLease,
 	runnerOfKey,
 	spare,
 	spareRunner,
@@ -2326,7 +2327,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// Where the launch's requester isn't known, as for a login a sweep finds, the runner's own
 			// stands for it, as in `machineMayOf`.
 			let runner = runnerOf(stored.id);
-			may = holds(runner, runnerKey(documentId, requester ?? runner.lease?.userId ?? ""));
+			may = holds(runner, runnerKey(documentId, requester ?? runnerLease(runner)?.userId ?? ""));
 		}
 		if (!may && stored?.owner.kind === "pool") {
 			console.info(

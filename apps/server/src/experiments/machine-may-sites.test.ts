@@ -70,8 +70,8 @@ const EXCUSED = new Map([
 		"takes back a pool machine's drain mark, which hands nothing out",
 	],
 	[
-		"experiments/routes.ts, settleRunners(): (await auth.storage.machines.get(machineId))?.revokedAt",
-		"tells a revoked runner's state machine it is gone, which hands nothing out",
+		"experiments/routes.ts, runnerFacts(): (await auth.storage.machines.get(machineId))?.revokedAt",
+		"tells a runner's state machine what is so of it now, revoked included, which hands nothing out",
 	],
 	[
 		"experiments/routes.ts, spareNow(): machine.spentAt",
