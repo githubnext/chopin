@@ -39,7 +39,7 @@ import {
 	vmIdentity,
 	watchState,
 } from "./machine";
-import { createOutput } from "./output";
+import { createOutput, type Output } from "./output";
 import { permissionMemory } from "./permission";
 import { commandWords, dispatchedPlanners, forgetPlannerDocument, servePlanners } from "./planner";
 import { plannerSpares } from "./planner-spare";
@@ -78,7 +78,7 @@ import {
 	systemSupportHost,
 	type Unsupported,
 } from "./sandbox";
-import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
+import { checkMxcPool, machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { GATEWAY, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
@@ -160,6 +160,8 @@ export type Injected = {
 	runsAgainMs?: number;
 	/** What stands in for Windows' access to the state folder (`StateAccess`). */
 	state?: StateAccess;
+	/** Whether a Linux pool machine's MXC runs launches apart, before `pair --pool` pairs it. */
+	checkPool?: (directory: string, output: Output) => Promise<void>;
 };
 
 /**
@@ -186,7 +188,9 @@ async function statusCommand(args: string[], injected: Injected = {}) {
 		server: chosen.origin,
 		source: chosen.source,
 		host: systemHost(),
-		sandbox: machineReport(injected.support),
+		sandbox: machineReport(injected.support, {
+			pool: (await readConfig(directory)).connect?.pool === true,
+		}),
 		...process.platform === "win32" ? { windows: windowsSetupReport } : {},
 	});
 	if (parsed.flags.has("json")) console.log(JSON.stringify(report, null, 2));
@@ -250,6 +254,10 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let pool = joinsPool && !attest ? poolKey() : undefined;
 	let key = joinsPool ? undefined : pairingKey(parsed.options.get("key"));
 	let output = createOutput();
+	// A Linux pool machine whose MXC can't run launches apart is never paired either.
+	if (joinsPool && support.engine === "mxc") {
+		await (injected.checkPool ?? checkMxcPool)(stateDirectory(), output);
+	}
 	let label = parsed.options.get("label") ?? hostname();
 	let run = interruptible();
 	try {
@@ -591,7 +599,7 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 			`This pool machine's image was prepared by chopin ${record.version}, and this is chopin ${VERSION}, so nothing started. ${again}`,
 		);
 	}
-	if (record.installFrom !== undefined) {
+	if (record.installFrom !== undefined || installFrom !== undefined) {
 		let now = installFrom === undefined
 			? undefined
 			: await installInputs(installFrom).catch(() => undefined);
@@ -759,7 +767,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let plannerInstall = given?.plannerInstall ?? parsed.lists.get("planner-install");
 	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
-	if (prepared?.prepared) await checkPrepared(prepared.prepared, installFrom);
+	/**
+	 * What `--prepare` staged for the settings this runs on: a prepared image's boot, or the service it
+	 * installed, which runs on the same. Either refuses to start when what is staged changed.
+	 */
+	let staged = (saved ?? prepared)?.prepared;
+	if (staged) await checkPrepared(staged, installFrom);
 	if (installFrom !== undefined && !agentInstall?.length && !plannerInstall?.length) {
 		throw new Error(
 			"--install-from names a folder for the commands of --install and --planner-install to read, "
@@ -814,7 +827,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			: plannerCommand,
 	};
 	/** What `--prepare` staged, kept with the settings it was staged for. */
-	let preparedRecord = prepared?.prepared;
+	let preparedRecord = staged;
 	let save = () =>
 		updateConfig(directory, value => {
 			value.connect = {
@@ -921,7 +934,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			recipes,
 			output,
 			...(poolMachine ? { poolMachine: true } : {}),
-			...(prepared ? { prepared: true } : {}),
+			...(staged ? { prepared: true } : {}),
 			...(injected.support ? { host: injected.support } : {}),
 			unsupported(problem) {
 				if (lost) return;
@@ -1507,6 +1520,21 @@ async function installCommand(options: {
 	if (!options.executable) throw new ServiceError(NOT_INSTALLED);
 	let saved = (await readConfig(directory)).connect;
 	if (!saved?.server) throw new ServiceError(CONNECT_FIRST);
+	// A Linux pool machine's check opens its MXC sandboxes in the state directory where a running
+	// chopin's launches are: never beside one.
+	if (saved.pool && (options.support ?? systemSupportHost()).platform === "linux") {
+		let running = (await connectors(directory)).filter(item => item.running);
+		if (running.length) {
+			let stop = running.some(item => item.service)
+				? `${SELF} service drain --wait, then ${SELF} service uninstall`
+				: `end its ${SELF} connect`;
+			throw new ServiceError(
+				`chopin is running on this pool machine (process ${
+					running.map(item => item.pid).join(", ")
+				}), and installing the service beside it would check its agents where its launches run. Nothing was installed. Stop it first (${stop}), then install the service again.`,
+			);
+		}
+	}
 	let url = saved.server;
 	if (process.env.CHOPIN_URL && origin(process.env.CHOPIN_URL) !== url) {
 		throw new ServiceError(
@@ -1528,6 +1556,8 @@ async function installCommand(options: {
 	// agent's start, in a microVM of its image, as the service will start it. It holds no base dir,
 	// so it removes no image: the running service's may be another's.
 	let check = async (settings: ConnectSettings) => {
+		// A prepared image's service builds nothing either, and runs on what was staged.
+		if (settings.prepared) await checkPrepared(settings.prepared, settings.installFrom);
 		let sandbox = await (options.openSandbox ?? openMachineSandbox)({
 			directory,
 			server: url,
@@ -1543,6 +1573,7 @@ async function installCommand(options: {
 			}),
 			output,
 			...(settings.pool ? { poolMachine: true } : {}),
+			...(settings.prepared ? { prepared: true } : {}),
 		});
 		try {
 			return options.check

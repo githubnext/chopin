@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -18,6 +18,7 @@ import {
 	createSandbox,
 	installedArtifacts,
 	MachineUnsupported,
+	MXC_POOL_LEAD,
 	type Sandbox,
 	systemSupportHost,
 	type Unsupported,
@@ -282,9 +283,40 @@ export async function openMachineSandbox(options: {
 	});
 }
 
-/** What a Linux pool machine says when MXC can't run its launches apart. */
-export const MXC_UNSUPPORTED_LEAD =
-	"This pool machine can't run Chopin's work: Chopin runs each of its agents in an MXC sandbox of its own, which this machine can't make.";
+/**
+ * Whether this Linux pool machine's MXC runs launches apart (see `mxcLinuxSupport`), MXC installed
+ * first where the image has none of root's: what `pair --pool` asks before it pairs, as a connect
+ * does before it connects. Throws `MachineUnsupported` saying what the image must add.
+ */
+export async function checkMxcPool(directory: string, output: Output, host = systemSupportHost()) {
+	if (host.arch !== "x64") {
+		throw new MachineUnsupported({
+			supported: false,
+			lead: MXC_POOL_LEAD,
+			reason: `This machine is ${host.arch}; a Linux pool machine runs on x86_64.`,
+		});
+	}
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	let lxcExec = systemLxcExec("x64")
+		?? await ensureMxc(realpathSync(directory), "x64", download, unpack, {
+			program: "lxc-exec",
+			installing: () =>
+				output.say(
+					output.style.dim(
+						`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a sandbox of its own (about 40 MB, once).`,
+					),
+				),
+		});
+	let support = await mxcLinuxSupport(lxcExec);
+	if (!support.supported) {
+		throw new MachineUnsupported({
+			supported: false,
+			lead: MXC_POOL_LEAD,
+			reason: support.reason,
+			...support.fix ? { fix: support.fix } : {},
+		});
+	}
+}
 
 /**
  * A Linux pool machine's MXC sandboxes, ready to start agents: MXC installed, asked whether it can
@@ -298,16 +330,22 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 	let unsupported = (reason: string, fix?: string) =>
 		new MachineUnsupported({
 			supported: false,
-			lead: MXC_UNSUPPORTED_LEAD,
+			lead: MXC_POOL_LEAD,
 			reason,
 			...fix ? { fix } : {},
 		});
+	// Its agents' tools run on the pinned Node.js, which is x86_64's.
 	let arch = host.arch;
-	if (arch !== "x64" && arch !== "arm64") throw unsupported(`This machine is ${arch}.`);
+	if (arch !== "x64") {
+		throw unsupported(`This machine is ${arch}; a Linux pool machine runs on x86_64.`);
+	}
+	// Every path a launch is given is named as it really is: its sandbox sees each at that path.
+	mkdirSync(options.directory, { recursive: true, mode: 0o700 });
+	let directory = realpathSync(options.directory);
 	// The image's own, root's, where it installed one; else chopin's, in its state directory.
 	let lxcExec = systemLxcExec(arch) ?? (options.prepared
-		? installedMxc(options.directory, arch, "lxc-exec")
-		: await ensureMxc(options.directory, arch, download, unpack, {
+		? installedMxc(directory, arch, "lxc-exec")
+		: await ensureMxc(directory, arch, download, unpack, {
 			program: "lxc-exec",
 			installing: () =>
 				output.say(
@@ -320,7 +358,7 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 	let support = await mxcLinuxSupport(lxcExec);
 	if (!support.supported) throw unsupported(support.reason, support.fix);
 	let tools = await mxcTools(recipes.values(), {
-		base: options.directory,
+		base: directory,
 		download,
 		...options.prepared ? { prepared: true } : {},
 		building: recipe =>
@@ -330,15 +368,16 @@ async function openMxcSandbox(options: Parameters<typeof openMachineSandbox>[0])
 	});
 	let pool = options.pool ?? resourcePool({
 		host: hostSize(),
-		saved: await savedLimits(options.directory, options.server),
+		saved: await savedLimits(directory, options.server),
 	});
 	return createMxcSandbox({
-		directory: options.directory,
+		directory: directory,
 		server: options.server,
 		pool,
 		lxcExec,
 		tools,
 		mxc: { version: MXC_RELEASE.version, sha256: MXC_RELEASE.lxcExec[arch] },
+		...options.prune === false ? { prune: false } : {},
 		...options.settings ? { settings: options.settings } : {},
 		...options.refused ? { refused: options.refused } : {},
 	});

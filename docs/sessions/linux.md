@@ -79,13 +79,23 @@ profile mxc-unpriv-bwrap flags=(attach_disconnected,mediate_deleted) {
 
 ### The start check
 
-As it starts, before it pairs or connects, a pool connector asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. If bubblewrap can't hold a launch to the proxy, or a launch could make a user namespace of its own, it fails closed: it starts nothing and says what the image must add. It reports the machine as `chopin-connector-sandbox: mxc` only once both checks pass.
+As it starts, before it pairs or connects, a pool connector (and `chopin pair --pool`) asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. It fails closed, starting nothing and saying what the image must add, if:
+
+- bubblewrap can't hold a launch to the proxy;
+- a launch could make a user namespace of its own;
+- `unshare` is missing in the sandbox or couldn't run, so whether a launch could make one is unknown.
+
+It reports the machine as `chopin-connector-sandbox: mxc` only once both checks pass. `chopin status` on a pool machine names MXC as where its agents run, not microVMs. A Linux pool machine runs on x86_64 only, as the agents' tools run on the pinned x86_64 Node.js; on another architecture it starts nothing.
+
+The connector names its state directory, and every folder it gives a launch, by its real path, so a state directory reached through a symbolic link works the same.
 
 ### Preparing a pool machine's image
 
 `chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
 
-At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed.
+At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed. The service it installs (`connect --service`) and a later `chopin service install` check the same, and build nothing either.
+
+On a pool machine, `chopin service install` refuses while a `chopin` connector runs: its check would open sandboxes in the state directory where that connector's launches are. Drain and uninstall the service first (`chopin service drain --wait`, then `chopin service uninstall`), or end the foreground `chopin connect`.
 
 ### What an MXC sandbox can't separate
 
@@ -336,7 +346,7 @@ A **guest launch** is any Planner, build, or investigation whose requester is no
 
 ### Pool machines
 
-A server-owned Linux pool machine pairs with `chopin connect --pool` (using `CHOPIN_POOL_KEY` or Azure managed identity `--attest <audience>`), names the pool size it was made for with exactly one `--capability size:<cores>`, advertises other capabilities with `--capability <label>`, and runs each launch in an MXC sandbox (see [On a pool machine: MXC sandboxes](#on-a-pool-machine-mxc-sandboxes)) (see [Run a pool machine](../chopin-cli.md#run-a-pool-machine) and [Pool machines](../self-hosting.md#pool-machines)). Every launch runs in guest mode regardless of Chopin's response: `--checkout` and `--sandbox-write` are refused, no spare Planners or machine session database are kept, operator `--env` applies to every launch, and `chopin service drain --wait` drains active work before updates or retirement.
+A server-owned Linux pool machine pairs with `chopin connect --pool` (using `CHOPIN_POOL_KEY` or Azure managed identity `--attest <audience>`), names the pool size it was made for with exactly one `--capability size:<cores>`, advertises other capabilities with `--capability <label>`, and runs each launch in an MXC sandbox (see [On a pool machine: MXC sandboxes](#on-a-pool-machine-mxc-sandboxes), [Run a pool machine](../chopin-cli.md#run-a-pool-machine) and [Pool machines](../self-hosting.md#pool-machines)). Every launch runs in guest mode regardless of Chopin's response: `--checkout` and `--sandbox-write` are refused, no spare Planners or machine session database are kept, operator `--env` applies to every launch, and `chopin service drain --wait` drains active work before updates or retirement.
 
 ### Spare Planners and bursts
 

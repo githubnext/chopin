@@ -1,6 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -12,9 +21,13 @@ import {
 	mxcLinuxSupport,
 	type MxcRequest,
 	mxcRequest,
+	NESTED_USERNS_PROBE,
 } from "./mxc-sandbox";
+import { checkMxcPool, openMachineSandbox } from "./machine-sandbox";
 import { GUEST_WORK, type VmSpec } from "./nvx";
+import { createOutput } from "./output";
 import { resourcePool } from "./resources";
+import { machineReport, MachineUnsupported } from "./sandbox";
 import { systemLxcExec } from "./windows-mxc";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-mxc-"));
@@ -104,6 +117,41 @@ let answers =
 	(backends: unknown, probe: { code: number | null; stdout: string }) => async (args: string[]) =>
 		args[0] === "--available-backends" ? { code: 0, stdout: JSON.stringify(backends) } : probe;
 
+/** A Linux machine of `arch` with no hypervisor. */
+function linux(arch: string) {
+	return { platform: "linux" as const, arch, exists: () => false, readWrite: () => false };
+}
+
+test("a Linux pool machine runs its launches in MXC on x86_64, without /dev/kvm, and another is refused saying why", async () => {
+	expect(machineReport(linux("x64"), { pool: true })).toEqual({ engine: "mxc" });
+	let why = "This machine is arm64; a Linux pool machine runs on x86_64.";
+	expect(machineReport(linux("arm64"), { pool: true })).toEqual({ engine: "none", reason: why });
+	// Opening its sandboxes, or asking before it pairs, refuses before anything is installed.
+	let base = mkdtempSync(join(scratch, "arm-"));
+	let output = createOutput(new PassThrough(), new PassThrough(), {});
+	for (
+		let refusing of [
+			openMachineSandbox({
+				directory: base,
+				server: "https://chopin.example",
+				recipes: new Map(),
+				output,
+				poolMachine: true,
+				host: linux("arm64"),
+			}),
+			checkMxcPool(base, output, linux("arm64")),
+		]
+	) {
+		let refused = await refusing.then(() => undefined, (error: unknown) => error);
+		expect(refused).toBeInstanceOf(MachineUnsupported);
+		expect((refused as MachineUnsupported).support).toMatchObject({
+			supported: false,
+			reason: why,
+		});
+	}
+	expect(existsSync(join(base, "mxc"))).toBe(false);
+});
+
 describe("whether this machine's MXC runs launches apart", () => {
 	let refused = { code: 0, stdout: "nested-userns-refused\n" };
 
@@ -147,7 +195,42 @@ describe("whether this machine's MXC runs launches apart", () => {
 			});
 		}
 	});
+
+	test("a probe whose unshare is missing or couldn't run: it doesn't, for nothing is known", async () => {
+		let proxied = [{ backend: "bubblewrap", capabilities: ["proxyEnforcement"] }];
+		for (let probe of [{ code: 2, stdout: "" }, { code: 3, stdout: "" }]) {
+			expect(await mxcLinuxSupport("lxc-exec", answers(proxied, probe))).toEqual({
+				supported: false,
+				reason:
+					"MXC can't tell here whether a launch could make a user namespace of its own: unshare is missing in its sandbox, or couldn't run.",
+				fix: "Install util-linux, whose unshare this check runs, then try again.",
+			});
+		}
+	});
 });
+
+test.skipIf(process.platform === "win32")(
+	"the nested user namespace probe says refused only when unshare ran and was refused, never when it is missing or can't run",
+	() => {
+		let bin = mkdtempSync(join(scratch, "bin-"));
+		let probe = (unshare?: number) => {
+			rmSync(join(bin, "unshare"), { force: true });
+			if (unshare !== undefined) {
+				writeFileSync(join(bin, "unshare"), `#!/bin/sh\nexit ${unshare}\n`, { mode: 0o755 });
+			}
+			let ran = spawnSync("/bin/sh", ["-c", NESTED_USERNS_PROBE.process.commandLine], {
+				encoding: "utf8",
+				env: { PATH: `${bin}:/nonexistent` },
+			});
+			return { status: ran.status, stdout: ran.stdout.trim() };
+		};
+		expect(probe(1)).toEqual({ status: 0, stdout: "nested-userns-refused" });
+		expect(probe(0)).toEqual({ status: 0, stdout: "" });
+		expect(probe()).toEqual({ status: 2, stdout: "" });
+		expect(probe(126)).toEqual({ status: 3, stdout: "" });
+		expect(probe(127)).toEqual({ status: 3, stdout: "" });
+	},
+);
 
 describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 	/** A started lxc-exec as the sandbox sees one: it reads its request, then ends when told. */
@@ -254,6 +337,142 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		}
 	});
 
+	test("a state directory reached through a link is named as it really is, so its sandbox's /work, scratch and tools are there", async () => {
+		let real = mkdtempSync(join(scratch, "real-"));
+		let linked = join(scratch, `link-${Date.now()}`);
+		symlinkSync(real, linked);
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made, end } = await sandbox(linked, seen);
+		try {
+			let child = made.spawn({
+				command: ["sh", "-c", "true"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "build",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			await new Promise(resolve => child.once("workload", resolve));
+			let { request } = seen[0]!;
+			let work = request.filesystem.readwritePaths[0]!;
+			expect(work.startsWith(join(real, "mxc", "launches"))).toBe(true);
+			expect(existsSync(work)).toBe(true);
+			expect(request.process.env).toContain(`TMPDIR=${work}/.tmp`);
+			expect(request.process.commandLine).toContain(`mxc-work ${work} ${GUEST_WORK}`);
+			expect(request.filesystem.readonlyPaths).toContain(join(real, "mxc", "tools", "k1"));
+			expect(request.filesystem.readonlyPaths.some(path => path.startsWith(linked))).toBe(false);
+			end();
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a launch waiting for room has no folder until it is let in, and one stopped while it waits leaves none", async () => {
+		let base = mkdtempSync(join(scratch, "wait-"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let started = fakeStart(seen);
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			// No memory free: every launch waits.
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+				available: () => 0,
+				pollMs: 5,
+			}),
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [], reads: [], keys: [] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: started.start,
+		});
+		let launches = join(base, "mxc", "launches");
+		try {
+			let child = made.spawn({
+				command: ["sh", "-c", "true"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "build",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			await Bun.sleep(50);
+			expect(readdirSync(launches)).toEqual([]);
+			let closed = new Promise(resolve => child.once("close", resolve));
+			child.kill("SIGTERM");
+			await closed;
+			expect(readdirSync(launches)).toEqual([]);
+			expect(seen).toEqual([]);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a launch whose lxc-exec fails to start lets go of its room, its request and its folder", async () => {
+		let base = mkdtempSync(join(scratch, "error-"));
+		let children: Array<ChildProcess & EventEmitter> = [];
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+			available: () => 32 * 1024 ** 3,
+		});
+		let free = pool.memory().available;
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool,
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [], reads: [], keys: [] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: () => {
+				let child = Object.assign(new EventEmitter(), {
+					stdout: new PassThrough(),
+					stderr: new PassThrough(),
+					stdin: null,
+				}) as unknown as ChildProcess & EventEmitter;
+				children.push(child);
+				return child;
+			},
+		});
+		let launches = join(base, "mxc", "launches");
+		try {
+			let child = made.spawn({
+				command: ["sh", "-c", "true"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "build",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			child.on("error", () => {});
+			expect(readdirSync(launches)).toHaveLength(2);
+			expect(pool.memory().available).toBeLessThan(free);
+			// Spawning failed, as when lxc-exec can't be run: no close follows.
+			children[0]!.emit("error", new Error("spawn /opt/mxc/lxc-exec EACCES"));
+			await Bun.sleep(50);
+			expect(readdirSync(launches)).toEqual([]);
+			expect(pool.memory().available).toBe(free);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a check beside the running connector leaves its launches' folders as they are", async () => {
+		let base = mkdtempSync(join(scratch, "beside-"));
+		let running = join(base, "mxc", "launches", "a-run");
+		mkdirSync(running, { recursive: true });
+		let checking = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool: resourcePool({ host: { processors: 2, memoryMib: 4096, multiVcpu: true } }),
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [], reads: [], keys: [] },
+			mxc: { version: "1.1.0", sha256: "" },
+			prune: false,
+		});
+		expect(existsSync(running)).toBe(true);
+		await checking.close();
+		expect(existsSync(running)).toBe(true);
+	});
+
 	test("a program this machine has no tools for is refused before anything starts", async () => {
 		let base = mkdtempSync(join(scratch, "none-"));
 		let seen: Array<{ request: MxcRequest }> = [];
@@ -270,6 +489,31 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			).toThrow("Not run: no-such-agent-anywhere isn't installed on this machine.");
 			expect(seen).toEqual([]);
 		} finally {
+			await made.close();
+		}
+	});
+
+	test("a program only the connector's own PATH finds is refused, for the sandbox has none of it", async () => {
+		let base = mkdtempSync(join(scratch, "host-path-"));
+		let own = mkdtempSync(join(scratch, "own-bin-"));
+		writeFileSync(join(own, "only-on-this-path"), "#!/bin/sh\n", { mode: 0o755 });
+		let before = process.env.PATH;
+		process.env.PATH = `${own}:${before ?? ""}`;
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandbox(base, seen);
+		try {
+			expect(() =>
+				made.spawn({
+					command: ["only-on-this-path"],
+					cwd: "/",
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+				})
+			).toThrow("Not run: only-on-this-path isn't installed on this machine.");
+			expect(seen).toEqual([]);
+		} finally {
+			process.env.PATH = before;
 			await made.close();
 		}
 	});
