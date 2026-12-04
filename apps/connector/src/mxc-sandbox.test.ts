@@ -15,7 +15,6 @@ import {
 } from "./mxc-sandbox";
 import { GUEST_WORK, type VmSpec } from "./nvx";
 import { resourcePool } from "./resources";
-import type { Launch } from "./sandbox";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-mxc-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -86,7 +85,10 @@ test.skipIf(process.platform === "win32")(
 	"a launch's repositories are where callers name them, through a link in its sandbox to a folder of its own",
 	() => {
 		let work = mkdtempSync(join(scratch, "work-"));
-		let command = inWork(["sh", "-c", 'echo made > "$1/app"; readlink "$1"', "sh", GUEST_WORK], work);
+		let command = inWork(
+			["sh", "-c", 'echo made > "$1/app"; readlink "$1"', "sh", GUEST_WORK],
+			work,
+		);
 		// Run where the link can be made, in place of the sandbox's own root: the folder gets the file.
 		let link = join(mkdtempSync(join(scratch, "root-")), "work");
 		let here = command.map(word => word === GUEST_WORK ? link : word);
