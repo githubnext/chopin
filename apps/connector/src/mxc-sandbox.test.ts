@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -15,6 +15,7 @@ import {
 } from "./mxc-sandbox";
 import { GUEST_WORK, type VmSpec } from "./nvx";
 import { resourcePool } from "./resources";
+import { systemLxcExec } from "./windows-mxc";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-mxc-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -272,4 +273,12 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			await made.close();
 		}
 	});
+});
+
+test("an image's own lxc-exec is used only where it is the pinned one", () => {
+	let root = mkdtempSync(join(scratch, "opt-"));
+	expect(systemLxcExec("x64", root)).toBeUndefined();
+	mkdirSync(join(root, "1.1.0", "x64"), { recursive: true });
+	writeFileSync(join(root, "1.1.0", "x64", "lxc-exec"), "not MXC's");
+	expect(systemLxcExec("x64", root)).toBeUndefined();
 });

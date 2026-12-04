@@ -24,17 +24,19 @@ Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_u
 1. **Packages:** `apt-get install -y bubblewrap slirp4netns uidmap` (`iptables` and util-linux are there already).
 2. **Two AppArmor profiles,** then `apparmor_parser -r` on each. `mxc-lxc-exec` gives user namespaces to `lxc-exec` and the network supervisor it starts. `mxc-bwrap` follows Ubuntu's own `bwrap-userns-restrict`: bubblewrap keeps its capabilities to set the sandbox up, and everything it starts is confined to `mxc-unpriv-bwrap`, which denies every capability. That way a nested `unshare -Ur` in a launch fails, and no launch gets the kernel's namespaced interfaces.
 
+3. **MXC itself, root's:** the pinned `lxc-exec` (from `@microsoft/mxc-sdk` 1.1.0's npm tarball, its SHA-256 checked) at `/opt/chopin/mxc/1.1.0/x64/lxc-exec`, owned by root. `chopin` runs the one there when it is the pinned one, and never writes it; without it, `chopin` installs MXC in its own state directory (`<base>/mxc/1.1.0/bin/x64/lxc-exec`), and the profile must name that path instead.
+
 `/etc/apparmor.d/mxc-lxc-exec`:
 
 ```text
 abi <abi/4.0>,
 include <tunables/global>
-profile mxc-lxc-exec /home/pool/.local/state/chopin/connector/mxc/1.1.0/bin/x64/lxc-exec flags=(unconfined) {
+profile mxc-lxc-exec /opt/chopin/mxc/*/*/lxc-exec flags=(unconfined) {
   userns,
 }
 ```
 
-The profile attaches by path: name where `chopin` installs `lxc-exec`, `<base>/mxc/<version>/bin/<arch>/lxc-exec` (here for a connector user `pool` with the default `<base>`). A start check that finds the profile missing names that path.
+The profile attaches by path, so it names a folder only root can change: the connector's user can't put another program where the profile lets it make user namespaces. A start check that finds the profile missing names the path of the `lxc-exec` it runs.
 
 `/etc/apparmor.d/mxc-bwrap`:
 

@@ -41,6 +41,25 @@ export function mxcDirectory(base: string) {
 	return join(base, "mxc", MXC_RELEASE.version);
 }
 
+/**
+ * Where a pool machine's image may install the pinned `lxc-exec` as root, which chopin then runs and
+ * never writes: `/opt/chopin/mxc/<version>/<arch>/lxc-exec`. The AppArmor profile that lets it make
+ * user namespaces then names a path its connector's user can't change (see `docs/sessions/linux.md`).
+ */
+export const SYSTEM_MXC = "/opt/chopin/mxc";
+
+/** The image's `lxc-exec` for `arch` (see `SYSTEM_MXC`), if it is there and is the pinned one. */
+export function systemLxcExec(arch: MxcArch, root = SYSTEM_MXC): string | undefined {
+	let path = join(root, MXC_RELEASE.version, arch, "lxc-exec");
+	if (!existsSync(path)) return undefined;
+	try {
+		let digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+		return digest === MXC_RELEASE.lxcExec[arch] ? path : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /** The installed `wxc-exec.exe` for `arch`, if it is there and is the pinned one. */
 export function installedWxcExec(base: string, arch: MxcArch): string | undefined {
 	return installedMxc(base, arch, "wxc-exec.exe");
