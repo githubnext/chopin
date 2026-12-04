@@ -9,6 +9,7 @@ import {
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
+	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_SWITCH_SAVE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 } from "./runner-machine";
@@ -26,7 +27,8 @@ const saveBound = (why: string | undefined) =>
  * take every action, and most pairs of actions in a row, of each of its walk sets: VMs that connect
  * as they are made (Integ), an OS switch (IntegOs), pairing, connecting and claiming in stages
  * (IntegStages, IntegStagesL, one of them also with the connector's first poll after a restart
- * coming first, `race`), every entry point (IntegAll), builds (IntegBuild), and the model's
+ * coming first, `race`), every entry point (IntegAll), builds (IntegBuild), Planners that never
+ * start and the backoff after two (IntegStuck, IntegCap), and the model's
  * witnesses, each fault point firing (`force`). Each step keeps only what of the model's state
  * changed, and only the parts checked here.
  */
@@ -317,6 +319,28 @@ describe("PoolRunner walks through the real server", () => {
 								await attach(vms[a.at.p1]);
 								// The server's next tick observes it attached (idle, saved: it ran no turn yet).
 								await env.req("GET", "/api/pool/demand", { login: "member" });
+								break;
+							}
+							case "Stuck":
+								// Its backend will never attach there: nothing happens.
+								break;
+							case "StartDeadline": {
+								// Its start deadline passes, counted from its dispatch.
+								const x = env.runtime.runnerState(vms[r!].id);
+								const notes = env.notices.length;
+								env.advance(
+									Math.max(
+										1_000,
+										(x.startingSince ?? env.now()) + POOL_RUNNER_START_DEADLINE_MS - env.now()
+											+ 1_000,
+									),
+								);
+								await settle();
+								if (env.notices.length === notes) {
+									diverged.push(
+										`step ${step.step} (StartDeadline): its people weren't told the Planner moved`,
+									);
+								}
 								break;
 							}
 							case "Withdraw": {
