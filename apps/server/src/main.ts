@@ -2922,8 +2922,8 @@ function listen(): Server<SocketData> {
 						attachments: plannerAttachments,
 						unavailable: channelId => deletingChannels.has(channelId),
 						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
-						turnHeld: channelId =>
-							experiments?.runnerTurnHeldNow(channelId) ? RUNNER_MOVING : undefined,
+						turnHeld: async channelId =>
+							await experiments?.runnerTurnHeld(channelId) ? RUNNER_MOVING : undefined,
 						pingEveryMs: config.agentConnectionPingMs,
 						pongTimeoutMs: config.agentConnectionTimeoutMs,
 						maxSilenceMs: config.agentConnectionMaxSilenceMs,

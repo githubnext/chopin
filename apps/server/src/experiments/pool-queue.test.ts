@@ -500,3 +500,59 @@ test("documents lease Linux spares in the order runnerWaits tells them (admissio
 	}
 	expect(mismatches).toEqual([]);
 });
+
+test("a machine's idle item yields exactly when admission would take something there in its place (yieldFor)", () => {
+	let mismatches: string[] = [];
+	let docs = Object.keys(DOCS) as Doc[];
+	let idle: PoolItem = {
+		id: "planner:d0",
+		kind: "planner",
+		userId: "c",
+		documentId: "d0",
+		repositoryId: "r",
+		at: -1,
+		needs: [],
+	};
+	for (let length = 1; length <= 4; length++) {
+		for (let seq of sequences(length, docs)) {
+			for (let withRunner of [[], ["d1"], ["d4"], ["d1", "d3"]] as Doc[][]) {
+				for (let busy of [false, true]) {
+					// The Linux spare S holds the idle Planner, with room for one launch; a document with a
+					// runner runs only there; "a" may run one build at a time, and with `busy` runs one.
+					let line = () => {
+						let queue = new PoolQueue({
+							room: (_machineId, _entry, admitted) => admitted.length < 1,
+							live: () => true,
+							takes: (machineId, entry) => {
+								if (entry.documentId === "d0") return machineId === "S-linux";
+								let runner = withRunner.includes(entry.documentId as Doc);
+								if (runner) return machineId === `R-${entry.documentId}`;
+								return machineId === `S-${DOCS[entry.documentId as Doc].os}`;
+							},
+						}, userId => userId === "a" ? { planners: 1, runs: 1 } : { planners: 1, runs: 2 });
+						queue.adopt(idle, "S-linux");
+						if (busy) {
+							queue.adopt({ ...item("busy", "d9", -2), userId: "a" }, "R-busy");
+						}
+						seq.forEach((d, at) => queue.enqueue(item(`i${at}`, d, at, DOCS[d].user)));
+						return queue;
+					};
+					let yielded = line().yieldFor("S-linux", [idle]);
+					let after = line();
+					after.release(idle.id);
+					let taken = after.admit("S-linux");
+					if (!!yielded !== !!taken) {
+						mismatches.push(
+							`line ${seq.join(",")} runners ${withRunner.join(",") || "-"}${
+								busy ? " busy" : ""
+							}: ${yielded ? "yields" : "keeps"}, then admission takes ${
+								taken?.documentId ?? "nothing"
+							}`,
+						);
+					}
+				}
+			}
+		}
+	}
+	expect(mismatches).toEqual([]);
+});

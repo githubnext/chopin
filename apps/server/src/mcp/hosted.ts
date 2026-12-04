@@ -131,8 +131,8 @@ export type HostedCallbacks = {
 	isChannelDeleting?: (channelId: string) => boolean;
 	serializeDocument?: <T>(channelId: string, action: () => Promise<T>) => Promise<T>;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
-	/** `set_document_needs` changed what a document needs of a machine. */
-	onNeedsChanged?: (channel: ChannelRecord) => void;
+	/** `set_document_needs` changed what a document needs of a machine: resolves once its runner heard it. */
+	onNeedsChanged?: (channel: ChannelRecord) => Promise<void>;
 	/** `create_document` created a document. */
 	onChannelCreated?: (channel: ChannelRecord) => void;
 	onDocumentPersisted?: (target: Plan.DocumentTarget) => void;
@@ -1566,7 +1566,7 @@ export function hosted(
 						if (access.kind !== "allowed") return access;
 						if (access.channel.archivedAt) return { kind: "archived" as const };
 						let saved = await auth.storage.channels.setNeeds({ id: access.channel.id, needs });
-						if (saved.changed) callbacks.onNeedsChanged?.(saved.channel);
+						if (saved.changed) await callbacks.onNeedsChanged?.(saved.channel);
 						return { kind: "set" as const, needs: saved.channel.needs ?? [] };
 					},
 				},
