@@ -71,7 +71,7 @@ import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
 import { attachedLink } from "../harness/remote/registry";
-import { signedOut } from "../harness/remote/machine-planners";
+import { PLANNER_CREDENTIAL_KEPT_MS, signedOut } from "../harness/remote/machine-planners";
 import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
@@ -1364,7 +1364,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
-		poolCopies.set(item.id, { machineId, item, lost: false });
+		poolCopies.set(item.id, { machineId, item, after: "move" });
 		connections.wakePool();
 	}
 	/**
@@ -2223,9 +2223,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolQueue.release(item.id);
 		};
 		// What a machine left behind ends first, and only then may go anywhere again.
-		for (let { machineId, item, lost } of poolCopies.values()) {
-			if (!await endPoolCopy(machineId, item, lost)) continue;
-			if (lost) await poolItemLost(machineId, item);
+		for (let { machineId, item, after } of poolCopies.values()) {
+			if (!await endPoolCopy(machineId, item, after)) continue;
+			if (after === "lost") await poolItemLost(machineId, item);
 			// A Planner that moved waits in line again once its document is asked about.
 			else options.plannerStatus?.(item.documentId);
 		}
@@ -2240,7 +2240,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
 					// it never holds that machine, and its room, for nothing.
 					movePoolPlanner(item, machineId);
-					if (await endPoolCopy(machineId, item, false)) options.plannerStatus?.(item.documentId);
+					if (await endPoolCopy(machineId, item, "move")) options.plannerStatus?.(item.documentId);
 				} else if (machineId !== undefined) {
 					// Since when it has neither replied nor waited on a question.
 					let attached = options.attachments?.();
@@ -2268,19 +2268,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function poolMachineLost(machineId: string) {
 		await connections.locked("pool", async () => {
+			// A Planner it ran before a start, not kept since, needn't wait out its time.
+			for (let [id, { machineId: on, item }] of poolUnclaimed) {
+				if (on !== machineId) continue;
+				poolUnclaimed.delete(id);
+				if (await endPoolCopy(machineId, item, "lost")) await poolItemLost(machineId, item);
+			}
 			for (let item of poolQueue.machineLost(machineId)) {
-				if (await endPoolCopy(machineId, item, true)) await poolItemLost(machineId, item);
+				if (await endPoolCopy(machineId, item, "lost")) await poolItemLost(machineId, item);
 			}
 		});
 		connections.wakePool();
 	}
 	/**
 	 * The launches the pool took from a machine whose copy there Chopin couldn't end yet, by pool
-	 * item: the machine, the item, and whether its machine was lost (so it is put back in line or
-	 * reported once the copy ends). None of them is admitted anywhere meanwhile; `settlePool` asks
-	 * again before each admission.
+	 * item: the machine, the item, and what follows once the copy ends: its machine was lost, so it
+	 * is put back in line or reported (`lost`), or a Planner moved, and waits in line again when next
+	 * asked about (`move`). None of them is admitted anywhere meanwhile; `settlePool` asks again
+	 * before each admission.
 	 */
-	let poolCopies = new Map<string, { machineId: string; item: PoolItem; lost: boolean }>();
+	let poolCopies = new Map<string, { machineId: string; item: PoolItem; after: "lost" | "move" }>();
 	/**
 	 * Planners a pool machine held before this process started, by pool item, whose machine hasn't
 	 * connected since to keep them: each is admitted nowhere meanwhile. Once its machine connects,
@@ -2295,7 +2302,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let now = auth.clock();
 			let pool = new Set((await auth.storage.machines.pool()).map(machine => machine.id));
 			if (!pool.size) return;
-			let found = (await auth.storage.plannerCredentials.live(now))
+			// Expired ones too, while what their launch was given may still last.
+			let found = (await auth.storage.plannerCredentials.live(
+				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
+			))
 				.filter(value => pool.has(value.machineId) && value.requester !== undefined)
 				.map(value => ({
 					machineId: value.machineId,
@@ -2349,7 +2359,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				defaults.set(item.documentId, machineId);
 			} else if (now >= until) {
 				poolUnclaimed.delete(id);
-				poolCopies.set(id, { machineId, item, lost: true });
+				poolCopies.set(id, { machineId, item, after: "lost" });
 			}
 		}
 	}
@@ -2358,12 +2368,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * holds only dead credentials before it may start anywhere again (G5). True once it is ended;
 	 * false, with the item kept in `poolCopies`, while storage can't end it.
 	 */
-	async function endPoolCopy(machineId: string, item: PoolItem, lost: boolean) {
+	async function endPoolCopy(machineId: string, item: PoolItem, after: "lost" | "move") {
 		try {
 			await endLaunchCopy(machineId, item);
 		} catch (error) {
 			console.error("chopin: could not end a launch's copy on the pool machine it left -", error);
-			poolCopies.set(item.id, { machineId, item, lost });
+			poolCopies.set(item.id, { machineId, item, after });
 			return false;
 		}
 		poolCopies.delete(item.id);
@@ -4089,9 +4099,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				&& ["queued", "running", "publishing"].includes(item.state)
 			).length;
 		let admitted = poolQueue.admittedTo(machineId);
-		// What the pool took from it whose copy there isn't ended yet still holds it.
-		let left = [...poolCopies.values()].filter(value => value.machineId === machineId)
-			.map(value => value.item);
+		// What the pool took from it whose copy there isn't ended yet still holds it, as does a Planner
+		// it ran before a start that it hasn't connected to keep yet.
+		let left = [...poolCopies.values(), ...poolUnclaimed.values()]
+			.filter(value => value.machineId === machineId).map(value => value.item);
 		let count = (kind: PoolItem["kind"]) => left.filter(item => item.kind === kind).length;
 		return {
 			planners: Math.max(

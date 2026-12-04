@@ -414,6 +414,8 @@ A pool is machines the server owns, for people with no machine of their own (see
 
 A pool machine holds no GitHub authorization or database login of its own: each launch on it gets its requester's (see [Teammates' work on a shared machine](github-app-identity.md#teammates-work-on-a-shared-machine)).
 
+When Chopin starts again, a Planner a pool machine was running is started on no other pool machine until that machine connects again and keeps it, or two minutes pass and Chopin has ended what that machine still held of it (its Planner credential and its repository's session-store login). So after a crash, at most one machine holds a Planner's link or its session-store login. A GitHub token Chopin gave that Planner before a crash can't be revoked afterwards, as Chopin keeps the tokens it gives only in memory and never stores them: with no link and no session it can run no turn, it lapses within its hour, and the machine's connector stops the old Planner when it reconnects.
+
 ### Agent sessions database for machines
 
 Setting `MACHINE_STORE_URL` (plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE`) gives each paired machine its own isolated PostgreSQL role and database for Atomic sessions (`@bastani/atomic-storage-postgres`). Users require zero extra setup: `chopin pair` and `chopin connect` fetch the credentials automatically. If provisioning fails, pairing still succeeds and agents store sessions locally until a future connect succeeds.

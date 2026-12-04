@@ -3039,6 +3039,39 @@ describe("the pool", () => {
 			.toEqual([]);
 	});
 
+	it("after a restart, keeps a drained pool machine that ran a Planner from retiring until it is known to hold none", async () => {
+		let { first, visit, channel, url, restart, skew, send } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await first.credential();
+		await restart();
+		let manage = (action: string) =>
+			send(`/api/pool/machines/${first.id}/${action}`, { login: "member", body: {} });
+		expect((await manage("drain")).status).toBe(204);
+		// Its Planner may still run there: it is busy, not idle.
+		let busy = await manage("retire");
+		expect(busy.status).toBe(409);
+		expect(await busy.json()).toMatchObject({ running: { planners: 1 } });
+		// Once its time is up and that copy has ended, it retires.
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		expect((await manage("retire")).status).toBe(204);
+	});
+
+	it("after a restart, still ends an old copy whose credential expired before the Planner starts elsewhere", async () => {
+		let { first, second, visit, channel, url, restart, skew } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await first.credential();
+		// The server is down past its credential's life, but not past what else its launch was given.
+		skew.ms += 20 * 60_000;
+		await restart();
+		await second.reconnect();
+		await visit();
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
+	});
+
 	it("puts a Planner in the pool's line while no pool machine is connected, so its demand shows", async () => {
 		let { first, second, visit, channel, runtime } = await pooled();
 		await first.disconnect();

@@ -479,6 +479,32 @@ export function implementationConnector(
 			forget(id);
 		});
 	/** Sweep one document's build: end it, renew it, or note it to move, as its machine stands. */
+	/**
+	 * Builds a teammate's or pool machine claimed but had no room to start, by document, whose copy
+	 * there couldn't be ended yet: each sweep tries again, and nothing ends them meanwhile.
+	 */
+	let unstarted = new Map<string, { buildId: string; connectionId: string }>();
+	/**
+	 * Put a build its machine claimed but had no room to start back in line at its place, once its
+	 * copy there has ended: the pool's in the pool's line, a teammate's in the same machine's. Kept
+	 * in `unstarted` while the copy can't be ended.
+	 */
+	let notRun = async (plan: Plan, build: BuildRequest, connectionId: string) => {
+		if (!await options.pool!.endCopy(build, plan.id)) {
+			unstarted.set(plan.id, { buildId: build.id, connectionId });
+			return;
+		}
+		unstarted.delete(plan.id);
+		let pooled = build.machineOwner === POOL_OWNER;
+		if (!await unclaimBuild(plan, build.id, connectionId, pooled ? POOL_CHOICE : connectionId)) {
+			return;
+		}
+		connections.release(plan.id, build.machineId);
+		if (pooled) {
+			bound.delete(plan.id);
+			options.pool!.requeue(build.id);
+		} else connections.take(connectionId, plan.id, Date.parse(build.createdAt), true, build.user);
+	};
 	let sweepOne = async (id: string, homeless: Array<{ id: string; at: number }>) => {
 		if (!await documentExists(id)) {
 			connections.release(id);
@@ -487,6 +513,12 @@ export function implementationConnector(
 		}
 		await withPlan(id, async plan => {
 			let build = plan.builds.at(-1);
+			let waiting = unstarted.get(id);
+			if (waiting && build?.id === waiting.buildId && build.state === "starting") {
+				await notRun(plan, build, waiting.connectionId);
+				return;
+			}
+			unstarted.delete(id);
 			if (!build || !ACTIVE.has(build.state)) {
 				if (build) connections.release(id);
 				forget(id);
@@ -1255,31 +1287,14 @@ export function implementationConnector(
 						if (claim.kind !== "started") fail("build-claim-refused");
 					}
 					// A teammate's or the pool's build its machine claimed but had no room to start goes back
-					// in line at its place, once its copy there has ended: the pool's to the pool's line, a
-					// teammate's to the same machine's (G16). Never ended for that.
+					// in line at its place, once its copy there has ended (now, or at a later sweep while
+					// storage can't end it): never ended for that (G16).
 					if (
 						report.state === "failed" && report.error === NO_ROOM && build.state === "starting"
 						&& build.machineOwner !== undefined && options.pool
-						&& await options.pool.endCopy(build, plan.id)
 					) {
-						let pooled = build.machineOwner === POOL_OWNER;
-						let to = pooled ? POOL_CHOICE : connection.id;
-						if (await unclaimBuild(plan, build.id, connection.id, to)) {
-							connections.release(plan.id, connection.machineId);
-							if (pooled) {
-								bound.delete(plan.id);
-								options.pool.requeue(build.id);
-							} else {
-								connections.take(
-									connection.id,
-									plan.id,
-									Date.parse(build.createdAt),
-									true,
-									build.user,
-								);
-							}
-							return { accepted: true };
-						}
+						await notRun(plan, build, connection.id);
+						return { accepted: true };
 					}
 					await reportBuild(plan, connection.owner, connection.id, build.id, report);
 					// Its slot goes to the next build waiting on the machine now, not at the next poll.
