@@ -180,7 +180,12 @@ export interface MachineStore {
 	/** Every unrevoked pool machine, most recently paired first. */
 	pool(): Promise<StoredMachine[]>;
 
-	seen(id: string, now: Date): Promise<void>;
+	/**
+	 * Record contact. Each write a machine's token asks for, as this one, takes `tokenHash`, that
+	 * token's hash, and writes only while it is still the live machine's token, checked in the same
+	 * write, so one that started before the token was replaced never lands after.
+	 */
+	seen(id: string, now: Date, tokenHash?: Uint8Array): Promise<void>;
 	rotate(id: string, expectedRevision: number, credentials: MachineCredentials): Promise<boolean>;
 	/** Drop credentials GitHub refused at `expectedRevision`; the owner must pair again. */
 	reauthorize(id: string, expectedRevision: number, now: Date): Promise<boolean>;
@@ -205,21 +210,34 @@ export interface MachineStore {
 	/**
 	 * True only for the call that revoked the owner's live machine. Revoking ends its launches' AI
 	 * authority, which only the writer lease's holder counts, so it is written under `lease`, checked
-	 * in the same transaction: a process that no longer holds it is refused with a conflict.
+	 * in the same transaction: a process that no longer holds it is refused with a conflict. With
+	 * `token`, as the machine revoking itself, only while that is its token, or its pending token
+	 * issued after `token.pendingAfter`, checked in the same write.
 	 */
-	revoke(lease: Lease, id: string, userId: string, now: Date): Promise<boolean>;
+	revoke(
+		lease: Lease,
+		id: string,
+		userId: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	): Promise<boolean>;
 	/**
 	 * True only for the call that revoked a live pool machine, as an operator does; written under
-	 * `lease`, as `revoke` is. Nobody's own `revoke` reaches a pool machine.
+	 * `lease`, as `revoke` is, and with `token` as it. Nobody's own `revoke` reaches a pool machine.
 	 */
-	revokePool(lease: Lease, id: string, now: Date): Promise<boolean>;
+	revokePool(
+		lease: Lease,
+		id: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	): Promise<boolean>;
 	/** Rename the owner's live machine; false for anyone else's, or a revoked one. */
 	rename(id: string, userId: string, label: string): Promise<boolean>;
 	/**
 	 * Record why a live machine can't run agents in microVMs, or with none clear it. A revoked
 	 * machine keeps what it had.
 	 */
-	vmProblem(id: string, problem?: MachineVmProblem): Promise<void>;
+	vmProblem(id: string, problem?: MachineVmProblem, tokenHash?: Uint8Array): Promise<void>;
 	/**
 	 * The owner saves CPU and memory limits for their live machine's agents, replacing what was
 	 * saved; with none saved (`{}`) both go back to their defaults. False for anyone else's machine
@@ -230,7 +248,7 @@ export interface MachineStore {
 	 * Record what a live machine's connector reports of its host and the limits it applies, or with
 	 * none forget it. A revoked machine keeps what it had.
 	 */
-	reportResources(id: string, report?: ResourcesReport): Promise<void>;
+	reportResources(id: string, report?: ResourcesReport, tokenHash?: Uint8Array): Promise<void>;
 	/**
 	 * Record the capability labels a live machine's connector reports, or with none forget them. A
 	 * revoked machine keeps what it had.
@@ -242,7 +260,7 @@ export interface MachineStore {
 	 */
 	drain(id: string, at?: Date): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
-	serve(id: string, repository: MachineRepository): Promise<void>;
+	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
@@ -717,8 +735,11 @@ export interface RepositoryLoginStore {
  * its credential is handed out, so a process that starts later accepts it while it lasts.
  */
 export interface PlannerCredentialStore {
-	/** Throws a conflict for a digest already stored. */
-	put(credential: PlannerCredential): Promise<void>;
+	/**
+	 * Throws a conflict for a digest already stored. With `machineTokenHash`, stores it only while
+	 * that is still the live machine's token, checked in the same write; false when it stored nothing.
+	 */
+	put(credential: PlannerCredential): Promise<boolean>;
 	/** The credential for this digest while it has not expired at `now`. */
 	find(digest: Uint8Array, now: Date): Promise<PlannerCredential | undefined>;
 	/** One machine's credentials for one document that have not expired at `now`. */
@@ -839,7 +860,8 @@ export interface AiPlaceholderStore {
 	/**
 	 * One launch's placeholders, together; throws a conflict for a digest already stored. Stores
 	 * nothing and returns false when a placeholder's document is archived, or is open in another
-	 * archive generation than its `generation`, so a launch prepared before an archive keeps nothing.
+	 * archive generation than its `generation`, so a launch prepared before an archive keeps nothing;
+	 * or when its machine is revoked, or its `machineTokenHash` is no longer the machine's token.
 	 */
 	put(placeholders: AiPlaceholder[]): Promise<boolean>;
 	/**

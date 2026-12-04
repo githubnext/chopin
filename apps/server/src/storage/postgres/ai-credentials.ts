@@ -263,6 +263,18 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 						)
 					) return false;
 				}
+				// Shared too, so replacing the machine's token, or revoking it, waits for this to
+				// commit, or commits first and this reads it replaced.
+				for (let value of placeholders) {
+					if (!value.machineId || !value.machineTokenHash) continue;
+					let [held] = await transaction<{ id: string }[]>`
+						SELECT id FROM machines
+						WHERE id = ${value.machineId} AND token_hash = ${value.machineTokenHash}
+							AND revoked_at IS NULL
+						FOR SHARE
+					`;
+					if (!held) return false;
+				}
 				for (let value of placeholders) {
 					await transaction`
 						INSERT INTO ai_placeholders (

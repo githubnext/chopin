@@ -317,7 +317,7 @@ export class Machines {
 		let now = this.#clock().getTime();
 		if (now - (this.#seen.get(machine.id) ?? 0) < SEEN_MS) return;
 		this.#seen.set(machine.id, now);
-		await this.#storage.machines.seen(machine.id, new Date(now));
+		await this.#storage.machines.seen(machine.id, new Date(now), machine.tokenHash);
 	}
 
 	list(userId: string): Promise<StoredMachine[]> {
@@ -329,23 +329,40 @@ export class Machines {
 		return this.#storage.machines.rename(id, userId, label);
 	}
 
-	async revoke(id: string, userId: string): Promise<boolean> {
+	/**
+	 * Revoke the owner's machine. With `token`, as the machine revoking itself with it, only while it
+	 * is the machine's token, or its pending one that could still become it, checked in the write.
+	 */
+	async revoke(id: string, userId: string, token?: string): Promise<boolean> {
 		let lease = (this.#options.lease ?? noLease)();
+		let now = this.#clock();
 		return this.#revoked(
 			id,
-			await this.#storage.machines.revoke(lease, id, userId, this.#clock()),
+			await this.#storage.machines.revoke(lease, id, userId, now, this.#asking(token, now)),
 			found => machineUser(found) === userId,
 		);
 	}
 
-	/** An operator revokes a pool machine, as its owner revokes their own. */
-	async revokePool(id: string): Promise<boolean> {
+	/**
+	 * An operator revokes a pool machine, as its owner revokes their own; with `token`, as the pool
+	 * machine revoking itself with it, only while it is its token (see `revoke`).
+	 */
+	async revokePool(id: string, token?: string): Promise<boolean> {
 		let lease = (this.#options.lease ?? noLease)();
+		let now = this.#clock();
 		return this.#revoked(
 			id,
-			await this.#storage.machines.revokePool(lease, id, this.#clock()),
+			await this.#storage.machines.revokePool(lease, id, now, this.#asking(token, now)),
 			found => found.owner.kind === "pool",
 		);
+	}
+
+	/** What a write `token` asks for checks the machine's tokens against, `now`. */
+	#asking(token: string | undefined, now: Date) {
+		return token === undefined ? undefined : {
+			hash: digest(token),
+			pendingAfter: new Date(now.getTime() - MACHINE_TOKEN_PENDING_MS),
+		};
 	}
 
 	/**

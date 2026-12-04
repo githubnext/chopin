@@ -21,6 +21,8 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	constructor(
 		private deps: {
 			machineExists: (id: string) => boolean;
+			/** Whether `id` is a live machine whose token is `tokenHash`'s. */
+			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 			channelExists: (id: string) => boolean;
 			userExists: (id: string) => boolean;
 		},
@@ -37,7 +39,12 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		}
 		let key = hex(credential.digest);
 		if (this.#credentials.has(key)) throw conflict("a Planner credential already has this digest");
+		if (
+			credential.machineTokenHash
+			&& !this.deps.machineHolds(credential.machineId, credential.machineTokenHash)
+		) return false;
 		this.#credentials.set(key, copy(credential));
+		return true;
 	}
 	async find(digest: Uint8Array, now: Date) {
 		let found = this.#credentials.get(hex(digest));

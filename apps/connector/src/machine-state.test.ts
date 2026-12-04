@@ -34,12 +34,14 @@ async function scratch() {
 /**
  * A Windows-like state folder on this disk: `strangers` are another account's, others could reach
  * the folder as far as `reached` until it was first protected, and each of `reaches` as far as it
- * says. A link at the folder's path is refused.
+ * says. A link at the folder's path is refused. What was found of it before it was protected is
+ * kept in `verdicts`, which a later chopin shares.
  */
 function access(
 	strangers: string[] = [],
 	reached: Reach = "none",
 	reaches: Record<string, Reach> = {},
+	verdicts = new Map<string, Reach>(),
 ): StateAccess {
 	return {
 		check(path: string) {
@@ -47,11 +49,15 @@ function access(
 				throw new Error(`${path} is a link`);
 			}
 		},
-		protect() {
+		protect(_path, before) {
 			let was = reached;
+			before(was);
 			reached = "none";
 			return was;
 		},
+		recall: path => verdicts.get(path) ?? "none",
+		remember: (path, reach) => void verdicts.set(path, reach),
+		forget: path => void verdicts.delete(path),
 		entry(path: string) {
 			try {
 				let found = lstatSync(path);
@@ -239,6 +245,37 @@ test("a machine.json others could read has its tokens replaced; a config.json ot
 	let error = await secureState(home, access([], "none", { [config]: "write" })).catch(err => err);
 	expect((error as Error).message).toContain("Other Windows accounts could change");
 	expect(await readdir(home)).toEqual([]);
+});
+
+test("what a chopin that stopped right after it protected the state folder found is acted on at the next start", async () => {
+	for (let found of ["write", "read"] as const) {
+		let home = await scratch();
+		let config = join(home, "config.json");
+		await keep(home, { "https://chopin.test": { token: OLD, label: "box" } });
+		await writeFile(config, "{}");
+		let verdicts = new Map<string, Reach>();
+		let stopping = access([], found, {}, verdicts);
+		let stopped = await secureState(home, {
+			...stopping,
+			entry: () => {
+				throw new Error("chopin stopped");
+			},
+		})
+			.catch(err => err);
+		expect((stopped as Error).message).toBe("chopin stopped");
+		expect(verdicts.get(home)).toBe(found);
+		let next = access([], "none", {}, verdicts);
+		if (found === "write") {
+			await expect(secureState(home, next)).rejects.toThrow("Other Windows accounts could change");
+			expect(await readdir(home)).toEqual([]);
+		} else {
+			await secureState(home, next);
+			expect(await saved(home)).toEqual({
+				"https://chopin.test": { token: OLD, label: "box", rotate: true },
+			});
+		}
+		expect(verdicts.size).toBe(0);
+	}
 });
 
 test("a state folder that is a link is refused before anything is made or read through it", async () => {

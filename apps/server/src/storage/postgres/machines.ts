@@ -180,10 +180,11 @@ export class PostgresMachineStore implements MachineStore {
 			return rows.map(machine);
 		});
 	}
-	seen(id: string, now: Date) {
+	seen(id: string, now: Date, tokenHash?: Uint8Array) {
 		return this.run("record machine contact", async () => {
 			await this.sql`
 				UPDATE machines SET last_seen_at = ${now} WHERE id = ${id} AND revoked_at IS NULL
+					${tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``}
 			`;
 		});
 	}
@@ -260,11 +261,13 @@ export class PostgresMachineStore implements MachineStore {
 			return updated.length > 0;
 		});
 	}
-	vmProblem(id: string, problem?: MachineVmProblem) {
+	vmProblem(id: string, problem?: MachineVmProblem, tokenHash?: Uint8Array) {
 		return this.run("record machine capability", async () => {
 			await this.sql`
 				UPDATE machines SET vm_problem = ${problem ? JSON.stringify(problem) : null}::text::jsonb
-				WHERE id = ${id} AND revoked_at IS NULL
+				WHERE id = ${id} AND revoked_at IS NULL ${
+				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
+			}
 			`;
 		});
 	}
@@ -298,22 +301,39 @@ export class PostgresMachineStore implements MachineStore {
 			`;
 		});
 	}
-	reportResources(id: string, report?: ResourcesReport) {
+	reportResources(id: string, report?: ResourcesReport, tokenHash?: Uint8Array) {
 		return this.run("record machine resources", async () => {
 			await this.sql`
 				UPDATE machines SET resource_report = ${report ? JSON.stringify(report) : null}::text::jsonb
-				WHERE id = ${id} AND revoked_at IS NULL
+				WHERE id = ${id} AND revoked_at IS NULL ${
+				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
+			}
 			`;
 		});
 	}
-	revoke(lease: Lease, id: string, userId: string, now: Date) {
-		return this.#revoke(lease, id, now, userId);
+	revoke(
+		lease: Lease,
+		id: string,
+		userId: string,
+		now: Date,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	) {
+		return this.#revoke(lease, id, now, userId, token);
 	}
-	revokePool(lease: Lease, id: string, now: Date) {
-		return this.#revoke(lease, id, now, null);
+	revokePool(lease: Lease, id: string, now: Date, token?: { hash: Uint8Array; pendingAfter: Date }) {
+		return this.#revoke(lease, id, now, null, token);
 	}
-	/** Revoke a live machine of `userId`'s, or a pool machine for null, under `lease`. */
-	#revoke(lease: Lease, id: string, now: Date, userId: string | null) {
+	/**
+	 * Revoke a live machine of `userId`'s, or a pool machine for null, under `lease`; with `token`,
+	 * only while it is its token or its pending one in time.
+	 */
+	#revoke(
+		lease: Lease,
+		id: string,
+		now: Date,
+		userId: string | null,
+		token?: { hash: Uint8Array; pendingAfter: Date },
+	) {
 		return this.run("revoke machine", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
@@ -322,17 +342,25 @@ export class PostgresMachineStore implements MachineStore {
 					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now}
 					WHERE id = ${id} AND revoked_at IS NULL AND kind = ${userId === null ? "pool" : "user"}
 						AND user_id IS NOT DISTINCT FROM ${userId}
+						${
+					token
+						? transaction`AND (token_hash = ${token.hash} OR pending_token_hash = ${token.hash}
+							AND pending_token_issued_at > ${token.pendingAfter})`
+						: transaction``
+				}
 					RETURNING id
 				`;
 				return updated.length > 0;
 			})).finally(() => this.revoked());
 	}
-	serve(id: string, repository: MachineRepository) {
+	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array) {
 		return this.run("record a machine's repository", async () => {
 			let entry = JSON.stringify([repository]);
 			await this.sql`
 				UPDATE machines SET repositories = repositories || ${entry}::text::jsonb
-				WHERE id = ${id} AND revoked_at IS NULL
+				WHERE id = ${id} AND revoked_at IS NULL ${
+				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
+			}
 					AND NOT repositories @> ${
 				JSON.stringify([{ repositoryId: repository.repositoryId }])
 			}::text::jsonb

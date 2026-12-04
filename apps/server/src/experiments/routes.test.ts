@@ -2207,6 +2207,63 @@ test("a connection a machine's replaced token opened ends, here and where anothe
 	}
 });
 
+test("a poll that read the machine's token before it was replaced is answered with no work", async () => {
+	let replace: (() => Promise<void>) | undefined;
+	let offered: string | undefined;
+	let { alice, request, pair, clock, tool, documentId } = await setup(undefined, {
+		implementations: () =>
+			({
+				...noBuilds(),
+				poll: async () => {
+					await replace?.();
+					replace = undefined;
+					return {
+						offers: offered ? [{ id: "B_1", kind: "implementation", documentId: offered }] : [],
+						busy: false,
+					};
+				},
+			}) as unknown as ImplementationConnector,
+	});
+	let stolen = await pair(alice.cookie);
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		stolen.machineToken,
+	)).json();
+	offered = documentId;
+	expect(JSON.stringify(await tool(stolen.token, "wait_for_work", {}))).toContain("B_1");
+	replace = async () => {
+		await request("/api/connector/machine", undefined, undefined, token);
+	};
+	let answer = JSON.stringify(await tool(stolen.token, "wait_for_work", {}));
+	expect(answer).not.toContain("B_1");
+	expect(answer).toContain("connection-unavailable");
+});
+
+test("a revoke whose machine token was replaced after it was read revokes nothing", async () => {
+	let { alice, request, pair, clock, auth } = await setup();
+	let paired = await pair(alice.cookie);
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		paired.machineToken,
+	)).json();
+	let found = await auth.machines.revoker(paired.machineToken);
+	expect(found?.id).toBe(paired.machine);
+	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+	expect(await auth.machines.revoke(found!.id, machineUser(found!)!, paired.machineToken)).toBe(false);
+	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+	expect(
+		(await request("/api/connector/machine/revoke", {}, undefined, paired.machineToken)).status,
+	)
+		.toBe(401);
+	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+});
+
 test("a pending token revokes its machine only while it could still become its token", async () => {
 	let { alice, request, pair, clock } = await setup();
 	let paired = await pair(alice.cookie);

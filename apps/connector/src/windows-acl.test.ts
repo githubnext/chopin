@@ -10,7 +10,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	checkOwnFolder,
@@ -19,6 +19,7 @@ import {
 	makePrivateFolder,
 	protectStateFolder,
 	stateEntry,
+	stateVerdicts,
 } from "./windows-acl";
 import { machineFile, secureState } from "./machine";
 import { icaclsFolders } from "./windows-sandbox";
@@ -244,22 +245,62 @@ test.skipIf(!windows)(
 );
 
 test.skipIf(!windows)(
-	"a state folder that is a link, or is in one chopin may change, is refused before anything in it is touched",
+	"a state folder that is a link, or is in one, even one its user may not change, is refused before anything in it is touched",
 	async () => {
 		let root = base();
 		let target = join(root, "someone's");
 		mkdirSync(target);
 		let before = access(target);
-		let link = join(root, "state-link");
+		let closed = join(root, "closed");
+		mkdirSync(closed);
+		let link = join(closed, "state-link");
 		symlinkSync(target, link, "junction");
-		for (let state of [link, join(link, "chopin", "connector")]) {
-			expect(() => checkStatePath(state)).toThrow("is a link");
-			await expect(secureState(state)).rejects.toThrow("is a link");
+		execFileSync(ICACLS, [closed, "/deny", `*${currentUserSid()}:(W)`, "/q"]);
+		try {
+			for (let state of [link, join(link, "chopin", "connector")]) {
+				expect(() => checkStatePath(state)).toThrow("is a link");
+				await expect(secureState(state)).rejects.toThrow("is a link");
+			}
+		} finally {
+			execFileSync(ICACLS, [closed, "/remove:d", `*${currentUserSid()}`, "/q"]);
 		}
 		expect(readdirSync(target)).toEqual([]);
 		expect(access(target)).toBe(before);
 		checkStatePath(join(root, "not-there-yet", "connector"));
 		checkStatePath(join(process.env.SystemRoot || "C:\\Windows", "System32"));
+		checkStatePath(join(homedir(), ".local", "state", "chopin", "connector"));
+	},
+);
+
+test.skipIf(!windows)(
+	"a state folder in one every account may change, as one under C:\\tools, is refused, and one at C:\\'s top is not",
+	async () => {
+		let tools = join("C:\\", `chopin-tools-${process.pid}`);
+		made.push(tools);
+		mkdirSync(tools);
+		expect(access(tools)).toMatch(/Authenticated Users:\(I\)\(M\)/);
+		let state = join(tools, "chopin", "state");
+		await expect(secureState(state)).rejects.toThrow(
+			`Other Windows accounts may rename or replace ${tools}, which ${state} is in`,
+		);
+		expect(readdirSync(tools)).toEqual([]);
+		expect(() => checkStatePath(join(tools, "state"))).toThrow("may rename or replace");
+		await secureState(tools);
+		expect(access(tools)).not.toMatch(/Authenticated Users/);
+	},
+);
+
+test.skipIf(!windows)(
+	"what was found of a state folder is kept in the profile, privately, until chopin acted on it",
+	() => {
+		let state = join(base(), "state");
+		expect(stateVerdicts.recall(state)).toBe("none");
+		stateVerdicts.remember(state, "write");
+		expect(stateVerdicts.recall(state.toUpperCase())).toBe("write");
+		let folder = join(process.env.LOCALAPPDATA!, "chopin", "state-verdicts");
+		expect(access(folder)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		stateVerdicts.forget(state);
+		expect(stateVerdicts.recall(state)).toBe("none");
 	},
 );
 
