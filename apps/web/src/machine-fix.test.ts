@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { PLANNER_HOW_TO_FIX, plannerStatus } from "./chat/planner-status";
-import { ADD_MACHINE_PATH, machineFix, refusedSentence, startWhy } from "./machine-fix";
+import { ADD_TO_POOL, machineFix, refusedSentence, startWhy } from "./machine-fix";
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 import { startFailureSaid } from "@chopin/protocol/planner-start";
 
@@ -98,13 +98,14 @@ test("an offline machine says when it was last seen and that the work is kept, t
 	expect(fix.details).toBeUndefined();
 });
 
-test("no machine at all is fixed by adding one, from Chopin's own Machines page", () => {
+test("no machine at all is fixed by whoever runs the server adding one to its pool", () => {
 	let fix = machineFix(plannerStatus({ state: "none" }), THEIRS)!;
 	expect(fix.title).toBe("No machine is connected");
-	expect(fix.steps).toEqual([{
-		text: "Add your computer or a cloud machine.",
-		link: { label: "Add machine", href: ADD_MACHINE_PATH },
-	}]);
+	expect(fix.steps).toEqual([{ text: ADD_TO_POOL }]);
+	expect(ADD_TO_POOL).toBe("Ask whoever runs this Chopin server to add machines to its pool.");
+	expect(fix.learnMore).toBe(
+		"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines",
+	);
 });
 
 test("the why is a plain sentence for each kind of failure Chopin was told, and unknown causes stay general", () => {

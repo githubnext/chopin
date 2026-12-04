@@ -12,7 +12,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { buildLook, CONNECT_MACHINE_TO_BUILD, draftRefusalCopy } from "./build-model";
 import { BuildPlanButton } from "./build-plan-button";
 import { SETUP } from "./build-connection-popover";
-import { GUESTS_UPDATE, YourMachines } from "./experiments/machine-list";
+import { RunnerPool } from "./experiments/runner-pool";
 import { ChatComposer } from "./chat/composer";
 import {
 	ACCOUNTS_OUTDATED,
@@ -382,30 +382,18 @@ test("what a message's analysis, its evidence and a failed background job say is
 	expectPlainWords("the background jobs", [...words(jobs), JOB_RETRY_FAILED]);
 });
 
-test("the setup Build plan offers and the Machines page speak of machines and replies, not of Planners", () => {
-	expectPlain("the setup", [...Object.values(SETUP), GUESTS_UPDATE]);
+test("the setup Build plan offers and the Machines page speak of machines and runners, not of Planners", () => {
+	expectPlain("the setup", Object.values(SETUP));
 	expect(SETUP.label).toBe("Connect a machine");
-	let machine = {
-		id: "m1",
-		label: "build-box",
-		autoRun: false,
-		createdAt: 1,
-		lastSeenAt: 2,
-		connected: true,
-		reauthorize: false,
-		version: "0.1.5",
-		hostname: "build-box.local",
-		platform: { os: "linux", arch: "x64" },
-		agent: { name: "GitHub Copilot CLI", version: "1.0.97" },
-		service: true,
-		planner: true,
-	};
-	let table = render(createElement(YourMachines, {
-		owner: { login: "ada" },
-		machines: { machines: [machine], error: "", recommended: null } as never,
+	let pool = render(createElement(RunnerPool, {
+		onSaved: () => {},
+		pool: {
+			sizes: { linux: 8, windows: 8 },
+			operator: true,
+			counts: [{ os: "linux", runners: 2, spares: 1, waiting: 0 }],
+		},
 	}));
-	expect(table).toContain("Can reply");
-	expectPlain("the Machines table", words(table));
+	expectPlain("the Machines page", words(pool));
 });
 
 /** A document with no tasks yet, so what is left to say about Build plan is why it must wait. */

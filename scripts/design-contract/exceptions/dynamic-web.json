@@ -287,20 +287,6 @@
 		"sourceHash": "caac8a67a7abbc480784c0283120c9d646f843629587e67eb12505c33e234866"
 	},
 	{
-		"file": "apps/web/src/experiments/machine-setup.tsx",
-		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
-		"cases": [
-			[
-				"dynamic",
-				"class",
-				"presence.className",
-				"class > AddMachineMenu > <div>",
-				1
-			]
-		],
-		"sourceHash": "699448c2da7d80aec885ac160e249918dfca9beb224358736610fa6b6973f98d"
-	},
-	{
 		"file": "apps/web/src/ai-accounts/rows.tsx",
 		"reason": "Motion/presence contract returns finite semantic state classes; imported function evaluation is outside this static scanner. Review the producer when changing this boundary.",
 		"cases": [

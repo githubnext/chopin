@@ -775,7 +775,7 @@
 	overflow: visible;
 }
 
-/* Machines in the sidebar and the phone documents sheet: paired count, and a dot while connected. */
+/* Machines and AI accounts in the sidebar and the phone documents sheet. */
 .machines-entry-icon,
 .ai-accounts-entry-icon {
 	flex: none;
@@ -792,18 +792,10 @@
 	}
 }
 
-.machines-entry-count {
-	display: flex;
-	flex: 0 0 auto;
-	align-items: center;
-	gap: calc(var(--spacing) * 1.5);
-	margin-left: auto;
-}
-
 /*
- * A machine's state as a small solid dot, the same in the sidebar, the Machines table, its phone
- * list and a machine's own view: success when connected, tertiary ink when not, warning when it
- * needs pairing again. Static, as Tailscale's is; the words beside it stay quiet.
+ * A machine's state as a small solid dot, as a build's machine shows it: success when connected,
+ * tertiary ink when not, warning when it needs pairing again. Static, as Tailscale's is; the words
+ * beside it stay quiet.
  */
 .status-dot {
 	display: inline-block;

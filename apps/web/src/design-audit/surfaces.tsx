@@ -11,7 +11,6 @@ import { ErrorsPlate } from "./plates/errors";
 import { IdentityPlate } from "./plates/identity";
 import { ListsPlate } from "./plates/lists";
 import { LoadingStatusPlate } from "./plates/loading-status";
-import { MachineSettingsPlate } from "./plates/machine-settings";
 import { PlanStatePlate } from "./plates/plan-state";
 import { NavigationPlate } from "./plates/navigation";
 import { ResolvedCommentsPlate } from "./plates/resolved-comments";
@@ -27,7 +26,6 @@ export function Surfaces() {
 			<NavigationPlate />
 			<DecisionsInboxPlate />
 			<AiAccountsPlate />
-			<MachineSettingsPlate />
 			<ConversationPlate />
 			<RunningBuildPlate />
 			<BuildStatusPlate />
