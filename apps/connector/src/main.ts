@@ -54,6 +54,7 @@ import {
 	logPath,
 	onStopRequest,
 	programAt,
+	refuseUnderTest,
 	restartAfterUpdate,
 	restartService,
 	ServiceError,
@@ -1841,7 +1842,15 @@ export const COMMANDS: Record<string, Command> = {
 	pair: { run: pairCommand, state: true },
 	unpair: { run: unpairCommand, state: true },
 	windows: {
-		run: args => windowsCommand(args),
+		// It sets this machine up, elevated, with nothing to stand in for it: never from a test.
+		run: async args => {
+			refuseUnderTest(
+				"set this machine up (chopin windows)",
+				"Nothing stands in for it: its tests call windowsCommand directly, on a machine CI makes "
+					+ "for them.",
+			);
+			await windowsCommand(args);
+		},
 		subcommands: ["setup", "uninstall", "allow-ntlm", "smb-exception"],
 		state: "it sets Windows up, elevated, and keeps nothing in the state folder",
 	},
