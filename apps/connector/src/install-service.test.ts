@@ -210,13 +210,16 @@ test.skipIf(process.platform === "win32")(
 				? { code: 1, stderr: "Failed to connect to bus" }
 				: systemd(line)
 		);
-		// An agent that can't start headless: the check refuses it, and --skip-check goes past it.
+		// An agent that can't start headless: the check refuses it, saying what to run once it starts.
+		let fake = await Bun.file(join(machine.bin, "agent")).text();
 		await writeFile(join(machine.bin, "agent"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
 		let checked = await machine.run().catch(error => error);
 		expect(checked.message).toContain("agent didn't answer ACP initialize");
 		expect(checked.message).toContain("(exit 127)");
-		expect(checked.message).toContain("--skip-check");
-		let error = await machine.run("--skip-check").catch(error => error);
+		expect(checked.message).toContain("then run chopin connect --install-service again");
+		// One that starts gets as far as the service manager.
+		await writeFile(join(machine.bin, "agent"), fake, { mode: 0o755 });
+		let error = await machine.run().catch(error => error);
 		expect(error).toBeInstanceOf(Error);
 		expect(error.message).toContain("can't reach your systemd user manager");
 		expect(error.message).toContain("Nothing was installed.");
@@ -303,13 +306,12 @@ test.skipIf(process.platform === "win32")(
 			"my-planner",
 			"--planner-install",
 			"npm install -g my-planner",
-			"--skip-check",
 		);
 		expect(tools.builds[0]).toEqual({
 			installs: [["npm install -g agent"], ["npm install -g my-planner"]],
 			connected: false,
 		});
-		// The service's check, with --skip-check too, opens on the same tools before it installs.
+		// The service's check opens on the same tools before it installs.
 		expect(tools.builds.map(build => build.installs)).toEqual([
 			[["npm install -g agent"], ["npm install -g my-planner"]],
 			[["npm install -g agent"], ["npm install -g my-planner"]],

@@ -51,9 +51,6 @@ async function either<T>(
 	}
 }
 
-/** How often a machine that starts no new Planner (it drains) asks Chopin again about its Planners. */
-const PAUSED_POLL_MS = 5_000;
-
 /** Retries announced one by one; after these the connector stays quiet until it reconnects. */
 const ANNOUNCED = 3;
 
@@ -216,26 +213,8 @@ export async function serveWork(options: {
 	limits?: (saved: ResourceLimits) => boolean;
 	/** How many builds may run at once now; one if not said. */
 	builds?: () => number;
-	/**
-	 * Whether the machine drains (`chopin service drain`): what runs goes on, and nothing more is
-	 * claimed; work Chopin still offers is left for it to place elsewhere.
-	 */
-	draining?: () => boolean;
-	/**
-	 * Hears how to have the polls out now asked again at once, so Chopin hears at once what every
-	 * request now says of the machine, as that it drains.
-	 */
-	poke?: (poke: () => void) => void;
 }) {
 	let { signal, output } = options;
-	/** Aborts the polls out now, which are asked again at once (see `poke`). */
-	let poking = new AbortController();
-	options.poke?.(() => {
-		let now = poking;
-		poking = new AbortController();
-		now.abort();
-	});
-	let poked = () => poking.signal;
 	let classify = options.classify ?? classifyConnectorError;
 	let sleep = options.sleep ?? delay;
 	let now = options.now ?? Date.now;
@@ -412,8 +391,6 @@ export async function serveWork(options: {
 				start: (kind, claim) => start(link, kind, claim),
 				room,
 				busy: () => running.size > 0,
-				draining: options.draining ?? (() => false),
-				poked,
 				reconnected,
 				pause,
 				ending: () => !!failed,
@@ -517,11 +494,6 @@ export type Planners = {
 	): void;
 	/** Chopin answered a poll that named `asked` without a change, so it wants exactly those. */
 	unchanged?(asked: string[]): void;
-	/**
-	 * Whether it starts no new Planner now, as a machine that drains: a Chopin that still names one
-	 * is asked again only every few seconds, rather than at once, as it answers.
-	 */
-	paused?(): boolean;
 };
 
 /**
@@ -535,10 +507,6 @@ async function serveBoth(
 		room: () => boolean;
 		/** Whether any run is going. */
 		busy: () => boolean;
-		/** Whether the machine drains, and claims nothing more. */
-		draining: () => boolean;
-		/** What aborts a poll out now, to ask again at once. */
-		poked: () => AbortSignal;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		/** Whether a run failed so serving ends, which both polls look at before each next step. */
@@ -567,8 +535,6 @@ async function serveBoth(
 		start: options.start,
 		room: options.room,
 		busy: options.busy,
-		draining: options.draining,
-		poked: options.poked,
 		reconnected: options.reconnected,
 		pause: options.pause,
 		ending: options.ending,
@@ -592,7 +558,6 @@ async function serveBoth(
 	await Promise.all([
 		serve(link, { ...work, signal }).catch(fail),
 		pollPlanners(link, planners, signal, {
-			poked: options.poked,
 			classify: options.classify,
 			ending: options.ending,
 			answered: options.answered,
@@ -614,7 +579,6 @@ async function pollPlanners(
 	planners: Planners,
 	signal: AbortSignal,
 	options: {
-		poked: () => AbortSignal;
 		classify: Classify;
 		ending: () => boolean;
 		answered: () => void;
@@ -628,21 +592,17 @@ async function pollPlanners(
 		let asked = planners.running();
 		let leaving = planners.leaving?.() ?? [];
 		let poll: PlannerPoll = { planners: asked, ...leaving.length ? { leaving } : {} };
-		let poke = planners.changed
-			? AbortSignal.any([options.poked(), planners.changed()])
-			: options.poked();
+		let poke = planners.changed?.();
 		try {
-			answer = await either(
-				signal,
-				poke,
-				both => api.call("wait_for_work", poll, both),
-			) as Partial<PlannerControl>;
+			answer = await (poke
+				? either(signal, poke, both => api.call("wait_for_work", poll, both))
+				: api.call("wait_for_work", poll, signal)) as Partial<PlannerControl>;
 			options.answered();
 			attempt = 0;
 		} catch (error) {
 			if (signal.aborted) return;
-			// Poked: asked again at once.
-			if (poke.aborted) continue;
+			// What it names changed: asked again at once.
+			if (poke?.aborted) continue;
 			if (!transient(options.classify(error))) throw error;
 			await delay(backoff(attempt++, options.random), signal);
 			continue;
@@ -657,7 +617,6 @@ async function pollPlanners(
 					? value.filter((id): id is string => typeof id === "string")
 					: undefined;
 			planners.assign(answer.planners, stopped, ids(answer.retry), ids(answer.yielded));
-			if (planners.paused?.()) await delay(PAUSED_POLL_MS, signal);
 		} else planners.unchanged?.(asked);
 	}
 }
@@ -706,8 +665,6 @@ async function serve(
 		start: (kind: WorkKind, claim: unknown) => void;
 		room: () => boolean;
 		busy: () => boolean;
-		draining: () => boolean;
-		poked: () => AbortSignal;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		ending: () => boolean;
@@ -736,16 +693,9 @@ async function serve(
 	let next = async (): Promise<Offer | undefined> => {
 		let request = options.ask();
 		let offered: { id?: unknown; kind?: unknown; documentId?: unknown };
-		let poke = options.poked();
 		try {
-			offered = await either(
-				signal,
-				poke,
-				both => api.call("wait_for_work", {}, both),
-			) as typeof offered;
+			offered = await api.call("wait_for_work", {}, signal) as typeof offered;
 		} catch (error) {
-			// Poked: asked again at once.
-			if (poke.aborted && !signal.aborted) return;
 			if (await retried(error)) return;
 			throw error;
 		}
@@ -759,8 +709,7 @@ async function serve(
 			return;
 		}
 		if (options.ending()) return;
-		// A machine that drains claims nothing more; Chopin places the work elsewhere.
-		if (options.draining() || (kind === "implementation" ? !options.room() : options.busy())) {
+		if (kind === "implementation" ? !options.room() : options.busy()) {
 			await wait();
 			return;
 		}

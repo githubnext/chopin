@@ -342,8 +342,8 @@ const label = z.string().trim().min(1).max(100);
 /** A name an operator gives a pool machine: one line of at most 64 characters. */
 const machineLabel = z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u);
 /**
- * A pairing: a pool machine's with an operator's one-time key (`pool`), else a person's machine's,
- * as `chopin pair` asks, naming a checkout when it runs inside one, which Chopin refuses.
+ * A pairing: a pool machine's with an operator's one-time key (`pool`), as `chopin connect` asks,
+ * else a person's machine's, as an older chopin asked, which Chopin refuses.
  */
 const pairingSchema = z.object({
 	label,

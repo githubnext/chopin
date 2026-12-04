@@ -928,60 +928,6 @@ test("fewer builds at once only stops new claims, and work offered after the dro
 	await serving;
 });
 
-test("a machine that drains finishes the run it has and claims no work offered after, a build or an investigation", async () => {
-	let chopin = scripted();
-	let work = runs();
-	let abort = new AbortController();
-	let draining = false;
-	let serving = serveWork({
-		connect: async () => chopin.api,
-		signal: abort.signal,
-		output: terminal().output,
-		builds: () => 2,
-		draining: () => draining,
-		run: work.run,
-	});
-	chopin.offer(build("b1", "doc-1"));
-	await until(() => work.going().includes("b1") && chopin.polls() === 2);
-	// `chopin service drain`: what runs goes on, and nothing more is claimed.
-	draining = true;
-	chopin.offer(build("b2", "doc-2"));
-	await Bun.sleep(20);
-	expect(chopin.claimed()).toEqual([{ id: "b1", documentId: "doc-1" }]);
-	work.end("b1");
-	await until(() => chopin.polls() >= 3);
-	chopin.offer({ id: "i1", kind: "experiment" });
-	await Bun.sleep(20);
-	expect(chopin.claimed()).toEqual([{ id: "b1", documentId: "doc-1" }]);
-	expect(work.going()).toEqual([]);
-	abort.abort();
-	await serving;
-});
-
-test("poked, the polls out are asked again at once, so Chopin hears now what every request says, as that the machine drains", async () => {
-	let chopin = scripted();
-	let abort = new AbortController();
-	let poke: (() => void) | undefined;
-	let planners = { running: () => [], assign: () => {} };
-	let serving = serveWork({
-		connect: async () => chopin.api,
-		signal: abort.signal,
-		output: terminal().output,
-		run: async () => {},
-		planners,
-		poke: given => void (poke = given),
-	});
-	let pollsFor = (planner: boolean) =>
-		chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners === planner)
-			.length;
-	await until(() => pollsFor(false) === 1 && pollsFor(true) === 1);
-	poke!();
-	// Both long polls asked again at once, neither waiting for Chopin's answer.
-	await until(() => pollsFor(false) === 2 && pollsFor(true) === 2);
-	abort.abort();
-	await serving;
-});
-
 test("the Planner poll names the withdrawn Planners still leaving, hands on those Chopin withdraws as they yield, and is asked again at once when what it names changes here", async () => {
 	let chopin = scripted();
 	let abort = new AbortController();

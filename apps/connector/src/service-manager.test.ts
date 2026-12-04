@@ -8,14 +8,12 @@ import {
 	installService,
 	onStopRequest,
 	type Outcome,
-	restartService,
 	scheduledTaskScript,
 	type ServiceHost,
 	serviceStatus,
 	stopFile,
 	systemdUnit,
 	taskAction,
-	uninstallService,
 } from "./service";
 
 /**
@@ -116,10 +114,10 @@ test("on Linux, install enables linger, writes the unit and enables it", async (
 	]);
 	expect(installed).toMatchObject({ manager: "systemd", definition: unitPath(home) });
 	let unit = await readFile(unitPath(home), "utf8");
-	// The unit runs the settings install copied, so it names no checkout, agent or Planner.
-	expect(unit).toContain(
-		`ExecStart="/opt/chopin/bin/chopin" "connect" "--base-dir" "${directory}" "--service"\n`,
-	);
+	// The unit runs the settings install copied, so it names no checkout, agent or Planner, and
+	// finds them in its state directory, which it is given as CHOPIN_HOME.
+	expect(unit).toContain(`ExecStart="/opt/chopin/bin/chopin" "connect" "--service"\n`);
+	expect(unit).toContain(`Environment="CHOPIN_HOME=${directory}"\n`);
 	expect(unit).toBe(systemdUnit(program, `${await realpath(bin)}:/usr/bin:/bin`));
 	// Install copies the last connect as the service's own settings, with the agent by the
 	// absolute path the service's PATH resolves it to.
@@ -177,12 +175,9 @@ test.skipIf(process.platform === "win32")(
 		expect(error).toBeInstanceOf(Error);
 		expect(error.message).toContain("exit 127: agent: not logged in ([redacted])");
 		expect(error.message).toContain("Nothing was installed.");
-		expect(error.message).toContain("--skip-check");
+		expect(error.message).toContain("then run chopin connect --install-service again");
 		expect(calls).toEqual([]);
 		expect(existsSync(unitPath(home))).toBe(false);
-		// Without the check, as --skip-check asks, it installs.
-		await installService(host, program);
-		expect(existsSync(unitPath(home))).toBe(true);
 	},
 	20_000,
 );
@@ -194,7 +189,7 @@ test("install refuses until chopin connect has saved what the service runs", asy
 	});
 	let error = await installService(host, program).catch(error => error);
 	expect(error.message).toBe(
-		"Run chopin connect once first, then chopin service install.",
+		"Run chopin connect --install-service, which installs the service once it has connected.",
 	);
 	expect(calls).toEqual([]);
 	expect(existsSync(unitPath(home))).toBe(false);
@@ -335,7 +330,9 @@ test("on Windows, install registers this account's task at logon and says it nee
 	expect(calls[0]).toStartWith(`${POWERSHELL}$task = Get-ScheduledTask -TaskName 'chopin-ada'`);
 	// The task runs chopin with the PATH install checked the agent and git under.
 	let action = taskAction(program, "C:\\Tools;C:\\Git\\cmd", "C:\\Windows\\System32\\cmd.exe");
-	expect(action.argument).toContain('set "PATH=C:\\Tools;C:\\Git\\cmd" && ');
+	expect(action.argument).toContain(
+		`set "CHOPIN_HOME=${program.directory}" && set "PATH=C:\\Tools;C:\\Git\\cmd" && `,
+	);
 	expect(calls[1]).toBe(POWERSHELL + scheduledTaskScript(action, host.home, "chopin-ada"));
 });
 
@@ -383,7 +380,9 @@ test("service status reads each manager's answer, and a connector older than the
 	);
 	let pending = await serviceStatus(linux.host, linux.directory);
 	expect(pending).toMatchObject({ state: "restart-pending", running: "0.0.2", installed: "0.0.3" });
-	expect(pending.notes.join(" ")).toContain("chopin service restart");
+	expect(pending.notes.join(" ")).toContain(
+		"but 0.0.3 is installed; it runs that once it restarts",
+	);
 
 	let task = await windows(() => JSON.stringify({ state: "Ready", lastResult: 2147942402 }));
 	let ready = await serviceStatus(task.host, task.directory);
@@ -400,55 +399,39 @@ test("service status reads each manager's answer, and a connector older than the
 	expect((await serviceStatus(missing.host, missing.directory)).state).toBe("not-installed");
 });
 
-test("uninstall stops and removes the service and leaves the pairing and config", async () => {
-	let { home, directory, calls, host, program, settings } = await machine("linux", systemd);
-	await installService(host, program);
-	let machineFile = join(directory, "machine.json");
-	await writeFile(machineFile, '{"servers":{}}\n');
-	calls.length = 0;
-	let removed = await uninstallService(host, directory);
-	expect(removed.removed).toBe(true);
-	expect(calls).toEqual([
-		"systemctl --user disable --now chopin.service",
-		"systemctl --user daemon-reload",
-	]);
-	expect(existsSync(unitPath(home))).toBe(false);
-	expect(existsSync(machineFile)).toBe(true);
-	expect((await readConfig(directory)).connect).toMatchObject({ command: settings.command });
-	expect((await uninstallService(host, directory)).removed).toBe(false);
-});
-
-// chopin itself, from source, in a process of its own: a systemctl on its PATH records what it is
-// asked and stands in for systemd, so the real one is never run.
+// chopin itself, from source, in a process of its own: a systemctl and a loginctl on its PATH record
+// what they are asked and stand in for systemd, so the real ones are never run.
 test.skipIf(process.platform !== "linux")(
-	"this machine's own service manager refuses under bun test, and what bun test starts with its environment, before anything is read, written or run",
+	"this machine's own service manager refuses under bun test, and what bun test starts with its environment, before anything is run",
 	async () => {
 		let home = await mkdtemp(join(scratch, "home-"));
 		let directory = join(home, "state");
 		let bin = join(home, "bin");
 		await mkdir(bin);
-		let log = join(home, "systemctl.log");
-		await writeFile(join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n`, {
-			mode: 0o755,
-		});
+		let log = join(home, "managers.log");
+		for (let manager of ["systemctl", "loginctl"]) {
+			await writeFile(join(bin, manager), `#!/bin/sh\necho "${manager} $*" >> "${log}"\n`, {
+				mode: 0o755,
+			});
+		}
 		let unit = unitPath(home);
 		await mkdir(join(unit, ".."), { recursive: true });
 		await writeFile(unit, "[Service]\n");
-		let uninstall = async (env: Record<string, string | undefined>) => {
+		let status = async (env: Record<string, string | undefined>) => {
 			let child = Bun.spawn([
 				process.execPath,
 				"--no-env-file",
 				join(import.meta.dir, "main.ts"),
-				"service",
-				"uninstall",
-				"--base-dir",
-				directory,
+				"status",
+				"--json",
 			], {
 				env: {
 					HOME: home,
 					PATH: `${bin}:/usr/bin:/bin`,
 					XDG_CONFIG_HOME: join(home, ".config"),
 					XDG_RUNTIME_DIR: home,
+					CHOPIN_HOME: directory,
+					CHOPIN_URL: "http://127.0.0.1:1",
 					...env,
 				},
 				stdout: "pipe",
@@ -460,7 +443,7 @@ test.skipIf(process.platform !== "linux")(
 				child.exited,
 			]);
 			let asked = existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [];
-			return { stdout, stderr, code, asked };
+			return { service: JSON.parse(stdout).service, stderr, code, asked };
 		};
 		// The test preload's own flag, even where NODE_ENV says otherwise; a --parallel worker's id;
 		// and NODE_ENV=test, which `bun test` sets, for chopin run from source.
@@ -473,41 +456,32 @@ test.skipIf(process.platform !== "linux")(
 			[{ NODE_ENV: "test" }, "NODE_ENV is test"],
 		];
 		for (let [env, why] of cases) {
-			let refused = await uninstall(env);
-			expect(refused.code).toBe(1);
-			expect(refused.stderr).toBe(
-				`chopin doesn't run this machine's service manager under bun test (${why}). A test `
+			let refused = await status(env);
+			expect(refused.code).toBe(0);
+			expect(refused.service).toEqual({
+				state: "unknown",
+				detail: `chopin doesn't run this machine's service manager under bun test (${why}). A test `
 					+ "gives chopin a stand-in for it, as Injected.host or the host it passes to "
 					+ "installService and the rest: recordingHost() in "
-					+ "apps/connector/src/testing/service-host.ts.\n",
-			);
+					+ "apps/connector/src/testing/service-host.ts.",
+			});
 			expect(refused.asked).toEqual([]);
-			expect(existsSync(unit)).toBe(true);
 		}
-		// Outside a test the same command reaches the service manager: here, the stand-in.
-		let removed = await uninstall({});
-		expect(removed.stderr).toBe("");
-		expect(removed.code).toBe(0);
-		expect(removed.asked).toEqual([
-			"systemctl --user disable --now chopin.service",
-			"systemctl --user daemon-reload",
-		]);
-		expect(existsSync(unit)).toBe(false);
+		// Outside a test the same command reaches the service manager: here, the stand-ins.
+		let asked = await status({});
+		expect(asked.code).toBe(0);
+		expect(asked.service.state).not.toBe("unknown");
+		expect(asked.asked[0]).toBe(
+			"systemctl --user show chopin.service --property=LoadState,ActiveState,SubState,UnitFileState,MainPID",
+		);
 	},
 	30_000,
 );
 
-test("restart asks each manager to restart, and refuses when nothing is installed", async () => {
-	let linux = await machine("linux", systemd);
-	await expect(restartService(linux.host, linux.directory)).rejects.toThrow("not installed");
-	await installService(linux.host, linux.program);
-	linux.calls.length = 0;
-	await restartService(linux.host, linux.directory);
-	expect(linux.calls).toEqual(["systemctl --user restart chopin.service"]);
-});
-
-test("on Windows, restart asks the service's connector to stop before Task Scheduler ends it", async () => {
-	let { directory, calls, host } = await windows(() => JSON.stringify({ state: "Running" }));
+test("on Windows, installing the service again asks its running connector to stop before Task Scheduler ends it", async () => {
+	let { directory, calls, host, program } = await windows(() =>
+		JSON.stringify({ state: "Running" })
+	);
 	await mkdir(directory, { recursive: true });
 	// The service's connector: a live process that exits once it sees the stop request.
 	let child = Bun.spawn(["sleep", "30"]);
@@ -523,27 +497,15 @@ test("on Windows, restart asks the service's connector to stop before Task Sched
 		}
 	};
 	try {
-		await restartService(host, directory);
+		await installService(host, program);
 	} finally {
 		child.kill();
 	}
 	expect(requested).toEqual([`${child.pid}\n`]);
 	expect(existsSync(stopFile(directory))).toBe(false);
-	expect(calls.at(-2)).toContain("Stop-ScheduledTask -TaskName 'chopin-ada'");
-	expect(calls.at(-1)).toBe(
-		`${POWERSHELL}Start-ScheduledTask -TaskName 'chopin-ada' -TaskPath '\\'`,
-	);
-});
-
-test("install refuses to replace a service a newer chopin installed, unless allowed", async () => {
-	let { directory, host, program } = await machine("linux", systemd);
-	await installService(host, program, { version: "0.0.3" });
-	let error = await installService(host, program, { version: "0.0.2" }).catch(error => error);
-	expect(error.message).toContain("set up by chopin 0.0.3, which is newer than this chopin 0.0.2");
-	expect(error.message).toContain("--allow-downgrade");
-	expect((await readConfig(directory)).service).toMatchObject({ version: "0.0.3" });
-	await installService(host, program, { version: "0.0.2", allowDowngrade: true });
-	expect((await readConfig(directory)).service).toMatchObject({ version: "0.0.2" });
+	let stopped = calls.findIndex(call => call.includes("Stop-ScheduledTask -TaskName 'chopin-ada'"));
+	expect(stopped).toBeGreaterThan(0);
+	expect(calls.at(-1)).toContain("Register-ScheduledTask");
 });
 
 test("a service connector stops when a stop request names its own process", async () => {

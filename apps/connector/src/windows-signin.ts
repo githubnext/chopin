@@ -51,7 +51,7 @@ export function signInRefusal(
 			"chopin can't run Chopin's work from here: Windows makes the session each agent runs in only for a program in a sign-in.",
 		reason: "This chopin runs in Windows' session 0, where services run.",
 		fix:
-			"Run chopin in a Windows sign-in: have Windows sign a local user of chopin's own in at boot (auto-logon), and run `chopin service install` as that user.",
+			"Run chopin in a Windows sign-in: have Windows sign a local user of chopin's own in at boot (auto-logon), and run `chopin connect --install-service` as that user.",
 	};
 }
 

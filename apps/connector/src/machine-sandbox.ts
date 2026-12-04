@@ -183,7 +183,7 @@ export async function openMachineSandbox(options: {
 	refused?: (host: string, port: number, why: string) => void;
 	host?: SupportHost;
 	/**
-	 * False for a check beside the running connector (`service install`), which leaves its launches'
+	 * False for the check `--install-service` makes once its connector stopped, which leaves its launches'
 	 * folders as they are (see `MxcSandboxOptions.prune`).
 	 */
 	prune?: boolean;
@@ -251,41 +251,6 @@ export async function sessionHelperRefusal(
 		);
 	}
 	return undefined;
-}
-
-/**
- * Whether this Linux pool machine's MXC runs launches apart (see `mxcLinuxSupport`), MXC installed
- * first where the image has none of root's: what `pair --pool` asks before it pairs, as a connect
- * does before it connects. Throws `MachineUnsupported` saying what the image must add.
- */
-export async function checkMxcPool(directory: string, output: Output, host = systemSupportHost()) {
-	if (host.arch !== "x64") {
-		throw new MachineUnsupported({
-			supported: false,
-			lead: MXC_POOL_LEAD,
-			reason: `This machine is ${host.arch}; a Linux pool machine runs on x86_64.`,
-		});
-	}
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	let lxcExec = systemLxcExec("x64")
-		?? await ensureMxc(realpathSync(directory), "x64", fetchTo, unpack, {
-			program: "lxc-exec",
-			installing: () =>
-				output.say(
-					output.style.dim(
-						`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a sandbox of its own (about 40 MB, once).`,
-					),
-				),
-		});
-	let support = await mxcLinuxSupport(lxcExec);
-	if (!support.supported) {
-		throw new MachineUnsupported({
-			supported: false,
-			lead: MXC_POOL_LEAD,
-			reason: support.reason,
-			...support.fix ? { fix: support.fix } : {},
-		});
-	}
 }
 
 /**

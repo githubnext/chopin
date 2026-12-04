@@ -2,7 +2,6 @@ import { appIdFor } from "./windows-session";
 import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { endWhole, setExitCode } from "./exit";
 import { appendFileSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
@@ -12,10 +11,9 @@ import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
 import { ConnectorStopped, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
-import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
 import { runsGuestLaunches, sweepGuests } from "./guests";
 import { checkCapabilities, checkPoolSize, machineCapabilities } from "./capabilities";
-import { parseArgs, useBaseDir } from "./args";
+import { parseArgs, UsageError } from "./args";
 import {
 	connectorMessage,
 	forget,
@@ -26,16 +24,14 @@ import {
 	register,
 	reportAgent,
 	reportCapability,
-	reportMachineStoreProblem,
 	runAgentsIn,
 	secureState,
 	SELF,
 	type StateAccess,
-	unpair,
 	vmIdentity,
 	watchState,
 } from "./machine";
-import { createOutput, type Output } from "./output";
+import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
 import { launchGate } from "./launch-gate";
 import { runWork } from "./run";
@@ -47,13 +43,10 @@ import {
 	onStopRequest,
 	programAt,
 	refuseUnderTest,
-	restartService,
 	ServiceError,
 	type ServiceHost,
-	serviceStatus,
 	stablePath,
 	systemHost,
-	uninstallService,
 } from "./service";
 import { collectStatus, formatStatus, type ServerSource } from "./status";
 import { checkouts as machineCheckouts } from "./checkouts";
@@ -68,14 +61,13 @@ import {
 	type Sandbox,
 	systemSupportHost,
 } from "./sandbox";
-import { checkMxcPool, machineRecipes, openMachineSandbox } from "./machine-sandbox";
+import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import type { SupportHost } from "./launch-spec";
 import { provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
-	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_POOL_HEADER,
 	runsAgentsApart,
@@ -93,13 +85,12 @@ import {
 import {
 	buildsAtOnceRecord,
 	connectors,
-	drainingRecord,
 	lockWorkspace,
 	startFailures,
 	stateDirectory,
 	waitingLaunches,
 } from "./workspace";
-import { background, every, later } from "./background";
+import { background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
@@ -145,8 +136,6 @@ export type Injected = {
 	openSandbox?: typeof openMachineSandbox;
 	/** What stands in for Windows' access to the state folder (`StateAccess`). */
 	state?: StateAccess;
-	/** Whether a Linux pool machine's MXC runs launches apart, before `pair --pool` pairs it. */
-	checkPool?: (directory: string, output: Output) => Promise<void>;
 	/** Where its work's repositories come from, which a stand-in clones from no GitHub. */
 	checkouts?: typeof machineCheckouts;
 };
@@ -201,86 +190,6 @@ export function appendOutput(path: string) {
 	process.stderr.write = write as typeof process.stderr.write;
 }
 
-/** Interrupt a command at the first Ctrl-C; a second exits at once. */
-function interruptible() {
-	let abort = new AbortController();
-	let stop = () => {
-		if (abort.signal.aborted) process.exit(130);
-		abort.abort();
-		process.once("SIGINT", () => process.exit(130));
-	};
-	process.once("SIGINT", stop);
-	process.once("SIGTERM", stop);
-	return {
-		signal: abort.signal,
-		done() {
-			process.removeListener("SIGINT", stop);
-			process.removeListener("SIGTERM", stop);
-		},
-	};
-}
-
-/**
- * `pair [--label <name>] [--attest <audience> [--attest-client-id <client ID>]]`: pair this machine
- * into the server's pool and store its token, replacing any earlier one: with the one-time pool
- * pairing key in CHOPIN_POOL_KEY, which an operator made for its label, or its Azure VM's attested
- * identity. A pool machine is the server's, and runs anyone's work it places there. `--pool`, which
- * every pairing is, is taken and changes nothing.
- */
-async function pairCommand(args: string[], injected: Injected = {}) {
-	let parsed = parseArgs(args, {
-		flags: ["pool"],
-		options: ["label", "attest", "attest-client-id"],
-	});
-	if (parsed.positional.length || parsed.rest) {
-		throw new Error(
-			`Usage: ${SELF} pair [--label <name>] [--attest <audience> [--attest-client-id <client ID>]]`,
-		);
-	}
-	let attest = attestedAs(parsed.options.get("attest"));
-	let clientId = attestingIdentity(attest, parsed.options.get("attest-client-id"));
-	// A machine that can't run its launches apart is never paired: it could run no work.
-	let support = requireSupport(injected.support);
-	let pool = attest ? undefined : poolKey();
-	let output = createOutput();
-	// A Linux pool machine whose MXC can't run launches apart is never paired either.
-	if (support.engine === "mxc") {
-		await (injected.checkPool ?? checkMxcPool)(stateDirectory(), output);
-	}
-	let label = parsed.options.get("label") ?? hostname();
-	let run = interruptible();
-	try {
-		runAgentsIn(support);
-		let url = await server();
-		let token = await pair({
-			url,
-			label,
-			directory: stateDirectory(),
-			output,
-			signal: run.signal,
-			...pool ? { pool } : {},
-			...attest ? { attestation: await vmIdentity(attest, { clientId }) } : {},
-		});
-		if (token) {
-			output.say(`${output.style.green("✓ Paired.")} This machine is ${label} in Chopin's pool.`);
-			let store = await provideMachineStore({
-				url,
-				token,
-				directory: stateDirectory(),
-				signal: run.signal,
-			});
-			sayStore(output, store);
-			// No connection follows to tell Chopin, so it hears it now; best-effort.
-			if (store.state === "failed") {
-				await reportMachineStoreProblem(url, token, store.reason, run.signal).catch(() => {});
-			}
-		}
-	} finally {
-		runAgentsIn(undefined);
-		run.done();
-	}
-}
-
 /**
  * `--attest <audience>`, which pairs a pool machine with its Azure VM's attested identity rather
  * than a pool pairing key, never beside a key in CHOPIN_POOL_KEY.
@@ -317,29 +226,11 @@ function sayStore(output: ReturnType<typeof createOutput>, outcome: MachineStore
 	else output.say(output.style.dim(report.line));
 }
 
-/** `unpair`: revoke this machine's token on the server and delete it here. */
-async function unpairCommand(args: string[]) {
-	let parsed = parseArgs(args);
-	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} unpair`);
-	let url = await server();
-	let result = await unpair(url, stateDirectory());
-	// What its launches left goes too, unless a connector still runs them: each of its launches
-	// removes its own as it ends, which the revocation ends.
-	if (!(await connectors(stateDirectory())).some(item => item.running)) {
-		await sweepGuests(stateDirectory());
-	}
-	createOutput().say(
-		result === "unpaired"
-			? `Unpaired this machine from ${url}.`
-			: `This machine is not paired with ${url}.`,
-	);
-}
-
 /**
  * `command` with its program, or the one behind `env`, by the full path this shell finds it at,
- * so service install runs that program whatever its own PATH finds. One this shell finds only
- * through a per-shell or temporary directory, as fnm's, is saved by its stable path, saying so;
- * one with no stable path is saved with a warning, as service install would refuse it.
+ * so the service runs that program whatever its own PATH finds. One this shell finds only through
+ * a per-shell or temporary directory, as fnm's, is saved by its stable path, saying so; one with no
+ * stable path is saved with a warning, as installing the service would refuse it.
  */
 async function savedCommand(command: string[], base: string) {
 	let at = programAt(command);
@@ -350,8 +241,8 @@ async function savedCommand(command: string[], base: string) {
 	let seen = await stablePath(host.platform, host.env, found);
 	if (seen && "fleeting" in seen) {
 		createOutput().error(
-			`${word} is ${found}, which lasts only as long as this shell, so chopin service install `
-				+ "will refuse it.",
+			`${word} is ${found}, which lasts only as long as this shell, so --install-service will `
+				+ "refuse it.",
 		);
 	} else if (seen) {
 		createOutput().say(
@@ -386,9 +277,6 @@ function environment(words: string[]) {
 	}
 	return env;
 }
-
-/** A mistake in how a command was called, which exits 2. */
-class UsageError extends Error {}
 
 /** The built-in agent `--agent` names, or a refusal listing the ids it may name. */
 function builtInAgent(id: string) {
@@ -468,8 +356,8 @@ export function refusalWords(host: string, port: number, why: string) {
 	if (!validHostEntry(allowed)) {
 		return `An agent's sandbox was kept from reaching ${entry}, which --sandbox-host can't allow.`;
 	}
-	return `An agent's sandbox was kept from reaching ${entry}. To allow it: ${SELF} connect `
-		+ `--sandbox-host ${allowed}, then service install again if it runs as a service.`;
+	return `An agent's sandbox was kept from reaching ${entry}. To allow it, add --sandbox-host `
+		+ `${allowed} where this machine's image is prepared (${SELF} connect --prepare).`;
 }
 
 /** The settings a connect may be given, which a prepared image's boot is given none of. */
@@ -482,7 +370,7 @@ const SETTINGS_OPTIONS = ["planner-command", "agent", "install-from"];
  */
 function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	let refused = [
-		...["install-service", "service", "skip-check"].filter(flag => parsed.flags.has(flag)),
+		...["install-service", "service"].filter(flag => parsed.flags.has(flag)),
 		...["name", "attest", "attest-client-id"].filter(option => parsed.options.has(option)),
 	];
 	if (refused.length) {
@@ -544,7 +432,7 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 export async function connect(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, {
 		// `--pool`, which every connect is, is taken and changes nothing.
-		flags: ["service", "install-service", "skip-check", "pool", "prepare"],
+		flags: ["service", "install-service", "pool", "prepare"],
 		options: ["planner-command", "name", "agent", "install-from", "attest", "attest-client-id"],
 		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
 	});
@@ -573,7 +461,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		&& (parsed.rest || parsed.lists.size || parsed.options.size || parsed.flags.size > 1)
 	) {
 		throw new Error(
-			`${SELF} connect --service takes no other arguments; it runs what ${SELF} service install saved.`,
+			`${SELF} connect --service takes no other arguments; it runs what --install-service saved.`,
 		);
 	}
 	if (service && !saved) throw new Error(CONNECT_FIRST);
@@ -609,7 +497,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let builtIn = !given && agentId !== undefined ? builtInAgent(agentId) : undefined;
 	let command = given?.command
 		?? (builtIn ? acpCommand(builtIn, parsed.rest ?? []) : parsed.rest)
-		?? JSON.parse(process.env.CHOPIN_ACP_COMMAND ?? "[]");
+		?? [];
 	if (
 		!Array.isArray(command) || !command.length
 		|| command.some(item => typeof item !== "string" || !item)
@@ -617,9 +505,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 		throw new Error(USAGE);
 	}
 	let plannerLine = parsed.options.get("planner-command");
-	let plannerCommand = given?.plannerCommand ?? (plannerLine === undefined
-		? JSON.parse(process.env.CHOPIN_PLANNER_COMMAND ?? "[]")
-		: commandWords(plannerLine));
+	let plannerCommand = given?.plannerCommand
+		?? (plannerLine === undefined ? [] : commandWords(plannerLine));
 	// A Planner command lets Chopin ask this machine to run the Planner of a document.
 	if (
 		!Array.isArray(plannerCommand) || plannerCommand.some(item => typeof item !== "string" || !item)
@@ -689,13 +576,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(preparedRecord ? { prepared: preparedRecord } : {}),
 			};
 		});
+	// A pool machine connects once, as it first boots: the service it installed then runs on, and a
+	// connect beside it changes nothing.
 	if (!service && (await connectors(directory)).some(item => item.service && item.running)) {
-		await save();
-		createOutput().say(
-			"The chopin service is running on this machine. Saved your settings; run chopin service "
-				+ "install to use them.",
+		throw new Error(
+			"The chopin service is running on this machine, on the settings it was installed with, so "
+				+ "nothing changed. A pool machine is connected once, as it first boots.",
 		);
-		return;
 	}
 	let program = basename(command[programAt(command)] ?? "");
 	/** This connection's token, once it has registered, to tell Chopin about the agent later. */
@@ -723,8 +610,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 			plannerCommand: plannerCommand.length > 0,
 		});
 		sweepGitFolders(directory);
-		// A drain asked of an earlier connector ended with it.
-		await rm(drainFile(directory), { force: true });
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup where the machine can, or on Windows by the session
 		// helper's jobs.
@@ -836,11 +721,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 			}).catch(() => {}),
 		);
 	};
-	// The service install check runs only once connected; a machine about to pair checks first, so
+	// The service's install checks its agent once connected; a machine about to pair checks first, so
 	// a pairing key isn't spent on an agent that can't start or isn't signed in. One that fails lets
 	// go of the sandboxes and the base dir before it says so.
 	try {
-		if (installing && !parsed.flags.has("skip-check") && !await machineToken(directory, url)) {
+		if (installing && !await machineToken(directory, url)) {
 			let failed = await checkAgent(command, {
 				cwd: checkFolder(directory),
 				env: withoutGitHub({ ...env }),
@@ -861,8 +746,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 								: ""
 						}), so nothing was paired.`,
 						"Check that it starts in its sandbox (with your --install commands, for an agent that "
-						+ "isn't built in), then run this command again. For an agent that can't start "
-						+ "without a terminal, add --skip-check.",
+						+ "isn't built in), then run this command again.",
 					].join("\n"),
 				);
 			}
@@ -896,33 +780,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 		untrusted = why;
 		abort.abort();
 	}, injected.state);
-	/**
-	 * Since when the machine drains (`chopin service drain`), once asked: what runs goes on, nothing
-	 * new starts, and Chopin hears it on every request, until this connector stops.
-	 */
-	let drainingSince: number | undefined;
-	let drainRecord = drainingRecord(directory, directory);
-	/** The Planners Chopin asked this connection to run, for what a drain waits on. */
-	let dispatchedNow: { serving(): number } | undefined;
-	let recordDrain = () =>
-		drainingSince === undefined ? undefined : drainRecord.record({
-			since: drainingSince,
-			runs: going,
-			planners: dispatchedNow?.serving() ?? 0,
-		});
-	let drainTimer: ReturnType<typeof setInterval> | undefined;
-	/** Asks Chopin at once again, so it hears now what every request says, as that it drains. */
-	let pokePolls: (() => void) | undefined;
-	let unwatchDrain = onDrainRequest(directory, () => {
-		drainingSince = Date.now();
-		pokePolls?.();
-		output.say(
-			"Draining: chopin finishes what runs here and starts nothing new, until it restarts.",
-		);
-		background("record the drain", recordDrain);
-		drainTimer = every("record the drain", 1000, recordDrain);
-		drainTimer.unref?.();
-	});
 	// The first Ctrl-C reports running work as stopped, then disconnects; a second forces exit.
 	let stop = () => {
 		if (abort.signal.aborted) process.exit(130);
@@ -931,7 +788,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 	};
 	process.once("SIGINT", stop);
 	process.once("SIGTERM", stop);
-	// Task Scheduler ends a task without a signal, so `service restart` asks through a file.
+	// Task Scheduler ends a task without a signal, so installing the service again asks through a
+	// file.
 	let unwatch = service ? onStopRequest(directory, stop) : () => {};
 	let report = sandbox.report;
 	/**
@@ -958,15 +816,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
 		// Every request says this connector runs guest launches apart (see `guests.ts`) where its
-		// sandbox does, what the machine has that a launch may need, that it is a pool machine, and
-		// whether it drains.
+		// sandbox does, what the machine has that a launch may need, and that it is a pool machine.
 		let reported = machineCapabilities(capabilities).join(",");
 		reportOnRequests(() => ({
 			...pool.headers(),
 			...runsGuestLaunches(report) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
 			[CONNECTOR_CAPABILITIES_HEADER]: reported,
 			[CONNECTOR_POOL_HEADER]: "1",
-			...drainingSince === undefined ? {} : { [CONNECTOR_DRAINING_HEADER]: "1" },
 		}));
 		// A machine paired once reconnects with its stored token; an unpaired one pairs first.
 		let stored = await machineTokenToUse(url, directory, output, abort.signal);
@@ -1029,10 +885,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(agentStore ? { agentStore } : {}),
 				// How many Planner launches start at once, in the order they asked.
 				gate: launchGate(),
-				draining: () => drainingSince !== undefined,
 			})
 			: undefined;
-		dispatchedNow = dispatched;
 		try {
 			await serveWork({
 				// Every connection registers anew with the machine token: a connection token lasts only
@@ -1060,7 +914,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 						output.connected();
 						output.say(output.style.dim(sandboxLabel(report)));
 						output.say(output.style.dim(resourcesWords(pool, uncapped)));
-						// Only a connect that got this far saves its settings for service install.
+						// Only a connect that got this far saves its settings, which the service runs.
 						if (!service) await save();
 						// The connection disconnects once it is serving, then the service installs.
 						if (installing) {
@@ -1078,10 +932,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 				limits,
 				// Never into room a launch it couldn't end still holds.
 				builds: () => Math.max(0, pool.builds().count - pool.held().builds),
-				draining: () => drainingSince !== undefined,
-				poke: poke => {
-					pokePolls = poke;
-				},
 				run: async (api, kind, claim) => {
 					going++;
 					try {
@@ -1133,8 +983,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 		unwatch();
 		unwatchState();
 		closeCap?.();
-		unwatchDrain();
-		clearInterval(drainTimer);
 		try {
 			await sandbox.close();
 			await release();
@@ -1149,7 +997,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 		await installCommand({
 			host: injected.host,
 			executable,
-			check: !parsed.flags.has("skip-check"),
 			support: injected.support,
 			recipes: injected.recipes,
 			openSandbox: injected.openSandbox,
@@ -1157,7 +1004,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	}
 }
 
-const NOT_INSTALLED = "chopin service install needs the installed chopin, not connector.js. "
+const NOT_INSTALLED = "--install-service needs the installed chopin, not connector.js. "
 	+ "Install it with install.sh or install.ps1 (see docs/local-experiments.md), then run it from "
 	+ "there.";
 
@@ -1166,11 +1013,11 @@ function installedChopin() {
 	return Bun.isStandaloneExecutable ? process.execPath : undefined;
 }
 
-/** `chopin service install`, which `connect --install-service` also runs once connected. */
+/**
+ * Installs what connect saved as this user's background service, once `connect --install-service`
+ * has connected: it first starts the agent once, in a sandbox, as the service will start it.
+ */
 async function installCommand(options: {
-	allowDowngrade?: boolean;
-	/** Whether to start the agent once, as the service would, before installing. */
-	check?: boolean;
 	host?: ServiceHost | undefined;
 	executable?: string | undefined;
 	support?: SupportHost | undefined;
@@ -1188,36 +1035,21 @@ async function installCommand(options: {
 	if ((options.support ?? systemSupportHost()).platform === "linux") {
 		let running = (await connectors(directory)).filter(item => item.running);
 		if (running.length) {
-			let stop = running.some(item => item.service)
-				? `${SELF} service drain --wait, then ${SELF} service uninstall`
-				: `end its ${SELF} connect`;
 			throw new ServiceError(
 				`chopin is running on this pool machine (process ${
 					running.map(item => item.pid).join(", ")
-				}), and installing the service beside it would check its agents where its launches run. Nothing was installed. Stop it first (${stop}), then install the service again.`,
+				}), and installing the service beside it would check its agents where its launches run. Nothing was installed.`,
 			);
 		}
 	}
+	// The connect that ran just now paired the machine with this server and connected to it.
 	let url = saved.server;
-	if (process.env.CHOPIN_URL && origin(process.env.CHOPIN_URL) !== url) {
-		throw new ServiceError(
-			`CHOPIN_URL is ${origin(process.env.CHOPIN_URL)}, but chopin connect saved ${url}. `
-				+ "Nothing was installed. Run chopin connect again with the server you want, then "
-				+ "chopin service install.",
-		);
-	}
-	if (!await machineToken(directory, url)) {
-		throw new ServiceError(
-			`This machine is not paired with ${url}. Run \`${SELF} pair\` first, then install the `
-				+ "service.",
-		);
-	}
-	// A service on a machine that can't run its sandboxes would run nothing, --skip-check or not.
+	// A service on a machine that can't run its sandboxes would run nothing.
 	requireSupport(options.support);
 	// Every tool the saved settings need is built before the service is installed, so the service
-	// starts at once and the first document's Planner with it; --skip-check leaves out only the
-	// agent's start, in a sandbox, as the service will start it. It holds no base dir, so it removes
-	// nothing a running service's launches left.
+	// starts at once and the first document's Planner with it, and the agent starts once, in a
+	// sandbox, as the service will start it. It holds no base dir, so it removes nothing a running
+	// service's launches left.
 	let check = async (settings: ConnectSettings) => {
 		// A prepared image's service builds nothing either, and runs on what was staged.
 		if (settings.prepared) await checkPrepared(settings.prepared, settings.installFrom);
@@ -1238,132 +1070,42 @@ async function installCommand(options: {
 			...(settings.prepared ? { prepared: true } : {}),
 		});
 		try {
-			return options.check
-				? await checkAgent(settings.command, {
-					cwd: checkFolder(directory),
-					env: withoutGitHub({ ...settings.env }),
-					timeoutMs: 30_000,
-					sandbox,
-				})
-				: undefined;
+			return await checkAgent(settings.command, {
+				cwd: checkFolder(directory),
+				env: withoutGitHub({ ...settings.env }),
+				timeoutMs: 30_000,
+				sandbox,
+			});
 		} finally {
 			await sandbox.close();
 		}
 	};
 	let installed = await installService(host, { executable: options.executable, directory }, {
-		allowDowngrade: !!options.allowDowngrade,
 		check,
 	});
 	output.say(
 		`${output.style.green("✓ Installed the chopin service")} (${installed.manager}). `
 			+ `It connects this machine to ${url} as chopin connect last did.`,
-		output.style.dim(
-			"  To change what it runs, run chopin connect again with new arguments, then chopin "
-				+ "service install again.",
-		),
 		output.style.dim(`  Definition: ${installed.definition}`),
 		output.style.dim(`  Log: ${installed.log}`),
 		...installed.notes.map(note => output.style.dim(`  ${note}`)),
 	);
 }
 
-const SERVICE_USAGE = `Usage: ${SELF} service install [--allow-downgrade] [--skip-check] | `
-	+ `${SELF} service status | restart | uninstall | drain [--wait [<seconds>]]`;
-
-/** `service install|status|restart|uninstall`: run `connect` as this user's background service. */
-async function serviceCommand(args: string[], injected: Injected = {}) {
-	let [action, ...rest] = args;
-	let parsed = parseArgs(
-		rest,
-		action === "install"
-			? { flags: ["allow-downgrade", "skip-check"] }
-			: action === "drain"
-			? { flags: ["wait"] }
-			: {},
-	);
-	if (action === "drain") {
-		// `--wait` alone waits as long as it takes; `--wait <seconds>` that long at most.
-		let [seconds, ...more] = parsed.positional;
-		if (
-			parsed.rest || more.length
-			|| seconds !== undefined && (!parsed.flags.has("wait") || !/^\d{1,9}$/.test(seconds))
-		) {
-			throw new Error(SERVICE_USAGE);
-		}
-		let output = createOutput();
-		let code = await requestDrain(stateDirectory(), {
-			...parsed.flags.has("wait")
-				? { waitMs: seconds === undefined ? Infinity : Number(seconds) * 1000 }
-				: {},
-			say: line => output.say(line),
-		});
-		if (code === DRAIN_TIMED_OUT) setExitCode(DRAIN_TIMED_OUT);
-		return;
-	}
-	if (parsed.positional.length || parsed.rest) throw new Error(SERVICE_USAGE);
-	let directory = stateDirectory();
-	let host = injected.host ?? systemHost();
-	let output = createOutput();
-	let lines = (notes: string[]) => notes.map(note => output.style.dim(`  ${note}`));
-	if (action === "install") {
-		await installCommand({
-			allowDowngrade: parsed.flags.has("allow-downgrade"),
-			check: !parsed.flags.has("skip-check"),
-			host: injected.host,
-			executable: injected.executable ?? installedChopin(),
-			support: injected.support,
-			recipes: injected.recipes,
-			openSandbox: injected.openSandbox,
-		});
-		return;
-	}
-	if (action === "status") {
-		let status = await serviceStatus(host, directory);
-		output.say(
-			`Service: ${status.state} (${status.manager}${status.pid ? `, pid ${status.pid}` : ""})`,
-			output.style.dim(`  Definition: ${status.definition}`),
-			output.style.dim(`  Log: ${status.log}`),
-			...lines(status.notes),
-		);
-	} else if (action === "restart") {
-		let restarted = await restartService(host, directory);
-		output.say(`${output.style.green("✓ Restarted the chopin service")} (${restarted.manager}).`);
-	} else if (action === "uninstall") {
-		let removed = await uninstallService(host, directory);
-		output.say(
-			removed.removed
-				? `${output.style.green("✓ Removed the chopin service")} (${removed.definition}).`
-				: "The chopin service is not installed.",
-			...lines(removed.notes),
-		);
-	} else {
-		throw new Error(SERVICE_USAGE);
-	}
-}
-
 const USAGE = `Usage: CHOPIN_URL=https://your-instance ${SELF} connect [--name <label>] `
 	+ "[--attest <audience> [--attest-client-id <client ID>]] --capability size:<cores> "
 	+ "[--capability <label>]... [--planner-command <command>] [--env KEY=VALUE]... "
-	+ "[--install-service [--skip-check]] (--agent <id> [-- <extra arguments>] | -- <ACP command>)";
+	+ "[--install-service] (--agent <id> [-- <extra arguments>] | -- <ACP command>)";
 
 const HELP = [
-	`Usage: ${SELF} <command> [--base-dir <dir>]`,
+	`Usage: ${SELF} <command>`,
 	"",
 	"chopin runs this machine as a pool machine: Chopin owns it and places on it the launches of",
-	"the people it admits, each in a sandbox of its own (an MXC sandbox on Linux, a Windows session",
-	"on Windows), cloning its own repository with its own token into a folder of its own, which goes",
-	"when it ends.",
+	"the people it admits, each cloning its own repository with its own token into a folder of its",
+	"own, which goes when it ends. On Linux each launch runs in an MXC sandbox of its own, and on",
+	"Windows in a Windows session of its own.",
 	"",
 	"Commands:",
-	"  pair [--label <name>] [--attest <audience> [--attest-client-id <client ID>]]",
-	"      Pair this machine into Chopin's pool (once) and store its token. Pairing again replaces",
-	"      it. It pairs with a one-time pool pairing key an operator made for its label, in",
-	"      CHOPIN_POOL_KEY (never on the command line), or, on an Azure VM, with --attest",
-	"      <audience>: its managed identity's token for the audience Chopin's operator set, from the",
-	"      VM's metadata service. --attest-client-id names that user-assigned identity by its",
-	"      client ID. --label names the machine in Chopin (default: this computer's hostname).",
-	"  unpair",
-	"      Revoke this machine's token in Chopin and delete it here.",
 	"  connect [--name <label>] --capability size:<cores> --agent <id> [-- <arguments>]",
 	"      Run the launches Chopin places here with an ACP agent.",
 	`      --agent names a built-in agent (${
@@ -1371,12 +1113,13 @@ const HELP = [
 	}) and runs its ACP command with the`,
 	"      variables it needs; arguments after -- are added to its command. For any other ACP",
 	"      agent, give its command after -- instead of --agent.",
-	"      Pairs this machine first if it isn't paired yet, as pair does. --name <label> names it",
-	"      in Chopin as it pairs (default: the hostname).",
-	"      Once connected, saves what it runs for service install, with the agent and Planner",
-	"      command by the full path this shell finds them at.",
+	"      Pairs this machine into Chopin's pool first if it isn't paired yet: with a one-time pool",
+	"      pairing key an operator made for its label, in CHOPIN_POOL_KEY (never on the command",
+	"      line), or, on an Azure VM, with --attest <audience>: its managed identity's token for the",
+	"      audience Chopin's operator set, from the VM's metadata service. --attest-client-id names",
+	"      that user-assigned identity by its client ID. --name <label> names the machine in Chopin",
+	"      as it pairs (default: the hostname).",
 	"      --planner-command <command> lets Chopin start the Planners of its documents here.",
-	"      CHOPIN_PLANNER_COMMAND may hold the command as a JSON array.",
 	"      --env KEY=VALUE (repeatable) sets a variable for every launch's agent and Planner. It is",
 	"      saved in config.json and reaches every launch, so never put a secret there. CHOPIN_* and",
 	"      PATH are refused.",
@@ -1385,8 +1128,10 @@ const HELP = [
 	"      with Node.js and npm. --install-from <folder> gives them a read-only copy of a folder at",
 	"      /install-from, such as packages fetched with an operator's sign-in.",
 	"      --sandbox-host <host> (repeatable) lets agents reach a host beyond the built-in list.",
-	"      --install-service connects once, then stops and runs service install, so one command",
-	"      sets up the service. --skip-check passes on to it.",
+	"      --install-service connects once, then stops and installs what it ran as this user's",
+	"      background service (systemd or Task Scheduler), so it starts again after a reboot. It",
+	"      first starts the agent as the service would, and refuses one that doesn't answer within",
+	"      30 seconds.",
 	"      It needs exactly one --capability size:<cores>, the pool size it was made for.",
 	"      --capability <label> (repeatable) says what else this machine has that a document may",
 	"      need, such as tool:verus; chopin adds its OS and architecture (os:linux, arch:x64) itself.",
@@ -1396,46 +1141,24 @@ const HELP = [
 	"      --name <name> --install-service, given no settings of its own, runs on them, and refuses",
 	"      to start when what was staged has changed. One image serves every pool size, so the",
 	"      boot gives --capability size:<cores>, added to the image's labels.",
-	"      --pool, which every connect and pair is, is taken and changes nothing.",
+	"      --pool, which every connect is, is taken and changes nothing.",
 	"  status [--json]",
 	"      Show this chopin's version, the server, whether this machine is paired and Chopin",
 	"      still accepts it, the connector running here, an agent or Planner that keeps failing to",
 	"      start, the service, what it runs, and the log path.",
-	"  service install [--allow-downgrade] [--skip-check]",
-	"      Run what connect last ran as this user's background service (systemd or Task",
-	"      Scheduler), so it starts again after a reboot. Later connects don't change it; to",
-	"      change what it runs, run connect again with new arguments, then service install again.",
-	"      First it starts the agent as the service would and refuses one that doesn't answer",
-	"      within 10 seconds; --skip-check skips that. A service a newer chopin installed is kept",
-	"      unless --allow-downgrade. On a Linux pool machine it refuses while a chopin connector",
-	"      runs.",
-	"  service status | restart | uninstall",
-	"      Show whether it is running, stopped, restart-pending or not-installed; restart it;",
-	"      or stop and remove it, keeping the pairing and config.",
-	"  service drain [--wait [<seconds>]]",
-	"      Ask the running connector to finish what runs and start nothing new, until it",
-	"      restarts. --wait waits until nothing runs, exiting 0, or exits 75 once <seconds> pass",
-	"      with something still running.",
-	"  windows setup --for <local user> [--block-ntlm]",
+	"  windows setup --for <local user>",
 	"      On Windows, once, as an administrator (an elevated shell, or SYSTEM): install the",
 	"      session helper and the checkout projection for the local user chopin runs as, not an",
-	"      administrator, and turn on the Projected File System. Running it again repairs or",
-	"      finishes it. --block-ntlm also refuses NTLM sign-ins to file shares, so a launch can't",
-	"      write files to a share.",
-	"  windows allow-ntlm [--force]",
-	"      Put NTLM sign-ins to file shares back as they were before chopin changed them;",
-	"      --force does so even over a change made by hand since.",
-	"  windows uninstall",
-	"      Remove the session helper and the checkout projection.",
-	"  windows smb-exception add|remove <server> | list",
-	"      The file-share servers NTLM sign-ins are still allowed to (exact names or addresses).",
+	"      administrator, turn on the Projected File System, and refuse NTLM sign-ins to file",
+	"      shares, so a launch can't write files to a share. Running it again repairs or finishes",
+	"      it. --block-ntlm, which it always does, is taken and changes nothing.",
 	"  version    Print the CLI version.",
 	"  help       Show this help.",
 	"",
-	"--base-dir (or CHOPIN_HOME) is where the machine token, locks, and the launches' and Planners'",
-	"folders live (default ~/.local/state/chopin/connector).",
-	"CHOPIN_URL names your Chopin instance for connect, which saves it for the other commands",
-	`and the service (default: ${DEFAULT_URL}).`,
+	"CHOPIN_HOME is where the machine token, locks, and the launches' and Planners' folders live",
+	"(default ~/.local/state/chopin/connector).",
+	"CHOPIN_URL names your Chopin instance for connect, which saves it for status and the service",
+	`(default: ${DEFAULT_URL}).`,
 ].join("\n");
 
 /** Runs the `chopin` command `argv` names; `injected` stands in for this machine in tests. */
@@ -1454,14 +1177,7 @@ type Command = {
 /** Every command `chopin` takes, by its name, and what each does with the state folder. */
 export const COMMANDS: Record<string, Command> = {
 	connect: { run: connect, state: true },
-	service: {
-		run: serviceCommand,
-		subcommands: ["install", "status", "restart", "uninstall", "drain"],
-		state: true,
-	},
 	status: { run: statusCommand, state: true },
-	pair: { run: pairCommand, state: true },
-	unpair: { run: unpairCommand, state: true },
 	windows: {
 		// It sets this machine up, elevated, with nothing to stand in for it: never from a test.
 		run: async args => {
@@ -1472,7 +1188,7 @@ export const COMMANDS: Record<string, Command> = {
 			);
 			await windowsCommand(args);
 		},
-		subcommands: ["setup", "uninstall", "allow-ntlm", "smb-exception"],
+		subcommands: ["setup"],
 		state: "it sets Windows up, elevated, and keeps nothing in the state folder",
 	},
 	version: { run: async () => console.log(`chopin ${VERSION}`), state: "it only prints" },
@@ -1515,10 +1231,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		}
 		// The state folder it names is made private, and what it keeps checked, before the command
 		// reads or writes anything there, whichever command and subcommand it is.
-		if (command.state === true) {
-			useBaseDir(args);
-			await securedState(injected);
-		}
+		if (command.state === true) await securedState(injected);
 		await command.run(args, injected);
 	} catch (error) {
 		if (!(error instanceof Error && error.name === "AbortError")) {

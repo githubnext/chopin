@@ -277,7 +277,7 @@ export async function poolMachine(
 			env: {
 				...process.env,
 				CHOPIN_URL: origin,
-				CHOPIN_CONNECTOR_STATE_DIR: state,
+				CHOPIN_HOME: state,
 				CHOPIN_TEST_REPOSITORIES: repositories,
 				...pairing ? { CHOPIN_POOL_KEY: pairing } : {},
 				...options.env,

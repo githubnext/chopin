@@ -230,7 +230,7 @@ export type MxcSandboxOptions = {
 		procs?: string,
 	) => ChildProcess;
 	/**
-	 * False for a check beside the running connector (`service install`), whose launches' folders
+	 * False for the check `--install-service` makes once its connector stopped, whose launches' folders
 	 * it leaves as they are; the connector that holds the base dir removes what one that died left.
 	 */
 	prune?: boolean;

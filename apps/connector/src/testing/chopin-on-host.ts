@@ -15,7 +15,7 @@ import { localCheckouts } from "./local-checkouts";
  * reads the machine itself and starts launches only in its sandboxes.
  *
  * It never runs this machine's service manager, whatever environment it was started with:
- * CHOPIN_TEST_NO_REAL_SERVICE makes `chopin service` and `status` refuse it (`underTest`).
+ * CHOPIN_TEST_NO_REAL_SERVICE makes `connect --install-service` and `status` refuse it (`underTest`).
  */
 process.env.CHOPIN_TEST_NO_REAL_SERVICE = "1";
 let failsFile = process.env.CHOPIN_TEST_TIMER_FAILS;
@@ -32,8 +32,6 @@ let arch = process.env.CHOPIN_TEST_ARCH;
 await runCli(process.argv.slice(2), {
 	support: arch ? { platform: "linux", arch } : SUPPORTED_HOST,
 	recipes: hostRecipes,
-	// Its agents start on the host, so there is no MXC to ask.
-	checkPool: async () => {},
 	...repositories
 		? { checkouts: () => localCheckouts(name => join(repositories, ...name.split("/"))) }
 		: {},

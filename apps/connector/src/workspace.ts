@@ -71,14 +71,14 @@ export async function workspace(path: string) {
 }
 
 /**
- * Where the machine token, locks and worktrees live: `--base-dir`, CHOPIN_HOME, or the default, where
+ * Where the machine token, locks and worktrees live: CHOPIN_HOME, or the default, where
  * it really is. A link in its path (a home folder whose `~/.local` is a link to another disk) is
  * followed, so every path under it, which its sandboxes are given, is one they have. On Windows it is
  * taken as given, never followed: there a link in it is refused (`secureState`), as one another
  * account made could lead chopin's token into a folder of its choosing.
  */
 export function stateDirectory() {
-	let given = process.env.CHOPIN_HOME || process.env.CHOPIN_CONNECTOR_STATE_DIR
+	let given = process.env.CHOPIN_HOME
 		|| join(
 			process.env.XDG_STATE_HOME ?? join(userHome(), ".local", "state"),
 			"chopin",
@@ -347,7 +347,6 @@ export async function lockWorkspace(
 		await rm(path.replace(/\.lock$/, ".failures.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".waiting.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".builds.json"), { force: true });
-		await rm(path.replace(/\.lock$/, ".draining.json"), { force: true });
 	};
 }
 
@@ -458,28 +457,6 @@ export function buildsAtOnceRecord(directory: string, root: string) {
 	};
 }
 
-/**
- * A connector that drains (`chopin service drain`): since when, and how many runs and Planner
- * backends it still runs; it takes no new ones.
- */
-export type Draining = { since: number; runs: number; planners: number };
-
-/**
- * Whether a connector drains, and what it still runs, kept for `chopin status` and `chopin service
- * drain --wait` in a file beside its lock. `record` replaces it.
- */
-export function drainingRecord(directory: string, root: string) {
-	let path = join(directory, `${lockId(root)}.draining.json`);
-	let writing: Promise<unknown> = rm(path, { force: true }).catch(() => {});
-	return {
-		record(draining: Draining) {
-			writing = writing.then(() => writeFile(path, JSON.stringify(draining), { mode: 0o600 }))
-				.catch(() => {});
-			return writing;
-		},
-	};
-}
-
 /** Whether no process `pid` exists; EPERM means it exists but belongs to someone else. */
 function gone(pid: number) {
 	try {
@@ -540,8 +517,6 @@ export type RunningConnector = {
 	waiting?: WaitingLaunch[];
 	/** How many builds it runs at once, and whether its owner saved that count, while it runs. */
 	builds?: BuildsAtOnce;
-	/** It drains, and what it still runs, while it runs. */
-	draining?: Draining;
 	/** It is a pool machine's connector, which the server owns. */
 	pool?: boolean;
 };
@@ -586,11 +561,6 @@ export async function connectors(
 				.then(text => JSON.parse(text) as Partial<BuildsAtOnce>)
 				.catch(() => undefined)
 			: undefined;
-		let draining = running
-			? await readFile(join(directory, name.replace(/\.lock$/, ".draining.json")), "utf8")
-				.then(text => JSON.parse(text) as Partial<Draining>)
-				.catch(() => undefined)
-			: undefined;
 		found.push({
 			pid: pid as number,
 			running,
@@ -603,15 +573,6 @@ export async function connectors(
 			...(Array.isArray(waiting) && waiting.length ? { waiting: waiting as WaitingLaunch[] } : {}),
 			...(Number.isSafeInteger(builds?.count) && typeof builds?.saved === "boolean"
 				? { builds: { count: builds.count!, saved: builds.saved } }
-				: {}),
-			...([draining?.since, draining?.runs, draining?.planners].every(Number.isSafeInteger)
-				? {
-					draining: {
-						since: draining!.since!,
-						runs: draining!.runs!,
-						planners: draining!.planners!,
-					},
-				}
 				: {}),
 			...(held.pool === true ? { pool: true } : {}),
 		});

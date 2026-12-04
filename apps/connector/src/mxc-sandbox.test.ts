@@ -23,7 +23,7 @@ import {
 	mxcRequest,
 	NESTED_USERNS_PROBE,
 } from "./mxc-sandbox";
-import { checkMxcPool, openMachineSandbox } from "./machine-sandbox";
+import { openMachineSandbox } from "./machine-sandbox";
 import { GUEST_WORK, type VmSpec } from "./launch-spec";
 import { createOutput } from "./output";
 import { resourcePool } from "./resources";
@@ -121,28 +121,21 @@ test("a Linux machine runs its launches in MXC on x86_64, and another is refused
 	expect(machineReport(linux("x64"))).toEqual({ engine: "mxc" });
 	let why = "This machine is arm64; a Linux pool machine runs on x86_64.";
 	expect(machineReport(linux("arm64"))).toEqual({ engine: "none", reason: why });
-	// Opening its sandboxes, or asking before it pairs, refuses before anything is installed.
+	// Opening its sandboxes refuses before anything is installed.
 	let base = mkdtempSync(join(scratch, "arm-"));
 	let output = createOutput(new PassThrough(), new PassThrough(), {});
-	for (
-		let refusing of [
-			openMachineSandbox({
-				directory: base,
-				server: "https://chopin.example",
-				recipes: new Map(),
-				output,
-				host: linux("arm64"),
-			}),
-			checkMxcPool(base, output, linux("arm64")),
-		]
-	) {
-		let refused = await refusing.then(() => undefined, (error: unknown) => error);
-		expect(refused).toBeInstanceOf(MachineUnsupported);
-		expect((refused as MachineUnsupported).support).toMatchObject({
-			supported: false,
-			reason: why,
-		});
-	}
+	let refused = await openMachineSandbox({
+		directory: base,
+		server: "https://chopin.example",
+		recipes: new Map(),
+		output,
+		host: linux("arm64"),
+	}).then(() => undefined, (error: unknown) => error);
+	expect(refused).toBeInstanceOf(MachineUnsupported);
+	expect((refused as MachineUnsupported).support).toMatchObject({
+		supported: false,
+		reason: why,
+	});
 	expect(existsSync(join(base, "mxc"))).toBe(false);
 });
 
