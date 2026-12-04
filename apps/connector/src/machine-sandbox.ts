@@ -235,7 +235,7 @@ export async function sessionHelperRefusal(
 	if (helperTooOld(version)) {
 		return refused(
 			`Chopin's session helper here is version ${version}, older than this chopin needs (${HELPER_VERSION}) to check this machine before it takes any work.`,
-			"Run `chopin windows setup` from your own shell to update it; Windows asks an administrator to approve it.",
+			"Run `chopin windows setup --for <the local user chopin runs as>` as an administrator to update it.",
 		);
 	}
 	try {
@@ -399,7 +399,7 @@ async function openWindowsSandbox(
 			`Windows says it can't make isolation sessions here${
 				probe.error ? ` (${probe.error})` : ""
 			}.`,
-			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.",
+			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup --for <the local user chopin runs as>` as an administrator.",
 		);
 	}
 	let refused = await sessionHelperRefusal(sessionHelper());

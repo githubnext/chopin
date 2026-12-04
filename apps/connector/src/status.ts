@@ -395,7 +395,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 			]),
 		...(report.sandbox ? sandboxRows(report.sandbox) : []),
 		...(report.windows
-			? windowsSetupWords(report.windows, { pool: report.pool }).map(line => more(line))
+			? windowsSetupWords(report.windows).map(line => more(line))
 			: []),
 		row("Log", report.log),
 		row("Base dir", report.baseDir),
