@@ -6350,6 +6350,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			}
 			forgetStart(channel.id);
+			toldLost.delete(channel.id);
 			connections.wake(channel.repositoryId);
 		}
 	}
