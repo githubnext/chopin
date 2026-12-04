@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
@@ -13,6 +13,7 @@ import {
 	savedLimits,
 	windowsCap,
 } from "./resources";
+import { pass } from "./testing/clock";
 import type { UncappedReason } from "@chopin/protocol/connector";
 
 const GIB = 1024 ** 3;
@@ -305,23 +306,30 @@ describe("letting launches into the pool", () => {
 	});
 
 	test("a launch whose room came since the pool last looked is let in at its deadline, not ended", async () => {
-		let available = 0;
-		let pool = resourcePool({
-			host: HOST,
-			available: () => available,
-			// Nothing looks again before the deadline but the deadline itself.
-			pollMs: 60_000,
-			waitMs: 30,
-		});
-		let waiting = pool.admit({
-			kind: "planner",
-			what: "the Planner of https://chopin.example/d/3",
-		});
-		await Bun.sleep(10);
-		available = 2 * GIB;
-		let admitted = await waiting;
-		expect(admitted.size.memoryMib).toBe(16_384);
-		expect(pool.waiting()).toBe(0);
+		// The clock moves only as the test moves it, so the room comes before the deadline.
+		jest.useFakeTimers();
+		try {
+			let available = 0;
+			let pool = resourcePool({
+				host: HOST,
+				available: () => available,
+				// Nothing looks again before the deadline but the deadline itself.
+				pollMs: 60_000,
+				waitMs: 30,
+			});
+			let waiting = pool.admit({
+				kind: "planner",
+				what: "the Planner of https://chopin.example/d/3",
+			});
+			await pass(10);
+			available = 2 * GIB;
+			await pass(20);
+			let admitted = await waiting;
+			expect(admitted.size.memoryMib).toBe(16_384);
+			expect(pool.waiting()).toBe(0);
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 
 	test("where nothing reads what the pool uses, a launch that waited too long says what the host has left", async () => {

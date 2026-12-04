@@ -425,7 +425,9 @@ process.exit(2);
 				sandbox,
 				agentStore: store,
 				output,
-				timeoutMs: 250,
+				// Only the one that never ends is given up on: the failing one is heard out however
+				// long its start takes.
+				...document === D(2) ? { timeoutMs: 250 } : {},
 			}),
 	});
 	expect(removed.sort()).toEqual([D(1), D(2)]);

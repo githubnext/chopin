@@ -35,13 +35,14 @@ import { busyRemoving } from "./testing/busy-files";
 let scratch = mkdtempSync(join(tmpdir(), "chopin-orphans-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
-/** A process in a group of its own, as `nvx` runs, and whether it is still alive. */
+/** A process in a group of its own, as `nvx` runs, whether it is still alive, and its exit. */
 function detached() {
 	let child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
 	let gone = new Promise(resolve => child.once("exit", resolve));
 	return {
 		pid: child.pid!,
 		alive: () => child.exitCode === null && child.signalCode === null,
+		exited: gone,
 		stop: async () => {
 			child.kill("SIGKILL");
 			await gone;
@@ -73,7 +74,7 @@ test.skipIf(process.platform !== "linux")(
 			});
 			let left = record(base, "left", { pid: orphan.pid, start, owner: 999_999_999 });
 			await endOrphans(base);
-			await Bun.sleep(200);
+			await orphan.exited;
 			expect(stranger.alive()).toBe(true);
 			expect(orphan.alive()).toBe(false);
 			for (let folder of [reused, restarted, left]) expect(existsSync(folder)).toBe(false);
@@ -723,20 +724,25 @@ describe.skipIf(process.platform !== "linux")(
 /**
  * A builder that stands in for the build's microVM, counting its builds: the first is made at once,
  * as connect makes it; each after it waits for `release`, and fails with `failure` when one is set.
+ * `held` settles once a build waits for `release`.
  */
 function heldBuilder(failure?: string) {
 	let builds = 0;
 	let gate = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<void>();
 	let builder: ImageBuilder = {
 		async build(_recipe, job) {
 			builds++;
-			if (builds > 1) await gate.promise;
+			if (builds > 1) {
+				held.resolve();
+				await gate.promise;
+			}
 			if (failure && builds > 1) throw new Error(failure);
 			writeFileSync(job.layer, "layer");
 		},
 		missing: async () => [],
 	};
-	return { builder, builds: () => builds, release: gate.resolve };
+	return { builder, builds: () => builds, held: held.promise, release: gate.resolve };
 }
 
 const PLANNER: ImageRecipe = {
@@ -785,7 +791,7 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 			try {
 				let launches = Array.from({ length: 10 }, launch);
 				let ends = Promise.all(launches.map(ended));
-				await Bun.sleep(200);
+				await images.held;
 				// One build since connect's, under way, and nothing started before it is done.
 				expect(images.builds()).toBe(2);
 				expect(vm.calls).toHaveLength(0);
@@ -846,7 +852,7 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 				);
 				let ends = Promise.all(launches.map(ended));
 				spare.stdin?.end();
-				await Bun.sleep(200);
+				await images.held;
 				expect(images.builds()).toBe(2);
 				expect(vm.calls).toHaveLength(0);
 				images.release();
