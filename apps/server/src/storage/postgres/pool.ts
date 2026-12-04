@@ -112,6 +112,14 @@ export class PostgresPoolStore implements PoolStore {
 			return updated.length > 0;
 		});
 	}
+	scaled() {
+		return this.run("read whether a pool scaler token is live", async () => {
+			let [row] = await this.sql<{ live: boolean }[]>`
+				SELECT EXISTS (SELECT 1 FROM pool_scaler_tokens WHERE revoked_at IS NULL) AS live
+			`;
+			return !!row?.live;
+		});
+	}
 	scalerToken(digest: Uint8Array) {
 		return this.run("read pool scaler token", async () => {
 			let [row] = await this.sql<TokenRow[]>`

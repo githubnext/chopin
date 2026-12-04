@@ -66,6 +66,19 @@ test("says a Planner waits its turn in the line, with its place, naming no machi
 		.toEqual({ kind: "starting", text: "Waiting for a machine, 2nd in line" });
 });
 
+test("says plainly that the pool has no machine of the document's OS yet, rather than a place in line", () => {
+	let waiting = { state: "starting", login: "Chopin pool", machine: "pool", waiting: 1 } as const;
+	expect(plannerStatus(waiting, undefined, undefined, 0, "windows")).toEqual({
+		kind: "starting",
+		text: "No Windows machines are available in this pool yet",
+	});
+	// Once a machine of its OS exists, it is a place in line again.
+	expect(plannerStatus(waiting, undefined, undefined, 0)).toEqual({
+		kind: "starting",
+		text: "Waiting for a machine, 1st in line",
+	});
+});
+
 test("names a pool machine as the pool, never as someone's", () => {
 	expect(plannerStatus({ state: "starting", login: "Chopin pool", machine: "M_1", pool: true }))
 		.toEqual({ kind: "starting", text: "Connecting to the pool" });

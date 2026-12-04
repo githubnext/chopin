@@ -228,15 +228,17 @@ export declare namespace Session {
 	/**
 	 * Where a server runs a pool, the OS the document's runner runs (`os`), and how far the runner its
 	 * next launch will use has come (`phase`): `waiting` for a VM, at `position` (from 1) among the
-	 * documents waiting for one of its OS; `starting`, a VM coming for it; `connecting`, its first
-	 * launch there being prepared; `ready`, a launch of it started there. No `phase` while the
-	 * document has no work on the pool and no runner. Sent once after `Hello` and to the whole room on
-	 * every change; a server without a pool never sends it.
+	 * documents waiting for one of its OS, with `reason: "no-machine-for-os"` while the pool has no VM
+	 * of that OS at all; `starting`, a VM coming for it; `connecting`, its first launch there being
+	 * prepared; `ready`, a launch of it started there. No `phase` while the document has no work on
+	 * the pool and no runner. Sent once after `Hello` and to the whole room on every change; a server
+	 * without a pool never sends it.
 	 */
 	export type Runner = KIND<"session:runner"> & {
 		os: "linux" | "windows";
 		phase?: "waiting" | "starting" | "connecting" | "ready";
 		position?: number;
+		reason?: "no-machine-for-os";
 	};
 
 	/**

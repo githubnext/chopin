@@ -152,7 +152,7 @@ Every connected machine and every server-owned pool machine pulls from one line.
 Each document's machine button (a cloud or laptop icon with a status dot) is read-only. Open it to see where Chopin placed the document's Planner and what the document needs:
 
 - **Placement:** Shows `"Replies come from your <label>."`, `"Replies come from @<owner>'s <label>."` (naming the machine's owner), `"Replies come from the pool."`, or `"Replies wait for a machine, N ahead."` while queued. It names the host while the Planner starts, runs, is held by someone else, or has dropped there; the button reads **Runs on `<label>`** or **Runs on the pool**.
-- **Chat status:** While waiting in the line, Chat's Planner status shows `"Waiting for a machine, Nth in line"` (naming no machine). For a pool machine, it shows `"Connecting to the pool"` or `"Can't connect to the pool"`.
+- **Chat status:** While waiting in the line, Chat's Planner status shows `"Waiting for a machine, Nth in line"` (naming no machine), or, where the pool has no machine of the document's OS at all, `"No Windows machines are available in this pool yet"` (or Linux). For a pool machine, it shows `"Connecting to the pool"` or `"Can't connect to the pool"`.
 - **Document needs:** Lists any capability labels the document requires (`Needs os:windows, tool:verus`).
 - **Status and fixes:** Shows connection status, failure details, copyable fix steps, and **Add machine**.
 

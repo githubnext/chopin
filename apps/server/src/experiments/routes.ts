@@ -1628,18 +1628,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let poolIdle = new Map<string, number>();
 	/**
-	 * Whether any pool machine is paired, connected or not, as storage last said (at start, at each
-	 * sweep, and as one connects): a Planner waits in the line while some machine could take it, a
-	 * connected one or the pool.
+	 * Whether this deployment has a pool, whether or not any VM of it is up now: pool machines pair
+	 * by attestation here, a scaler token is live, or a pool machine has been paired, as storage last
+	 * said (at start, at each sweep, and as one pairs or connects). A Planner asked for then waits in
+	 * the line even while no machine is connected, so demand shows it and a scaler can start the pool
+	 * from none.
 	 */
 	let poolPaired = false;
 	let readPoolPaired = () =>
-		auth.storage.machines.pool().then(
-			machines => {
-				poolPaired = machines.length > 0;
+		Promise.all([auth.storage.machines.pool(), auth.storage.pool.scaled()]).then(
+			([machines, scaled]) => {
+				poolPaired ||= machines.length > 0 || scaled;
 			},
 			() => {},
 		);
+	let hasPool = () => !!auth.config.poolAttestation || poolPaired;
 	void readPoolPaired();
 	/**
 	 * The machine running a document's Planner: the one the line admitted it to, while it can run it
@@ -1661,7 +1664,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!poolRecovery) void recoverPool().catch(() => {});
 		// It waits while some machine could take it, even while none is connected, so the pool's
 		// demand shows it.
-		if (!poolPaired && !connections.any()) return undefined;
+		if (!hasPool() && !connections.any()) return undefined;
 		let placer = askedBy.get(channel.id) ?? channel.createdBy;
 		let waiting = poolQueue.waiting().find(value => value.id === id);
 		if (waiting && waiting.userId !== placer) poolQueue.cancel(id);
@@ -2693,6 +2696,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return poolRecovery;
 	}
 	/**
+	 * A runner read back after a restart whose connector says it runs its document's Planner (its
+	 * Planner poll's `planners`), as one told to start it just before a hand-over says while it is
+	 * still starting, with no hold or credential to show for it: the Planner is adopted there, as
+	 * what a restart finds running is, since storage's lease says the runner is that document's,
+	 * rather than the connector being told to stop it.
+	 */
+	async function adoptReported(machineId: string, running: ReadonlySet<string>) {
+		await readPoolRunners();
+		let state = runnerOf(machineId);
+		let documentId = state.lease?.document;
+		if (!state.lease || documentId === undefined || !running.has(documentId)) return;
+		if (state.restoredAt === undefined || !admits(state)) return;
+		let id = plannerItem(documentId);
+		if (poolQueue.machineOf(id) !== undefined || poolCopies.has(id) || poolUnclaimed.has(id)) {
+			return;
+		}
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel || channel.archivedAt) return;
+		poolQueue.adopt({
+			id,
+			kind: "planner",
+			userId: state.lease.userId,
+			documentId,
+			repositoryId: channel.repositoryId,
+			at: auth.clock().getTime(),
+			needs: channel.needs ?? [],
+		}, machineId);
+		defaults.set(documentId, machineId);
+		inUse.set(documentId, auth.clock().getTime());
+	}
+	/**
 	 * The Planners found at start (`poolUnclaimed`): adopted where their machine is connected again,
 	 * whoever's it is, or, past their time, sent to have their copy there ended before they wait in
 	 * line again.
@@ -2988,6 +3022,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		}
 		let { machine, token } = await auth.machines.pairPool(label);
+		poolPaired = true;
 		await auth.storage.pool.pairedWith(keyId, machine.id);
 		if (capabilities) await auth.storage.machines.reportCapabilities(machine.id, capabilities);
 		// A VM coming: the documents waiting for one of its OS may be starting now.
@@ -4523,6 +4558,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			createdBy: who.id,
 			createdAt: auth.clock(),
 		});
+		poolPaired = true;
 		console.info(`chopin: ${who.login} minted pool scaler token ${id}`);
 		return json({ token, id }, 201);
 	});
@@ -5247,6 +5283,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			os: "linux" | "windows";
 			phase?: "waiting" | "starting" | "connecting" | "ready";
 			position?: number;
+			reason?: "no-machine-for-os";
 		}
 		| undefined
 	> {
@@ -5263,18 +5300,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let holder = options.attachments?.()?.holding(documentId);
 		let started = !!open && (runnerOf(open).started
 			|| holder?.machineId === open && holder.attached || await runStarted(open));
-		let place = runnerWaits().filter(value => value.os === os)
-			.findIndex(value => value.item.documentId === documentId);
-		// Coming for its OS: VMs of its size paired but not yet connected, and spares of its size
-		// connected and not yet leased, so a VM that connects ahead of its lease keeps it starting.
-		let machines = open || place < 0 ? [] : await auth.storage.machines.pool();
+		let waits = runnerWaits().filter(value => value.os === os);
+		let place = waits.findIndex(value => value.item.documentId === documentId);
+		let item = waits[place]?.item;
+		// Coming for it: VMs of its OS and size paired but not yet connected, and spares connected and
+		// not yet leased that the line would let take its work were it first (`PoolQueue.considers`),
+		// so a VM that connects ahead of its lease keeps it starting, and one that would refuse it
+		// never does.
+		let machines = open || !item ? [] : await auth.storage.machines.pool();
 		let coming = machines.filter(machine =>
-			poolOs(machine) === os && (spareNow(machine) || (
-				!connections.machine(machine.id).length && !machine.spentAt && !machine.lease
-				&& runners().get(machine.id)?.vm !== "spent"
-				&& machine.lastSeenAt.getTime() <= machine.createdAt.getTime()
-				&& !!machine.capabilities?.includes(`size:${poolCores[os]}`)
-			))
+			poolOs(machine) === os && (
+				spareNow(machine)
+					? !!item && poolQueue.considers(machine.id, item)
+					: !connections.machine(machine.id).length && !machine.spentAt && !machine.lease
+						&& runners().get(machine.id)?.vm !== "spent"
+						&& machine.lastSeenAt.getTime() <= machine.createdAt.getTime()
+						&& !!machine.capabilities?.includes(`size:${poolCores[os]}`)
+			)
 		).length;
 		let phase = runnerPhase(
 			!!open,
@@ -5284,9 +5326,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			coming,
 		);
 		if (phase === "none") return { os };
-		return phase === "waiting"
-			? { os, phase, position: runnerPosition(phase, place) }
-			: { os, phase };
+		if (phase !== "waiting") return { os, phase };
+		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made.
+		let none = !machines.some(machine =>
+			poolOs(machine) === os && !machine.spentAt && runners().get(machine.id)?.vm !== "spent"
+		);
+		return {
+			os,
+			phase,
+			position: runnerPosition(phase, place),
+			...(none ? { reason: "no-machine-for-os" as const } : {}),
+		};
 	}
 	/**
 	 * Whether a document's attached Planner is on a runner that starts nothing new there now, Planner
@@ -5944,6 +5994,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// A protocol 4 connector's Planner poll: what it should run, once that differs from what
 				// it runs. Never work, which its own poll without `planners` waits for.
 				let running = new Set(args.planners as string[]);
+				await connections.locked("pool", () => adoptReported(connection.machineId, running));
 				let changed = async (): Promise<PlannerControl | undefined> => {
 					// A pool machine takes what it can from the pool's line, the Planners it asks for
 					// placed as it asks.

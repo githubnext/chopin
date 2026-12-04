@@ -813,9 +813,13 @@ export function RoomWorkspace(
 		listCurrent,
 	);
 	let lastSeen = plannerLastSeen(machinePlacement.state);
+	// The pool has no machine of the document's OS at all: its Planner waits for one, as Chat says.
+	let noMachineFor = runner.wire === wire && runner.runner?.reason === "no-machine-for-os"
+		? runner.runner.os
+		: undefined;
 	let plannerReal = useMemo(
-		() => plannerStatus(attachment, machineName, lastSeen),
-		[attachment, machineName, lastSeen],
+		() => plannerStatus(attachment, machineName, lastSeen, Date.now(), noMachineFor),
+		[attachment, machineName, lastSeen, noMachineFor],
 	);
 	let plannerWithheldNow = plannerWithheld(attachment, machineName);
 	let plannerNote = useSettledPlannerStatus(

@@ -69,13 +69,15 @@ export function plannerWithheld(
 /**
  * `machine` names the document's own machine where the Planner is on it; without one the status
  * says whose machine it is by login. `null` says the machine a starting or disconnected Planner
- * is on is not known yet, and nothing is said until it is.
+ * is on is not known yet, and nothing is said until it is. `noMachineFor` is the OS the server's
+ * pool has no machine of at all, which a Planner waiting in line waits for.
  */
 export function plannerStatus(
 	planner: Session.PlannerAttachment | undefined,
 	machine?: string | null,
 	lastSeen?: string,
 	now = Date.now(),
+	noMachineFor?: Session.Runner["os"],
 ): PlannerStatus | undefined {
 	if (!planner || planner.state === "attached") return undefined;
 	if (planner.state === "none") return { kind: "none", text: NO_MACHINE };
@@ -98,7 +100,11 @@ export function plannerStatus(
 			...(seen ? { seen } : {}),
 		};
 	}
-	// Any machine with room may take it: none is named.
+	// Any machine with room may take it: none is named, unless none of its OS exists.
+	if (planner.waiting !== undefined && noMachineFor) {
+		let os = noMachineFor === "windows" ? "Windows" : "Linux";
+		return { kind: "starting", text: `No ${os} machines are available in this pool yet` };
+	}
 	if (planner.waiting !== undefined) {
 		return { kind: "starting", text: `Waiting for a machine, ${ordinal(planner.waiting)} in line` };
 	}
