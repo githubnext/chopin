@@ -2,7 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SandboxSettings } from "./sandbox-policy";
 import type { ServiceProgram } from "./service";
-import { writeWhole } from "./whole-file";
+import { writeWholeLater } from "./whole-file";
 
 /** The service `chopin service install` set up, so status, restart and reinstall know it. */
 export type InstalledService = ServiceProgram & {
@@ -89,5 +89,5 @@ export async function updateConfig(directory: string, change: (value: Config) =>
 	await mkdir(directory, { recursive: true, mode: 0o700 });
 	let value = await readConfig(directory);
 	change(value);
-	writeWhole(configFile(directory), JSON.stringify(value, null, "\t") + "\n");
+	await writeWholeLater(configFile(directory), JSON.stringify(value, null, "\t") + "\n");
 }

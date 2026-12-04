@@ -49,7 +49,7 @@ import {
 	stateVerdicts,
 	type Verdict,
 } from "./windows-acl";
-import { writeWhole } from "./whole-file";
+import { writeWholeLater } from "./whole-file";
 import { configFile } from "./config";
 import { every, later } from "./background";
 
@@ -461,7 +461,7 @@ export async function secureState(directory: string, access = stateAccess()) {
  * is never readable by others even for a moment, and a crash never leaves it half written.
  */
 async function save(directory: string, value: Stored) {
-	writeWhole(machineFile(directory), JSON.stringify(value, null, "\t") + "\n");
+	await writeWholeLater(machineFile(directory), JSON.stringify(value, null, "\t") + "\n");
 }
 
 const LOCK_WAIT_MS = 10_000;
