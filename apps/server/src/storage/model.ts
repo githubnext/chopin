@@ -343,9 +343,11 @@ export type StoredMachine = {
 	/** When this pool machine was spent: it admits nothing again, ever. */
 	spentAt?: Date;
 	/**
-	 * Whether the Planner a pool machine runs as its document's runner has its last turn saved
+	 * Whether the Planner a pool machine runs as its document's runner has its own last turn saved
 	 * (true) or ended it not saved (false): none while that isn't known, from a turn's start until its
-	 * client says, and from a background job's start (`MachineStore.plannerRecord`).
+	 * client says (`MachineStore.plannerRecord`). Kept while a background job's files aren't saved
+	 * (`plannerJobs`), when the Planner as a whole isn't saved, whatever this says, so it is saved
+	 * again once the last of them is.
 	 */
 	plannerSaved?: boolean;
 	/** The number of the last turn begun (or Planner placed) there, which `plannerSaved` is of. */
