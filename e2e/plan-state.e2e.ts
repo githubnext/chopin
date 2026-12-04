@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { planAt } from "./plan-source";
 import { content, expect, roomPath, test } from "./room";
 import { ROOT } from "./servers";
 
@@ -127,6 +128,7 @@ async function machine(baseURL: string) {
 	await writeFile(join(root, "sample.txt"), "committed source");
 	git("add", ".");
 	git("commit", "-m", "fixture");
+	let head = String(git("rev-parse", "HEAD")).trim();
 	let child = spawn("bun", [
 		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
 		"connect",
@@ -160,6 +162,8 @@ async function machine(baseURL: string) {
 		});
 	});
 	return {
+		/** The checkout's own commit, which GitHub has too. */
+		head,
 		/** Pair it as the person `page` is signed in as. */
 		async pair(page: Page) {
 			await page.goto(await pairing);
@@ -291,6 +295,7 @@ test("while a build runs, Convert to draft is greyed out and says why, and comes
 		let page = await enter(login, DESKTOP);
 		await local.pair(page);
 		await page.goto(roomPath(room));
+		await planAt(baseURL!, login, room, local.head);
 		await page.getByRole("button", { name: "Build plan", exact: true }).click();
 		let snapshot = async () =>
 			(await page.request.get(`/api/channels/${room}/implementation`)).json();
