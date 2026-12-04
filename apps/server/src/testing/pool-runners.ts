@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 import { AGENT_VERSION } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
@@ -59,6 +60,10 @@ function fakeApp(): GitHubApp {
 export async function poolServer(opts: {
 	failWithdrawn?: () => boolean;
 	failSpend?: () => boolean;
+	/** Storage refuses the drain mark's write (a drain or an undrain). */
+	failDrainWrite?: () => boolean;
+	/** The lost-launch hand-back (a build's requeue) fails. */
+	failLostPool?: () => boolean;
 	onMachineEndedRepo?: (id: string) => void;
 	onMachineEndedAi?: (id: string) => void;
 } = {}) {
@@ -69,16 +74,23 @@ export async function poolServer(opts: {
 		if (opts.failSpend?.()) throw new Error("DB spend timeout");
 		return origSpend(id, at);
 	};
+	let origDrain = storage.machines.drain.bind(storage.machines);
+	storage.machines.drain = (async (...args: unknown[]) => {
+		if (opts.failDrainWrite?.()) throw new Error("DB drain timeout");
+		return (origDrain as (...a: unknown[]) => unknown)(...args);
+	}) as never;
 	let lease = await testLease(storage);
-	// A deployment with a pool: something scales it, so a Planner asked for waits in line even
-	// before any of its VMs is paired.
-	await storage.pool.createScalerToken({
-		id: "scaler",
-		digest: new Uint8Array(32).fill(9),
-		name: "scaler",
-		createdBy: "U_member",
-		createdAt: new Date(),
-	});
+	// A deployment with a pool: something scales it , so a Planner asked for
+	// waits in line even before any of its VMs is paired. HARNESS_NO_SCALER=1 leaves it out.
+	if (!process.env.HARNESS_NO_SCALER) {
+		await storage.pool.createScalerToken({
+			id: "scaler",
+			digest: new Uint8Array(32).fill(9),
+			name: "scaler",
+			createdBy: "U_member",
+			createdAt: new Date(),
+		});
+	}
 	let nowMs = Date.now();
 	let clock = () => new Date(nowMs);
 	let notices: Array<[string, string]> = [];
@@ -109,8 +121,10 @@ export async function poolServer(opts: {
 			config: auth.config,
 		});
 		server = linkServer(auth, 300, undefined, 300, undefined, planners, {
-			turnHeld: async (id: string) =>
-				await runtime.runnerTurnHeld(id) ? "runner-moving" : undefined,
+			// As main.ts wires them: a turn held on a runner that closes, and whether a turn is saved,
+			// stored with its runner.
+			turnHeld: async (id: string) => await runtime.runnerTurnStart(id),
+			flushed: (id: string, flushed: boolean) => void runtime.runnerFlushed(id, flushed),
 			// As the server's own: a hold is written at a hand-over and rebuilt by the next process.
 			options: {
 				store: {
@@ -174,11 +188,22 @@ export async function poolServer(opts: {
 							let b = builds.get(id);
 							if (!b || b.state !== "queued" || b.connectionId !== POOL_CHOICE) return false;
 							b.connectionId = conn.id;
+							(b as any).machineId = (conn as any).machineId;
 							return true;
 						},
-						poolBuild: async (_doc: string, id: string) => builds.get(id),
-						lostPool: async (_doc: string, id: string) => {
+						// (Only a build still on: one that ended, or ended as its machine was lost, is no longer.)
+						poolBuild: async (_doc: string, id: string) => {
 							let b = builds.get(id);
+							return b && (b.state === "queued" || b.state === "running") ? b : undefined;
+						},
+						lostPool: async (_doc: string, id: string) => {
+							if (opts.failLostPool?.()) throw new Error("DB lost-pool timeout");
+							let b = builds.get(id);
+							// One that had started ends as its machine lost (reported); one claimed goes back in line.
+							if (b?.state === "running") {
+								b.state = "lost";
+								return undefined;
+							}
 							if (!b || b.state !== "queued") return undefined;
 							b.connectionId = POOL_CHOICE;
 							return "requeued";
@@ -223,18 +248,21 @@ export async function poolServer(opts: {
 	/** A pool VM paired (its machine and token made) and not yet connected: `connect` opens its connection. */
 	let pairPool = async (label: string, caps = "os:linux,arch:x64,size:8") => {
 		let { machine, token } = await machines.pairPool(label);
+		let draining = false;
 		// As the pairing routes do: the capabilities it was made with are known from its pairing.
 		await storage.machines.reportCapabilities(machine.id, caps.split(","));
-		let headers: Record<string, string> = {
+		let base: Record<string, string> = {
 			[CONNECTOR_GUESTS_HEADER]: "1",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			[CONNECTOR_CAPABILITIES_HEADER]: caps,
 		};
+		// Its connector says it drains (an update, a reimage) on every request while `draining`.
+		let headersNow = () => draining ? { ...base, [CONNECTOR_DRAINING_HEADER]: "1" } : base;
 		let open = async () => {
 			let res = await req("POST", "/api/connector/connections", {
 				token,
 				body: { label, checkouts: [] },
-				headers,
+				headers: headersNow(),
 			});
 			expect(res.status).toBe(200);
 			return (await res.json()).token as string;
@@ -246,6 +274,12 @@ export async function poolServer(opts: {
 			get connected() {
 				return conn !== undefined;
 			},
+			get draining() {
+				return draining;
+			},
+			setDraining: (value: boolean) => {
+				draining = value;
+			},
 			connect: async () => {
 				conn = await open();
 				return conn;
@@ -254,10 +288,28 @@ export async function poolServer(opts: {
 				conn = await open();
 				return conn;
 			},
+			/** Its connector restarts (an update done): a new connection, and the old one ends, as its process did. */
+			restartConnector: async () => {
+				let old = conn;
+				conn = await open();
+				if (old) {
+					await req("POST", "/connector/mcp", {
+						token: old,
+						headers: headersNow(),
+						body: {
+							jsonrpc: "2.0",
+							id: 1,
+							method: "tools/call",
+							params: { name: "disconnect_workspace", arguments: {} },
+						},
+					});
+				}
+				return conn;
+			},
 			poll: async (plannersList: string[] = [], waitMs = 80) => {
 				let res = await req("POST", "/connector/mcp", {
 					token: conn,
-					headers,
+					headers: headersNow(),
 					body: {
 						jsonrpc: "2.0",
 						id: 1,
@@ -268,10 +320,25 @@ export async function poolServer(opts: {
 				});
 				return JSON.parse((await res.json()).result.content[0].text);
 			},
+			/** Its connector's work poll (`wait_for_work` with no Planners): the pool's line admits what it may take. */
+			pollWork: async (waitMs = 80) => {
+				let res = await req("POST", "/connector/mcp", {
+					token: conn,
+					headers: headersNow(),
+					body: {
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "wait_for_work", arguments: {} },
+					},
+					signal: AbortSignal.timeout(waitMs),
+				});
+				return JSON.parse((await res.json()).result.content[0].text);
+			},
 			disconnect: async () => {
 				await req("POST", "/connector/mcp", {
 					token: conn,
-					headers,
+					headers: headersNow(),
 					body: {
 						jsonrpc: "2.0",
 						id: 1,
@@ -383,7 +450,18 @@ export async function poolServer(opts: {
 		 * freezes and writes its Planner holds, and the new one rebuilds them and asks again for the
 		 * Planners their machines ran (main.ts). `crash`: the old process is gone, nothing is written.
 		 */
-		restart: async (how: "handover" | "crash" = "handover") => {
+		restart: async (how: "handover" | "crash" = "handover", slowReadsMs = 0) => {
+			// DB latency at startup: the new process's first reads of the pool (`scaled`, `pool`) take `slowReadsMs`.
+			if (slowReadsMs > 0) {
+				let until = Date.now() + 4 * slowReadsMs;
+				for (let [store, name] of [[storage.pool, "scaled"], [storage.machines, "pool"]] as const) {
+					let orig = (store as any)[name].bind(store);
+					(store as any)[name] = async (...args: unknown[]) => {
+						if (Date.now() < until) await Bun.sleep(slowReadsMs);
+						return orig(...args);
+					};
+				}
+			}
 			if (how === "handover") {
 				let frozen = server.attachments.freeze(30_000);
 				await server.attachments.persist(frozen);

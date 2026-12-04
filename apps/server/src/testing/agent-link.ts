@@ -259,6 +259,7 @@ export function linkServer(
 		options?: PlannerAttachmentOptions;
 		catalogChanged?: AgentHooks["catalogChanged"];
 		turnHeld?: AgentHooks["turnHeld"];
+		flushed?: AgentHooks["flushed"];
 		ai?: AgentAi;
 		aiRetryMs?: number;
 		sessionHeldRetryMs?: number;
@@ -293,6 +294,7 @@ export function linkServer(
 					...liveness,
 					catalogChanged: holds.catalogChanged,
 					...(holds.turnHeld ? { turnHeld: holds.turnHeld } : {}),
+					...(holds.flushed ? { flushed: holds.flushed } : {}),
 					// A server that hands out no launches: its links share their machine's setup, as before
 					// turns ran on each person's accounts, which no deployment does.
 					...(holds.ai

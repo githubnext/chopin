@@ -275,6 +275,8 @@ export interface MachineStore {
 	): Promise<boolean>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(id: string, now: Date): Promise<boolean>;
+	/** Record whether a pool machine's Planner has its last turn saved; undefined: not known now. */
+	plannerSaved(id: string, saved: boolean | undefined): Promise<void>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }

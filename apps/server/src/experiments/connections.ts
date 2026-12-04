@@ -416,6 +416,7 @@ export class Connections {
 			...(machine.protocol !== undefined ? { protocol: machine.protocol } : {}),
 			about: this.#drained.has(machine.id) ? { ...about, draining: true } : about,
 		};
+		if (about.draining) this.#ownDraining.add(connection.id);
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
@@ -825,6 +826,7 @@ export class Connections {
 	revoke(id: string) {
 		let connection = this.#connections.get(id);
 		this.#connections.delete(id);
+		this.#ownDraining.delete(id);
 		this.#opened.delete(id);
 		if (connection) this.#ended.set(id, this.now());
 		for (let [document, used] of this.#used) if (used === id) this.#used.delete(document);
@@ -899,6 +901,13 @@ export class Connections {
 	}
 	/** Pool machines the server marked draining, whatever their connectors say. */
 	#drained = new Set<string>();
+	/** The connections whose connector itself says it drains, whatever the server's mark. */
+	#ownDraining = new Set<string>();
+	/** What a connection's connector says, on every request, of whether it drains. */
+	ownDraining(connectionId: string, draining: boolean) {
+		if (draining) this.#ownDraining.add(connectionId);
+		else this.#ownDraining.delete(connectionId);
+	}
 	/**
 	 * The server marked a pool machine draining, or lifted the mark: its live connections take
 	 * nothing new while it stands, and one that opens later starts draining. Lifting it leaves a
@@ -909,7 +918,10 @@ export class Connections {
 		else this.#drained.delete(machineId);
 		for (let connection of this.machine(machineId)) {
 			let { draining: _was, ...about } = connection.about ?? {};
-			connection.about = on ? { ...about, draining: true } : about;
+			// The mark lifted, a connector that says it drains still does.
+			connection.about = on || this.#ownDraining.has(connection.id)
+				? { ...about, draining: true }
+				: about;
 		}
 		this.#promote(machineId);
 		this.wakeMachine(machineId);

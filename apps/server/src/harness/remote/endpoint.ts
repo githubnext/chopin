@@ -119,6 +119,8 @@ export type AgentHooks = {
 	 * it may (`LinkOptions.turnHeld`).
 	 */
 	turnHeld?: (channelId: string) => Promise<string | undefined>;
+	/** A document's attached Planner's client said whether its last turn is saved (`LinkOptions.flushed`). */
+	flushed?: (channelId: string, flushed: boolean) => void;
 	/** Observes attached links. */
 	register?: LinkOptions["register"];
 	/**
@@ -402,6 +404,9 @@ export function agentLink(
 		attach,
 		revalidate,
 		turnHeld: async () => channelId === undefined ? undefined : await hooks.turnHeld?.(channelId),
+		flushed: flushed => {
+			if (channelId !== undefined) hooks.flushed?.(channelId, flushed);
+		},
 		...(ai
 			? {
 				ai: {

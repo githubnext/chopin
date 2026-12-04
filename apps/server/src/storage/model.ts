@@ -342,6 +342,12 @@ export type StoredMachine = {
 	lease?: MachineLease;
 	/** When this pool machine was spent: it admits nothing again, ever. */
 	spentAt?: Date;
+	/**
+	 * Whether the Planner a pool machine runs as its document's runner has its last turn saved
+	 * (true) or ended it not saved (false): none while that isn't known, from a turn's start until its
+	 * client says (`MachineStore.plannerSaved`).
+	 */
+	plannerSaved?: boolean;
 };
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
@@ -358,6 +364,7 @@ export type CreateMachine = Omit<
 	| "pendingToken"
 	| "lease"
 	| "spentAt"
+	| "plannerSaved"
 >;
 /** The size every new pool VM of an OS is made at: its cores, at 4 GB per core. */
 export type PoolSize = { cores: number; updatedAt?: Date; updatedBy?: string };

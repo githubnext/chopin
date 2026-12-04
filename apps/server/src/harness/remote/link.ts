@@ -208,6 +208,8 @@ export type LinkOptions = {
 	 * what it is decided from is known.
 	 */
 	turnHeld?(): Promise<string | undefined>;
+	/** Its client said whether the Planner turn it ended last is saved (`flushed`). */
+	flushed?(flushed: boolean): void;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -3296,6 +3298,7 @@ export class AgentLink {
 				) {
 					this.#lastTurn = { ...last, flushed: false };
 				} else return;
+				this.#options.flushed?.(this.#lastTurn.flushed === true);
 				if (!message.flushed) {
 					console.info(
 						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `

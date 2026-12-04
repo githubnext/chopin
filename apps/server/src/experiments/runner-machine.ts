@@ -73,6 +73,11 @@ export type RunnerState = {
 	 * ran there may not be adopted yet, so it isn't spent.
 	 */
 	loadedAt?: number;
+	/**
+	 * Its Planner's last turn may not have been saved, as nothing tells after a restart: read back so,
+	 * it stays so until a turn of it ends (unsaved then) or is flushed (saved).
+	 */
+	savedUnknown?: true;
 };
 
 export type RunnerEvent =
@@ -210,9 +215,20 @@ export type RunnerEffect =
 	| { type: "persist-lease"; lease?: RunnerLease }
 	/** The server's drain mark, written to storage before the step is committed. */
 	| { type: "persist-drain"; draining: boolean }
+	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
+	| { type: "persist-placed" }
 	| { type: "hold-turn" }
 	/** What its document's people are told (`document`, filled in as the step ends). */
-	| { type: "notice"; notice: "unsaved-dropped"; document?: string }
+	/**
+	 * What its document's people are told (`document`, filled in as the step ends): files its Planner
+	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been.
+	 */
+	| {
+		type: "notice";
+		notice: "unsaved-dropped" | "unconfirmed-dropped";
+		why?: CloseWhy;
+		document?: string;
+	}
 	| { type: "requeue-or-report" }
 	/** The Planner its connector reports is adopted there, as its lease says the runner is its. */
 	| { type: "adopt-reported"; lease: RunnerLease }
@@ -245,6 +261,8 @@ export type PersistedRunner = {
 	draining: boolean;
 	/** Its connector is connected to this process now. */
 	connected: boolean;
+	/** Whether its Planner's last turn is saved, as stored; none where that isn't known. */
+	plannerSaved?: boolean;
 };
 
 /**
@@ -266,7 +284,10 @@ export function restore(persisted: PersistedRunner, now: number): RunnerState {
 	if (persisted.lease) {
 		state.vm = "open";
 		state.planner = "starting";
-		state.saved = false;
+		// As stored: saved, or ended not saved; not known where a turn had started since, or nothing
+		// was stored.
+		state.saved = persisted.plannerSaved === true;
+		if (persisted.plannerSaved === undefined) state.savedUnknown = true;
 		state.restoredAt = now;
 		state.loadedAt = now;
 	}
@@ -412,10 +433,12 @@ function observe(
 		hear({ type: "adopt", kind: "planner" });
 	}
 	if (state.planner === "starting" && facts.here && facts.attached) {
-		// Saved as its client says: one that has run no turn has nothing to save.
+		// Saved as its client says: one that has run no turn on this link has nothing to save, unless
+		// it was read back after a restart: then as storage last said (`restore`), and otherwise only
+		// once a turn its link says is flushed.
 		hear({
 			type: "planner-attached",
-			saved: !facts.ranTurn || facts.portable,
+			saved: facts.portable || !facts.ranTurn && (state.restoredAt === undefined || state.saved),
 			turn: facts.turnRunning ? "running" : "idle",
 		});
 	}
@@ -478,7 +501,13 @@ export function step(
 	let stop = (dropped: boolean) => {
 		if (state.planner === "none" || stopping()) return;
 		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
-		if (dropped) effects.push({ type: "notice", notice: "unsaved-dropped" });
+		if (dropped) {
+			effects.push({
+				type: "notice",
+				notice: state.savedUnknown ? "unconfirmed-dropped" : "unsaved-dropped",
+				...(state.closeWhy ? { why: state.closeWhy } : {}),
+			});
+		}
 	};
 	/** Its credentials revoked, then its spend written: owed once nothing holds anything live here. */
 	let oweSpend = () => {
@@ -531,6 +560,7 @@ export function step(
 			if (event.kind === "planner") {
 				state.planner = "starting";
 				state.saved = true;
+				effects.push({ type: "persist-placed" });
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -540,6 +570,7 @@ export function step(
 				if (state.planner !== "none") break;
 				state.planner = "starting";
 				state.saved = true;
+				effects.push({ type: "persist-placed" });
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -558,6 +589,7 @@ export function step(
 			// (g) refuses new turns, never one under way.
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
 			state.saved = event.turn === "running" ? false : event.saved;
+			if (state.saved) delete state.savedUnknown;
 			// One that attaches idle and saved to a runner that closes, or is gone, stops now.
 			if ((state.vm === "closing" || state.gone) && state.planner === "idle" && state.saved) {
 				stop(false);
@@ -595,12 +627,14 @@ export function step(
 			if (state.planner !== "running-turn") break;
 			state.planner = "idle";
 			state.saved = false;
+			delete state.savedUnknown;
 			state.turnEndedAt = now;
 			state.idleSince = now;
 			break;
 		case "saved":
 			if (state.planner !== "idle") break;
 			state.saved = event.flushed || state.saved;
+			if (state.saved) delete state.savedUnknown;
 			if (state.vm === "closing" && state.saved) stop(false);
 			spend();
 			break;
@@ -675,6 +709,7 @@ export function step(
 			if (event.effect === "end-planner-copy") {
 				state.planner = "none";
 				state.saved = true;
+				delete state.savedUnknown;
 				delete state.idleSince;
 				delete state.restoredAt;
 			}
@@ -689,6 +724,7 @@ export function step(
 			if (state.planner === "none" || stopping()) break;
 			state.planner = "none";
 			state.saved = true;
+			delete state.savedUnknown;
 			delete state.idleSince;
 			delete state.restoredAt;
 			spend();

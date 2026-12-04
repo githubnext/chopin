@@ -764,6 +764,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						spent: !!machine.spentAt,
 						draining: !!machine.drainingAt,
 						connected: connections.machine(machine.id).length > 0,
+						...(machine.plannerSaved === undefined ? {} : { plannerSaved: machine.plannerSaved }),
 					}, auth.clock().getTime()),
 				);
 			}
@@ -927,13 +928,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				}
 				case "notice":
-					if (effect.document) options.plannerNotice?.(effect.document, RUNNER_DROPPED);
+					if (effect.document) {
+						options.plannerNotice?.(
+							effect.document,
+							effect.notice === "unconfirmed-dropped"
+								? RUNNER_UNCONFIRMED_DROPPED
+								: effect.why === "idle"
+								? RUNNER_DROPPED
+								: RUNNER_CLOSED_DROPPED,
+						);
+					}
 					break;
 				case "released":
 					if (effect.document) runnerReleased.add(effect.document);
 					break;
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
+					break;
+				case "persist-placed":
+					// Best effort: where storage can't say saved, a restart takes it as not known.
+					await auth.storage.machines.plannerSaved(machineId, true).catch(error =>
+						console.error("chopin: could not record a pool runner's Planner placed -", error)
+					);
 					break;
 				case "adopt-reported":
 					await adoptPlanner(machineId, effect.lease);
@@ -1736,6 +1752,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** What a document's people are told when its runner was released after its Planner sat idle. */
 	const RUNNER_DROPPED =
 		"This Planner's machine was released after 4 hours idle; files it hadn't saved there were dropped.";
+	/** ... when its runner closed (its life was up, its OS changed, it drained) before it saved. */
+	const RUNNER_CLOSED_DROPPED =
+		"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.";
+	/** ... when, after a restart, Chopin couldn't tell whether its files were saved. */
+	const RUNNER_UNCONFIRMED_DROPPED =
+		"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.";
 	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
 	const PLANNER_LOST_UNSAVED =
 		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
@@ -4820,8 +4842,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let os = poolOs(machine);
 		return os !== "none" && spare(runnerOf(machine.id)) && !machine.lease && !machine.spentAt
 			&& !machine.drainingAt && !connections.drained(machine.id)
-			&& connections.machine(machine.id).some(value =>
-				!value.about?.draining && !!value.about?.capabilities?.includes(`size:${poolCores[os]}`)
+			// Its newest connection, as the line reads it (`lineTakes`): one its connector drains takes
+			// nothing.
+			&& [connections.newest(machine.id)].some(value =>
+				!!value && !value.about?.draining
+				&& !!value.about?.capabilities?.includes(`size:${poolCores[os]}`)
 			);
 	}
 	/** Whether a person is one of CHOPIN_OPERATORS, as the users who signed in here hold them. */
@@ -5349,6 +5374,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// so a VM that connects ahead of its lease keeps it starting, and one that would refuse it
 		// never does.
 		let machines = open || !item ? [] : await auth.storage.machines.pool();
+		// Whether the App reads its repository for a build's requester, as a spare asks before it takes
+		// one, is asked now, so what is coming never depends on what happens to be known.
+		if (item?.kind === "run" && machines.length) {
+			await appReaches(item.userId, {
+				id: channel.repositoryId,
+				owner: channel.repositoryOwner,
+				name: channel.repositoryName,
+			});
+		}
 		let coming = machines.filter(machine =>
 			poolOs(machine) === os && (
 				spareNow(machine)
@@ -5403,6 +5437,44 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await runnerEvent(machineId, { type: "turn-asked" });
 		}).catch(error => console.error("chopin: could not hold a turn on a closing runner -", error));
 		return true;
+	}
+	/**
+	 * The pool runner a document's attached Planner runs on, if it runs on its document's runner.
+	 */
+	function attachedRunner(documentId: string): string | undefined {
+		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
+		if (machineId === undefined || !isPoolMachine(machineId)) return undefined;
+		return runnerDocument(runnerOf(machineId)) === documentId ? machineId : undefined;
+	}
+	/**
+	 * Before a turn starts on a document's attached Planner: `held` where its runner starts nothing
+	 * new (`runnerTurnHeld`); else, on a runner, whether its last turn is saved is first stored as not
+	 * known, so a restart in the middle of the turn, or before its client says it saved, never reads a
+	 * saved state from before it: `unrecorded`, and the turn doesn't start, where storage can't.
+	 */
+	async function runnerTurnStart(documentId: string): Promise<"held" | "unrecorded" | undefined> {
+		if (await runnerTurnHeld(documentId)) return "held";
+		let machineId = attachedRunner(documentId);
+		if (machineId === undefined) return undefined;
+		try {
+			await auth.storage.machines.plannerSaved(machineId, undefined);
+		} catch (error) {
+			console.error("chopin: could not record a pool runner's Planner turn starting -", error);
+			return "unrecorded";
+		}
+		return undefined;
+	}
+	/**
+	 * A document's attached Planner's client said whether its last turn is saved (`flushed`): on its
+	 * runner, storage keeps it, read back after a restart. One not stored stays not known.
+	 */
+	async function runnerFlushed(documentId: string, flushed: boolean) {
+		await readPoolRunners();
+		let machineId = attachedRunner(documentId);
+		if (machineId === undefined) return;
+		await auth.storage.machines.plannerSaved(machineId, flushed).catch(error =>
+			console.error("chopin: could not record whether a pool runner's Planner saved -", error)
+		);
 	}
 	/**
 	 * Whether a runner still has what its document needs of a pool machine, as its connector last
@@ -5635,8 +5707,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * the machine takes nothing new, and what it was given but hasn't claimed goes back in line.
 	 */
 	async function reportedDraining(connection: Connection, request: Request) {
-		let draining = request.headers.get(CONNECTOR_DRAINING_HEADER) === "1"
-			|| connections.drained(connection.machineId);
+		let own = request.headers.get(CONNECTOR_DRAINING_HEADER) === "1";
+		connections.ownDraining(connection.id, own);
+		let draining = own || connections.drained(connection.machineId);
 		if (draining === !!connection.about?.draining) return;
 		await connections.admitting(connection.machineId, async () => {
 			let { draining: _was, ...about } = connection.about ?? {};
@@ -6514,6 +6587,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		leasedRunner,
 		runnerStatus,
 		runnerTurnHeld,
+		runnerTurnStart,
+		runnerFlushed,
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),

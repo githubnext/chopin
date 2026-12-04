@@ -436,6 +436,20 @@ describe("a pool runner", () => {
 			drained: false,
 			covered: true,
 		};
+		// Read back after a restart, one that attaches again on a fresh link, which has run no turn,
+		// is still taken as unsaved: its last turn may not have been.
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 0);
+		expect(step(restored, { type: "observed", facts }, 1).state).toMatchObject({
+			planner: "idle",
+			saved: false,
+		});
+		expect(step(restored, { type: "observed", facts: { ...facts, portable: true } }, 1).state.saved)
+			.toBe(true);
 		let attached =
 			step(run([[0, { ...LEASE, kind: "planner" }]]).state, { type: "observed", facts }, 1)
 				.state;
@@ -468,5 +482,54 @@ describe("a pool runner", () => {
 		]);
 		let fresh = run([[0, { ...LEASE, kind: "planner" }]]).state;
 		expect(step(fresh, { type: "planner-reported" }, 1).effects).toEqual([]);
+	});
+
+	test("says honestly what was dropped: files known unsaved, or, after a restart, files it couldn't tell were saved", () => {
+		let known = run([...turned(), [20, { type: "os-changed", covered: false }]]).state;
+		expect(step(known, { type: "tick" }, 10 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual({
+			type: "notice",
+			notice: "unsaved-dropped",
+			why: "os-switch",
+			document: "d",
+		});
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 0);
+		let back = step(restored, { type: "planner-attached", saved: false }, 1).state;
+		let closing = step(back, { type: "os-changed", covered: false }, 2).state;
+		expect(step(closing, { type: "tick" }, 1 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual({
+			type: "notice",
+			notice: "unconfirmed-dropped",
+			why: "os-switch",
+			document: "d",
+		});
+		// A turn of it that ends since is known unsaved; one flushed is saved.
+		let ran = step(step(back, { type: "turn-started" }, 3).state, { type: "turn-ended" }, 4).state;
+		let closed = step(ran, { type: "os-changed", covered: false }, 5).state;
+		expect(step(closed, { type: "tick" }, 4 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual(
+			expect.objectContaining({ notice: "unsaved-dropped" }),
+		);
+		expect(step(back, { type: "saved", flushed: true }, 3).state.savedUnknown).toBeUndefined();
+	});
+
+	test("reads its Planner's saved state back as stored: saved, not saved, or not known", () => {
+		let read = (plannerSaved?: boolean) =>
+			restore({
+				lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+				spent: false,
+				draining: false,
+				connected: true,
+				...(plannerSaved === undefined ? {} : { plannerSaved }),
+			}, 0);
+		expect(read(true)).toMatchObject({ saved: true });
+		expect(read(true).savedUnknown).toBeUndefined();
+		expect(read(false)).toMatchObject({ saved: false });
+		expect(read(false).savedUnknown).toBeUndefined();
+		expect(read()).toMatchObject({ saved: false, savedUnknown: true });
+		// One stored saved that attaches again on a fresh link is saved.
+		expect(step(read(true), { type: "planner-attached", saved: true }, 1).state.saved).toBe(true);
 	});
 });
