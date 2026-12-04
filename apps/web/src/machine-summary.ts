@@ -75,6 +75,8 @@ export type PoolCount = {
 	runners: number;
 	spares: number;
 	waiting: number;
+	/** The sizes its connected VMs were made at, in cores, each with how many, largest first. */
+	made?: { cores: number; machines: number }[];
 };
 
 /**

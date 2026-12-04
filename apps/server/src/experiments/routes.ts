@@ -4357,17 +4357,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let stores = await options.machineStores?.statuses(machines.map(machine => machine.id));
 		return json({
 			// The server's pool, where operators run one: the size its runners are made at, which only
-			// an operator changes, and what runs and waits there now per OS.
+			// an operator changes, and what runs and waits there now per OS, with the sizes its
+			// connected VMs were made at.
 			...auth.config.operators?.size
-				? {
-					pool: {
-						sizes: await poolSizes(),
-						...await isOperator(session.user.id) ? { operator: true } : {},
-						counts: poolCounts(await auth.storage.machines.pool())
-							.filter(count => count.os !== "none")
-							.map(({ os, runners, spares, waiting }) => ({ os, runners, spares, waiting })),
-					},
-				}
+				? await (async () => {
+					let pool = await auth.storage.machines.pool();
+					return {
+						pool: {
+							sizes: await poolSizes(),
+							...await isOperator(session.user.id) ? { operator: true } : {},
+							counts: poolCounts(pool)
+								.filter(count => count.os !== "none")
+								.map(({ os, runners, spares, waiting }) => ({
+									os,
+									runners,
+									spares,
+									waiting,
+									made: poolMade(pool, os),
+								})),
+						},
+					};
+				})()
 				: {},
 			machines: await Promise.all(machines.map(async machine => ({
 				id: machine.id,
@@ -4795,6 +4805,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return all.filter(count =>
 			count.os !== "none" || count.runners || count.spares || count.spent || count.pairing
 		);
+	}
+	/**
+	 * The sizes an OS's connected pool VMs that aren't spent were made at, in cores, each with how
+	 * many, largest first. A size an operator sets reaches only VMs the next pool deploy makes, so
+	 * these may differ from it until then.
+	 */
+	function poolMade(machines: readonly StoredMachine[], os: "linux" | "windows" | "none") {
+		let made = new Map<number, number>();
+		for (let machine of machines) {
+			if (poolOs(machine) !== os || machine.spentAt || spentMachine(machine.id)) continue;
+			if (!connections.machine(machine.id).length) continue;
+			let size = machine.capabilities?.find(value => value.startsWith("size:"));
+			let cores = Number(size?.slice("size:".length));
+			if (Number.isInteger(cores) && cores > 0) made.set(cores, (made.get(cores) ?? 0) + 1);
+		}
+		return [...made].toSorted(([a], [b]) => b - a).map(([cores, count]) => ({
+			cores,
+			machines: count,
+		}));
 	}
 	/**
 	 * Whether a pool machine is a spare a document could lease now: connected and taking work (no

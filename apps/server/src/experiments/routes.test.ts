@@ -1033,19 +1033,34 @@ test("an operator sets each OS's runner size from its ladder; everyone reads the
 		linux: { cores: 2 },
 		windows: { cores: 16 },
 	});
-	// The Machines page: the sizes, who may change them, and what runs now per OS.
-	await context.auth.machines.pairPool("pool-linux-1");
+	// The Machines page: the sizes, who may change them, and what runs now per OS, with the sizes its
+	// connected VMs were made at.
+	let { token: machineToken } = await context.auth.machines.pairPool("pool-linux-1");
 	let listed = async (cookie: string) =>
 		(await (await send(context, "GET", "/api/connector/machines", { cookie })).json()).pool;
 	expect(await listed(context.alice.cookie)).toEqual({
 		sizes: { linux: 2, windows: 16 },
 		operator: true,
 		counts: [
-			{ os: "linux", runners: 0, spares: 0, waiting: 0 },
-			{ os: "windows", runners: 0, spares: 0, waiting: 0 },
+			{ os: "linux", runners: 0, spares: 0, waiting: 0, made: [] },
+			{ os: "windows", runners: 0, spares: 0, waiting: 0, made: [] },
 		],
 	});
 	expect((await listed(context.bob.cookie)).operator).toBeUndefined();
+	// A VM made at 8 cores before the size was set to 2 keeps its size until the next deploy.
+	expect(
+		(await context.request(
+			"/api/connector/connections",
+			{ label: "pool-linux-1", checkouts: [] },
+			undefined,
+			machineToken,
+			{ ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+		)).status,
+	).toBe(200);
+	expect((await listed(context.alice.cookie)).counts[0]).toMatchObject({
+		os: "linux",
+		made: [{ cores: 8, machines: 1 }],
+	});
 	// The scaler reads them with the demand.
 	let minted = await send(context, "POST", "/api/pool/scaler-tokens", {
 		body: { name: "scaler" },

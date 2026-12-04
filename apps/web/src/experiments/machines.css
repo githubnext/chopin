@@ -206,6 +206,13 @@
 	color: var(--color-text-primary);
 }
 
+/* Where connected VMs were made at another size than new ones get, said quietly under the figures. */
+.runner-size-note {
+	margin: 0;
+	font-size: var(--text-sm);
+	color: var(--color-text-secondary);
+}
+
 /* The slider's own track, with a stop drawn at each size and the sizes under them. */
 .runner-size-scale {
 	position: relative;
