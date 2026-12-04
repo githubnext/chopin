@@ -11,13 +11,7 @@ import { ADD_MACHINE_PATH } from "./machine-fix";
 import type { PlannerGlyph, PlannerStatus } from "./chat/planner-status";
 import type { MachineFix } from "./machine-fix";
 import { documentMenuKeyAction } from "./document-actions-menu";
-import {
-	chosenMachine,
-	machineButtonLabel,
-	machineRows,
-	machineState,
-	shownMachine,
-} from "./machine-choice";
+import { machineButtonLabel, machineState, plannerHost } from "./machine-placement";
 import { useMenuDismissal } from "./menu-dismissal";
 import { motionImmediately } from "./motion-input";
 import { useNavigationMenu } from "./navigation-shell";
@@ -26,7 +20,7 @@ import "./machine-button.css";
 import "./phone-sheets.css";
 
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
-import type { ChoosableMachine, MachineChoice, MachineRow, MachineState } from "./machine-choice";
+import type { MachinePlacement, MachineState, OwnMachine, Placement } from "./machine-placement";
 
 export { ADD_MACHINE_PATH };
 
@@ -49,7 +43,7 @@ export function openMachinePicker() {
  */
 export function MachineGlyph(
 	{ machine, planner, size = 16 }: {
-		machine?: Pick<ChoosableMachine, "service" | "connected" | "reauthorize">;
+		machine?: Pick<OwnMachine, "service" | "connected" | "reauthorize">;
 		planner?: PlannerGlyph;
 		size?: 16 | 18;
 	},
@@ -108,57 +102,54 @@ export function PlannerNote(
 	);
 }
 
-/**
- * Why choosing a machine here does not move where replies come from, for a person who is not the
- * document's creator: the creator chose one, which decides it; theirs runs their own work.
- */
-export const CREATOR_DECIDES =
-	"The document's creator chose where its replies come from, so your choice runs your builds and runs.";
-
-export function CreatorNote() {
-	return (
-		<>
-			<div aria-label="Replies" className="machine-planner" data-kind="creator" role="group">
-				<p>{CREATOR_DECIDES}</p>
-			</div>
-			<div className="app-menu-separator" role="separator" />
-		</>
-	);
-}
-
 function go(path: string) {
 	history.pushState(null, "", path);
 	window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
-function RowContent({ row }: { row: MachineRow }) {
-	return (
-		<>
-			<MachineGlyph machine={row.machine} />
-			<span className="machine-menu-title" title={row.label}>
-				{row.label}
-				{row.owner && (
-					<>
-						{" "}
-						<span className="machine-menu-owner">{row.owner}</span>
-					</>
-				)}
-			</span>
-			<span className="app-menu-item-meta">{row.detail}</span>
-		</>
-	);
+/**
+ * What a document's Planner runs on, the machine the line placed it on: the person's own, someone
+ * else's or one of the pool's. The machine of a Planner that isn't one of the person's own is
+ * drawn connected while it runs there, the pool's as a cloud.
+ */
+function hostGlyph(state: MachinePlacement | undefined) {
+	let own = plannerHost(state);
+	if (own) return own;
+	let planner = state?.planner;
+	return planner?.pool || planner?.label
+		? { service: !!planner.pool, connected: true, reauthorize: false }
+		: undefined;
+}
+
+/** Where the line placed the document's Planner, said in the menu in plain words, read-only. */
+export function placementSentence(state: MachinePlacement | undefined): string {
+	let planner = state?.planner;
+	let own = plannerHost(state);
+	if (own) return `Replies come from your ${own.label}.`;
+	if (planner?.pool) return `Replies come from the pool's ${planner.label ?? "machine"}.`;
+	if (planner?.label) {
+		return `Replies come from ${
+			planner.login ? `@${planner.login}'s` : "a teammate's"
+		} ${planner.label}.`;
+	}
+	if (planner?.state === "waiting") {
+		return planner.place && planner.place > 1
+			? `Replies wait for a machine, ${planner.place - 1} ahead.`
+			: "Replies wait for a machine.";
+	}
+	return "Chopin runs replies, builds and runs on any machine that can take them.";
 }
 
 /**
- * Which machine runs this document's Planner and builds: an icon with its state dot, the chosen
- * machine's, or the one Automatic uses now. Its menu lists the machines serving the repository,
- * the person's own and teammates' shared ones together, under Local and Cloud, offline ones
- * disabled, and Add machine. The sidebar's Machines menu sets the default. Every button for a document shares one `choice`. A phone opens
- * the same rows as a sheet from the bottom edge.
+ * Which machine runs this document's Planner: an icon with its state dot. Nobody chooses it: the
+ * line every machine takes from places the Planner, builds and investigations on any machine that
+ * may take them. Its menu says where the Planner runs, what the document needs of a machine, and
+ * offers Add machine. Every button for a document shares one `placement`. A phone opens the same
+ * as a sheet from the bottom edge.
  */
 export function MachineButton(
-	{ choice, phone = false, planner, fix }: {
-		choice: MachineChoice;
+	{ placement, phone = false, planner, fix }: {
+		placement: Placement;
 		phone?: boolean;
 		/** What is not well with the document's Planner; nothing while it is attached. */
 		planner?: PlannerStatus;
@@ -174,24 +165,16 @@ export function MachineButton(
 	let initialItem = useRef<"first" | "last">("first");
 	let presence = useTransitionPresence(open && !phone ? true : undefined, 150, motionImmediately());
 	let mounted = presence.phase !== "closed";
-	let state = choice.state;
-	let shown = shownMachine(state);
-	let rows = state ? machineRows(state) : [];
+	let state = placement.state;
+	let shown = hostGlyph(state);
 	let close = (restoreFocus: boolean) => {
 		setOpen(false);
 		if (restoreFocus) trigger.current?.focus();
 	};
 	let openAt = (item: "first" | "last") => {
 		initialItem.current = item;
-		choice.refresh();
+		placement.refresh();
 		setOpen(true);
-	};
-	let pick = (row: MachineRow) => {
-		if (row.disabled) return;
-		// A phone's sheet closes itself first, then forgets it was open.
-		if (!phone) close(true);
-		// The default's machine shows checked too; choosing it pins it to the document.
-		if (row.id !== chosenMachine(state)?.id) void choice.choose(row.id);
 	};
 	let add = () => {
 		close(false);
@@ -245,13 +228,12 @@ export function MachineButton(
 			window.removeEventListener("resize", place);
 			document.removeEventListener("scroll", place, true);
 		};
-	}, [mounted, rows.length]);
+	}, [mounted]);
 	useEffect(() => {
 		if (!open || phone) return;
 		let items = [...(menu.current?.querySelectorAll<HTMLElement>("[role^=menuitem]") ?? [])]
 			.filter(item => item.getAttribute("aria-disabled") !== "true");
-		let checked = items.find(item => item.getAttribute("aria-checked") === "true");
-		let first = initialItem.current === "last" ? items.at(-1) : checked ?? items[0];
+		let first = initialItem.current === "last" ? items.at(-1) : items[0];
 		first?.focus();
 		first?.scrollIntoView({ block: "nearest" });
 	}, [open, mounted]);
@@ -283,40 +265,18 @@ export function MachineButton(
 	};
 	let label = plannerButtonLabel(machineButtonLabel(state), planner);
 	let glyph = plannerGlyph(planner);
-	// An offline machine dims the button, as its menu row is dimmed; it stays a button, so another
-	// machine can be chosen. The menu row says why.
+	// The person's own machine that went offline dims the button. The menu says where it runs.
 	let offline = !!shown && !shown.connected;
-	let item = (row: MachineRow, sheet: boolean) => (
-		<button
-			aria-checked={row.checked}
-			aria-disabled={row.disabled || undefined}
-			className={sheet ? "machine-sheet-item" : "app-menu-item"}
-			data-disabled={row.disabled || undefined}
-			key={row.id}
-			onClick={() => pick(row)}
-			role="menuitemradio"
-			type="button"
-		>
-			<RowContent row={row} />
-		</button>
-	);
-	let group = (name: string, list: MachineRow[], sheet: boolean) =>
-		list.length > 0 && (
-			<div aria-label={name} key={name} role="group">
-				<p aria-hidden="true" className="machine-menu-label">{name}</p>
-				{list.map(row => item(row, sheet))}
-			</div>
-		);
 	let body = (sheet: boolean) => (
 		<>
 			{planner && <PlannerNote fix={fix} onNavigate={navigate} status={planner} />}
-			{state?.creatorDecides && <CreatorNote />}
+			<div aria-label="Where it runs" className="machine-planner" role="group">
+				<p>{placementSentence(state)}</p>
+			</div>
 			{!!state?.needs?.length && (
 				<p className="machine-menu-label">Needs {state.needs.join(", ")}</p>
 			)}
-			{group("Local", rows.filter(row => !row.cloud), sheet)}
-			{group("Cloud", rows.filter(row => row.cloud), sheet)}
-			{rows.length > 0 && <div className="app-menu-separator" role="separator" />}
+			<div className="app-menu-separator" role="separator" />
 			{addItem(sheet)}
 		</>
 	);
@@ -337,7 +297,6 @@ export function MachineButton(
 	return (
 		<>
 			<button
-				aria-busy={choice.saving || undefined}
 				aria-controls={open && !phone ? id : undefined}
 				aria-describedby={fix ? detailId : undefined}
 				aria-expanded={open}
@@ -360,7 +319,6 @@ export function MachineButton(
 				<MachineGlyph machine={shown} planner={glyph} />
 			</button>
 			{fix && <span className="sr-only" id={detailId}>{fix.why}</span>}
-			{choice.error && <span className="sr-only" role="alert">{choice.error}</span>}
 			{!phone && mounted && createPortal(
 				<div
 					aria-hidden={presence.phase === "closing" ? "true" : undefined}
@@ -382,7 +340,7 @@ export function MachineButton(
 	);
 }
 
-/** A phone's machine menu: the same rows on a sheet rising from the bottom edge. */
+/** A phone's machine menu: the same on a sheet rising from the bottom edge. */
 function MachineSheet({ children, onClose }: { children: ReactNode; onClose: () => void }) {
 	let [open, setOpen] = useState(false);
 	useEffect(() => {
@@ -406,10 +364,8 @@ function MachineSheet({ children, onClose }: { children: ReactNode; onClose: () 
 						<div
 							className="machine-sheet-group"
 							onClick={event => {
-								// A machine or Add machine closes the sheet; the fix-it steps' own controls do not.
-								let target = (event.target as HTMLElement).closest(
-									"button[role=menuitemradio], button[data-add]",
-								);
+								// Add machine closes the sheet; the fix-it steps' own controls do not.
+								let target = (event.target as HTMLElement).closest("button[data-add]");
 								if (target && target.getAttribute("aria-disabled") !== "true") setOpen(false);
 							}}
 							role="menu"

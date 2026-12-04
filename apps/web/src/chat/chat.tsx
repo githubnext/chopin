@@ -255,7 +255,7 @@ export type ChatProps = {
 	 * The document's machine as chopin's presence shows it, with the fix-it steps a refused message's
 	 * How to fix unfolds, and the machine button's choice to open from them.
 	 */
-	machine?: { presence?: PlannerPresence; fix?: MachineFix; choose?: () => void };
+	machine?: { presence?: PlannerPresence; fix?: MachineFix };
 	/**
 	 * Where the document's Planner is, as the room last said, whether or not the machine is named
 	 * yet: `starting` while the machine starts it (and has not said it can't), `attached` once it is
@@ -1659,7 +1659,6 @@ export function Chat(
 	// The room builds the steps anew with each of its renders; the row is kept the same element while
 	// they say the same, so the memoized transcript is not rendered again for it.
 	let noteFixWords = noteFix ? JSON.stringify(noteFix) : "";
-	let steadyChoose = useSteadyCallback(machine?.choose);
 	let noteRow = useMemo(
 		() =>
 			note && {
@@ -1669,7 +1668,6 @@ export function Chat(
 					<QuietNote
 						fix={noteFix}
 						link={noteLink}
-						onChoose={steadyChoose}
 						onNavigate={navigateTo}
 						text={noteFix ? refusedSentence(noteFix) : note.text}
 						ts={note.ts}
@@ -1677,7 +1675,7 @@ export function Chat(
 				),
 			},
 		// oxlint-disable-next-line react-hooks/exhaustive-deps -- noteFix is compared by its words
-		[note, noteFixWords, steadyChoose],
+		[note, noteFixWords],
 	);
 	let transcriptView = (
 		<Transcript

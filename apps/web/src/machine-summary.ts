@@ -31,24 +31,18 @@ export type Machine = {
 	service: boolean;
 	/** It runs Planners for documents too. */
 	planner: boolean;
-	/** The person's favorite machine, which Automatic prefers. */
-	favorite: boolean;
-	/** Teammates' documents may run their Planner here when they have no machine of their own. */
-	shared: boolean;
-	/** Teammates' documents it still runs the Planner of after sharing stopped, until their work finishes. */
-	finishing?: number;
-	/** Shared, but its chopin is too old to run teammates' work apart from its owner's. */
+	/** Its chopin is too old to run the team's work apart from its owner's, so it takes none. */
 	guestsUpdate?: boolean;
 	/** The CPUs and memory its agents may use; null until its connector says how big it is. */
 	resources?: MachineResources | null;
-	/** What runs on it now, and for whom, its teammates' work included; only its owner sees it. */
+	/** What runs on it now, and for whom, the team's work included; only its owner sees it. */
 	work?: MachineWork[];
 };
 
 /**
  * One launch on the person's machine: a build, an investigation or a Planner, and its own id, whom
- * it runs for (null when Chopin doesn't know), its document, absent for a teammate's in a repository
- * the person can no longer push to, and, while it waits, its place in line from 1.
+ * it runs for (null when Chopin doesn't know), its document, absent for someone else's in a
+ * repository the person can no longer push to, and, while it waits, its place in line from 1.
  */
 export type MachineWork = {
 	kind: "build" | "investigation" | "planner";
@@ -69,49 +63,22 @@ export type MachineResources = {
 	applied: AppliedResources | null;
 };
 
-/**
- * A teammate's machine shared with the person, as `GET /api/connector/machines` lists it: read-only,
- * so without what only its owner sees or changes.
- */
-export type TeammateMachine = {
-	id: string;
-	label: string;
-	teammate: true;
-	owner: { login: string; avatarUrl: string };
-	/** The repositories it serves the person in: ones its owner and the person can both push to. */
-	repositories: string[];
-	connected: boolean;
-	/** When it was paired, in milliseconds: the order machines are listed in, as the person's own are. */
-	createdAt: number;
-	lastSeenAt: number;
-	/** The chopin release it runs, known only while it is connected with a release build. */
-	version: string | null;
-	/** The background service runs it. */
-	service: boolean;
-	/** The person's own favorite, which Automatic prefers; no one else sees whose. */
-	favorite: boolean;
-	/** The CPUs and memory their work gets there, which only its owner changes. */
-	resources?: MachineResources | null;
-};
-
-/** How many machines the person can run work on, their own and teammates' shared ones, and how many are connected now. */
+/** How many machines the person has, and how many are connected now. */
 export type MachineSummary = { total: number; connected: number };
 
 /**
- * The server's pool, which every admitted person may use, as the Machines page lists it: how many
- * machines it has and how many are connected, whether it is the person's favorite, and what of
- * theirs runs or waits there.
+ * The server's pool, which every admitted person's work may run on, as the Machines page lists it:
+ * how many machines it has and how many are connected, and what of theirs runs or waits there.
  */
 export type PoolGroup = {
 	label: string;
 	machines: number;
 	connected: number;
-	favorite: boolean;
 	work: MachineWork[];
 };
 
-/** What the Machines page lists: the person's and teammates' machines, and the pool if there is one. */
-export type ListedMachines = { machines: Array<Machine | TeammateMachine>; pool?: PoolGroup };
+/** What the Machines page lists: the person's own machines, and the pool if there is one. */
+export type ListedMachines = { machines: Machine[]; pool?: PoolGroup };
 
 export async function listMachines(signal?: AbortSignal): Promise<ListedMachines> {
 	let response = await fetch("/api/connector/machines", { signal });
@@ -129,7 +96,7 @@ export function summarizeMachines(machines: readonly Pick<Machine, "connected">[
 
 /**
  * The order every list of machines is in: newest paired first, then by id, as the server lists
- * the person's own machines (`created_at DESC, id`). Their own and teammates' use this one.
+ * the person's own machines (`created_at DESC, id`).
  */
 export function newestFirst(
 	a: { id: string; createdAt: number },
@@ -138,34 +105,9 @@ export function newestFirst(
 	return b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-/**
- * Everything the person can run work on, as one list: their own machines and the teammates'
- * shared with them, sorted together, newest first; undefined until the first answer.
- */
-export function allMachines(
-	{ machines, teammates }: Pick<LiveMachines, "machines" | "teammates">,
-): Array<Machine | TeammateMachine> | undefined {
-	return machines && [...machines, ...teammates ?? []].sort(newestFirst);
-}
-
-/** The summary of everything in a live list: the person's own machines and the teammates' machines shared with them. */
+/** The summary of a live list: the person's own machines. */
 export function summarizeLive(live: LiveMachines): MachineSummary | undefined {
-	let all = allMachines(live);
-	return all && summarizeMachines(all);
-}
-
-/**
- * The login of a teammate's machine's owner, where another machine in the list has the same
- * name, to tell them apart; undefined for the person's own and for a name that is alone.
- */
-export function ownerHint(
-	machine: { label: string; owner?: { login: string } },
-	all: readonly { label: string }[],
-): string | undefined {
-	let name = machine.label.toLowerCase();
-	return machine.owner && all.filter(other => other.label.toLowerCase() === name).length > 1
-		? machine.owner.login
-		: undefined;
+	return live.machines && summarizeMachines(live.machines);
 }
 
 /**
@@ -199,22 +141,12 @@ export function updateAvailable(version: string | null, recommended: string | nu
 	return current.prerelease && !wanted.prerelease;
 }
 
-export function isTeammate(machine: Machine | TeammateMachine): machine is TeammateMachine {
-	return "teammate" in machine && machine.teammate === true;
-}
-
-function isOwn(machine: Machine | TeammateMachine): machine is Machine {
-	return !isTeammate(machine);
-}
-
 /** How often the list is asked again while a document or the Machines page is in view. */
 export const LIVE_MS = 3000;
 
 export type LiveMachines = {
 	/** The person's own machines; undefined until the first answer. */
 	machines?: Machine[];
-	/** Teammates' machines shared with them; undefined until the first answer. */
-	teammates?: TeammateMachine[];
 	/** The server's pool, where it has one. */
 	pool?: PoolGroup;
 	/** The server's code for the last failed answer; empty after a good one. */
@@ -222,15 +154,14 @@ export type LiveMachines = {
 };
 
 /**
- * One copy of the person's machine list, and the teammates' machines shared with them, for the
- * whole page, so the sidebar's count, a document's machine buttons and the Machines page agree.
+ * One copy of the person's machine list for the whole page, so the sidebar's count, a document's machine buttons and the Machines page agree.
  * `watch` hears each answer that says something new: one that repeats what the page holds is
  * dropped, so a poll every few seconds renders nothing until a machine changes. While anything
  * `poll`s, the list is asked again every `interval` ms the page is visible, so a machine going
  * offline or coming back shows within seconds; otherwise it is asked on `load` alone.
  */
 export function machineFeed(
-	list: (signal: AbortSignal) => Promise<Array<Machine | TeammateMachine> | ListedMachines>,
+	list: (signal: AbortSignal) => Promise<Machine[] | ListedMachines>,
 	{ interval = LIVE_MS, visible = () => true }: { interval?: number; visible?: () => boolean } = {},
 ) {
 	let current: LiveMachines = { error: "" };
@@ -258,8 +189,7 @@ export function machineFeed(
 					? { machines: answered, pool: undefined }
 					: answered;
 				let answer: LiveMachines = {
-					machines: listed.filter(isOwn),
-					teammates: listed.filter(isTeammate),
+					machines: listed,
 					...(pool ? { pool } : {}),
 					error: "",
 				};
@@ -294,21 +224,6 @@ export function machineFeed(
 		update(change: (machines: Machine[]) => Machine[]) {
 			if (current.machines) set({ ...current, machines: change(current.machines) });
 		},
-		/** Mark the person's favorite, one of the machines in either list or none, before the server says. */
-		favor(chosen: string | null) {
-			if (!current.machines) return;
-			set({
-				...current,
-				machines: current.machines.map(machine => ({
-					...machine,
-					favorite: machine.id === chosen,
-				})),
-				teammates: current.teammates?.map(machine => ({
-					...machine,
-					favorite: machine.id === chosen,
-				})),
-			});
-		},
 	};
 }
 
@@ -337,7 +252,7 @@ export function useLiveMachines(poll = false): LiveMachines {
 	return value;
 }
 
-/** How many machines the person can run work on, their own and teammates' shared ones, and how many are connected, live; undefined until loaded or after a failure. */
+/** How many machines the person has, and how many are connected, live; undefined until loaded or after a failure. */
 export function useMachineSummary(): MachineSummary | undefined {
 	let live = useLiveMachines();
 	return live.error ? undefined : summarizeLive(live);

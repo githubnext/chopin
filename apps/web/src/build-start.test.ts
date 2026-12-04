@@ -7,13 +7,12 @@ function refused(error: string, status: number, message?: string) {
 	);
 }
 
-test("a refused Build says the server's sentence about the person's machine choice", async () => {
-	await expect(refused("machine-offline", 409, "build-box is offline. Start chopin connect on it."))
-		.rejects.toThrow("build-box is offline. Start chopin connect on it.");
-	let unavailable = "build-box no longer takes this work: its owner stopped sharing it.";
-	await expect(refused("machine-unavailable", 409, unavailable)).rejects.toThrow(unavailable);
-	let unreadable = "Can't read your machine choice right now. Try again.";
-	await expect(refused("machine-choice-unavailable", 503, unreadable)).rejects.toThrow(unreadable);
+test("a refused Build says the server's sentence where it has one", async () => {
+	let needs = "No machine has tool:verus, which this document needs.";
+	await expect(refused("no-capable-machine", 409, needs)).rejects.toThrow(needs);
+	let plan =
+		"The plan's commit ddddddd on plans/x isn't in o/r on GitHub. Push it, or rebuild the plan.";
+	await expect(refused("plan-source-unavailable", 409, plan)).rejects.toThrow(plan);
 	// Other refusals keep their code, which the Build plan button turns into copy.
 	await expect(refused("no-workspace", 409)).rejects.toThrow("no-workspace");
 });

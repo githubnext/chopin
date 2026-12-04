@@ -11,7 +11,7 @@ import {
 import { AGENT_SIZES } from "@chopin/protocol/connector";
 
 import type { UncappedReason } from "@chopin/protocol/connector";
-import type { Machine, MachineResources as Resources, TeammateMachine } from "../machine-summary";
+import type { Machine, MachineResources as Resources } from "../machine-summary";
 
 let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 
@@ -31,31 +31,12 @@ function own(resources: Resources | null, platform = { os: "linux", arch: "x64" 
 		sandbox: { engine: "nvx", hypervisor: "kvm" },
 		service: true,
 		planner: false,
-		favorite: false,
-		shared: true,
-		resources,
-	};
-}
-
-function teammates(resources: Resources | null): TeammateMachine {
-	return {
-		id: "m2",
-		label: "rack",
-		teammate: true,
-		owner: { login: "rival", avatarUrl: "" },
-		repositories: ["octo-org/score"],
-		connected: true,
-		createdAt: 0,
-		lastSeenAt: 0,
-		version: "0.1.3",
-		service: true,
-		favorite: false,
 		resources,
 	};
 }
 
 /** What the section says, as a reader hears it: its text, with its markup taken out. */
-function words(machine: Machine | TeammateMachine, owner?: string) {
+function words(machine: Machine, owner?: string) {
 	return renderToStaticMarkup(<MachineSettings machine={machine} owner={owner} />)
 		.replace(/<[^>]+>/g, " ")
 		.replaceAll("&#x27;", "'")
@@ -63,7 +44,7 @@ function words(machine: Machine | TeammateMachine, owner?: string) {
 		.trim();
 }
 
-function markup(machine: Machine | TeammateMachine, owner?: string) {
+function markup(machine: Machine, owner?: string) {
 	return renderToStaticMarkup(<MachineSettings machine={machine} owner={owner} />);
 }
 
@@ -98,7 +79,7 @@ function nameField(html: string) {
 	return /<input[^>]*maxLength="64"[^>]*>/.exec(html)?.[0] ?? "";
 }
 
-test("the machine's name leads its settings: its owner changes it, a teammate reads it", () => {
+test("the machine's name leads its settings, which its owner changes", () => {
 	let mine = own({ host, saved: {}, applied: null });
 	let field = nameField(markup(mine));
 	expect(field).toContain('value="build-box"');
@@ -106,11 +87,6 @@ test("the machine's name leads its settings: its owner changes it, a teammate re
 	// Its name first, then its limits.
 	expect(words(mine)).toContain("Settings Name Shown in Chopin and in chopin status");
 	expect(words(mine)).toContain("up to 64 characters. The machine keeps its hostname. CPU limit");
-	let theirs = teammates({ host, saved: {}, applied: null });
-	expect(nameField(markup(theirs, "rival"))).toContain('value="rack"');
-	expect(nameField(markup(theirs, "rival"))).toContain("disabled");
-	expect(words(theirs, "rival")).not.toContain("64 characters");
-	expect(words(theirs, "rival")).toContain("Only rival can change these.");
 });
 
 test("an owner's machine starts at every processor and its memory less what the machine keeps, with the size each agent gets", () => {
@@ -261,40 +237,10 @@ test("a machine that can't hold its agents to the limits together says why, and 
 		expect(said).toContain(`${held} ${why}.`);
 		expect(said).not.toContain("chopin service install");
 	}
-	// A connector that doesn't say why, and a teammate, who can't run anything on it.
+	// A connector that doesn't say why.
 	let silent = words(own(uncapped()));
 	expect(silent).toContain("Each agent is sized, but agents aren't held to these limits together.");
 	expect(silent).not.toContain("chopin service install");
-	expect(words(teammates(uncapped("not-service")), "rival")).not.toContain(
-		"chopin service install",
-	);
-});
-
-test("a teammate reads a shared machine's limits but can't move them", () => {
-	let machine = teammates({
-		host,
-		saved: { cpus: 4 },
-		applied: {
-			cpus: 4,
-			memoryMib: 27_648,
-			capped: true,
-			agentProcessors: 1,
-			agentMemoryMib: 16_384,
-		},
-	});
-	let html = markup(machine, "rival");
-	expect(buttons(html)).toEqual([]);
-	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
-	expect(sliders).toHaveLength(3);
-	for (let slider of sliders) expect(slider).toContain("disabled");
-	// The sizes read as chosen, and none can be chosen.
-	for (let row of sizes(html)) {
-		expect(row.filter(([, chosen]) => chosen).map(([card]) => card)).toEqual([
-			"Auto 1 vCPU and 16 GiB",
-		]);
-		expect(row.every(([, , disabled]) => disabled)).toBe(true);
-	}
-	expect(words(machine, "rival")).toContain("Only rival can change these.");
 });
 
 test("a machine whose connector doesn't say how big it is asks for chopin to be updated", () => {
@@ -306,9 +252,6 @@ test("a machine whose connector doesn't say how big it is asks for chopin to be 
 	// Its name can still be changed: Save is the one button, and nothing has changed yet.
 	expect(nameField(markup(own(null)))).toContain('value="build-box"');
 	expect(buttons(markup(own(null)))).toEqual([["Save", true]]);
-	expect(words(teammates(null), "rival")).toContain(
-		"rival needs to update chopin on it to set its resources.",
-	);
 });
 
 test("a limit left at its default isn't saved, so it follows the host, and a size left Auto isn't either", () => {
@@ -408,9 +351,6 @@ test("sizes its connector hasn't taken up yet are told apart, and a connector fr
 	expect(words(own({ host: sizedHost, saved: {}, applied: older }))).toContain(
 		"Every agent gets the Auto size, and builds run one at a time, until chopin on this machine is updated: chopin update",
 	);
-	expect(words(teammates({ host: sizedHost, saved: {}, applied: older }), "rival")).toContain(
-		"Every agent gets the Auto size, and builds run one at a time, until rival updates chopin on it.",
-	);
 	// One that sizes them but doesn't say how many builds it runs says only that.
 	expect(words(own({ host: sizedHost, saved: {}, applied: { ...older, builds: 2 } }))).toContain(
 		"Every agent gets the Auto size until chopin on this machine is updated: chopin update",
@@ -442,7 +382,7 @@ test("memory is said in GiB, to a tenth where it isn't whole", () => {
 });
 
 /** The Builds at once block's words, as a reader hears them, up to the note that follows it. */
-function buildsBlock(machine: Machine | TeammateMachine, owner?: string) {
+function buildsBlock(machine: Machine, owner?: string) {
 	let said = markup(machine, owner)
 		.replace(/<script\b[^>]*>.*?<\/script>/gs, " ")
 		.replace(/<[^>]+>/g, " ")
@@ -488,7 +428,7 @@ test("builds at once follow the limits and each build's size on Auto, and the ow
 	expect(auto).not.toContain("disabled");
 });
 
-test("a saved number of builds is shown in place of Auto, and a teammate reads it", () => {
+test("a saved number of builds is shown in place of Auto", () => {
 	let resources = (saved: { builds?: number; cpus?: number }) => ({
 		host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
 		saved,
@@ -499,11 +439,6 @@ test("a saved number of builds is shown in place of Auto, and a teammate reads i
 	let { slider, auto } = buildsControls(markup(mine));
 	expect(slider).toContain('aria-valuetext="1 build"');
 	expect(auto).not.toContain('checked=""');
-	let theirs = teammates(resources({ builds: 6 }));
-	let html = markup(theirs, "rival");
-	expect(buildsBlock(theirs, "rival")).toContain("Builds at once 6 builds");
-	expect(buildsControls(html).slider).toContain("disabled");
-	expect(buildsControls(html).auto).toContain("disabled");
 });
 
 test("Auto runs as many builds as fit both limits side by side, at the size each build gets", () => {
@@ -547,9 +482,6 @@ test("a connector that doesn't say how many builds it runs runs one at a time un
 	let machine = own({ host: sizedHost, saved: { builds: 4 }, applied: older });
 	expect(words(machine)).toContain(
 		"Builds run one at a time until chopin on this machine is updated: chopin update",
-	);
-	expect(words(teammates({ host: sizedHost, saved: {}, applied: older }), "rival")).toContain(
-		"Builds run one at a time until rival updates chopin on it.",
 	);
 	// One from before sizes says both at once.
 	let { sizes: __, ...oldest } = older;

@@ -640,6 +640,15 @@ describe("living document sync", () => {
 		);
 	});
 
+	it("explains a first build waiting in the line for a machine with room", () => {
+		let line = { ...build("queued"), connectionId: "pool" };
+		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 0 } })))
+			.toBe("Starts when a machine has room");
+		expect(startingHint(snapshot({ build: line, waitingForDocument: { ahead: 2 } })))
+			.toBe("Starts when a machine has room (2 ahead)");
+		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine has room");
+	});
+
 	it("explains a first build queued behind a prototype", () => {
 		let queued = snapshot({ build: build("queued"), waitingForPrototype: true });
 		expect(firstBuildStep(queued, { stage: "idle" }).view).toBe("working");

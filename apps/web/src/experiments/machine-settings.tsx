@@ -15,7 +15,7 @@ import {
 	UNCAPPED_REASONS,
 } from "@chopin/protocol/connector";
 import { Slider } from "@chopin/visuals/slider";
-import { isTeammate, machines as liveMachines } from "../machine-summary";
+import { machines as liveMachines } from "../machine-summary";
 import { TerminalAlert } from "../terminal-alert";
 import { experimentRequest, ExperimentRequestError } from "./api";
 
@@ -28,7 +28,7 @@ import type {
 	ResourceLimits,
 	UncappedReason,
 } from "@chopin/protocol/connector";
-import type { Machine, MachineResources as Resources, TeammateMachine } from "../machine-summary";
+import type { Machine, MachineResources as Resources } from "../machine-summary";
 
 /** `1 CPU`, `8 CPUs`. */
 export function cpuWords(count: number) {
@@ -278,12 +278,10 @@ function savedDraft(resources: Resources): ResourcesDraft {
  * A machine's settings: its name, then a CPU limit and a memory limit its agents share, beside the
  * host's size, as Docker Desktop's Settings > Resources > Advanced sets its VM, then the size of
  * each Planner and each build, as Codespaces offers machine types. Its owner changes them and saves
- * them together; a teammate it is shared with reads them. A machine whose connector hasn't said how
- * big it is shows a note to update chopin in place of its limits.
+ * them together. A machine whose connector hasn't said how big it is shows a note to update chopin
+ * in place of its limits.
  */
-export function MachineSettings(
-	{ machine, owner }: { machine: Machine | TeammateMachine; owner?: string },
-) {
+export function MachineSettings({ machine, owner }: { machine: Machine; owner?: string }) {
 	let headingId = useId();
 	let nameId = useId();
 	let nameHelpId = useId();
@@ -291,7 +289,7 @@ export function MachineSettings(
 	let [draft, setDraft] = useState<ResourcesDraft>();
 	let [busy, setBusy] = useState(false);
 	let [failed, setFailed] = useState<string>();
-	let own = isTeammate(machine) ? undefined : machine;
+	let own: Machine | undefined = machine;
 	let resources = machine.resources;
 	// One line of at most 64 characters, as the server takes it; the field holds to the length.
 	let name = (label ?? machine.label).trim();

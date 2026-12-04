@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RestartIcon } from "@chopin/icons";
 import { InlineNotice } from "@chopin/visuals/inline-notice";
-import { setFavorite, setShared } from "../machine-choice";
-import { allMachines, machines as liveMachines, useLiveMachines } from "../machine-summary";
+import { machines as liveMachines, useLiveMachines } from "../machine-summary";
 import { NavigationDialog } from "../navigation-dialog";
 import { TerminalAlert } from "../terminal-alert";
 import { session } from "../api";
@@ -13,13 +12,12 @@ import type { Machine } from "../machine-summary";
 import type { NavigationDialogMotion } from "../navigation-dialog";
 
 /**
- * The signed-in person's machines, and the teammates' machines shared with them, asked for again
- * every few seconds while the page is in view. `machines` is undefined until the first answer;
+ * The signed-in person's machines, asked for again every few seconds while the page is in view. `machines` is undefined until the first answer;
  * `error` is the server's code for the last failed answer, which the page turns into words. The
  * sidebar's count shares the same list.
  */
 export function useMachines() {
-	let { machines, teammates, pool, error } = useLiveMachines(true);
+	let { machines, pool, error } = useLiveMachines(true);
 	let [recommended, setRecommended] = useState<string | null>(null);
 	useEffect(() => {
 		let abort = new AbortController();
@@ -30,30 +28,7 @@ export function useMachines() {
 	}, []);
 	let forget = (id: string) => liveMachines.update(list => list.filter(value => value.id !== id));
 	let retry = useCallback(() => void liveMachines.load(), []);
-	/** Set or clear the favorite: starred at once, then as the server says. */
-	let favor = async (id: string, favorite: boolean) => {
-		let before = allMachines({ machines, teammates })?.find(value => value.favorite)?.id ?? null;
-		liveMachines.favor(favorite ? id : before === id ? null : before);
-		try {
-			liveMachines.favor(await setFavorite(id, favorite));
-		} catch {
-			void liveMachines.load();
-		}
-	};
-	/** Share a machine with teammates or stop: switched at once, then as the server says. */
-	let share = async (id: string, shared: boolean) => {
-		let mark = (value: boolean) =>
-			liveMachines.update(list =>
-				list.map(item => item.id === id ? { ...item, shared: value } : item)
-			);
-		mark(shared);
-		try {
-			mark(await setShared(id, shared));
-		} catch {
-			void liveMachines.load();
-		}
-	};
-	return { machines, teammates, pool, error, recommended, forget, retry, favor, share };
+	return { machines, pool, error, recommended, forget, retry };
 }
 
 /**

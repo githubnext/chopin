@@ -22,7 +22,7 @@ import type { DocumentMetadata } from "./document-actions";
 import type { DocumentAction } from "./document-actions-menu";
 import type { PlannerStatus } from "./chat/planner-status";
 import type { MachineFix } from "./machine-fix";
-import type { MachineChoice } from "./machine-choice";
+import type { Placement } from "./machine-placement";
 import type { TitleEdit } from "./title-edit";
 import type { WorkspacePresentation } from "./workspace-model";
 
@@ -41,8 +41,8 @@ function prefetchDocumentsSheet() {
 /** The phone bar's own room: its title, subtitle and trailing controls. */
 type PhoneHeaderDocument = {
 	archivedAt?: string;
-	/** The person's machine choice for this document: its button opens a sheet from the bar. */
-	machine?: MachineChoice;
+	/** Where this document's work runs: its button opens a sheet from the bar. */
+	machine?: Placement;
 	/** What is not well with the document's Planner, and its fix-it steps. */
 	planner?: PlannerStatus;
 	fix?: MachineFix;
@@ -249,7 +249,7 @@ export function PhoneHeaderContent(
 						)}
 					</div>
 				)}
-				{machine && <MachineButton choice={machine} fix={fix} phone planner={planner} />}
+				{machine && <MachineButton fix={fix} phone placement={machine} planner={planner} />}
 				{comments > 0 && onComments && (
 					<button
 						aria-haspopup="dialog"

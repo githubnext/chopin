@@ -14,8 +14,8 @@ export function expiryLabel(expiresAt: number, now: number): string {
 	return left > 0 ? `Works once and expires in ${Math.ceil(left / 60_000)} min` : "Expired";
 }
 
-/** What the machine a key pairs may do: build on its own, and run teammates' work. */
-export type KeyChoices = { autoRun: boolean; shared: boolean };
+/** What the machine a key pairs may do: build and prototype on its own. */
+export type KeyChoices = { autoRun: boolean };
 
 export type PairingKey =
 	| { state: "idle" }
@@ -33,7 +33,7 @@ function returning(): KeyChoices | undefined {
 		safeSessionStorage.removeItem(RETURNING_KEY);
 		if (value === null) return undefined;
 		let parsed = JSON.parse(value);
-		return { autoRun: parsed?.autoRun === true, shared: parsed?.shared === true };
+		return { autoRun: parsed?.autoRun === true };
 	} catch {
 		return undefined;
 	}

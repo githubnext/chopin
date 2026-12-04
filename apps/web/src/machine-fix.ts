@@ -27,8 +27,6 @@ export type FixStep = {
 	command?: string;
 	/** A place in Chopin that does it. */
 	link?: { label: string; href: string };
-	/** The machine button's choice does it, opened from here. */
-	choose?: true;
 	/** A quiet line under the action, where it needs one. */
 	hint?: string;
 };
@@ -43,9 +41,6 @@ export type MachineFix = {
 	details?: string[];
 	learnMore: string;
 };
-
-/** Where the person is reading the steps, which decides how another machine is chosen. */
-export type FixPlace = "menu" | "note";
 
 /**
  * Why a machine's Planner keeps stopping, in a sentence, from what Chopin was told of it: the kind
@@ -71,18 +66,13 @@ export function startWhy(reason: string): string {
 /**
  * The steps for the Planner's status, or nothing where there is nothing to fix: it is attached,
  * connecting, or stepped away and coming back by itself. `mine` is the viewer's own machine, the
- * only one they can run a command on; `choose` is whether they may choose another for the document.
+ * only one they can run a command on.
  */
 export function machineFix(
 	status: PlannerStatus | undefined,
-	{ mine, choose, place }: { mine: boolean; choose: boolean; place: FixPlace },
+	{ mine }: { mine: boolean },
 ): MachineFix | undefined {
 	if (!status) return undefined;
-	let another: FixStep[] = !choose
-		? []
-		: place === "menu"
-		? [{ text: "Or choose another machine below." }]
-		: [{ text: "Or use another machine for this document.", choose: true }];
 	if (status.kind === "cant-start") {
 		let older = /chopin update/.test(status.reason);
 		let silent = status.attempts === 0;
@@ -107,7 +97,7 @@ export function machineFix(
 			kind: "cant-start",
 			title: status.title,
 			why: startWhy(status.reason),
-			steps: [...steps, ...wait, ...another],
+			steps: [...steps, ...wait],
 			details: [status.reason, status.detail],
 			learnMore: PLANNER_HOW_TO_FIX,
 		};
@@ -125,7 +115,7 @@ export function machineFix(
 			why: status.seen
 				? `It was last seen at ${status.seen}. Your work is kept.`
 				: "Your work is kept until it's back.",
-			steps: [...steps, ...another],
+			steps,
 			learnMore: KEEP_RUNNING,
 		};
 	}
@@ -139,7 +129,6 @@ export function machineFix(
 					text: "Add your computer or a cloud machine.",
 					link: { label: "Add machine", href: ADD_MACHINE_PATH },
 				},
-				...another,
 			],
 			learnMore: ADD_A_MACHINE,
 		};

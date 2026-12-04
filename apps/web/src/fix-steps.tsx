@@ -18,15 +18,13 @@ import "./fix-steps.css";
  * trying. Inside a menu (`menu`) each control is one of its items, so the arrow keys reach them.
  */
 export default function FixSteps(
-	{ fix, menu = false, titled = true, onNavigate, onChoose }: {
+	{ fix, menu = false, titled = true, onNavigate }: {
 		fix: MachineFix;
 		menu?: boolean;
 		/** Without its title where the sentence above it already says it, as chopin's row does. */
 		titled?: boolean;
 		/** Follows a link to a page of Chopin's own, where the host has to close first. */
 		onNavigate?: (href: string) => void;
-		/** Opens the machine button's choice. */
-		onChoose?: () => void;
 	},
 ) {
 	let details = useUnfold();
@@ -46,7 +44,6 @@ export default function FixSteps(
 					<Step
 						key={index}
 						menu={menu}
-						onChoose={onChoose}
 						onNavigate={onNavigate}
 						step={step}
 					/>
@@ -82,11 +79,10 @@ export default function FixSteps(
 }
 
 function Step(
-	{ step, menu, onNavigate, onChoose }: {
+	{ step, menu, onNavigate }: {
 		step: FixStep;
 		menu: boolean;
 		onNavigate?: (href: string) => void;
-		onChoose?: () => void;
 	},
 ) {
 	let item = menu ? "menuitem" : undefined;
@@ -110,14 +106,6 @@ function Step(
 						>
 							{step.link.label}
 						</a>
-					</>
-				)}
-				{step.choose && onChoose && (
-					<>
-						{" "}
-						<button className="fix-steps-link" onClick={onChoose} role={item} type="button">
-							Choose machine
-						</button>
 					</>
 				)}
 			</span>

@@ -1,4 +1,5 @@
 import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { clockTime } from "@chopin/protocol/provider-wait";
 import { PLANNER_NAME } from "@chopin/editor/people";
 import type {
@@ -336,12 +337,19 @@ export function liveTaskGroups<T extends { id: string }>(tasks: T[]): { first: T
 }
 
 /**
- * Why a first build has not started yet: the viewer's agent is finishing a prototype, or other
- * documents' builds hold it, the builds queued before this one included.
+ * Why a first build has not started yet: it waits in the line every machine takes from for one
+ * with room, the work the line serves first included; or, on a machine already, that machine is
+ * finishing a prototype, or other documents' builds hold it, the builds queued before this one
+ * included.
  */
 export function startingHint(snapshot: Snapshot | undefined): string | undefined {
 	if (snapshot?.build?.state !== "queued") return;
 	let other = snapshot.waitingForDocument;
+	if (snapshot.build.connectionId === POOL_CHOICE) {
+		return other?.ahead
+			? `Starts when a machine has room (${other.ahead} ahead)`
+			: "Starts when a machine has room";
+	}
 	if (other) {
 		let running = other.running ?? 1;
 		if (other.ahead) return `Starts when a build on your agent finishes (${other.ahead} ahead)`;

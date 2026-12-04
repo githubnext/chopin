@@ -12,7 +12,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { buildLook, CONNECT_MACHINE_TO_BUILD, draftRefusalCopy } from "./build-model";
 import { BuildPlanButton } from "./build-plan-button";
 import { SETUP } from "./build-connection-popover";
-import { SHARE_DETAIL, YourMachines } from "./experiments/machine-list";
+import { GUESTS_UPDATE, YourMachines } from "./experiments/machine-list";
 import { ChatComposer } from "./chat/composer";
 import {
 	ACCOUNTS_OUTDATED,
@@ -64,7 +64,7 @@ import { INTERNAL, INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 import type { ConversationPlan, Session } from "@chopin/protocol";
 import type { ImplementationSnapshot } from "@chopin/protocol/implementation";
 import type { PlannerGlyph, PlannerStatus } from "./chat/planner-status";
-import type { MachineChoice } from "./machine-choice";
+import type { Placement } from "./machine-placement";
 
 const AT = "2026-11-04T18:29:00.000Z";
 
@@ -141,12 +141,10 @@ function statuses(): PlannerStatus[] {
 	);
 }
 
-function choice(): MachineChoice {
+function placement(): Placement {
 	return {
 		state: {
-			choice: "M_box",
-			favorite: null,
-			automatic: null,
+			planner: { state: "starting", login: null, machine: "M_box" },
 			machines: [{
 				id: "M_box",
 				label: "Build box",
@@ -159,16 +157,10 @@ function choice(): MachineChoice {
 				platform: null,
 				agent: null,
 				service: false,
-				planner: false,
 			}],
 		},
 		read: 1,
-		saving: false,
-		chosen: 0,
-		choose: async () => {},
 		refresh: () => {},
-		moves: 0,
-		endSwitch: () => {},
 	};
 }
 
@@ -226,9 +218,11 @@ test("every state's sentence, button name, menu note and live-region word is pla
 			told(status),
 			...(status.kind === "cant-start" ? [status.title, status.detail] : [status.text]),
 			...words(render(createElement(PlannerNote, { status }))),
-			...words(render(createElement(MachineButton, { choice: choice(), planner: status }))),
+			...words(render(createElement(MachineButton, { placement: placement(), planner: status }))),
 			...words(
-				render(createElement(MachineButton, { choice: choice(), phone: true, planner: status })),
+				render(
+					createElement(MachineButton, { placement: placement(), phone: true, planner: status }),
+				),
 			),
 		];
 		expectPlain(`${status.kind} ${sentence}`, texts);
@@ -256,7 +250,7 @@ test("the machine's state is never drawn in Chat; its fix-it steps and quiet not
 			expect(render(createElement(ConnectionBannerView, { onRetry: () => {}, view }))).toBe("");
 			for (let place of ["menu", "note"] as const) {
 				for (let mine of [true, false]) {
-					let fix = machineFix(status, { mine, choose: hasButton, place });
+					let fix = machineFix(status, { mine });
 					if (!fix) continue;
 					expectPlain(
 						`steps ${status.kind} ${place} ${mine}`,
@@ -436,8 +430,8 @@ test("what a message's analysis, its evidence and a failed background job say is
 	expectPlainWords("the background jobs", [...words(jobs), JOB_RETRY_FAILED]);
 });
 
-test("the setup Build plan offers and the Machines page speak of machines, replies and teammates' work, not of Planners", () => {
-	expectPlain("the setup", [...Object.values(SETUP), SHARE_DETAIL]);
+test("the setup Build plan offers and the Machines page speak of machines and replies, not of Planners", () => {
+	expectPlain("the setup", [...Object.values(SETUP), GUESTS_UPDATE]);
 	expect(SETUP.label).toBe("Connect a machine");
 	let machine = {
 		id: "m1",
@@ -453,12 +447,10 @@ test("the setup Build plan offers and the Machines page speak of machines, repli
 		agent: { name: "GitHub Copilot CLI", version: "1.0.97" },
 		service: true,
 		planner: true,
-		favorite: false,
-		shared: true,
 	};
 	let table = render(createElement(YourMachines, {
 		owner: { login: "ada" },
-		machines: { machines: [machine], teammates: [], error: "", recommended: null } as never,
+		machines: { machines: [machine], error: "", recommended: null } as never,
 	}));
 	expect(table).toContain("Can reply");
 	expectPlain("the Machines table", words(table));

@@ -23,14 +23,13 @@ import "./quiet-note.css";
  * takes its place.
  */
 export function QuietNote(
-	{ text, ts, fix, link, onChoose, onNavigate }: {
+	{ text, ts, fix, link, onNavigate }: {
 		text: string;
 		/** When it was said, in seconds, as a message's time is. */
 		ts?: number;
 		fix?: MachineFix;
 		/** A page of Chopin's own where the person can fix it, followed in place. */
 		link?: { label: string; href: string };
-		onChoose?: () => void;
 		onNavigate?: (href: string) => void;
 	},
 ) {
@@ -79,7 +78,6 @@ export function QuietNote(
 							<Suspense fallback={null}>
 								<LazyFixSteps
 									fix={fix}
-									onChoose={onChoose}
 									onNavigate={onNavigate}
 									titled={false}
 								/>
