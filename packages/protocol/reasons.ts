@@ -309,7 +309,7 @@ export const LEGACY: ReadonlyArray<readonly [RegExp, RunCode]> = [
 		"machine-lost-investigation",
 	],
 	[
-		/^No machine has what this document needs now\. Change what it needs, or connect a machine that has it\.$/,
+		/^No machine has what this document needs now\. Change what it needs, or connect a machine that has it\.$/, // not copy: a past release's stored words, read back
 		"no-capable",
 	],
 	[
