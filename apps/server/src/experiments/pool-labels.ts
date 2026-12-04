@@ -1,5 +1,7 @@
-import { isRunnerCores, RUNNER_CORES } from "@chopin/protocol/pool-size";
+import { defaultLimits, MIB_PER_GIB } from "@chopin/protocol/connector";
+import { GB_PER_CORE, isRunnerCores, RUNNER_CORES } from "@chopin/protocol/pool-size";
 
+import type { Limits } from "@chopin/protocol/connector";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 
 /**
@@ -64,4 +66,19 @@ export function poolLabels(
 export function madeAt(capabilities: readonly string[] | undefined, os: RunnerOs, cores: number) {
 	let found = poolLabels(capabilities);
 	return found.ok && found.labels.os === os && found.labels.cores === cores;
+}
+
+/**
+ * The limits a pool machine's agents run under: those of the size it was made at, as its own host's
+ * defaults would be on a host of exactly that size (`cores` CPUs and `GB_PER_CORE` GiB of memory
+ * each), whatever host it landed on. A VM of more memory than its size, as one the instance mix
+ * makes when the size's own is out of capacity, gets no more, so every runner of a size gets the
+ * same. Its connector holds them to its host's range, as any limits it is told. None where its
+ * labels don't say its size.
+ */
+export function poolLimits(capabilities: readonly string[] | undefined): Limits | undefined {
+	let found = poolLabels(capabilities);
+	if (!found.ok) return undefined;
+	let { cores } = found.labels;
+	return defaultLimits({ processors: cores, memoryMib: cores * GB_PER_CORE * MIB_PER_GIB });
 }

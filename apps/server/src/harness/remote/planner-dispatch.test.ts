@@ -326,10 +326,13 @@ async function dispatchServer(
 			return (await opened.json()).token as string;
 		}
 		let connection = await connect();
+		/** The limits the connection was last told its machine's agents run under, as `poll` hears them. */
+		let told: unknown;
 		/**
 		 * One `wait_for_work` long poll on the connection: with `planners`, the Planner poll a
 		 * protocol 4 connector makes naming the documents whose Planners it runs. A poll with no
-		 * change gives up after `waitMs`.
+		 * change gives up after `waitMs`. The limits every answer to a pool machine carries are kept
+		 * apart, in `told`, from what it answers.
 		 */
 		async function poll(planners?: string[], waitMs = 300, leaving?: string[]) {
 			let response = await send("/connector/mcp", {
@@ -350,7 +353,10 @@ async function dispatchServer(
 			if (answer.error) return { error: answer.error as string };
 			let result = answer.result;
 			let text = result.content[0].text as string;
-			return result.isError ? { error: text } : JSON.parse(text);
+			if (result.isError) return { error: text };
+			let { resources, ...answered } = JSON.parse(text);
+			told = resources;
+			return answered;
 		}
 		/** One tool call on the connection, as its connector makes, with what it answered. */
 		async function call(name: string, args: Record<string, unknown> = {}) {
@@ -407,6 +413,7 @@ async function dispatchServer(
 			token,
 			connectionId,
 			poll,
+			told: () => told,
 			call,
 			credential,
 			backend,
@@ -2289,6 +2296,11 @@ describe("the pool", () => {
 		expect((await runtime.plannerStarting(channel.id))?.machineId).toBe(first.id);
 		// The other is never told to run it while the first can.
 		expect(await second.poll([])).toEqual({ waiting: true });
+		// Every answer tells each the limits of the size it was made at, whatever its host.
+		expect([first.told(), second.told()]).toEqual([
+			{ cpus: 8, memoryMib: 28_672 },
+			{ cpus: 8, memoryMib: 28_672 },
+		]);
 	});
 
 	/** What a pool machine's connector asks for its document's Planner, as `machine`. */

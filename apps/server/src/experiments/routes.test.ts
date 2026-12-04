@@ -866,6 +866,29 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	expect(await disabled.json()).toEqual({ error: "attestation-disabled" });
 });
 
+test("a pool machine is told its size's limits as it connects, the same whatever host it landed on", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let connect = async (label: string, memoryMib: number) => {
+		let { token } = await context.auth.machines.pairPool(label);
+		let host = { processors: 8, memoryMib, multiVcpu: true };
+		return (await context.request(
+			"/api/connector/connections",
+			{ label, checkouts: [] },
+			undefined,
+			token,
+			{
+				...POOL_LINUX,
+				...resourcesHeaders({ host }),
+			},
+		)).json();
+	};
+	// size:8 on a D8 VM of 32 GB, and on an E8 of 64 GB the instance mix made instead.
+	let d8 = await connect("pool-linux-1", 32_093);
+	let e8 = await connect("pool-linux-2", 64_301);
+	expect(d8.resources).toEqual({ cpus: 8, memoryMib: 28_672 });
+	expect(e8.resources).toEqual(d8.resources);
+});
+
 test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine } = await context.auth.machines.pairPool("pool-linux-1");

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
-import { madeAt, poolLabels } from "./pool-labels";
+import { limitsInForce } from "@chopin/protocol/connector";
+
+import { madeAt, poolLabels, poolLimits } from "./pool-labels";
 
 describe("what a pool machine is, by its labels", () => {
 	it("is its one OS and its one size on that OS's ladder", () => {
@@ -54,5 +56,24 @@ describe("what a pool machine is, by its labels", () => {
 		expect(madeAt(["os:linux", "size:8"], "windows", 8)).toBe(false);
 		expect(madeAt(["os:linux"], "linux", 8)).toBe(false);
 		expect(madeAt(["os:linux", "os:windows", "size:8"], "linux", 8)).toBe(false);
+	});
+
+	it("runs a pool machine's agents under its size's limits, the same whatever host it landed on", () => {
+		// 8 cores at 4 GB each, less what the machine keeps for itself.
+		expect(poolLimits(["os:linux", "arch:x64", "size:8"])).toEqual({ cpus: 8, memoryMib: 28_672 });
+		expect(poolLimits(["os:windows", "size:4"])).toEqual({ cpus: 4, memoryMib: 13_312 });
+		// A D8 VM of 32 GB and an E8 of 64 GB, as the instance mix lands one: the same limits.
+		let limits = poolLimits(["os:linux", "size:8"])!;
+		let d8 = limitsInForce(limits, { processors: 8, memoryMib: 32_093 });
+		let e8 = limitsInForce(limits, { processors: 8, memoryMib: 64_301 });
+		expect(d8).toEqual({ cpus: 8, memoryMib: 28_672 });
+		expect(e8).toEqual(d8);
+		// Held to a host smaller than its size, as any saved limits are.
+		expect(limitsInForce(limits, { processors: 4, memoryMib: 16_000 })).toEqual({
+			cpus: 4,
+			memoryMib: 15_360,
+		});
+		// None where its labels don't say its size.
+		expect(poolLimits(["os:linux"])).toBeUndefined();
 	});
 });
