@@ -1762,14 +1762,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether a document's Planner may wait in the pool's line for a machine: its document still
-	 * wants one (`wantsPoolPlanner`), and it hasn't stalled for missing its start too often
-	 * (`startStalledAt`), which only someone asking for it again lifts (`plannerUsed`). Every path
-	 * that puts a Planner in the line asks this: placing it (`poolPlannerMachine`), and putting it
-	 * back when its machine was lost (`poolItemLost`). Adopting one a machine already runs, after a
+	 * wants one (`wantsPoolPlanner`); it hasn't stalled for missing its start too often
+	 * (`startStalledAt`); and its runner wasn't released idle (`runnerReleased`), as open it would
+	 * take a fresh runner at once and release it again. Only someone asking for it lifts either
+	 * (`plannerUsed`). Every path that puts a Planner in the line or binds it to a machine asks
+	 * this: placing it (`poolPlannerMachine`), putting it back when its machine was lost
+	 * (`poolItemLost`), and binding it (`bindPool`). Adopting one a machine already runs, after a
 	 * restart, puts nothing new in the line, and needn't.
 	 */
 	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
-		return !!channel && wantsPoolPlanner(channel) && !startStalledAt.has(channel.id);
+		return !!channel && wantsPoolPlanner(channel) && !startStalledAt.has(channel.id)
+			&& !runnerReleased.has(channel.id);
 	}
 	/** What a document's people are told when its Planner gave its machine up after hours idle. */
 	const PLANNER_DROPPED =
@@ -1845,10 +1848,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Nor while the copy a machine it left holds isn't ended, or while a machine that held it
 		// before a start may still come back (`recoverPool`, which nothing is admitted before).
 		if (poolCopies.has(id) || poolUnclaimed.has(id)) return undefined;
-		// Nor once its runner was released, until its next turn asks for it: open, it would take a
-		// fresh runner at once, and release it again.
-		if (runnerReleased.has(channel.id)) return undefined;
-		// Nor once it missed its start too often, until someone asks for it again.
+		// Nor once its runner was released idle, or it missed its start too often, until someone asks
+		// for it again.
 		if (!mayQueuePlanner(channel)) return undefined;
 		if (!poolRecovery) void recoverPool().catch(() => {});
 		// It waits while some machine could take it, even while none is connected, so the pool's
@@ -2558,7 +2559,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let lease = () => !isPool(connection) || leaseRunner(connection.machineId, item);
 		if (item.kind === "planner") {
 			let channel = await auth.storage.channels.get(item.documentId);
-			if (!channel || !wantsPoolPlanner(channel) || !await lease()) return false;
+			if (!mayQueuePlanner(channel) || !await lease()) return false;
 			// Placed here, before the machine's next Planner poll asks for it.
 			defaults.set(channel.id, connection.machineId);
 			poolIdle.delete(item.id);
@@ -2886,8 +2887,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolIdle.delete(item.id);
 			let channel = await auth.storage.channels.get(item.documentId);
 			// It needs what its document needs now, which may have changed since it was asked for. One
-			// that stalled waits for someone to ask, as any stalled Planner does: never a runner nobody
-			// asked for.
+			// that stalled, or whose runner was released idle, waits for someone to ask: never a runner
+			// nobody asked for.
 			if (mayQueuePlanner(channel)) poolQueue.enqueue({ ...item, needs: channel.needs ?? [] });
 			return;
 		}
