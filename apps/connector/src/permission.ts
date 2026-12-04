@@ -32,29 +32,32 @@ export const PROMPT_CHARS = 10_000;
 
 /**
  * A permission question's `lines` as the terminal shows them: all of them, the same array, when they
- * fit in PROMPT_LINES lines and PROMPT_CHARS characters; else the first that fit, the last of them
- * perhaps cut short, and a line that says how many more aren't shown and that `whole`, a file, holds
- * every one, so the person can read all the agent asks before answering, and the question stays on
- * the screen.
+ * fit in PROMPT_LINES lines and PROMPT_CHARS characters (as code points, so no character is split);
+ * else the first whole lines that fit, or, when even the first doesn't, its head ending in "…", and a
+ * line that says what isn't shown and that `whole`, a file, holds every line, so the person can read
+ * all the agent asks before answering, and the question stays on the screen.
  */
 export function promptLines(lines: string[], whole: string): string[] {
-	if (lines.length <= PROMPT_LINES && lines.join("").length <= PROMPT_CHARS) return lines;
+	let sizes = lines.map(line => [...line].length);
+	if (lines.length <= PROMPT_LINES && sizes.reduce((sum, size) => sum + size, 0) <= PROMPT_CHARS) {
+		return lines;
+	}
 	let shown: string[] = [];
 	let chars = 0;
-	for (let line of lines) {
-		let room = PROMPT_CHARS - chars;
-		if (shown.length === PROMPT_LINES - 1 || room <= 0) break;
-		let part = [...line].slice(0, room).join("");
-		shown.push(part);
-		chars += part.length;
-		if (part.length < line.length) break;
+	for (let [at, line] of lines.entries()) {
+		if (shown.length === PROMPT_LINES - 1 || chars + sizes[at]! > PROMPT_CHARS) break;
+		shown.push(line);
+		chars += sizes[at]!;
 	}
+	let cut = !shown.length;
+	if (cut) shown.push(`${[...lines[0]!].slice(0, PROMPT_CHARS - 1).join("")}…`);
 	let more = lines.length - shown.length;
+	let unshown = more ? `${more} more ${more === 1 ? "line" : "lines"} not shown` : "";
 	return [
 		...shown,
-		`… ${more} more ${
-			more === 1 ? "line" : "lines"
-		} not shown. All of what the agent asks is in ${whole}: read it before you answer.`,
+		`… ${
+			cut ? `line 1 cut short${more ? ` and ${unshown}` : ""}` : unshown
+		}. All of what the agent asks is in ${whole}: read it before you answer.`,
 	];
 }
 

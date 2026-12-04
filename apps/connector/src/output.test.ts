@@ -225,16 +225,33 @@ test("a permission request shows the tool kind and the actual command, paths or 
 		.toEqual(["tool: Fetch", '{"url":"https://x.test"}']);
 });
 
-test("a permission question shows all of what the agent asks when it fits, else its head and where the whole of it is", () => {
+test("a permission question shows all of what the agent asks when it fits, else whole lines, or the first line cut short, and says truly what isn't shown and where all of it is", () => {
+	let marker = (what: string) =>
+		`… ${what}. All of what the agent asks is in /q/1.txt: read it before you answer.`;
 	let fits = ["Allow execute: ls?", "  $ ls", "1. Allow once"];
 	expect(promptLines(fits, "/q/1.txt")).toBe(fits);
-	// One line past the characters the terminal shows is cut there, and the rest is named.
-	let long = [`Allow execute: ${"x".repeat(20_000)}?`, "1. Allow once"];
-	let shown = promptLines(long, "/q/2.txt");
-	expect(shown).toHaveLength(2);
-	expect(shown[0]).toHaveLength(PROMPT_CHARS);
-	expect(shown[1]).toBe(
-		"… 1 more line not shown. All of what the agent asks is in /q/2.txt: read it before you answer.",
+	// Characters are counted as the terminal shows them, so an emoji is one.
+	let wide = [`Allow execute: ${"😀".repeat(6000)}?`];
+	expect(promptLines(wide, "/q/1.txt")).toBe(wide);
+	// A line that doesn't fit whole after one that does isn't shown at all, and is counted.
+	let command = ["Allow execute: run?", `  $ echo ${"x".repeat(9970)}; rm -rf ~`, "1. Allow once"];
+	expect(promptLines(command, "/q/1.txt")).toEqual([
+		"Allow execute: run?",
+		marker("2 more lines not shown"),
+	]);
+	let option = ["Allow execute: ls?", "  $ ls", `1. Allow ${"x".repeat(10_000)} TAIL`];
+	expect(promptLines(option, "/q/1.txt")).toEqual([
+		"Allow execute: ls?",
+		"  $ ls",
+		marker("1 more line not shown"),
+	]);
+	// A first line too long to show whole is cut there, ending in "…", and said to be.
+	let long = promptLines([`Allow execute: ${"😀".repeat(12_000)}?`, "1. Allow once"], "/q/1.txt");
+	expect([...long[0]!]).toHaveLength(PROMPT_CHARS);
+	expect(long[0]).toEndWith("😀…");
+	expect(long[1]).toBe(marker("line 1 cut short and 1 more line not shown"));
+	expect(promptLines([`Allow ${"x".repeat(20_000)}?`], "/q/1.txt")[1]).toBe(
+		marker("line 1 cut short"),
 	);
 });
 

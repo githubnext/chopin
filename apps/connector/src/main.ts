@@ -1870,13 +1870,33 @@ const ALIASES: Record<string, string> = {
 	"-h": "help",
 };
 
+/** The most lines of the error a command ends with that the terminal shows. */
+const ENDED_LINES = 40;
+
+/**
+ * The error a command ends with, as the terminal shows it: its words can quote Chopin's or an agent's,
+ * so each line as shownText shows it, and its lines are its own, as a usage's are, up to ENDED_LINES
+ * of them, saying how many more there are.
+ */
+function endedWith(message: string) {
+	let lines = message.split("\n");
+	let more = lines.length - ENDED_LINES;
+	return [
+		...lines.slice(0, ENDED_LINES).map(line => shownText(line)),
+		...more > 0 ? [`… ${more} more ${more === 1 ? "line" : "lines"}`] : [],
+	].join("\n");
+}
+
 export async function runCli(argv: string[], injected: Injected = {}) {
 	let [mode, ...args] = argv;
 	await removeReplaced();
 	try {
 		let command = mode === undefined ? undefined : COMMANDS[ALIASES[mode] ?? mode];
 		if (!command || !Object.hasOwn(COMMANDS, ALIASES[mode!] ?? mode!)) {
-			throw new Error(mode ? `Unknown command: ${mode}\n\n${HELP}` : HELP);
+			// The help as it is laid out, after the command given as the terminal shows it.
+			createOutput().error(mode ? `Unknown command: ${shownText(mode)}\n\n${HELP}` : HELP);
+			process.exitCode = 1;
+			return;
 		}
 		// The state folder it names is made private, and what it keeps checked, before the command
 		// reads or writes anything there, whichever command and subcommand it is.
@@ -1887,12 +1907,9 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		await command.run(args, injected);
 	} catch (error) {
 		if (!(error instanceof Error && error.name === "AbortError")) {
-			// Its words can quote Chopin's or an agent's, and a command's usage is lines of its own.
 			createOutput().error(
 				connectorMessage(error)
-					?? (error instanceof Error
-						? error.message.split("\n").map(line => shownText(line, { limit: Infinity })).join("\n")
-						: "Connector failed"),
+					?? (error instanceof Error ? endedWith(error.message) : "Connector failed"),
 			);
 			process.exitCode = error instanceof UsageError ? 2 : 1;
 		}

@@ -1059,7 +1059,7 @@ export async function runs(directory: string, probe: StartProbe = processStart()
 			?? (await stat(file).catch(() => undefined))?.mtimeMs ?? 0;
 		let attempt = name.slice(0, -".json".length);
 		let path = join(folder, attempt);
-		let stored = [path, agentFolder(path)].filter(item => existsSync(item));
+		let stored = [path, agentFolder(path), permissionFolder(path)].filter(item => existsSync(item));
 		found.push({ attempt, active, at: at as number, stored });
 	}
 	return found;
