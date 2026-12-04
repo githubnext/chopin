@@ -1,6 +1,6 @@
 # Authentication and authorization
 
-Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot access. Every request must first pass the server's optional user and organization allowlist. After that, repository access depends on how you connect:
+Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot access. Every request must first pass the server's optional user, organization and team allowlist. After that, repository access depends on how you connect:
 
 - **Browser and hosted Planner:** Check both your GitHub repository role and whether the repository is in a GitHub App installation you can reach.
 - **External MCP clients (`/mcp`):** Send a GitHub bearer token directly. Chopin checks that token's repository role on GitHub without requiring a GitHub App installation.
@@ -50,11 +50,15 @@ Metadata:        Read-only (automatic)
 
 ### Organization permissions
 
-Required only when `GITHUB_ALLOWED_ORGANIZATIONS` is set:
+Required only when `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS` is set:
 
 ```text
 Members:         Read-only
 ```
+
+| Permission | What Chopin uses it for                                                                                                                                                                                            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Members    | Checking that a person is an active member of an allowed organization or team when they sign in, and again before a teammate's launch runs on a shared machine; reading which team each allowed team's slug names. |
 
 See [Organization admission](#organization-admission) to add this permission, accept it on each organization, and pick repositories.
 
@@ -79,6 +83,7 @@ GITHUB_APP_CLIENT_ID=...
 GITHUB_APP_CLIENT_SECRET=...
 GITHUB_ALLOWED_USERS=octocat,hubot
 GITHUB_ALLOWED_ORGANIZATIONS=githubnext
+GITHUB_ALLOWED_TEAMS=octo-org/octo-team
 SESSION_ENCRYPTION_KEY=<64 hex characters>
 ```
 
@@ -162,24 +167,37 @@ Run the automated rehearsal test with `bun run e2e --project auth`.
 
 ## Instance admission
 
-Two optional environment variables (comma-separated, case-insensitive) restrict who can sign in to your Chopin server:
+Three optional environment variables (comma-separated, case-insensitive) restrict who can sign in to your Chopin server:
 
-- **`GITHUB_ALLOWED_USERS`:** GitHub usernames admitted by name. Chopin checks this list first and admits matches immediately without calling GitHub for organization membership, so listed users stay unaffected if organization checks fail.
+- **`GITHUB_ALLOWED_USERS`:** GitHub usernames admitted by name. Chopin checks this list first and admits matches immediately without calling GitHub for organization or team membership, so listed users stay unaffected if those checks fail.
 - **`GITHUB_ALLOWED_ORGANIZATIONS`:** GitHub organizations whose active members and admins are admitted. Pending invites, outside collaborators, and billing managers are not admitted.
+- **`GITHUB_ALLOWED_TEAMS`:** GitHub teams as `org/team-slug` (the slug from the team's URL, `https://github.com/orgs/<org>/teams/<team-slug>`), whose active members and maintainers are admitted without admitting the rest of their organization. Members of a listed team's child teams count, as GitHub counts them. Pending invites are not admitted. Teams need `GITHUB_APP_ID` and the App's private key (see [GitHub App identity](github-app-identity.md)): the App reads which team each entry names. An entry that isn't `org/team-slug` stops Chopin at startup.
 
-Leaving both variables empty lets any authenticated GitHub user sign in. When either is set, matching `GITHUB_ALLOWED_USERS` or any listed organization admits the user.
+Leaving all three variables empty lets any authenticated GitHub user sign in. When any is set, a user is admitted exactly when they match `GITHUB_ALLOWED_USERS`, are an active member of a listed organization, or are an active member of a listed team. A membership check that fails never admits anyone, and never refuses someone another entry admits.
 
-- Admission results cache for 30 seconds and recheck across browser requests, open WebSockets, MCP calls, and Planner tool calls.
-- Removing someone from the allowlist ends their active session, deletes stored credentials, and releases Planner ownership on the next check.
-- Allowlist edits take effect after restarting Chopin. Update the lists if a GitHub username or organization is renamed.
+- Admission results cache for 30 seconds per sign-in. They recheck on every browser request, each document action sent over an open WebSocket, MCP calls, and Planner tool calls. An open document or sidebar WebSocket also rechecks every minute while nothing is sent, and a Planner client attached over `/api/v1/agent` with a person's own GitHub token every 5 minutes.
+- Removing someone from a list, an organization or a team therefore refuses their next request within 30 seconds, closes a browser tab they left open within about 90 seconds (a minute's recheck plus the 30-second cache, plus however long a slow GitHub check takes), and detaches a Planner client they attached with their own token within 5½ minutes. The check that refuses them also ends their active session, deletes stored credentials, and releases Planner ownership.
+- Allowlist edits take effect after restarting Chopin. Update the lists if a GitHub username, organization or team is renamed.
+
+### Team admission
+
+**Each team entry is bound to its team.** A team's slug is free for anyone in its organization once the team is renamed or deleted. So when Chopin starts, the App's installation on each listed team's organization reads which team its slug names (`GET /orgs/<org>/teams/<team-slug>`), and Chopin keeps GitHub's ids for that team in its database. An entry it couldn't read then is bound at its first use. From then on Chopin asks about membership of that team by id, so a team made later with the same slug never admits anyone, even after a restart. Chopin reads the slug again at most every 10 minutes:
+
+- While the slug names another team, the entry admits nobody, not even the bound team's members, and the server logs an error naming both teams.
+- While the slug names no team, the bound team keeps admitting its members: it was renamed, so list its new slug. A deleted team admits nobody.
+- A slug that names no team when Chopin first reads it stays unbound and admits nobody, and the server logs an error at each check saying so. The first team made with that slug is the one it binds, so fix a misspelled slug at once.
+
+To admit a team that deliberately replaced a listed one with the same slug, take its entry out of `GITHUB_ALLOWED_TEAMS`, restart Chopin (which forgets the old binding as it starts, even when no entry is left), then put the entry back and restart again.
+
+**Who can change what a team admits.** Unless an owner restricts it, any organization member can create a team, and a team's maintainers can add child teams, whose members the listed team admits. In each organization whose teams you list, set **Settings > Member privileges > Team creation rules** so only owners create teams, and list teams whose maintainers you trust with admission.
 
 ### Organization admission
 
-Chopin checks organization membership by calling `GET /user/memberships/orgs/<org>` with the user's GitHub App user token. Browser sign-in with `GITHUB_ALLOWED_ORGANIZATIONS` requires three things:
+Chopin checks organization membership by calling `GET /user/memberships/orgs/<org>`, and team membership by calling `GET /organizations/<org_id>/team/<team_id>/memberships/<login>` for the team the entry is bound to (see [Team admission](#team-admission)), both with the user's GitHub App user token. Browser sign-in with `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS` requires three things:
 
 1. The GitHub App declares **Organization permissions > Members: Read-only**.
-2. The App is installed on every organization listed in `GITHUB_ALLOWED_ORGANIZATIONS`.
-3. An owner of each organization has accepted the **Members: Read-only** permission on that installation.
+2. The App is installed on every organization listed in `GITHUB_ALLOWED_ORGANIZATIONS`, and on every organization that owns a team listed in `GITHUB_ALLOWED_TEAMS`.
+3. An owner of each of those organizations has accepted the **Members: Read-only** permission on that installation.
 
 #### Add and accept the permission
 
@@ -187,7 +205,7 @@ GitHub does not allow changing App permissions through its API, so edit them in 
 
 1. As an App owner or manager, open the App settings (`https://github.com/settings/apps/<slug>` for a personal App, or `https://github.com/organizations/<org>/settings/apps/<slug>` for an organization App).
 2. Open **Permissions & events** > **Organization permissions**, set **Members** to **Read-only**, and click **Save changes**.
-3. For each organization in `GITHUB_ALLOWED_ORGANIZATIONS`:
+3. For each organization in `GITHUB_ALLOWED_ORGANIZATIONS`, and each organization a team in `GITHUB_ALLOWED_TEAMS` belongs to:
    - If not yet installed, an organization owner installs it at `https://github.com/apps/<slug>/installations/new`.
    - If already installed, an organization owner opens **Settings > GitHub Apps**, selects the App, and clicks **Review request** to accept the updated permissions.
 
@@ -195,12 +213,13 @@ When installing on an organization, select **Only select repositories** and pick
 
 #### Troubleshooting organization admission
 
-On `GET /user/memberships/orgs/<org>`, GitHub returns `200` for active members and `404` for non-members. Any other GitHub error—such as `403` when **Members: Read-only** is missing, the App is not installed on that organization, or an owner has not accepted the update—makes sign-in return HTTP `503` with `"GitHub organization membership is temporarily unavailable"` unless `GITHUB_ALLOWED_USERS` or another listed organization admits the user.
+On `GET /user/memberships/orgs/<org>`, GitHub returns `200` for active members and `404` for non-members. On the team endpoint, it returns `200` with the membership's `state` (`active` or `pending`), and `404` when the user is not in the team. A misspelled slug names no team, so its entry admits nobody, with an error in the server's log. Any other GitHub error on either endpoint—such as `403` when **Members: Read-only** is missing, the App is not installed on that organization, or an owner has not accepted the update—makes sign-in return HTTP `503` with `"GitHub organization membership is temporarily unavailable"` unless `GITHUB_ALLOWED_USERS` or another listed organization or team admits the user.
 
 To diagnose a `503`:
 
-- Check the startup log (`auth: github (restricted: <N> users, <M> organizations)`) to verify the lists reached the server.
-- If users in `GITHUB_ALLOWED_USERS` sign in normally while organization-only members hit `503` during healthy GitHub status, verify **Members: Read-only** is saved on the App, the App is installed on every listed organization, and no organization has a pending **Review request** under **Settings > GitHub Apps**.
+- Check the startup log (`auth: github (restricted: <N> users, <M> organizations, <K> teams)`) to verify the lists reached the server.
+- If users in `GITHUB_ALLOWED_USERS` sign in normally while organization-only or team-only members hit `503` during healthy GitHub status, verify **Members: Read-only** is saved on the App, the App is installed on every organization the lists name, and no organization has a pending **Review request** under **Settings > GitHub Apps**.
+- If a team's members are refused as not allowed, look for the server's log line about that entry: its slug may name no team (check the team's URL on GitHub) or another team than the one it was bound to (see [Team admission](#team-admission)). Also verify the App's permission is accepted on the team's organization.
 - Temporary GitHub outages or rate limits also return `503` for new sign-ins without signing out already-active sessions.
 
 ## Authorization and installation
