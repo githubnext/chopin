@@ -275,8 +275,17 @@ export interface MachineStore {
 	): Promise<boolean>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(id: string, now: Date): Promise<boolean>;
-	/** Record whether a pool machine's Planner has its last turn saved; undefined: not known now. */
-	plannerSaved(id: string, saved: boolean | undefined): Promise<void>;
+	/**
+	 * A pool machine's Planner begins turn `turn` (or is placed): its saved state is `saved` (none:
+	 * not known), of that turn.
+	 */
+	plannerTurn(id: string, turn: number, saved: boolean | undefined): Promise<void>;
+	/**
+	 * Its client says turn `turn` is saved or not: recorded only while `turn` is still the last one
+	 * begun there, so a word of an older turn, however late it arrives, changes nothing. True only
+	 * where it was recorded.
+	 */
+	plannerSaved(id: string, turn: number, saved: boolean): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }

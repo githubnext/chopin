@@ -348,6 +348,8 @@ export type StoredMachine = {
 	 * client says (`MachineStore.plannerSaved`).
 	 */
 	plannerSaved?: boolean;
+	/** The number of the last turn begun (or Planner placed) there, which `plannerSaved` is of. */
+	plannerTurn?: number;
 };
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
@@ -365,6 +367,7 @@ export type CreateMachine = Omit<
 	| "lease"
 	| "spentAt"
 	| "plannerSaved"
+	| "plannerTurn"
 >;
 /** The size every new pool VM of an OS is made at: its cores, at 4 GB per core. */
 export type PoolSize = { cores: number; updatedAt?: Date; updatedBy?: string };

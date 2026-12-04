@@ -43,6 +43,7 @@ type MachineRow = {
 	leasedAt: Date | string | null;
 	spentAt: Date | string | null;
 	plannerSaved: boolean | null;
+	plannerTurn: number | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
@@ -54,7 +55,7 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
 	resource_id AS "resourceId", runner_key AS "runnerKey", leased_document AS "leasedDocument",
 	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
-	planner_saved AS "plannerSaved"`;
+	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -111,6 +112,7 @@ function machine(row: MachineRow): StoredMachine {
 			: {}),
 		...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
 		...(row.plannerSaved === null ? {} : { plannerSaved: row.plannerSaved }),
+		...(row.plannerTurn === null ? {} : { plannerTurn: row.plannerTurn }),
 	};
 }
 
@@ -355,12 +357,22 @@ export class PostgresMachineStore implements MachineStore {
 			return updated.length > 0;
 		});
 	}
-	plannerSaved(id: string, saved: boolean | undefined) {
-		return this.run("record a pool machine's Planner saved", async () => {
+	plannerTurn(id: string, turn: number, saved: boolean | undefined) {
+		return this.run("record a pool machine's Planner turn", async () => {
 			await this.sql`
-				UPDATE machines SET planner_saved = ${saved ?? null}
+				UPDATE machines SET planner_turn = ${turn}, planner_saved = ${saved ?? null}
 				WHERE id = ${id} AND kind = 'pool'
 			`;
+		});
+	}
+	plannerSaved(id: string, turn: number, saved: boolean) {
+		return this.run("record a pool machine's Planner saved", async () => {
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines SET planner_saved = ${saved}
+				WHERE id = ${id} AND kind = 'pool' AND planner_turn = ${turn}
+				RETURNING id
+			`;
+			return updated.length > 0;
 		});
 	}
 	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
