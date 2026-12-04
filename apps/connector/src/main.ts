@@ -217,7 +217,7 @@ export function appendOutput(path: string) {
 			appendFileSync(path, chunk);
 		} catch { /* A full or vanished log must not stop the connector. */ }
 		let callback = typeof encoding === "function" ? encoding : done;
-		if (callback) process.nextTick(callback, null);
+		callback?.(null);
 		return true;
 	};
 	process.stdout.write = write as typeof process.stdout.write;
