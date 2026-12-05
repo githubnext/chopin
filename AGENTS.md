@@ -7,6 +7,7 @@ Chopin is an experimental collaborative authoring system: several people and a h
 - **New to this repo?** Follow [Run locally](README.md#run-locally) for prerequisites, GitHub App setup, `.env`, PostgreSQL, and starting Chopin locally.
 - **Changing cross-package behavior?** Read [README.md](README.md) for product framing and [Architecture](docs/architecture.md) first.
 - **Changing UI or interface copy?** Read [design guidance](apps/web/DESIGN.md) first. Design jigs are temporary local artifacts—keep them out of commits and pull requests.
+- **Writing or auditing documentation?** Apply the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) as the writing standard, honoring Chopin's terminology and local conventions in this file first.
 - **Opening a PR or fixing CI?** Use the [PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
 
 Key technical references:
@@ -359,7 +360,7 @@ Use the narrowest layer that exercises the behavior:
 - Do not add compatibility paths without a concrete persisted-data or external consumer requirement.
 - Terminology: **Planner** (hosted agent), **coding agent** (external MCP client), **GitHub App for Chopin** (deployment identity), **room** (live server representation only), **document** (authored product artifact; use **plan** only for planning workflows, literal UI labels, or implementation names like `plan:*`, `read_plan`, `planRevision`).
 
-Run `bun run fix` after code edits and inspect its changes. For documentation, run `bun run ci` and validate relative links with exact casing.
+Run `bun run fix` after code edits and inspect its changes. For user-facing and internal documentation (guides, READMEs, CLI help text, and design docs), apply the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) as the writing standard—honoring Chopin's terminology and conventions in this file first—then run `bun run ci` and validate relative links with exact casing.
 
 ## Diagnostics
 

@@ -25,11 +25,13 @@ commands, CI shards, and merge rules.
    a merge queue that rebases, so keep commits clean and linear; use `gh-stack` when managing a
    stack of dependent PRs.
 3. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
-   `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
-   the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
-   Chopin's design contracts and token rules. Even a comment edit can invalidate a whole-file
-   design-exception hash; review the affected data flow before renewing an exception rather than
-   blindly updating its hash.
+   `bun run fix` and inspect what it changed. For documentation changes, apply the
+   [technical-documentation skill](../technical-documentation/SKILL.md)
+   (`/skill:technical-documentation`) and its `references/audit-checklist.md` before handoff. Then
+   run **`bun run ci`** and **`bun run types`** on the final source. Do not rely on standalone
+   `dprint` or `oxlint` runs—only `bun run ci` checks Chopin's design contracts and token rules. Even
+   a comment edit can invalidate a whole-file design-exception hash; review the affected data flow
+   before renewing an exception rather than blindly updating its hash.
 4. **Match tests to the behavior changed.**
    - Run targeted unit and domain tests (`bun test <paths>`).
    - Use real Chromium (`bun run e2e` or focused Playwright specs) whenever changing focus,
