@@ -10,11 +10,11 @@ description: >
 
 # Chopin PR readiness
 
-Keep one writer responsible for each branch from implementation through final checks and handoff,
-working in small coherent slices. Check [AGENTS.md](../../../AGENTS.md) for current repository
-commands, CI shards, and merge rules.
+Use this guide if you contribute to Chopin and need to verify, open, or hand off a pull request
+(PR). Keep one writer responsible for each branch from implementation to handoff. See
+[repository conventions](../../../AGENTS.md) for project commands and test guidance.
 
-## 1. Prepare and verify the branch
+## Prepare and verify the branch
 
 1. **Pin repository and commit identity.** Resolve the target repository from
    `git remote get-url origin` and pass `--repo` explicitly on GitHub CLI commands. Record the
@@ -24,33 +24,34 @@ commands, CI shards, and merge rules.
    against the intended base to spot shared files or cross-PR dependencies. Chopin merges through
    a merge queue that rebases, so keep commits clean and linear; use `gh-stack` when managing a
    stack of dependent PRs.
-3. **Audit changed documentation.** If the branch changes docs pages, READMEs, or CLI help text—and
-   always for the PR description—audit each changed page against
+3. **Audit changed documentation.** Audit changed docs, READMEs, skills, and command-line help, as
+   well as the PR description. Check each page against
    [Local style](../../../AGENTS.md#local-style) and the
    [technical-documentation skill's](../technical-documentation/SKILL.md)
    `references/audit-checklist.md`. Fix every Blocking and High finding before handoff, and include
    the report's `Shippable` and score lines in the PR description.
-4. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
-   `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
+4. **Run formatting, design checks, and type checks.** After code edits, run
+   `bun run fix` and inspect its changes. Then run `bun run ci` and `bun run types` on
    the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
    Chopin's design contracts and token rules. Even a comment edit can invalidate a whole-file
    design-exception hash; review the affected data flow before renewing an exception rather than
    blindly updating its hash.
 5. **Match tests to the behavior changed.**
    - Run targeted unit and domain tests (`bun test <paths>`).
-   - Use real Chromium (`bun run e2e` or focused Playwright specs) whenever changing focus,
+   - Use Chromium for end-to-end (E2E) tests (`bun run e2e` or focused Playwright specs) when changing focus,
      selection, layout, scrolling, or browser event ordering, because jsdom/unit stubs cannot
      reproduce real paint and event timing. For shared controls or layout changes, include nearby
      keyboard, navigation, and responsive cases.
-   - Before running E2E locally, check for existing listeners on ports `8788`, `8789`, `8791`,
-     `8792`, and `8797` and coordinate shared databases with concurrent work. Stop only processes
-     you started. Always rebuild the client before setting `E2E_SKIP_BUILD=1`.
+   - Before running E2E tests locally, check the ports in the
+     [E2E port registry](../../../e2e/ports.ts) and coordinate shared databases. To move the suite
+     to a free range, set `E2E_PORT_BASE` to the first port in that range. Stop only processes you
+     started. Rebuild the client before setting `E2E_SKIP_BUILD=1`.
 6. **Verify packaging on dependency or container edits.** Whenever changing workspaces,
    dependencies, lockfiles, or Docker files, build the production Docker image and exercise the
    changed runtime imports inside it. Local type and unit tests pass even when `Dockerfile` omits a
    workspace or native dependency.
 
-## 2. Diagnose failing checks
+## Diagnose failing checks
 
 When a GitHub check fails, inspect the exact failing job and step along with its trace or browser
 summary before pushing another commit:
@@ -68,7 +69,7 @@ summary before pushing another commit:
      deterministic failures require a code or test fix. Report any unresolved failure by exact job
      and test name.
 
-## 3. Open and hand off the PR
+## Open and hand off the PR
 
 - Track which commit SHA each local check ran against, and re-run affected checks after any edit or
   rebase. Batch small review fixes locally before pushing so you avoid churning the full CI suite.
@@ -82,16 +83,25 @@ summary before pushing another commit:
   confirm its contents, schema, and recorded commit SHA match the completed job.
 - Respect the merge-approval boundary: keep the PR ready and green, and wait for explicit user
   authorization before merging unless the user already authorized merging.
-- To merge, use **Merge when ready** (`gh pr merge <number> --rebase --auto`). It adds the PR to
-  the merge queue, which tests it on top of `main` and merges it. The PR need not be up to date
-  with `main` first. A PR that fails in the queue leaves it, so watch it until it lands on `main`.
+- When you have approval to merge, use **Merge when ready**. To request it from the command line,
+  run the following command without a merge method flag. The queue chooses the merge method and
+  checks the changes against `main`. Confirm the PR lands; a failed check can remove it from the
+  queue:
+
+  ```bash
+  gh pr merge PR_NUMBER --repo githubnext/chopin --auto \
+    --match-head-commit HEAD_SHA
+  ```
+
+  Replace `PR_NUMBER` with the pull request number and `HEAD_SHA` with its verified head commit.
 
 ### Handoff template
 
+For example, report the final head and checks as follows:
+
 ```text
-PR: <PR URL>
-Final head: <commit SHA>
-Verified checks:
-- <command or CI job> -> <pass/fail, scope, retry count if applicable>
-Remaining risks / notes: <any skipped suites, follow-ups, or merge blockers>
+PR: https://github.com/githubnext/chopin/pull/42
+Final head: 8a2fa0a6fcb09478460cb3102f593b9d799653ad
+Verified checks: bun run ci (passed); bun run types (passed)
+Remaining checks: e2e (pending)
 ```

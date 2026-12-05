@@ -84,7 +84,7 @@ This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution
    chmod 600 ~/.config/chopin/preview-playwright.env
    ```
 
-4. Complete first-time GitHub sign-in visibly. On headless Linux, run one headed session against the persistent browser profile (or Chrome extension mode on a clean profile) to finish any GitHub device check or 2FA prompt. Later runs reuse the saved GitHub session (`HttpOnly` Chopin sessions refresh per preview hostname or redeploy). Never pass `--isolated`; give concurrent harnesses separate `--user-data-dir` folders outside the repository.
+4. Complete first-time GitHub sign-in visibly. On headless Linux, run one headed session against the persistent browser profile (or Chrome extension mode on a clean profile) to finish any GitHub device check or 2FA prompt. Later runs can reuse the GitHub session. Chopin sessions apply to one preview origin; sign in again if a redeploy loses access to its existing sessions. Never pass `--isolated`; give concurrent harnesses separate `--user-data-dir` folders outside the repository.
 5. Register the Playwright MCP server in your client configuration:
 
    ```json
@@ -133,7 +133,7 @@ The checked-in `opencode.json` provides a complete OpenCode V2 setup: it sets `c
 ## Run a smoke test
 
 1. Confirm that the test account and preview App expose only the single sandbox repository and that the PR commit is reviewed.
-2. Run the provenance coordinator to collect the validated preview URL, exact head commit, Coolify bot timestamp, and test scope.
+2. Run the provenance coordinator to check the preview URL and Coolify ready comment for the reviewed PR. Before signing in, confirm that the running deployment matches the reviewed head commit. The comment's timestamp doesn't identify the deployed commit.
 3. Delegate to the restricted `preview-browser` worker with only that validated metadata.
 4. When filling the password field, verify that Playwright emits `process.env["CHOPIN_PREVIEW_GITHUB_PASSWORD"]`. Stop without submitting if it emits a raw variable name as a literal string.
 5. Confirm that the worker report lists the redacted username, the single sandbox repository, every check, and any failures.
@@ -142,15 +142,15 @@ The checked-in `opencode.json` provides a complete OpenCode V2 setup: it sets `c
 
 The following table lists common preview test failures and fixes:
 
-| Symptom                                              | Cause                                                                                  | Fix                                                                                           |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Browser worker sees no Playwright tools              | Playwright MCP runs behind codemode or hasn't reloaded.                                | Set `codemode: false` on Playwright MCP, reload config, and wait for initialization.          |
-| Browser worker has non-browser tools                 | Permissions didn't start from deny-all.                                                | Set default permissions to deny-all and allowlist only `testing-pr-previews` and safe tools.  |
-| Callback reports organization membership unavailable | `GITHUB_ALLOWED_USERS` didn't reach the preview container (`0 users` in startup logs). | Check Coolify runtime env and production `compose.yaml` `${GITHUB_ALLOWED_USERS}` wiring.     |
-| Preview asks to sign in again after redeploy         | Database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, or Client ID changed.                | Keep all four values identical across redeploys.                                              |
-| More than one repository appears                     | The test account or preview App gained access to extra repositories.                   | Stop immediately and restrict the test account and App back to the single sandbox repository. |
-| Browser profile is locked                            | Another browser process holds the persistent profile directory.                        | Close the other process or pass a separate `--user-data-dir` outside the repository.          |
-| Coolify comment is older than the latest push        | The new preview build hasn't finished deploying yet.                                   | Wait for the updated Coolify bot comment before signing in.                                   |
+| Symptom                                              | Cause                                                                                                | Fix                                                                                                                                                                                                    |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Browser worker sees no Playwright tools              | Playwright MCP runs behind codemode or hasn't reloaded.                                              | Set `codemode: false` on Playwright MCP, reload config, and wait for initialization.                                                                                                                   |
+| Browser worker has non-browser tools                 | Permissions didn't start from deny-all.                                                              | Set default permissions to deny-all and allowlist only `testing-pr-previews` and safe tools.                                                                                                           |
+| Callback reports organization membership unavailable | The login didn't match `GITHUB_ALLOWED_USERS`, and an organization or team membership lookup failed. | If the startup log shows zero allowed users, check the preview environment and the `${GITHUB_ALLOWED_USERS}` reference in production `compose.yaml`. Otherwise, verify the account and preview origin. |
+| Preview asks to sign in again after redeploy         | Database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, or Client ID changed.                              | Keep all four values identical across redeploys.                                                                                                                                                       |
+| More than one repository appears                     | The test account or preview App gained access to extra repositories.                                 | Stop immediately and restrict the test account and App back to the single sandbox repository.                                                                                                          |
+| Browser profile is locked                            | Another browser process holds the persistent profile directory.                                      | Close the other process or pass a separate `--user-data-dir` outside the repository.                                                                                                                   |
+| Coolify comment is older than the latest push        | The new preview build hasn't finished deploying yet.                                                 | Wait for the updated Coolify bot comment before signing in.                                                                                                                                            |
 
 ## Related guides
 
