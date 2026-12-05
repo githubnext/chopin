@@ -635,7 +635,11 @@ const Preview = memo(function Preview(
 						/>
 					)}
 					{named && <CopyCode source={block.source} />}
-					{title && <span className="plan-code-title">{title}</span>}
+					{title && (
+						<span className="plan-code-title">
+							<span>{title}</span>
+						</span>
+					)}
 					{named && <Language block={block} editor={editor} disabled={disabled} />}
 				</div>,
 				chrome,
