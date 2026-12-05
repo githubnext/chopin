@@ -166,6 +166,8 @@ import type {
 } from "./runner-machine";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
+import { AppInstallationTokens, gitAccess, type GitAccessSources } from "./git-access";
+import { registerGitProxyRoutes } from "./git-routes";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner } from "../github/app-signer";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
@@ -181,6 +183,7 @@ import {
 } from "./mcp-token";
 import { exchangeRefusal } from "./token-exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
+import type { AccessDecision } from "../git-proxy/access";
 import { AiCredentialError } from "../ai/credentials";
 import { AiLaunchRefused, endLaunch, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
@@ -4241,6 +4244,45 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await auth.machines.seen(machine);
 		return json(await stillLive(request, minted));
 	});
+	// The git proxy's process asks these, with the secret the two share; see `git-routes.ts`.
+	if (auth.config.gitProxy) {
+		let gitSources: GitAccessSources = {
+			get tokens() {
+				return mcpSources.tokens;
+			},
+			now: mcpSources.now,
+			machines: auth.machines,
+			machineMay,
+			plannerCredential: mcpSources.plannerCredential,
+			run: mcpSources.run,
+			channel: id => auth.storage.channels.get(id),
+			user: id => auth.storage.users.get(id),
+			admitted: vouched,
+		};
+		let access = (token: string): Promise<AccessDecision> =>
+			auth.machines.durable
+				? gitAccess(gitSources, token)
+				: Promise.resolve({
+					ok: false,
+					refusal: {
+						status: 401,
+						error: "launch-ended",
+						message: "This Chopin keeps no machines, so no launch reaches git through it.",
+					},
+				});
+		registerGitProxyRoutes(router, {
+			secret: auth.config.gitProxy.secret,
+			keys: () => mcpSources.tokens.publicKeys("git"),
+			access,
+			tokens: new AppInstallationTokens({
+				access,
+				...(options.app ? { app: options.app } : {}),
+				user: id => auth.storage.users.get(id),
+				now: mcpSources.now,
+			}),
+			workflowEdits: repository => !!auth.config.workflowRepositories?.has(repository),
+		});
+	}
 	/**
 	 * A model relay token for the AI launch whose own credential is `credential`, while that launch
 	 * is live on `machine` under the token the machine asked with: it stands in for the credential in
