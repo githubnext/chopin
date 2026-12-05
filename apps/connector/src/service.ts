@@ -3,7 +3,7 @@ import { lstat, mkdir, readlink, rm, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { execFile } from "node:child_process";
-import type { AgentFailure } from "./acp";
+import { type AgentFailure, failureWords } from "./acp";
 import { type ConnectSettings, readConfig, updateConfig } from "./config";
 import { VERSION } from "./version";
 import { windowsArgument } from "./windows-argument";
@@ -575,7 +575,7 @@ async function checkStart(settings: ConnectSettings, check: StartCheck) {
 		[
 			`${agent} didn't answer ACP initialize when started as the service would start it (`
 			+ `${shownText(failed.how, { masked })}${
-				failed.stderr ? `: ${shownText(failed.stderr, { limit: 200, masked })}` : ""
+				failed.stderr ? `: ${failureWords(failed.stderr, masked)}` : ""
 			}). Nothing was installed.`,
 			"Fix that, then run chopin connect --install-service again.",
 		].join("\n"),

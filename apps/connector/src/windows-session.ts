@@ -4,6 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync
 import { join, win32 } from "node:path";
 import type { AgentKind } from "@chopin/protocol/connector";
 import { holdLock, writeWhole } from "./file-lock";
+import { type MxcError, mxcError, mxcWords } from "./mxc-error";
 import { holds, processStart, type StartProbe } from "./workspace";
 
 /**
@@ -145,23 +146,19 @@ export function recordedSessionIds(state: string): Set<string> | undefined {
 	}
 }
 
-/** The error MXC printed last, on stdout or stderr: `{ code, message, remediation, nativeCode }`. */
-function wxcEnvelope(stdout: string, stderr: string): Record<string, unknown> | undefined {
+/** The error MXC printed last, on stdout or stderr. */
+function wxcEnvelope(stdout: string, stderr: string): MxcError | undefined {
 	for (let text of [stdout, stderr]) {
-		try {
-			let error = JSON.parse(text.trim().split("\n").at(-1) ?? "")?.error;
-			if (error && typeof error === "object") return error;
-		} catch { /* Not JSON. */ }
+		let error = mxcError(text.trim().split("\n").at(-1) ?? "");
+		if (error) return error;
 	}
 	return undefined;
 }
 
-/** MXC's error message in what a failed `wxc-exec` printed, or the text itself. */
+/** MXC's error in full (`mxcWords`) in what a failed `wxc-exec` printed, or the text itself. */
 export function wxcError(stdout: string, stderr: string) {
 	let error = wxcEnvelope(stdout, stderr);
-	if (error?.message) {
-		return [error.message, error.remediation, error.nativeCode].filter(Boolean).join(" ");
-	}
+	if (error) return mxcWords(error);
 	return (stderr || stdout).trim().slice(0, 500) || "no output";
 }
 

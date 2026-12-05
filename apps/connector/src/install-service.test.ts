@@ -276,6 +276,40 @@ test.skipIf(process.platform === "win32")(
 	30_000,
 );
 
+test.skipIf(process.platform === "win32")(
+	"an agent its sandbox couldn't start says MXC's whole error, before the key is spent",
+	async () => {
+		await using machine = await setup(systemd, { paired: false });
+		// What wxc-exec prints, and exits with, when Windows can't start the agent in its session.
+		let remediation = `Check that the agent user can read and run the program. ${
+			"Then try again. ".repeat(12)
+		}`.trim();
+		let envelope = join(machine.bin, "mxc-error.json");
+		await writeFile(
+			envelope,
+			JSON.stringify({
+				error: {
+					code: "backend_error",
+					message: "Failed to launch the process in the isolated session.",
+					operation: "IsoSessionOps.RunProcessWithOptionsAsync",
+					nativeCode: "0x8007065f",
+					remediation,
+				},
+			}),
+		);
+		await writeFile(join(machine.bin, "agent"), `#!/bin/sh\ncat ${envelope} >&2\nexit 255\n`, {
+			mode: 0o755,
+		});
+		process.env.CHOPIN_POOL_KEY = POOL_KEY;
+		let refused = await machine.run().catch(error => error);
+		expect(refused.message).toContain(
+			`agent didn't answer ACP initialize (exit 255: Failed to launch the process in the isolated session. (IsoSessionOps.RunProcessWithOptionsAsync: 0x8007065f, Win32 error 1631 ERROR_CREATE_FAILED) ${remediation}), so nothing was paired.`,
+		);
+		expect(machine.requests).toEqual([]);
+	},
+	30_000,
+);
+
 /**
  * The sandboxes of a connect whose tools a stand-in builds as each opens: what each opening was
  * asked to build, by install commands, with whether Chopin had heard of the machine yet. An opening
