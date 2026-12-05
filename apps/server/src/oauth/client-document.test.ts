@@ -413,6 +413,32 @@ describe("client ID metadata documents", () => {
 		expect(pulled).toBeLessThan(10);
 	});
 
+	test("reads a description of exactly 5 KB, and keeps the redirect URIs it takes when others aren't URLs", async () => {
+		let sized = (bytes: number) => {
+			let base = JSON.stringify({ ...DOCUMENT, padding: "" });
+			return JSON.stringify({ ...DOCUMENT, padding: "x".repeat(bytes - base.length) });
+		};
+		expect(sized(5 * 1_024)).toHaveLength(5 * 1_024);
+		let exact = network({
+			serve: () =>
+				new Response(sized(5 * 1_024), { headers: { "content-type": "application/json" } }),
+		});
+		expect((await exact.documents.resolve(ID)).kind).toBe("client");
+		let over = network({
+			serve: () =>
+				new Response(sized(5 * 1_024 + 1), { headers: { "content-type": "application/json" } }),
+		});
+		expect((await over.documents.resolve(ID)).kind).toBe("refused");
+		let mixed = network({
+			serve: () =>
+				json({ ...DOCUMENT, redirect_uris: ["http://[", "https://editor.example/callback"] }),
+		});
+		expect(await mixed.documents.resolve(ID)).toEqual({
+			kind: "client",
+			client: { id: ID, name: "Editor", redirectUris: ["https://editor.example/callback"] },
+		});
+	});
+
 	test("refuses what isn't the app's own JSON description", async () => {
 		let cases: [string, () => Response][] = [
 			["another client_id", () => json({ ...DOCUMENT, client_id: "https://other.example/c.json" })],
@@ -456,6 +482,49 @@ describe("client ID metadata documents", () => {
 			],
 			["no code grant", () => json({ ...DOCUMENT, grant_types: ["client_credentials"] })],
 			["no code response", () => json({ ...DOCUMENT, response_types: ["token"] })],
+			["null", () => json(null)],
+			["a string", () => json("Editor")],
+			["a name that isn't a string", () => json({ ...DOCUMENT, client_name: 5 })],
+			[
+				"redirect URIs that aren't a list",
+				() => json({ ...DOCUMENT, redirect_uris: "https://editor.example/callback" }),
+			],
+			[
+				"redirect URIs with a number among them",
+				() => json({ ...DOCUMENT, redirect_uris: [7, "https://editor.example/callback"] }),
+			],
+			[
+				"a method that isn't a string",
+				() => json({ ...DOCUMENT, token_endpoint_auth_method: ["none"] }),
+			],
+			[
+				"methods that aren't a list of strings",
+				() =>
+					json({
+						...DOCUMENT,
+						token_endpoint_auth_method: undefined,
+						token_endpoint_auth_methods_supported: ["none", 7],
+					}),
+			],
+			[
+				"a method missing from its methods",
+				() =>
+					json({
+						...DOCUMENT,
+						token_endpoint_auth_method: "private_key_jwt",
+						token_endpoint_auth_methods_supported: ["none"],
+					}),
+			],
+			[
+				"JSON behind another type",
+				() => json(DOCUMENT, { "content-type": "text/plain; application/json" }),
+			],
+			["a stated length past 5 KB", () => json(DOCUMENT, { "content-length": String(6 * 1_024) })],
+			["a name that isn't UTF-8", () => {
+				let bytes = Buffer.from(JSON.stringify({ ...DOCUMENT, client_name: "Edit@" }));
+				bytes[bytes.indexOf("@")] = 0xff;
+				return new Response(bytes, { headers: { "content-type": "application/json" } });
+			}],
 		];
 		for (let [name, serve] of cases) {
 			let { documents } = network({ serve });
@@ -478,6 +547,21 @@ describe("client ID metadata documents", () => {
 		) {
 			let { documents } = network({ serve: () => json(document) });
 			expect((await documents.resolve(ID)).kind).toBe("client");
+		}
+	});
+
+	test("reads JSON under a structured type, with parameters, and an encoding named identity in any case", async () => {
+		for (
+			let headers of [
+				{ "content-type": "application/vnd.editor+json; charset=utf-8" },
+				{ "content-type": "application/json ; charset=utf-8" },
+				{ "content-type": "APPLICATION/JSON" },
+				{ "content-encoding": " Identity " },
+				{ "content-length": String(5 * 1_024) },
+			] as Record<string, string>[]
+		) {
+			let { documents } = network({ serve: () => json(DOCUMENT, headers) });
+			expect([headers, (await documents.resolve(ID)).kind]).toEqual([headers, "client"]);
 		}
 	});
 
@@ -520,6 +604,13 @@ describe("keeping client documents", () => {
 			[{ "cache-control": "max-age=forever" }, 0],
 			[{ "cache-control": "no-store,no-cache,max-age=0" }, 0],
 			[{ "cache-control": "no-cache, max-age=600" }, 0],
+			[{ "cache-control": "max-age=600, no-store" }, 0],
+			[{ "cache-control": "max-age=600, no-cache" }, 0],
+			[{ "cache-control": 'max-age="600"' }, 600 * SECOND],
+			[{ "cache-control": "max-age=6e2" }, 0],
+			[{ "cache-control": "max-age=600x" }, 0],
+			[{ "cache-control": "max-age=600", age: "1e2" }, 0],
+			[{ "cache-control": "max-age=600", age: "100x" }, 0],
 			[{ "cache-control": "private, max-age=600" }, 0],
 			[{ "cache-control": "max-age=31536000" }, 24 * 60 * MINUTE],
 			[{}, 5 * MINUTE],
@@ -583,6 +674,23 @@ describe("keeping client documents", () => {
 		advance(2 * SECOND);
 		expect((await documents.resolve(ID)).kind).toBe("client");
 		expect(connections).toHaveLength(2);
+	});
+
+	test("fetches a document again exactly when it goes stale, and a minute's fetches free up exactly a minute on", async () => {
+		let { documents, connections, advance } = network({
+			serve: url => json({ ...DOCUMENT, client_id: url.href }, { "cache-control": "max-age=600" }),
+		});
+		await documents.resolve(ID);
+		advance(600 * SECOND);
+		await documents.resolve(ID);
+		expect(connections).toHaveLength(2);
+		for (let index = 1; index < FETCHES_PER_MINUTE; index++) {
+			await documents.resolve(numbered(index));
+		}
+		expect((await documents.resolve(numbered(FETCHES_PER_MINUTE))).kind).toBe("unavailable");
+		// The first of the minute's fetches was 600 s in; a minute after it, one more may go.
+		advance(MINUTE);
+		expect((await documents.resolve(numbered(FETCHES_PER_MINUTE))).kind).toBe("client");
 	});
 
 	test("asks once for a document many requests want at the same time", async () => {
