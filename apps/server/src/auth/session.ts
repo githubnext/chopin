@@ -360,6 +360,8 @@ export class Sessions {
 	readonly #refusedAlone = new Map<string, Date>();
 	/** Each person's end, after another process recorded GitHub refusing them, under way (`recheckRefusals`). */
 	readonly #endingRefused = new Map<string, Promise<void>>();
+	/** The `recheckRefusals` under way. */
+	#rechecking: Promise<void> | undefined;
 	#refreshing = true;
 	#migrated = false;
 	readonly cookieName: string;
@@ -1524,7 +1526,15 @@ export class Sessions {
 	 * `REFUSAL_RECHECK_MS`, so, while storage answers, no login is used much longer than that after
 	 * another process records its person's refusal.
 	 */
-	async recheckRefusals(): Promise<void> {
+	recheckRefusals(): Promise<void> {
+		let rechecking = this.#recheckRefusals().finally(() => {
+			if (this.#rechecking === rechecking) this.#rechecking = undefined;
+		});
+		this.#rechecking = rechecking;
+		return rechecking;
+	}
+
+	async #recheckRefusals(): Promise<void> {
 		let people = new Set<string>();
 		for (let current of this.#sessions.values()) {
 			if (!current.source && this.isLive(current.session.id)) people.add(current.session.userId);
@@ -1548,9 +1558,15 @@ export class Sessions {
 		}
 	}
 
-	/** Resolves once every end `recheckRefusals` began so far has finished, told or given up. */
+	/**
+	 * Resolves once no `recheckRefusals` is under way, and every end one began has finished, told or
+	 * given up: what a stopping process waits for.
+	 */
 	async refusalEnds(): Promise<void> {
-		while (this.#endingRefused.size) await Promise.all(this.#endingRefused.values());
+		while (this.#rechecking || this.#endingRefused.size) {
+			await this.#rechecking?.catch(() => {});
+			await Promise.all(this.#endingRefused.values());
+		}
 	}
 
 	/** Resolves once every revocation at GitHub begun so far has ended, done or given up. */
