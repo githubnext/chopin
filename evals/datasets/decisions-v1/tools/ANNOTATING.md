@@ -101,7 +101,7 @@ Write the annotation JSON to `.cache/decisions/ann/KEY.json` (where `KEY` is the
 
 ```json
 {
-	"key": "CACHE_KEY",
+	"key": "KEY",
 	"verdict": "keep",
 	"discardReason": null,
 	"quota": "product-ui|pr-debate|eng-issue|formal-process|small-team|open-choice",
@@ -117,7 +117,7 @@ Write the annotation JSON to `.cache/decisions/ann/KEY.json` (where `KEY` is the
 
 Replace the following placeholders:
 
-- `CACHE_KEY`: the thread's cache key matching the filename.
+- `KEY`: the thread's cache key matching the filename.
 - `EVENT_ID`: each event ID from the skeleton that isn't listed in `drop`.
 - `DECISION_RECORD`: replace this placeholder string with one JSON object per distinct decision in the thread, matching the following schema.
 
