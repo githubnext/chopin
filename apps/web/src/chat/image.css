@@ -13,6 +13,13 @@
 	--image-edge: var(--color-button-outline-edge);
 	/* The frame's width, which the caption under it shares. */
 	--chat-image-stage-size: min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2));
+	/*
+	 * The width the frame and its caption are centred in: the frame's, or a short line's where the
+	 * frame is narrower than one, so a caption under the smallest picture is still a readable line.
+	 */
+	--chat-image-track: max(var(--chat-image-stage-size), min(100%, 10rem));
+	/* The message's width, which decides whether a small image's toolbar has room beside it. */
+	container: chat-image-message / inline-size;
 	position: relative;
 	display: flex;
 	flex-direction: column;
@@ -32,11 +39,20 @@
 	container: chat-image / inline-size;
 	inline-size: var(--chat-image-stage-size);
 	max-inline-size: 100%;
+	margin-inline-start: var(--chat-image-frame-offset, 0px);
+}
+
+/* A frame narrower than its caption's line is centred over that line. */
+.chat-image:has(> .chat-image-text) {
+	--chat-image-frame-offset: calc((var(--chat-image-track) - var(--chat-image-stage-size)) / 2);
 }
 
 /* A placeholder is never too small to say what happened, however small the image was. */
-.chat-image[data-load="broken"] .chat-image-stage {
-	min-inline-size: min(100%, 160px);
+.chat-image[data-load="broken"] {
+	--chat-image-stage-size: max(
+		min(100%, 160px),
+		min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2))
+	);
 }
 
 .chat-image[data-load="broken"] [data-slot="image-preview"] {
@@ -166,6 +182,66 @@
 	}
 }
 
+/*
+ * A small image's toolbar stands beside it only where nothing else is beside it: with no caption,
+ * in a message with room for it (about 19rem: the widest small frame, the gap and four 2rem
+ * buttons). Otherwise the toolbar takes a row of its own under the image and its caption, centred
+ * on a captioned one and wrapping within the message, so it covers nothing and every action stays
+ * in reach. The frame then stands in the image's row by itself.
+ */
+.chat-image[data-small]:has(> .chat-image-text) {
+	--chat-image-actions-row: var(--chat-image-track);
+	--chat-image-actions-align: center;
+}
+
+.chat-image[data-small]:has(> .chat-image-text) .chat-image-stage {
+	display: contents;
+}
+
+.chat-image[data-small]:has(> .chat-image-text) .chat-image-frame {
+	inline-size: var(--chat-image-stage-size);
+	margin-inline-start: var(--chat-image-frame-offset, 0px);
+}
+
+.chat-image[data-small]:has(> .chat-image-text) .chat-image-actions-slot {
+	position: static;
+	order: 1;
+	display: flex;
+	justify-content: var(--chat-image-actions-align, start);
+	inline-size: var(--chat-image-actions-row, 100%);
+	margin-block-start: var(--spacing);
+}
+
+.chat-image[data-small]:has(> .chat-image-text) [data-slot="image-actions"] {
+	flex-wrap: wrap;
+	max-inline-size: 100%;
+}
+
+@container chat-image-message (width < 19rem) {
+	.chat-image[data-small] .chat-image-stage {
+		display: contents;
+	}
+
+	.chat-image[data-small] .chat-image-frame {
+		inline-size: var(--chat-image-stage-size);
+		margin-inline-start: var(--chat-image-frame-offset, 0px);
+	}
+
+	.chat-image[data-small] .chat-image-actions-slot {
+		position: static;
+		order: 1;
+		display: flex;
+		justify-content: var(--chat-image-actions-align, start);
+		inline-size: var(--chat-image-actions-row, 100%);
+		margin-block-start: var(--spacing);
+	}
+
+	.chat-image[data-small] [data-slot="image-actions"] {
+		flex-wrap: wrap;
+		max-inline-size: 100%;
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.chat-image-actions-slot {
 		transition: none;
@@ -196,10 +272,10 @@
  * the caption's measure, and never narrower than a short line, however small the image.
  */
 .chat-image-text {
-	inline-size: var(--chat-image-stage-size);
-	min-inline-size: min(100%, 10rem);
+	--chat-image-caption-size: min(var(--chat-image-track), var(--caption-measure));
+	inline-size: var(--chat-image-caption-size);
 	margin-block-start: calc(var(--spacing) * 2);
-	margin-inline: max(0px, (var(--chat-image-stage-size) - var(--caption-measure)) / 2) 0;
+	margin-inline: calc((var(--chat-image-track) - var(--chat-image-caption-size)) / 2) 0;
 }
 
 /* Several images: Slack's grid of two, three (one tall beside two) or four, 4px apart. */

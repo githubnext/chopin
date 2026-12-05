@@ -501,6 +501,11 @@ export function screenDensity(): number {
 
 /** Slack's bounds for an image in a message: its `thumb_480` width and `thumb_360` height. */
 const MESSAGE_BOUNDS = { width: 480, height: 360 };
+/**
+ * The widest picture drawn as a small one, with its 1px frame: its toolbar can't stand on it, so it
+ * stands beside it or takes a row of its own under it (`chat/image.css`).
+ */
+const SMALL_FRAME = 160;
 
 export function SingleImage({ host, image }: { host: ImageHost; image: ChatImageData }) {
 	let anchor = useRef<HTMLSpanElement>(null);
@@ -525,6 +530,7 @@ export function SingleImage({ host, image }: { host: ImageHost; image: ChatImage
 			data-generated={image.generated ? "" : undefined}
 			data-load={isBroken ? "broken" : load}
 			data-sized={box ? "" : undefined}
+			data-small={!isBroken && box && box.width + 2 <= SMALL_FRAME ? "" : undefined}
 			onFocus={() => setEngaged(true)}
 			onPointerEnter={() => setEngaged(true)}
 			style={box
