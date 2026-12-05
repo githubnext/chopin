@@ -22,6 +22,7 @@ import {
 	pair,
 	poolKey,
 	register,
+	registerPendingImageKey,
 	reportAgent,
 	reportCapability,
 	runAgentsIn,
@@ -92,6 +93,7 @@ import {
 } from "./workspace";
 import { background } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
+import { PoolImageReplacement } from "./pool-image-helper";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -380,7 +382,9 @@ const SETTINGS_OPTIONS = ["planner-command", "agent", "install-from"];
 function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	let refused = [
 		...["install-service", "service"].filter(flag => parsed.flags.has(flag)),
-		...["name", "attest", "attest-client-id"].filter(option => parsed.options.has(option)),
+		...["name", "attest", "attest-client-id", "pool-resource-id", "image-helper"].filter(option =>
+			parsed.options.has(option)
+		),
 	];
 	if (refused.length) {
 		throw new UsageError(
@@ -446,7 +450,16 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 function connectArguments(args: string[], mode: "connect" | "init") {
 	let parsed = parseArgs(args, {
 		flags: ["service", "install-service"],
-		options: ["planner-command", "name", "agent", "install-from", "attest", "attest-client-id"],
+		options: [
+			"planner-command",
+			"name",
+			"agent",
+			"install-from",
+			"attest",
+			"attest-client-id",
+			"pool-resource-id",
+			"image-helper",
+		],
 		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
 	});
 	// A pool machine's connect takes no checkout: every launch clones its own repository.
@@ -885,10 +898,8 @@ export async function connect(
 		}
 		// A pool machine pairs only with its VM's attested identity or a pool pairing key.
 		if (!stored && !attestPairing && !poolPairing) poolKey();
-		// Asked for as it pairs, so it is held in memory no longer than that.
-		let attestation = !stored && attestPairing
-			? await vmIdentity(attestPairing, { clientId: attestClientId })
-			: undefined;
+		let audience = attestPairing;
+		let helperPath = parsed.options.get("image-helper") ?? process.env.CHOPIN_IMAGE_HELPER;
 		let machine = stored
 			?? await pair({
 				url,
@@ -897,9 +908,25 @@ export async function connect(
 				output,
 				signal: abort.signal,
 				...poolPairing ? { pool: poolPairing } : {},
-				...attestation ? { attestation } : {},
+				...audience
+					? {
+						attestation: {
+							legacy: () => vmIdentity(audience, { clientId: attestClientId }),
+							helperPath,
+							resourceId: parsed.options.get("pool-resource-id")
+								?? process.env.CHOPIN_POOL_RESOURCE_ID,
+						},
+					}
+					: {},
 			});
 		if (!machine) return;
+		await registerPendingImageKey({
+			url,
+			directory,
+			token: machine,
+			helperPath,
+			signal: abort.signal,
+		});
 		// A key or an attested identity pairs once.
 		poolPairing = undefined;
 		attestPairing = undefined;
@@ -1159,7 +1186,8 @@ const NAME_AN_AGENT = `Name a built-in agent with ${
 }, or put an Agent Client Protocol (ACP) agent's command after --.`;
 
 const USAGE = `Usage: CHOPIN_URL=https://your-instance ${SELF} connect [--name MACHINE_NAME]\n`
-	+ "  [--attest AUDIENCE [--attest-client-id CLIENT_ID]] --capability size:CORES\n"
+	+ "  [--attest AUDIENCE [--attest-client-id CLIENT_ID]] [--pool-resource-id RESOURCE_ID]\n"
+	+ "  [--image-helper PATH] --capability size:CORES\n"
 	+ "  [--capability LABEL]... [--planner-command COMMAND] [--env KEY=VALUE]...\n"
 	+ "  [--install-service] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]";
 
@@ -1234,7 +1262,14 @@ const HELP = [
 	"                                managed identity token for AUDIENCE. Mutually",
 	"                                exclusive with CHOPIN_POOL_KEY.",
 	"  --attest-client-id CLIENT_ID  User-assigned managed identity client ID for",
-	"                                --attest. Requires --attest.",
+	"                                direct Azure metadata pairing. Requires --attest.",
+	"  --pool-resource-id RESOURCE_ID",
+	"                                Full Azure VM resource ID from provisioning.",
+	"                                Required for snapshot pairing unless",
+	"                                CHOPIN_POOL_RESOURCE_ID is set.",
+	"  --image-helper PATH           Unix socket for the pool image's privileged",
+	"                                helper. Required for snapshot pairing unless",
+	"                                CHOPIN_IMAGE_HELPER is set. No default.",
 	"  --install-service             If set, checks that the agent answers within 30",
 	"                                seconds, connects once, installs a background",
 	"                                service (systemd on Linux or Task Scheduler on",
@@ -1253,6 +1288,8 @@ const HELP = [
 	"                   (~/.local/state/chopin/connector).",
 	"  CHOPIN_POOL_KEY  One-time operator pairing key for non-Azure machines. Never",
 	"                   pass on the command line; mutually exclusive with --attest.",
+	"  CHOPIN_POOL_RESOURCE_ID  Azure VM resource ID when --pool-resource-id is omitted.",
+	"  CHOPIN_IMAGE_HELPER      Helper socket path when --image-helper is omitted.",
 	"",
 	"Examples:",
 	"  Stage a pool machine image:",
@@ -1270,6 +1307,8 @@ const HELP = [
 	"  2     The command was called wrongly: no command, an unknown command,",
 	"        option, or built-in agent, a missing value, no agent, or an option",
 	"        init or a prepared boot doesn't take. The message says what to change.",
+	"  3     The VM already used its pairing token or can't register its helper key",
+	"        any more. Stop retrying; the scaler replaces the VM.",
 	"  130   Interrupted by a second Ctrl+C while stopping.",
 	"  3010  windows setup enabled a Windows feature that requires a reboot; restart",
 	"        and re-run the same command.",
@@ -1455,7 +1494,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 				?? (error instanceof Error ? endedWith(error.message) : "Connector failed");
 			// A mistake in how a command was called ends by saying where every option is described.
 			createOutput().error(error instanceof UsageError ? `${said}\n${HELP_HINT}` : said);
-			setExitCode(error instanceof UsageError ? 2 : 1);
+			setExitCode(error instanceof PoolImageReplacement ? 3 : error instanceof UsageError ? 2 : 1);
 		}
 	}
 }

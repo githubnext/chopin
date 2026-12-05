@@ -176,6 +176,8 @@ Boot registration follows these rules:
 - `--install-service` checks that the agent answers within 30 seconds, pairs the VM, connects once asking for no work (so no runner is leased to a run that would leave with it), and installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows), which takes the work.
 - A revoked or retired pool VM stops its service and never re-pairs itself.
 
+If the server enables snapshot pairing for Linux, provision the VM's resource ID and helper socket at boot. See [Pair a Linux pool VM on first boot](pool-image-pairing.md#pair-a-linux-pool-vm-on-first-boot) for flags, environment variables, and retry behavior.
+
 ## Sandbox
 
 Every launch on a pool VM runs isolated from the host and other launches with no unsandboxed fallback (see [Isolated agent sessions](sessions/README.md)):

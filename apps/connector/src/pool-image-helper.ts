@@ -1,0 +1,153 @@
+import { createConnection, type Socket } from "node:net";
+import { ConnectorError } from "./mcp";
+
+const MAX_REQUEST_BYTES = 4 * 1024;
+const MAX_REPLY_BYTES = 64 * 1024;
+const HELPER_TIMEOUT_MS = 65_000;
+
+export class PoolImageReplacement extends ConnectorError {
+	constructor(reason: "paired" | "key") {
+		super(
+			"pool-image-replacement",
+			reason === "paired"
+				? "this VM's pairing token was already used; the scaler replaces this VM"
+				: "this VM can't register its helper key any more; the scaler replaces it",
+		);
+	}
+}
+
+function helperError(message: string) {
+	return new ConnectorError("pool-image-helper", message);
+}
+
+export function imageHelperPath(path: string | undefined) {
+	if (process.platform !== "linux") {
+		throw helperError(
+			"Snapshot pairing needs the pool image's privileged helper, which is only available on Linux. "
+				+ "Use a Linux pool image with the helper, or keep snapshot images off for this pool.",
+		);
+	}
+	if (!path) {
+		throw helperError(
+			"Snapshot pairing needs the pool image's privileged helper. "
+				+ "Set --image-helper PATH or CHOPIN_IMAGE_HELPER to its Unix socket.",
+		);
+	}
+	return path;
+}
+
+function object(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: undefined;
+}
+
+function decode(text: string) {
+	try {
+		return object(JSON.parse(text));
+	} catch {
+		return undefined;
+	}
+}
+
+export function imageChallenge(value: unknown) {
+	let challenge = object(value);
+	let payload = challenge?.payload;
+	let expiresAt = typeof payload === "string" && payload.length <= MAX_REQUEST_BYTES
+		? decode(Buffer.from(payload, "base64url").toString("utf8"))?.expiresAt
+		: undefined;
+	if (
+		challenge?.v !== 1 || typeof challenge.keyId !== "string"
+		|| typeof challenge.signature !== "string" || typeof expiresAt !== "number"
+		|| !Number.isSafeInteger(expiresAt)
+	) {
+		throw helperError("Chopin returned an invalid pool image challenge. Check the server version.");
+	}
+	return { challenge, expiresAt };
+}
+
+function malformed() {
+	return helperError(
+		"The pool image helper returned an invalid reply. Check the helper's service logs.",
+	);
+}
+
+export function imageDocument(value: unknown) {
+	let document = object(value);
+	if (
+		document?.encoding !== "pkcs7" || typeof document.signature !== "string" || !document.signature
+	) {
+		throw malformed();
+	}
+	return document;
+}
+
+export async function askImageHelper(
+	path: string,
+	request: { op: string; challenge?: Record<string, unknown> },
+	signal: AbortSignal,
+	expiresAt = Infinity,
+) {
+	let line = Buffer.from(`${JSON.stringify(request)}\n`);
+	if (line.length > MAX_REQUEST_BYTES) {
+		throw helperError("The pool image challenge is too large. Check the server version.");
+	}
+	let time = Math.min(HELPER_TIMEOUT_MS, expiresAt - Date.now());
+	if (time <= 0) {
+		throw helperError("The pool image challenge expired. Check the VM and server clocks.");
+	}
+	signal.throwIfAborted();
+	let deadline = AbortSignal.timeout(time);
+	let socket: Socket | undefined;
+	let chunks: Buffer[] = [];
+	let size = 0;
+	let complete = false;
+	try {
+		socket = createConnection({ path, signal: AbortSignal.any([signal, deadline]) });
+		socket.write(line);
+		for await (let chunk of socket as AsyncIterable<Buffer>) {
+			size += chunk.length;
+			if (complete || size > MAX_REPLY_BYTES) throw malformed();
+			let newline = chunk.indexOf(0x0a);
+			if (newline !== -1 && newline !== chunk.length - 1) throw malformed();
+			complete = newline !== -1;
+			chunks.push(chunk);
+		}
+	} catch (error) {
+		signal.throwIfAborted();
+		if (error instanceof ConnectorError) throw error;
+		if (deadline.aborted) {
+			throw helperError("The pool image helper didn't answer in time. Check its service logs.");
+		}
+		throw helperError(
+			"Can't reach the pool image helper. Start its service and check --image-helper or CHOPIN_IMAGE_HELPER.",
+		);
+	} finally {
+		socket?.destroy();
+	}
+	if (!complete) throw malformed();
+	let reply;
+	try {
+		reply = decode(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+	} catch {
+		throw malformed();
+	}
+	if (reply?.ok === false) {
+		if (reply.code === "paired") throw new PoolImageReplacement("paired");
+		if (reply.code === "imds-unavailable") {
+			throw helperError(
+				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
+			);
+		}
+		if (reply.code === "caller-refused") {
+			throw helperError(
+				"The pool image helper refused this connector. Run the connector in the boot unit or service allowed by the helper.",
+			);
+		}
+		throw helperError(
+			"The pool image helper refused the request. Check the helper's service logs.",
+		);
+	}
+	if (reply?.ok !== true || reply.op !== request.op) throw malformed();
+	return reply;
+}

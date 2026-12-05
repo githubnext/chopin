@@ -477,12 +477,14 @@ test("an Azure VM pairs into the pool with its managed identity's token from its
 	).rejects.toThrow(
 		"It needs an Azure VM with a managed identity.",
 	);
-	let asked: unknown[] = [];
+	let asked: Array<[string, string]> = [];
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
-			asked.push(await request.json());
+			let path = new URL(request.url).pathname;
+			asked.push([path, await request.text()]);
+			if (path === "/api/connector/version") return Response.json({});
 			return Response.json({ token: MACHINE_TOKEN });
 		},
 	});
@@ -496,10 +498,18 @@ test("an Azure VM pairs into the pool with its managed identity's token from its
 			directory: home,
 			output: createOutput(sink, sink, {}),
 			signal: new AbortController().signal,
-			attestation: jwt,
+			attestation: {
+				legacy: () => vmIdentity("https://management.azure.com/", { endpoint }),
+				helperPath: join(home, "unused.sock"),
+				resourceId:
+					"/subscriptions/sub/resourceGroups/pool/providers/Microsoft.Compute/virtualMachines/vm",
+			},
 		}),
 	).toBe(MACHINE_TOKEN);
-	expect(asked).toEqual([{ pool: true, attestation: jwt }]);
+	expect(asked).toEqual([
+		["/api/connector/version", ""],
+		["/api/connector/pairings", `{"pool":true,"attestation":"${jwt}"}`],
+	]);
 	expect(JSON.parse(await readFile(machineFile(home), "utf8")).servers[url].pool).toBe(true);
 	expect(await readFile(machineFile(home), "utf8")).not.toContain(jwt);
 });

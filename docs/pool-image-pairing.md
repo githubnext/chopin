@@ -54,6 +54,29 @@ For legacy Windows VMs, send `{ "resourceId": armId, "os": "windows" }` to `POST
 
 For Linux, UUID removal replaces name fencing. To supersede a name fence recorded before this protocol, send `createdAt` on the mapping `PUT`, from the VM's `properties.timeCreated` in Azure inventory. Use an ISO 8601 UTC timestamp, such as `2026-01-01T12:00:00Z`. The VM must have been created strictly after the fence, or after the machine's revocation if it paired without a UUID. Chopin refuses malformed timestamps and timestamps more than 30 seconds ahead of its clock. It also refuses a burned UUID, regardless of the timestamp. You can omit `createdAt` when the resource has no legacy fence.
 
+## Pair a Linux pool VM on first boot
+
+When the server advertises snapshot images for Linux, `chopin connect --pool --attest` uses the pool image's privileged helper. The connector doesn't read the Azure Instance Metadata Service (IMDS) on this path. Windows keeps its existing Azure managed-identity pairing when the server advertises snapshot images only for Linux.
+
+Before boot, stage [the pool image](chopin-cli.md#2-stage-the-image---prepare) and configure its privileged helper with the identity and audience for pairing. Set `CHOPIN_POOL_RESOURCE_ID` to the full Azure resource ID supplied by provisioning for this VM. Set `CHOPIN_IMAGE_HELPER` to the helper's Unix socket path. Neither has a default.
+
+- To pass the resource ID and socket as flags instead, run this command on the prepared VM:
+
+  ```sh
+  chopin connect --pool --attest AUDIENCE --capability size:8 \
+    --pool-resource-id RESOURCE_ID --image-helper SOCKET_PATH --install-service
+  ```
+
+  Replace the following values:
+
+  - `AUDIENCE`: The audience configured for Azure pairing, such as `https://management.azure.com/`.
+  - `RESOURCE_ID`: The full Azure resource ID for this VM from provisioning, not its name or UUID.
+  - `SOCKET_PATH`: The local Unix socket path from the pool image's helper configuration.
+
+A flag takes precedence over its matching environment variable. If the helper isn't configured or the socket isn't reachable, the connector stops instead of reading IMDS. After a successful run, check `chopin status` for the connection and installed service.
+
+The connector doesn't log or save the Azure token or document. It saves the machine token that Chopin returns, then registers the helper key before opening a connection. If it doesn't get confirmation of key registration, the next `connect` resumes registration with a fresh challenge. Keep the socket configured for that attempt. If the helper reports that the VM's pairing token was already used, or the server refuses key registration because the VM was leased or has a different key, the command exits with code `3`. Stop retrying that VM and let the scaler replace it. If the helper couldn't read Azure metadata, the command exits with code `1`; the boot process can try again.
+
 ## Connector protocol
 
 The connector uses this protocol only when the server advertises `snapshotImages: true` and lists its operating system in `snapshotImagesOs`. The connector sends its usual protocol headers on every call. Challenges use the [pool signed-object format](pool-signed-objects.md). Each challenge contains a 10-digit decimal `nonce` string; preserve any leading zeros. Each challenge expires within five minutes. Make the following requests in order:
