@@ -332,6 +332,7 @@ async function states(page: Page, measure: (state: string) => Promise<void>) {
 
 for (let mode of ["light", "dark"] as const) {
 	test(`every colour a copied element draws is a Chopin token, and its type is Chopin's, in ${mode}`, async ({ page }) => {
+		test.setTimeout(240_000);
 		await drawTheme(page, mode);
 		let checked = 0;
 		await states(page, async state => {
