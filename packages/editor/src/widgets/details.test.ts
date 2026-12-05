@@ -14,7 +14,11 @@ import * as Y from "yjs";
 
 import {
 	$createCalloutNode,
+	$createColumnNode,
+	$createColumnsNode,
 	$createDetailsNode,
+	$createTabNode,
+	$createTabsNode,
 	$isDetailsNode,
 	DetailsNode,
 	exportPlan,
@@ -164,6 +168,51 @@ describe("a disclosure kept in shape", () => {
 			'<Details summary="Outer">\n  Kept.\n</Details>\n\n'
 				+ `<Callout id="${ID}" type="note">\n  Called out.\n</Callout>\n\n`
 				+ '<Details summary="Inner">\n  Nested.\n</Details>\n',
+		);
+	});
+
+	it("moves what it may not hold out past every container that may not hold it either", () => {
+		let instance = editor(
+			`<Callout id="${ID}" type="note">\n  <Details summary="Steps">\n    Kept.\n  </Details>\n\n  After.\n</Callout>\n\n`
+				+ `<Columns id="01K0N4W3B7P27CBAEC7A8C8WEB">\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WEC">\n    <Details summary="Left">\n      Kept.\n    </Details>\n  </Column>\n\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WED">\n    Right.\n  </Column>\n</Columns>\n`,
+		);
+		let paragraph = (text: string) => $createParagraphNode().append($createTextNode(text));
+		change(instance, () => {
+			let [inCallout, inColumn] = $nodesOfType(DetailsNode);
+			inCallout!.append(
+				$createCalloutNode("01K0N4W3B7P27CBAEC7A8C8WEE", "tip").append(paragraph("Called out.")),
+				$createColumnsNode("01K0N4W3B7P27CBAEC7A8C8WEF").append(
+					$createColumnNode("01K0N4W3B7P27CBAEC7A8C8WEG").append(paragraph("One.")),
+					$createColumnNode("01K0N4W3B7P27CBAEC7A8C8WEH").append(paragraph("Two.")),
+				),
+			);
+			inColumn!.append(
+				$createTabsNode("01K0N4W3B7P27CBAEC7A8C8WEJ").append(
+					$createTabNode("01K0N4W3B7P27CBAEC7A8C8WEK", "Tab").append(paragraph("Tabbed.")),
+				),
+			);
+		});
+		instance.getEditorState().read(() => {
+			expect($getRoot().getChildren().map(node => node.getType())).toEqual([
+				"plan-callout",
+				"plan-callout",
+				"plan-columns",
+				"plan-columns",
+				"plan-tabs",
+			]);
+		});
+		expect(saved(instance)).toBe(
+			`<Callout id="${ID}" type="note">\n  <Details summary="Steps">\n    Kept.\n  </Details>\n\n  After.\n</Callout>\n\n`
+				+ `<Callout id="01K0N4W3B7P27CBAEC7A8C8WEE" type="tip">\n  Called out.\n</Callout>\n\n`
+				+ `<Columns id="01K0N4W3B7P27CBAEC7A8C8WEF">\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WEG">\n    One.\n  </Column>\n\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WEH">\n    Two.\n  </Column>\n</Columns>\n\n`
+				+ `<Columns id="01K0N4W3B7P27CBAEC7A8C8WEB">\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WEC">\n    <Details summary="Left">\n      Kept.\n    </Details>\n  </Column>\n\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WED">\n    Right.\n  </Column>\n</Columns>\n\n`
+				+ `<Tabs id="01K0N4W3B7P27CBAEC7A8C8WEJ">\n  <Tab id="01K0N4W3B7P27CBAEC7A8C8WEK" label="Tab">\n    Tabbed.\n  </Tab>\n</Tabs>\n`,
 		);
 	});
 

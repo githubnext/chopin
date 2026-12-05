@@ -400,6 +400,15 @@ export function lookup(name: string | null | undefined): Component | undefined {
 	return Object.hasOwn(COMPONENTS, name) ? COMPONENTS[name] : undefined;
 }
 
+/**
+ * Whether a component may sit inside these components, outermost first: none of them forbids
+ * it, and one that must be top-level sits inside none.
+ */
+export function mayNest(name: string, within: readonly string[]): boolean {
+	if (lookup(name)?.topLevel && within.length > 0) return false;
+	return !within.some(outer => lookup(outer)?.forbids?.includes(name));
+}
+
 /** MDAST node types the dialect accepts outside of custom components. */
 export const NODES: readonly string[] = Object.freeze([
 	"root",

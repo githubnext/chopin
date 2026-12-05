@@ -3,6 +3,8 @@
 import { $createParagraphNode, $nodesOfType, COLLABORATION_TAG, HISTORIC_TAG } from "lexical";
 import { CalloutNode } from "@chopin/dialect";
 
+import { $restate } from "./restate";
+
 import type { ElementNode, LexicalEditor } from "lexical";
 
 function $normalizeCalloutChildren(callout: CalloutNode): void {
@@ -16,7 +18,7 @@ function $normalizeCalloutChildren(callout: CalloutNode): void {
 			paragraph = $createParagraphNode();
 			child.insertBefore(paragraph);
 		}
-		paragraph.append(child);
+		paragraph.append($restate(child));
 	}
 }
 

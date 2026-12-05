@@ -6,13 +6,13 @@ import type { LexicalNode, LexicalUpdateJSON, SerializedLexicalNode, Spread } fr
 import type { LexicalExportVisitor, MdastImportVisitor } from "@mdxeditor/editor";
 import type { MdxJsxFlowElement } from "mdast-util-mdx-jsx";
 
-let experimentState = createState("experiment-reference", {
+export const experimentState = createState("experiment-reference", {
 	parse: (value: unknown) => typeof value === "string" ? value : "",
 });
-let viewState = createState("experiment-view", {
+export const viewState = createState("experiment-view", {
 	parse: (value: unknown) => typeof value === "string" ? value : "",
 });
-let decisionState = createState("experiment-decision", {
+export const experimentDecisionState = createState("experiment-decision", {
 	parse: (value: unknown) => typeof value === "string" ? value : "",
 });
 type Serialized = Spread<
@@ -40,14 +40,14 @@ export class ExperimentNode extends DecoratorNode<unknown> {
 		return $getState(this, viewState);
 	}
 	getDecision() {
-		return $getState(this, decisionState);
+		return $getState(this, experimentDecisionState);
 	}
 	setReference(id: string, experiment: string, view: string, decision: string) {
 		let node = this.getWritable();
 		$setState(node, idState, id);
 		$setState(node, experimentState, experiment);
 		$setState(node, viewState, view);
-		$setState(node, decisionState, decision);
+		$setState(node, experimentDecisionState, decision);
 		return node;
 	}
 	override exportJSON(): Serialized {

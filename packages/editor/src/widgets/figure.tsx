@@ -17,7 +17,6 @@ import {
 	$isElementNode,
 	$isParagraphNode,
 	$isRangeSelection,
-	$isRootNode,
 	COMMAND_PRIORITY_HIGH,
 	DELETE_CHARACTER_COMMAND,
 	DELETE_LINE_COMMAND,
@@ -31,26 +30,22 @@ import {
 	$createFigureCaptionNode,
 	$createFigureNode,
 	$isBlankCaption,
-	$isCalloutNode,
-	$isColumnNode,
-	$isDetailsNode,
 	$isFigureBody,
 	$isFigureCaptionNode,
 	$isFigureNode,
 	$isImageNode,
-	$isTabNode,
 	FigureCaptionNode,
 	FigureNode,
 } from "@chopin/dialect";
 
+import { $isBlockHost } from "./block-hosts";
 import { $restate } from "./restate";
 
 import type { ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";
 
-/** Where a figure may sit: among the document's own blocks, or a callout's, column's, tab's or disclosure's. */
+/** Where a figure may sit: anywhere blocks sit side by side. */
 function $holdsFigures(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
-		|| $isDetailsNode(node);
+	return $isBlockHost(node);
 }
 
 /** An image alone in its paragraph or a fenced block, where a figure may sit, without a caption yet. */

@@ -78,6 +78,8 @@ import { $isDocumentTitle } from "../document-title";
 import { $liveRangeSelection } from "../live-selection";
 import { isApplePlatform } from "../toolbar/shortcut";
 import { $plainBlock, $serializeBlock } from "./block-keys";
+import { $isBlockHost } from "./block-hosts";
+import { $restate } from "./restate";
 import { leftCode } from "./code-keys";
 
 import type { EditorState, ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";
@@ -92,8 +94,7 @@ function $isWrapper(node: LexicalNode): boolean {
 }
 
 function $holdsBlocks(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
-		|| $isDetailsNode(node) || $isListNode(node);
+	return $isBlockHost(node) || $isListNode(node);
 }
 
 /** Whether a node is a block that can be selected as one. */
@@ -197,12 +198,7 @@ export function $removeBlocks(blocks: readonly LexicalNode[]): boolean {
 	}
 	for (let parent of parents) {
 		if (!parent.isAttached() || parent.getChildrenSize() > 0) continue;
-		if (
-			$isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)
-			|| $isDetailsNode(parent)
-		) {
-			parent.append($createParagraphNode());
-		}
+		if ($isBlockHost(parent) && !$isRootNode(parent)) parent.append($createParagraphNode());
 	}
 	let root = $getRoot();
 	if (root.getChildren().every($isDocumentTitle)) root.append($createParagraphNode());
@@ -246,15 +242,12 @@ export function $moveBlocks(blocks: readonly LexicalNode[], direction: "up" | "d
 		index === 0 || block.getPreviousSibling()?.is(blocks[index - 1]!)
 	);
 	if (!run) return false;
-	if (direction === "up") {
-		let previous = first.getPreviousSibling();
-		if (!previous || $isDocumentTitle(previous)) return false;
-		last.insertAfter(previous);
-	} else {
-		let next = last.getNextSibling();
-		if (!next) return false;
-		first.insertBefore(next);
-	}
+	let passed = direction === "up" ? first.getPreviousSibling() : last.getNextSibling();
+	if (!passed || $isDocumentTitle(passed)) return false;
+	// Moved siblings are written to the shared document anew, with only the state this client has read.
+	for (let block of [...blocks, passed]) $restate(block);
+	if (direction === "up") last.insertAfter(passed);
+	else first.insertBefore(passed);
 	return true;
 }
 

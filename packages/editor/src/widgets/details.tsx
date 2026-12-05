@@ -21,24 +21,25 @@ import {
 	$getNodeByKey,
 	$getSelection,
 	$isRangeSelection,
-	$isRootNode,
+	$setSelection,
 	COMMAND_PRIORITY_EDITOR,
 	createCommand,
 } from "lexical";
 import {
+	$componentsAround,
 	$createDetailsNode,
-	$isCalloutNode,
-	$isColumnNode,
-	$isColumnsNode,
 	$isDetailsNode,
-	$isTabNode,
+	componentOf,
+	DETAILS,
 	DetailsNode,
 	limits,
+	mayNest,
 } from "@chopin/dialect";
 import { ChevronIcon } from "@chopin/icons";
 
 import { useElements, useNodeList } from "../node-list";
 import { pastePlainTitle, plainTitle } from "./plain-title";
+import { $isBlockHost } from "./block-hosts";
 import { $restate } from "./restate";
 
 import type { LexicalCommand, LexicalEditor, LexicalNode, NodeKey } from "lexical";
@@ -63,12 +64,13 @@ const UNTITLED = "Details";
 
 /** Where a disclosure may sit: among the document's own blocks, or a callout's, column's or tab's. */
 function $holdsDisclosures(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node);
+	return $isBlockHost(node) && !$isDetailsNode(node);
 }
 
-/** What a disclosure may not hold. */
-function $outside(node: LexicalNode): boolean {
-	return $isDetailsNode(node) || $isCalloutNode(node) || $isColumnsNode(node);
+/** Whether a disclosure where `at` is may hold a block: neither it nor anything around it forbids it. */
+function $mayHold(at: LexicalNode, block: LexicalNode): boolean {
+	let name = componentOf(block);
+	return !name || mayNest(name, [...$componentsAround(at), DETAILS]);
 }
 
 /** Whether a run of sibling blocks may go in a disclosure together, where they are. */
@@ -77,7 +79,7 @@ export function $canDisclose(blocks: readonly LexicalNode[]): boolean {
 	if (!first || !$holdsDisclosures(first.getParent())) return false;
 	let parent = first.getParent();
 	return blocks.every((block, index) =>
-		block.getParent() === parent && !$outside(block)
+		block.getParent() === parent && $mayHold(first, block)
 		&& (index === 0 || block.getPreviousSibling()?.is(blocks[index - 1]!))
 	);
 }
@@ -118,21 +120,28 @@ export function $normalizeDetails(details: DetailsNode): void {
 		return;
 	}
 	let paragraph: ReturnType<typeof $createParagraphNode> | undefined;
-	let after: LexicalNode = details;
+	let after = new Map<string, LexicalNode>();
 	for (let child of details.getChildren()) {
 		if (child.isInline()) {
 			if (!paragraph) {
 				paragraph = $createParagraphNode();
 				child.insertBefore(paragraph);
 			}
-			paragraph.append(child);
+			paragraph.append($restate(child));
 			continue;
 		}
 		paragraph = undefined;
-		if ($outside(child)) {
-			after.insertAfter($restate(child));
-			after = child;
+		if ($mayHold(details, child)) continue;
+		// Out past every container that may not hold it either, as far as the document itself.
+		let name = componentOf(child)!;
+		let at: LexicalNode = details;
+		let host = at.getParentOrThrow();
+		while (!($isBlockHost(host) && mayNest(name, $componentsAround(at)))) {
+			at = host;
+			host = host.getParentOrThrow();
 		}
+		(after.get(host.getKey()) ?? at).insertAfter($restate(child));
+		after.set(host.getKey(), child);
 	}
 	if (details.getChildrenSize() === 0) details.append($createParagraphNode());
 }
@@ -244,7 +253,7 @@ const Row = memo(function Row(
 		open: boolean;
 		disabled?: boolean;
 		editor: LexicalEditor;
-		onToggle: (key: string) => void;
+		onToggle: (key: string, open: boolean) => void;
 	},
 ) {
 	let label = disclosure.summary.trim() || UNTITLED;
@@ -254,7 +263,7 @@ const Row = memo(function Row(
 			aria-expanded={open}
 			aria-label={disabled ? undefined : label}
 			className="plan-details-toggle"
-			onClick={() => onToggle(disclosure.key)}
+			onClick={() => onToggle(disclosure.key, open)}
 			onKeyDown={event => event.stopPropagation()}
 			type="button"
 		>
@@ -296,13 +305,20 @@ export function DetailsPlugin() {
 		return editor.registerUpdateListener(update);
 	}, [editor]);
 
-	let toggle = useCallback((key: string) =>
+	let toggle = useCallback((key: string, open: boolean) => {
 		setOpened(previous => {
 			let next = new Set(previous);
-			if (next.has(key)) next.delete(key);
+			if (open) next.delete(key);
 			else next.add(key);
 			return next;
-		}), []);
+		});
+		// A caret in its blocks holds a disclosure open, so closing it takes the caret out of them.
+		if (open) {
+			editor.update(() => {
+				if ($carets().has(key)) $setSelection(null);
+			});
+		}
+	}, [editor]);
 
 	// Mirrored onto the disclosure's own element; Lexical leaves attributes it does not own alone.
 	useLayoutEffect(() => {

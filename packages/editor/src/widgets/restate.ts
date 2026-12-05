@@ -1,22 +1,28 @@
-import { $isElementNode } from "lexical";
+import { $getState, $isElementNode } from "lexical";
+import { PLAN_STATES } from "@chopin/dialect";
 
 import type { LexicalNode } from "lexical";
 
 /**
- * Set a moved node's state again, and that of everything in it.
+ * Read every state a node holds unread.
  *
- * Lexical's Yjs binding writes a moved node into the shared document anew, and writes only the
- * node state this client has read or set; a node that arrived from Yjs and was never read
- * carries its state unread. Moved as it was, an image reached every other client, the server
- * included, with no source, which the server refuses, and a fence with no language. Setting each
- * value again makes all of it this client's to write.
+ * A node that arrives through Yjs keeps its state as raw values until something reads them.
+ * Lexical's Yjs binding writes a node anew whenever it moves, and then writes only the state this
+ * client has read: moved unread, an image reached every other client, the server included, with
+ * no source, which the server refuses, a fence with no language and a disclosure with no summary.
+ * Reading it with its config makes it this client's to write.
  */
-export function $restate(node: LexicalNode): LexicalNode {
-	if (node.getLatest().__state) {
-		node.getWritable().updateFromJSON(
-			node.exportJSON() as Parameters<typeof node.updateFromJSON>[0],
-		);
+function $knowState(node: LexicalNode): void {
+	let [unread] = node.getLatest().__state?.getInternalState() ?? [];
+	for (let key of Object.keys(unread ?? {})) {
+		let config = PLAN_STATES.get(key);
+		if (config) $getState(node, config);
 	}
+}
+
+/** Read the state of a node about to move, and of everything in it. */
+export function $restate<T extends LexicalNode>(node: T): T {
+	$knowState(node);
 	if ($isElementNode(node)) { for (let child of node.getChildren()) $restate(child); }
 	return node;
 }

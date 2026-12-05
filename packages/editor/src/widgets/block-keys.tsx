@@ -23,7 +23,6 @@ import {
 	$isDecoratorNode,
 	$isElementNode,
 	$isParagraphNode,
-	$isRootNode,
 	$parseSerializedNode,
 	$setSelection,
 	COMMAND_PRIORITY_CRITICAL,
@@ -33,24 +32,19 @@ import {
 	KEY_DOWN_COMMAND,
 	OUTDENT_CONTENT_COMMAND,
 } from "lexical";
-import {
-	$isCalloutNode,
-	$isCodeBlockNode,
-	$isColumnNode,
-	$isMathNode,
-	$isTabNode,
-} from "@chopin/dialect";
+import { $isCodeBlockNode, $isMathNode } from "@chopin/dialect";
 
 import { $isDocumentTitle } from "../document-title";
 import { $liveRangeSelection, $syncLiveRangeSelection } from "../live-selection";
 import { isApplePlatform } from "../toolbar/shortcut";
+import { $isBlockHost } from "./block-hosts";
+import { $restate } from "./restate";
 
 import type { LexicalEditor, LexicalNode, SerializedLexicalNode } from "lexical";
 
 /** Where blocks sit side by side, so one can move among the others. */
 function $holdsBlocks(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
-		|| $isListNode(node);
+	return $isBlockHost(node) || $isListNode(node);
 }
 
 /** The block the caret is in, if it is one that moves. */
@@ -67,6 +61,9 @@ export function $caretBlock(editor?: LexicalEditor): LexicalNode | undefined {
 export function $moveBlock(block: LexicalNode, direction: "up" | "down"): boolean {
 	let neighbour = direction === "up" ? block.getPreviousSibling() : block.getNextSibling();
 	if (!neighbour || $isDocumentTitle(neighbour)) return false;
+	// Moved siblings are written to the shared document anew, with only the state this client has read.
+	$restate(block);
+	$restate(neighbour);
 	if (direction === "up") neighbour.insertBefore(block);
 	else neighbour.insertAfter(block);
 	return true;

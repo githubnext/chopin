@@ -13,6 +13,7 @@ import {
 
 import { $isColumnNode, $isColumnsNode } from "@chopin/dialect";
 import { useElements, useNodeList } from "../node-list";
+import { $restate } from "./restate";
 
 import type { ColumnsNode } from "@chopin/dialect";
 import type { LexicalNode } from "lexical";
@@ -24,7 +25,7 @@ export function $unwrapColumns(columns: ColumnsNode): void {
 	let moved: LexicalNode[] = [];
 	for (let column of columns.getChildren().filter($isColumnNode)) {
 		for (let block of column.getChildren()) {
-			columns.insertBefore(block);
+			columns.insertBefore($restate(block));
 			moved.push(block);
 		}
 	}
