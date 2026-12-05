@@ -538,6 +538,53 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("binds a grant to a DPoP key only when its code is redeemed, and keeps it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let who = await person(storage);
+				let client = app();
+				let bound = approval(who, client.id);
+				let unbound = approval(who, client.id);
+				for (let grant of [bound, unbound]) {
+					expect(await storage.oauth.approve(grant, client)).toBe(true);
+				}
+				expect(await storage.oauth.redeem(bound.id, AT, "thumbprint-a")).toBe(true);
+				expect(await storage.oauth.redeem(bound.id, AT, "thumbprint-b")).toBe(false);
+				expect(await storage.oauth.redeem(unbound.id, AT)).toBe(true);
+				expect(await storage.oauth.rotate(bound.id, 1, later(MINUTE))).toBe(true);
+				expect((await storage.oauth.grant(bound.id))?.dpopJkt).toBe("thumbprint-a");
+				expect(await storage.oauth.grant(unbound.id)).not.toHaveProperty("dpopJkt");
+				expect(
+					(await storage.oauth.list(who.userId)).map(found => [found.id, found.dpopJkt]).toSorted(),
+				).toEqual([[bound.id, "thumbprint-a"], [unbound.id, undefined]].toSorted());
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("takes a DPoP proof's first use once, among callers at the same time, until swept", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let proof = digest();
+				let other = digest();
+				let [first, second] = await Promise.all([
+					storage.oauth.spendProof(proof, later(10 * MINUTE)),
+					storage.oauth.spendProof(proof, later(10 * MINUTE)),
+				]);
+				expect([first, second].toSorted()).toEqual([false, true]);
+				expect(await storage.oauth.spendProof(other, later(20 * MINUTE))).toBe(true);
+
+				await storage.oauth.sweep(later(10 * MINUTE - 1));
+				expect(await storage.oauth.spendProof(proof, later(30 * MINUTE))).toBe(false);
+				// A shared database may hold other tests' rows, which go too.
+				expect(await storage.oauth.sweep(later(10 * MINUTE))).toBeGreaterThanOrEqual(1);
+				expect(await storage.oauth.spendProof(proof, later(30 * MINUTE))).toBe(true);
+				expect(await storage.oauth.spendProof(other, later(30 * MINUTE))).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("forgets ended grants, unredeemed codes, unused clients and old sign-outs", async () => {
 			let storage = await openedStorage(factory);
 			try {

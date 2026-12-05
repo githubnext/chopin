@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createHmac } from "node:crypto";
+import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { registerAuthRoutes } from "../auth/routes";
 import { Router } from "../http/router";
@@ -17,6 +18,7 @@ import {
 } from "./exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "./exchange";
 
+import type { JWK } from "jose";
 import type { AuthConfig } from "../auth/config";
 import type {
 	GitHub,
@@ -39,6 +41,31 @@ const CONFIG: AuthConfig = {
 	encryptionKey: new Uint8Array(32).fill(9),
 };
 const VERIFIER = "verifier-verifier-verifier-verifier-verifier-0123";
+
+type ProofKey = { privateKey: CryptoKey; jwk: JWK; alg: string };
+
+async function proofKey(alg: "ES256" | "Ed25519" | "EdDSA" = "ES256"): Promise<ProofKey> {
+	let { privateKey, publicKey } = await generateKeyPair(alg, { extractable: true });
+	return { privateKey, jwk: await exportJWK(publicKey), alg };
+}
+
+/** A DPoP proof for a token request at `now`, signed by `key`; `claims` and `header` override. */
+async function proof(
+	key: ProofKey,
+	now: Date,
+	claims: Record<string, unknown> = {},
+	header: Record<string, unknown> = {},
+): Promise<string> {
+	return new SignJWT({
+		jti: crypto.randomUUID(),
+		htm: "POST",
+		htu: `${ORIGIN}/oauth/token`,
+		iat: Math.floor(now.getTime() / 1_000),
+		...claims,
+	})
+		.setProtectedHeader({ alg: key.alg, typ: "dpop+jwt", jwk: key.jwk, ...header })
+		.sign(key.privateKey);
+}
 
 async function challengeOf(verifier: string): Promise<string> {
 	let digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
@@ -129,9 +156,8 @@ function form(values: Record<string, string>, headers: Record<string, string> = 
 	};
 }
 
-function setup(config: AuthConfig = CONFIG) {
+function setup(config: AuthConfig = CONFIG, storage = new MemoryStorage()) {
 	let now = new Date("2026-09-01T09:00:00.000Z");
-	let storage = new MemoryStorage();
 	let github = new FakeGitHub();
 	let router = new Router();
 	let lease = { writing: true };
@@ -217,7 +243,11 @@ function setup(config: AuthConfig = CONFIG) {
 	}
 
 	/** A person approves `clientId` and the app redeems the code: its tokens. */
-	async function connect(clientId: string, scope = "documents:read documents:write") {
+	async function connect(
+		clientId: string,
+		scope = "documents:read documents:write",
+		headers: Record<string, string> = {},
+	) {
 		let challenge = await challengeOf(VERIFIER);
 		let path = authorizePath(clientId, { scope }, challenge);
 		let { cookie, resume, response } = await signIn(path);
@@ -243,7 +273,7 @@ function setup(config: AuthConfig = CONFIG) {
 				code_verifier: VERIFIER,
 				redirect_uri: "http://127.0.0.1:43123/callback",
 				resource: RESOURCE,
-			}),
+			}, headers),
 		);
 		expect(token.status).toBe(200);
 		let tokens = (await token.json()) as {
@@ -264,14 +294,18 @@ function setup(config: AuthConfig = CONFIG) {
 		});
 	}
 
-	async function refresh(clientId: string, refreshToken: string): Promise<Response> {
+	async function refresh(
+		clientId: string,
+		refreshToken: string,
+		headers: Record<string, string> = {},
+	): Promise<Response> {
 		return handle(
 			"/oauth/token",
 			form({
 				grant_type: "refresh_token",
 				client_id: clientId,
 				refresh_token: refreshToken,
-			}),
+			}, headers),
 		);
 	}
 
@@ -340,6 +374,7 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
+			dpop_signing_alg_values_supported: ["ES256", "Ed25519", "EdDSA"],
 			scopes_supported: [
 				"documents:read",
 				"documents:write",
@@ -2970,5 +3005,369 @@ describe("Connected apps", () => {
 			local: { installation: "test", credentialsDir: "/nonexistent", port: 8787 },
 		});
 		expect((await handle("/api/oauth/grants")).status).toBe(404);
+	});
+});
+
+describe("refresh tokens bound to a client's key with DPoP", () => {
+	it("binds a grant to the key that redeemed its code: each refresh needs a proof by that key", async () => {
+		let { register, connect, refresh, mcp, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let first = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		expect(first.token_type).toBe("Bearer");
+		expect((await mcp(first.access_token, LIST)).status).toBe(200);
+
+		// A stolen refresh token alone, or with a proof by another key, gets nothing and ends nothing.
+		let stolen: Record<string, string>[] = [
+			{},
+			{ dpop: await proof(await proofKey(), clock.now) },
+		];
+		for (let headers of stolen) {
+			let refused = await refresh(clientId, first.refresh_token, headers);
+			expect(refused.status).toBe(400);
+			expect(await refused.json()).toMatchObject({ error: "invalid_grant" });
+		}
+		expect((await mcp(first.access_token, LIST)).status).toBe(200);
+
+		let rotated = await refresh(clientId, first.refresh_token, {
+			dpop: await proof(key, clock.now),
+		});
+		expect(rotated.status).toBe(200);
+		let second = (await rotated.json()) as { refresh_token: string; token_type: string };
+		expect(second.token_type).toBe("Bearer");
+		expect(second.refresh_token).not.toBe(first.refresh_token);
+		expect((await refresh(clientId, second.refresh_token)).status).toBe(400);
+		expect(
+			(await refresh(clientId, second.refresh_token, { dpop: await proof(key, clock.now) })).status,
+		).toBe(200);
+	});
+
+	it("gives a lost answer's retry the same successor only with a proof by the grant's key", async () => {
+		let { register, connect, refresh, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let first = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let second = (await (await refresh(clientId, first.refresh_token, {
+			dpop: await proof(key, clock.now),
+		})).json()) as { refresh_token: string };
+
+		clock.advance(30_000);
+		let copied = await refresh(clientId, first.refresh_token);
+		expect(await copied.json()).toMatchObject({ error: "invalid_grant" });
+		let retried = (await (await refresh(clientId, first.refresh_token, {
+			dpop: await proof(key, clock.now),
+		})).json()) as { refresh_token: string };
+		expect(retried.refresh_token).toBe(second.refresh_token);
+
+		// Two refreshes at once, each with its own proof, both get the one successor.
+		let [a, b] = await Promise.all([
+			refresh(clientId, second.refresh_token, { dpop: await proof(key, clock.now) }),
+			refresh(clientId, second.refresh_token, { dpop: await proof(key, clock.now) }),
+		]);
+		let [third, alsoThird] = await Promise.all([a.json(), b.json()]) as { refresh_token: string }[];
+		expect(third!.refresh_token).toBe(alsoThird!.refresh_token);
+	});
+
+	it("still ends a bound grant when its key brings back an older refresh token", async () => {
+		let { register, connect, refresh, mcp, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let first = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let latest = first.refresh_token;
+		for (let step = 0; step < 2; step++) {
+			let rotated = await refresh(clientId, latest, { dpop: await proof(key, clock.now) });
+			latest = ((await rotated.json()) as { refresh_token: string }).refresh_token;
+		}
+		// Without the key the old token changes nothing; with it, the reuse ends the grant.
+		expect((await refresh(clientId, first.refresh_token)).status).toBe(400);
+		expect((await mcp(first.access_token, LIST)).status).toBe(200);
+		let reused = await refresh(clientId, first.refresh_token, {
+			dpop: await proof(key, clock.now),
+		});
+		expect(await reused.json()).toMatchObject({ error: "invalid_grant" });
+		expect((await mcp(first.access_token, LIST)).status).toBe(401);
+		expect(
+			(await refresh(clientId, latest, { dpop: await proof(key, clock.now) })).status,
+		).toBe(400);
+	});
+
+	it("refuses a proof used before, at any server sharing the storage, and changes nothing", async () => {
+		let storage = new MemoryStorage();
+		let { register, connect, refresh, clock } = setup(CONFIG, storage);
+		let other = setup(CONFIG, storage);
+		let clientId = await register();
+		let key = await proofKey();
+		let used = await proof(key, clock.now);
+		let first = await connect(clientId, undefined, { dpop: used });
+
+		for (let replay of [refresh, other.refresh]) {
+			let refused = await replay(clientId, first.refresh_token, { dpop: used });
+			expect(refused.status).toBe(400);
+			expect(await refused.json()).toMatchObject({ error: "invalid_dpop_proof" });
+		}
+		let fresh = await proof(key, clock.now);
+		expect((await other.refresh(clientId, first.refresh_token, { dpop: fresh })).status).toBe(
+			200,
+		);
+		// The same proof again, within the minute in which a lost answer may be asked for again.
+		let again = await refresh(clientId, first.refresh_token, { dpop: fresh });
+		expect(await again.json()).toMatchObject({ error: "invalid_dpop_proof" });
+		expect(
+			(await refresh(clientId, first.refresh_token, { dpop: await proof(key, clock.now) })).status,
+		).toBe(200);
+	});
+
+	it("refuses a proof for another request, out of its time, or not signed as RFC 9449 asks", async () => {
+		let { register, connect, handle, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let now = clock.now;
+		let seconds = Math.floor(now.getTime() / 1_000);
+		let { privateKey: hmacKey } = { privateKey: new TextEncoder().encode("k".repeat(32)) };
+		let p384 = await generateKeyPair("ES384", { extractable: true });
+		let privateJwk = await exportJWK(key.privateKey);
+		let cases: [string, string | Promise<string>][] = [
+			["htm", proof(key, now, { htm: "GET" })],
+			["htu path", proof(key, now, { htu: `${ORIGIN}/oauth/authorize` })],
+			["htu origin", proof(key, now, { htu: "https://elsewhere.test/oauth/token" })],
+			["iat old", proof(key, now, { iat: seconds - 301 })],
+			["iat ahead", proof(key, now, { iat: seconds + 301 })],
+			["iat missing", proof(key, now, { iat: undefined })],
+			["jti missing", proof(key, now, { jti: undefined })],
+			["jti long", proof(key, now, { jti: "j".repeat(257) })],
+			["typ", proof(key, now, {}, { typ: "JWT" })],
+			["jwk missing", proof(key, now, {}, { jwk: undefined })],
+			["private jwk", proof(key, now, {}, { jwk: privateJwk })],
+			["other key", proof(key, now, {}, { jwk: (await proofKey()).jwk })],
+			[
+				"P-384 under ES256",
+				new SignJWT({ jti: "a", htm: "POST", htu: `${ORIGIN}/oauth/token`, iat: seconds })
+					.setProtectedHeader({
+						alg: "ES384",
+						typ: "dpop+jwt",
+						jwk: await exportJWK(p384.publicKey),
+					})
+					.sign(p384.privateKey),
+			],
+			[
+				"HS256",
+				new SignJWT({ jti: "a", htm: "POST", htu: `${ORIGIN}/oauth/token`, iat: seconds })
+					.setProtectedHeader({ alg: "HS256", typ: "dpop+jwt", jwk: key.jwk })
+					.sign(hmacKey),
+			],
+			[
+				"none",
+				`${
+					Buffer.from(JSON.stringify({ alg: "none", typ: "dpop+jwt", jwk: key.jwk })).toString(
+						"base64url",
+					)
+				}.${
+					Buffer.from(
+						JSON.stringify({ jti: "a", htm: "POST", htu: `${ORIGIN}/oauth/token`, iat: seconds }),
+					).toString("base64url")
+				}.`,
+			],
+			["two values", Promise.all([proof(key, now), proof(key, now)]).then(both => both.join(", "))],
+			["garbled", "not-a-jwt"],
+		];
+		for (let [name, value] of cases) {
+			let response = await handle(
+				"/oauth/token",
+				form({
+					grant_type: "refresh_token",
+					client_id: clientId,
+					refresh_token: tokens.refresh_token,
+				}, { dpop: await value }),
+			);
+			expect([name, response.status, ((await response.json()) as { error: string }).error])
+				.toEqual([name, 400, "invalid_dpop_proof"]);
+		}
+		// None of them changed the grant, and a query on the address is no part of htu.
+		let fine = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "refresh_token",
+				client_id: clientId,
+				refresh_token: tokens.refresh_token,
+			}, {
+				dpop: await proof(key, now, { htu: `${ORIGIN}/oauth/token?x=1#y`, iat: seconds - 299 }),
+			}),
+		);
+		expect(fine.status).toBe(200);
+	});
+
+	it("binds Ed25519 keys under either algorithm name", async () => {
+		for (let alg of ["Ed25519", "EdDSA"] as const) {
+			let { register, connect, refresh, clock } = setup();
+			let clientId = await register();
+			let key = await proofKey(alg);
+			let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+			expect((await refresh(clientId, tokens.refresh_token)).status).toBe(400);
+			expect(
+				(await refresh(clientId, tokens.refresh_token, { dpop: await proof(key, clock.now) }))
+					.status,
+			).toBe(200);
+		}
+	});
+
+	it("leaves a grant started without a proof unbound, even when a later refresh sends one", async () => {
+		let { register, connect, refresh, storage, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let key = await proofKey();
+		let rotated = await refresh(clientId, tokens.refresh_token, {
+			dpop: await proof(key, clock.now),
+		});
+		expect(rotated.status).toBe(200);
+		let next = ((await rotated.json()) as { refresh_token: string }).refresh_token;
+		expect((await refresh(clientId, next)).status).toBe(200);
+		expect((await storage.oauth.list("U_alice"))[0]!.dpopJkt).toBeUndefined();
+	});
+
+	it("stores the key's RFC 7638 thumbprint on the grant", async () => {
+		let { register, connect, storage, clock } = setup();
+		let key = await proofKey();
+		await connect(await register(), undefined, { dpop: await proof(key, clock.now) });
+		expect((await storage.oauth.list("U_alice"))[0]!.dpopJkt).toBe(
+			await calculateJwkThumbprint(key.jwk, "sha256"),
+		);
+	});
+
+	it("revokes a bound grant by its refresh token only with a proof by its key", async () => {
+		let { register, connect, handle, mcp, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let revoke = (token: string, headers: Record<string, string> = {}) =>
+			handle("/oauth/revoke", form({ client_id: clientId, token }, headers));
+
+		let keyless: Record<string, string>[] = [
+			{},
+			{ dpop: await proof(await proofKey(), clock.now, { htu: `${ORIGIN}/oauth/revoke` }) },
+			{ dpop: await proof(key, clock.now) },
+		];
+		for (let headers of keyless) {
+			let refused = await revoke(tokens.refresh_token, headers);
+			expect(refused.status).toBe(400);
+			expect(await refused.json()).toMatchObject({ error: "invalid_dpop_proof" });
+		}
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(200);
+
+		let revoked = await revoke(tokens.refresh_token, {
+			dpop: await proof(key, clock.now, { htu: `${ORIGIN}/oauth/revoke` }),
+		});
+		expect(revoked.status).toBe(200);
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+
+		// Whoever holds a live access token can already act for its hour, so it revokes as before.
+		let again = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		expect((await revoke(again.access_token)).status).toBe(200);
+		expect((await mcp(again.access_token, LIST)).status).toBe(401);
+	});
+
+	it("spends no proof on a code that can't be redeemed any more", async () => {
+		let { register, connect, signIn, consent, authorizePath, handle, mcp, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let path = authorizePath(clientId, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let exchange = (dpop: string) =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: clientId,
+					code,
+					code_verifier: VERIFIER,
+					redirect_uri: "http://127.0.0.1:43123/callback",
+				}, { dpop }),
+			);
+		clock.advance(61_000);
+		let unused = await proof(key, clock.now);
+		expect(await (await exchange(unused)).json()).toMatchObject({ error: "invalid_grant" });
+
+		let ended = await connect(clientId, undefined, { dpop: unused });
+		expect(
+			(await handle("/oauth/revoke", form({ client_id: clientId, token: ended.access_token })))
+				.status,
+		).toBe(200);
+		let alsoUnused = await proof(key, clock.now);
+		let late = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code: ended.code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+			}, { dpop: alsoUnused }),
+		);
+		expect(await late.json()).toMatchObject({ error: "invalid_grant" });
+		let next = await connect(clientId, undefined, { dpop: alsoUnused });
+		expect((await mcp(next.access_token, LIST)).status).toBe(200);
+	});
+
+	it("refuses a proof whose time ran out while its request waited, and changes nothing", async () => {
+		let { register, connect, refresh, storage, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let read = storage.oauth.grant.bind(storage.oauth);
+		let write = storage.oauth.spendProof.bind(storage.oauth);
+		let stall: "read" | "write" | undefined = "read";
+		storage.oauth.grant = async id => {
+			if (stall === "read") clock.advance(5 * 60_000 + 1_000);
+			return read(id);
+		};
+		// The wait can come in the write that records the proof, too.
+		storage.oauth.spendProof = async (digest, until) => {
+			let spent = await write(digest, until);
+			if (stall === "write") clock.advance(5 * 60_000 + 1_000);
+			return spent;
+		};
+		for (let where of ["read", "write"] as const) {
+			stall = where;
+			let delayed = await refresh(clientId, tokens.refresh_token, {
+				dpop: await proof(key, clock.now),
+			});
+			expect([where, await delayed.json()]).toMatchObject([where, {
+				error: "invalid_dpop_proof",
+			}]);
+		}
+		stall = undefined;
+		let rotated = await refresh(clientId, tokens.refresh_token, {
+			dpop: await proof(key, clock.now),
+		});
+		expect(rotated.status).toBe(200);
+		expect(((await rotated.json()) as { refresh_token: string }).refresh_token).not.toBe(
+			tokens.refresh_token,
+		);
+	});
+
+	it("ends a bound grant when its code comes back, with or without the key, as a stolen code's might", async () => {
+		let { register, connect, handle, mcp, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		// Whoever redeems first sets the key, so a second redemption may be the rightful client's.
+		let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let again = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code: tokens.code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+			}),
+		);
+		expect(await again.json()).toMatchObject({ error: "invalid_grant" });
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
 	});
 });

@@ -6,6 +6,7 @@ import { ownOrigin } from "../auth/config";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
+import { DPOP_ALGORITHMS, readProof, STALE } from "./dpop";
 import { escaped, page, problem } from "./page";
 import { ACCESS_TOKEN_TYPE, EXCHANGE_PATHS, exchangeAsked, TOKEN_EXCHANGE } from "./exchange";
 import { AGENT_SCOPES, BASELINE, granted, SCOPES } from "./scopes";
@@ -37,6 +38,7 @@ import type { AuthenticatedSession, Sessions } from "../auth/session";
 import type { GitHubUser } from "../github/client";
 import type { Router } from "../http/router";
 import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "../storage/model";
+import type { DPoPProof } from "./dpop";
 import type { StorageAdapter } from "../storage/port";
 import type { ExchangeAudience, ExchangeRefusal, TokenExchange } from "./exchange";
 
@@ -734,6 +736,7 @@ ${
 			token_endpoint_auth_methods_supported: ["none"],
 			revocation_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
+			dpop_signing_alg_values_supported: [...DPOP_ALGORITHMS],
 			scopes_supported: [...SCOPES, ...AGENT_SCOPES, "offline_access"],
 		}));
 
@@ -1015,7 +1018,27 @@ ${
 		});
 	}
 
-	async function redeemCode(form: URLSearchParams, clientId: string): Promise<Response> {
+	/**
+	 * Records the use of the request's DPoP proof, before anything else it changes, or answers why
+	 * it can't be used: it was used before, by this process or another, or its window closed while
+	 * the request waited. The window is checked again once the write is done, so however long the
+	 * write waited, a proof it recorded late is still refused.
+	 */
+	async function spend(proof: DPoPProof | undefined): Promise<Response | undefined> {
+		if (!proof) return undefined;
+		let stale = () => clock() > proof.validUntil;
+		if (stale()) return oauthError("invalid_dpop_proof", STALE);
+		if (!await storage.oauth.spendProof(proof.digest, proof.rememberUntil)) {
+			return oauthError("invalid_dpop_proof", "This DPoP proof was used before; make a new one");
+		}
+		return stale() ? oauthError("invalid_dpop_proof", STALE) : undefined;
+	}
+
+	async function redeemCode(
+		form: URLSearchParams,
+		clientId: string,
+		proof: DPoPProof | undefined,
+	): Promise<Response> {
 		let code = single(form, "code");
 		let verifier = single(form, "code_verifier");
 		let redirectUri = single(form, "redirect_uri");
@@ -1039,13 +1062,23 @@ ${
 		if (!verifies(verifier, grant.codeChallenge)) {
 			return oauthError("invalid_grant", "code_verifier doesn't match the code_challenge");
 		}
-		if (grant.generation > 0 || grant.endedAt) {
+		// A grant that ended, or a code never redeemed in time, takes nothing more, not even a proof.
+		if (grant.endedAt) return oauthError("invalid_grant", "The code was already used");
+		if (grant.generation === 0 && grant.codeExpiresAt <= now) {
+			return oauthError("invalid_grant", "The code has expired");
+		}
+		let refused = await spend(proof);
+		if (refused) return refused;
+		if (grant.generation > 0) {
 			// A code redeemed twice: whoever holds the first answer may not be its rightful client.
+			// That holds for a grant bound to a key too, whoever brings it back: the first to redeem
+			// chose the key, and may have been a thief holding the code and its verifier.
 			await storage.oauth.revoke(grant.id, now);
 			return oauthError("invalid_grant", "The code was already used");
 		}
 		if (grant.codeExpiresAt <= now) return oauthError("invalid_grant", "The code has expired");
-		let redeemed = await storage.oauth.redeem(grant.id, now);
+		// With a DPoP proof, the grant is bound to its key for life (RFC 9449 section 5).
+		let redeemed = await storage.oauth.redeem(grant.id, now, proof?.jkt);
 		// Nothing is minted while GitHub's answer about the person is pending, and nothing changes:
 		// the code stays good until it expires.
 		if (redeemed === "pending") return pendingAnswer();
@@ -1057,7 +1090,11 @@ ${
 		return issued(grant, 1, now);
 	}
 
-	async function refresh(form: URLSearchParams, clientId: string): Promise<Response> {
+	async function refresh(
+		form: URLSearchParams,
+		clientId: string,
+		proof: DPoPProof | undefined,
+	): Promise<Response> {
 		let presented = single(form, "refresh_token");
 		let claims = presented ? tokens.readRefresh(presented) : undefined;
 		if (!claims) return oauthError("invalid_grant", "The refresh token is not one Chopin issued");
@@ -1068,6 +1105,19 @@ ${
 			let grant = await storage.oauth.grant(claims.grantId);
 			if (!grant || grant.clientId !== clientId || grant.generation === 0 || grant.endedAt) {
 				return oauthError("invalid_grant", "The grant has ended");
+			}
+			if (attempt === 0) {
+				// A grant bound to a key answers only a proof by that key, and changes nothing for
+				// anyone else: its refresh tokens alone are no use to whoever copied them. The key
+				// never changes once set, so the first read decides for every attempt.
+				if (grant.dpopJkt && proof?.jkt !== grant.dpopJkt) {
+					return oauthError(
+						"invalid_grant",
+						"This refresh token is bound to a key: send a DPoP proof made with it",
+					);
+				}
+				let refused = await spend(proof);
+				if (refused) return refused;
 			}
 			if (!resources.includes(grant.resource)) {
 				// Approved for this Chopin at an address it has moved from: connect again here.
@@ -1557,7 +1607,11 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		}));
 
 	/** A device client's poll: pending, slow down, denied, expired, or its tokens, once. */
-	async function redeemDevice(form: URLSearchParams, client: Client): Promise<Response> {
+	async function redeemDevice(
+		form: URLSearchParams,
+		client: Client,
+		proof: DPoPProof | undefined,
+	): Promise<Response> {
 		if (!client.device) {
 			return oauthError("unauthorized_client", `This app didn't register for ${DEVICE_GRANT}`);
 		}
@@ -1587,7 +1641,11 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			if (grant.codeExpiresAt <= now) {
 				return oauthError("expired_token", "The device code has expired; start again");
 			}
-			let redeemed = await storage.oauth.redeem(grant.id, now);
+			// A device code is a code: its proof is spent once, and binds the grant to its key, as an
+			// authorization code's does.
+			let refused = await spend(proof);
+			if (refused) return refused;
+			let redeemed = await storage.oauth.redeem(grant.id, now, proof?.jkt);
 			// While GitHub's answer about the person is pending, nothing is minted and nothing changes:
 			// the device polls again.
 			if (redeemed === "pending") return pendingAnswer();
@@ -1645,13 +1703,16 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		if (single(form, "grant_type") === TOKEN_EXCHANGE) return await exchanged(form, request);
 		let client = registered(single(form, "client_id"));
 		if (!client) return oauthError("invalid_client", "Unknown client_id", 401);
+		let dpop = await readProof(request, `${origin}/oauth/token`, clock());
+		if (dpop.kind === "invalid") return oauthError("invalid_dpop_proof", dpop.description);
+		let proof = dpop.kind === "valid" ? dpop.proof : undefined;
 		try {
 			let grantType = single(form, "grant_type");
 			if (grantType === "authorization_code") {
-				return await redeemCode(form, client.key);
+				return await redeemCode(form, client.key, proof);
 			}
-			if (grantType === "refresh_token") return await refresh(form, client.key);
-			if (grantType === DEVICE_GRANT) return await redeemDevice(form, client);
+			if (grantType === "refresh_token") return await refresh(form, client.key, proof);
+			if (grantType === DEVICE_GRANT) return await redeemDevice(form, client, proof);
 			return oauthError(
 				"unsupported_grant_type",
 				exchange
@@ -1798,11 +1859,28 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		let client = registered(single(form, "client_id"));
 		if (!token) return oauthError("invalid_request", "token is required");
 		let now = clock();
-		let grantId = tokens.readRefresh(token)?.grantId
+		let dpop = await readProof(request, `${origin}/oauth/revoke`, now);
+		if (dpop.kind === "invalid") return oauthError("invalid_dpop_proof", dpop.description);
+		let refreshClaims = tokens.readRefresh(token);
+		let grantId = refreshClaims?.grantId
 			?? resources.map(target => tokens.readAccess(token, target, now)?.grantId).find(Boolean);
 		let grant = grantId ? await storage.oauth.grant(grantId) : undefined;
 		// RFC 7009: an unknown or already ended token is answered as revoked.
-		if (grant && grant.clientId === client?.key) await storage.oauth.revoke(grant.id, now);
+		if (!grant || grant.clientId !== client?.key || grant.endedAt) return json({});
+		if (refreshClaims && grant.dpopJkt) {
+			// A bound grant's refresh token alone ends nothing, as it refreshes nothing. A live
+			// access token still revokes its grant: whoever holds one can act for its hour anyway.
+			let proof = dpop.kind === "valid" ? dpop.proof : undefined;
+			if (proof?.jkt !== grant.dpopJkt) {
+				return oauthError(
+					"invalid_dpop_proof",
+					"This refresh token is bound to a key: send a DPoP proof made with it",
+				);
+			}
+			let refused = await spend(proof);
+			if (refused) return refused;
+		}
+		await storage.oauth.revoke(grant.id, now);
 		return json({});
 	});
 

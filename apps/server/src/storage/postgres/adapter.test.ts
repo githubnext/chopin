@@ -1898,6 +1898,7 @@ if (url) {
 				"079_oauth_grant_acknowledged",
 				"080_snapshot_pairing",
 				"082_github_revocations",
+				"083_oauth_dpop",
 				"085_github_refusal_pending",
 				"086_planner_system_instructions",
 				"087_document_refs",

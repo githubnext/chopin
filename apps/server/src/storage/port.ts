@@ -1383,12 +1383,17 @@ export interface OAuthStore {
 	byCode(codeHash: Uint8Array): Promise<OAuthGrantRecord | undefined>;
 	/**
 	 * Redeems the grant's code: generation 0 becomes 1 at `at`, while the code hasn't expired and
-	 * the grant hasn't ended. Returns whether this call redeemed it; where it could, `pending`,
-	 * changing nothing, while a GitHub refusal of the grant's person is pending
-	 * (`GitHubRefusalStore.pend`), decided in one step with the grant's state, ordered with that as an
-	 * approval is.
+	 * the grant hasn't ended, binding the grant to `dpopJkt` when given. Returns whether this call
+	 * redeemed it; where it could, `pending`, changing nothing, while a GitHub refusal of the grant's
+	 * person is pending (`GitHubRefusalStore.pend`), decided in one step with the grant's state,
+	 * ordered with that as an approval is.
 	 */
-	redeem(id: string, at: Date): Promise<boolean | "pending">;
+	redeem(id: string, at: Date, dpopJkt?: string): Promise<boolean | "pending">;
+	/**
+	 * Records a DPoP proof's first use, remembered until `until`: true for the first call with
+	 * `digest`, false for every later one, whichever process makes it.
+	 */
+	spendProof(digest: Uint8Array, until: Date): Promise<boolean>;
 	/**
 	 * Moves a redeemed grant from generation `from` to `from + 1` at `at`, only while it is at
 	 * `from` and hasn't ended. Returns whether this call moved it, or `pending`, as `redeem`.
@@ -1446,8 +1451,8 @@ export interface OAuthStore {
 	): Promise<{ slowDown: boolean; intervalSeconds: number } | undefined>;
 	/**
 	 * Forgets grants that ended, codes never redeemed, clients unused for 90 days, sign-outs older
-	 * than a day whose login is gone, and device authorizations an hour past their expiry, as of
-	 * `now`; returns how many rows went.
+	 * than a day whose login is gone, device authorizations an hour past their expiry, and DPoP
+	 * proofs past their time, as of `now`; returns how many rows went.
 	 */
 	sweep(now: Date): Promise<number>;
 }

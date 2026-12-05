@@ -57,6 +57,7 @@ export class MemoryOAuthStore implements OAuthStore {
 	#grants = new Map<string, OAuthGrantRecord>();
 	#signOuts = new Map<string, Date>();
 	#devices: OAuthDeviceRecord[] = [];
+	#proofs = new Map<string, Date>();
 	constructor(
 		private deps: {
 			userExists: (id: string) => boolean;
@@ -112,7 +113,7 @@ export class MemoryOAuthStore implements OAuthStore {
 		}
 		return undefined;
 	}
-	async redeem(id: string, at: Date) {
+	async redeem(id: string, at: Date, dpopJkt?: string) {
 		let found = this.#grants.get(id);
 		if (!found || found.generation !== 0 || found.endedAt || found.codeExpiresAt <= at) {
 			return false;
@@ -121,6 +122,13 @@ export class MemoryOAuthStore implements OAuthStore {
 		found.generation = 1;
 		found.rotatedAt = new Date(at);
 		found.usedAt = new Date(at);
+		if (dpopJkt !== undefined) found.dpopJkt = dpopJkt;
+		return true;
+	}
+	async spendProof(digest: Uint8Array, until: Date) {
+		let key = Buffer.from(digest).toString("hex");
+		if (this.#proofs.has(key)) return false;
+		this.#proofs.set(key, new Date(until));
 		return true;
 	}
 	async rotate(id: string, from: number, at: Date) {
@@ -260,6 +268,11 @@ export class MemoryOAuthStore implements OAuthStore {
 				continue;
 			}
 			this.#signOuts.delete(id);
+			removed++;
+		}
+		for (let [key, until] of this.#proofs) {
+			if (until > now) continue;
+			this.#proofs.delete(key);
 			removed++;
 		}
 		return removed;
