@@ -17,6 +17,8 @@ import type { McpLaunch, McpTokenSources } from "./mcp-token";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const ORIGIN = "https://chopin.test";
+/** Where a v2 token's payload starts: after its prefix, key ID and signature. */
+const HEAD = "chopin_mcp2_".length + 16 + 86;
 const KEY = new Uint8Array(32).fill(7);
 const MACHINE = {
 	id: "M_1",
@@ -65,7 +67,7 @@ describe("a launch's MCP token", () => {
 	it("is minted from a Planner credential, acts as whose request placed the Planner and lasts as long", async () => {
 		let { value } = sources();
 		let minted = await mintMcpToken(value, MACHINE, { planner: "chopin_p_live" });
-		expect(minted.token).toStartWith("chopin_mcp_");
+		expect(minted.token).toStartWith("chopin_mcp2_");
 		expect(minted.expiresAt).toBe(NOW + 900_000);
 		expect(await liveMcpLaunch(value, minted.token)).toMatchObject({
 			kind: "planner",
@@ -74,7 +76,7 @@ describe("a launch's MCP token", () => {
 			userId: "U_bob",
 		});
 		// The credential itself never appears in it.
-		expect(Buffer.from(minted.token.slice(54), "base64url").toString()).not.toContain("live");
+		expect(Buffer.from(minted.token.slice(HEAD), "base64url").toString()).not.toContain("live");
 		// One that names nobody, as a person's own machine's Planner's did, gives none.
 		let unnamed = sources({
 			plannerCredential: async digest => {
@@ -160,12 +162,12 @@ describe("a launch's MCP token", () => {
 		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
 		let elsewhere = sources({ tokens: new McpTokens(new Uint8Array(32).fill(8), ORIGIN) }).value;
 		expect(await liveMcpLaunch(elsewhere, token)).toBeUndefined();
-		let body = token.slice("chopin_mcp_".length + 43);
+		let body = token.slice(HEAD);
 		let changed = Buffer.from(body, "base64url").toString().replace("U_alice", "U_owner");
 		expect(
 			await liveMcpLaunch(
 				value,
-				token.slice(0, "chopin_mcp_".length + 43) + Buffer.from(changed).toString("base64url"),
+				token.slice(0, HEAD) + Buffer.from(changed).toString("base64url"),
 			),
 		).toBeUndefined();
 		state.now = NOW + RUN_MCP_TOKEN_MS;
