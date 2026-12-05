@@ -370,7 +370,7 @@ Use the narrowest layer that exercises the behavior:
 - Do not add compatibility paths without a concrete persisted-data or external consumer requirement.
 - Terminology: **Planner** (hosted agent), **coding agent** (external MCP client), **GitHub App for Chopin** (deployment identity), **room** (live server representation only), **document** (authored product artifact; use **plan** only for planning workflows, literal UI labels, or implementation names like `plan:*`, `read_plan`, `planRevision`).
 
-Run `bun run fix` after code edits and inspect its changes. For documentation edits, follow [Local style](#local-style). Run `bun run ci` and validate relative links with exact casing.
+Run `bun run fix` after code edits and inspect its changes. For documentation edits, follow [Local style](#local-style). Run `bun run ci`, whose `scripts/check-docs.ts` fails when a doc names a link, anchor, repository path, `bun run` script, `chopin` command or option, MCP tool, environment variable, quoted interface copy, or pinned version that the code doesn't have; each failure names the doc line, the code it compared with, and the fix. Add an entry to its `EXCEPTIONS` only with the reason it is true.
 
 ### Local style
 
