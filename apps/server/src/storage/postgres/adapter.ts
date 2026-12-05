@@ -812,20 +812,29 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return rows.map(session);
 			}),
-		rotate: (id, expectedRevision, credentials) =>
+		rotate: (id, expectedRevision, credentials, lease) =>
 			this.#run("rotate session credentials", async () => {
 				if (credentials.revision !== expectedRevision + 1) {
 					throw conflict("invalid credential revision");
 				}
-				let updated = await this.#sql<{ id: string }[]>`
-					UPDATE web_sessions
-					SET secret_hash = ${credentials.secretHash},
-						credential_ciphertext = ${credentials.ciphertext},
-						credential_revision = ${credentials.revision}
-					WHERE id = ${id} AND credential_revision = ${expectedRevision}
-					RETURNING id
-				`;
-				return updated.length > 0;
+				let rotate = async (sql: SQL) => {
+					let updated = await sql<{ id: string }[]>`
+						UPDATE web_sessions
+						SET secret_hash = ${credentials.secretHash},
+							credential_ciphertext = ${credentials.ciphertext},
+							credential_revision = ${credentials.revision}
+						WHERE id = ${id} AND credential_revision = ${expectedRevision}
+						RETURNING id
+					`;
+					return updated.length > 0;
+				};
+				if (!lease) return rotate(this.#sql);
+				return this.#sql.begin(async transaction => {
+					await this.#assertLease(transaction, lease).catch((err: unknown) => {
+						throw unavailable("ending a login needs the writer lease", err);
+					});
+					return rotate(transaction);
+				});
 			}),
 		delete: (id, lease) =>
 			this.#run("delete login session", () =>

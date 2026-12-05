@@ -151,7 +151,17 @@ export interface SessionStore {
 	 * that takes the writer lease restores for its people's Planners and background work.
 	 */
 	sealed(now: Date): Promise<StoredWebSession[]>;
-	rotate(id: string, expectedRevision: number, credentials: SessionCredentials): Promise<boolean>;
+	/**
+	 * Replaces a login's credentials if storage still keeps `expectedRevision` of them. With `lease`, it
+	 * does so only while that lease is held, checked in the same transaction; once the lease has passed,
+	 * it rotates nothing and throws unavailable.
+	 */
+	rotate(
+		id: string,
+		expectedRevision: number,
+		credentials: SessionCredentials,
+		lease?: Lease,
+	): Promise<boolean>;
 	/**
 	 * Deletes a login. With `lease`, it deletes only while that lease is held, checked in the same
 	 * transaction, so a process taking the lease over waits for it and can't restore what it

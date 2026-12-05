@@ -504,6 +504,49 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
 	});
 
+	it("a process whose writer lease passed, though its own clock hasn't seen it, writes nothing to end a refused login, so the next writer's refresh of it lands", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let first = (await storage.leases.acquire("writer", "leaving", 60_000))!;
+		let leaving = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			writer: () => true,
+			lease: () => first,
+		});
+		let laptop = await leaving.issue("U_test", github.grant("laptop"));
+		// The lease passes to the next writer, which restores the login.
+		expect(await storage.leases.release(first)).toBe(true);
+		let next = (await storage.leases.acquire("writer", "taking", 60_000))!;
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			lease: () => next,
+		});
+		expect(await taking.restoreSealed()).toBe(1);
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		// The next writer's refresh reaches GitHub, and its write waits.
+		let write = Promise.withResolvers<void>();
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		storage.sessions.rotate = async (...args) => {
+			if (!args[3]) await write.promise;
+			return rotate(...args);
+		};
+		let takingUse = taking.resolve(laptop.id);
+		await Bun.sleep(1);
+		// The leaving process finds the laptop's refresh token spent, and nothing newer stored yet.
+		await expect(leaving.resolve(laptop.id)).rejects.toMatchObject({ failure: "unavailable" });
+		write.resolve();
+		expect((await takingUse)?.access.token).toBe("ghu_rotated_1");
+		expect((await storage.sessions.get(laptop.id, clock()))?.credentials?.revision).toBe(2);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+	});
+
 	it("asks GitHub about at most three other logins of a person, newest first, and with one left unasked ends the refused login alone", async () => {
 		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
 		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
