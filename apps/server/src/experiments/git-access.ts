@@ -60,7 +60,11 @@ const ENDED = "Chopin no longer runs the launch this git token is for.";
  * paired with the same token it was minted with and still allowed this launch, its Planner
  * credential stored and unexpired or its run still Chopin's on that machine, its document there and
  * not archived, and the person it acts for still admitted. The repository is the document's, by its
- * stored GitHub ID. Nothing is kept from one call to the next.
+ * stored GitHub node ID. Nothing is kept from one call to the next.
+ *
+ * A token that doesn't verify is 401, which a launch's relay answers by renewing it. One whose
+ * launch, machine, document or person ended is 403, which git shows its user in these words,
+ * where a 401 would only make it ask for a password.
  */
 export async function gitAccess(sources: GitAccessSources, token: string): Promise<AccessDecision> {
 	let now = sources.now();
@@ -78,7 +82,7 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 		machine = await sources.machines.current(machineId);
 	} catch (error) {
 		if (error instanceof MachineError) {
-			return refused(401, "machine-ended", "This launch's machine is no longer Chopin's.");
+			return refused(403, "machine-ended", "This launch's machine is no longer Chopin's.");
 		}
 		throw error;
 	}
@@ -87,13 +91,13 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 		: undefined;
 	if (!sameToken(machine, minted)) {
 		return refused(
-			401,
+			403,
 			"machine-ended",
 			"This machine's token changed after the git token was minted.",
 		);
 	}
 	if (!await sources.machineMay(machine, "github-token", documentId, userId)) {
-		return refused(401, "launch-ended", ENDED);
+		return refused(403, "launch-ended", ENDED);
 	}
 	if (claims.kind === "planner") {
 		let issued = await sources.plannerCredential(
@@ -103,17 +107,17 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 			!issued || issued.machineId !== machineId || issued.channelId !== documentId
 			|| issued.expiresAt.getTime() <= now
 			|| (issued.requester !== undefined && issued.requester !== userId)
-		) return refused(401, "launch-ended", ENDED);
+		) return refused(403, "launch-ended", ENDED);
 	} else {
 		let run = await sources.run(claims.runId, documentId);
 		if (
 			!run || run.starter !== userId
 			|| (run.machineId !== undefined && run.machineId !== machineId)
 			|| (run.documentId !== undefined && run.documentId !== documentId)
-		) return refused(401, "launch-ended", ENDED);
+		) return refused(403, "launch-ended", ENDED);
 	}
 	let channel = await sources.channel(documentId);
-	if (!channel) return refused(401, "launch-ended", ENDED);
+	if (!channel) return refused(403, "launch-ended", ENDED);
 	if (channel.archivedAt) {
 		return refused(
 			403,
@@ -184,6 +188,8 @@ export class MintRefusal extends Error {
 
 export type AppInstallationTokenDeps = {
 	access(gitToken: string): Promise<AccessDecision>;
+	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
+	machineMay: MachineMay;
 	/** The App acting as itself; without it no installation token can be minted. */
 	app?: GitHubApp;
 	user(id: string): Promise<{ id: string; login: string } | undefined>;
@@ -252,6 +258,21 @@ export class AppInstallationTokens implements InstallationTokens {
 				403,
 				"starter-cannot-push",
 				"Chopin doesn't know whom this launch is for.",
+			);
+		}
+		// Asked again right before GitHub mints, as every launch's token is.
+		if (
+			!await this.#deps.machineMay(
+				context.machineId,
+				"github-token",
+				context.documentId,
+				context.userId,
+			)
+		) {
+			throw new MintRefusal(
+				403,
+				"launch-ended",
+				"Chopin no longer runs the launch this git token is for.",
 			);
 		}
 		let minted = await app.token(installation.id, name, request.permissions as AppPermissions);

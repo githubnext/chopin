@@ -203,6 +203,7 @@ The following table lists guides for deploying, securing, and operating a Chopin
 | Linux pool sandboxes (MXC and AppArmor)               | [Linux pool sandboxes (MXC)](docs/sessions/linux.md)       |
 | Windows pool sessions (MXC and session helper)        | [Windows pool sessions (MXC)](docs/sessions/windows.md)    |
 | Overlap restarts with zero downtime                   | [Deploys nobody can see](docs/zero-downtime-deploys.md)    |
+| Serve pool launches' git through Chopin               | [The git proxy](docs/git-proxy.md)                         |
 
 ### Contributing and architecture
 

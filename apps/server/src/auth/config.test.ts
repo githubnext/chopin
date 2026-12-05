@@ -278,6 +278,30 @@ test("snapshot image pairing is opt-in and requires an Azure config and a privat
 	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires openssl");
 });
 
+describe("GIT_PROXY", () => {
+	test("is off unless it says on, and on needs a secret of its own", () => {
+		delete process.env.GIT_PROXY;
+		expect(loadAuth(8787, "127.0.0.1").gitProxy).toBeUndefined();
+		base({ GIT_PROXY: "off", GIT_PROXY_SECRET: "a".repeat(40) });
+		expect(loadAuth(8787, "127.0.0.1").gitProxy).toBeUndefined();
+		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "a".repeat(40) });
+		expect(loadAuth(8787, "127.0.0.1").gitProxy).toEqual({ secret: "a".repeat(40) });
+		base({ GIT_PROXY: "yes" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GIT_PROXY must be on or off");
+		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "short" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("at least 32 characters");
+		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "0".repeat(64) });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("must not be SESSION_ENCRYPTION_KEY");
+	});
+
+	test("is listed in .env.example", () => {
+		let example = readFileSync(new URL("../../../../.env.example", import.meta.url), "utf8");
+		for (let setting of ["GIT_PROXY", "GIT_PROXY_SECRET"]) {
+			expect(new RegExp(`^#?${setting}=`, "m").test(example)).toBe(true);
+		}
+	});
+});
+
 describe("GITHUB_APP_WORKFLOW_REPOSITORIES", () => {
 	test("allows no repository's workflow edits when unset or blank", () => {
 		delete process.env.GITHUB_APP_WORKFLOW_REPOSITORIES;

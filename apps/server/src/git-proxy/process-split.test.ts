@@ -1,0 +1,201 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { MachineError } from "../auth/machines";
+import { gitAccess, type GitAccessSources } from "../experiments/git-access";
+import { registerGitProxyRoutes } from "../experiments/git-routes";
+import { credentialDigest, McpTokens } from "../experiments/mcp-token";
+import { Router } from "../http/router";
+import { RemoteGitAccess } from "./access";
+import { type FakeGitHub, fakeGitHub } from "./fake-github.test-fixtures";
+import { ProxyInstallationTokens } from "./installation-tokens";
+import { InternalClient } from "./internal";
+import { FORBIDDEN_ENV, proxySettings, publicKeysOf } from "./main";
+import { createGitProxy } from "./server";
+import { GitHubUpstream } from "./upstream";
+import type { StoredMachine } from "../storage/model";
+
+/**
+ * The proxy and Chopin's server as two processes would run them: the server's internal routes
+ * over HTTP with the shared secret, the proxy reading its keys and asking access and tokens there,
+ * and a real git client cloning through it.
+ */
+
+const ORIGIN = "https://chopin.example";
+const SECRET = "0123456789abcdef0123456789abcdef";
+const TOKEN_HASH = new Uint8Array(32).fill(3);
+
+let github: FakeGitHub;
+let mainServer: ReturnType<typeof Bun.serve>;
+let proxyServer: ReturnType<typeof Bun.serve>;
+let work: string;
+let live = { planner: true, machine: true };
+let mints = 0;
+let tokens = new McpTokens(new Uint8Array(32).fill(5), ORIGIN);
+let gitToken: string;
+
+beforeAll(async () => {
+	github = fakeGitHub();
+	github.repository("R_kgDOscore", "octo-org/score", 3);
+	work = mkdtempSync(join(tmpdir(), "chopin-git-split-"));
+	let sources: GitAccessSources = {
+		tokens,
+		now: () => Date.now(),
+		machines: {
+			async current(id) {
+				if (!live.machine) throw new MachineError("machine-revoked");
+				return { id, tokenHash: TOKEN_HASH, tokenIssuedAt: new Date() } as StoredMachine;
+			},
+		},
+		machineMay: async () => true,
+		plannerCredential: async () =>
+			live.planner
+				? {
+					machineId: "M_1",
+					channelId: "D_1",
+					expiresAt: new Date(Date.now() + 900_000),
+					requester: "U_bob",
+				}
+				: undefined,
+		run: async () => undefined,
+		channel: async () => ({
+			repositoryId: "R_kgDOscore",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+		}),
+		user: async id => ({ id, login: "bob" }),
+		admitted: async () => "admitted",
+	};
+	let router = new Router();
+	registerGitProxyRoutes(router, {
+		secret: SECRET,
+		keys: () => tokens.publicKeys("git"),
+		access: token => gitAccess(sources, token),
+		installations: {
+			async mint() {
+				mints++;
+				return { token: github.token, expiresAt: Date.now() + 3_600_000 };
+			},
+		},
+		workflowEdits: () => false,
+	});
+	mainServer = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch: async request => (await router.handle(request)) ?? new Response("no", { status: 404 }),
+	});
+	let settings = proxySettings({
+		GIT_PROXY: "on",
+		APP_ORIGIN: ORIGIN,
+		GIT_PROXY_SERVER: `http://127.0.0.1:${mainServer.port}`,
+		GIT_PROXY_SECRET: SECRET,
+	});
+	let client = new InternalClient({ base: settings.server, secret: settings.secret });
+	let keys = publicKeysOf((await client.get("/api/internal/git/keys")).body);
+	let proxy = createGitProxy({
+		origin: settings.origin,
+		keys: () => keys,
+		access: new RemoteGitAccess(client),
+		tokens: new ProxyInstallationTokens(client),
+		upstream: new GitHubUpstream({ gitBase: github.origin, apiBase: github.origin }),
+		log: () => {},
+	});
+	proxyServer = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch: request => proxy.fetch(request),
+	});
+	gitToken = tokens.mint({
+		kind: "planner",
+		machineId: "M_1",
+		documentId: "D_1",
+		credential: Buffer.from(credentialDigest("chopin_p_live")).toString("base64url"),
+		userId: "U_bob",
+		expiresAt: Date.now() + 900_000,
+		machineToken: Buffer.from(TOKEN_HASH).toString("base64url"),
+	}, "git");
+});
+
+afterAll(() => {
+	void proxyServer.stop(true);
+	void mainServer.stop(true);
+	github.stop();
+	rmSync(work, { recursive: true, force: true });
+});
+
+async function clone(name: string): Promise<{ code: number; err: string }> {
+	let child = Bun.spawn([
+		"git",
+		"-c",
+		`http.extraHeader=Authorization: Bearer ${gitToken}`,
+		"clone",
+		"-q",
+		`http://127.0.0.1:${proxyServer.port}/git/octo-org/score`,
+		join(work, name),
+	], {
+		cwd: work,
+		env: {
+			PATH: process.env.PATH ?? "",
+			HOME: work,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_TERMINAL_PROMPT: "0",
+		},
+		stderr: "pipe",
+	});
+	let err = await new Response(child.stderr).text();
+	return { code: await child.exited, err };
+}
+
+test("a live launch clones through the proxy, which reads its keys and asks Chopin's server", async () => {
+	expect(await clone("first")).toEqual({ code: 0, err: "" });
+	expect(mints).toBe(1);
+	expect(await clone("second")).toEqual({ code: 0, err: "" });
+	// One installation token serves the person's fetches until it nears its expiry.
+	expect(mints).toBe(1);
+});
+
+test("an ended launch's next fetch is refused, though its installation token is still kept", async () => {
+	live.planner = false;
+	let ended = await clone("after-end");
+	expect(ended.code).not.toBe(0);
+	expect(ended.err).toContain("Chopin no longer runs the launch this git token is for.");
+	live.planner = true;
+	live.machine = false;
+	let revoked = await clone("after-revoke");
+	expect(revoked.err).toContain("This launch's machine is no longer Chopin's.");
+	live.machine = true;
+});
+
+test("the proxy refuses to start with any of the server's secrets, or without its own settings", () => {
+	let base = {
+		GIT_PROXY: "on",
+		APP_ORIGIN: ORIGIN,
+		GIT_PROXY_SERVER: "http://chopin:8787",
+		GIT_PROXY_SECRET: SECRET,
+	};
+	expect(proxySettings(base)).toMatchObject({ host: "127.0.0.1", port: 8788, drainMs: 300_000 });
+	for (let name of FORBIDDEN_ENV) {
+		expect(() => proxySettings({ ...base, [name]: "anything" })).toThrow(
+			`must not be given ${name}`,
+		);
+	}
+	expect(() => proxySettings({ ...base, GIT_PROXY: "off" })).toThrow("GIT_PROXY=on");
+	expect(() => proxySettings({ ...base, GIT_PROXY_SECRET: "short" })).toThrow("at least 32");
+	expect(() => proxySettings({ ...base, GIT_PROXY_SERVER: "chopin:8787" })).toThrow(
+		"GIT_PROXY_SERVER",
+	);
+	expect(() => proxySettings({ ...base, APP_ORIGIN: "https://chopin.example/path" })).toThrow(
+		"APP_ORIGIN",
+	);
+});
+
+test("a key whose ID doesn't match it is refused", () => {
+	let [key] = tokens.publicKeys("git");
+	expect(publicKeysOf({ keys: [key] }).size).toBe(1);
+	expect(() => publicKeysOf({ keys: [{ ...key!, id: "0000000000000000" }] })).toThrow(
+		"doesn't match",
+	);
+	expect(() => publicKeysOf({})).toThrow();
+});

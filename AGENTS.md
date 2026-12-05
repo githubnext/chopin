@@ -23,6 +23,7 @@ Key technical references:
 - [Adding an assistant-ui element](docs/assistant-ui.md)
 - [Self-hosting](docs/self-hosting.md)
 - [Deploys nobody can see](docs/zero-downtime-deploys.md)
+- [The git proxy](docs/git-proxy.md)
 
 ## Commands
 

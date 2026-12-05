@@ -24,7 +24,7 @@ export type GitProxyRoutes = {
 	/** The git audience's public keys that verify: each one's ID and raw key in base64url. */
 	keys(): readonly { id: string; x: string }[];
 	access(token: string): Promise<AccessDecision>;
-	tokens: InstallationTokens;
+	installations: InstallationTokens;
 	/** Whether the repository `owner/name` allowed its launches' workflow edits. */
 	workflowEdits(repository: string): boolean;
 };
@@ -100,7 +100,7 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			let { owner, name } = decision.context.repository;
 			workflowEdits = routes.workflowEdits(`${owner}/${name}`.toLowerCase());
 		}
-		let minted = await routes.tokens.mint({
+		let minted = await routes.installations.mint({
 			gitToken: asked.token,
 			repositoryId: asked.repositoryId,
 			permissions: wirePermissions(asked.permissions, workflowEdits),
