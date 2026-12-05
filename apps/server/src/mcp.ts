@@ -991,7 +991,9 @@ export const TOOLS: Tool[] = [
 			+ 'runner. With as: "system", an automatic follow-up never requests a runner. If the '
 			+ "remote Planner is asleep, Chopin keeps the follow-up for up to an hour and delivers it "
 			+ "after a later request makes the Planner available. Up to ten follow-ups can wait per "
-			+ "document. An accepted response doesn't mean a waiting follow-up ran. When it runs, Chat "
+			+ "document. Only the document creator or the current Planner holder can request one; "
+			+ "Chopin checks that permission again before delivery. Acceptance doesn't mean a waiting "
+			+ "follow-up ran. When it runs, Chat "
 			+ "shows a short notice instead of the caller's message. "
 			+ "Questions appear in Decisions. To retry safely after a lost reply, "
 			+ "pass the same idempotencyKey: a repeat of the same request returns the first result "

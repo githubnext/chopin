@@ -147,7 +147,7 @@ import { JobRunner } from "./jobs/runner";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "./jobs/research-workspace";
 import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
-import { invokeRouted, SystemTurns } from "./mcp/invoke";
+import { invokeRouted, mayInvokeSystem, SystemTurns } from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
 import { createNewDocument } from "./agent/new-documents";
 import { senderWrites } from "./chat/sender-access";
@@ -1559,35 +1559,48 @@ function invokeDocumentPlanner(input: PlannerInvocation) {
 
 async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<boolean> {
 	let { channelId, id, instruction } = row;
+	let discard = (reason: "document-unavailable" | "caller-not-authorized" | "expired") => {
+		console.info(
+			`chopin: automatic Planner instruction dropped document=${channelId} reason=${reason}`,
+		);
+		return true;
+	};
 	return withDocumentTransition(channelId, async () => {
 		let channel = await storage.channels.get(channelId);
 		if (
 			!channel || channel.archivedAt || channel.parentChannelId || deletingChannels.has(channelId)
-		) return true;
+		) {
+			return discard("document-unavailable");
+		}
 		if (instruction.focus) {
 			let child = await storage.channels.get(instruction.focus.channelId);
-			if (!child || child.archivedAt || child.parentChannelId !== channelId) return true;
+			if (!child || child.archivedAt || child.parentChannelId !== channelId) {
+				return discard("document-unavailable");
+			}
 		}
 		if (!await plannerReady(channelId) || plannerAttachments?.busy(channelId)) return false;
 		if (
-			instruction.userId !== channel.createdBy
-			&& instruction.userId !== plannerAttachments?.holding(channelId)?.userId
-		) return true;
+			!mayInvokeSystem(
+				channel.createdBy,
+				plannerAttachments?.holding(channelId)?.userId,
+				instruction.userId,
+			)
+		) {
+			return discard("caller-not-authorized");
+		}
 		let owner = await ownerBindings?.resolve(channelId);
 		if (!owner) return false;
 		let repository = owner.repository;
 		owner.release();
 		let writes = await memberWrites(repository, instruction.userId, undefined, instruction.handle);
-		if (writes !== true) return writes === false;
-		if (row.expiresAt <= hostedAuth.clock()) return true;
+		if (writes !== true) return writes === false && discard("caller-not-authorized");
+		if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
 		let { context, release } = await openRootChat(channelId, undefined, repository, undefined);
 		let started = false;
 		try {
 			if (context.chat.entries.some(entry => entry.id === id)) return true;
-			if (
-				context.chat.pendingSends || context.chat.queue.length
-				|| row.expiresAt <= hostedAuth.clock()
-			) return false;
+			if (row.expiresAt <= hostedAuth.clock()) return discard("expired");
+			if (context.chat.pendingSends || context.chat.queue.length) return false;
 			let refusal = await Chat.invoke(
 				context,
 				{ id: instruction.userId, login: instruction.handle },
@@ -1599,7 +1612,7 @@ async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<
 				{ entryId: id, expiresAt: row.expiresAt.getTime() },
 			);
 			started = !refusal;
-			return started;
+			return started || row.expiresAt <= hostedAuth.clock() && discard("expired");
 		} finally {
 			if (!started) release();
 		}

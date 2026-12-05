@@ -18,21 +18,32 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 				let [channel] = await db`
 				SELECT id FROM channels WHERE id = ${input.channelId} AND archived_at IS NULL FOR UPDATE
 			`;
-				if (!channel) return "closed" as const;
-				await db`
+				if (!channel) return { result: "closed" as const, expired: false };
+				let removed = await db<{ delivered: boolean }[]>`
 				DELETE FROM planner_system_instructions WHERE channel_id = ${input.channelId}
-					AND expires_at <= ${input.queuedAt}
+					AND expires_at <= ${input.queuedAt} RETURNING delivered
 			`;
-				let [already] = await db`
-				SELECT 1 FROM planner_system_instructions WHERE channel_id = ${input.channelId}
-					AND request_key = ${input.key}
+				let expired = removed.some(row => !row.delivered);
+				let [already] = await db<{ entryId: string; delivered: boolean }[]>`
+				SELECT entry_id AS "entryId", delivered FROM planner_system_instructions
+				WHERE channel_id = ${input.channelId} AND request_key = ${input.key}
 			`;
-				if (already) return "kept" as const;
+				if (already && (!already.delivered || already.entryId === input.id)) {
+					return { result: "kept" as const, expired };
+				}
 				let [pending] = await db<{ count: number }[]>`
 				SELECT count(*)::int AS count FROM planner_system_instructions
 				WHERE channel_id = ${input.channelId} AND NOT delivered
 			`;
-				if (pending!.count >= limit) return "full" as const;
+				if (pending!.count >= limit) {
+					return { result: "full" as const, expired };
+				}
+				if (already) {
+					await db`
+					DELETE FROM planner_system_instructions
+					WHERE channel_id = ${input.channelId} AND entry_id = ${already.entryId}
+				`;
+				}
 				await db`
 				INSERT INTO planner_system_instructions (channel_id, entry_id, request_key, instruction, queued_at, expires_at)
 				VALUES (${input.channelId}, ${input.id}, ${input.key}, ${
@@ -40,7 +51,7 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 				}::jsonb,
 					${input.queuedAt}, ${input.expiresAt})
 			`;
-				return "kept" as const;
+				return { result: "kept" as const, expired };
 			}));
 	}
 
@@ -109,7 +120,11 @@ export class PostgresSystemInstructionStore implements SystemInstructionStore {
 		return this.run("expire old system instructions", () =>
 			this.sql.begin(async db => {
 				await this.fence(db, lease);
-				await db`DELETE FROM planner_system_instructions WHERE expires_at <= ${now}`;
+				let removed = await db<{ channelId: string; delivered: boolean }[]>`
+				DELETE FROM planner_system_instructions WHERE expires_at <= ${now}
+				RETURNING channel_id AS "channelId", delivered
+			`;
+				return [...new Set(removed.filter(row => !row.delivered).map(row => row.channelId))];
 			}));
 	}
 }
