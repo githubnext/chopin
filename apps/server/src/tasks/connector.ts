@@ -298,23 +298,31 @@ export function implementationConnector(
 		return back === undefined || Date.now() < back + RECONNECTED_MS;
 	};
 	/**
-	 * What the agent of a build is told when its repository's workflow edits weren't allowed: its
-	 * token lacks GitHub's Workflows permission, so GitHub refuses any push that adds or changes a file
-	 * under `.github/workflows`. A task that needs one is blocked with words that say how it is allowed,
-	 * rather than retried. Nothing where they were allowed.
+	 * What the agent of a build or rebuild is told when its repository's workflow edits weren't
+	 * allowed: its token lacks GitHub's Workflows permission, so GitHub refuses any push that adds or
+	 * changes a file under `.github/workflows`. Work that needs one says, in words that say how it is
+	 * allowed, why it stopped, rather than retry the push: a build blocks its task with `block_task`; a
+	 * rebuild, which has no `block_task`, reports it in `report_rebuild`. Nothing where they were
+	 * allowed.
 	 */
-	let workflowEdits = (build: BuildRequest) => {
+	let workflowEdits = (build: BuildRequest, rebuild: boolean) => {
 		let repository = build.checkout.repository;
 		if (options.workflowEdits?.(repository)) return;
 		let blocked = `Workflow edits are off for ${repository}, so Chopin's builds can't change files `
 			+ "under .github/workflows. To allow them, a repository admin asks whoever runs this Chopin to "
 			+ `add ${repository} to GITHUB_APP_WORKFLOW_REPOSITORIES.`;
+		let refused = "Leave every file under .github/workflows unchanged: GitHub refuses a push from "
+			+ `this ${rebuild ? "rebuild" : "build"} that adds or changes one. If `;
 		return {
 			workflowEdits: {
 				allowed: false,
-				instructions: "Leave every file under .github/workflows unchanged: GitHub refuses a push "
-					+ "from this build that adds or changes one. If a task needs a workflow change, don't retry "
-					+ "the push: call block_task for it with workflowEdits.blocked as the reason.",
+				instructions: rebuild
+					? refused + "the change needs a workflow edit, don't retry the push: in report_rebuild, "
+						+ "give each outstanding task it stops the outcome blocked with workflowEdits.blocked as "
+						+ "its blocker, and otherwise put workflowEdits.blocked in the summary."
+					: refused
+						+ "a task needs a workflow change, don't retry the push: call block_task for it "
+						+ "with workflowEdits.blocked as the reason.",
 				blocked,
 			},
 		};
@@ -1161,7 +1169,7 @@ export function implementationConnector(
 							return {
 								...read,
 								...await requestedBy(plan, build, connection),
-								...workflowEdits(build),
+								...workflowEdits(build, true),
 							};
 						}
 						if (name !== "report_rebuild") fail("tool-forbidden");
@@ -1194,7 +1202,7 @@ export function implementationConnector(
 							}),
 							...unapprovedContext(plan.records.values()),
 							...await requestedBy(plan, build, connection),
-							...workflowEdits(build),
+							...workflowEdits(build, false),
 							...(build.planSource ? { planSource: structuredClone(build.planSource) } : {}),
 						}));
 					}

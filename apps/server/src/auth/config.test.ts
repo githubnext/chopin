@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { loadAuth } from "./config";
 
 let saved = { ...process.env };
@@ -190,11 +191,27 @@ describe("GITHUB_APP_WORKFLOW_REPOSITORIES", () => {
 		expect(loadAuth(8787, "127.0.0.1").workflowRepositories).toBeUndefined();
 	});
 
-	test("lists the repositories it names, lower-cased", () => {
-		base({ GITHUB_APP_WORKFLOW_REPOSITORIES: "Octo-Org/Score, octo-org/ci.tools,mona/dot_files" });
+	test("lists the repositories it names, lower-cased, an Enterprise Managed User's own included", () => {
+		base({
+			GITHUB_APP_WORKFLOW_REPOSITORIES:
+				"Octo-Org/Score, octo-org/ci.tools,mona/dot_files, Alice_Corp/score",
+		});
 		expect(loadAuth(8787, "127.0.0.1").workflowRepositories).toEqual(
-			new Set(["octo-org/score", "octo-org/ci.tools", "mona/dot_files"]),
+			new Set(["octo-org/score", "octo-org/ci.tools", "mona/dot_files", "alice_corp/score"]),
 		);
+	});
+
+	test("is listed in .env.example with the App's other settings", () => {
+		let example = readFileSync(new URL("../../../../.env.example", import.meta.url), "utf8");
+		let source = readFileSync(new URL("./config.ts", import.meta.url), "utf8");
+		let read = [...new Set(source.match(/\bGITHUB_APP_[A-Z_]+\b/g))];
+		expect(read).toContain("GITHUB_APP_WORKFLOW_REPOSITORIES");
+		for (let setting of read) {
+			expect({ setting, listed: new RegExp(`^#?${setting}=`, "m").test(example) }).toEqual({
+				setting,
+				listed: true,
+			});
+		}
 	});
 
 	test("refuses startup for anything but owner/repository entries", () => {
