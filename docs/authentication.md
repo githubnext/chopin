@@ -89,14 +89,15 @@ Removing someone from a list, organization, or team has these effects:
 
 - Refuses HTTP and MCP requests within 30 seconds, closes open browser tabs within about 90 seconds, and detaches bearer Planner links within 5.5 minutes.
 - Ends active sessions, deletes stored tokens, releases Planner ownership, and revokes issued GitHub App tokens for that person's pool launches.
-- Rechecks requester admission on every pool GitHub and MCP token mint, querying organization or team membership through the App even when the requester is signed out.
+
+Pool launches recheck requester admission on every GitHub and MCP token mint, querying organization or team membership through the App even when the requester is signed out.
 
 ### Team admission
 
 At startup (or first use), Chopin resolves each `ORG/TEAM_SLUG` entry through the App installation (`GET /orgs/ORG/teams/TEAM_SLUG`) and binds it to GitHub's numeric organization and team IDs in `allowed_teams`. Membership checks always query by bound ID, so a new team reusing a renamed or deleted slug never admits anyone. Chopin re-reads the slug at most every 10 minutes:
 
 - If the slug names a different team, the entry admits nobody and logs an error naming both teams.
-- If the slug names no team, a previously bound team keeps admitting its members until you update the slug (deleted teams admit nobody). An unbound typo admits nobody until fixed.
+- If the slug names no team, a previously bound team keeps admitting its members; if the team was renamed, update the slug to its new name. A deleted team admits nobody. An unbound typo admits nobody until fixed.
 - To replace a bound team deliberately, remove it from `GITHUB_ALLOWED_TEAMS`, restart Chopin to forget the binding, add the new entry, and restart again.
 
 In listed organizations, restrict **Member privileges > Team creation rules** to owners and list only teams whose maintainers you trust with admission.
@@ -115,7 +116,7 @@ Non-404 GitHub errors—such as `403` from missing or unaccepted **Members: Read
 
 Hosted sessions use an `HttpOnly`, `SameSite=Lax` cookie containing a session ID and a 256-bit secret. PostgreSQL stores only a secret hash and AES-256-GCM encrypted GitHub tokens keyed from `SESSION_ENCRYPTION_KEY` and bound to origin, Client ID, session ID, user ID, expiry, and credential revision. Plaintext tokens live only in server memory.
 
-A browser request restores its login only by presenting its cookie's secret. When a process takes the writer lease, it also opens every unexpired login stored in PostgreSQL (`Sessions.restoreSealed`, one log line per login) so Planners and background work keep running across a deploy even when no browser is open. Restored background logins never authenticate browser requests; every browser request still requires its cookie secret. Signing out, expiry, or GitHub refusing a token refresh ends both.
+A browser request restores its login only by presenting its cookie's secret. When a process takes the writer lease, it also opens every unexpired login stored in PostgreSQL (`Sessions.restoreSealed`, one log line per login) so Planners and background work keep running on their own sign-in across a deploy even when no browser is open. Restored background logins never authenticate browser requests; every browser request still requires its cookie secret. Signing out, expiry, or GitHub refusing a token refresh ends both.
 
 The following rules govern token lifetime, origin checks, and revocation:
 
@@ -123,7 +124,7 @@ The following rules govern token lifetime, origin checks, and revocation:
 - **Token refresh and revocation:** GitHub user tokens expire after 8 hours and refresh 5 minutes early, saving rotated refresh tokens before use. When GitHub permanently refuses a user's token (for example, after revoking the App under **Authorized GitHub Apps**), Chopin records the refusal in `github_refusals`, ends their sessions, revokes active pool App tokens, and blocks new pool launches until they sign in again.
 - **Session lifetime and origin checks:** Sessions expire after 30 days and survive restarts while PostgreSQL, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and `GITHUB_APP_CLIENT_ID` stay unchanged. State-changing browser routes and WebSockets require an `Origin` header matching `APP_ORIGIN` or `PREVIOUS_ORIGINS`.
 - **Sign-out cleanup:** Signing out deletes the session row immediately. Any ended login (signed out, expired, removed from admission, or refused by GitHub) also revokes its token at GitHub with the App's credentials (`DELETE /applications/CLIENT_ID/token`) in the background with retries so sign-out stays fast. If the access token already expired, Chopin refreshes it once and revokes that token. The user's authorization grant for the App remains, matching GitHub's own sign-out behavior.
-- **Bearer-token borrowing:** A request to `/mcp` or `/api/v1/agent` carrying a GitHub token borrows that user's login for their own work (AI accounts paying for turns or Planner ownership). Grants stand apart from a browser sign-out, and active launches outlive a browser sign-out; signing out everywhere, GitHub refusing the authorization, or losing access ends them (see [Hosted endpoints design](hosted-endpoints-design.md), decisions D8 and D9).
+- **Bearer-token borrowing:** A request to `/mcp` or `/api/v1/agent` carrying a GitHub token borrows that user's login for their own work (AI accounts paying for turns or Planner ownership), whether their browser or the takeover restored it. Grants stand apart from a browser sign-out, and active launches outlive a browser sign-out; signing out everywhere, GitHub refusing the authorization, or losing access ends them (see [Hosted endpoints design](hosted-endpoints-design.md), decisions D8 and D9).
 
 ### Browser cache and other authorization rules
 
@@ -138,8 +139,10 @@ Use local mode to evaluate Chopin on loopback without configuring `GITHUB_APP_CL
 
 ### Before you begin
 
-- Run Chopin from source on loopback (`SERVER_HOST=127.0.0.1`), not in Docker.
-- Turn on **Device flow** on your local GitHub App.
+You need the following:
+
+- Chopin running from source on loopback (`SERVER_HOST=127.0.0.1`), not in Docker.
+- A local GitHub App with **Device flow** turned on.
 
 Set `AUTH_MODE=local` when starting Chopin. Chopin saves your token in your OS vault (macOS Keychain, Windows Credential Manager, or Linux Secret Service, with a 5-second timeout). If no vault is available, Chopin prompts before writing a mode-`0600` plaintext file under `CHOPIN_LOCAL_CREDENTIALS_DIR` (defaults: `~/.config/chopin`, `~/Library/Application Support/Chopin`, or `%APPDATA%\Chopin`; repository and current working directories are refused). Local mode adds no OS sandbox for `HARNESS=atomic` (see [Full Atomic Planner](hosted-agent.md#full-atomic-planner)).
 
@@ -155,13 +158,13 @@ Confirm collaborator mode works:
 
 1. Open a document in your browser.
 2. Open the document's title menu and click **Open as collaborator: Lily**.
-3. Verify that a second window opens as **Lily** with live presence and editing.
+3. Verify that a new tab opens as **Lily** with live presence and editing.
 
 You can also run the automated auth suite with `bun run e2e --project auth`. For hosted development VMs, see [exe.dev remote development](exe-dev.md).
 
 ## Browser HTTP API
 
-The following endpoints serve authenticated browser traffic in hosted mode:
+The following routes handle sign-in, sessions, repositories, documents, and AI credentials in hosted mode. Other features' routes are described on their own pages:
 
 ```text
 GET    /auth/github                          GET    /auth/github/callback
@@ -178,7 +181,6 @@ GET    /api/channels/:channelId/versions     GET    /api/channels/:channelId/ver
 POST   /api/channels/:channelId/version-summaries
 POST   /api/channels/:channelId/versions/:versionId/restore
 GET    /api/channels/:channelId/github-references?ref=owner/repository/pull/12
-GET    /api/decisions
 GET    /api/ai/credentials                   PUT    /api/ai/credentials/:provider
 POST   /api/ai/credentials/github-copilot/check
 POST   /api/ai/sign-ins/:provider            POST   /api/ai/sign-ins/:provider/finish

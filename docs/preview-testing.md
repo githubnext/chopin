@@ -30,6 +30,8 @@ Don't attach the secrets file if your harness can't lock down the browser worker
 
 ## Before you begin
 
+Complete the following prerequisites:
+
 - Confirm `git`, `gh` (authenticated), and `jq` are installed:
 
   ```bash
