@@ -11,23 +11,33 @@ export function startExperimentSweeps(sweep: () => Promise<void>, intervalMs: nu
 	}, intervalMs);
 	timer.unref();
 	let stopping: Promise<void> | undefined;
-	return () =>
+	return (expiring?: Promise<void>) =>
 		stopping ??= (async () => {
 			clearInterval(timer);
-			if (!running) return;
+			if (!running && !expiring) return;
+			let waitingForExpiry = expiring !== undefined;
+			let expiry = expiring?.finally(() => {
+				waitingForExpiry = false;
+			});
 			let start = performance.now();
 			let metric = () => `experiment_sweep_drain_ms=${Math.round(performance.now() - start)}`;
 			let report = setInterval(() => {
+				let pending = [
+					running && "experiment sweep",
+					waitingForExpiry && "expired machine connection cleanup",
+				];
 				console.warn(
-					`chopin: still waiting for the experiment sweep and its cleanup (${metric()})`,
+					`chopin: still waiting for ${pending.filter(Boolean).join(" and ")} (${metric()})`,
 				);
 			}, DRAIN_REPORT_MS);
 			report.unref();
 			try {
-				await running;
+				await Promise.all([running, expiry]);
 			} finally {
 				clearInterval(report);
-				console.info(`chopin: experiment sweep finished during shutdown (${metric()})`);
+				console.info(
+					`chopin: experiment sweep and connection cleanup settled during shutdown (${metric()})`,
+				);
 			}
 		})();
 }

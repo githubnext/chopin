@@ -2088,45 +2088,55 @@ describe("a deploy during Planner credential withdrawal", () => {
 	}
 });
 
-it("an experiment sweep waits for Planner withdrawal when the machine's connection expires", async () => {
-	let env = await poolServer();
-	let store = env.storage.plannerCredentials;
-	let remove = store.deleteForMachine.bind(store);
-	let reached = Promise.withResolvers<void>();
-	let resume = Promise.withResolvers<void>();
-	let sweeping: Promise<void> | undefined;
-	try {
-		let doc = env.channel.id;
-		let machine = await env.connectPool("pool-1");
-		await env.runtime.plannerUsed(doc, false, "U_member");
-		expect((await machine.poll([])).planners).toHaveLength(1);
-		let link = await machine.backend(AGENT_FEATURES.portableIdle);
-		await link.next("attached");
-		await machine.poll([doc]);
+for (let eager of [false, true]) {
+	it(`waits for Planner withdrawal started by ${eager ? "an opening connection" : "an experiment sweep"}`, async () => {
+		let env = await poolServer();
+		let store = env.storage.plannerCredentials;
+		let remove = store.deleteForMachine.bind(store);
+		let reached = Promise.withResolvers<void>();
+		let resume = Promise.withResolvers<void>();
+		let sweeping: Promise<void> | undefined;
+		try {
+			let doc = env.channel.id;
+			let machine = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await machine.poll([])).planners).toHaveLength(1);
+			let link = await machine.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await machine.poll([doc]);
 
-		store.deleteForMachine = async (...args) => {
-			store.deleteForMachine = remove;
-			reached.resolve();
-			await resume.promise;
-			return remove(...args);
-		};
-		env.runtime.connections.newest(machine.id)!.expiresAt = 0;
-		let finished = false;
-		sweeping = env.runtime.sweep().then(() => {
-			finished = true;
-		});
-		await reached.promise;
-		await Bun.sleep(0);
-		expect(finished).toBe(false);
-		resume.resolve();
-		await sweeping;
-		expect(await store.forDocument(machine.id, doc, new Date())).toEqual([]);
-	} finally {
-		resume.resolve();
-		await sweeping?.catch(() => {});
-		await env.cleanup();
-	}
-});
+			store.deleteForMachine = async (...args) => {
+				store.deleteForMachine = remove;
+				reached.resolve();
+				await resume.promise;
+				return remove(...args);
+			};
+			let connections = env.runtime.connections;
+			connections.newest(machine.id)!.expiresAt = 0;
+			let finished = false;
+			let next = eager ? await env.connectPool("pool-2") : undefined;
+			sweeping = (eager ? connections.stopExpiring()! : env.runtime.sweep()).then(() => {
+				finished = true;
+			});
+			await reached.promise;
+			await Bun.sleep(0);
+			expect(finished).toBe(false);
+			if (next) {
+				let connection = connections.newest(next.id)!;
+				connection.expiresAt = 0;
+				await env.connectPool("pool-3");
+				expect(connections.endedAt(connection.id)).toBeUndefined();
+			}
+			resume.resolve();
+			await sweeping;
+			expect(await store.forDocument(machine.id, doc, new Date())).toEqual([]);
+		} finally {
+			resume.resolve();
+			await sweeping?.catch(() => {});
+			await env.cleanup();
+		}
+	});
+}
 
 describe("a Planner whose runner was released idle", () => {
 	it("takes no runner nobody asked for when that runner goes before its copy there ends, until a turn asks", async () => {

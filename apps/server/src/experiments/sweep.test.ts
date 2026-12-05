@@ -83,3 +83,29 @@ test("reports a sweep delaying shutdown at 30 seconds and every 30 seconds until
 		mock.timers.reset();
 	}
 });
+
+test("waits for and reports connection expiry cleanup when no experiment sweep is running", async () => {
+	mock.timers.enable({ apis: ["setInterval"] });
+	let expiry = Promise.withResolvers<void>();
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	let sweep = () => {
+		throw new Error("an experiment sweep was not expected");
+	};
+	let stop = startExperimentSweeps(sweep, 15_000);
+	try {
+		let stopped = stop(expiry.promise);
+		mock.timers.tick(30_000);
+		expect(warn.mock.calls[0]?.[0]).toMatch(
+			/expired machine connection cleanup.*experiment_sweep_drain_ms=\d+/,
+		);
+		expiry.resolve();
+		await stopped;
+		mock.timers.tick(30_000);
+		expect(warn).toHaveBeenCalledTimes(1);
+	} finally {
+		expiry.resolve();
+		await stop();
+		warn.mockRestore();
+		mock.timers.reset();
+	}
+});

@@ -232,6 +232,8 @@ export class Connections {
 	#locks = new Map<string, Promise<unknown>>();
 	/** What each machine's newest connection said about it, kept once it disconnects. */
 	#about = new Map<string, About>();
+	#expiring = new Set<Promise<void>>();
+	#expiryStopped = false;
 	/** Called once with each connection that ends: disconnected, expired, or its machine revoked. */
 	onEnded?: (connection: Connection) => Promise<void>;
 	/** Signs build run credentials so they can be checked again after a restart; none without a key. */
@@ -315,7 +317,7 @@ export class Connections {
 		checkouts: Source[],
 		about: About = {},
 	) {
-		void this.sweep();
+		this.#expire();
 		let anyRepository = (machine.protocol ?? 1) >= ANY_REPOSITORY_PROTOCOL;
 		let owned = [...this.#connections.values()].filter(value =>
 			value.owner === machine.owner && value.expiresAt > this.now()
@@ -768,15 +770,28 @@ export class Connections {
 			this.revoke(connection.id);
 		}
 	}
-	async sweep() {
-		let ending: Promise<void>[] = [];
+	sweep(): Promise<void> | undefined {
+		this.#expire();
+		return this.#waitForExpiry();
+	}
+	stopExpiring(): Promise<void> | undefined {
+		this.#expiryStopped = true;
+		return this.#waitForExpiry();
+	}
+	#expire() {
+		if (this.#expiryStopped) return;
 		for (let [id, connection] of this.#connections) {
 			if (connection.expiresAt > this.now()) continue;
 			let ended = this.revoke(id);
-			if (ended) ending.push(ended);
+			if (!ended) continue;
+			this.#expiring.add(ended);
+			let forget = () => this.#expiring.delete(ended);
+			void ended.then(forget, forget);
 		}
 		for (let [id, at] of this.#ended) if (at <= this.now() - ENDED_MS) this.#ended.delete(id);
-		await Promise.allSettled(ending);
+	}
+	#waitForExpiry() {
+		if (this.#expiring.size) return Promise.allSettled(this.#expiring).then(() => {});
 	}
 	/** Wake every connector waiting for work in a repository, and every one serving any. */
 	wake(repositoryId: string) {
