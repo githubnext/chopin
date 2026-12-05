@@ -66,8 +66,22 @@ describe("the most each kind of launch's token may hold", () => {
 	let rows: [LaunchKind, boolean, AppPermissions][] = [
 		["git", false, { contents: "write", metadata: "read" }],
 		["git", true, { contents: "write", metadata: "read", workflows: "write" }],
-		["mcp", false, { pull_requests: "write", contents: "read", metadata: "read" }],
-		["mcp", true, { pull_requests: "write", contents: "read", metadata: "read" }],
+		["mcp", false, {
+			pull_requests: "write",
+			contents: "read",
+			metadata: "read",
+			actions: "read",
+			checks: "read",
+			statuses: "read",
+		}],
+		["mcp", true, {
+			pull_requests: "write",
+			contents: "read",
+			metadata: "read",
+			actions: "read",
+			checks: "read",
+			statuses: "read",
+		}],
 		["machine", false, {
 			contents: "write",
 			pull_requests: "write",

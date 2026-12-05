@@ -21,13 +21,21 @@ export type SignerRepository = { id: string; owner: string; name: string };
  * workflow edits for that repository (GITHUB_APP_WORKFLOW_REPOSITORIES).
  *
  * - `git`: what the git proxy fetches and pushes with.
- * - `mcp`: what the hosted pull request tools use: they open and update pull requests and read code.
+ * - `mcp`: what the hosted pull request tools use: they open and update pull requests, read code,
+ *   and read a pull request's workflow runs, check runs and statuses.
  * - `machine`: what a paired machine is handed for its build, investigation or Planner, until the
  *   hosted tools take its place: it pushes, opens pull requests and reads its CI.
  */
 export const CEILINGS: Readonly<Record<LaunchKind, Readonly<Record<string, "read" | "write">>>> = {
 	git: { contents: "write", metadata: "read", workflows: "write" },
-	mcp: { pull_requests: "write", contents: "read", metadata: "read" },
+	mcp: {
+		pull_requests: "write",
+		contents: "read",
+		metadata: "read",
+		actions: "read",
+		checks: "read",
+		statuses: "read",
+	},
 	machine: {
 		contents: "write",
 		pull_requests: "write",
