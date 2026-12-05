@@ -24,15 +24,18 @@ commands, CI shards, and merge rules.
    against the intended base to spot shared files or cross-PR dependencies. Chopin merges through
    a merge queue that rebases, so keep commits clean and linear; use `gh-stack` when managing a
    stack of dependent PRs.
-3. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
-   `bun run fix` and inspect what it changed. For documentation changes, apply the
-   [technical-documentation skill](../technical-documentation/SKILL.md)
-   (`/skill:technical-documentation`) and its `references/audit-checklist.md` before handoff. Then
-   run **`bun run ci`** and **`bun run types`** on the final source. Do not rely on standalone
-   `dprint` or `oxlint` runs—only `bun run ci` checks Chopin's design contracts and token rules. Even
-   a comment edit can invalidate a whole-file design-exception hash; review the affected data flow
-   before renewing an exception rather than blindly updating its hash.
-4. **Match tests to the behavior changed.**
+3. **Audit changed documentation.** If the branch changes docs pages, READMEs, CLI help text, or PR
+   documentation, audit each changed page against [Local style](../../../AGENTS.md#local-style) and
+   the [technical-documentation skill](../technical-documentation/SKILL.md)
+   `references/audit-checklist.md`. Fix every Blocking and High finding before handoff, and include
+   the report's `Shippable` and score lines in the PR body.
+4. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
+   `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
+   the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
+   Chopin's design contracts and token rules. Even a comment edit can invalidate a whole-file
+   design-exception hash; review the affected data flow before renewing an exception rather than
+   blindly updating its hash.
+5. **Match tests to the behavior changed.**
    - Run targeted unit and domain tests (`bun test <paths>`).
    - Use real Chromium (`bun run e2e` or focused Playwright specs) whenever changing focus,
      selection, layout, scrolling, or browser event ordering, because jsdom/unit stubs cannot
@@ -41,7 +44,7 @@ commands, CI shards, and merge rules.
    - Before running E2E locally, check for existing listeners on ports `8788`, `8789`, `8791`,
      `8792`, and `8797` and coordinate shared databases with concurrent work. Stop only processes
      you started. Always rebuild the client before setting `E2E_SKIP_BUILD=1`.
-5. **Verify packaging on dependency or container edits.** Whenever changing workspaces,
+6. **Verify packaging on dependency or container edits.** Whenever changing workspaces,
    dependencies, lockfiles, or Docker files, build the production Docker image and exercise the
    changed runtime imports inside it. Local type and unit tests pass even when `Dockerfile` omits a
    workspace or native dependency.
