@@ -1459,7 +1459,7 @@ describe("where each turn runs on the AI accounts of whoever caused it", () => {
 		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "other/medium" });
 		deps.accounts = async () => ({ models: own.models });
 		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "other/medium" });
-		deps.accounts = async () => ({ models: [...own.models].reverse() });
+		deps.accounts = async () => ({ models: [...own.models].toReversed() });
 		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "acme/large" });
 	});
 });
