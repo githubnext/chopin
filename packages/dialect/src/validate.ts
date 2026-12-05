@@ -137,17 +137,25 @@ class Validator {
 
 	#descend(node: Nodes, path: string, depth: number, ancestors: string[]): void {
 		let counts = new Map<string, number>();
-		let hostsFigures = node.type === "root"
-			|| (isJsx(node) && dialect.FIGURE_HOSTS.includes(node.name ?? ""));
+		let hosts = (list: readonly string[]) =>
+			node.type === "root" || (isJsx(node) && list.includes(node.name ?? ""));
 		for (let child of children(node)) {
 			let name = label(child);
 			let index = counts.get(name) ?? 0;
 			counts.set(name, index + 1);
 			let here = `${path} > ${name}[${index}]`;
-			if (!hostsFigures && isJsx(child) && child.name === "Figure") {
+			if (isJsx(child) && child.name === "Figure" && !hosts(dialect.FIGURE_HOSTS)) {
 				this.add(
 					"bad-figure-placement",
-					"`Figure` must sit in the document, a Callout, a Column or a Tab, not in a list, quote, table or footnote",
+					"`Figure` must sit in the document, a Callout, a Column, a Tab or a Details, not in a list, quote, table or footnote",
+					here,
+					child,
+				);
+			}
+			if (isJsx(child) && child.name === "Details" && !hosts(dialect.DETAILS_HOSTS)) {
+				this.add(
+					"bad-details-placement",
+					"`Details` must sit in the document, a Callout, a Column or a Tab, not in a list, quote, table, footnote or another `Details`",
 					here,
 					child,
 				);
@@ -213,6 +221,9 @@ class Validator {
 		if (spec.name === "Question") this.#questionChoices(node, path);
 		if (spec.name === "Image") this.#image(stringAttribute(node, "src") ?? "", path, node);
 		if (spec.name === "Figure") this.#figure(node, path);
+		if (spec.name === "Details" && /[\r\n]/.test(stringAttribute(node, "summary") ?? "")) {
+			this.add("details-summary-lines", "`Details.summary` must be one line", path, node);
+		}
 
 		this.#descend(node, path, depth, [...ancestors, spec.name]);
 	}

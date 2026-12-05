@@ -32,7 +32,7 @@ import { DIAGRAM_AUTHORING } from "./visual-authoring";
 export { DIAGRAM_AUTHORING };
 
 /** Components the agent writes itself. The rest are created for it. */
-const AUTHORABLE = ["Callout", "Tabs", "Tab", "Underline", "Image", "Figure", "Caption"];
+const AUTHORABLE = ["Callout", "Tabs", "Tab", "Underline", "Image", "Figure", "Caption", "Details"];
 
 /**
  * Describe the dialect from the dialect.
@@ -360,6 +360,12 @@ a blank line, \`</Figure>\`. The caption says in plain words what the figure
 shows and what to notice in it, in inline Markdown, and is never empty. A
 figure sits in the plan or in a Callout, Column or Tab, never in a list, quote
 or table. Keep an existing figure's caption when you edit what it captions.
+
+To keep blocks one click away, put them in a \`Details\` with a \`summary\`: a
+line every reader sees, over blocks each reader opens for themselves, such as a
+test under the rule it checks. The summary is plain text on one line. A
+\`Details\` sits in the plan or in a Callout, Column or Tab, never in another
+\`Details\`, and holds anything a Callout holds except a Callout.
 
 ${DIAGRAM_INTRO}
 quantitative — a cost model, a bound, a threshold — rather than spelling the

@@ -122,6 +122,26 @@ let figures = [
 	"</Figure>",
 ].join("\n") + "\n";
 
+let disclosures = [
+	'<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">',
+	"",
+	"```gherkin",
+	"@test @proved",
+	"Scenario: a customer calling the list handler gets 403 and no statement runs",
+	"  Given a customer",
+	"  When they list promotions",
+	"  Then they get 403",
+	"```",
+	"",
+	"</Details>",
+	"",
+	"<Details>",
+	"",
+	"A disclosure with no summary is shown as Details.",
+	"",
+	"</Details>",
+].join("\n") + "\n";
+
 let table = [
 	"| Component | Default | Active |",
 	"| :-- | :-- | :-- |",
@@ -323,6 +343,12 @@ export function AuthoredContent() {
 				item="figure"
 				source={figures}
 				title="Figures"
+			/>
+			<EditorPlate
+				description="Closed disclosures: a test under its summary, and one with no summary."
+				item="details"
+				source={disclosures}
+				title="Disclosures"
 			/>
 			<TableSpecimens />
 		</>

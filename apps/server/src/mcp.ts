@@ -486,9 +486,10 @@ const IMPLEMENTATION = {
 	additionalProperties: false,
 };
 
-/** How a document writer captions a figure, said where every writer reads it. */
+/** How a document writer captions a figure and folds blocks, said where every writer reads it. */
 const FIGURE_HINT = " Caption an image or fence by putting it in a <Figure> that ends with "
-	+ "<Caption>…</Caption> on its own line.";
+	+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
+	+ '<Details summary="…">…</Details>.';
 
 /** The host can change readers, but never the public tool contract. */
 export const TOOLS: Tool[] = [

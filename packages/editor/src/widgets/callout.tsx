@@ -32,6 +32,7 @@ import { $isCalloutNode, CALLOUT_TYPES, calloutFoldState, limits } from "@chopin
 
 import { useElements, useNodeList } from "../node-list";
 import { foldOf } from "./callout-fold";
+import { pastePlainTitle, plainTitle } from "./plain-title";
 import { registerCalloutNormalization } from "./callout-shape";
 
 import type { CalloutType } from "@chopin/dialect";
@@ -105,68 +106,6 @@ function sameCarets(a: ReadonlyMap<NodeKey, number>, b: ReadonlyMap<NodeKey, num
 	return a.size === b.size && [...a].every(([key, index]) => b.get(key) === index);
 }
 
-type TitleSelection = { anchor: number; focus: number };
-
-function titleSelection(element: HTMLElement): TitleSelection | undefined {
-	let selection = window.getSelection();
-	if (!selection?.anchorNode || !selection.focusNode) return;
-	if (!element.contains(selection.anchorNode) || !element.contains(selection.focusNode)) return;
-
-	let offset = (node: Node, at: number) => {
-		let range = document.createRange();
-		range.selectNodeContents(element);
-		range.setEnd(node, at);
-		return range.toString().length;
-	};
-	return {
-		anchor: offset(selection.anchorNode, selection.anchorOffset),
-		focus: offset(selection.focusNode, selection.focusOffset),
-	};
-}
-
-function restoreTitleSelection(element: HTMLElement, saved?: TitleSelection) {
-	if (!saved) return;
-	let text = element.firstChild ?? element.appendChild(document.createTextNode(""));
-	let length = text.textContent?.length ?? 0;
-	window.getSelection()?.setBaseAndExtent(
-		text,
-		Math.min(saved.anchor, length),
-		text,
-		Math.min(saved.focus, length),
-	);
-}
-
-function plainTitle(element: HTMLElement): string {
-	let raw = element.textContent ?? "";
-	let title = raw.replace(/[\r\n]+/g, " ").slice(0, limits.MAX_CALLOUT_TITLE);
-	if (raw === title && element.childElementCount === 0) return title;
-
-	let selection = titleSelection(element);
-	element.textContent = title;
-	restoreTitleSelection(element, selection);
-	return title;
-}
-
-function pastePlainTitle(element: HTMLElement, value: string): string {
-	let selection = window.getSelection();
-	let range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
-	if (!selection || !range || !element.contains(range.commonAncestorContainer)) {
-		element.append(value.replace(/[\r\n]+/g, " "));
-		return plainTitle(element);
-	}
-
-	let plain = value.replace(/[\r\n]+/g, " ");
-
-	range.deleteContents();
-	let pasted = document.createTextNode(plain);
-	range.insertNode(pasted);
-	range.setStart(pasted, plain.length);
-	range.collapse(true);
-	selection.removeAllRanges();
-	selection.addRange(range);
-	return plainTitle(element);
-}
-
 function CalloutTitle(
 	{ callout, editor, disabled, elementRef }: {
 		callout: Callout;
@@ -200,7 +139,7 @@ function CalloutTitle(
 
 	useLayoutEffect(sync, [sync]);
 
-	let commit = (element: HTMLElement) => setTitle(plainTitle(element));
+	let commit = (element: HTMLElement) => setTitle(plainTitle(element, limits.MAX_CALLOUT_TITLE));
 
 	return (
 		<span
@@ -228,7 +167,13 @@ function CalloutTitle(
 				event.preventDefault();
 				// A paste can reach a locked title, which takes nothing: not even into what it shows.
 				if (disabledRef.current) return;
-				setTitle(pastePlainTitle(event.currentTarget, event.clipboardData.getData("text/plain")));
+				setTitle(
+					pastePlainTitle(
+						event.currentTarget,
+						event.clipboardData.getData("text/plain"),
+						limits.MAX_CALLOUT_TITLE,
+					),
+				);
 			}}
 			ref={elementRef}
 			role={disabled ? undefined : "textbox"}

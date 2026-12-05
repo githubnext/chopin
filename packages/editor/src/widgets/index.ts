@@ -43,6 +43,7 @@ export { CodePaintPlugin } from "./code-paint-plugin";
 export { ColumnsPlugin } from "./columns";
 export { DecisionDeletionPlugin } from "./decision-deletion";
 export { DecoratorSelectionPlugin } from "./decorator-selection";
+export { DetailsPlugin } from "./details";
 export { DiscardedNavigationPlugin } from "./discarded-navigation";
 export { EnterPlugin } from "./enter";
 export { FigurePlugin } from "./figure";

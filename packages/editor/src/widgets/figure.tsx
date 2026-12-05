@@ -33,6 +33,7 @@ import {
 	$isBlankCaption,
 	$isCalloutNode,
 	$isColumnNode,
+	$isDetailsNode,
 	$isFigureBody,
 	$isFigureCaptionNode,
 	$isFigureNode,
@@ -42,11 +43,14 @@ import {
 	FigureNode,
 } from "@chopin/dialect";
 
+import { $restate } from "./restate";
+
 import type { ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";
 
-/** Where a figure may sit: among the document's own blocks, or a callout's, column's or tab's. */
+/** Where a figure may sit: among the document's own blocks, or a callout's, column's, tab's or disclosure's. */
 function $holdsFigures(node: LexicalNode | null): boolean {
-	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node);
+	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
+		|| $isDetailsNode(node);
 }
 
 /** An image alone in its paragraph or a fenced block, where a figure may sit, without a caption yet. */
@@ -60,25 +64,6 @@ export function $figureOf(node: LexicalNode | null | undefined): FigureNode | un
 		if ($isFigureNode(at)) return at;
 	}
 	return undefined;
-}
-
-/**
- * Set a moved node's state again, and that of everything in it.
- *
- * Lexical's Yjs binding writes a moved node into the shared document anew, and writes only the
- * node state this client has read or set; a node that arrived from Yjs and was never read
- * carries its state unread. Moved as it was, an image reached every other client, the server
- * included, with no source, which the server refuses, and a fence with no language. Setting each
- * value again makes all of it this client's to write.
- */
-function $restate(node: LexicalNode): LexicalNode {
-	if (node.getLatest().__state) {
-		node.getWritable().updateFromJSON(
-			node.exportJSON() as Parameters<typeof node.updateFromJSON>[0],
-		);
-	}
-	if ($isElementNode(node)) { for (let child of node.getChildren()) $restate(child); }
-	return node;
 }
 
 /** Put a block in a figure with an empty caption, and the caret in the caption. */

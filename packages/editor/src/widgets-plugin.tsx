@@ -36,6 +36,7 @@ import {
 	ColumnsPlugin,
 	DecisionDeletionPlugin,
 	DecoratorSelectionPlugin,
+	DetailsPlugin,
 	DiscardedNavigationPlugin,
 	EnterPlugin,
 	FigurePlugin,
@@ -78,6 +79,7 @@ export const widgetsPlugin = realmPlugin<WidgetOptions>({
 		realm.pub(addComposerChild$, TabsPlugin);
 		realm.pub(addComposerChild$, ColumnsPlugin);
 		realm.pub(addComposerChild$, FigurePlugin);
+		realm.pub(addComposerChild$, DetailsPlugin);
 		realm.pub(addComposerChild$, DiscardedNavigationPlugin);
 		realm.pub(addComposerChild$, CardGapPlugin);
 		realm.pub(addComposerChild$, PreviewPlugin);

@@ -11,9 +11,9 @@
  * lines of its own, and the ways out are a document's (the arrows at its end,
  * Escape and Mod+Enter, in `code-keys.tsx`). A formula's source has none of
  * those, so there Enter on a line that is already empty leaves instead. A
- * callout already contains ordinary blocks, so its first Enter makes an empty
- * paragraph normally and its second removes that paragraph and leaves the
- * container.
+ * callout or a disclosure already contains ordinary blocks, so its first Enter
+ * makes an empty paragraph normally and its second removes that paragraph and
+ * leaves the container.
  *
  * Registered on `INSERT_PARAGRAPH_COMMAND` rather than on the keystroke: that
  * is what rich text turns an unshifted Enter into, and it is also what
@@ -40,6 +40,7 @@ import {
 	$isCodeBlockNode,
 	$isColumnNode,
 	$isColumnsNode,
+	$isDetailsNode,
 	$isMathNode,
 } from "@chopin/dialect";
 
@@ -70,7 +71,7 @@ function containerPosition(node: LexicalNode | null) {
 	let child = node;
 	while (child) {
 		let parent = child.getParent();
-		if ($isCalloutNode(parent) || $isColumnNode(parent)) {
+		if ($isCalloutNode(parent) || $isColumnNode(parent) || $isDetailsNode(parent)) {
 			return { container: parent, child };
 		}
 		child = parent;
@@ -143,7 +144,7 @@ export function handleEnter(editor?: LexicalEditor): boolean {
 		let columnParent = $isColumnNode(position?.container)
 			? position.container.getParent()
 			: null;
-		let exitContainer = $isCalloutNode(position?.container)
+		let exitContainer = $isCalloutNode(position?.container) || $isDetailsNode(position?.container)
 			? position.container
 			: $isColumnsNode(columnParent) && position?.container.getNextSibling() === null
 			? columnParent

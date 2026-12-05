@@ -2,9 +2,9 @@
  * The handle beside a block, as Notion has it: ⋮⋮ appears beside the block under the pointer (and,
  * on a touch screen, beside blocks selected as blocks). Dragged, it moves the block, or every
  * selected block if it is one of them, to where a line shows it will land. Clicked, it selects the
- * block and opens its menu: Turn into, Add or Remove caption for an image or a fenced block,
- * Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the selected blocks or the
- * block holding the caret.
+ * block and opens its menu: Turn into, Add or Remove disclosure, Add or Remove caption for an image
+ * or a fenced block, Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the
+ * selected blocks or the block holding the caret.
  *
  * The handle and the line are drawn on `body`, outside the editor's clipped and scrolled content,
  * at the block's place on screen. Nothing is written into the document until a drop.
@@ -32,7 +32,13 @@ import {
 	KEY_DOWN_COMMAND,
 } from "lexical";
 import { GripIcon } from "@chopin/icons";
-import { $isCalloutNode, $isColumnNode, $isFigureNode, $isTabNode } from "@chopin/dialect";
+import {
+	$isCalloutNode,
+	$isColumnNode,
+	$isDetailsNode,
+	$isFigureNode,
+	$isTabNode,
+} from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
 import { useTransitionPresence } from "../transition-presence";
@@ -40,6 +46,7 @@ import { $block, convertBlock } from "../toolbar/bubble";
 import { isApplePlatform, shortcut } from "../toolbar/shortcut";
 import { $plainBlock } from "./block-keys";
 import { $addCaption, $captionable, $removeCaption } from "./figure";
+import { $addDisclosure, $canDisclose, $removeDisclosure, OPEN_DETAILS_COMMAND } from "./details";
 import { $liveRangeSelection } from "../live-selection";
 import {
 	$blockOf,
@@ -112,7 +119,10 @@ export function $dropBlocks(
 			let wrapper = parent.getParent();
 			parent.remove();
 			if ($isListItemNode(wrapper) && wrapper.getChildrenSize() === 0) wrapper.remove();
-		} else if ($isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)) {
+		} else if (
+			$isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)
+			|| $isDetailsNode(parent)
+		) {
 			parent.append($createParagraphNode());
 		}
 	}
@@ -316,6 +326,41 @@ export function BlockHandlePlugin() {
 				});
 			}
 			let only = found.blocks.length === 1 ? found.blocks[0] : undefined;
+			// A disclosure, or the blocks in one, can be taken out of it.
+			let parent = found.blocks[0]!.getParent();
+			let enclosing = $isDetailsNode(only)
+				? only
+				: $isDetailsNode(parent) && found.blocks.every(block => block.getParent()?.is(parent))
+				? parent
+				: undefined;
+			let enclosingKey = enclosing?.getKey();
+			let disclosure: Item | undefined = enclosingKey
+				? {
+					label: "Remove disclosure",
+					run: () => {
+						back();
+						editor.update(() => {
+							let node = $getNodeByKey(enclosingKey);
+							if ($isDetailsNode(node)) $removeDisclosure(node);
+						});
+					},
+				}
+				: $canDisclose(found.blocks)
+				? {
+					label: "Add disclosure",
+					run: () => {
+						back();
+						let made: string | undefined;
+						editor.update(() => {
+							let details = $addDisclosure(blocks());
+							details?.getFirstChild()?.selectStart();
+							made = details?.getKey();
+						}, { discrete: true });
+						if (made) editor.dispatchCommand(OPEN_DETAILS_COMMAND, made);
+					},
+				}
+				: undefined;
+			if (disclosure) groups.push({ items: [disclosure] });
 			if ($captionable(only) || $isFigureNode(only)) {
 				let figure = $isFigureNode(only);
 				groups.push({

@@ -342,6 +342,7 @@ export const COMPONENTS: Readonly<Record<string, Component>> = Object.freeze({
 		content: { type: "blocks" },
 		forbids: [
 			"Figure",
+			"Details",
 			"Callout",
 			"Tabs",
 			"Tab",
@@ -359,6 +360,21 @@ export const COMPONENTS: Readonly<Record<string, Component>> = Object.freeze({
 			"Investigation",
 			"Experiment",
 		],
+	}),
+
+	/**
+	 * A disclosure: a summary line that is always shown, over blocks each reader opens for
+	 * themselves. Whether it is open is the reader's view, like a callout's fold, so it carries no
+	 * state and has no id. The summary is plain text on one line, as a callout's title is.
+	 */
+	Details: plain({
+		name: "Details",
+		kind: "flow",
+		content: { type: "blocks" },
+		forbids: ["Details", "Callout"],
+		attributes: {
+			summary: { type: "text", required: false, max: limits.MAX_DETAILS_SUMMARY },
+		},
 	}),
 
 	/** A figure's caption: inline Markdown, written on one line as the figure's last paragraph. */
@@ -528,4 +544,12 @@ export const DIFF_LANGUAGE = "diff";
  * Each holds blocks side by side. A list item, a quote, a table cell or a footnote holds
  * lines of text in the editor, where a figure and its caption would have nowhere to go.
  */
-export const FIGURE_HOSTS: readonly string[] = Object.freeze(["Callout", "Column", "Tab"]);
+export const FIGURE_HOSTS: readonly string[] = Object.freeze([
+	"Callout",
+	"Column",
+	"Tab",
+	"Details",
+]);
+
+/** Where a `Details` may sit besides the document: as a figure may, but never in another one. */
+export const DETAILS_HOSTS: readonly string[] = Object.freeze(["Callout", "Column", "Tab"]);

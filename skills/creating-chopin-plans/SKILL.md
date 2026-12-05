@@ -115,8 +115,35 @@ graph LR
 
 The caption is inline Markdown (code spans, emphasis, links) and never empty; write `\<` for a
 literal `<`. Neither `Figure` nor `Caption` takes an ID. A figure sits at the top level or inside a
-callout, column or tab, never in a list, quote or table. Chopin stores it indented two spaces, as
-it stores a callout's content.
+callout, column, tab or disclosure, never in a list, quote or table. Chopin stores it indented two
+spaces, as it stores a callout's content.
+
+#### Disclosures
+
+To keep blocks one click away, such as each test under the rule it checks, put them in a
+`<Details>` with a `summary`. Readers see the summary line and open the rest themselves; whether it
+is open is each reader's view, not the document's:
+
+````mdx
+<Callout type="note" title="Invariant: only an admin can list promotions" fold="1">
+
+<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">
+
+```gherkin
+Scenario: a customer calling the list handler gets 403 and no statement runs
+  Given a customer
+  When they list promotions
+  Then they get 403
+```
+
+</Details>
+
+</Callout>
+````
+
+The summary is plain text on one line, at most 200 characters. A disclosure takes no ID and no other
+attribute. It sits at the top level or inside a callout, column or tab, never inside another
+disclosure, and holds anything a callout holds except a callout, figures included.
 
 ### 3. Submit with an idempotency key
 
