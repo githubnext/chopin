@@ -232,7 +232,7 @@ export type WindowsCommand = {
 export const WINDOWS_USAGE = "Usage (run as administrator): chopin windows setup --for LOCAL_USER";
 
 /** The options `chopin windows setup` takes. */
-const WINDOWS_OPTIONS = ["--for", "--dev-programs", "--block-ntlm"];
+const WINDOWS_OPTIONS = new Set(["--for", "--dev-programs", "--block-ntlm"]);
 
 /**
  * Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice, as a mistake
@@ -242,7 +242,7 @@ export function parseWindowsCommand(args: string[]): WindowsCommand {
 	let [action, ...rest] = args;
 	let usage = () => new UsageError(WINDOWS_USAGE);
 	if (action !== "setup") throw usage();
-	let unknown = rest.find(word => word.startsWith("--") && !WINDOWS_OPTIONS.includes(word));
+	let unknown = rest.find(word => word.startsWith("--") && !WINDOWS_OPTIONS.has(word));
 	if (unknown !== undefined) throw new UsageError(`Unknown option: ${unknown}`);
 	// `--dev-programs <folder>`, a developer's: the programs to install from a folder, not a release.
 	let devPrograms: string | undefined;
