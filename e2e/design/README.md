@@ -16,7 +16,7 @@ Static token and design-record checks remain required through `bun run ci`.
 
 ## Coverage
 
-[`coverage.ts`](coverage.ts) is the explicit screenshot manifest. `10` specimen plates (`14` specimen entries, with the button plate split into five short rows) are captured in light and dark themes at `1440 × 1000` (`wide`) and `390 × 844` (`narrow`), with `typography` split into header and stack on `narrow`, plus four interactive states (open menu, disabled dialog, error dialog, and open Select) at both widths: 66 baseline screenshots (32 `wide` and 34 `narrow`).
+[`coverage.ts`](coverage.ts) is the explicit screenshot manifest. 10 specimen plates (14 specimen entries, with the button plate split into five short rows) are captured in light and dark themes at `1440 × 1000` (`wide`) and `390 × 844` (`narrow`), with `typography` split into header and stack on `narrow`, plus four interactive states (open menu, disabled dialog, error dialog, and open Select) at both widths: 66 baseline screenshots (32 `wide` and 34 `narrow`).
 
 The visual and behavioral suites enforce these checks:
 
