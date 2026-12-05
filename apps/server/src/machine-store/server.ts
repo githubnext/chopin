@@ -75,7 +75,7 @@ export const REPOSITORY_LOGIN_MARK = "chopin:repository-login";
  * marked is still one of Chopin's.
  */
 const LOGIN_ENDING_MARK = `${REPOSITORY_LOGIN_MARK}:ending`;
-type LoginState = "live" | "suspended" | "ending" | "retired";
+type LoginState = "checking" | "live" | "suspended" | "ending" | "retired";
 type LoginMark = { state: LoginState; revision: number };
 type RepositoryLoginRole = LoginMark & { login: string; lapsed: boolean; until: Date | null };
 
@@ -86,7 +86,7 @@ function loginMark(state: LoginState, revision: number): string {
 function readLoginMark(comment: string | null): LoginMark | undefined {
 	if (comment === REPOSITORY_LOGIN_MARK) return { state: "live", revision: 0 };
 	if (comment === LOGIN_ENDING_MARK) return { state: "ending", revision: 0 };
-	let match = /^chopin:repository-login:(live|suspended|ending|retired):([0-9]+)$/.exec(
+	let match = /^chopin:repository-login:(checking|live|suspended|ending|retired):([0-9]+)$/.exec(
 		comment ?? "",
 	);
 	if (match) return { state: match[1] as LoginState, revision: Number(match[2]) };
@@ -414,7 +414,7 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		validUntil: Date,
 		revision: number,
 	): Promise<void> {
-		let made = await this.#roleWork(login, session =>
+		let verify = await this.#roleWork(login, session =>
 			session.begin(async transaction => {
 				let kept = await this.#locked(transaction, database, login);
 				if (kept && !kept.mark) {
@@ -426,19 +426,22 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				if ((mark?.state === "ending" && mark.revision !== 0) || mark?.state === "retired") {
 					throw new MachineStoreRefusal("this launch's database login is ending");
 				}
-				if (mark && mark.revision >= revision) {
+				let checking = mark?.state === "checking" && mark.revision === revision;
+				if (!checking && mark && mark.revision >= revision) {
 					if (mark.state === "live") return false;
 					throw new MachineStoreRefusal("a newer change already reached this database login");
 				}
 				if (!await this.#beforeDeadline(transaction, validUntil)) {
 					throw new MachineStoreRefusal("this launch's database login deadline passed");
 				}
+				if (checking) return true;
+				let needsCheck = mark?.state !== "live" || mark.revision === 0;
 				let until = kept?.until && kept.until > validUntil ? kept.until : validUntil;
 				let secret = `LOGIN PASSWORD ${quotedLiteral(scramVerifier(password))} `
 					+ `VALID UNTIL ${quotedLiteral(until.toISOString())}`;
 				if (kept) await transaction.unsafe(`ALTER ROLE ${id(login)} ${secret}`);
 				else await this.#makeLoginRole(transaction, login, secret);
-				await this.#markLogin(transaction, login, "live", revision);
+				await this.#markLogin(transaction, login, needsCheck ? "checking" : "live", revision);
 				if (!kept || mark?.state !== "live") {
 					await transaction.unsafe(`GRANT ${id(database)} TO ${id(login)}`);
 					await transaction.unsafe(`ALTER ROLE ${id(login)} SET role = ${quotedLiteral(database)}`);
@@ -449,9 +452,9 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				if (!reaches?.connect) {
 					await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
 				}
-				return !kept || mark?.state !== "live";
+				return needsCheck;
 			}));
-		if (!made) return;
+		if (!verify) return;
 		try {
 			let [who] = await this.#connectAs(login, password, database);
 			if (who?.name !== database) {
@@ -468,8 +471,19 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 						+ `${elsewhere.length > 1 ? "them" : "it"} from PUBLIC as its owner`,
 				);
 			}
+			await this.#roleWork(login, session =>
+				session.begin(async transaction => {
+					let mark = (await this.#locked(transaction, database, login))?.mark;
+					if (mark?.state === "live" && mark.revision >= revision) return;
+					if (mark?.state !== "checking" || mark.revision !== revision) {
+						throw new MachineStoreRefusal(
+							"this launch's database login changed during verification",
+						);
+					}
+					await this.#markLogin(transaction, login, "live", revision);
+				}));
 		} catch (error) {
-			await this.suspendLogin(login, revision, validUntil).catch(() => {});
+			await this.#suspendLogin(login, revision, validUntil, "checking").catch(() => {});
 			if (error instanceof MachineStoreRefusal) throw error;
 			throw new MachineStoreRefusal(
 				`a launch couldn't connect to its repository's database: ${this.#reason(error)}`,
@@ -513,11 +527,20 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		);
 	}
 
-	async suspendLogin(
+	suspendLogin(
 		login: string,
 		revision: number,
 		validUntil: Date,
 		onlyIfLapsed = false,
+	): Promise<void> {
+		return this.#suspendLogin(login, revision, validUntil, onlyIfLapsed ? "lapsed" : "withdrawn");
+	}
+
+	async #suspendLogin(
+		login: string,
+		revision: number,
+		validUntil: Date,
+		reason: "checking" | "lapsed" | "withdrawn",
 	): Promise<void> {
 		let database = databaseOfLogin(login);
 		if (!database) return;
@@ -525,7 +548,11 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 			this.#roleWork(login, async session => {
 				let suspended = await session.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
-					if (onlyIfLapsed && !kept?.lapsed) return false;
+					if (reason === "lapsed" && !kept?.lapsed) return false;
+					if (
+						reason === "checking"
+						&& (kept?.mark?.state !== "checking" || kept.mark.revision !== revision)
+					) return false;
 					if (kept) {
 						let mark = kept.mark;
 						if (

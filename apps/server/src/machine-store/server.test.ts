@@ -305,6 +305,23 @@ if (!database) {
 			expect(new URL(server.repositoryLoginUrl(repository, login)).username).toBe(login);
 		});
 
+		for (let mark of ["chopin:repository-login", "chopin:repository-login:checking:1"]) {
+			test(`checks repository isolation before reusing an unverified role (${mark})`, async () => {
+				let repository = newRepository();
+				let other = newRepository();
+				await server.provisionRepository(repository);
+				await server.provisionRepository(other);
+				let login = repositoryLoginName(repository);
+				let password = newStorePassword();
+				await server.ensureLogin(repository, login, password, inAWhile(), 1);
+				await sql.unsafe(`COMMENT ON ROLE "${login}" IS '${mark}'`);
+				await sql.unsafe(`GRANT CONNECT ON DATABASE "${other}" TO PUBLIC`);
+				await server.ensureLogin(repository, login, password, inAWhile(), 2);
+				expect(await connectAs(login, password, repository)).toBe(repository);
+				expect(await refusedCode(connectAs(login, password, other))).toBe("42501");
+			});
+		}
+
 		test("an older login revision cannot change a revived role or close its sessions", async () => {
 			let repository = newRepository();
 			await server.provisionRepository(repository);
