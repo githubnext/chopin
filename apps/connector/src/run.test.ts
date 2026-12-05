@@ -8,12 +8,12 @@ import {
 	readFile,
 	realpath,
 	rm,
-	stat,
 	writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
@@ -234,23 +234,29 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"a build's agent is told where its extra worktrees go in CHOPIN_RUN_WORKTREES, a folder of its sandbox",
+	"a build's agent is told where its extra worktrees go in CHOPIN_RUN_WORKTREES, its sandbox's work folder",
 	async () => {
-		let file = join(await mkdtemp(join(tmpdir(), "chopin-worktrees-")), "seen");
-		let implementer = new URL("./testing/fake-implementer.ts", import.meta.url).pathname;
-		await run({}, [], undefined, undefined, {
-			command: [
-				"/bin/sh",
-				"-c",
-				'printf %s "$CHOPIN_RUN_WORKTREES" > "$0"; exec "$1" "$2" --end-turn',
-				file,
-				process.execPath,
-				implementer,
-			],
-		});
-		let worktrees = await readFile(file, "utf8");
-		expect(isAbsolute(worktrees)).toBe(true);
-		expect((await stat(worktrees)).isDirectory()).toBe(true);
+		let scratch = await mkdtemp(join(tmpdir(), "chopin-worktrees-"));
+		try {
+			let file = join(scratch, "seen");
+			let sandbox = hostSandbox({ work: join(scratch, "work") });
+			let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
+			await run({}, [], undefined, undefined, {
+				sandbox,
+				command: [
+					"/bin/sh",
+					"-c",
+					'printf %s "$CHOPIN_RUN_WORKTREES" > "$0"; exec "$1" "$2" --end-turn',
+					file,
+					process.execPath,
+					implementer,
+				],
+			});
+			// The same folder the build's prompt names for extra worktrees.
+			expect(await readFile(file, "utf8")).toBe(sandbox.work);
+		} finally {
+			await rm(scratch, { recursive: true, force: true });
+		}
 	},
 );
 
