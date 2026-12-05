@@ -116,6 +116,7 @@ import {
 	owed,
 	owes,
 	plannerUnsaved,
+	POOL_RUNNER_RELEASE_MS,
 	restore,
 	runnerDocument,
 	runnerLease,
@@ -417,9 +418,10 @@ export const SPIKE_DEADLINE_MS = 20 * 60_000;
 export const MAX_INVESTIGATION_IMAGES = 3;
 /**
  * A document has its Planner run on a machine the line places it on while someone uses it: it is
- * open in Chopin, its Planner waits on a question, or either was so within this long.
+ * open in Chopin, its Planner waits on a question, or either was so within this long: a runner's
+ * default release, so a Planner and its runner sleep after the same idle time.
  */
-export const PLANNER_IDLE_MS = 30 * 60_000;
+export const PLANNER_IDLE_MS = POOL_RUNNER_RELEASE_MS;
 /**
  * How long a Planner the pool placed must have been idle (no turn running, no question it waits
  * on) before it gives its room to work waiting for a pool machine.
@@ -1401,7 +1403,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function runnerTakes(machineId: string, connection: Connection, item: PoolItem) {
 		let state = runnerOf(machineId);
 		let key = runnerKey(item.documentId, item.userId);
-		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
+		if (!spare(state)) return admits(state) && !closing(machineId) && runnerOfKey(state, key);
 		// While the pool's start breaker is open, a Planner takes no fresh runner, nor one whose person
 		// isn't signed in, which can't start without them.
 		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
@@ -1416,8 +1418,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function leaseRunner(machineId: string, item: PoolItem) {
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(runnerOf(machineId))) {
-			if (!admits(runnerOf(machineId)) || !runnerOfKey(runnerOf(machineId), key)) return false;
-			return await runnerEvent(machineId, { type: "admit", kind: item.kind }) !== false;
+			if (!admits(runnerOf(machineId)) || closing(machineId)) return false;
+			if (!runnerOfKey(runnerOf(machineId), key)) return false;
+			// Taken only where the step took it: its life may be up by now, and then it closed instead.
+			let admitted = await runnerEvent(machineId, { type: "admit", kind: item.kind });
+			return admitted !== false && admits(runnerOf(machineId));
 		}
 		// While the pool's start breaker holds Planners back, none leases a fresh runner, whoever asks,
 		// and one whose person isn't signed in leases none.
