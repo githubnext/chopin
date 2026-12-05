@@ -277,6 +277,7 @@ export function linkServer(
 		/** False: a server without `ai` whose links still don't share their setup, as a deployment's. */
 		sharedSetup?: false;
 		granted?: AgentHooks["granted"];
+		gateTimeoutMs?: number;
 	} = {},
 ) {
 	let links: AgentLink[] = [];
@@ -320,6 +321,7 @@ export function linkServer(
 						: { sharedSetup: true as const }),
 					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
 					...(holds.granted ? { granted: holds.granted } : {}),
+					...(holds.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: holds.gateTimeoutMs }),
 					...(holds.sessionHeldRetryMs === undefined
 						? {}
 						: { sessionHeldRetryMs: holds.sessionHeldRetryMs }),

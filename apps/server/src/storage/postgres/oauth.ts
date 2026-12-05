@@ -352,7 +352,7 @@ export class PostgresOAuthStore implements OAuthStore {
 				await sql`SELECT pg_advisory_xact_lock(${DEVICE_START_LOCK})`;
 				let [waiting] = await sql<{ count: number }[]>`
 					SELECT count(*)::int AS count FROM oauth_device_requests
-					WHERE expires_at > ${request.createdAt}
+					WHERE created_at <= ${request.createdAt} AND expires_at > ${request.createdAt}
 				`;
 				if (waiting!.count >= limit) return false;
 				await sql`
