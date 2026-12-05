@@ -74,7 +74,7 @@ export function sameToken(machine: StoredMachine, opened: Uint8Array | undefined
 export type MachineIssuer = {
 	name: string;
 	ended(machineId: string): unknown;
-	replaced(machine: StoredMachine): unknown;
+	replaced(machine: StoredMachine, previousTokenHash: Uint8Array): unknown;
 };
 
 /** Tells `issuer` of an end or a replacement, and says so where it fails, never failing its caller. */
@@ -222,8 +222,9 @@ export class Machines {
 					issuedAfter: new Date(this.#clock().getTime() - MACHINE_TOKEN_PENDING_MS),
 				})
 			) {
+				let previousTokenHash = machine.tokenHash;
 				for (let issuer of this.#issuers) {
-					tell(issuer, "replaced", () => issuer.replaced(replaced));
+					tell(issuer, "replaced", () => issuer.replaced(replaced, previousTokenHash));
 				}
 				return replaced;
 			}

@@ -57,6 +57,15 @@ export type MachineGrant = { machine: StoredMachine; channelId: string; requeste
 /** Who a machine's Planner is held by: its requester. */
 type Holder = Pick<MachineGrant, "machine" | "requester">;
 
+type Delegations = {
+	logins: Map<string, Promise<string>>;
+	delegated: Set<string>;
+};
+
+function delegationKey(machineId: string, tokenHash: Uint8Array): string {
+	return `${machineId}\u0000${Buffer.from(tokenHash).toString("hex")}`;
+}
+
 function digest(token: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(token).digest());
 }
@@ -65,13 +74,7 @@ export class MachinePlanners {
 	#auth: MachinePlannerAuth;
 	/** The one gate a machine passes for its Planner's credential and on every use of its link. */
 	#machineMay: MachineMay;
-	/**
-	 * The login each machine's links attach through now, while it is created or once it is: each
-	 * requester's whose Planner it runs, under `#key`.
-	 */
-	#logins = new Map<string, Promise<string>>();
-	/** Every login created for each machine that may still be live, all ended with the machine. */
-	#delegated = new Map<string, Set<string>>();
+	#delegations = new Map<string, Delegations>();
 
 	constructor(auth: MachinePlannerAuth) {
 		this.#auth = auth;
@@ -83,7 +86,7 @@ export class MachinePlanners {
 					machineId,
 					() => auth.storage.plannerCredentials.deleteForMachine(auth.lease(), machineId),
 				),
-			replaced: machine =>
+			replaced: (machine, previousTokenHash) =>
 				this.#withdraw(
 					machine.id,
 					() =>
@@ -92,6 +95,7 @@ export class MachinePlanners {
 							machine.id,
 							machine.tokenHash,
 						),
+					previousTokenHash,
 				),
 		});
 	}
@@ -194,16 +198,17 @@ export class MachinePlanners {
 	 * rather than hold their token until it would be renewed.
 	 */
 	async signInEnded(sessionId: string): Promise<void> {
-		if ([...this.#delegated.values()].some(ids => ids.has(sessionId))) return;
-		let requesters = new Set<string>();
-		for (let key of this.#logins.keys()) requesters.add(key.slice(key.indexOf("\u0000") + 1));
+		let groups = [...this.#delegations.values()];
+		if (groups.some(group => group.delegated.has(sessionId))) return;
+		let requesters = new Set(groups.flatMap(group => [...group.logins.keys()]));
 		for (let requester of requesters) {
 			if (await this.#auth.sessions.forUser(requester)) continue;
-			for (let [key, login] of this.#logins) {
-				if (!key.endsWith(`\u0000${requester}`)) continue;
-				this.#logins.delete(key);
+			for (let group of this.#delegations.values()) {
+				let login = group.logins.get(requester);
+				if (!login) continue;
+				group.logins.delete(requester);
 				let id = await login.catch(() => undefined);
-				if (id) await this.#end(key.slice(0, key.indexOf("\u0000")), id);
+				if (id) await this.#end(group, id);
 			}
 		}
 	}
@@ -302,36 +307,37 @@ export class MachinePlanners {
 	 */
 	async login(holder: Holder): Promise<string | undefined> {
 		if (!this.#auth.machines.durable) return undefined;
-		let { machine } = holder;
-		let key = this.#key(holder);
-		for (let existing; (existing = this.#logins.get(key));) {
+		let { machine, requester } = holder;
+		let key = delegationKey(machine.id, machine.tokenHash);
+		let group = this.#delegations.get(key);
+		if (!group) {
+			group = { logins: new Map(), delegated: new Set() };
+			this.#delegations.set(key, group);
+		}
+		let { logins } = group;
+		for (let existing; (existing = logins.get(requester));) {
 			let id = await existing.catch(() => undefined);
-			// Another call replaced it while this one waited: share that one, never create a second.
-			if (this.#logins.get(key) !== existing) continue;
+			if (this.#delegations.get(key) !== group) throw new MachineError("machine-revoked");
+			if (logins.get(requester) !== existing) continue;
 			if (id && this.#auth.sessions.isLive(id)) return id;
-			this.#logins.delete(key);
-			if (id) void this.#end(machine.id, id);
+			logins.delete(requester);
+			if (id) void this.#end(group, id);
 			break;
 		}
-		let created = this.#delegate(holder);
-		this.#logins.set(key, created);
+		let created = this.#delegate(group, requester);
+		logins.set(requester, created);
 		void created.catch(() => {
-			if (this.#logins.get(key) === created) this.#logins.delete(key);
+			if (logins.get(requester) === created) logins.delete(requester);
 		});
 		return created;
 	}
 
-	#key(holder: Holder): string {
-		return `${holder.machine.id}\u0000${holder.requester}`;
-	}
-
-	async #delegate({ machine, requester }: Holder): Promise<string> {
+	async #delegate(group: Delegations, requester: string): Promise<string> {
 		let id = await this.#auth.sessions.delegate(
 			requester,
 			rejected => this.#signIn(requester, rejected),
 		);
-		let delegated = this.#delegated.get(machine.id) ?? new Set();
-		this.#delegated.set(machine.id, delegated.add(id));
+		group.delegated.add(id);
 		return id;
 	}
 
@@ -341,22 +347,29 @@ export class MachinePlanners {
 	 * every login its links attach through ends, closing them, those still being made included; a
 	 * link of a credential it is handed later attaches again.
 	 */
-	async #withdraw(machineId: string, withdraw: () => Promise<unknown>): Promise<void> {
-		let current = [...this.#logins].filter(([key]) => key.startsWith(`${machineId}\u0000`));
-		for (let [key] of current) this.#logins.delete(key);
+	async #withdraw(
+		machineId: string,
+		withdraw: () => Promise<unknown>,
+		tokenHash?: Uint8Array,
+	): Promise<void> {
+		let token = tokenHash && delegationKey(machineId, tokenHash);
+		let groups = [...this.#delegations].filter(([key]) =>
+			token ? key === token : key.startsWith(`${machineId}\u0000`)
+		);
+		for (let [key] of groups) this.#delegations.delete(key);
 		try {
 			await withdraw();
 		} catch (error) {
 			console.error("[agent] withdrawing a machine's Planner credentials failed:", error);
 		}
-		await Promise.all(current.map(([, login]) => login.catch(() => undefined)));
-		let delegated = this.#delegated.get(machineId) ?? new Set<string>();
-		this.#delegated.delete(machineId);
-		await Promise.all([...delegated].map(id => this.#end(machineId, id)));
+		await Promise.all(groups.map(async ([, group]) => {
+			await Promise.allSettled(group.logins.values());
+			await Promise.all([...group.delegated].map(id => this.#end(group, id)));
+		}));
 	}
 
-	async #end(machineId: string, id: string): Promise<void> {
-		this.#delegated.get(machineId)?.delete(id);
+	async #end(group: Delegations, id: string): Promise<void> {
+		group.delegated.delete(id);
 		try {
 			await this.#auth.sessions.end(id);
 		} catch (error) {
