@@ -5358,7 +5358,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let machineId = attachedRunner(documentId);
 			if (machineId === undefined) return undefined;
 			let effects = await runnerEvent(machineId, { type: "turn-begin", turn: start.turn });
-			return { machineId, effects };
+			let prior = runnerOf(machineId).unsentTurn;
+			return {
+				machineId,
+				effects,
+				savedBefore: prior?.id === start.turn && !prior.savedUnknown ? prior.saved : undefined,
+			};
 		});
 		if (!begun) return undefined;
 		if (!begun.effects) return "unrecorded";
@@ -5389,14 +5394,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let restored = await plannerRecord(machineId, from => {
 					if (start.kind === "planner") {
 						if (from?.turn !== start.turn) return undefined;
-						return { n: from.n, turn: before?.turn, saved: before?.saved, jobs: from.jobs };
+						return {
+							n: from.n,
+							turn: before?.turn,
+							saved: before ? before.saved : begun.savedBefore,
+							jobs: from.jobs,
+						};
 					}
 					if (from?.jobs[start.session] !== start.turn) return undefined;
 					let jobs = { ...from.jobs };
 					let previous = before?.jobs[start.session];
 					if (previous === undefined) delete jobs[start.session];
 					else jobs[start.session] = previous;
-					return { ...from, jobs };
+					return {
+						...from,
+						jobs,
+						...(!before && !from.turn ? { saved: begun.savedBefore } : {}),
+					};
 				});
 				if (restored) await rollback();
 			},
