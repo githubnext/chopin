@@ -1,0 +1,24 @@
+/* Each light as Chat draws it, on Chat's pane, with room round each box for its glow. */
+.machine-light-plate {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
+	gap: calc(var(--spacing) * 6) calc(var(--spacing) * 4);
+	padding: calc(var(--spacing) * 4);
+	border: var(--edge-width) solid var(--color-control-edge);
+	border-radius: var(--radius-xl);
+}
+
+.machine-light-plate + .machine-light-plate {
+	margin-block-start: calc(var(--spacing) * 4);
+}
+
+.machine-light-live {
+	display: grid;
+	gap: calc(var(--spacing) * 2);
+}
+
+.machine-light-steps {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--spacing);
+}

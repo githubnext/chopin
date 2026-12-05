@@ -62,7 +62,7 @@ let MENTIONS = [
 ];
 
 type Specimen =
-	& Pick<ChatComposerProps, "banner" | "notice" | "run" | "unavailable">
+	& Pick<ChatComposerProps, "banner" | "light" | "notice" | "run" | "unavailable">
 	& {
 		sending?: boolean;
 		text?: string;
@@ -115,6 +115,7 @@ export function ComposerSpecimen(
 		banner,
 		dictation,
 		files,
+		light,
 		notice,
 		os,
 		run,
@@ -156,6 +157,7 @@ export function ComposerSpecimen(
 					onRetry: () => {},
 				}
 				: undefined}
+			light={light}
 			notice={notice}
 			os={os
 				? { ...os, disabled: false, onChoose: () => {}, onNewDocument: () => {} }

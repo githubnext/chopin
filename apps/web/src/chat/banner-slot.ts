@@ -1,5 +1,6 @@
 import { offlineBar } from "./connection-phase";
 import type { ConnectionView } from "./connection-phase";
+import type { SessionStatus, SessionTone } from "../session-status";
 
 /**
  * What the composer's banner slot holds: a refused send, a failed reply, or where the document's
@@ -37,4 +38,16 @@ export function bannerSlot(
 		? "session"
 		: undefined;
 	return { ...(lead ? { lead } : {}), quietsNotices: lead === "send" || lead === "failure" };
+}
+
+/**
+ * The tone of what the slot draws, as the light on the composer's edge reads it: the session strip's
+ * own, a refused send or a failed reply as a failure, and nothing where the slot is empty.
+ */
+export function slotTone(
+	slot: BannerSlot,
+	strip: SessionStatus | undefined,
+): SessionTone | undefined {
+	if (slot.lead === "session") return strip?.tone;
+	return slot.lead ? "danger" : undefined;
 }

@@ -32,7 +32,9 @@ import { currentShortcutPlatform, shortcutLabel } from "../shortcuts";
 import { draftPlaceholder } from "./ask-chopin";
 import { ModelPill, ModelPillPending, ModelPillUnavailable } from "./assistant-ui/model-pill";
 import { OsChip } from "./os-chip";
+import { MachineLightEdge } from "../machine-light-edge";
 import type { Format } from "./format";
+import type { MachineLightDrawn } from "../machine-light";
 import type { FileView } from "./attachments/files";
 import type { ComposerModel } from "./use-model-choice";
 import type { RunnerOs } from "./os-chip";
@@ -153,6 +155,12 @@ export type ChatComposerProps = {
 		onChoose: (os: RunnerOs) => void;
 		onNewDocument: (os: RunnerOs) => void;
 	};
+	/**
+	 * Present while the session strip says the document's machine is on its way (`useMachineLight`):
+	 * a light runs round the box's edge and the OS chip's mark glows; `ready` is the one ring that
+	 * settles once the machine is ready.
+	 */
+	light?: MachineLightDrawn;
 	/** Present when `#` references are on: the instructions and the Mention docs button. */
 	references?: { disabled: boolean; onMentionDocs: () => void };
 	/** The formatting toolbar above the draft, which `shown` says is on, and the Aa button that turns it off. */
@@ -207,6 +215,7 @@ export function ChatComposer(
 		chopin,
 		model,
 		os,
+		light,
 		notice,
 		banner,
 		unavailable,
@@ -426,6 +435,7 @@ export function ChatComposer(
 					}
 					: undefined}
 			>
+				{light && !unavailable && <MachineLightEdge drawn={light} />}
 				{pickers}
 				{linking && !unavailable && (
 					<LinkForm
@@ -652,6 +662,7 @@ export function ChatComposer(
 										<OsChip
 											disabled={os.disabled}
 											fixed={os.fixed}
+											lit={!!light && light !== "ready"}
 											onChoose={os.onChoose}
 											onNewDocument={os.onNewDocument}
 											os={os.os}

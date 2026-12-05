@@ -46,6 +46,8 @@ import {
 import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
 import { MachineGlyph } from "./machine-glyph";
+import { MachineLightEdge } from "./machine-light-edge";
+import { machineLight, useMachineLight } from "./machine-light";
 import { SessionStatusView } from "./session-status-view";
 import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
@@ -55,7 +57,9 @@ import type { CSSProperties, ReactNode } from "react";
 import type { BuildPlan } from "./build-plan-button";
 import type { TaskState } from "./build-model";
 import type { PlanState } from "./plan-state-model";
+import type { MachineLightDrawn } from "./machine-light";
 import type { SessionStatus } from "./session-status";
+import type { Session } from "@chopin/protocol";
 import type { BuildMachine, BuildRequest } from "@chopin/protocol/implementation";
 
 /** What the status card says: a title and count, one line under it, and per-task progress. */
@@ -69,6 +73,8 @@ export type BuildCardLook = {
 	/** Where the build's session stands while it waits for a machine, in place of `detail`. */
 	placement?: SessionStatus;
 	segments?: TaskState[];
+	/** The light on the card's edge while its build waits for the document's machine to be ready. */
+	light?: MachineLightDrawn;
 };
 
 /** The build's status card: its title and count, what the agent is doing, one segment per task, then `footer`. */
@@ -77,6 +83,7 @@ export function BuildStatusCard(
 ) {
 	return (
 		<div className="build-card">
+			{card.light && <MachineLightEdge drawn={card.light} />}
 			<p aria-live={announce ? "polite" : undefined} className="build-card-top">
 				{card.glyph}
 				<span className="build-card-title">{card.title}</span>
@@ -169,6 +176,7 @@ export function BuildView(
 		onPlanExplain,
 		onShowDocument,
 		placement,
+		runnerPhase,
 		room,
 		userId,
 	}: {
@@ -176,6 +184,11 @@ export function BuildView(
 		build: BuildPlan;
 		/** Where the document's session stands while a build waits for a machine. */
 		placement?: SessionStatus;
+		/**
+		 * How far the document's machine has come (`session:runner`), which the light on a queued
+		 * build's card follows. The card names no OS: the document's machine is its Planner's.
+		 */
+		runnerPhase?: Session.Runner["phase"];
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
@@ -205,6 +218,17 @@ export function BuildView(
 	let activeBuild = [snapshot?.live?.rebuild, snapshot?.build].find(item =>
 		item && ["queued", "starting", "running"].includes(item.state)
 	);
+	// A queued build's card takes the composer's light while the machine is on its way; its
+	// placement line, or Queued, says it in words. It goes out as ready only once the build starts
+	// there: a build can stay queued on a ready machine, waiting for room on it.
+	let queued = look.kind === "building" && activeBuild?.state === "queued";
+	let started = activeBuild?.state === "starting" || activeBuild?.state === "running";
+	let cardLight = machineLight(
+		runnerPhase,
+		queued ? placement?.tone ?? "neutral" : undefined,
+		started,
+	);
+	let light = useMachineLight({ ...cardLight, ready: started && cardLight.ready });
 
 	let pending = phase.kind === "building" || phase.kind === "live";
 	useEffect(() => {
@@ -349,7 +373,6 @@ export function BuildView(
 			: undefined;
 		let base = { count, segments: states, activity: activeBuild?.activity?.text };
 		if (look.kind === "building") {
-			let queued = activeBuild?.state === "queued";
 			return {
 				...base,
 				...(queued && placement ? { placement } : {}),
@@ -410,6 +433,7 @@ export function BuildView(
 	}
 
 	let card = phase.kind === "loading" ? undefined : statusCard();
+	if (card && light) card = { ...card, light };
 
 	// The build the card's footer names: the one running, else the last that ran.
 	let shown:

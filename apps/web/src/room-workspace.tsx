@@ -2239,6 +2239,7 @@ export function RoomWorkspace(
 									? {
 										os: runner.runner.os,
 										fixed: !!runner.runner.fixed,
+										phase: runner.runner.phase,
 										onChooseOs: chooseOs,
 										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
 									}
@@ -2448,6 +2449,7 @@ export function RoomWorkspace(
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
 								placement={placement}
+								runnerPhase={roomRunner?.phase}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}

@@ -570,6 +570,49 @@
 	padding-inline: 0.5rem 0.375rem;
 	font-size: var(--text-xs);
 }
+/*
+ * While the document's machine is on its way, the mark takes the accent's ink on a round wash that
+ * breathes with the light on the box's edge; held still under reduced motion. The wash sits behind
+ * the mark, so the chip keeps its size and nothing beside it moves.
+ */
+.chat-composer .composer-os-mark {
+	position: relative;
+	isolation: isolate;
+	display: inline-flex;
+	transition: color var(--duration-base) var(--motion-smooth-out);
+}
+.chat-composer .composer-os-mark::before {
+	content: "";
+	position: absolute;
+	inset: calc(var(--spacing) * -1);
+	z-index: -1;
+	border-radius: var(--radius-full);
+	background: var(--color-brand-wash);
+	opacity: 0;
+	transition: opacity var(--duration-base) var(--motion-smooth-out);
+}
+.chat-composer .composer-os-chip[data-lit] .composer-os-mark {
+	color: var(--color-brand-ink);
+}
+.chat-composer .composer-os-chip[data-lit] .composer-os-mark::before {
+	opacity: 1;
+}
+@keyframes composer-os-breathe {
+	0%,
+	100% {
+		opacity: 0.45;
+		transform: scale(0.82);
+	}
+	50% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+@media (prefers-reduced-motion: no-preference) {
+	.chat-composer .composer-os-chip[data-lit] .composer-os-mark::before {
+		animation: composer-os-breathe calc(var(--duration-linger) * 4) var(--motion-move) infinite;
+	}
+}
 .chat-composer .composer-model-name {
 	min-width: 0;
 	overflow: hidden;
