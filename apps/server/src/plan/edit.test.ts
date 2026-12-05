@@ -149,6 +149,32 @@ describe("applying a batch", () => {
 		expect(outcome.ok).toBe(true);
 		expect(room.project(subject.document)).toMatch(/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}"/);
 	});
+
+	it("writes a captioned figure as the agent wrote it, with no identity of its own", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: "<Figure>\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n"
+				+ "<Caption>A request goes from `A` to B.</Caption>\n\n</Figure>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toContain(
+			"<Figure>\n  ```mermaid\n  graph LR\n    A --> B\n  ```\n\n"
+				+ "  <Caption>A request goes from `A` to B.</Caption>\n</Figure>\n",
+		);
+	});
+
+	it("refuses a figure without its caption, and says how to write one", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: "<Figure>\n\n![a](https://example.com/a.png)\n\n</Figure>\n",
+		}]);
+
+		expect(outcome.ok).toBe(false);
+		expect(JSON.stringify(outcome)).toContain("<Caption>…</Caption>");
+	});
 });
 
 describe("reporting what a batch wrote", () => {

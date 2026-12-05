@@ -354,6 +354,12 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				states: ["loaded", "unavailable", "missing-alt"],
 			},
 			{
+				id: "figure",
+				label: "Figures",
+				source: "packages/editor/src/widgets/figure.tsx",
+				states: ["image", "diagram", "empty caption"],
+			},
+			{
 				id: "table",
 				label: "Tables",
 				source: "packages/editor/src/table/chrome.tsx",

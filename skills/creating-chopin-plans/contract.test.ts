@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
 import { parseWireframe } from "../../packages/diagrams/src/wireframe";
+import { parse } from "../../packages/dialect/src/parse";
+import { validate } from "../../packages/dialect/src/validate";
 
 import { handler } from "../../apps/server/src/mcp";
 
@@ -59,11 +61,14 @@ test.each([false, true])(
 		expect(initialization.result.instructions).toBe(
 			[
 				"Chopin's MCP contract and current tool descriptions are authoritative.",
-				"create_document: Create a Chopin document from a structured brief and canonical plan.",
+				"create_document: Create a Chopin document from a structured brief and canonical plan. "
+				+ "Caption an image or fence by putting it in a <Figure> that ends with "
+				+ "<Caption>…</Caption> on its own line.",
 				...(updating
 					? [
 						"update_document: Replace a Chopin document's canonical plan against the revision "
-						+ "last read.",
+						+ "last read. Caption an image or fence by putting it in a <Figure> that ends with "
+						+ "<Caption>…</Caption> on its own line.",
 					]
 					: []),
 			].join("\n"),
@@ -77,4 +82,13 @@ test("the skill's wireframe example parses", async () => {
 	expect(examples).toHaveLength(1);
 	let parsed = parseWireframe(examples[0]![1]!);
 	expect(parsed.ok, JSON.stringify(parsed)).toBe(true);
+});
+
+test("the skill's figure example is a valid captioned figure", async () => {
+	let skill = await Bun.file(new URL("SKILL.md", import.meta.url)).text();
+	let examples = [...skill.matchAll(/````mdx\n([\s\S]+?)\n````/g)];
+	expect(examples).toHaveLength(1);
+	let source = examples[0]![1]!;
+	expect(source).toContain("<Caption>");
+	expect(validate(parse(source))).toEqual({ ok: true });
 });

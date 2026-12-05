@@ -486,6 +486,10 @@ const IMPLEMENTATION = {
 	additionalProperties: false,
 };
 
+/** How a document writer captions a figure, said where every writer reads it. */
+const FIGURE_HINT = " Caption an image or fence by putting it in a <Figure> that ends with "
+	+ "<Caption>…</Caption> on its own line.";
+
 /** The host can change readers, but never the public tool contract. */
 export const TOOLS: Tool[] = [
 	{
@@ -772,7 +776,8 @@ export const TOOLS: Tool[] = [
 	},
 	{
 		name: "create_document",
-		description: "Create a Chopin document from a structured brief and canonical plan.",
+		description: "Create a Chopin document from a structured brief and canonical plan."
+			+ FIGURE_HINT,
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -817,7 +822,8 @@ export const TOOLS: Tool[] = [
 	},
 	{
 		name: "update_document",
-		description: "Replace a Chopin document's canonical plan against the revision last read.",
+		description: "Replace a Chopin document's canonical plan against the revision last read."
+			+ FIGURE_HINT,
 		inputSchema: {
 			type: "object",
 			properties: {

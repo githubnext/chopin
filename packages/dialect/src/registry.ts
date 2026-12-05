@@ -40,6 +40,8 @@ import { COLUMN_NODES } from "./nodes/columns";
 import { CONTENT_EXPORT_VISITORS, CONTENT_IMPORT_VISITORS } from "./nodes/content-visitors";
 import { CONTENT_NODES } from "./nodes/content";
 import { DecisionNode, LexicalDecisionVisitor, MdastDecisionVisitor } from "./nodes/decision";
+import { FIGURE_NODES } from "./nodes/figure";
+import { FIGURE_EXPORT_VISITORS, FIGURE_IMPORT_VISITORS } from "./nodes/figure-visitors";
 import {
 	LexicalQuestionnaireVisitor,
 	MdastQuestionnaireVisitor,
@@ -126,6 +128,22 @@ export const containersPlugin = realmPlugin({
 			[addLexicalNode$]: [...CONTAINER_NODES, ...COLUMN_NODES],
 			[addImportVisitor$]: CONTAINER_IMPORT_VISITORS,
 			[addExportVisitor$]: CONTAINER_EXPORT_VISITORS,
+		});
+	},
+});
+
+/**
+ * Figures and their captions.
+ *
+ * Element nodes like the containers above, so a caption is typed and merged like any prose. Its
+ * import visitor reads a paragraph, which is why it outranks the paragraph's own.
+ */
+export const figurePlugin = realmPlugin({
+	init(realm) {
+		realm.pubIn({
+			[addLexicalNode$]: FIGURE_NODES,
+			[addImportVisitor$]: FIGURE_IMPORT_VISITORS,
+			[addExportVisitor$]: FIGURE_EXPORT_VISITORS,
 		});
 	},
 });
@@ -295,6 +313,7 @@ export function plugins({ core: withCore = true } = {}): RealmPlugin[] {
 		jsxPlugin(),
 		tablePlugin(),
 		containersPlugin(),
+		figurePlugin(),
 		contentPlugin(),
 		questionnairePlugin(),
 		decisionPlugin(),
