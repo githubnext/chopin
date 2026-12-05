@@ -680,21 +680,13 @@ function pairingFailure(error: unknown, url: string) {
 }
 
 async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
-	let response = await fetch(`${url}/api/connector/version`, {
-		headers: CONNECTOR_HEADERS,
-		redirect: "error",
-		signal,
-	});
-	if (!response.ok) {
-		throw await refusal(response)
-			?? new Error(`Can't check pairing support at ${url} (HTTP ${response.status}).`);
-	}
-	let version: unknown = await response.json().catch(() => undefined);
-	if (!version || typeof version !== "object" || Array.isArray(version)) {
+	let { ok, status, value: version } = await imageRequest(url, "version", signal);
+	if (!ok) throw new Error(`Can't check pairing support at ${url} (HTTP ${status}).`);
+	if (!version) {
 		throw new Error(`Can't check pairing support at ${url}: invalid server version reply.`);
 	}
-	if (!("snapshotImages" in version) || version.snapshotImages !== true) return false;
-	let os = "snapshotImagesOs" in version ? version.snapshotImagesOs : undefined;
+	if (version.snapshotImages !== true) return false;
+	let os = version.snapshotImagesOs;
 	if (os === undefined) return true;
 	if (!Array.isArray(os) || os.some(value => typeof value !== "string")) {
 		throw new Error(`Can't check pairing support at ${url}: invalid snapshot OS list.`);
@@ -703,29 +695,84 @@ async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
 	return platform !== undefined && os.includes(platform);
 }
 
-async function imagePost(
+const IMAGE_REQUEST_MS = 30_000;
+const IMAGE_REPLY_BYTES = 16 * 1024;
+
+async function imageRequest(
 	url: string,
 	endpoint: string,
-	body: string,
 	signal: AbortSignal,
-	token?: string,
+	options?: { body: string; token?: string; liveFor?: number },
 ) {
-	try {
-		return await postResponse(
-			`${url}/api/connector/${endpoint}`,
-			body,
-			token,
-			signal,
-			undefined,
-			"error",
+	let timedOut = () =>
+		new ConnectorError(
+			"pool-image-request-timed-out",
+			"Chopin didn't answer the pool pairing request in time. Check the server and VM clocks.",
 		);
-	} catch {
+	let ms = Math.floor(Math.min(IMAGE_REQUEST_MS, options?.liveFor ?? Infinity));
+	if (ms <= 0) throw timedOut();
+	let deadline = AbortSignal.timeout(ms);
+	let requestSignal = AbortSignal.any([signal, deadline]);
+	let address = `${url}/api/connector/${endpoint}`;
+	try {
+		let response = options
+			? await postResponse(address, options.body, options.token, requestSignal, undefined, "error")
+			: await fetch(address, {
+				headers: CONNECTOR_HEADERS,
+				redirect: "error",
+				signal: requestSignal,
+			});
+		let size = 0;
+		let chunks: Uint8Array[] = [];
+		if (response.body) {
+			for await (let chunk of response.body) {
+				size += chunk.byteLength;
+				if (size > IMAGE_REPLY_BYTES) {
+					throw new ConnectorError(
+						"pool-image-reply-too-large",
+						"Chopin returned an oversized pool pairing reply. Check the server version.",
+					);
+				}
+				chunks.push(chunk);
+			}
+		}
+		requestSignal.throwIfAborted();
+		let answer: unknown;
+		if (size) {
+			try {
+				answer = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+			} catch {}
+		}
+		let value = answer && typeof answer === "object" && !Array.isArray(answer)
+			? answer as Record<string, unknown>
+			: undefined;
+		if (response.status === 409 && value?.error === CONNECTOR_UPDATE_REQUIRED) {
+			throw new ConnectorError(
+				CONNECTOR_UPDATE_REQUIRED,
+				"Chopin requires a compatible connector. Rebuild the pool image with the server's recommended release.",
+				409,
+			);
+		}
+		return {
+			ok: response.ok,
+			status: response.status,
+			value,
+			retryAfter: response.headers.get("retry-after"),
+		};
+	} catch (error) {
 		signal.throwIfAborted();
+		if (deadline.aborted) throw timedOut();
+		if (error instanceof ConnectorError) throw error;
 		throw new ConnectorError(
 			"pool-image-request-failed",
 			"Can't reach Chopin to finish setting up this pool VM. Check CHOPIN_URL and network settings.",
 		);
 	}
+}
+
+function imageChallengeTimeLeft(expiresAt: number) {
+	let deadline = performance.now() + expiresAt - Date.now();
+	return () => Math.min(expiresAt - Date.now(), deadline - performance.now());
 }
 
 async function pairPoolImage(
@@ -734,18 +781,18 @@ async function pairPoolImage(
 	resourceId: string,
 	signal: AbortSignal,
 ) {
-	let issued = await imagePost(url, "pair-challenges", JSON.stringify({ resourceId }), signal);
+	let issued = await imageRequest(url, "pair-challenges", signal, {
+		body: JSON.stringify({ resourceId }),
+	});
 	if (!issued.ok) {
-		throw await refusal(issued)
-			?? new ConnectorError(
-				"pool-image-challenge-refused",
-				"Chopin didn't issue a pairing challenge. Check that the scaler registered this VM's resource ID.",
-				issued.status,
-			);
+		throw new ConnectorError(
+			"pool-image-challenge-refused",
+			"Chopin didn't issue a pairing challenge. Check that the scaler registered this VM's resource ID.",
+			issued.status,
+		);
 	}
-	let { challenge, expiresAt } = imageChallenge((await jsonObject(issued)).challenge);
-	let deadline = performance.now() + expiresAt - Date.now();
-	let liveFor = () => Math.min(expiresAt - Date.now(), deadline - performance.now());
+	let { challenge, expiresAt } = imageChallenge(issued.value?.challenge);
+	let liveFor = imageChallengeTimeLeft(expiresAt);
 	let identity = await askImageHelper(path, { op: "identity-token", challenge }, signal, expiresAt);
 	if (typeof identity.token !== "string" || !identity.token) {
 		throw new ConnectorError(
@@ -761,17 +808,17 @@ async function pairPoolImage(
 	});
 	while (liveFor() > 0) {
 		signal.throwIfAborted();
-		let response = await imagePost(url, "pairings", body, signal);
-		let result = await jsonObject(response);
+		let response = await imageRequest(url, "pairings", signal, { body, liveFor: liveFor() });
+		let result = response.value;
 		if (response.ok) {
-			if (typeof result.token !== "string" || !result.token) {
+			if (typeof result?.token !== "string" || !result.token) {
 				throw new Error("Missing machine token.");
 			}
 			return result.token;
 		}
 		if (
-			response.status !== 503 || !(result.error === "attestation-not-registered"
-				|| result.error === "attestation-clock" || result.error === "attestation-busy")
+			response.status !== 503 || !(result?.error === "attestation-not-registered"
+				|| result?.error === "attestation-clock" || result?.error === "attestation-busy")
 		) {
 			throw new ConnectorError(
 				"pool-image-pairing-refused",
@@ -779,7 +826,7 @@ async function pairPoolImage(
 				response.status,
 			);
 		}
-		let retry = response.headers.get("retry-after");
+		let retry = response.retryAfter;
 		let wait = retry && /^[1-9][0-9]*$/.test(retry) ? Number(retry) * 1000 : Infinity;
 		if (wait >= liveFor()) break;
 		await delay(wait, signal);
@@ -839,16 +886,15 @@ async function pairOnce(
 	return token;
 }
 
-async function keyRegistrationRefused(response: Response): Promise<never> {
-	let answer = await jsonObject(response);
+function keyRegistrationRefused(status: number, error: unknown): never {
 	if (
-		response.status === 409 && answer.error === "key-registration-refused"
-		|| response.status === 401 && answer.error === "machine-revoked"
+		status === 409 && error === "key-registration-refused"
+		|| status === 401 && error === "machine-revoked"
 	) throw new PoolImageReplacement("key");
 	throw new ConnectorError(
 		"pool-image-key-registration",
 		"Chopin didn't confirm this VM's helper key. Check the server and helper, then run connect again.",
-		response.status,
+		status,
 	);
 }
 
@@ -872,15 +918,13 @@ export async function registerPendingImageKey(options: {
 			"The pool image helper returned an invalid public key. Check its service logs.",
 		);
 	}
-	let issued = await imagePost(
-		url,
-		"register-key-challenges",
-		JSON.stringify({ publicKey }),
-		signal,
+	let issued = await imageRequest(url, "register-key-challenges", signal, {
+		body: JSON.stringify({ publicKey }),
 		token,
-	);
-	if (!issued.ok) await keyRegistrationRefused(issued);
-	let { challenge, expiresAt } = imageChallenge((await jsonObject(issued)).challenge);
+	});
+	if (!issued.ok) keyRegistrationRefused(issued.status, issued.value?.error);
+	let { challenge, expiresAt } = imageChallenge(issued.value?.challenge);
+	let liveFor = imageChallengeTimeLeft(expiresAt);
 	let key = await askImageHelper(path, { op: "register-key", challenge }, signal, expiresAt);
 	if (
 		key.publicKey !== publicKey || typeof key.proof !== "string"
@@ -888,18 +932,16 @@ export async function registerPendingImageKey(options: {
 	) {
 		throw new Error("The pool image helper returned an invalid key proof. Check its service logs.");
 	}
-	let bound = await imagePost(
-		url,
-		"register-key",
-		JSON.stringify({
+	let bound = await imageRequest(url, "register-key", signal, {
+		body: JSON.stringify({
 			challenge,
 			document: imageDocument(key.attested),
 			proof: key.proof,
 		}),
-		signal,
 		token,
-	);
-	if (bound.status !== 204) await keyRegistrationRefused(bound);
+		liveFor: liveFor(),
+	});
+	if (bound.status !== 204) keyRegistrationRefused(bound.status, bound.value?.error);
 	await update(directory, value => {
 		let current = value.servers[url];
 		if (current?.token === token) delete current.helperKeyPending;
