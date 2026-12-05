@@ -23,6 +23,8 @@ class GitHubBoundary implements GitHub {
 	membership: { state: "active" | "pending"; role: "member" } | undefined;
 	membershipFailure: GitHubError | undefined;
 	repositoryFailure: GitHubError | undefined;
+	/** Every token Chopin asked GitHub whose it is. */
+	asked: string[] = [];
 
 	authorize(): string {
 		return "";
@@ -36,7 +38,8 @@ class GitHubBoundary implements GitHub {
 		return grant("refreshed-access-token");
 	}
 
-	async user(): Promise<GitHubUser> {
+	async user(token: string): Promise<GitHubUser> {
+		this.asked.push(token);
 		if (this.failure) throw this.failure;
 		return { id: "U_octocat", login: "octocat", avatarUrl: "" };
 	}
@@ -306,6 +309,25 @@ describe("the hosted MCP route", () => {
 			'Bearer realm="https://chopin.test", error="invalid_request", '
 				+ `error_description="This request's bearer token isn't one."`,
 		);
+	});
+
+	it("takes a launch's token that doesn't verify, or one for another of Chopin's resources, as nobody's, and never asks GitHub about it", async () => {
+		let ask = async (token: string) => {
+			let { github, router } = setup();
+			let response = await router.handle(
+				new Request("https://chopin.test/mcp", {
+					method: "POST",
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+					headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+				}),
+			);
+			return { status: response?.status, asked: github.asked };
+		};
+		for (let prefix of ["chopin_mcp_", "chopin_mcp2_", "chopin_git_", "chopin_ai2_"]) {
+			expect(await ask(prefix + "A".repeat(150))).toEqual({ status: 401, asked: [] });
+		}
+		// A person's token is GitHub's to say whose it is.
+		expect((await ask("access-token")).asked).toEqual(["access-token"]);
 	});
 
 	it("returns repository-forbidden for direct repository denials", async () => {

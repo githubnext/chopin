@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
 import {
+	claimsMcpToken,
 	credentialDigest,
 	liveMcpLaunch,
 	McpTokens,
@@ -9,9 +10,11 @@ import {
 	RUN_MCP_TOKEN_MS,
 } from "./mcp-token";
 
-import type { McpTokenSources } from "./mcp-token";
+import type { McpLaunch, McpTokenSources } from "./mcp-token";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
+const ORIGIN = "https://chopin.test";
+const KEY = new Uint8Array(32).fill(7);
 const MACHINE = {
 	id: "M_1",
 	owner: { kind: "pool" as const },
@@ -32,7 +35,7 @@ function sources(overrides: Partial<McpTokenSources> = {}) {
 		now: NOW,
 	};
 	let value: McpTokenSources = {
-		tokens: new McpTokens(new Uint8Array(32).fill(7)),
+		tokens: new McpTokens(KEY, ORIGIN),
 		now: () => state.now,
 		plannerCredential: async digest =>
 			state.planner && Buffer.from(digest).equals(Buffer.from(planner.digest))
@@ -152,7 +155,7 @@ describe("a launch's MCP token", () => {
 	it("stops once it expires, and when it was changed or signed by another deployment", async () => {
 		let { value, state } = sources();
 		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
-		let elsewhere = sources({ tokens: new McpTokens(new Uint8Array(32).fill(8)) }).value;
+		let elsewhere = sources({ tokens: new McpTokens(new Uint8Array(32).fill(8), ORIGIN) }).value;
 		expect(await liveMcpLaunch(elsewhere, token)).toBeUndefined();
 		let body = token.slice("chopin_mcp_".length + 43);
 		let changed = Buffer.from(body, "base64url").toString().replace("U_alice", "U_owner");
@@ -164,5 +167,169 @@ describe("a launch's MCP token", () => {
 		).toBeUndefined();
 		state.now = NOW + RUN_MCP_TOKEN_MS;
 		expect(await liveMcpLaunch(value, token)).toBeUndefined();
+	});
+});
+
+/** The launches `sources` has live, as a token names them. */
+const PLANNER = {
+	kind: "planner",
+	machineId: "M_1",
+	documentId: "D_1",
+	credential: "0fdwQJwumlZXF0C3qeZE17U5iZxkv4PrXt87fTTB62k",
+	userId: "U_bob",
+	expiresAt: NOW + 900_000,
+	machineToken: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+} satisfies McpLaunch;
+const RUN = {
+	kind: "run",
+	machineId: "M_1",
+	documentId: "D_1",
+	runId: "B_1",
+	userId: "U_alice",
+	expiresAt: NOW + RUN_MCP_TOKEN_MS,
+	machineToken: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+} satisfies McpLaunch;
+/** `PLANNER` and `RUN` as v1 tokens, minted by a server before v2 with `KEY`. */
+const PLANNER_V1 =
+	"chopin_mcp_GNv0p-CmrCwEtOHQSrhPuHgbCOSyL2cVwy0QpMXVsOwcGxhbm5lcgpNXzEKRF8xCjBmZHdRSnd1bWxaWEYwQzNxZVpFMTdVNWlaeGt2NFByWHQ4N2ZUVEI2MmsKVV9ib2IKMTc5NDQ4NTcwMDAwMApBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdN";
+const RUN_V1 =
+	"chopin_mcp_WNvpPkDXB30I6UwrtqEmrYPml1E9Z5dq1hiEM-NESuYcnVuCk1fMQpEXzEKQl8xClVfYWxpY2UKMTc5NDQ4ODQwMDAwMApBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdN";
+
+/**
+ * `RUN` as a v2 token for `/mcp` of https://chopin.test with `KEY`, as another implementation of the
+ * format makes it (Python's cryptography package): an Ed25519 key from the HKDF-SHA256 of `KEY` for
+ * "chopin:launch-token:v2:mcp:key-1", signing "chopin-launch-token/v2/mcp\n" and the payload.
+ */
+const RUN_V2 =
+	"chopin_mcp2_8f913a49a02da436RXSrpNWMAJI4gvix8tzvZdR3Hnfuzl_RrpH0Gi6RxIdUDSm2T3f5rSgeKnGG_cnJ__00PyZleNvVea3Z7j2jDweyJhdWQiOiJodHRwczovL2Nob3Bpbi50ZXN0L21jcCIsImtpbmQiOiJydW4iLCJtYWNoaW5lSWQiOiJNXzEiLCJkb2N1bWVudElkIjoiRF8xIiwicnVuSWQiOiJCXzEiLCJ1c2VySWQiOiJVX2FsaWNlIiwiZXhwaXJlc0F0IjoxNzk0NDg4NDAwMDAwLCJtYWNoaW5lVG9rZW4iOiJBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNIn0";
+
+/** `token` with its prefix `from` replaced by `to`. */
+function relabelled(token: string, from: string, to: string) {
+	expect(token).toStartWith(from);
+	return to + token.slice(from.length);
+}
+
+describe("a launch's v2 token", () => {
+	let tokens = new McpTokens(KEY, ORIGIN);
+
+	it("names its launch for one audience, which /mcp reads until it expires", async () => {
+		let token = tokens.mint(PLANNER, "mcp");
+		expect(token).toMatch(/^chopin_mcp2_[0-9a-f]{16}[A-Za-z0-9_-]+$/);
+		expect(claimsMcpToken(token)).toBe(true);
+		let claims = JSON.parse(Buffer.from(token.slice(12 + 16 + 86), "base64url").toString());
+		expect(claims.aud).toBe("https://chopin.test/mcp");
+		expect(tokens.read(token, NOW, "mcp")).toEqual(PLANNER);
+		expect(tokens.read(token, PLANNER.expiresAt - 1, "mcp")).toEqual(PLANNER);
+		expect(tokens.read(token, PLANNER.expiresAt, "mcp")).toBeUndefined();
+		expect(await liveMcpLaunch(sources().value, token)).toEqual(PLANNER);
+		expect(await liveMcpLaunch(sources().value, tokens.mint(RUN, "mcp"))).toEqual(RUN);
+	});
+
+	it("is the token another implementation of its format makes, so a deploy reads what the last one minted", () => {
+		expect(tokens.mint(RUN, "mcp")).toBe(RUN_V2);
+		expect(tokens.read(RUN_V2, NOW, "mcp")).toEqual(RUN);
+	});
+
+	it("for another audience is refused at /mcp, whatever its prefix says", () => {
+		let other = new McpTokens(KEY, "https://other.test");
+		for (
+			let [audience, prefix] of [["git", "chopin_git_"], ["ai", "chopin_ai2_"]] as const
+		) {
+			let token = tokens.mint(RUN, audience);
+			expect(token).toStartWith(prefix);
+			expect(claimsMcpToken(token)).toBe(false);
+			expect(tokens.read(token, NOW, audience)).toEqual(RUN);
+			expect(tokens.read(token, NOW, "mcp")).toBeUndefined();
+			expect(tokens.read(relabelled(token, prefix, "chopin_mcp2_"), NOW, "mcp")).toBeUndefined();
+			// Nor at another origin's, though its keys are the same.
+			expect(other.read(token, NOW, audience)).toBeUndefined();
+		}
+		// One minted for another origin's /mcp, with the same keys, isn't this one's.
+		expect(tokens.read(other.mint(RUN, "mcp"), NOW, "mcp")).toBeUndefined();
+		expect(tokens.read(tokens.mint(RUN, "mcp"), NOW, "git")).toBeUndefined();
+	});
+
+	it("never parses as v1, nor a v1 token as v2", () => {
+		let token = tokens.mint(PLANNER, "mcp");
+		expect(tokens.read(relabelled(token, "chopin_mcp2_", "chopin_mcp_"), NOW, "mcp"))
+			.toBeUndefined();
+		expect(tokens.read(relabelled(PLANNER_V1, "chopin_mcp_", "chopin_mcp2_"), NOW, "mcp"))
+			.toBeUndefined();
+		for (let prefix of ["chopin_at_", "chopin_rt_", "chopin_m_", "chopin_p_", "chopin_mcp"]) {
+			expect(claimsMcpToken(`${prefix}${"A".repeat(43)}`)).toBe(false);
+		}
+	});
+
+	it("leaves v1 tokens a server minted before it accepted", async () => {
+		expect(tokens.read(PLANNER_V1, NOW, "mcp")).toEqual(PLANNER);
+		expect(tokens.read(RUN_V1, NOW, "mcp")).toEqual(RUN);
+		expect(await liveMcpLaunch(sources().value, PLANNER_V1)).toEqual(PLANNER);
+		expect(await liveMcpLaunch(sources().value, RUN_V1)).toEqual(RUN);
+		expect(tokens.read(PLANNER_V1, PLANNER.expiresAt, "mcp")).toBeUndefined();
+		// Only at /mcp, the one audience v1 had.
+		expect(tokens.read(PLANNER_V1, NOW, "git")).toBeUndefined();
+	});
+
+	it("goes on verifying after its key is rotated, until it expires", () => {
+		let before = tokens.mint(RUN, "mcp");
+		let rotating = new McpTokens(KEY, ORIGIN, { sign: 2, verify: [1, 2] });
+		let after = rotating.mint(RUN, "mcp");
+		expect(after.slice(12, 28)).not.toBe(before.slice(12, 28));
+		expect(rotating.read(before, NOW, "mcp")).toEqual(RUN);
+		expect(rotating.read(after, NOW, "mcp")).toEqual(RUN);
+		expect(rotating.read(before, RUN.expiresAt, "mcp")).toBeUndefined();
+		// A server that hasn't the new key yet refuses its tokens, and one that dropped the old key
+		// refuses those.
+		expect(tokens.read(after, NOW, "mcp")).toBeUndefined();
+		let rotated = new McpTokens(KEY, ORIGIN, { sign: 2, verify: [2] });
+		expect(rotated.read(after, NOW, "mcp")).toEqual(RUN);
+		expect(rotated.read(before, NOW, "mcp")).toBeUndefined();
+		// A trusted key's ID over another key's signature is no token.
+		expect(rotating.read(`chopin_mcp2_${before.slice(12, 28)}${after.slice(28)}`, NOW, "mcp"))
+			.toBeUndefined();
+	});
+
+	it("is refused once changed, in any way that would read the same", () => {
+		let token = tokens.mint(RUN, "mcp");
+		let signature = token.slice(28, 28 + 86);
+		let payload = token.slice(28 + 86);
+		let claims = Buffer.from(payload, "base64url").toString();
+		let variants = [
+			// A signature byte flipped.
+			`chopin_mcp2_${token.slice(12, 28)}${signature[0] === "A" ? "B" : "A"}${
+				signature.slice(1)
+			}${payload}`,
+			// The signature's unused last bits set, which decodes to the same bytes.
+			`chopin_mcp2_${token.slice(12, 28)}${signature.slice(0, -1)}${
+				String.fromCharCode(signature.charCodeAt(85) + 1)
+			}${payload}`,
+			// The payload changed to act as someone else.
+			`chopin_mcp2_${token.slice(12, 28)}${signature}${
+				Buffer.from(claims.replace("U_alice", "U_owner")).toString("base64url")
+			}`,
+			// A character more, or one less.
+			`${token}A`,
+			token.slice(0, -1),
+			// Another deployment's key.
+			new McpTokens(new Uint8Array(32).fill(8), ORIGIN).mint(RUN, "mcp"),
+		];
+		expect(Buffer.from(variants[1]!.slice(28, 28 + 86), "base64url"))
+			.toEqual(Buffer.from(signature, "base64url"));
+		for (let variant of variants) {
+			expect(variant).not.toBe(token);
+			expect(tokens.read(variant, NOW, "mcp")).toBeUndefined();
+		}
+	});
+
+	it("stops with its launch, as its launch's v1 token does", async () => {
+		let { value, state } = sources();
+		let planner = [PLANNER_V1, tokens.mint(PLANNER, "mcp")];
+		let run = [RUN_V1, tokens.mint(RUN, "mcp")];
+		for (let token of [...planner, ...run]) expect(await liveMcpLaunch(value, token)).toBeDefined();
+		state.planner = false;
+		for (let token of planner) expect(await liveMcpLaunch(value, token)).toBeUndefined();
+		for (let token of run) expect(await liveMcpLaunch(value, token)).toBeDefined();
+		state.run = undefined;
+		for (let token of run) expect(await liveMcpLaunch(value, token)).toBeUndefined();
 	});
 });

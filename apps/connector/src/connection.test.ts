@@ -677,12 +677,15 @@ test("machine, Planner, pairing key and build run tokens are masked wherever cho
 			"chopin_p_",
 			"chopin_k_",
 			"chopin_r_",
-			// A pool pairing key, a pool status or scaler token, a token for Chopin's tools and an AI
-			// launch's own credential.
+			// A pool pairing key, a pool status or scaler token, a token for Chopin's tools in either
+			// version, one for its git or models, and an AI launch's own credential.
 			"chopin_pk_",
 			"chopin_ps_",
 			"chopin_sc_",
 			"chopin_mcp_",
+			"chopin_mcp2_",
+			"chopin_git_",
+			"chopin_ai2_",
 			"chopin_launch_",
 		]
 	) {

@@ -12,10 +12,28 @@
  * live: a Planner's token stands only while the Planner credential it was minted from is stored
  * and unexpired (the Planner stopped on the machine, or the machine unpaired, deletes it), and a
  * run's only while Chopin still has the run on that machine.
+ *
+ * Tokens come in two versions, and `/mcp` takes both:
+ * - v1, `chopin_mcp_…`: HMAC-SHA256 under one key, its audience implicit.
+ * - v2: Ed25519, for exactly one audience (`AUDIENCES`), named in its `aud` claim, its prefix,
+ *   its key and the bytes its signature covers, so a token for one audience never reads as
+ *   another's or as v1. Each audience has numbered keys (`LAUNCH_KEYS`), and the token names the
+ *   one that signed it by its ID, so a new key can sign while the old one still verifies.
+ *   A v2 token is `<prefix><key ID><signature><payload>`, one base64url word: the key ID is 16 hex
+ *   digits, the signature 86 characters, and the payload the JSON of `aud` and the launch.
  */
 
-import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import {
+	createHash,
+	createHmac,
+	hkdfSync,
+	type KeyObject,
+	sign,
+	timingSafeEqual,
+	verify,
+} from "node:crypto";
 
+import { derivedSigningKey, type SigningKey } from "../auth/signing-keys";
 import { fail } from "./service";
 import type { MachineOwner } from "../storage/model";
 import type { CredentialPurpose, MachineMay } from "./machine-may";
@@ -58,29 +76,177 @@ export function credentialDigest(token: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(token).digest());
 }
 
-/** Whether a bearer is shaped as an MCP token rather than a GitHub token. */
+/** Whether a bearer is shaped as a launch's token for `/mcp`, v1 or v2, rather than a GitHub token. */
 export function claimsMcpToken(token: string): boolean {
-	return token.startsWith(PREFIX);
+	return token.startsWith(PREFIX) || token.startsWith(AUDIENCES.mcp.prefix);
+}
+
+/** The resources a v2 token can be for: the path after the origin, and its tokens' prefix. */
+export const AUDIENCES = {
+	mcp: { path: "/mcp", prefix: "chopin_mcp2_" },
+	git: { path: "/git", prefix: "chopin_git_" },
+	ai: { path: "/api/v1/ai", prefix: "chopin_ai2_" },
+} as const;
+export type Audience = keyof typeof AUDIENCES;
+
+/**
+ * Which of an audience's numbered keys signs v2 tokens, and which still verify them. A key is
+ * rotated in two deploys: the first adds the new number to `verify`, the next moves `sign` to it.
+ * The old number leaves `verify` once every token it signed has expired, an hour later at most.
+ */
+export type LaunchKeys = { sign: number; verify: readonly number[] };
+export const LAUNCH_KEYS: LaunchKeys = { sign: 1, verify: [1] };
+
+/** A v2 key's ID: 16 hex digits (see `signingKeyId`). */
+const KEY_ID_LENGTH = 16;
+/** An Ed25519 signature, 64 bytes, in unpadded base64url. */
+const ED25519_LENGTH = 86;
+/** The longest v2 token read; one is about 600 characters. */
+const MAX_V2_LENGTH = 2048;
+
+/** Each audience's v2 key, numbered `n`, derived from the deployment's own key. */
+function launchKey(key: Uint8Array, audience: Audience, n: number): SigningKey {
+	return derivedSigningKey(key, `chopin:launch-token:v2:${audience}:key-${n}`);
+}
+
+/** What a v2 signature covers before the payload, so it means nothing for another audience. */
+function signedTag(audience: Audience): Buffer {
+	return Buffer.from(`chopin-launch-token/v2/${audience}\n`, "utf8");
+}
+
+/** The bytes `text` decodes to, if `text` is their one base64url encoding without padding. */
+function canonicalBase64url(text: string): Buffer | undefined {
+	if (!/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
+	let bytes = Buffer.from(text, "base64url");
+	return bytes.toString("base64url") === text ? bytes : undefined;
+}
+
+/** Whether a claim is a string with something in it. */
+function text(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
+/**
+ * The launch a v2 token for `audience` names, if one of `keys` (that audience's public keys, by
+ * ID) signed it, its `aud` is `aud`, and it hasn't expired at `now`. It needs no signing key. The
+ * key ID is looked up among `keys` alone, and the payload is parsed only after its signature
+ * verifies. Undefined otherwise.
+ */
+function readV2(
+	token: string,
+	audience: Audience,
+	aud: string,
+	keys: ReadonlyMap<string, KeyObject>,
+	now: number,
+): McpLaunch | undefined {
+	let { prefix } = AUDIENCES[audience];
+	if (!token.startsWith(prefix) || token.length > MAX_V2_LENGTH) return undefined;
+	let body = token.slice(prefix.length);
+	let key = keys.get(body.slice(0, KEY_ID_LENGTH));
+	let signature = canonicalBase64url(
+		body.slice(KEY_ID_LENGTH, KEY_ID_LENGTH + ED25519_LENGTH),
+	);
+	let payload = canonicalBase64url(body.slice(KEY_ID_LENGTH + ED25519_LENGTH));
+	if (!key || signature?.length !== 64 || !payload?.length) return undefined;
+	if (!verify(null, Buffer.concat([signedTag(audience), payload]), key, signature)) {
+		return undefined;
+	}
+	let claims: unknown;
+	try {
+		claims = JSON.parse(payload.toString("utf8"));
+	} catch {
+		return undefined;
+	}
+	if (typeof claims !== "object" || claims === null || Array.isArray(claims)) return undefined;
+	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4).
+	let {
+		aud: said,
+		kind,
+		machineId,
+		documentId,
+		credential,
+		runId,
+		userId,
+		expiresAt,
+		machineToken,
+	} = claims as Record<string, unknown>;
+	if (
+		said !== aud || !text(machineId) || !text(documentId) || !text(userId)
+		|| !text(machineToken) || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)
+		|| expiresAt <= now
+	) return undefined;
+	if (kind === "planner" && text(credential)) {
+		return { kind, machineId, documentId, credential, userId, expiresAt, machineToken };
+	}
+	if (kind === "run" && text(runId)) {
+		return { kind, machineId, documentId, runId, userId, expiresAt, machineToken };
+	}
+	return undefined;
 }
 
 export class McpTokens {
-	#key: Buffer;
+	/** The v1 tokens' HMAC key. */
+	#v1Key: Buffer;
+	#origin: string;
+	#signing = new Map<Audience, SigningKey>();
+	/** Each audience's public keys that verify, by key ID. */
+	#verifying = new Map<Audience, ReadonlyMap<string, KeyObject>>();
 
-	/** `key` is the deployment's SESSION_ENCRYPTION_KEY; the signing key is derived from it. */
-	constructor(key: Uint8Array) {
-		this.#key = Buffer.from(hkdfSync("sha256", key, "", CONTEXT, 32));
+	/**
+	 * `key` is the deployment's SESSION_ENCRYPTION_KEY; every signing key is derived from it.
+	 * `origin` is the server's own, which each v2 token's `aud` starts with.
+	 */
+	constructor(key: Uint8Array, origin: string, keys: LaunchKeys = LAUNCH_KEYS) {
+		this.#v1Key = Buffer.from(hkdfSync("sha256", key, "", CONTEXT, 32));
+		this.#origin = origin;
+		for (let audience of Object.keys(AUDIENCES) as Audience[]) {
+			this.#signing.set(audience, launchKey(key, audience, keys.sign));
+			this.#verifying.set(
+				audience,
+				new Map(keys.verify.map(n => {
+					let { keyId, publicKey } = launchKey(key, audience, n);
+					return [keyId, publicKey];
+				})),
+			);
+		}
 	}
 
-	#sign(payload: string) {
-		return createHmac("sha256", this.#key).update(payload).digest();
+	#signV1(payload: string) {
+		return createHmac("sha256", this.#v1Key).update(payload).digest();
 	}
 
 	/**
-	 * A token for `launch`. Its `machineToken` binds it to the machine token it was minted with: once
-	 * that is replaced, the token names no live launch. One minted before machine tokens were
+	 * A v2 token for `launch`, for `audience` alone, signed with that audience's current key. Its
+	 * `machineToken` binds it to the machine token it was minted with: once that is replaced, the
+	 * token names no live launch.
+	 */
+	mint(launch: McpLaunch & { machineToken: string }, audience: Audience): string {
+		let { prefix, path } = AUDIENCES[audience];
+		let { machineId, documentId, userId, expiresAt, machineToken } = launch;
+		let claims = {
+			aud: this.#origin + path,
+			kind: launch.kind,
+			machineId,
+			documentId,
+			...launch.kind === "planner" ? { credential: launch.credential } : { runId: launch.runId },
+			userId,
+			expiresAt,
+			machineToken,
+		};
+		let payload = Buffer.from(JSON.stringify(claims), "utf8");
+		let key = this.#signing.get(audience)!;
+		let signature = sign(null, Buffer.concat([signedTag(audience), payload]), key.privateKey);
+		return `${prefix}${key.keyId}${signature.toString("base64url")}${
+			payload.toString("base64url")
+		}`;
+	}
+
+	/**
+	 * A v1 token for `launch`. Its `machineToken` binds it to the machine token it was minted with:
+	 * once that is replaced, the token names no live launch. One minted before machine tokens were
 	 * replaced has none.
 	 */
-	mint(launch: McpLaunch): string {
+	mintV1(launch: McpLaunch): string {
 		let fields = launch.kind === "planner"
 			? ["planner", launch.machineId, launch.documentId, launch.credential]
 			: ["run", launch.machineId, launch.documentId, launch.runId];
@@ -93,17 +259,26 @@ export class McpTokens {
 			].join("\n"),
 		).toString("base64url");
 		// The signature first, at its fixed length, keeps the whole token one base64url word.
-		return `${PREFIX}${this.#sign(payload).toString("base64url")}${payload}`;
+		return `${PREFIX}${this.#signV1(payload).toString("base64url")}${payload}`;
 	}
 
-	/** The launch an unexpired token this deployment signed names; anything else is refused. */
-	read(token: string, now: number): McpLaunch | undefined {
-		if (!claimsMcpToken(token) || token.length > 1024) return undefined;
+	/**
+	 * The launch an unexpired token this deployment signed for `audience` names: a v2 token for that
+	 * audience, or for `/mcp`, a v1 token too. Anything else is refused.
+	 */
+	read(token: string, now: number, audience: Audience): McpLaunch | undefined {
+		if (audience === "mcp" && token.startsWith(PREFIX)) return this.#readV1(token, now);
+		let aud = this.#origin + AUDIENCES[audience].path;
+		return readV2(token, audience, aud, this.#verifying.get(audience)!, now);
+	}
+
+	#readV1(token: string, now: number): McpLaunch | undefined {
+		if (token.length > 1024) return undefined;
 		let body = token.slice(PREFIX.length);
 		if (!/^[A-Za-z0-9_-]+$/.test(body)) return undefined;
 		let given = Buffer.from(body.slice(0, SIGNATURE_LENGTH), "base64url");
 		let payload = body.slice(SIGNATURE_LENGTH);
-		let expected = this.#sign(payload);
+		let expected = this.#signV1(payload);
 		if (!payload || given.length !== expected.length || !timingSafeEqual(given, expected)) {
 			return undefined;
 		}
@@ -179,7 +354,7 @@ export async function mintMcpToken(
 		}
 		// It rests on Chopin still vouching for whom it acts as.
 		await sources.vouch?.(userId);
-		let token = sources.tokens.mint({
+		let token = sources.tokens.mintV1({
 			kind: "planner",
 			machineId: machine.id,
 			documentId: issued.channelId,
@@ -193,7 +368,7 @@ export async function mintMcpToken(
 	let run = await liveRun(sources, machine, from.run, "mcp-token");
 	await sources.vouch?.(run.userId);
 	let expiresAt = now + RUN_MCP_TOKEN_MS;
-	let token = sources.tokens.mint({
+	let token = sources.tokens.mintV1({
 		kind: "run",
 		machineId: machine.id,
 		...run,
@@ -238,7 +413,7 @@ export async function liveMcpLaunch(
 	token: string,
 ): Promise<McpLaunch | undefined> {
 	let now = sources.now();
-	let launch = sources.tokens.read(token, now);
+	let launch = sources.tokens.read(token, now, "mcp");
 	if (!launch) return undefined;
 	// The machine it is on may still hold it, by the one gate every credential passes.
 	if (!await sources.machineMay(launch.machineId, "mcp-token", launch.documentId, launch.userId)) {

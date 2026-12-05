@@ -39,7 +39,7 @@ import type { PoolAttestationConfig } from "./pool-attestation";
 import { createLocalJWKSet, SignJWT } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { hosted, locateDocument } from "../mcp/hosted";
-import { credentialDigest } from "./mcp-token";
+import { credentialDigest, McpTokens } from "./mcp-token";
 import { runnerKey } from "./runner-key";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
@@ -4316,6 +4316,64 @@ test("a build's MCP token minted with a machine token replaced since acts as nob
 	expect((await caller())?.user).toMatchObject({ id: "bob" });
 	await request("/api/connector/machine", undefined, undefined, token);
 	expect(await caller()).toBeUndefined();
+});
+
+test("a launch's v2 token reaches Chopin's tools as its v1 token does, until its machine token is replaced, and one for another audience never does", async () => {
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pairRunner(documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
+	let v1 = (await (await request(
+		"/api/connector/mcp-token",
+		{ run: runToken },
+		undefined,
+		connection.machineToken,
+	)).json()).token as string;
+	// The same launch's tokens as this server signs them in v2, for /mcp and for git.
+	let tokens = new McpTokens(auth.config.encryptionKey, auth.config.origin);
+	let launch = tokens.read(v1, auth.clock().getTime(), "mcp")!;
+	let bound = { ...launch, machineToken: launch.machineToken! };
+	let v2 = tokens.mint(bound, "mcp");
+	let git = tokens.mint(bound, "git");
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = (token: string) =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", { headers: { authorization: `Bearer ${token}` } }),
+		);
+	expect((await caller(v1))?.user).toMatchObject({ id: "bob" });
+	expect((await caller(v2))?.user).toMatchObject({ id: "bob" });
+	expect(await caller(git)).toBeUndefined();
+	expect(await caller("chopin_mcp2_" + git.slice("chopin_git_".length))).toBeUndefined();
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		connection.machineToken,
+	)).json();
+	await request("/api/connector/machine", undefined, undefined, token);
+	expect(await caller(v1)).toBeUndefined();
+	expect(await caller(v2)).toBeUndefined();
 });
 
 test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {

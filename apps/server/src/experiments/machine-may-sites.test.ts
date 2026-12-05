@@ -17,7 +17,7 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 	"planner-credential": ["plannerCredentials.put", "plannerCredentials.find"],
 	"planner-link": ["planners.redeem", "planners.current"],
 	"github-token": ["app.token"],
-	"mcp-token": ["tokens.mint", "tokens.read"],
+	"mcp-token": ["tokens.mint", "tokens.mintV1", "tokens.read"],
 	"ai-launch": ["aiPlaceholders.put", "aiPlaceholders.find", "aiPlaceholders.findLaunch"],
 	"repository-login": ["server.ensureLogin"],
 };
