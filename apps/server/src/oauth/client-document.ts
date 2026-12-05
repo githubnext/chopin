@@ -10,14 +10,17 @@ import type { PeerCertificate } from "node:tls";
 export const DOCUMENT_MAX_BYTES = 5 * 1_024;
 /** A fetch ends this long after it starts, from the DNS question to the document's last byte. */
 const TIMEOUT_MS = 5_000;
-/** A document is kept at least this long, even when its headers ask not to keep it. */
-export const FRESH_MIN_MS = 60_000;
-/** And at most this long, whatever its headers say. */
+/** A document is kept at most this long, whatever its headers say. */
 export const FRESH_MAX_MS = 24 * 60 * 60_000;
 /** How long a document whose headers say nothing about caching is kept. */
 export const FRESH_DEFAULT_MS = 5 * 60_000;
-/** Anyone can name a URL, so the fetches a process makes for them are bounded. */
+/** Anyone can name a URL, so the fetches a process starts for them are bounded. */
 export const FETCHES_PER_MINUTE = 60;
+/**
+ * No fetch starts while this many DNS lookups and connections are still open. A lookup can't be
+ * cancelled, so one that outlives its fetch's deadline still counts until it ends.
+ */
+export const OPEN_MAX = 8;
 const CACHED_DOCUMENTS = 500;
 /** As long as a client ID Chopin issues may grow, so a whole request fits a sign-in's cookie. */
 const MAX_ID_LENGTH = 1_024;
@@ -210,25 +213,37 @@ function described(clientId: string, value: unknown): DescribedClient | string {
 	return { id: clientId, name, redirectUris: usable };
 }
 
-/** How long a document answered with `headers` may be used without fetching it again. */
-export function freshFor(headers: Headers): number {
+/**
+ * How long a document answered with `headers` at `now` may be used without fetching it again, as
+ * RFC 9111 reads them for a shared cache: 0 when they forbid keeping it or it has already expired,
+ * a day at most, and five minutes when they say nothing.
+ */
+export function freshFor(headers: Headers, now: number): number {
 	let directives = new Map<string, string | undefined>();
 	for (let part of (headers.get("cache-control") ?? "").toLowerCase().split(",")) {
 		let [name, value] = part.split("=", 2).map(each => each.trim());
 		if (name) directives.set(name, value?.replace(/^"(.*)"$/, "$1"));
 	}
 	if (directives.has("no-store") || directives.has("no-cache") || directives.has("private")) {
-		return FRESH_MIN_MS;
+		return 0;
 	}
-	let seconds = directives.has("s-maxage") ? directives.get("s-maxage") : directives.get("max-age");
-	let lifetime = !directives.has("s-maxage") && !directives.has("max-age")
-		? FRESH_DEFAULT_MS
-		: seconds && /^\d{1,9}$/.test(seconds)
-		? Number(seconds) * 1_000
-		: 0;
+	let lifetime: number;
+	if (directives.has("s-maxage") || directives.has("max-age")) {
+		let seconds = directives.has("s-maxage")
+			? directives.get("s-maxage")
+			: directives.get("max-age");
+		lifetime = seconds && /^\d{1,9}$/.test(seconds) ? Number(seconds) * 1_000 : 0;
+	} else if (headers.has("expires")) {
+		// An Expires that isn't a date, such as "0", means already expired (RFC 9111 5.3).
+		let expires = Date.parse(headers.get("expires")!);
+		let date = Date.parse(headers.get("date") ?? "");
+		lifetime = Number.isNaN(expires) ? 0 : expires - (Number.isNaN(date) ? now : date);
+	} else {
+		lifetime = FRESH_DEFAULT_MS;
+	}
 	let age = headers.get("age")?.trim();
 	if (age && /^\d{1,9}$/.test(age)) lifetime -= Number(age) * 1_000;
-	return Math.min(FRESH_MAX_MS, Math.max(FRESH_MIN_MS, lifetime));
+	return Math.max(0, Math.min(FRESH_MAX_MS, lifetime));
 }
 
 /** `promise`, or the signal's reason once it aborts first. */
@@ -331,23 +346,26 @@ type Options = DocumentFetching & {
 /**
  * Client ID metadata documents: an app names itself with an HTTPS URL, and Chopin reads its name
  * and redirect URIs from the JSON served there. Only from a public address checked in the same DNS
- * answer it connects with, never through a redirect, at most 5 KB within 5 s, and kept as long as
- * its cache headers allow, between a minute and a day.
+ * answer it connects with, never through a redirect, at most 5 KiB within 5 s, and kept only as
+ * long as its cache headers allow, a day at most.
  */
 export class ClientDocuments {
 	readonly #origin: string;
 	readonly #clock: () => Date;
-	readonly #lookup: (host: string) => Promise<string[]>;
+	readonly #resolveHost: (host: string) => Promise<string[]>;
 	readonly #connect: (url: URL, address: string, signal: AbortSignal) => Promise<Response>;
 	readonly #timeoutMs: number;
 	readonly #cache = new Map<string, { client: DescribedClient; until: number }>();
 	readonly #pending = new Map<string, Promise<Resolved>>();
+	/** Lookups still open, by host: a fetch of a host being looked up waits for the same answer. */
+	readonly #lookups = new Map<string, Promise<string[]>>();
 	#fetches: number[] = [];
+	#open = 0;
 
 	constructor(options: Options) {
 		this.#origin = options.origin;
 		this.#clock = options.clock;
-		this.#lookup = options.lookup ?? systemLookup;
+		this.#resolveHost = options.lookup ?? systemLookup;
 		this.#connect = options.connect ?? connectPinned;
 		this.#timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
 	}
@@ -363,13 +381,35 @@ export class ClientDocuments {
 		let pending = this.#pending.get(clientId);
 		if (pending) return pending;
 		this.#fetches = this.#fetches.filter(at => at > now - 60_000);
-		if (this.#fetches.length >= FETCHES_PER_MINUTE) {
+		if (this.#fetches.length >= FETCHES_PER_MINUTE || this.#open >= OPEN_MAX) {
 			return { kind: "unavailable", why: "Chopin is reading too many app descriptions right now." };
 		}
 		this.#fetches.push(now);
 		let fetching = this.#fetch(new URL(clientId)).finally(() => this.#pending.delete(clientId));
 		this.#pending.set(clientId, fetching);
 		return fetching;
+	}
+
+	/** `work`, counted as open until it settles, whether or not anyone still waits for it. */
+	#held<T>(work: Promise<T>): Promise<T> {
+		this.#open++;
+		let settled = () => {
+			this.#open--;
+		};
+		work.then(settled, settled);
+		return work;
+	}
+
+	#lookup(host: string): Promise<string[]> {
+		let open = this.#lookups.get(host);
+		if (open) return open;
+		let started = this.#held(this.#resolveHost(host));
+		this.#lookups.set(host, started);
+		let ended = () => {
+			if (this.#lookups.get(host) === started) this.#lookups.delete(host);
+		};
+		started.then(ended, ended);
+		return started;
 	}
 
 	async #fetch(url: URL): Promise<Resolved> {
@@ -395,7 +435,7 @@ export class ClientDocuments {
 		for (let address of ordered) {
 			if (signal.aborted) break;
 			try {
-				response = await until(this.#connect(url, address, signal), signal);
+				response = await until(this.#held(this.#connect(url, address, signal)), signal);
 				break;
 			} catch {
 				// Not reachable at this address: the next one may be.
@@ -406,14 +446,16 @@ export class ClientDocuments {
 	}
 
 	async #read(url: URL, response: Response, signal: AbortSignal): Promise<Resolved> {
-		let refused = async (why: string): Promise<Resolved> => {
-			await response.body?.cancel().catch(() => undefined);
+		// The body is let go of without waiting: ending it never holds up the answer.
+		let release = () => void response.body?.cancel().catch(() => undefined);
+		let refused = (why: string): Resolved => {
+			release();
 			return { kind: "refused", why: `The app's description at ${url.href} ${why}.` };
 		};
 		let { status } = response;
 		if (status !== 200) {
 			if (status >= 500 || status === 429 || status === 408) {
-				await response.body?.cancel().catch(() => undefined);
+				release();
 				return { kind: "unavailable", why: `${url.host} answered ${status}.` };
 			}
 			return refused(
@@ -432,7 +474,7 @@ export class ClientDocuments {
 		let encoding = response.headers.get("content-encoding");
 		if (encoding && encoding.trim().toLowerCase() !== "identity") return refused("is compressed");
 		if (Number(response.headers.get("content-length") ?? 0) > DOCUMENT_MAX_BYTES) {
-			return refused("is larger than 5 KB");
+			return refused("is larger than 5 KiB");
 		}
 		let bytes: Uint8Array | undefined;
 		try {
@@ -440,7 +482,7 @@ export class ClientDocuments {
 		} catch {
 			return { kind: "unavailable", why: `${url.host} didn't send the whole description in time.` };
 		}
-		if (!bytes) return refused("is larger than 5 KB");
+		if (!bytes) return refused("is larger than 5 KiB");
 		let value: unknown;
 		try {
 			value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -449,11 +491,10 @@ export class ClientDocuments {
 		}
 		let client = described(url.href, value);
 		if (typeof client === "string") return refused(client);
+		let now = this.#clock().getTime();
+		let fresh = freshFor(response.headers, now);
 		this.#cache.delete(url.href);
-		this.#cache.set(url.href, {
-			client,
-			until: this.#clock().getTime() + freshFor(response.headers),
-		});
+		if (fresh > 0) this.#cache.set(url.href, { client, until: now + fresh });
 		if (this.#cache.size > CACHED_DOCUMENTS) this.#cache.delete(this.#cache.keys().next().value!);
 		return { kind: "client", client };
 	}
