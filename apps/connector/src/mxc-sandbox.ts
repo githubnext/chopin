@@ -67,9 +67,9 @@ const MAX_LINK_HOPS = 40;
 
 /**
  * Each place `file`'s path leads through, as Linux looks it up: one name at a time from `/`, each
- * symbolic link's own place, file or folder, then where it leads, with `..` taken after the links
- * before it, ending at the program's real path. A sandbox finds the program only if it reads every
- * one of them.
+ * symbolic link's own place, file or folder, and each folder a `..` leaves, with `..` taken after
+ * the links before it, ending at the program's real path. A sandbox finds the program only if it
+ * has every one of them.
  */
 export function linkHops(file: string): string[] {
 	let hops: string[] = [];
@@ -81,6 +81,7 @@ export function linkHops(file: string): string[] {
 		let name = names.shift()!;
 		if (name === "" || name === ".") continue;
 		if (name === "..") {
+			if (reached !== "/") hops.push(reached);
 			reached = dirname(reached);
 			continue;
 		}
@@ -105,7 +106,7 @@ export function linkHops(file: string): string[] {
  * Links at the root that every MXC sandbox has as the host does, pointing into the folders
  * bubblewrap gives it (`/bin` to `/usr/bin` and the like): a program's path may pass through them.
  */
-const SANDBOX_ALIASES = ["/bin", "/sbin", "/lib", "/lib64"];
+const SANDBOX_ALIASES = new Set(["/bin", "/sbin", "/lib", "/lib64"]);
 
 /**
  * How long lxc-exec lets a launch run: the longest it takes (a u32 of milliseconds, about 49 days),
@@ -366,8 +367,10 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			}
 			// A link that leads, at any step, out of every folder the sandbox reads is dangling inside it.
 			let file = hops.at(-1)!;
+			// A sandbox has each folder it reads, and the folders above them, which hold its binds.
 			let outside = hops.find(hop =>
-				!SANDBOX_ALIASES.includes(hop) && !bound.some(folder => within(hop, folder))
+				!SANDBOX_ALIASES.has(hop)
+				&& !bound.some(folder => within(hop, folder) || within(folder, hop))
 			);
 			if (outside !== undefined) {
 				throw new SandboxRefused(
