@@ -221,17 +221,23 @@ const UNSAVED_WHY_GENERIC = "Chopin couldn't confirm they were saved.";
 const UNSAVED_WORK = new Set(["changed", "untracked", "unpushed", "stash"]);
 
 /**
- * Whether `path` is shown as a dropped file: a repository-relative path, with no control character,
- * no backtick (which would end its code span), no leading `/`, drive or `..` segment.
+ * Whether `path` is shown as a dropped file: a repository-relative path, with no control or format
+ * character and no line or paragraph separator (which could make it read as another name), no
+ * backtick (which would end its code span), no leading `/`, drive or `..` segment.
  */
 function showablePath(path: string): boolean {
-	return path.length > 0 && !/[\p{Cc}`]/u.test(path) && !path.startsWith("/")
+	return path.length > 0 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}`]/u.test(path) && !path.startsWith("/")
 		&& !/^[A-Za-z]:/.test(path) && !path.split(/[\\/]/).includes("..");
 }
 
-/** `path` as inline code, cut to `DROPPED_PATH_CHARS`. */
-const pathCode = (path: string) =>
-	`\`${path.length > DROPPED_PATH_CHARS ? `${path.slice(0, DROPPED_PATH_CHARS - 1)}…` : path}\``;
+/** `path` as inline code, cut to `DROPPED_PATH_CHARS` characters, never inside one. */
+const pathCode = (path: string) => {
+	let characters = Array.from(path);
+	let shown = characters.length > DROPPED_PATH_CHARS
+		? `${characters.slice(0, DROPPED_PATH_CHARS - 1).join("")}…`
+		: path;
+	return `\`${shown}\``;
+};
 
 /** `items` as a sentence's list: `a`, `a and b`, `a, b and c`. */
 const listed = (items: string[]) =>
