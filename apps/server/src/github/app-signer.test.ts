@@ -130,6 +130,20 @@ describe("the most each kind of launch's token may hold", () => {
 		});
 	}
 
+	it("refuses a token asked for no permissions, which GitHub would give every permission, and an unknown kind", async () => {
+		let given = github();
+		let empty = await failure(signer(given).mint({ kind: "git", repository: SCORE }, {}));
+		expect(empty.reason).toBe("permissions-refused");
+		expect(empty.message).toBe(
+			"A git launch's token for octo-org/score must ask for its permissions.",
+		);
+		let unknown = await failure(
+			signer(given).mint({ kind: "admin" as LaunchKind, repository: SCORE }, { metadata: "read" }),
+		);
+		expect(unknown.reason).toBe("permissions-refused");
+		expect(given.calls).toEqual([]);
+	});
+
 	it("is one table, and `within` reads it level by level", () => {
 		expect(Object.keys(CEILINGS).sort()).toEqual(["git", "machine", "mcp"]);
 		expect(within({ contents: "read" }, { contents: "write" })).toBe(true);

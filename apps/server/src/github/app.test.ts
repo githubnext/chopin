@@ -33,6 +33,16 @@ function github(answers: Record<string, [number, unknown?]>) {
 	return { client, calls };
 }
 
+/** GitHub's answer minting a token that writes, naming `repositories` and granting `permissions`. */
+function writeAnswer(repositories: unknown, permissions: unknown) {
+	return {
+		token: "ghs_write",
+		expires_at: "2026-11-12T13:00:00Z",
+		...(repositories === undefined ? {} : { repositories }),
+		...(permissions === undefined ? {} : { permissions }),
+	};
+}
+
 function claims(jwt: string) {
 	let [header, payload, signature] = jwt.split(".");
 	expect(
@@ -139,12 +149,8 @@ describe("the GitHub App acting as itself", () => {
 	});
 
 	it("mints a token that writes for one repository by GitHub's number, and gives back one for any other", async () => {
-		let minted = (repositories: unknown) => ({
-			token: "ghs_write",
-			expires_at: "2026-11-12T13:00:00Z",
-			permissions: { contents: "write", metadata: "read" },
-			repositories,
-		});
+		let minted = (repositories: unknown) =>
+			writeAnswer(repositories, { contents: "write", metadata: "read" });
 		let { client, calls } = github({
 			"POST /app/installations/77/access_tokens": [201, minted([{ id: 4321, node_id: "R_score" }])],
 		});
@@ -158,7 +164,16 @@ describe("the GitHub App acting as itself", () => {
 			body: { repository_ids: [4321], permissions: { contents: "write", metadata: "read" } },
 		});
 		for (
-			let answer of [[{ id: 999 }], [{ id: 4321 }, { id: 999 }], [], undefined] as unknown[]
+			let answer of [
+				[{ id: 999 }],
+				[{ id: 4321 }, { id: 999 }],
+				[],
+				undefined,
+				[4321],
+				[{ id: "4321" }],
+				[{ id: 4321 }, "junk"],
+				{ id: 4321 },
+			] as unknown[]
 		) {
 			let other = github({
 				"POST /app/installations/77/access_tokens": [201, minted(answer)],
@@ -171,6 +186,37 @@ describe("the GitHub App acting as itself", () => {
 				"DELETE /installation/token ghs_write",
 			);
 		}
+	});
+
+	it("gives back a token that writes whose permissions aren't exactly those asked, beyond GitHub's own metadata read", async () => {
+		let answer = (permissions: unknown) => writeAnswer([{ id: 4321 }], permissions);
+		for (
+			let granted of [
+				{ contents: "write", metadata: "read", administration: "write" },
+				{ contents: "read", metadata: "read" },
+				{ metadata: "read" },
+				"contents",
+				undefined,
+			] as unknown[]
+		) {
+			let given = github({
+				"POST /app/installations/77/access_tokens": [201, answer(granted)],
+				"DELETE /installation/token": [204],
+			});
+			await expect(given.client.writeToken("77", 4321, { contents: "write" })).rejects.toThrow(
+				"GitHub returned a token with other permissions than asked",
+			);
+			expect(given.calls.at(-1)).toMatchObject({ method: "DELETE", bearer: "ghs_write" });
+		}
+		let implicit = github({
+			"POST /app/installations/77/access_tokens": [
+				201,
+				answer({ contents: "write", metadata: "read" }),
+			],
+		});
+		expect((await implicit.client.writeToken("77", 4321, { contents: "write" })).token).toBe(
+			"ghs_write",
+		);
 	});
 
 	it("finds GitHub's number for a repository only while its node ID is the one recorded, giving its reader back", async () => {

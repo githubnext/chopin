@@ -4,8 +4,11 @@
  * name a launch or a machine gives; and with no more than what that kind of launch may hold. Every
  * other part of Chopin mints tokens that only read, for itself (`GitHubApp.token`).
  *
- * Whoever asks has decided, at that call, that the launch is live: the git proxy's and the hosted
- * tools' check of a presented launch token, or a paired machine's checks of its run or Planner.
+ * Whoever asks must have decided, at that call, that the launch is live, and done any check of the
+ * person it acts for (such as whether they may push): the git proxy's and the hosted tools' check of
+ * a presented launch token, or a paired machine's checks of its run or Planner. The signer checks
+ * neither, and a token it shares between git or mcp launches is keyed by repository and permissions
+ * alone, never by person.
  */
 
 import type { AppInstallation, AppPermissions, GitHubApp, InstallationToken } from "./app";
@@ -127,6 +130,19 @@ export class AppSigner {
 	): Promise<InstallationToken> {
 		let { kind, repository } = launch;
 		let full = `${repository.owner}/${repository.name}`;
+		if (!Object.hasOwn(CEILINGS, kind)) {
+			throw new SignerRefusal(
+				"permissions-refused",
+				`No launch of kind ${String(kind)} gets a token.`,
+			);
+		}
+		// GitHub gives a token asked for no permissions every permission the installation has.
+		if (Object.keys(permissions).length === 0) {
+			throw new SignerRefusal(
+				"permissions-refused",
+				`A ${kind} launch's token for ${full} must ask for its permissions.`,
+			);
+		}
 		if (!within(permissions, ceiling(kind, this.#workflowEdits(full.toLowerCase())))) {
 			throw new SignerRefusal(
 				"permissions-refused",
