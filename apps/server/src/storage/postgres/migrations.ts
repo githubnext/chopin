@@ -262,6 +262,9 @@ const MIGRATIONS = [{
 	id: "078_oauth",
 	path: join(import.meta.dir, "migrations/078_oauth.sql"),
 }, {
+	id: "080_snapshot_pairing",
+	path: join(import.meta.dir, "migrations/080_snapshot_pairing.sql"),
+}, {
 	id: "087_document_refs",
 	path: join(import.meta.dir, "migrations/087_document_refs.sql"),
 }] satisfies Migration[];

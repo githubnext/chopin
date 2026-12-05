@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
 import { allowedResource } from "../experiments/pool-attestation";
 import { fileAppKey, keyVaultAppKey } from "../github/app-key";
+import { type Signer, signer } from "../experiments/pool-signed";
 import { userHome } from "../home";
 
 import type { KeyObject } from "node:crypto";
@@ -41,6 +42,7 @@ export type AuthConfig = {
 	 * instead of an operator's key. None: no machine pairs so.
 	 */
 	poolAttestation?: PoolAttestationConfig;
+	snapshotImages?: { signing: Signer; openssl: string };
 	local?: { installation: string; credentialsDir: string; port: number };
 	demoPersonas?: true;
 	/** GITHUB_APP_ID and its private key; without them no installation token is minted. */
@@ -282,6 +284,8 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 				+ "entry names",
 		);
 	}
+	let attestation = poolAttestation();
+	let operators = allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN);
 	return {
 		...(app ? { app } : {}),
 		origin: appOrigin,
@@ -319,14 +323,41 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			GITHUB_ORGANIZATION_LOGIN,
 		),
 		allowedTeams,
-		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
-		...poolAttestation(),
+		operators,
+		...attestation,
+		...snapshotImages(attestation.poolAttestation, operators),
 		workflowRepositories: repositories(
 			"GITHUB_APP_WORKFLOW_REPOSITORIES",
 			process.env.GITHUB_APP_WORKFLOW_REPOSITORIES,
 		),
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 	};
+}
+
+function snapshotImages(
+	attestation: PoolAttestationConfig | undefined,
+	operators: ReadonlySet<string> | undefined,
+): Pick<AuthConfig, "snapshotImages"> {
+	if (process.env.SNAPSHOT_IMAGES !== "on") return {};
+	if (!attestation) {
+		throw new Error("SNAPSHOT_IMAGES requires Azure pool attestation to be configured");
+	}
+	if (!operators?.size) {
+		throw new Error("SNAPSHOT_IMAGES requires CHOPIN_OPERATORS for scaler registration");
+	}
+	let pem = process.env.POOL_SIGNING_KEY;
+	if (!pem?.startsWith("-----BEGIN PRIVATE KEY-----")) {
+		throw new Error("SNAPSHOT_IMAGES requires POOL_SIGNING_KEY as an Ed25519 PKCS#8 PEM");
+	}
+	let signing;
+	try {
+		signing = signer(pem);
+	} catch {
+		throw new Error("POOL_SIGNING_KEY must be an Ed25519 PKCS#8 PEM");
+	}
+	let openssl = Bun.which("openssl", { PATH: process.env.PATH });
+	if (!openssl) throw new Error("SNAPSHOT_IMAGES requires openssl on the server's PATH");
+	return { snapshotImages: { signing, openssl } };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

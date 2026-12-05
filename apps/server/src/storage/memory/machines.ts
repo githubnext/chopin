@@ -1,7 +1,7 @@
 import type { ResourcesReport } from "@chopin/protocol/connector";
-import { conflict, missing } from "../errors";
+import { conflict, missing, PoolVmMappingMissing } from "../errors";
 
-import { machineUser } from "../model";
+import { machineUser, POOL_IMAGE_CHALLENGE_CAP } from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -9,6 +9,9 @@ import type {
 	MachineVmProblem,
 	PendingMachineToken,
 	PlannerRecord,
+	PoolImageChallenge,
+	PoolImageChallengeUse,
+	PoolImageReservation,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -40,9 +43,15 @@ function holds(found: StoredMachine, expected: MachineTokens) {
 
 export class MemoryMachineStore implements MachineStore {
 	/** Each Azure VM that paired by its attestation, with its machine, or was fenced. */
-	#attestations = new Map<string, { machineId?: string }>();
+	#attestations = new Map<
+		string,
+		{ machineId?: string; fencedAt?: Date; supersededVmId?: string }
+	>();
 	#machines = new Map<string, StoredMachine>();
 	#tokens = new Map<string, string>();
+	#poolImageChallenges = new Map<string, PoolImageChallenge & { consumed?: true }>();
+	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
+	#poolVmTombstones = new Set<string>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -50,7 +59,7 @@ export class MemoryMachineStore implements MachineStore {
 		/** Told once a machine is revoked, before its caller hears so. */
 		private revoked: () => void,
 	) {}
-	async create(input: CreateMachine) {
+	async create(input: CreateMachine, challenge?: PoolImageChallengeUse) {
 		let userId = machineUser(input);
 		if (userId !== undefined && !this.userExists(userId)) {
 			throw missing(`user ${userId} does not exist`);
@@ -58,18 +67,119 @@ export class MemoryMachineStore implements MachineStore {
 		if (this.#machines.has(input.id) || this.#tokens.has(hex(input.tokenHash))) {
 			throw conflict(`machine ${input.id} already exists`);
 		}
-		if (input.resourceId !== undefined && this.#attestations.has(input.resourceId)) {
+		let prior = input.resourceId ? this.#attestations.get(input.resourceId) : undefined;
+		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
+		if (
+			prior && (!challenge || (previous && !previous.revokedAt)
+				|| (!previous?.vmId && prior.supersededVmId !== input.vmId))
+		) {
 			throw conflict(`${input.resourceId} paired or was fenced already`);
+		}
+		if (challenge) {
+			let mapping = this.#poolVmMappings.get(input.resourceId ?? "");
+			if (
+				!mapping?.vmId || mapping.vmId !== input.vmId || mapping.consumed
+				|| this.#poolVmTombstones.has(mapping.vmId)
+			) {
+				throw new PoolVmMappingMissing();
+			}
+			if (!this.#consumePoolImageChallenge(challenge, input.createdAt)) {
+				throw conflict("pool image challenge no longer usable");
+			}
+			mapping.consumed = true;
+			this.#poolVmTombstones.add(mapping.vmId);
 		}
 		this.#machines.set(input.id, copy(input));
 		this.#tokens.set(hex(input.tokenHash), input.id);
 		if (input.resourceId !== undefined) {
-			this.#attestations.set(input.resourceId, { machineId: input.id });
+			this.#attestations.set(input.resourceId, { ...prior, machineId: input.id });
 		}
 	}
-	async fenceResource(resourceId: string, _now: Date) {
+	#availablePoolImageChallenge(nonce: string, now: Date) {
+		let issued = this.#poolImageChallenges.get(nonce);
+		return issued && !issued.consumed && issued.expiresAt > now ? issued : undefined;
+	}
+	#consumePoolImageChallenge(challenge: PoolImageChallengeUse, now: Date): boolean {
+		let issued = this.#availablePoolImageChallenge(challenge.nonce, now);
+		if (
+			!issued || issued.purpose !== challenge.purpose || issued.payload !== challenge.payload
+			|| challenge.documentExpiresAt <= now
+		) return false;
+		issued.consumed = true;
+		return true;
+	}
+	async poolImageChallenge(nonce: string, now: Date): Promise<PoolImageChallenge | undefined> {
+		return structuredClone(this.#availablePoolImageChallenge(nonce, now));
+	}
+	async reservePoolImageChallenge(
+		challenge: PoolImageChallenge,
+		now: Date,
+	): Promise<PoolImageReservation> {
+		let deleted = 0;
+		for (let [nonce, issued] of this.#poolImageChallenges) {
+			if (issued.expiresAt <= now && this.#poolImageChallenges.delete(nonce) && ++deleted === 64) {
+				break;
+			}
+		}
+		if (this.#poolImageChallenges.size >= POOL_IMAGE_CHALLENGE_CAP) return "full";
+		if (this.#poolImageChallenges.has(challenge.nonce)) return "collision";
+		this.#poolImageChallenges.set(challenge.nonce, structuredClone(challenge));
+		return "reserved";
+	}
+	async registerPoolVm(resourceId: string, vmId: string, createdAt?: Date) {
+		let prior = this.#attestations.get(resourceId);
+		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
+		if (this.#poolVmTombstones.has(vmId) || (previous && !previous.revokedAt)) return false;
+		let legacyFence = previous
+			? (!previous.vmId ? previous.revokedAt : undefined)
+			: prior?.fencedAt;
+		if (legacyFence && (!createdAt || createdAt <= legacyFence)) return false;
+		let found = this.#poolVmMappings.get(resourceId);
+		if (found) {
+			if (found.vmId !== vmId || found.consumed) return false;
+		} else {
+			if ([...this.#poolVmMappings.values()].some(mapping => mapping.vmId === vmId)) return false;
+			this.#poolVmMappings.set(resourceId, { vmId, consumed: false });
+		}
+		if (prior && legacyFence) prior.supersededVmId = vmId;
+		return true;
+	}
+	async removePoolVm(resourceId: string, vmId: string) {
+		let resource = this.#attestations.get(resourceId);
+		if (resource?.machineId && !this.#machines.get(resource.machineId)?.revokedAt) return false;
+		let found = this.#poolVmMappings.get(resourceId);
+		if (found?.vmId && found.vmId !== vmId) return false;
+		if ([...this.#poolVmMappings].some(([id, entry]) => id !== resourceId && entry.vmId === vmId)) {
+			return false;
+		}
+		this.#poolVmTombstones.add(vmId);
+		this.#poolVmMappings.delete(resourceId);
+		return true;
+	}
+	async bindPoolImageKey(
+		machine: Pick<StoredMachine, "id" | "tokenHash">,
+		vmId: string,
+		publicKey: string,
+		challenge: PoolImageChallengeUse,
+		now: Date,
+	) {
+		let found = this.#machines.get(machine.id);
+		if (
+			!found || found.owner.kind !== "pool" || found.vmId !== vmId || found.revokedAt
+			|| found.lease || found.spentAt || found.helperPublicKey
+			|| hex(found.tokenHash) !== hex(machine.tokenHash)
+		) {
+			return false;
+		}
+		if (!this.#consumePoolImageChallenge(challenge, now)) {
+			throw conflict("pool image challenge no longer usable");
+		}
+		found.helperPublicKey = publicKey;
+		return true;
+	}
+	async fenceResource(resourceId: string, now: Date) {
 		let found = this.#attestations.get(resourceId);
-		if (!found) this.#attestations.set(resourceId, {});
+		if (!found) this.#attestations.set(resourceId, { fencedAt: new Date(now) });
 		let paired = found?.machineId === undefined ? undefined : this.#machines.get(found.machineId);
 		return paired && !paired.revokedAt ? { machineId: paired.id } : {};
 	}

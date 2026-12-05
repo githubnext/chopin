@@ -4,12 +4,14 @@ import {
 	canonicalJson,
 	type CanonicalValue,
 	MAX_SIGNED_OBJECT_BYTES,
+	publicKeyFromRaw,
 	SIGNED_OBJECT_DOMAIN,
 	type SignedEnvelope,
 	SignedObjectRefused,
 	type SignedPurpose,
 	signer,
 	trustedKeys,
+	verifyPoolKeyProof,
 	verifySigned,
 } from "./pool-signed";
 import { signingKeyId } from "../auth/signing-keys";
@@ -60,6 +62,30 @@ function refusal(...args: Parameters<typeof verifySigned>) {
 		throw error;
 	}
 }
+
+test("a helper key proof signs the exact challenge, not a pool signed object", () => {
+	let { payload, publicKey, proof } = published.keyProof;
+	let key = publicKeyFromRaw(publicKey);
+	let envelope = signRaw(
+		vectors.otherKey.privateKeyPkcs8Pem,
+		Buffer.from(payload, "base64url").toString(),
+	);
+	expect(verifyPoolKeyProof(payload, proof, key)).toBe(true);
+	expect(verifyPoolKeyProof(payload, envelope.signature, key)).toBe(false);
+	expect(verifyPoolKeyProof(payload, `${proof}=`, key)).toBe(false);
+	expect(verifyPoolKeyProof(payload, proof, publicKeyFromRaw(vectors.signingKey.publicKey))).toBe(
+		false,
+	);
+	expect(
+		refusal(
+			{ ...envelope, signature: proof },
+			trustedKeys([publicKey]),
+			"register-key",
+			vectors.now,
+		),
+	)
+		.toBe("bad-signature");
+});
 
 describe("canonical JSON", () => {
 	test("sorts keys at every level, leaves arrays in order, and adds no whitespace", () => {

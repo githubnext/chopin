@@ -115,6 +115,14 @@ y coordinate is at least the field prime, 2^255 − 19) or whose point has small
 key can accept a signature made without a private key. A helper key is trusted only after its machine signs a
 challenge with it, and the whole key is kept, not only its ID.
 
+## Helper key proof
+
+A helper proves it holds the private key named in a `register-key` challenge. It signs the 25-byte UTF-8 string
+`chopin-pool-key-proof/v1\n` (including the final line feed), followed by the exact bytes obtained by decoding the
+challenge envelope's `payload`. It returns the 64-byte Ed25519 signature in base64url without padding. The proof is
+not an envelope and cannot sign a pool object. The server first verifies the server's challenge, then verifies the
+proof with the full public key in that challenge. See [Pair Azure pool machines](pool-image-pairing.md).
+
 ## Rotate a key
 
 A verifier trusts a set of public keys, so a signing key can be rotated without a gap:
@@ -130,6 +138,7 @@ test keys, published on purpose; never use them for anything else. It contains:
 
 - `signingKey` and `otherKey`: two Ed25519 keys, as PKCS#8 PEM, with their raw public keys and key IDs;
 - `now`: the time at which to verify;
+- `keyProof`: the domain, public key, challenge payload and detached signature for a helper key proof;
 - `valid`: objects signed with `signingKey`, each with its fields, its canonical payload and its envelope. Ed25519
   signatures are deterministic, so signing the same fields gives the same envelope byte for byte;
 - `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`), the time

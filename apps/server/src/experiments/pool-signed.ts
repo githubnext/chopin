@@ -36,6 +36,7 @@ export type SignedPurpose =
 
 /** The bytes every signature covers before the payload, so a signature means nothing elsewhere. */
 export const SIGNED_OBJECT_DOMAIN = "chopin-pool-signed-object/v1\n";
+const POOL_KEY_PROOF_DOMAIN = "chopin-pool-key-proof/v1\n";
 /** The largest envelope a verifier reads, in bytes of its JSON in UTF-8. */
 export const MAX_SIGNED_OBJECT_BYTES = 16 * 1024;
 /**
@@ -242,6 +243,18 @@ function canonicalBase64url(text: string): Buffer | undefined {
 	return bytes.toString("base64url") === text ? bytes : undefined;
 }
 
+function verifies(domain: string, payload: Buffer, signature: Buffer, key: KeyObject): boolean {
+	return verify(null, Buffer.concat([Buffer.from(domain, "utf8"), payload]), key, signature);
+}
+
+export function verifyPoolKeyProof(payload: string, proof: string, publicKey: KeyObject): boolean {
+	if (payload.length > MAX_SIGNED_OBJECT_BYTES || proof.length !== 86) return false;
+	let bytes = canonicalBase64url(payload);
+	let signature = canonicalBase64url(proof);
+	return !!bytes && !!signature && signature.length === SIGNATURE_BYTES
+		&& verifies(POOL_KEY_PROOF_DOMAIN, bytes, signature, publicKey);
+}
+
 /**
  * The fields of `envelope` if a trusted key signed it for `purpose` and it hasn't expired at
  * `now`. The signature is checked over the payload's exact bytes before the payload is parsed.
@@ -292,8 +305,7 @@ export function verifySigned(
 	}
 	let key = trusted.get(keyId);
 	if (!key) return refuse("unknown-key", "The signed object's key isn't trusted");
-	let signed = Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), bytes]);
-	if (!verify(null, signed, key, signatureBytes)) {
+	if (!verifies(SIGNED_OBJECT_DOMAIN, bytes, signatureBytes, key)) {
 		refuse("bad-signature", "The signed object's signature doesn't verify");
 	}
 	let parsed: unknown;

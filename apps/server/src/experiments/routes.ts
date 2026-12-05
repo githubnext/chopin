@@ -85,11 +85,23 @@ import type { Caps } from "./fair-share";
 import type { JWTVerifyGetKey } from "jose";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import {
+	allowedPoolVm,
 	AttestationRefused,
 	attestedMachine,
 	tenantKeys as remoteTenantKeys,
 	virtualMachine,
 } from "./pool-attestation";
+import {
+	attestPoolImageChallenge,
+	issuePoolImageChallenge,
+	PoolImageAdmission,
+	poolImageAnswer,
+	PoolImageBusy,
+	poolImagePublicKey,
+	readPoolImageChallenge,
+	registerPoolImageKey,
+} from "./pool-image-challenges";
+import { publicKeyFromRaw, verifyPoolKeyProof } from "./pool-signed";
 import {
 	lacking,
 	osOf as documentOs,
@@ -173,7 +185,7 @@ import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
-import { StorageError } from "../storage/errors";
+import { PoolVmMappingMissing, StorageError } from "../storage/errors";
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import { Experiments, fail } from "./service";
@@ -3176,7 +3188,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (answer.ok) await stillAsked(request);
 				return answer;
 			} catch (error) {
-				let code = error instanceof ExperimentError
+				if (error instanceof PoolImageBusy || error instanceof PoolVmMappingMissing) {
+					let response = error instanceof PoolImageBusy
+						? json({
+							error: "attestation-busy",
+							message: "Pool pairing is busy. Wait for the time in Retry-After, then try again.",
+						}, error.status)
+						: json({
+							error: "attestation-not-registered",
+							message:
+								"The scaler hasn't registered this VM's identity. Retry the same proof while its challenge is still live.",
+						}, 503);
+					response.headers.set(
+						"retry-after",
+						String(error instanceof PoolImageBusy ? error.retryAfter : 60),
+					);
+					return response;
+				}
+				let code = error instanceof ExperimentError || error instanceof AttestationRefused
 					? error.code
 					: error instanceof z.ZodError || error instanceof SyntaxError
 					? "invalid-request"
@@ -3195,6 +3224,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						: code.includes("forbidden") || code === "pool-key-invalid"
 								|| code === "operator-required"
 								|| code === "attestation-invalid" || code === "attestation-not-a-vm"
+								|| code === "attestation-required"
 						? 403
 						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
 						? 404
@@ -3215,7 +3245,159 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		json({
 			...versions,
 			...(options.ai?.() && options.planners && auth.machines.durable ? { ai: "chopin" } : {}),
+			...(auth.config.snapshotImages ? { snapshotImages: true } : {}),
 		}));
+	let imageAdmission = new PoolImageAdmission();
+	if (auth.config.snapshotImages) {
+		let { signing, openssl } = auth.config.snapshotImages;
+		let store = auth.storage.machines;
+		let mappingSchema = z.strictObject({ resourceId: z.string().min(1).max(1024), vmId: z.guid() });
+		let mappingPut = mappingSchema.extend({
+			createdAt: z.iso.datetime({ offset: true }).refine(value =>
+				value.endsWith("Z") || value.endsWith("+00:00")
+			).optional(),
+		});
+		for (let method of ["PUT", "DELETE"] as const) {
+			route(method, "/api/pool/attestations/mappings", async request => {
+				let token = bearer(request);
+				if (
+					!token.startsWith(POOL_SCALER_PREFIX) || !auth.config.operators?.size
+					|| !await auth.storage.pool.scalerToken(sha256(token))
+				) fail("authentication-required");
+				let asked;
+				try {
+					asked = await body(request, 2048);
+				} catch (error) {
+					if (error instanceof SyntaxError) return json({ error: "invalid-request" }, 400);
+					throw error;
+				}
+				let input = (method === "PUT" ? mappingPut : mappingSchema).safeParse(asked);
+				let vm = input.success && virtualMachine(input.data.resourceId);
+				if (!input.success || !vm) return json({ error: "invalid-request" }, 400);
+				let vmId = input.data.vmId.toLowerCase();
+				let createdAt = "createdAt" in input.data && typeof input.data.createdAt === "string"
+					? new Date(input.data.createdAt)
+					: undefined;
+				if (
+					createdAt
+					&& (!Number.isFinite(createdAt.getTime())
+						|| createdAt.getTime() > auth.clock().getTime() + 30_000)
+				) {
+					return json({
+						error: "invalid-request",
+						message:
+							"Use the VM's UTC creation time from Azure inventory. Check the server clock if that time is in the future.",
+					}, 400);
+				}
+				let config = auth.config.poolAttestation;
+				if (method === "PUT" && (!config || !allowedPoolVm(config, vm))) {
+					fail("attestation-invalid");
+				}
+				let changed = method === "PUT"
+					? await store.registerPoolVm(vm.resourceId, vmId, createdAt)
+					: await store.removePoolVm(vm.resourceId, vmId);
+				if (!changed) fail("attestation-in-use");
+				return new Response(null, { status: 204 });
+			});
+		}
+		async function refuseLeasedRegistration(request: Request, machine: StoredMachine | undefined) {
+			if (!machine?.lease) return;
+			await readPoolRunners();
+			let revoked = await auth.machines.revokePool(machine.id, bearer(request)).catch(
+				(error: unknown) => {
+					if (error instanceof MachineCutoffError) return error;
+					throw error;
+				},
+			);
+			if (revoked) await disconnectMachine(machine.id, "machine-revoked", "revoked");
+			if (revoked instanceof MachineCutoffError) throw revoked;
+			fail("machine-revoked");
+		}
+		async function snapshotMachineOf(request: Request) {
+			compatible(request, auth.config.origin, recommended);
+			let machine = await machineOf(request);
+			if (machine.owner.kind !== "pool" || !machine.vmId || !machine.resourceId) {
+				fail("attestation-required");
+			}
+			await refuseLeasedRegistration(request, machine);
+			let config = auth.config.poolAttestation;
+			let vm = virtualMachine(machine.resourceId);
+			if (!config || !vm || !allowedPoolVm(config, vm)) fail("attestation-invalid");
+			return { machine, vmId: machine.vmId, subscriptionId: vm.resourceId.split("/")[2]! };
+		}
+		route("POST", "/api/connector/pair-challenges", async request => {
+			compatible(request, auth.config.origin, recommended);
+			imageAdmission.issue(auth.clock());
+			let challenge = await issuePoolImageChallenge(store, signing, auth.clock, {
+				purpose: "pair",
+			});
+			return json({ challenge });
+		});
+		route("POST", "/api/connector/register-key-challenges", async request => {
+			let { machine } = await snapshotMachineOf(request);
+			let { publicKey } = z.strictObject({ publicKey: z.unknown() }).parse(
+				await body(request, 1024),
+			);
+			let key = poolImagePublicKey.safeParse(publicKey);
+			if (!key.success) {
+				fail(
+					"key-invalid",
+					"Use the helper's 32-byte Ed25519 public key in base64url without padding.",
+				);
+			}
+			imageAdmission.issue(auth.clock());
+			let challenge = await issuePoolImageChallenge(store, signing, auth.clock, {
+				purpose: "register-key",
+				machineId: machine.id,
+				publicKey: key.data,
+			});
+			return json({ challenge });
+		});
+		route("POST", "/api/connector/register-key", async request => {
+			let { machine, vmId, subscriptionId } = await snapshotMachineOf(request);
+			let { challenge, document, proof } = registerPoolImageKey.parse(
+				await body(request, 64 * 1024),
+			);
+			let now = auth.clock();
+			let { issued, fields } = await readPoolImageChallenge(
+				store,
+				signing.publicKey,
+				"register-key",
+				challenge,
+				now,
+			);
+			let publicKey = poolImagePublicKey.safeParse(fields.publicKey);
+			if (fields.machineId !== machine.id || !publicKey.success) fail("attestation-invalid");
+			if (!verifyPoolKeyProof(challenge.payload, proof, publicKeyFromRaw(publicKey.data))) {
+				fail("attestation-invalid");
+			}
+			let verified = await attestPoolImageChallenge(
+				issued,
+				document,
+				subscriptionId,
+				auth.clock,
+				imageAdmission,
+				openssl,
+			);
+			if (verified.vmId !== vmId) fail("attestation-invalid");
+			let bound = await store.bindPoolImageKey(
+				machine,
+				vmId,
+				publicKey.data,
+				verified.challenge,
+				auth.clock(),
+			)
+				.catch((error: unknown) => {
+					if (error instanceof StorageError && error.failure === "conflict") return false;
+					throw error;
+				});
+			if (!bound) {
+				await refuseLeasedRegistration(request, await store.get(machine.id));
+				fail("key-registration-refused");
+			}
+			return new Response(null, { status: 204 });
+		});
+	}
 	route("POST", "/api/connector/pairings", async request => {
 		compatible(request, auth.config.origin, recommended);
 		let asked = await body(request);
@@ -3223,9 +3405,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// counts it before it first connects.
 		let capabilities = aboutMachine(request).capabilities;
 		if (asked && typeof asked === "object" && "attestation" in asked) {
-			return json(
-				await attested(attestedPairingSchema.parse(asked).attestation, capabilities),
-			);
+			if (auth.config.snapshotImages) {
+				let parsed = attestedPairingSchema.extend(poolImageAnswer.partial().shape).parse(asked);
+				let proof = poolImageAnswer.safeParse(parsed);
+				if (!proof.success) fail("attestation-invalid");
+				return json(await attested(parsed.attestation, capabilities, proof.data));
+			}
+			return json(await attested(attestedPairingSchema.parse(asked).attestation, capabilities));
 		}
 		let { key, pool, label } = pairingSchema.parse(asked);
 		// A person's own machine pairs no more: Chopin runs work only on its pool.
@@ -3287,7 +3473,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * one-time key pairs a VM that was reimaged. `attestation-disabled` where Chopin isn't set up
 	 * for attestation. Which check failed is logged, never told.
 	 */
-	async function attested(token: string, capabilities?: string[]) {
+	async function attested(
+		token: string,
+		capabilities?: string[],
+		proof?: z.infer<typeof poolImageAnswer>,
+	) {
 		let config = auth.config.poolAttestation;
 		if (!config) fail("attestation-disabled");
 		// Before its VM pairs, which it does once ever.
@@ -3310,10 +3500,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		// Its row of pool attestations, written with the machine's, is the gate: storage refuses a
 		// second pairing of one VM, however close, and one of a fenced VM.
-		let paired = await auth.machines.pairPool(vm.name, vm.resourceId).catch((error: unknown) => {
-			if (error instanceof StorageError && error.failure === "conflict") fail("attestation-in-use");
-			throw error;
-		});
+		let verified;
+		if (auth.config.snapshotImages) {
+			if (!proof) fail("attestation-invalid");
+			let { issued } = await readPoolImageChallenge(
+				auth.storage.machines,
+				auth.config.snapshotImages.signing.publicKey,
+				"pair",
+				proof.challenge,
+				auth.clock(),
+			);
+			verified = await attestPoolImageChallenge(
+				issued,
+				proof.document,
+				vm.resourceId.split("/")[2]!,
+				auth.clock,
+				imageAdmission,
+				auth.config.snapshotImages.openssl,
+			);
+		}
+		let paired = await auth.machines.pairPool(vm.name, vm.resourceId, verified).catch(
+			(error: unknown) => {
+				if (error instanceof PoolVmMappingMissing) throw error;
+				if (error instanceof StorageError && error.failure === "conflict") {
+					fail("attestation-in-use");
+				}
+				throw error;
+			},
+		);
 		console.info(`chopin: pool machine ${paired.machine.id} paired as ${vm.resourceId}`);
 		if (capabilities) {
 			await auth.storage.machines.reportCapabilities(paired.machine.id, capabilities);
@@ -4535,6 +4749,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * it, so `invalid-request` for one that names no virtual machine, which would fence none.
 	 */
 	route("POST", "/api/pool/attestations/fence", async request => {
+		if (auth.config.snapshotImages) fail("not-found");
 		await scalerOrOperator(request);
 		let { resourceId } = z.object({ resourceId: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
@@ -5790,13 +6005,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * launches go back in the pool's line, or end saying the machine was lost (`poolMachineLost`),
 	 * and nothing else ends them.
 	 */
-	async function disconnectMachine(machineId: string, code?: string) {
+	async function disconnectMachine(
+		machineId: string,
+		code?: string,
+		why: "lost" | "revoked" = "lost",
+	) {
 		let live = connections.machine(machineId);
 		connections.revokeMachine(machineId, code);
 		let pooled = (await auth.storage.machines.get(machineId))?.owner.kind === "pool";
 		// What the line gave it and it hadn't started goes back in the line; a pool machine's started
 		// launches end as lost too.
-		await (pooled ? poolMachineLost : poolDrained)(machineId);
+		if (pooled) await poolMachineLost(machineId, why);
+		else await poolDrained(machineId);
 		await stopPlanners(
 			machineId,
 			label =>

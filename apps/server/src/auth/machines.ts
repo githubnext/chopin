@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { MACHINE_TOKEN_ISSUE_MS, MACHINE_TOKEN_PENDING_MS } from "@chopin/protocol/connector";
 
 import { machineUser } from "../storage/model";
-import type { Lease, StoredMachine } from "../storage/model";
+import type { Lease, PoolImageChallengeUse, StoredMachine } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 
 /** Contact is recorded at most this often, so a polling connector does not write on every call. */
@@ -128,6 +128,7 @@ export class Machines {
 	async pairPool(
 		label: string,
 		resourceId?: string,
+		verified?: { vmId: string; challenge: PoolImageChallengeUse },
 	): Promise<{ machine: StoredMachine; token: string }> {
 		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
 		let now = this.#clock();
@@ -141,8 +142,9 @@ export class Machines {
 			createdAt: now,
 			lastSeenAt: now,
 			...(resourceId === undefined ? {} : { resourceId }),
+			...(verified ? { vmId: verified.vmId } : {}),
 		};
-		await this.#storage.machines.create(machine);
+		await this.#storage.machines.create(machine, verified?.challenge);
 		return { machine, token };
 	}
 

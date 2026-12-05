@@ -65,7 +65,7 @@ FROM oven/bun:${BUN_VERSION} AS runtime
 WORKDIR /app
 
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates \
+	&& apt-get install -y --no-install-recommends ca-certificates openssl \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& install -d -o bun -g bun -m 0700 /var/lib/chopin
 

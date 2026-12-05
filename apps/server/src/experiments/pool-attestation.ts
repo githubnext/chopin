@@ -68,6 +68,22 @@ export function virtualMachine(id: string): { resourceId: string; name: string }
 	return name ? { resourceId, name } : undefined;
 }
 
+export function allowedPoolVm(
+	config: PoolAttestationConfig,
+	vm: { resourceId: string; name: string },
+): boolean {
+	let { resourceId, name } = vm;
+	return config.resources.some(entry => {
+		if (RESOURCE_GROUP.test(entry)) {
+			return resourceId.startsWith(`${entry}/providers/microsoft.compute/virtualmachines/`);
+		}
+		let scaleSet = SCALE_SET.exec(entry);
+		return !!scaleSet
+			&& resourceId.startsWith(`${scaleSet[1]}/providers/microsoft.compute/virtualmachines/`)
+			&& name.startsWith(`${scaleSet[2]}_`) && name.length > scaleSet[2]!.length + 1;
+	});
+}
+
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
@@ -153,16 +169,6 @@ export async function attestedMachine(
 	}
 	let vm = typeof named === "string" ? virtualMachine(named) : undefined;
 	if (!vm) throw new AttestationRefused("attestation-not-a-vm", "not a virtual machine");
-	let { resourceId, name } = vm;
-	let allowed = config.resources.some(entry => {
-		if (RESOURCE_GROUP.test(entry)) {
-			return resourceId.startsWith(`${entry}/providers/microsoft.compute/virtualmachines/`);
-		}
-		let scaleSet = SCALE_SET.exec(entry);
-		return !!scaleSet
-			&& resourceId.startsWith(`${scaleSet[1]}/providers/microsoft.compute/virtualmachines/`)
-			&& name.startsWith(`${scaleSet[2]}_`) && name.length > scaleSet[2]!.length + 1;
-	});
-	if (!allowed) invalid("not allowed");
-	return { resourceId, name, issuedAt: (claims.iat as number) * 1000 };
+	if (!allowedPoolVm(config, vm)) invalid("not allowed");
+	return { ...vm, issuedAt: (claims.iat as number) * 1000 };
 }
