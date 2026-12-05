@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { serverInstruction } from "../chat/server-instruction";
 import * as Chat from "../chat/service";
@@ -191,7 +192,7 @@ test("a failed build waits for an attached Planner without requesting one", asyn
 	let context = await openPlan("# Build notes\n");
 	plans.push(context.plan);
 	context.plan.graph = { versions: [] };
-	context.plan.builds = [{ ...build("build-1"), state: "failed", error: "Disk full" }];
+	context.plan.builds = [{ ...build("build-1"), state: "failed", error: chopinWords("Disk full") }];
 	let attached = false;
 	let delivered: string[] = [];
 	let deps: HandoffDeps = {

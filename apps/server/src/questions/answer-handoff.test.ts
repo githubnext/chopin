@@ -41,9 +41,8 @@ test("main.ts hands answerTurns a saver only from a browser's Save", async () =>
 	// them (`inbox-answer.test.ts`), and it is passed on as it is.
 	expect(inbox).toContain("handOff: (channelId, id, generation, saver) =>");
 	expect(calls(inbox)).toEqual([["channelId", "id", "generation", "saver"]]);
-	// Everywhere else (`/mcp` `answer_decision`, the Planner's `orchestrate answer`, and an answer a
-	// client could not be given) names no one.
-	expect(calls(source.replace(browser, "").replace(inbox, "")).map(args => args.at(-1))).toEqual([
+	// A request can name who asked for a machine without giving the turn a browser saver.
+	expect(calls(source.replace(browser, "").replace(inbox, "")).map(args => args[3])).toEqual([
 		"undefined",
 		"undefined",
 		"undefined",
