@@ -46,6 +46,23 @@
 				"payload": "eyJlbnZpcm9ubWVudCI6ImVudi0xIiwiZXhwaXJlc0F0IjoxNzk4NzYxNjAwMDAwLCJoZWxwZXJLZXlJZCI6IjFhMmIzYzRkNWU2ZjdhOGIiLCJvcyI6ImxpbnV4IiwicHVycG9zZSI6ImJ1aWxkZXItbGVhc2UiLCJyZXBvc2l0b3J5Ijoib2N0by9yZXBvIn0",
 				"signature": "IZKhi7K6cJ5S8eM5xMlJol6qj4R8qRHrtDB2oqMSe1kKeW-zYBxB1LNYWPhtlsfSIYFQ5_mvqpFLoX0RRULVAQ"
 			}
+		},
+		{
+			"note": "keys past the Basic Multilingual Plane sort before U+E000 by UTF-16 code units; only quotes, backslashes and control characters are escaped",
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"": "after",
+				"😀": "before",
+				"control": "a\u0001b\n\"\\/é"
+			},
+			"canonicalPayload": "{\"control\":\"a\\u0001b\\n\\\"\\\\/é\",\"expiresAt\":1798761600000,\"purpose\":\"record\",\"😀\":\"before\",\"\":\"after\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJjb250cm9sIjoiYVx1MDAwMWJcblwiXFwvw6kiLCJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsInB1cnBvc2UiOiJyZWNvcmQiLCLwn5iAIjoiYmVmb3JlIiwi7oCAIjoiYWZ0ZXIifQ",
+				"signature": "iKhe5RQZU2kHAgcJXB0f0i1ZVzHAlmTb-yRz1aMPia4j-gH3my5iwg0aIXCHz2jKTzvXTMD0dv3t1QlP2qY2CA"
+			}
 		}
 	],
 	"refused": [
@@ -142,6 +159,61 @@
 				"keyId": "b184520a24c21584",
 				"payload": "eyJkb2N1bWVudCI6ImRvYy0yIiwiZGlnZXN0IjoiMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZiIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsImdlbmVyYXRpb24iOjMsImhlbHBlcktleUlkIjoiMWEyYjNjNGQ1ZTZmN2E4YiIsInB1cnBvc2UiOiJyZWNvcmQifQ",
 				"signature": "0poOzoz5T-FGDSKRl-jfyoUWPUKn4xjDMI2Sw_2cRkLXQpkxxPsgEGFgG-o8tR6XAmjLs_Zux5-eeLQMGkmzCw"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload with no expiresAt, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkb2N1bWVudCI6ImRvYy0xIiwiZ2VuZXJhdGlvbiI6MywicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "kiyueeaY4iTNq6dncvjG7gZZhvwN5OoXk1855oKf1pBGO4YnbCQSYVQ_0ccLI_mPNKpBLgZUhgq2CDdvMQhOCA"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload whose expiresAt is a string, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoiMTc5ODc2MTYwMDAwMCIsImdlbmVyYXRpb24iOjMsInB1cnBvc2UiOiJyZWNvcmQifQ",
+				"signature": "gwoDPDRonGBvNMs3DL8YakqHd5IMrYqhc6GSDxN6JpHHNbc78je53VRc-CauppBNPvdHzNH_D9BRSXGsxIIyAw"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload that is JSON but not an object, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "bnVsbA",
+				"signature": "HTnJINc9mOhmtMf9seKBYciRB3JG8x4__Jo8-46oI-HKurGwC2CkGa8pn9ARdwBNdOJLtHa9OwqU-Rj6IYCSDQ"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload that isn't JSON, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "bm90IGpzb24",
+				"signature": "ya4OvZjFI41MWPhZHocFHxbrVT6vUWob_ILqnbuuOJg541vpqWHbB9-4iSRdpKvjfOeXO4VXJ92BC5_oxbU5DA"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload whose string has a lone surrogate, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsInB1cnBvc2UiOiJyZWNvcmQiLCJzIjoiXHVkODAwIn0",
+				"signature": "xjgpS6BZo2VuK63gCshiCLJHumm7-U_t2VeD1eHxTfUKop4TGDQqekYcCO4V-Rfxk4QsGShuzv7GbVDKLRRfDg"
 			}
 		}
 	]

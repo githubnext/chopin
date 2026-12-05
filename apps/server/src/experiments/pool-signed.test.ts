@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import {
 	canonicalJson,
+	MAX_SIGNED_OBJECT_BYTES,
 	SIGNED_OBJECT_DOMAIN,
 	type SignedEnvelope,
 	SignedObjectRefused,
 	type SignedPurpose,
 	signer,
+	signingKeyId,
 	trustedKeys,
 	verifySigned,
 } from "./pool-signed";
@@ -31,6 +33,22 @@ let vectors = published as unknown as Vectors;
 let freshPem = () =>
 	generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
+/** An envelope signed by `pem` over `text`'s exact bytes, canonical JSON or not. */
+function signRaw(pem: string, text: string): SignedEnvelope {
+	let payload = Buffer.from(text, "utf8");
+	let signature = sign(
+		null,
+		Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), payload]),
+		createPrivateKey(pem),
+	);
+	return {
+		v: 1,
+		keyId: signer(pem).keyId,
+		payload: payload.toString("base64url"),
+		signature: signature.toString("base64url"),
+	};
+}
+
 /** The reason `verifySigned` refuses with, or undefined when it accepts. */
 function refusal(...args: Parameters<typeof verifySigned>) {
 	try {
@@ -47,6 +65,18 @@ describe("canonical JSON", () => {
 		expect(canonicalJson({ b: 1, a: { d: [3, 1], c: "x" }, e: null, f: true })).toBe(
 			'{"a":{"c":"x","d":[3,1]},"b":1,"e":null,"f":true}',
 		);
+	});
+
+	test("orders keys by UTF-16 code units, so a key past the Basic Multilingual Plane sorts before U+E000", () => {
+		expect(canonicalJson({ "\u{e000}": 1, "\u{1f600}": 2, a: 3 })).toBe(
+			'{"a":3,"\u{1f600}":2,"\u{e000}":1}',
+		);
+	});
+
+	test("escapes only quotes, backslashes and control characters, and refuses a lone surrogate", () => {
+		expect(canonicalJson({ s: 'a\u0001\n"\\/é' })).toBe('{"s":"a\\u0001\\n\\"\\\\/é"}');
+		expect(() => canonicalJson({ s: "\ud800" })).toThrow(TypeError);
+		expect(() => canonicalJson({ ["\udc00"]: 1 })).toThrow(TypeError);
 	});
 
 	test("refuses a float, an unsafe integer and undefined, which two implementations could write differently", () => {
@@ -151,24 +181,14 @@ describe("signed objects", () => {
 
 	test("a payload that isn't canonical JSON is refused as malformed, even when a trusted key signed it", () => {
 		let pem = freshPem();
-		let key = signer(pem);
-		let trusted = trustedKeys([key.publicKey]);
-		let signRaw = (text: string): SignedEnvelope => {
-			let payload = Buffer.from(text, "utf8");
-			let signature = sign(
-				null,
-				Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), payload]),
-				createPrivateKey(pem),
-			);
-			return {
-				v: 1,
-				keyId: key.keyId,
-				payload: payload.toString("base64url"),
-				signature: signature.toString("base64url"),
-			};
-		};
+		let trusted = trustedKeys([signer(pem).publicKey]);
 		expect(
-			refusal(signRaw('{"expiresAt":2000,"nonce":"n1","purpose":"pair"}'), trusted, "pair", 1_000),
+			refusal(
+				signRaw(pem, '{"expiresAt":2000,"nonce":"n1","purpose":"pair"}'),
+				trusted,
+				"pair",
+				1_000,
+			),
 		).toBeUndefined();
 		for (
 			let text of [
@@ -182,8 +202,109 @@ describe("signed objects", () => {
 				'{"expiresAt":2000,"n":1.5,"nonce":"n1","purpose":"pair"}',
 			]
 		) {
-			expect(refusal(signRaw(text), trusted, "pair", 1_000)).toBe("malformed");
+			expect(refusal(signRaw(pem, text), trusted, "pair", 1_000)).toBe("malformed");
 		}
+	});
+
+	test("a signed object without a whole-number expiry, or whose payload isn't a JSON object, is refused as malformed", () => {
+		let pem = freshPem();
+		let trusted = trustedKeys([signer(pem).publicKey]);
+		for (
+			let text of [
+				'{"nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":"2000","nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":"never","nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":null,"nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":true,"nonce":"n1","purpose":"pair"}',
+				"null",
+				"[]",
+				'"pair"',
+				"2000",
+				"not json",
+			]
+		) {
+			expect(refusal(signRaw(pem, text), trusted, "pair", 1_000)).toBe("malformed");
+		}
+	});
+
+	test("an envelope whose keyId, payload or signature isn't a string is refused as malformed", () => {
+		let key = signer(freshPem());
+		let trusted = trustedKeys([key.publicKey]);
+		let envelope = key.sign("record", 2_000, {});
+		for (let field of ["keyId", "payload", "signature"] as const) {
+			for (let value of [7, null, ["x"], { x: 1 }]) {
+				expect(refusal({ ...envelope, [field]: value }, trusted, "record", 1_000)).toBe(
+					"malformed",
+				);
+			}
+		}
+	});
+
+	test("an envelope past the size limit in any part is refused as too large, and one at the limit is read", () => {
+		let key = signer(freshPem());
+		let trusted = trustedKeys([key.publicKey]);
+		let envelope = key.sign("record", 2_000, {});
+		let large = "A".repeat(MAX_SIGNED_OBJECT_BYTES);
+		for (let field of ["keyId", "payload", "signature"] as const) {
+			expect(refusal({ ...envelope, [field]: large }, trusted, "record", 1_000)).toBe("too-large");
+		}
+		let room = MAX_SIGNED_OBJECT_BYTES
+			- Buffer.byteLength(JSON.stringify({ ...envelope, keyId: "" }));
+		expect(refusal({ ...envelope, keyId: "k".repeat(room) }, trusted, "record", 1_000)).toBe(
+			"unknown-key",
+		);
+		expect(refusal({ ...envelope, keyId: "k".repeat(room + 1) }, trusted, "record", 1_000)).toBe(
+			"too-large",
+		);
+		expect(refusal("x".repeat(MAX_SIGNED_OBJECT_BYTES), trusted, "record", 1_000)).toBe(
+			"malformed",
+		);
+		expect(refusal("x".repeat(MAX_SIGNED_OBJECT_BYTES + 1), trusted, "record", 1_000)).toBe(
+			"too-large",
+		);
+		// The limit counts bytes in UTF-8, not characters: 8,193 two-byte characters are 16,386 bytes.
+		expect(refusal("é".repeat(MAX_SIGNED_OBJECT_BYTES / 2 + 1), trusted, "record", 1_000)).toBe(
+			"too-large",
+		);
+		expect(
+			refusal(
+				{ ...envelope, keyId: "é".repeat(Math.ceil(room / 2) + 1) },
+				trusted,
+				"record",
+				1_000,
+			),
+		).toBe("too-large");
+	});
+
+	test("a key ID is computed only for an Ed25519 key", () => {
+		expect(() => signingKeyId(generateKeyPairSync("x25519").publicKey)).toThrow(TypeError);
+	});
+
+	test("trusts no key whose point has small order or whose encoding isn't canonical", () => {
+		// The points of order 1, 2, 4 and 8, each also with its sign bit set, and y = p and y = p + 1.
+		let weak = [
+			"0000000000000000000000000000000000000000000000000000000000000000",
+			"0100000000000000000000000000000000000000000000000000000000000000",
+			"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+			"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+			"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+			"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+			"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		];
+		for (let hex of weak) {
+			for (let signBit of [0, 0x80]) {
+				let raw = Buffer.from(hex, "hex");
+				raw[31] = raw[31]! | signBit;
+				expect(() => trustedKeys([raw.toString("base64url")])).toThrow(TypeError);
+			}
+		}
+		expect(trustedKeys([signer(freshPem()).publicKey]).size).toBe(1);
+	});
+
+	test("refuses as expired at a clock that isn't a number", () => {
+		let key = signer(freshPem());
+		let envelope = key.sign("record", 2_000, {});
+		expect(refusal(envelope, trustedKeys([key.publicKey]), "record", Number.NaN)).toBe("expired");
 	});
 
 	test("purpose and expiry belong to the envelope, so a field can't set them", () => {
