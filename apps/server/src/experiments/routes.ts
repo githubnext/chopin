@@ -208,6 +208,8 @@ import { GitHubError } from "../github/client";
 import { imagePath } from "../images/format";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
 import { spikeReport, spikeSubmissionSchema } from "./spikes";
+import { SNAPSHOT_SAS_MS, snapshotCorrelation, SnapshotStoreError } from "../snapshot-store/store";
+import type { SnapshotStore } from "../snapshot-store/store";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 type Options = {
@@ -216,6 +218,8 @@ type Options = {
 	machineStores?: MachineStores;
 	/** Launches' logins to their repositories' databases; set with the machine store. */
 	repositoryStores?: RepositoryStores;
+	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
+	snapshotStore?: SnapshotStore;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
@@ -245,6 +249,11 @@ type Options = {
 	documentOpen?: (documentId: string) => boolean;
 	/** Says something in a document's Chat about its Planner, such as what a lost machine took with it. */
 	plannerNotice?: (documentId: string, text: string) => void;
+	/**
+	 * Posts an operator's line in a document's Chat, once for `id` however often it is asked
+	 * (`POST /api/pool/notices`); resolves once it is there.
+	 */
+	operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
 	/** What a document's runner runs or how far it has come changed (`runnerStatus`). */
@@ -4931,6 +4940,88 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
 	});
 	/**
+	 * A pool Planner's credential to its document's saved files (`SNAPSHOT_STORE_URL`): a SAS that
+	 * reads, creates and writes only under `<repository>/<document>/`, never lists or deletes, and
+	 * lasts no longer than the Planner credential it is asked with. Its Atomic keeps its
+	 * snapshots there, under the chain its reset names, so a wake on another VM restores them. A
+	 * reset starts a new chain. Only a Planner credential gets one, as builds and investigations
+	 * keep no files between turns, and only on a pool machine, as `machineMay` holds. Azure refusing Chopin its
+	 * key is `snapshot-store-unavailable`, and the Planner runs without saving there.
+	 */
+	route("POST", "/api/connector/snapshot-store", async request => {
+		let snapshots = options.snapshotStore;
+		if (!snapshots) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		let { planner } = z.object({ planner: z.string().min(1).max(1024) }).strict().parse(
+			await body(request),
+		);
+		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
+		if (!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()) {
+			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+		}
+		let channel = await auth.storage.channels.get(issued.channelId);
+		if (!channel || channel.archivedAt) {
+			fail("credential-invalid", "That Planner's document is archived or gone.");
+		}
+		if (
+			issued.requester === undefined
+			|| !await machineMay(machine.id, "snapshot-store", channel.id, issued.requester)
+		) {
+			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+		}
+		await auth.machines.seen(machine);
+		let reset = await auth.storage.channels.plannerReset(channel.id);
+		let grant = await snapshots.grant(
+			[channel.repositoryId, channel.id],
+			issued.expiresAt.getTime(),
+			snapshotCorrelation(machine.id, channel.id),
+		).catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error("chopin: could not mint a snapshot store credential -", error.message);
+			return undefined;
+		});
+		if (!grant) {
+			return json({
+				error: "snapshot-store-unavailable",
+				message: "Chopin can't reach its snapshot store just now",
+			}, 503);
+		}
+		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });
+	});
+	/**
+	 * A pool machine's credential for its own scratch prefix in the snapshot store,
+	 * `_probe/<machine id>/`, read, create and write for 15 minutes: an operator's health check
+	 * (`atomic snapshots status --check`) proves from the machine that it reaches the store with a
+	 * prefix credential, and no document's saved files is within its reach. Asked with the
+	 * machine's own token, so its credential never leaves the machine.
+	 */
+	route("POST", "/api/connector/snapshot-probe", async request => {
+		let snapshots = options.snapshotStore;
+		if (!snapshots) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		z.object({}).strict().parse(await body(request));
+		if (machine.owner.kind !== "pool") fail("not-found");
+		let grant = await snapshots.grant(
+			["_probe", machine.id],
+			Date.now() + SNAPSHOT_SAS_MS,
+			snapshotCorrelation(machine.id, "_probe"),
+		).catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error("chopin: could not mint a snapshot probe credential -", error.message);
+			return undefined;
+		});
+		if (!grant) {
+			return json({
+				error: "snapshot-store-unavailable",
+				message: "Chopin can't reach its snapshot store just now",
+			}, 503);
+		}
+		return json(grant);
+	});
+	/**
 	 * The server's pool as the Runners page shows it to a signed-in person: nothing more, as no
 	 * person has a machine of their own here.
 	 */
@@ -5659,6 +5750,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * for its Planner is asked for again at once, for whoever sent the first, so nobody has to send
 	 * again; any other is placed again once it is used.
 	 */
+	/**
+	 * An operator's one plain line, posted once in the Chat of each listed document that is neither
+	 * archived nor gone (`skipped`), as before a change to the pool that loses something of theirs.
+	 * Asked again with the same `id`, a document already told is told nothing new.
+	 */
+	route("POST", "/api/pool/notices", async request => {
+		let who = await operator(request);
+		let post = options.operatorNotice;
+		if (!post) fail("not-found");
+		let { id, text, documents } = z.object({
+			id: z.string().regex(/^[a-z0-9][a-z0-9.-]{0,63}$/),
+			text: z.string().trim().min(1).max(500),
+			documents: z.array(z.string().min(1).max(128)).min(1).max(500),
+		}).strict().parse(await body(request));
+		let told: Record<string, "posted" | "skipped"> = {};
+		for (let documentId of new Set(documents)) {
+			let channel = await auth.storage.channels.get(documentId);
+			if (!channel || channel.archivedAt) {
+				told[documentId] = "skipped";
+				continue;
+			}
+			await post(documentId, { id: `operator:${id}:${documentId}`, text });
+			told[documentId] = "posted";
+		}
+		console.info(
+			`chopin: ${who.login} posted notice ${id} in ${
+				Object.values(told).filter(said => said === "posted").length
+			} documents' Chat`,
+		);
+		return json({ documents: told });
+	});
 	route("POST", "/api/pool/start-breaker/reset", async request => {
 		let who = await operator(request);
 		let stalled = await connections.locked("pool", async () => {

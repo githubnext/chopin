@@ -67,6 +67,7 @@ import { registerExperimentRoutes, SWEEP_MS } from "./experiments/routes";
 import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
+import { SnapshotStore } from "./snapshot-store/store";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -396,6 +397,8 @@ let machineStores = config.machineStore && machineStoreServer
 			: { retentionMs: config.machineStore.retentionMs }),
 	})
 	: undefined;
+/** Where pool Planners save their files (`SNAPSHOT_STORE_URL`). */
+let snapshotStore = config.snapshotStore ? new SnapshotStore(config.snapshotStore) : undefined;
 /**
  * Launches' logins to their repositories' databases on the machine store's server. A run's ends
  * with the run; a Planner's with its document, its machine's revocation, or a week unrenewed.
@@ -3421,6 +3424,11 @@ function cleanSessions(): void {
 		await aiUsage?.sweep();
 		await machineStores?.sweep();
 		await repositoryStores?.sweep();
+		// What deleted documents' Planners saved goes, once an hour at most; an archived document's stays.
+		await snapshotStore?.sweep(async (_repository, document) =>
+			!await storage.channels.get(document)
+		)
+			.catch(err => console.error("chopin: could not sweep the snapshot store -", err));
 	}).catch(err => {
 		console.error(
 			"chopin: could not delete idle MCP sessions, expired idempotency keys or credentials -",
@@ -4378,12 +4386,14 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	ai: () => aiCredentials,
 	...(machineStores ? { machineStores } : {}),
 	...(repositoryStores ? { repositoryStores } : {}),
+	...(snapshotStore ? { snapshotStore } : {}),
 	...(config.auth.app ? { app: new GitHubAppClient(config.auth.app) } : {}),
 	planners: machinePlanners,
 	attachments: () => plannerAttachments,
 	documentOpen: id => Rooms.all().some(room => room.id === id || room.parentChannelId === id),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
+	operatorNotice: (id, notice) => announceBuildNotice(id, notice),
 	plannerNotice: (id, text) =>
 		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
 			error =>

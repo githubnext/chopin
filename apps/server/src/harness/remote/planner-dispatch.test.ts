@@ -39,6 +39,8 @@ import { hostInputRoom } from "../../testing/decisions";
 import { notAttachedRefusal, startingRefusal } from "./attachments";
 import { MachinePlanners } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
+import { fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
+import type { SnapshotStore } from "../../snapshot-store/store";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
 import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
@@ -96,6 +98,7 @@ async function dispatchServer(
 		storesServer,
 		revalidateMs,
 		encryptionKey,
+		snapshotStore,
 	}: {
 		planners?: boolean;
 		ai?: boolean;
@@ -117,6 +120,8 @@ async function dispatchServer(
 		revalidateMs?: number;
 		/** SESSION_ENCRYPTION_KEY, which signs launches' MCP tokens. */
 		encryptionKey?: Uint8Array;
+		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
+		snapshotStore?: SnapshotStore;
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -204,6 +209,7 @@ async function dispatchServer(
 				...caps ? { caps } : {},
 				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
 				...stores ? { repositoryStores: stores } : {},
+				...snapshotStore ? { snapshotStore } : {},
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -2012,6 +2018,7 @@ describe("the pool", () => {
 			storesServer: databases,
 			revalidateMs: 30,
 			encryptionKey: new Uint8Array(32).fill(3),
+			snapshotStore: fakeSnapshotStore(),
 		});
 		let { first, visit, channel, url, storage, send, server, runtime, auth } = world;
 		await visit();
@@ -2034,6 +2041,7 @@ describe("the pool", () => {
 		expect(opened.status).toBe(200);
 		let role = (await opened.json()).login as string;
 		expect(databases.logins.has(role)).toBe(true);
+		expect((await ask("/api/connector/snapshot-store", { planner: credential })).status).toBe(200);
 		let lease = await testLease(storage);
 		let ai = new AiCredentials({
 			storage,
@@ -2128,6 +2136,10 @@ describe("the pool", () => {
 				},
 				"its Planner's model catalog": async () =>
 					expect((await launch(`${CATALOG_OWNER}L2`)).grants).toEqual([]),
+			},
+			"snapshot-store": {
+				"a credential to its saved files": async () =>
+					refused(await ask("/api/connector/snapshot-store", { planner: credential })),
 			},
 			"repository-login": {
 				"its repository login, renewed": async () => {

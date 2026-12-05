@@ -4,8 +4,8 @@ import type { StoredMachine } from "../storage/model";
 
 /**
  * Every kind of credential a machine is handed for a launch, or honoured with while the launch
- * runs: a Planner's credential and its link, a GitHub App token, an MCP token, an AI launch, and a
- * login to the repository's database.
+ * runs: a Planner's credential and its link, a GitHub App token, an MCP token, an AI launch, a
+ * login to the repository's database, and a credential to its document's saved files.
  */
 export const CREDENTIAL_PURPOSES = [
 	"planner-credential",
@@ -14,6 +14,7 @@ export const CREDENTIAL_PURPOSES = [
 	"mcp-token",
 	"ai-launch",
 	"repository-login",
+	"snapshot-store",
 ] as const;
 
 export type CredentialPurpose = (typeof CREDENTIAL_PURPOSES)[number];

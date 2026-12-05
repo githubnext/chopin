@@ -137,6 +137,7 @@ Store secrets in a secret manager or a mode-`0600` env file outside Git. Generat
 | `CHOPIN_POOL_ATTESTATION_TENANT` / `_AUDIENCE` / `_RESOURCES` / `_PRINCIPALS` / `_IDENTITIES`                 | unset                                                | Azure VM managed-identity pool pairing config (set all five or none).                                                                                     |
 | `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES`                                                                   | unset                                                | Trusted Windows Flexible scale-set ARM IDs within the allowed scope. See [Pool image pairing](pool-image-pairing.md).                                     |
 | `SNAPSHOT_IMAGES` / `POOL_SIGNING_KEY`                                                                        | `off` / unset                                        | Opt-in Azure pairing for snapshot images. Set the Ed25519 PKCS#8 secret only on the server. See [Pair Azure pool machines](pool-image-pairing.md).        |
+| `SNAPSHOT_STORE_URL` / `SNAPSHOT_STORE_CLIENT_ID`                                                             | unset                                                | Azure Blob container where pool Planners save their worktrees (below).                                                                                    |
 | `MACHINE_STORE_URL` / `_PASSWORD_FILE` / `_PASSWORD` / `_RETENTION_DAYS` / `_OPEN_DATABASES`                  | unset                                                | PostgreSQL 16+ server for per-repository Atomic session databases (below).                                                                                |
 | `HANDOVER` / `HANDOVER_TURN_WAIT_MS` / `_UNREADY_MS` / `_REQUEST_WAIT_MS` / `_PLANNER_WINDOW_MS` / `_HOLD_MS` | unset / `10000` / `300` / `1000` / `10000` / `20000` | Zero-downtime overlapping restart settings ([Deploys nobody can see](zero-downtime-deploys.md)).                                                          |
 
@@ -240,6 +241,30 @@ Older Chopin builds look for a `chopin:repository-login` comment on live roles. 
 6. Rerun the list to verify that the roles you changed no longer appear.
 7. Start the older Chopin server.
 8. Open a Planner that uses the repository database to verify that it can load its earlier sessions.
+
+### Planner snapshot store (`SNAPSHOT_STORE_URL`)
+
+`SNAPSHOT_STORE_URL` names an Azure Blob Storage container where a pool Planner's files are saved, so its next turn on another VM finds them where they were. Write it as `https://<account>.blob.core.windows.net/<container>`, with no credential in it.
+
+Snapshots are off until you set it. A value Chopin can't use also leaves them off: Chopin logs one line saying why and starts, and Planners move with their conversation only.
+
+- **Chopin signs in with its VM's managed identity**, or the user-assigned one `SNAPSHOT_STORE_CLIENT_ID` names. It needs exactly two roles:
+  - Storage Blob Delegator on the account;
+  - Storage Blob Data Contributor on the container.
+- **Pool VMs get no storage role.** A pool machine asks `POST /api/connector/snapshot-store` with the Planner credential of the document it runs. The answer is a user delegation SAS that:
+  - reads, creates and writes only under `<repository>/<document>/`;
+  - never lists or deletes;
+  - lasts no longer than that Planner credential (at most 15 minutes);
+  - names the machine and document in storage's logs.
+
+  The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Azure refuses Chopin its key, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
+- **Health check:** `POST /api/connector/snapshot-probe`, asked with a pool machine's own token, answers a SAS for that machine's scratch prefix `_probe/<machine id>/` alone, for 15 minutes. An operator's check proves from the machine that it reaches the store with a prefix credential, and that no document's files are in its reach.
+- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. It skips a prefix written in the last 20 minutes, longer than any SAS lives, and a later sweep catches anything written after. An archived document's files stay. Nothing is deleted for age.
+- **Account settings:**
+  - shared-key access off and public access off;
+  - network access only from the pool's and Chopin's subnets (service endpoints with VNet rules: IP rules don't apply to traffic from the same region);
+  - blob soft delete on;
+  - no lifecycle rule that deletes.
 
 ### Writer lease
 
