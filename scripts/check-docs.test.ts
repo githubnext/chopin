@@ -12,6 +12,7 @@ import {
 	type Facts,
 	producedBy,
 	slug,
+	unusedExceptions,
 } from "./check-docs";
 
 function facts(overrides: Partial<Facts> = {}): Facts {
@@ -77,6 +78,9 @@ test("a path in code font exists, unless it is an example or another project's",
 				"Defaults live in `apps/server/src/config.ts:371` and `apps/server/src/missing.ts`.",
 				"Each launch has `apps/LAUNCH_ID/work`; the build writes `apps/web/dist`.",
 				"assistant-ui keeps it in `packages/ui/src/hooks/use-copy-to-clipboard.ts`.",
+				"```text",
+				"An example: `apps/server/src/nowhere.ts`",
+				"```",
 			].join("\n"),
 		]),
 		facts(),
@@ -85,6 +89,8 @@ test("a path in code font exists, unless it is an example or another project's",
 		"docs/guide.md:1: names `apps/server/src/missing.ts`, which doesn't exist. Fix the path, or "
 		+ "write an example path with an ALL_CAPS placeholder.",
 	]);
+	// An exception a doc used is still needed, so it isn't reported as stale.
+	expect(unusedExceptions()).not.toContain("paths.apps/web/dist");
 });
 
 test("`bun run` names a script a package.json has", () => {
@@ -110,8 +116,11 @@ test("chopin commands and options are the connector's, and its guide names every
 					"Run `chopin connect --prepare --capability size:8` or `chopin status --json`.",
 					"```sh",
 					"CHOPIN_URL=https://chopin.example chopin pair",
+					"chopin connect --prepare \\",
+					"  --agent atomic -- --model openai/gpt-5.5",
+					"chopin status --json && chopin forget",
 					"```",
-					"Agents get `copilot --acp`. Exit codes: | `0` | ok |",
+					"Agents get `copilot --acp`; `--prepare` stages an image. Exit codes: | `0` | ok |",
 				].join("\n"),
 			],
 			["docs/chat.md", "Chopin runs `chopin update` for you, and chopin keeps going."],
@@ -121,10 +130,17 @@ test("chopin commands and options are the connector's, and its guide names every
 	expect(messages(problems)).toEqual([
 		"docs/chopin-cli.md:1: names `--capability`, which no `chopin` command accepts "
 		+ "(apps/connector/src/main.ts's parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept "
-		+ "--json, --prepare, --service). Fix the name, or, if it belongs to another program, add it "
-		+ "to EXCEPTIONS.cliForeignOptions.",
+		+ "--json, --prepare, --service). Fix the name.",
 		"docs/chopin-cli.md:3: runs `chopin pair`, but apps/connector/src/main.ts's COMMANDS has no "
 		+ "`pair` (it has connect, status, help). Name a command that exists.",
+		"docs/chopin-cli.md:4: names `--agent`, which no `chopin` command accepts "
+		+ "(apps/connector/src/main.ts's parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept "
+		+ "--json, --prepare, --service). Fix the name.",
+		"docs/chopin-cli.md:6: runs `chopin forget`, but apps/connector/src/main.ts's COMMANDS has no "
+		+ "`forget` (it has connect, status, help). Name a command that exists.",
+		"docs/chopin-cli.md:1: never names `--service`, which `chopin connect` accepts "
+		+ "(apps/connector/src/main.ts). Document it, or add it to EXCEPTIONS.cliUndocumented with the "
+		+ "reason.",
 		"docs/chopin-cli.md:1: has no row for exit code `1`, which `chopin help` lists "
 		+ "(apps/connector/src/main.ts HELP). Add it to the exit codes table in the help's words.",
 	]);
@@ -173,7 +189,8 @@ test("variables the code reads are documented, a table's short names included", 
 	);
 	expect(messages(problems)).toEqual([
 		"docs/self-hosting.md:1: never names SESSION_KEY, which the server reads (apps/server/src/a.ts:3). "
-		+ "Document it, or add it to EXCEPTIONS with the reason an operator never sets it.",
+		+ "Document it, or add it to EXCEPTIONS.serverEnvUndocumented with the reason an operator never "
+		+ "sets it.",
 		"docs/self-hosting.md:4: documents OLD_SETTING, which nothing in apps/ or packages/ reads. Remove "
 		+ "the row, or add it to EXCEPTIONS.envDocumentedNotRead with what reads it.",
 	]);
