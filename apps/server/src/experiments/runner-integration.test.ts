@@ -3105,8 +3105,8 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 });
 
 /**
- * A runner's 12 hours are a limit on reuse, as Codex Cloud keeps a task's container for follow-ups
- * up to 12 hours: past them it takes nothing new, and what runs there runs to its end.
+ * A runner's 12 hours only limit its reuse: past them it takes nothing new, what runs there runs to
+ * its end, as a Devin session runs as long as its work does, and the next message wakes elsewhere.
  */
 describe("a runner past its 12 hours", () => {
 	it(
