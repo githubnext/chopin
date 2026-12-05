@@ -20,14 +20,28 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 							throw unavailable("recording a refusal needs the writer lease", err);
 						});
 					}
+					// The person's row orders this with an approval of an app for them (OAuthStore.approve).
+					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
 					let refused = await transaction<{ userId: string }[]>`
-				INSERT INTO github_refusals (user_id, refused_at)
-				SELECT id, ${at} FROM users WHERE id = ${userId}
-				ON CONFLICT (user_id) DO UPDATE SET refused_at = EXCLUDED.refused_at
-				WHERE github_refusals.signed_in_at IS NULL
-					OR github_refusals.signed_in_at <= ${signedInAt}
-				RETURNING user_id AS "userId"
-			`;
+					WITH refused AS (
+						INSERT INTO github_refusals (user_id, refused_at)
+						SELECT id, ${at} FROM users WHERE id = ${userId}
+						ON CONFLICT (user_id) DO UPDATE SET refused_at = EXCLUDED.refused_at
+						WHERE github_refusals.signed_in_at IS NULL
+							OR github_refusals.signed_in_at <= ${signedInAt}
+						RETURNING user_id
+					), ended AS (
+						UPDATE oauth_grants SET ended_at = ${at}
+						WHERE user_id IN (SELECT user_id FROM refused) AND ended_at IS NULL
+					), signed_out AS (
+						-- Every login the person has now: none of them approves an app again, whatever
+						-- a later sign-in lifts.
+						INSERT INTO oauth_sign_outs (session_id, signed_out_at)
+						SELECT id, ${at} FROM web_sessions WHERE user_id IN (SELECT user_id FROM refused)
+						ON CONFLICT (session_id) DO NOTHING
+					)
+					SELECT user_id AS "userId" FROM refused
+				`;
 					return refused.length > 0;
 				}),
 		);

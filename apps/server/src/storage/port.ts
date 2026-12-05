@@ -68,6 +68,8 @@ import type {
 	McpInvocationResult,
 	McpInvocationScope,
 	McpSession,
+	OAuthClientRecord,
+	OAuthGrantRecord,
 	PauseBackgroundJob,
 	PendingMachineToken,
 	PlannerCatalog,
@@ -868,7 +870,9 @@ export interface GitHubRefusalStore {
 	 * GitHub refused the sign-in of theirs that began at `signedInAt`: recorded, and true, unless
 	 * they signed in after it began, which a refusal of an older sign-in says nothing about. With
 	 * `lease`, only while that lease is held, checked in the same transaction; past it, nothing is
-	 * recorded and it throws unavailable.
+	 * recorded and it throws unavailable. A refusal recorded ends every OAuth grant of theirs, and
+	 * refuses app approvals in every login they have, in the same write, so signing in again later
+	 * never brings one back.
 	 */
 	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
@@ -1060,6 +1064,51 @@ export interface DeferredTurnStore {
 	retire(lease: Lease, at: Date): Promise<number>;
 }
 
+/**
+ * The apps people connected to Chopin with OAuth, and their grants. Every change to a grant is
+ * conditional on the row as read, so two processes, or two requests, never both move one.
+ */
+export interface OAuthStore {
+	client(id: string): Promise<OAuthClientRecord | undefined>;
+	/** Records that the client was approved, redeemed a code or refreshed a token at `at`. */
+	useClient(id: string, at: Date): Promise<void>;
+	/**
+	 * Stores a grant whose code is not redeemed yet (`generation` 0), and its client unless stored
+	 * already, in one write that is ordered with `signOut` of its approving login and with a GitHub
+	 * refusal of its person: it stores nothing, and returns false, once that login has signed out,
+	 * has expired or is gone, while GitHub's refusal of the person stands, or when the login was one
+	 * the person had when GitHub refused them, even if a later sign-in has lifted the refusal.
+	 */
+	approve(grant: OAuthGrantRecord, client: OAuthClientRecord): Promise<boolean>;
+	grant(id: string): Promise<OAuthGrantRecord | undefined>;
+	/** The grant whose code has this digest, redeemed or not. */
+	byCode(codeHash: Uint8Array): Promise<OAuthGrantRecord | undefined>;
+	/**
+	 * Redeems the grant's code: generation 0 becomes 1 at `at`, while the code hasn't expired and
+	 * the grant hasn't ended. Returns whether this call redeemed it.
+	 */
+	redeem(id: string, at: Date): Promise<boolean>;
+	/**
+	 * Moves a redeemed grant from generation `from` to `from + 1` at `at`, only while it is at
+	 * `from` and hasn't ended. Returns whether this call moved it.
+	 */
+	rotate(id: string, from: number, at: Date): Promise<boolean>;
+	/** Ends the grant at `at`; false when it had ended already or doesn't exist. */
+	revoke(id: string, at: Date): Promise<boolean>;
+	/**
+	 * The browser login `sessionId` is signing out: every grant it approved ends, and an approval
+	 * in it that hasn't been stored yet never is. Returns how many grants ended.
+	 */
+	signOut(sessionId: string, at: Date): Promise<number>;
+	/** `userId`'s grants that are redeemed and haven't ended, newest first. */
+	list(userId: string): Promise<OAuthGrantRecord[]>;
+	/**
+	 * Forgets grants that ended, codes never redeemed, clients unused for 90 days and sign-outs
+	 * older than a day whose login is gone, as of `now`; returns how many rows went.
+	 */
+	sweep(now: Date): Promise<number>;
+}
+
 /** The complete durable boundary. No provider-specific primitive crosses it. */
 export interface StorageAdapter {
 	readonly experiments: ExperimentStore;
@@ -1095,6 +1144,7 @@ export interface StorageAdapter {
 	readonly aiUsage: AiUsageStore;
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;
+	readonly oauth: OAuthStore;
 	readonly deferredTurns: DeferredTurnStore;
 
 	migrate(): Promise<void>;

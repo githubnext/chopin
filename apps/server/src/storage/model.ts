@@ -1710,3 +1710,57 @@ export type McpInvocation = McpInvocationScope & {
 	 */
 	uncertainAt?: Date;
 };
+
+/**
+ * An app someone approved, by its `client_id`: the name and redirect URIs it registered with
+ * (RFC 7591), stored when a person first approves it.
+ */
+export type OAuthClientRecord = {
+	id: string;
+	/** The name it registered, as shown on the consent page. */
+	name: string;
+	/** Where an authorization may send its answer: HTTPS or loopback, matched exactly. */
+	redirectUris: string[];
+	createdAt: Date;
+	/** When it was last approved, redeemed a code or refreshed a token. */
+	usedAt: Date;
+};
+
+/**
+ * One person's approval of one app acting for them at one resource with named scopes. It holds
+ * no GitHub token. Its code is kept as a SHA-256 digest only, and stays after it is redeemed so a
+ * second redemption is recognised. Refresh tokens are not stored: each is derived from the grant
+ * and its `generation`.
+ */
+export type OAuthGrantRecord = {
+	id: string;
+	userId: string;
+	clientId: string;
+	resource: string;
+	scopes: string[];
+	/** The browser login that approved it: that login's sign-out ends it. */
+	sessionId: string;
+	createdAt: Date;
+	codeHash: Uint8Array;
+	/** The PKCE S256 challenge its code was issued against. */
+	codeChallenge: string;
+	redirectUri: string;
+	codeExpiresAt: Date;
+	/** 0 until its code is redeemed; then the generation of its newest refresh token. */
+	generation: number;
+	/** When its newest refresh token was issued. */
+	rotatedAt?: Date;
+	/** When its code was redeemed or a token refreshed. */
+	usedAt: Date;
+	/** When it ended: revoked, signed out of, refused at GitHub or past its lifetimes. */
+	endedAt?: Date;
+};
+
+/** A grant ends this long after its code was redeemed or a token refreshed. */
+export const OAUTH_GRANT_IDLE_MS = 30 * 24 * 60 * 60_000;
+/** A grant ends this long after its approval, used or not. */
+export const OAUTH_GRANT_MAX_MS = 90 * 24 * 60 * 60_000;
+/** A registered client is forgotten this long after it was last used. */
+export const OAUTH_CLIENT_IDLE_MS = 90 * 24 * 60 * 60_000;
+/** A browser login's sign-out is remembered this long, refusing an approval begun in it. */
+export const OAUTH_SIGN_OUT_KEPT_MS = 24 * 60 * 60_000;

@@ -115,6 +115,8 @@ type StoredAttempt = {
 	verifier: string;
 	expiresAt: string;
 	returnPath?: string;
+	/** The GitHub account this sign-in must return; another is refused. */
+	expectedUser?: string;
 };
 
 type MemorySession = {
@@ -310,6 +312,7 @@ function attempt(value: unknown): StoredAttempt | undefined {
 		|| typeof record.verifier !== "string"
 		|| typeof record.expiresAt !== "string"
 		|| (record.returnPath !== undefined && typeof record.returnPath !== "string")
+		|| (record.expectedUser !== undefined && typeof record.expectedUser !== "string")
 	) return undefined;
 	let stored: StoredAttempt = {
 		v: 1,
@@ -318,6 +321,7 @@ function attempt(value: unknown): StoredAttempt | undefined {
 		expiresAt: record.expiresAt,
 	};
 	if (typeof record.returnPath === "string") stored.returnPath = record.returnPath;
+	if (typeof record.expectedUser === "string") stored.expectedUser = record.expectedUser;
 	return stored;
 }
 
@@ -471,6 +475,26 @@ export class Sessions {
 			|| !equal(hash(parsed.secret), current.secretHash)
 		) return undefined;
 		return this.#resolve(current);
+	}
+
+	/**
+	 * The login a request's cookie names, its secret checked, without asking GitHub anything: what
+	 * a sign-out ends.
+	 */
+	async named(request: Request): Promise<string | undefined> {
+		let parsed = this.#parse(request);
+		if (!parsed) return undefined;
+		let current = await this.#find(parsed);
+		if (current) {
+			return equal(hash(parsed.secret), current.secretHash) ? current.session.id : undefined;
+		}
+		// A login storage keeps under this cookie's secret that this process can't open, or that is
+		// ending here already, is still the one a sign-out ends.
+		if (!this.#key) return undefined;
+		let stored = await this.#storage.sessions.get(parsed.id, this.#clock());
+		return stored?.credentials && equal(hash(parsed.secret), stored.credentials.secretHash)
+			? parsed.id
+			: undefined;
 	}
 
 	#aad(
@@ -1580,7 +1604,7 @@ export class OAuthAttempts {
 		this.cookieName = secure ? "__Host-chopin_oauth_state" : "chopin_oauth_state";
 	}
 
-	async issue(returnPath?: string): Promise<OAuthAttempt> {
+	async issue(returnPath?: string, expectedUser?: string): Promise<OAuthAttempt> {
 		let state = base64(random(SECRET_BYTES));
 		let verifier = base64(random(SECRET_BYTES));
 		let digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(verifier)));
@@ -1592,6 +1616,7 @@ export class OAuthAttempts {
 			expiresAt: expiresAt.toISOString(),
 		};
 		if (returnPath !== undefined) stored.returnPath = returnPath;
+		if (expectedUser !== undefined) stored.expectedUser = expectedUser;
 		let envelope = await encrypted(
 			await this.#key,
 			"chopin:oauth-state:v1",

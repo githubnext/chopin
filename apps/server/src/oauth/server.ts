@@ -1,0 +1,1001 @@
+import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+
+import { AdmissionDenied } from "../auth/admission";
+import { ownOrigin } from "../auth/config";
+import { GitHubError } from "../github/client";
+import { StorageError } from "../storage/errors";
+import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
+import { escaped, page, problem } from "./page";
+import { BASELINE, granted, READ, SCOPES, START, WRITE } from "./scopes";
+import {
+	claimsAccessToken,
+	CODE_MS,
+	codeHash,
+	isChallenge,
+	isCode,
+	newCode,
+	OAuthTokens,
+	REFRESH_GRACE_MS,
+	verifies,
+} from "./tokens";
+
+import type { Admission } from "../auth/admission";
+import type { AuthConfig } from "../auth/config";
+import { decrypted, encrypted, imported } from "../auth/session";
+
+import type { AuthenticatedSession, Sessions } from "../auth/session";
+import type { GitHubUser } from "../github/client";
+import type { Router } from "../http/router";
+import type { OAuthGrantRecord } from "../storage/model";
+import type { StorageAdapter } from "../storage/port";
+
+/** Consent needs a GitHub sign-in this recent. */
+export const FRESH_SIGN_IN_MS = 10 * 60_000;
+const MAX_BODY_BYTES = 16 * 1024;
+/** RFC 6749's `state` is printable ASCII; 512 characters holds any client's. */
+const MAX_STATE_LENGTH = 512;
+const MAX_REDIRECT_URIS = 4;
+/** A client ID: what a registration may grow to, so a whole request fits a sign-in's cookie. */
+const MAX_CLIENT_ID_LENGTH = 1_024;
+/** How long a request waiting on a GitHub sign-in is kept. */
+const RESUME_MS = 10 * 60_000;
+/** A redirect URI a client registers: long enough for any app, short enough to carry in its ID. */
+const MAX_REDIRECT_LENGTH = 255;
+const MAX_NAME_LENGTH = 64;
+const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
+export { claimsAccessToken };
+
+type Dependencies = {
+	config: AuthConfig;
+	storage: StorageAdapter;
+	sessions: Sessions;
+	admission: Admission;
+	clock: () => Date;
+	/**
+	 * Sends the browser through GitHub's sign-in and back to `returnPath`. With `expectedUser`, a
+	 * sign-in that returns another GitHub account is refused, and nobody is signed in by it.
+	 */
+	signIn: (returnPath: string, expectedUser?: string) => Promise<Response>;
+};
+
+/** The person a Chopin access token names, while its grant, their login and admission stand. */
+export type OAuthPerson = {
+	user: GitHubUser;
+	/** Their login's own GitHub token, held by the server: what Chopin's GitHub calls for them use. */
+	githubToken: string;
+	scopes: readonly string[];
+};
+
+export type OAuthServer = {
+	/** The resource tokens are issued for: `<origin>/mcp`, exactly. */
+	readonly resource: string;
+	/** Where the resource's metadata is served (RFC 9728). */
+	readonly metadata: string;
+	/** The person a `chopin_at_` bearer names at the resource, or undefined when it names nobody. */
+	accept(token: string): Promise<OAuthPerson | undefined>;
+	/** A browser login is signing out: the grants it approved end first. */
+	signingOut(sessionId: string): Promise<void>;
+	/** Forgets ended grants and unused clients. */
+	sweep(): Promise<number>;
+};
+
+/**
+ * A client as its ID says it registered. `key` is what it is stored and compared under: a digest
+ * of its ID, the same size whatever the ID's.
+ */
+type Client = { id: string; key: string; name: string; redirectUris: string[] };
+
+function clientKey(id: string): string {
+	return createHash("sha256").update(id).digest("base64url");
+}
+
+type Authorization = {
+	client: Client;
+	/** Where the answer goes: the one sent, or the client's only one when none was. */
+	redirectUri: string;
+	/** Whether the request named it, so the code's redemption must name it too (RFC 6749 4.1.3). */
+	redirectSent: boolean;
+	challenge: string;
+	resource: string;
+	scopes: string[];
+	state?: string;
+};
+
+type Checked =
+	| { kind: "ok"; authorization: Authorization }
+	| { kind: "page"; response: Response }
+	| { kind: "redirect"; redirectUri: string; state?: string; error: string; description: string };
+
+function json(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
+	return Response.json(value, {
+		status,
+		headers: {
+			"cache-control": "no-store",
+			pragma: "no-cache",
+			"x-content-type-options": "nosniff",
+			...headers,
+		},
+	});
+}
+
+function oauthError(error: string, description: string, status = 400): Response {
+	return json({ error, error_description: description }, status);
+}
+
+/** Metadata anyone may read, from any page. */
+function metadata(value: unknown): Response {
+	return Response.json(value, {
+		headers: {
+			"access-control-allow-origin": "*",
+			"cache-control": "public, max-age=300",
+			"x-content-type-options": "nosniff",
+		},
+	});
+}
+
+function parsed(value: string): URL | undefined {
+	try {
+		return new URL(value);
+	} catch {
+		return undefined;
+	}
+}
+
+function loopback(url: URL): boolean {
+	return url.protocol === "http:" && LOOPBACK.has(url.hostname);
+}
+
+/** Why `uri` can't be a redirect URI, or undefined when it can: HTTPS, or HTTP to loopback. */
+function redirectProblem(uri: string): string | undefined {
+	if (uri.length > MAX_REDIRECT_LENGTH) return "is too long";
+	// Exactly what will be compared later: no space, control character or anything a URL parser
+	// would quietly change.
+	if (!/^[\x21-\x7e]+$/.test(uri)) return "has spaces or characters a URL can't hold as typed";
+	let url = parsed(uri);
+	if (!url) return "isn't a URL";
+	if (url.hash || uri.includes("#")) return "has a fragment";
+	if (url.username || url.password) return "has a user name or password";
+	if (url.protocol !== "https:" && !loopback(url)) return "must use HTTPS or a loopback address";
+	return undefined;
+}
+
+/**
+ * Whether `presented` is the registered redirect URI: the same string, or for a loopback
+ * address the same in all but its port, as native apps pick a free port each time (RFC 8252).
+ */
+function redirectMatches(registered: string, presented: string): boolean {
+	if (registered === presented) return true;
+	if (!/^[\x21-\x7e]+$/.test(presented)) return false;
+	let expected = parsed(registered);
+	let actual = parsed(presented);
+	if (!expected || !actual || !loopback(expected) || actual.href !== presented) return false;
+	return actual.protocol === expected.protocol
+		&& actual.hostname === expected.hostname
+		&& actual.pathname === expected.pathname
+		&& actual.search === expected.search
+		&& !actual.hash && !actual.username && !actual.password;
+}
+
+/**
+ * The one value of a parameter: undefined when absent or sent empty, which RFC 6749 3.1 reads as
+ * absent, and "" when sent more than once, which it forbids.
+ */
+function single(parameters: URLSearchParams, name: string): string | undefined {
+	let values = parameters.getAll(name);
+	if (values.length === 0) return undefined;
+	return values.length === 1 ? values[0] || undefined : "";
+}
+
+/** Unauthenticated OAuth request bodies this process reads at once; more wait their turn as 503. */
+const READING_AT_ONCE = 32;
+/** How long a body may take to arrive in full. */
+const READ_DEADLINE_MS = 10_000;
+/** Registrations this process takes a minute: each costs only a signature, but anyone may ask. */
+const REGISTRATIONS_PER_MINUTE = 600;
+let reading = 0;
+
+/** A body read whole, or the status that refuses it: too large, too slow, or too many at once. */
+type Body = { text: string } | { refused: 408 | 413 | 503 };
+
+/**
+ * The body as text, read no further than `MAX_BODY_BYTES` whatever `Content-Length` says, within
+ * `READ_DEADLINE_MS`, and only while fewer than `READING_AT_ONCE` are being read; it must be UTF-8.
+ * Fairness between sources belongs to a trusted ingress: no forwarded address is read here.
+ */
+async function bodyText(request: Request): Promise<Body> {
+	let declared = request.headers.get("content-length");
+	if (declared && /^\d+$/.test(declared) && Number(declared) > MAX_BODY_BYTES) {
+		return { refused: 413 };
+	}
+	if (reading >= READING_AT_ONCE) return { refused: 503 };
+	let reader = request.body?.getReader();
+	if (!reader) return { text: "" };
+	reading++;
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let late = new Promise<"late">(resolve => {
+		deadline = setTimeout(() => resolve("late"), READ_DEADLINE_MS);
+	});
+	let chunks: Uint8Array[] = [];
+	let length = 0;
+	try {
+		while (true) {
+			let next = await Promise.race([reader.read(), late]);
+			if (next === "late") {
+				// Cancelling is started, never awaited: its cleanup can't hold the slot past the bound.
+				void reader.cancel().catch(() => {});
+				return { refused: 408 };
+			}
+			let { done, value } = next;
+			if (done || !value) break;
+			length += value.byteLength;
+			if (length > MAX_BODY_BYTES) {
+				void reader.cancel().catch(() => {});
+				return { refused: 413 };
+			}
+			chunks.push(value);
+		}
+	} finally {
+		clearTimeout(deadline);
+		reading--;
+		try {
+			reader.releaseLock();
+		} catch {
+			// A read still pending on a cancelled stream keeps its lock; the stream goes with it.
+		}
+	}
+	try {
+		return { text: new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)) };
+	} catch {
+		return { refused: 413 };
+	}
+}
+
+/** The answer to a body refused, as the token endpoints give their errors. */
+function bodyRefused(refused: 408 | 413 | 503, error = "invalid_request"): Response {
+	if (refused === 503) {
+		let response = oauthError(
+			"temporarily_unavailable",
+			"Too many requests at once; try again",
+			503,
+		);
+		response.headers.set("retry-after", "1");
+		return response;
+	}
+	return oauthError(
+		error,
+		refused === 408 ? "The body took too long to arrive" : "The body is too large or not UTF-8",
+		refused,
+	);
+}
+
+/** A form body's parameters, or the answer that refuses it. */
+async function formBody(request: Request): Promise<URLSearchParams | Response> {
+	let type = request.headers.get("content-type") ?? "";
+	if (!/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(type)) {
+		return oauthError("invalid_request", "The body must be form-encoded");
+	}
+	let body = await bodyText(request);
+	return "refused" in body ? bodyRefused(body.refused) : new URLSearchParams(body.text);
+}
+
+const SCOPE_WORDS: Readonly<Record<string, string>> = {
+	[READ]: "Read your documents and their decisions",
+	[WRITE]: "Create and edit documents, answer decisions and set what a document needs",
+	[START]: "Start Planner turns and builds, which run on your AI accounts",
+};
+
+/** An authorization request's parameters, as the consent page and a sign-in carry them. */
+function parameters(authorization: Authorization): Map<string, string> {
+	return new Map([
+		["response_type", "code"],
+		["client_id", authorization.client.id],
+		...(authorization.redirectSent
+			? [["redirect_uri", authorization.redirectUri] as [string, string]]
+			: []),
+		["code_challenge", authorization.challenge],
+		["code_challenge_method", "S256"],
+		["resource", authorization.resource],
+		["scope", authorization.scopes.join(" ")],
+		...(authorization.state ? [["state", authorization.state] as [string, string]] : []),
+	]);
+}
+
+/** Register Chopin's OAuth authorization server and `/mcp`'s protected resource metadata. */
+export function registerOAuthRoutes(router: Router, dependencies: Dependencies): OAuthServer {
+	let { config, storage, sessions, clock } = dependencies;
+	let origin = config.origin;
+	let resource = `${origin}/mcp`;
+	let resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
+	let tokens = new OAuthTokens(config.encryptionKey);
+	let consentKey = Buffer.from(
+		hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-consent:v1", 32),
+	);
+	let resumeKey = imported(
+		new Uint8Array(hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-resume:v1", 32)),
+	);
+	let secure = new URL(origin).protocol === "https:";
+	let resumeName = secure ? "__Host-chopin_oauth_resume" : "chopin_oauth_resume";
+
+	function standing(grant: OAuthGrantRecord, now: Date): boolean {
+		return grant.generation > 0
+			&& !grant.endedAt
+			&& now.getTime() - grant.usedAt.getTime() < OAUTH_GRANT_IDLE_MS
+			&& now.getTime() - grant.createdAt.getTime() < OAUTH_GRANT_MAX_MS;
+	}
+
+	/** The login a grant's person acts through, while they have one and GitHub hasn't refused them. */
+	async function login(userId: string): Promise<AuthenticatedSession | undefined> {
+		if (await storage.githubRefusals.refusedAt(userId)) return undefined;
+		return sessions.forUser(userId);
+	}
+
+	function consentToken(sessionId: string, authorization: Authorization): string {
+		// JSON, so no value a client chose can stand in for a boundary between two of them.
+		return createHmac("sha256", consentKey).update(JSON.stringify([
+			sessionId,
+			authorization.client.id,
+			authorization.redirectUri,
+			authorization.redirectSent,
+			authorization.challenge,
+			authorization.resource,
+			authorization.scopes,
+			authorization.state ?? null,
+		])).digest("base64url");
+	}
+
+	function consentMatches(sessionId: string, authorization: Authorization, presented: string) {
+		let expected = Buffer.from(consentToken(sessionId, authorization));
+		let actual = Buffer.from(presented);
+		return actual.length === expected.length && timingSafeEqual(actual, expected);
+	}
+
+	/** An authorization response at the client's redirect URI, always naming the issuer (RFC 9207). */
+	function answer(redirectUri: string, values: Record<string, string | undefined>): Response {
+		let target = new URL(redirectUri);
+		for (let [name, value] of Object.entries(values)) {
+			if (value !== undefined) target.searchParams.set(name, value);
+		}
+		target.searchParams.set("iss", origin);
+		return new Response(null, {
+			status: 303,
+			headers: {
+				location: target.href,
+				"cache-control": "no-store",
+				"referrer-policy": "no-referrer",
+			},
+		});
+	}
+
+	function refusal(checked: Extract<Checked, { kind: "redirect" }>): Response {
+		return answer(checked.redirectUri, {
+			error: checked.error,
+			error_description: checked.description,
+			state: checked.state,
+		});
+	}
+
+	/** The client a client ID Chopin issued names. */
+	function registered(id: string | undefined): Client | undefined {
+		let claims = id ? tokens.readClient(id) : undefined;
+		return claims && {
+			id: id!,
+			key: clientKey(id!),
+			name: claims.name,
+			redirectUris: claims.redirectUris,
+		};
+	}
+
+	/** Checks an authorization request in the order RFC 6749 4.1.2.1 asks. */
+	async function check(parameters: URLSearchParams): Promise<Checked> {
+		let client = registered(single(parameters, "client_id"));
+		if (!client) {
+			return {
+				kind: "page",
+				response: problem(
+					"This app isn't registered with Chopin",
+					"Ask the app to connect to Chopin again, so it registers itself first.",
+				),
+			};
+		}
+		let presented = single(parameters, "redirect_uri");
+		let redirectUri = presented === undefined && client.redirectUris.length === 1
+			? client.redirectUris[0]
+			: client.redirectUris.find(registered => presented && redirectMatches(registered, presented))
+				&& presented;
+		if (!redirectUri) {
+			return {
+				kind: "page",
+				response: problem(
+					"This sign-in request can't be answered",
+					"The address the app asked Chopin to send you back to isn't one it registered.",
+				),
+			};
+		}
+		let state = single(parameters, "state");
+		let fail = (error: string, description: string): Checked => ({
+			kind: "redirect",
+			redirectUri,
+			...(state ? { state } : {}),
+			error,
+			description,
+		});
+		if (
+			state !== undefined
+			&& (state === "" || state.length > MAX_STATE_LENGTH || !/^[\x20-\x7e]+$/.test(state))
+		) {
+			return fail("invalid_request", "state is repeated, too long, or not printable ASCII");
+		}
+		if (single(parameters, "response_type") !== "code") {
+			return fail("unsupported_response_type", "Only the authorization code flow is supported");
+		}
+		let challenge = single(parameters, "code_challenge");
+		if (
+			!challenge || !isChallenge(challenge)
+			|| single(parameters, "code_challenge_method") !== "S256"
+		) {
+			return fail("invalid_request", "A PKCE code_challenge with the S256 method is required");
+		}
+		let requested = single(parameters, "resource");
+		if (requested === "") return fail("invalid_request", "resource is repeated");
+		if (requested !== undefined && requested !== resource) {
+			return fail("invalid_target", `The only resource is ${resource}`);
+		}
+		let scope = single(parameters, "scope");
+		if (scope === "") return fail("invalid_request", "scope is repeated");
+		return {
+			kind: "ok",
+			authorization: {
+				client,
+				redirectUri,
+				redirectSent: presented !== undefined,
+				challenge,
+				resource,
+				scopes: granted(scope),
+				...(state ? { state } : {}),
+			},
+		};
+	}
+
+	/** The signed-in person, if any, and whether they signed in to GitHub in the last ten minutes. */
+	async function signedIn(
+		request: Request,
+	): Promise<{ authenticated?: AuthenticatedSession; fresh: boolean }> {
+		let authenticated = await sessions.authenticate(request).catch(err => {
+			if (err instanceof GitHubError && err.status === 401) return undefined;
+			throw err;
+		});
+		if (!authenticated) return { fresh: false };
+		let age = clock().getTime() - authenticated.session.createdAt.getTime();
+		return { authenticated, fresh: age >= 0 && age <= FRESH_SIGN_IN_MS };
+	}
+
+	/**
+	 * The person signs in to GitHub again and comes back to this request, which a sealed cookie
+	 * keeps meanwhile, so no request is too long to come back to. Whoever is signed in now must be
+	 * whom GitHub returns.
+	 */
+	async function signInAgain(
+		authorization: Authorization,
+		current?: AuthenticatedSession,
+	): Promise<Response> {
+		let id = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
+		let expiresAt = new Date(clock().getTime() + RESUME_MS);
+		let sealed = await encrypted(await resumeKey, `chopin:oauth-resume:v1:${origin}`, {
+			id,
+			expiresAt: expiresAt.toISOString(),
+			parameters: [...parameters(authorization)],
+		});
+		let response = await dependencies.signIn(`/oauth/authorize?resume=${id}`, current?.user.id);
+		let headers = new Headers(response.headers);
+		headers.append(
+			"set-cookie",
+			resumeCookie(Buffer.from(sealed).toString("base64url"), RESUME_MS),
+		);
+		return new Response(response.body, { status: response.status, headers });
+	}
+
+	function resumeCookie(value: string, maxAge: number): string {
+		return [
+			`${resumeName}=${value}`,
+			"Path=/",
+			"HttpOnly",
+			"SameSite=Lax",
+			`Max-Age=${Math.floor(maxAge / 1_000)}`,
+			...(secure ? ["Secure"] : []),
+		].join("; ");
+	}
+
+	/** The request a sign-in came back to, kept under `id`, while it is. */
+	async function resumed(request: Request, id: string): Promise<URLSearchParams | undefined> {
+		let cookie = request.headers.get("cookie")?.split(";").map(part => part.trim())
+			.filter(part => part.startsWith(`${resumeName}=`));
+		if (cookie?.length !== 1) return undefined;
+		try {
+			let value = decrypted(
+				await resumeKey,
+				`chopin:oauth-resume:v1:${origin}`,
+				new Uint8Array(Buffer.from(cookie[0]!.slice(resumeName.length + 1), "base64url")),
+			);
+			let kept = (await value) as { id?: unknown; expiresAt?: unknown; parameters?: unknown };
+			if (
+				kept.id !== id || typeof kept.expiresAt !== "string"
+				|| new Date(kept.expiresAt) <= clock() || !Array.isArray(kept.parameters)
+			) return undefined;
+			return new URLSearchParams(kept.parameters as [string, string][]);
+		} catch {
+			return undefined;
+		}
+	}
+
+	async function admitted(authenticated: AuthenticatedSession): Promise<boolean> {
+		try {
+			let { value } = await sessions.use(
+				authenticated,
+				token => dependencies.admission.user(token),
+			);
+			return value.id === authenticated.user.id;
+		} catch (err) {
+			if (err instanceof AdmissionDenied) return false;
+			if (err instanceof GitHubError && err.status === 401) return false;
+			throw err;
+		}
+	}
+
+	function consentPage(
+		authenticated: AuthenticatedSession,
+		authorization: Authorization,
+	): Response {
+		let target = new URL(authorization.redirectUri);
+		let host = target.host;
+		let local = loopback(target);
+		let fields: Record<string, string> = {
+			...Object.fromEntries(parameters(authorization)),
+			consent: consentToken(authenticated.session.id, authorization),
+		};
+		let hidden = Object.entries(fields)
+			.map(([name, value]) => `<input type="hidden" name="${name}" value="${escaped(value)}">`)
+			.join("");
+		let name = escaped(authorization.client.name);
+		let body = `<h1>Connect ${name} to Chopin?</h1>
+<p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
+			escaped(authorization.resource)
+		}. It will be able to:</p>
+<ul>${
+			authorization.scopes.map(scope => `<li>${escaped(SCOPE_WORDS[scope] ?? scope)}</li>`).join("")
+		}</ul>
+<p class="muted">After you approve, Chopin sends you back to ${escaped(host)}.</p>
+${
+			local
+				? `<p class="warn">That address is on this computer: approve only if you just started this from an app you trust here.</p>`
+				: ""
+		}
+<p class="muted">You can disconnect it at any time by signing out of this browser session.</p>
+<form method="post" action="/oauth/authorize">${hidden}
+<button type="submit" name="decision" value="deny">Cancel</button>
+<button type="submit" name="decision" value="approve" class="primary">Approve</button>
+</form>`;
+		return page(`Connect ${authorization.client.name}`, body, 200, [target.origin]);
+	}
+
+	router.on("GET", "/.well-known/oauth-protected-resource/mcp", () => metadata(resourceDocument()));
+	router.on("GET", "/.well-known/oauth-protected-resource", () => metadata(resourceDocument()));
+	function resourceDocument() {
+		return {
+			resource,
+			authorization_servers: [origin],
+			scopes_supported: [...BASELINE],
+			bearer_methods_supported: ["header"],
+			resource_name: "Chopin",
+		};
+	}
+
+	router.on("GET", "/.well-known/oauth-authorization-server", () =>
+		metadata({
+			issuer: origin,
+			authorization_endpoint: `${origin}/oauth/authorize`,
+			token_endpoint: `${origin}/oauth/token`,
+			registration_endpoint: `${origin}/oauth/register`,
+			revocation_endpoint: `${origin}/oauth/revoke`,
+			response_types_supported: ["code"],
+			response_modes_supported: ["query"],
+			grant_types_supported: ["authorization_code", "refresh_token"],
+			code_challenge_methods_supported: ["S256"],
+			token_endpoint_auth_methods_supported: ["none"],
+			revocation_endpoint_auth_methods_supported: ["none"],
+			authorization_response_iss_parameter_supported: true,
+			scopes_supported: [...SCOPES, "offline_access"],
+		}));
+
+	// Registering stores nothing: the client ID carries what was registered, signed, and a client is
+	// stored only once a person approves it. So anyone may register without filling the database.
+	let registrations: number[] = [];
+	router.on("POST", "/oauth/register", async request => {
+		let at = clock().getTime();
+		registrations = registrations.filter(time => time > at - 60_000);
+		if (registrations.length >= REGISTRATIONS_PER_MINUTE) {
+			let response = oauthError(
+				"temporarily_unavailable",
+				"Too many registrations; try again",
+				429,
+			);
+			response.headers.set("retry-after", "60");
+			return response;
+		}
+		registrations.push(at);
+		let read = await bodyText(request);
+		if ("refused" in read) return bodyRefused(read.refused, "invalid_client_metadata");
+		let body: unknown;
+		try {
+			body = JSON.parse(read.text);
+		} catch {
+			return oauthError("invalid_client_metadata", "The body must be a JSON object");
+		}
+		if (!body || typeof body !== "object" || Array.isArray(body)) {
+			return oauthError("invalid_client_metadata", "The body must be a JSON object");
+		}
+		let metadata = body as Record<string, unknown>;
+		let uris = metadata.redirect_uris;
+		if (
+			!Array.isArray(uris) || uris.length === 0 || uris.length > MAX_REDIRECT_URIS
+			|| uris.some(uri => typeof uri !== "string")
+		) {
+			return oauthError("invalid_redirect_uri", "redirect_uris must list one to four URIs");
+		}
+		for (let uri of uris as string[]) {
+			let why = redirectProblem(uri);
+			if (why) return oauthError("invalid_redirect_uri", `${uri.slice(0, 200)} ${why}`);
+		}
+		let grants = metadata.grant_types;
+		if (
+			grants !== undefined
+			&& (!Array.isArray(grants) || !grants.includes("authorization_code")
+				|| grants.some(grant => grant !== "authorization_code" && grant !== "refresh_token"))
+		) {
+			return oauthError(
+				"invalid_client_metadata",
+				"grant_types may hold only authorization_code and refresh_token",
+			);
+		}
+		let responses = metadata.response_types;
+		if (
+			responses !== undefined
+			&& (!Array.isArray(responses) || responses.some(response => response !== "code"))
+		) {
+			return oauthError("invalid_client_metadata", "response_types may hold only code");
+		}
+		let name = typeof metadata.client_name === "string"
+			// Shown on the consent page as plain text: no control characters, and short.
+			? metadata.client_name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, MAX_NAME_LENGTH)
+			: "";
+		let now = clock();
+		let client = {
+			name: name || "An unnamed app",
+			redirectUris: [...new Set(uris as string[])],
+		};
+		let clientId = tokens.client({ ...client, issuedAt: now });
+		if (clientId.length > MAX_CLIENT_ID_LENGTH) {
+			return oauthError(
+				"invalid_client_metadata",
+				"The registration is too large; send fewer or shorter redirect URIs",
+			);
+		}
+		return json({
+			client_id: clientId,
+			client_id_issued_at: Math.floor(now.getTime() / 1_000),
+			client_name: client.name,
+			redirect_uris: client.redirectUris,
+			grant_types: ["authorization_code", "refresh_token"],
+			response_types: ["code"],
+			token_endpoint_auth_method: "none",
+		}, 201);
+	});
+
+	router.on("GET", "/oauth/authorize", (request, url) =>
+		unavailableAsPage(async () => {
+			let resume = single(url.searchParams, "resume");
+			let asked = resume ? await resumed(request, resume) : url.searchParams;
+			if (!asked) {
+				return problem(
+					"This sign-in request has expired",
+					"It waited too long, or another one started in this browser. Start again from the app.",
+				);
+			}
+			let checked = await check(asked);
+			if (checked.kind === "page") return checked.response;
+			if (checked.kind === "redirect") return refusal(checked);
+			let { authenticated, fresh } = await signedIn(request);
+			if (!authenticated || !fresh) {
+				// Back from GitHub and still not signed in afresh: never send the browser round again.
+				if (resume) return problem("Chopin couldn't sign you in", "Start again from the app.");
+				return signInAgain(checked.authorization, authenticated);
+			}
+			let response = await admitted(authenticated)
+				? consentPage(authenticated, checked.authorization)
+				: answer(checked.authorization.redirectUri, {
+					error: "access_denied",
+					error_description: "This Chopin doesn't admit your GitHub account",
+					state: checked.authorization.state,
+				});
+			if (resume) response.headers.append("set-cookie", resumeCookie("", 0));
+			return response;
+		}));
+
+	router.on("POST", "/oauth/authorize", request => unavailableAsPage(() => approve(request)));
+
+	async function approve(request: Request): Promise<Response> {
+		if (!ownOrigin(config, request.headers.get("origin"))) {
+			return problem(
+				"This approval didn't come from Chopin's page",
+				"Start again from the app.",
+				403,
+			);
+		}
+		let form = await formBody(request);
+		if (form instanceof Response) {
+			// The same outcome as every OAuth body, as a page: busy, too slow, too large, or not a form.
+			if (form.status === 503) {
+				let busy = problem("Chopin is busy", "Try approving again in a moment.", 503);
+				busy.headers.set("retry-after", form.headers.get("retry-after") ?? "1");
+				return busy;
+			}
+			return problem(
+				"This approval can't be read",
+				form.status === 408
+					? "It took too long to arrive. Start again from the app."
+					: "Start again from the app.",
+				form.status,
+			);
+		}
+		let checked = await check(form);
+		if (checked.kind === "page") return checked.response;
+		if (checked.kind === "redirect") return refusal(checked);
+		let authorization = checked.authorization;
+		let { authenticated, fresh } = await signedIn(request);
+		let consent = single(form, "consent");
+		if (
+			!authenticated || !fresh || !consent
+			|| !consentMatches(authenticated.session.id, authorization, consent)
+		) {
+			return problem(
+				"This approval has expired",
+				"Approving needs a GitHub sign-in from the last ten minutes. Start again from the app.",
+				403,
+			);
+		}
+		if (single(form, "decision") !== "approve") {
+			return answer(authorization.redirectUri, {
+				error: "access_denied",
+				error_description: "The person declined",
+				state: authorization.state,
+			});
+		}
+		if (!await admitted(authenticated)) {
+			return answer(authorization.redirectUri, {
+				error: "access_denied",
+				error_description: "This Chopin doesn't admit your GitHub account",
+				state: authorization.state,
+			});
+		}
+		let now = clock();
+		let { code, hash } = newCode();
+		let stored = await storage.oauth.approve({
+			id: crypto.randomUUID(),
+			userId: authenticated.user.id,
+			clientId: authorization.client.key,
+			resource: authorization.resource,
+			scopes: authorization.scopes,
+			sessionId: authenticated.session.id,
+			createdAt: now,
+			codeHash: hash,
+			codeChallenge: authorization.challenge,
+			// What the request sent, empty when it sent none: what the redemption must send.
+			redirectUri: authorization.redirectSent ? authorization.redirectUri : "",
+			codeExpiresAt: new Date(now.getTime() + CODE_MS),
+			generation: 0,
+			usedAt: now,
+		}, {
+			id: authorization.client.key,
+			name: authorization.client.name,
+			redirectUris: authorization.client.redirectUris,
+			createdAt: now,
+			usedAt: now,
+		});
+		if (!stored) {
+			// The login signed out, or GitHub refused the person, while this approval was recorded.
+			return answer(authorization.redirectUri, {
+				error: "access_denied",
+				error_description: "Your Chopin sign-in ended before the approval was saved",
+				state: authorization.state,
+			});
+		}
+		return answer(authorization.redirectUri, { code, state: authorization.state });
+	}
+
+	/** A sign-in page that GitHub or storage can't serve just now asks the person to try again. */
+	async function unavailableAsPage(serve: () => Promise<Response>): Promise<Response> {
+		try {
+			return await serve();
+		} catch (err) {
+			let transient = (err instanceof GitHubError && (err.status === 429 || err.status >= 500))
+				|| err instanceof StorageError;
+			if (!transient) throw err;
+			let response = problem(
+				"Chopin can't finish this just now",
+				"GitHub or Chopin's storage didn't answer. Try again in a minute.",
+				503,
+			);
+			response.headers.set("retry-after", "30");
+			return response;
+		}
+	}
+
+	function issued(
+		grant: OAuthGrantRecord,
+		generation: number,
+		now: Date,
+		scopes: readonly string[] = grant.scopes,
+	): Response {
+		let access = tokens.access(grant.id, grant.resource, scopes, now);
+		return json({
+			access_token: access.token,
+			token_type: "Bearer",
+			expires_in: Math.round((access.expiresAt.getTime() - now.getTime()) / 1_000),
+			refresh_token: tokens.refresh(grant.id, generation),
+			scope: scopes.join(" "),
+		});
+	}
+
+	async function redeemCode(form: URLSearchParams, clientId: string): Promise<Response> {
+		let code = single(form, "code");
+		let verifier = single(form, "code_verifier");
+		let redirectUri = single(form, "redirect_uri");
+		let requested = single(form, "resource");
+		if (!code || !isCode(code) || !verifier) {
+			return oauthError("invalid_request", "code and code_verifier are required");
+		}
+		let now = clock();
+		let grant = await storage.oauth.byCode(codeHash(code));
+		if (!grant || grant.clientId !== clientId) {
+			return oauthError("invalid_grant", "The code is not one this app was given");
+		}
+		// Every binding first: a request that can't prove it holds the code's verifier, redirect and
+		// resource changes nothing, so it can't end a grant someone else redeemed.
+		if ((redirectUri ?? "") !== grant.redirectUri) {
+			return oauthError("invalid_grant", "redirect_uri differs from the authorization request's");
+		}
+		if (requested !== undefined && requested !== grant.resource) {
+			return oauthError("invalid_target", "resource differs from the authorization request's");
+		}
+		if (!verifies(verifier, grant.codeChallenge)) {
+			return oauthError("invalid_grant", "code_verifier doesn't match the code_challenge");
+		}
+		if (grant.generation > 0 || grant.endedAt) {
+			// A code redeemed twice: whoever holds the first answer may not be its rightful client.
+			await storage.oauth.revoke(grant.id, now);
+			return oauthError("invalid_grant", "The code was already used");
+		}
+		if (grant.codeExpiresAt <= now) return oauthError("invalid_grant", "The code has expired");
+		if (!await storage.oauth.redeem(grant.id, now)) {
+			await storage.oauth.revoke(grant.id, now);
+			return oauthError("invalid_grant", "The code was already used");
+		}
+		await storage.oauth.useClient(clientId, now);
+		return issued(grant, 1, now);
+	}
+
+	async function refresh(form: URLSearchParams, clientId: string): Promise<Response> {
+		let presented = single(form, "refresh_token");
+		let claims = presented ? tokens.readRefresh(presented) : undefined;
+		if (!claims) return oauthError("invalid_grant", "The refresh token is not one Chopin issued");
+		let requested = single(form, "resource");
+		let scope = single(form, "scope");
+		for (let attempt = 0; attempt < 3; attempt++) {
+			let now = clock();
+			let grant = await storage.oauth.grant(claims.grantId);
+			if (!grant || grant.clientId !== clientId || grant.generation === 0 || grant.endedAt) {
+				return oauthError("invalid_grant", "The grant has ended");
+			}
+			if (grant.resource !== resource) {
+				// Approved for this Chopin at an address it has moved from: connect again here.
+				await storage.oauth.revoke(grant.id, now);
+				return oauthError("invalid_grant", `Chopin's MCP server is now ${resource}; connect again`);
+			}
+			if (requested !== undefined && requested !== grant.resource) {
+				return oauthError("invalid_target", `This grant is for ${grant.resource} only`);
+			}
+			// A narrower scope is honoured in the access token; the grant, and its refresh token, keep
+			// what the person approved (RFC 6749 section 6).
+			if (scope === "") return oauthError("invalid_request", "scope is repeated");
+			let asked = scope?.split(" ").filter(value => value && value !== "offline_access");
+			if (asked?.some(value => !grant.scopes.includes(value))) {
+				return oauthError("invalid_scope", "A refresh can't add scopes the person didn't approve");
+			}
+			// Scopes named, but none Chopin knows: the least a grant holds, as at authorization.
+			let scopes = scope === undefined ? grant.scopes : granted(asked!.join(" "));
+			if (!standing(grant, now)) {
+				await storage.oauth.revoke(grant.id, now);
+				return oauthError("invalid_grant", "The grant has expired; sign in again");
+			}
+			if (claims.generation < grant.generation - 1 || claims.generation > grant.generation) {
+				// An older refresh token: it was stolen, or this client lost track of its own.
+				if (claims.generation < grant.generation) await storage.oauth.revoke(grant.id, now);
+				return oauthError("invalid_grant", "The refresh token was already used");
+			}
+			if (claims.generation === grant.generation - 1) {
+				let rotatedAt = grant.rotatedAt?.getTime() ?? 0;
+				if (now.getTime() - rotatedAt > REFRESH_GRACE_MS) {
+					await storage.oauth.revoke(grant.id, now);
+					return oauthError("invalid_grant", "The refresh token was already used");
+				}
+				// The client lost the answer to its refresh: the same successor, again. Nothing is
+				// written, so a revocation that lands just after this read still holds: every token
+				// answered here reads the grant again at its first use and its next refresh.
+				return issued(grant, grant.generation, now, scopes);
+			}
+			if (await storage.oauth.rotate(grant.id, grant.generation, now)) {
+				await storage.oauth.useClient(clientId, now);
+				return issued(grant, grant.generation + 1, now, scopes);
+			}
+		}
+		return oauthError("temporarily_unavailable", "The grant is changing; try again", 503);
+	}
+
+	router.on("POST", "/oauth/token", async request => {
+		let form = await formBody(request);
+		if (form instanceof Response) return form;
+		let client = registered(single(form, "client_id"));
+		if (!client) return oauthError("invalid_client", "Unknown client_id", 401);
+		try {
+			let grantType = single(form, "grant_type");
+			if (grantType === "authorization_code") {
+				return await redeemCode(form, client.key);
+			}
+			if (grantType === "refresh_token") return await refresh(form, client.key);
+			return oauthError("unsupported_grant_type", "Only authorization_code and refresh_token");
+		} catch (err) {
+			if (err instanceof StorageError) {
+				return oauthError("temporarily_unavailable", "Try again", 503);
+			}
+			throw err;
+		}
+	});
+
+	router.on("POST", "/oauth/revoke", async request => {
+		let form = await formBody(request);
+		if (form instanceof Response) return form;
+		let token = single(form, "token");
+		let client = registered(single(form, "client_id"));
+		if (!token) return oauthError("invalid_request", "token is required");
+		let now = clock();
+		let grantId = tokens.readRefresh(token)?.grantId
+			?? tokens.readAccess(token, resource, now)?.grantId;
+		let grant = grantId ? await storage.oauth.grant(grantId) : undefined;
+		// RFC 7009: an unknown or already ended token is answered as revoked.
+		if (grant && grant.clientId === client?.key) await storage.oauth.revoke(grant.id, now);
+		return json({});
+	});
+
+	return {
+		resource,
+		metadata: resourceMetadata,
+		async accept(token) {
+			let now = clock();
+			let claims = tokens.readAccess(token, resource, now);
+			if (!claims) return undefined;
+			let grant = await storage.oauth.grant(claims.grantId);
+			if (!grant || !standing(grant, now)) return undefined;
+			let held = await login(grant.userId);
+			if (!held || held.user.id !== grant.userId) return undefined;
+			return {
+				user: { id: held.user.id, login: held.user.login, avatarUrl: held.user.avatarUrl },
+				githubToken: held.access.token,
+				scopes: claims.scopes.filter(scope => grant.scopes.includes(scope)),
+			};
+		},
+		async signingOut(sessionId) {
+			await storage.oauth.signOut(sessionId, clock());
+		},
+		sweep: () => storage.oauth.sweep(clock()),
+	};
+}

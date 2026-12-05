@@ -1856,6 +1856,7 @@ if (url) {
 				"075_pool_size",
 				"076_person_machines_revoked",
 				"077_document_os_fixed",
+				"078_oauth",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

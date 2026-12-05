@@ -1,55 +1,105 @@
 # Connect a coding agent over MCP
 
-Connect Claude Code, Codex CLI, or GitHub Copilot CLI to Chopin's HTTP MCP server (`/mcp`) to read, create, edit, decide, and build Chopin documents directly. You do not need a local Chopin server.
+This guide is for developers who want a coding agent to work with Chopin documents. After it, Claude Code, Codex CLI, GitHub Copilot CLI, or Atomic can read, create, edit, decide, and build Chopin documents through Chopin's HTTP MCP server (`/mcp`). You don't need a local Chopin server. To run Chopin itself, see [Self-hosting](self-hosting.md) instead.
 
 > [!IMPORTANT]
-> `/mcp` stays active even when `AGENT=off`. Because callers with push or admin access can edit documents, answer decisions, and start builds, always use HTTPS and protect your bearer token.
+> `/mcp` stays active even when `AGENT=off`. An app you connect can edit documents, answer decisions, and, with your approval, start builds. Connect only apps you trust, and always use HTTPS.
 
 ## Quick setup
 
-Export your Chopin server URL and GitHub token in your shell or user-level agent settings (never commit tokens or place them in a repository `.env`):
+Each client signs in to Chopin with OAuth, so no token goes in a file or an environment variable. Your MCP endpoint is your Chopin's address followed by `/mcp`, for example `https://chopin.example.com/mcp`.
+
+Set your Chopin's address once in your shell:
 
 ```bash
-export CHOPIN_URL="https://your-chopin-instance.example"
-export GITHUB_TOKEN="$(gh auth token)"
+export CHOPIN_URL="https://CHOPIN_HOST"
 ```
 
-Your MCP endpoint is `${CHOPIN_URL%/}/mcp`.
+Replace `CHOPIN_HOST` with your Chopin's host name, for example `chopin.example.com`.
 
-- **Access rules.** MCP auth is separate from browser sessions. Chopin checks your GitHub bearer token against the server allowlist and asks GitHub directly for repository permissions—no GitHub App installation is needed for `/mcp` calls (though browser views and the hosted Planner still need the App installed).
-- **Organization allowlists.** If your server restricts by organization, your token needs `read:org` (classic / `gh auth login`) or **Members: Read-only** (fine-grained), plus SAML SSO approval if your org uses SSO.
-- **`Origin` header.** CLI clients normally omit `Origin`, which Chopin allows. Any sent `Origin` must match the server's configured origin.
+Then follow the steps for your client. When a client first connects, Chopin opens in your browser: sign in with GitHub, check what the app asks for, and click **Approve**. The client keeps the sign-in and renews it.
 
 ### Claude Code
 
-```bash
-claude mcp add --scope user --transport http chopin "${CHOPIN_URL%/}/mcp" \
-  --header "Authorization: Bearer ${GITHUB_TOKEN}"
-```
+1. Add the server:
 
-Claude Code saves the expanded token value; remove and re-add the server whenever your token changes.
+   ```bash
+   claude mcp add --scope user --transport http chopin "${CHOPIN_URL%/}/mcp"
+   ```
+
+2. In a Claude Code session, run `/mcp`, select `chopin`, and authenticate.
 
 ### Codex CLI
 
-```bash
-codex mcp add chopin --url "${CHOPIN_URL%/}/mcp" \
-  --bearer-token-env-var GITHUB_TOKEN
-```
+1. Add the server:
 
-Codex reads `GITHUB_TOKEN` dynamically at connection time.
+   ```bash
+   codex mcp add chopin --url "${CHOPIN_URL%/}/mcp"
+   ```
+
+2. Sign in:
+
+   ```bash
+   codex mcp login chopin
+   ```
 
 ### GitHub Copilot CLI
 
+1. Add the server:
+
+   ```bash
+   copilot mcp add --transport http chopin "${CHOPIN_URL%/}/mcp"
+   ```
+
+2. When the server shows as needing authentication, run `/mcp auth chopin` in a Copilot session.
+
+### Atomic
+
+1. Add the server:
+
+   ```bash
+   atomic mcp add chopin --url "${CHOPIN_URL%/}/mcp"
+   ```
+
+2. Sign in:
+
+   ```bash
+   atomic mcp login chopin
+   ```
+
+### Approval and scopes
+
+Chopin's consent page names the app, the GitHub account it acts as, the address it sends you back to, and what it can do. The following table lists what each scope lets an app do:
+
+| Scope             | What the app can do                                                                                                                                                                                                                     |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `documents:read`  | List and read documents and their decisions                                                                                                                                                                                             |
+| `documents:write` | Create, edit, rename, archive, and restore documents, upload images, and set the plan state and what a document needs                                                                                                                   |
+| `work:start`      | Instruct a Planner, start builds, and drive a build's implementation lifecycle: work that runs on your AI accounts. Answering a decision and orchestrating need it too, with `documents:write`, because an answer can start the Planner |
+
+The following rules apply to every app you connect:
+
+- **Starting work needs its own approval.** A client that names no scope gets `documents:read` and `documents:write`; one that names scopes gets those it names that Chopin knows, plus `documents:read`. The first call that starts work is refused with `insufficient_scope`, and a client that supports it asks you to approve `work:start` with a new sign-in. The scope alone is not enough: a call that starts work also needs your admission and an AI account to pay for it, as in the browser.
+- **Approving needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first, and the GitHub account must be the one you're signed in to Chopin with. A stolen Chopin cookie alone can't connect an app.
+- **What an app holds.** An app gets a Chopin token for `/mcp` alone, never your GitHub token. It lasts an hour and the app renews it. Chopin's own reads of GitHub for you use your Chopin sign-in.
+- **How long a connection lasts.** It ends after 30 days unused, or 90 days after you approved it, and then you approve again.
+- **Disconnecting an app.** Signing out of the browser session you approved it from disconnects every app approved there. An app can also revoke its own connection. A connection works only while you have a Chopin sign-in; if your sign-ins have all ended, the app's calls are refused with the address to sign in again, and work again once you do.
+- **Access rules.** Your GitHub account must pass the server's allowlist. Chopin asks GitHub for your repository permissions with your own sign-in.
+- **`Origin` header.** CLI clients normally omit `Origin`, which Chopin allows. Any sent `Origin` must match the server's configured origin.
+
+### Use a GitHub token instead (deprecated)
+
+Chopin still accepts a GitHub token as `/mcp`'s bearer for clients that can't sign in with OAuth, unless the server's operator turned that off with `MCP_GITHUB_BEARER=deny`. Chopin logs each person who still uses it. If your client can't sign in with OAuth, pass the token from your environment, never written in a file. For example, with Codex CLI:
+
 ```bash
-copilot mcp add --transport http chopin "${CHOPIN_URL%/}/mcp" \
-  --header 'Authorization: Bearer ${GITHUB_TOKEN}'
+codex mcp add chopin --url "${CHOPIN_URL%/}/mcp" --bearer-token-env-var GITHUB_TOKEN
 ```
 
-Keep single quotes around the header so Copilot reads `GITHUB_TOKEN` dynamically.
+With a token, an organization allowlist needs `read:org` (classic token or `gh auth login`) or **Members: Read-only** (fine-grained), plus SAML SSO approval where the organization uses SSO.
 
 ### Verify the connection
 
-Start your coding agent inside a repository checkout and ask:
+To confirm the connection, start your coding agent inside a repository checkout and ask:
 
 ```text
 Use the Chopin list_documents tool to list documents for this repository. Return each document's id, title, and optional description.
@@ -269,10 +319,12 @@ Viewing uploaded images requires a browser session with read access to that docu
 
 ## Troubleshooting
 
-- **HTTP `401`:** Token is invalid or expired. Run `gh auth login`, refresh `GITHUB_TOKEN`, update Claude Code if used, and reconnect.
-- **HTTP `403`:** Account failed the server allowlist or client sent a foreign `Origin` header.
-- **HTTP `503`:** GitHub was unreachable or rate-limited while checking identity, org membership, or role. Check `read:org` / **Members: Read-only** and SAML SSO.
-- **`repository-forbidden`:** Token cannot reach the repository or lacks the required role (read for `list`/`read`/`decisions`; write for mutations). `invoke_planner` also needs a Planner owner or live browser sign-in.
+- **HTTP `401` with "Sign in at …":** The app hasn't signed in, or its sign-in ended. Sign in again from the client (`/mcp` in Claude Code, `codex mcp login chopin`, `/mcp auth chopin`, `atomic mcp login chopin`). If the message says the app's sign-in "has ended or expired", your Chopin sign-ins may all have ended: open Chopin in a browser and sign in.
+- **HTTP `403` with `insufficient_scope`:** The call needs a scope the app wasn't given, usually `work:start`. Sign in again from the client and approve it.
+- **HTTP `403` without a challenge:** Your account failed the server allowlist, or the client sent a foreign `Origin` header.
+- **HTTP `503`:** GitHub was unreachable or rate-limited while Chopin checked your identity, membership or role. Try again shortly.
+- **The consent page says you signed in to GitHub as someone else:** Your browser's GitHub session belongs to another account than your Chopin sign-in. Sign out of Chopin, then start again from the app.
+- **`repository-forbidden`:** Your account cannot reach the repository or lacks the required role (read for `list`, `read` and decisions; write for changes). `invoke_planner` also needs a Planner owner or a live browser sign-in.
 
 Use [creating-chopin-plans](../skills/creating-chopin-plans/SKILL.md) to turn a conversation into a Chopin document and [implementing-chopin-plans](../skills/implementing-chopin-plans/SKILL.md) to build from an approved plan.
 
@@ -281,3 +333,4 @@ Use [creating-chopin-plans](../skills/creating-chopin-plans/SKILL.md) to turn a 
 - [Claude Code MCP servers](https://docs.anthropic.com/en/docs/claude-code/mcp)
 - [Codex CLI MCP servers](https://developers.openai.com/codex/mcp/)
 - [GitHub Copilot CLI MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)
+- [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)

@@ -9,12 +9,15 @@ import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
 import { LocalCredentials } from "./local-store";
 import { AllowedTeams } from "./teams";
+import { problem } from "../oauth/page";
+import { registerOAuthRoutes } from "../oauth/server";
 
 import type { AuthConfig } from "./config";
 import type { SessionEnd } from "./session";
 import type { GitHubApp } from "../github/app";
 import type { GitHub, GitHubConditional } from "../github/client";
 import type { Router } from "../http/router";
+import type { OAuthServer } from "../oauth/server";
 import type { Lease } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 
@@ -61,6 +64,8 @@ export type HostedAuth = {
 	sessions: Sessions;
 	machines: Machines;
 	clock: Clock;
+	/** Chopin's own OAuth authorization server, for `/mcp`; hosted deployments only. */
+	oauth?: OAuthServer;
 };
 
 function headers(): Headers {
@@ -341,6 +346,23 @@ export function registerAuthRoutes(
 	}
 
 	if (!local) {
+		context.oauth = registerOAuthRoutes(router, {
+			config,
+			storage,
+			sessions,
+			admission,
+			clock,
+			signIn: async (path, expectedUser) => {
+				let issued = await attempts.issue(path, expectedUser);
+				let location = github.authorize({
+					clientId: config.clientId,
+					redirectUri,
+					state: issued.state,
+					challenge: issued.challenge,
+				});
+				return redirected(location, 302, [issued.cookie]);
+			},
+		});
 		router.on("GET", "/auth/github", async (_request, url) => {
 			let issued = await attempts.issue(returnPath(url, config.origin));
 			let location = github.authorize({
@@ -389,6 +411,18 @@ export function registerAuthRoutes(
 					verifier: stored.verifier,
 				});
 				let profile = await admission.user(grant.accessToken);
+				if (stored.expectedUser && stored.expectedUser !== profile.id) {
+					// Approving an app needs the signed-in person's own GitHub account, not whichever
+					// one this browser's GitHub session holds.
+					let response = problem(
+						`You signed in to GitHub as ${profile.login}`,
+						"Approving the app needs the GitHub account you're signed in to Chopin with. To connect it as "
+							+ `${profile.login} instead, sign out of Chopin, then start again from the app.`,
+						403,
+					);
+					response.headers.append("set-cookie", clear);
+					return response;
+				}
 				let now = clock();
 				await storage.users.put({ ...profile, now });
 				let session = await sessions.issue(profile.id, grant);
@@ -518,6 +552,10 @@ export function registerAuthRoutes(
 			return json({ error: "origin is not allowed" }, 403);
 		}
 		try {
+			// The apps this login approved are disconnected first, so a sign-out that has to be asked
+			// again never leaves them behind.
+			let signingOut = context.oauth && await sessions.named(request);
+			if (signingOut) await context.oauth!.signingOut(signingOut);
 			await sessions.revoke(request);
 			await local?.logout(request).catch(() => {});
 			let response = empty(204, sessions.clearCookie());
