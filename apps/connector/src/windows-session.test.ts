@@ -248,7 +248,9 @@ test("a provision Windows keeps refusing as busy fails after three tries, saying
 	let base = state();
 	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
 	await expect(sessions.provision()).rejects.toThrow(
-		new SessionFailed(`Windows couldn't create the agent's session: AddUserAsync2 failed ${BUSY}`),
+		new SessionFailed(
+			`Windows couldn't create the agent's session: AddUserAsync2 failed (${BUSY}, Win32 error 1450 ERROR_NO_SYSTEM_RESOURCES)`,
+		),
 	);
 	expect(wxc.calls).toEqual(["provision", "provision", "provision"]);
 	expect(sessionRecords(base)).toEqual([]);
@@ -355,7 +357,7 @@ test("a session MXC says is gone counts as ended, in any language, and one Windo
 	expect(sessionRecords(base)).toEqual([]);
 	// Starting one that is gone is no start.
 	await expect(stale.start(session)).rejects.toThrow(
-		"Windows couldn't start the agent's session: Element nicht gefunden. 0x80070490",
+		"Windows couldn't start the agent's session: Element nicht gefunden. (0x80070490, Win32 error 1168)",
 	);
 	let unfound = windowsSessions({
 		state: base,
@@ -506,7 +508,7 @@ test("MXC's error is read from what it printed", () => {
 			"",
 			`{"error":{"code":"backend_error","message":"No active session exists.","remediation":"Start a session first.","nativeCode":"0x80070520"}}`,
 		),
-	).toBe("No active session exists. Start a session first. 0x80070520");
+	).toBe("No active session exists. (0x80070520, Win32 error 1312) Start a session first.");
 	expect(wxcError("", "plain words\n")).toBe("plain words");
 	expect(wxcError("", "")).toBe("no output");
 });

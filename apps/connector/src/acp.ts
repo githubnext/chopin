@@ -14,6 +14,8 @@ import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./launch-spec";
 import { type NoRoom, type Sandbox, spawnIn } from "./sandbox";
 import { type LaunchLines, launchLines } from "./launch-lines";
+import { mxcError, mxcWords } from "./mxc-error";
+import { shownText } from "./terminal-text";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { background, later } from "./background";
@@ -126,6 +128,17 @@ function agentInfo(answer: unknown): AgentInfo | undefined {
  * of why, its launcher's own words first (see `launchLines`).
  */
 export type AgentFailure = { how: string; stderr?: string; heard?: LaunchLines };
+
+/**
+ * A failed agent's stderr line as a message shows it: where its sandbox couldn't start it, MXC's
+ * error in full (`mxcWords`), else the line, cut to 200 characters.
+ */
+export function failureWords(line: string, masked: (text: string) => string) {
+	let error = mxcError(line);
+	return error
+		? shownText(mxcWords(error), { limit: Number.POSITIVE_INFINITY, masked })
+		: shownText(line.split("\n")[0]!, { limit: 200, masked });
+}
 
 /**
  * Start `command` in its own process group and connect `app` to it over ACP. The connection

@@ -5,7 +5,7 @@ import { appendFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
-import { checkAgent } from "./acp";
+import { checkAgent, failureWords } from "./acp";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
@@ -742,9 +742,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 						`${command[programAt(command)]} didn't answer ACP initialize (${
 							shownText(failed.how, { masked })
 						}${
-							failed.stderr
-								? `: ${shownText(failed.stderr.split("\n")[0]!, { limit: 200, masked })}`
-								: ""
+							failed.stderr ? `: ${failureWords(failed.stderr, masked)}` : ""
 						}), so nothing was paired.`,
 						"Check that it starts in its sandbox (with your --install commands, for an agent that "
 						+ "isn't built in), then run this command again.",
