@@ -34,15 +34,15 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-| Permission                 | What Chopin uses it for                                           |
-| -------------------------- | ----------------------------------------------------------------- |
-| Contents                   | Reading files in Chopin; pool runners push branches.              |
-| Pull requests              | Previewing PRs and Planner PR tools; pool runners open draft PRs. |
-| Workflows                  | Letting pool runners push changes under `.github/workflows`.      |
-| Actions                    | Letting builds and Planners inspect PR workflow runs.             |
-| Checks and Commit statuses | Letting the Planner and builds inspect PR checks and statuses.    |
-| Issues                     | Previewing linked GitHub issues.                                  |
-| Metadata                   | Granted automatically; lets Chopin check user push access.        |
+| Permission                 | What Chopin uses it for                                                                                                                                                                   |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Contents                   | Reading files in Chopin; pool runners push branches.                                                                                                                                      |
+| Pull requests              | Previewing PRs and Planner PR tools; pool runners open draft PRs.                                                                                                                         |
+| Workflows                  | Letting pool runners push changes under `.github/workflows`, only in repositories listed in `GITHUB_APP_WORKFLOW_REPOSITORIES` ([Workflow edits](github-app-identity.md#workflow-edits)). |
+| Actions                    | Letting builds and Planners inspect PR workflow runs.                                                                                                                                     |
+| Checks and Commit statuses | Letting the Planner and builds inspect PR checks and statuses.                                                                                                                            |
+| Issues                     | Previewing linked GitHub issues.                                                                                                                                                          |
+| Metadata                   | Granted automatically; lets Chopin check user push access.                                                                                                                                |
 
 ### Organization permissions
 

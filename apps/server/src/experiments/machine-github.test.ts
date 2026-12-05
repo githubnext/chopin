@@ -138,7 +138,50 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(logged.join("\n")).not.toContain("ghs_1");
 	});
 
-	it("may push workflow files where the App can", async () => {
+	it("gets no Workflows permission where the repository's workflow edits weren't allowed, even where the App has it", async () => {
+		let granted = {
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+			workflows: "write",
+		};
+		for (let launch of ["build", "investigation", "planner"] as const) {
+			for (
+				let allowed of [
+					undefined,
+					() => false,
+					(repository: string) => repository !== "octo-org/score",
+				]
+			) {
+				let github = app(granted);
+				let given = launch === "planner" ? deps(github).value : deps(github, {
+					run: { kind: launch, starter: "alice" },
+				}).value;
+				let grant = await launchGitHubToken(
+					{ ...given, ...(allowed ? { workflowEdits: allowed } : {}) },
+					MACHINE,
+					launch === "planner"
+						? { repository: "octo-org/score", purpose: "planner", document: "D_1" }
+						: { repository: "octo-org/score", purpose: "run", run: "run-1" },
+				);
+				expect("permissions" in grant && grant.permissions).toEqual({
+					contents: "write",
+					pull_requests: "write",
+					metadata: "read",
+				});
+				expect(github.calls).toContain(
+					'token 77 score {"contents":"write","pull_requests":"write","metadata":"read"}',
+				);
+			}
+		}
+	});
+
+	it("may push workflow files where the repository's workflow edits were allowed and the App can", async () => {
+		let asked: string[] = [];
+		let workflowEdits = (repository: string) => {
+			asked.push(repository);
+			return repository === "octo-org/score";
+		};
 		let github = app({
 			contents: "write",
 			pull_requests: "write",
@@ -146,11 +189,24 @@ describe("an App installation token for a launch on a machine", () => {
 			workflows: "write",
 		});
 		let grant = await launchGitHubToken(
-			deps(github, { run: { kind: "build", starter: "alice" } }).value,
+			{ ...deps(github, { run: { kind: "build", starter: "alice" } }).value, workflowEdits },
 			MACHINE,
 			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
 		);
 		expect(grant).toMatchObject({ permissions: { contents: "write", workflows: "write" } });
+		expect(asked).toEqual(["octo-org/score"]);
+		// Allowed edits ask for nothing the App wasn't granted.
+		let without = app();
+		let plain = await launchGitHubToken(
+			{ ...deps(without, { run: { kind: "build", starter: "alice" } }).value, workflowEdits },
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+		);
+		expect("permissions" in plain && plain.permissions).toEqual({
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+		});
 	});
 
 	it("reads its pull request's CI where the installation lets it, and never writes it", async () => {
