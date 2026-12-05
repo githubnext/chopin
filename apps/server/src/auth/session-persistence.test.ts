@@ -464,6 +464,30 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
 	});
 
+	it("ends the refused login alone when another sign-in GitHub refused gets a newer revision from the last writer while GitHub is asked, so its refusal is never taken as the person's", async () => {
+		let leaving: Sessions | undefined;
+		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone({
+			// While GitHub is asked about the phone, the last writer refreshes the phone and stores it.
+			checkToken: async token => {
+				let used = await leaving!.use((await leaving!.resolve(phone.id))!, async current => {
+					if (current === "ghu_rotated_1") throw new GitHubError("Bad credentials", 401);
+					return current;
+				});
+				expect(used.value).toBe("ghu_rotated_3");
+				return github.checkToken(token);
+			},
+		});
+		leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		expect(await leaving.restoreSealed()).toBe(2);
+		let taking = writer();
+		expect(await taking.restoreSealed()).toBe(2);
+		await github.refresh("ghr_laptop");
+		advance(63 * 60_000);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect((await taking.resolve(phone.id))?.access.token).toBe("ghu_rotated_3");
+	});
+
 	it("a refresh the leaving writer stores after the next writer decided to end the login doesn't land, rather than being stored and then deleted", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
