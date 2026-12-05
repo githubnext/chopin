@@ -155,6 +155,7 @@ import {
 	runnerLease,
 	runnerOfKey,
 	savedBeforeUnsentTurn,
+	runnerReleaseTime,
 	spare,
 	spareRunner,
 	spent,
@@ -887,11 +888,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * leased.
 	 */
 	let runnerStates: Map<string, RunnerState> | undefined;
-	/**
-	 * Each pool machine's OS as its labels last said, from storage as runners are read and from each
-	 * connection since: what a runner's release time is read from while its machine is away.
-	 */
-	let knownOs = new Map<string, RunnerOs>();
 	let poolRunnersRead: Promise<void> | undefined;
 	function readPoolRunners() {
 		poolRunnersRead ??= (async () => {
@@ -905,8 +901,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
-				let labels = poolLabels(machine.capabilities);
-				if (labels.ok) knownOs.set(machine.id, labels.labels.os);
 				if (machine.plannerTurn !== undefined) {
 					plannerTurns.set(machine.id, {
 						n: machine.plannerTurn,
@@ -1069,17 +1063,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
 	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
 	/**
-	 * How long a pool machine's runner stays with nothing of its document to do before it is released:
-	 * the operator's time where one is set, else its OS's (`releaseMsFor`), as its connection's labels
-	 * say, or as they last said while it is away (`knownOs`). One whose labels never said an OS, which
-	 * nothing is ever placed on, waits as a Windows runner. Read at once, with no wait, so a runner's
+	 * How long a pool machine's runner stays with nothing of its document to do before it is released
+	 * (`runnerReleaseTime`), from its connection's labels. Read at once, with no wait, so a runner's
 	 * step decides on the state its caller saw.
 	 */
 	function runnerReleaseMs(machineId: string): number {
-		if (options.poolRunnerReleaseMs !== undefined) return options.poolRunnerReleaseMs;
-		let found = poolLabels(connections.newest(machineId)?.about?.capabilities);
-		if (found.ok) knownOs.set(machineId, found.labels.os);
-		return releaseMsFor(knownOs.get(machineId) ?? "windows");
+		return runnerReleaseTime(
+			connections.newest(machineId)?.about.capabilities,
+			options.poolRunnerReleaseMs,
+		);
 	}
 	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written

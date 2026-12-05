@@ -14,6 +14,7 @@
  * runner is spent only once storage says so.
  */
 
+import { poolLabels } from "./pool-labels";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 
 /**
@@ -33,6 +34,20 @@ export const POOL_RUNNER_RELEASE_MS: Readonly<Record<RunnerOs, number>> = Object
  */
 export function releaseMsFor(os: RunnerOs, operatorMs?: number): number {
 	return operatorMs ?? POOL_RUNNER_RELEASE_MS[os];
+}
+
+/**
+ * A runner's release time from its machine's capability labels as its connection gave them now
+ * (`releaseMsFor`). A machine with no connection now, or whose labels name no OS, gets the longest
+ * time, Windows's: nothing is placed on a machine without an OS label, and a machine away closes as
+ * lost before any release time passes, so neither is ever released sooner than it would be.
+ */
+export function runnerReleaseTime(
+	capabilities: readonly string[] | undefined,
+	operatorMs?: number,
+): number {
+	let labels = poolLabels(capabilities);
+	return releaseMsFor(labels.ok ? labels.labels.os : "windows", operatorMs);
 }
 /**
  * How long after its lease a runner takes new work, so no document keeps an old image for long.

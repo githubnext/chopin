@@ -14,6 +14,7 @@ import {
 	POOL_RUNNER_UNSAVED_MS,
 	releaseMsFor,
 	restore,
+	runnerReleaseTime,
 	spareRunner,
 	step,
 } from "./runner-machine";
@@ -612,6 +613,41 @@ describe("a pool runner", () => {
 		let back = step(restored, { type: "planner-attached", saved: true }, 101);
 		expect(back.state).toMatchObject({ planner: "idle" });
 		expect(step(back.state, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS).effects).toEqual([]);
+	});
+
+	test("a runner's release time comes from its connection's OS label, and the longest when it has none", () => {
+		let minute = 60_000;
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"])).toBe(5 * minute);
+		expect(runnerReleaseTime(["os:windows", "arch:x64", "size:8"])).toBe(30 * minute);
+		// No connection now, or labels that name no OS: Windows's time, the longest.
+		expect(runnerReleaseTime(undefined)).toBe(30 * minute);
+		expect(runnerReleaseTime(["arch:x64", "size:8"])).toBe(30 * minute);
+		// An operator's time applies to every case.
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"], 7 * minute)).toBe(7 * minute);
+		expect(runnerReleaseTime(undefined, 7 * minute)).toBe(7 * minute);
+	});
+
+	test("a clock that steps back never releases a quiet runner or ends its Planner sooner", () => {
+		let leased = step(spareRunner(true), {
+			type: "lease",
+			key: "document:d",
+			document: "d",
+			userId: "u",
+			kind: "planner",
+		}, 10 * 60_000);
+		let saved = step(leased.state, { type: "planner-attached", saved: true }, 10 * 60_000);
+		// The clock steps an hour back, then runs on: nothing goes before the release time has passed
+		// on the clock as it now reads.
+		for (let at of [10 * 60_000 - 60 * 60_000, 10 * 60_000 - 1]) {
+			let ticked = step(saved.state, { type: "tick" }, at, 5 * 60_000);
+			expect(ticked.state.vm, String(at)).toBe("open");
+			expect(ticked.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
+		}
+		// A running turn isn't cut by a step back either.
+		let running = step(saved.state, { type: "turn-begin" }, 10 * 60_000);
+		let back = step(running.state, { type: "tick" }, 10 * 60_000 - 60 * 60_000, 5 * 60_000);
+		expect(back.state).toMatchObject({ vm: "open", planner: "running-turn" });
+		expect(back.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
 	});
 
 	test("read back after a restart with its last turn not known saved, a Planner that doesn't attach again in time has its people told before its copy ends and its runner is released", () => {

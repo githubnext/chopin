@@ -43,7 +43,7 @@ export type Connection = {
 	 */
 	protocol?: number;
 	/** What the connector said about its machine as it connected. */
-	about?: About;
+	about: About;
 };
 
 /** A connected machine as its owner sees it in Chopin; every part is optional. */
