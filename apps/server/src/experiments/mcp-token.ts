@@ -160,7 +160,8 @@ function readV2(
 	if (typeof claims !== "object" || claims === null || Array.isArray(claims)) return undefined;
 	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4), so a server rolled
 	// back reads a newer one's tokens. A claim that narrows what a token may do therefore needs a new
-	// version: a server that left it aside would grant more.
+	// version, with its own prefix and signed tag, which this reader refuses: a server that left the
+	// claim aside would grant more.
 	let {
 		aud: said,
 		kind,
