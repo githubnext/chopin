@@ -101,7 +101,18 @@ test.skipIf(!usable)(
 		git(checkout, "init", "-b", "main");
 		writeFileSync(join(checkout, "README.md"), "the repository\n");
 		git(checkout, "add", ".");
-		git(checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "initial");
+		git(
+			checkout,
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-m",
+			"initial",
+		);
 		// Named as GitHub's are, so the connector takes it for a checkout of octo-org/score.
 		let remote = join(scratch, "github.com", "octo-org", "score.git");
 		mkdirSync(join(scratch, "github.com", "octo-org"), { recursive: true });

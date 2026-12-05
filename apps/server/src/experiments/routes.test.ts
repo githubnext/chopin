@@ -1563,6 +1563,7 @@ test(
 		git("init");
 		git("config", "user.name", "Fixture");
 		git("config", "user.email", "fixture@example.test");
+		git("config", "commit.gpgsign", "false");
 		git("remote", "add", "origin", "https://github.com/org/repo.git");
 		await writeFile(join(root, "README.md"), "fixture");
 		git("add", ".");
