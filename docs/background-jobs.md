@@ -208,7 +208,7 @@ Lifecycle, storage, and UI behavior follow these rules:
 
 ## Configuration
 
-Only the exact value `off` disables these environment variables; restarting the server applies changes without deleting stored rows. The following table lists every flag combination:
+Only the exact value `off` turns these features off; restarting the server applies changes without deleting stored rows. The following table lists every flag combination:
 
 | `AGENT` | `BACKGROUND_JOBS` | `WEB_RESEARCH` | Behavior                                                            |
 | ------- | ----------------- | -------------- | ------------------------------------------------------------------- |
