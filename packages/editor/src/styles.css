@@ -4084,9 +4084,9 @@
 		}
 
 		/*
-		 * The hidden toggle keeps its place, so at rest only the label carries
-		 * a fill, reaching to the block's edge; code runs on under the empty
-		 * slot beside it.
+		 * The hidden toggle keeps its place, so at rest only the name and the
+		 * label carry a fill, reaching to the block's edge; code runs on under
+		 * the empty slot beside them.
 		 */
 		& .plan-code-chrome {
 			background: none;
@@ -4096,7 +4096,7 @@
 			content: none;
 		}
 
-		& .plan-code-chrome :is(.plan-code-language, .plan-code-language-label) {
+		& .plan-code-chrome :is(.plan-code-title, .plan-code-language, .plan-code-language-label) {
 			position: relative;
 			background-color: var(--color-page);
 
@@ -4118,6 +4118,18 @@
 				inline-size: calc(var(--spacing) * 1.5);
 				background-color: var(--color-page);
 			}
+		}
+
+		/* The fill runs on from the name, across its margin and the gap, to the label. */
+		& .plan-code-chrome .plan-code-title::after {
+			inline-size: calc(var(--spacing) * 2.5);
+		}
+
+		/* The name's own fade already starts the fill; the label's would dim the name's end. */
+		& .plan-code-chrome
+			.plan-code-title
+			~ :is(.plan-code-language, .plan-code-language-label)::before {
+			content: none;
 		}
 	}
 }
@@ -4461,15 +4473,20 @@
 	color: var(--color-text-tertiary);
 }
 
+/* The name is cut inside it, so the fill it carries at rest, outside its box, is not. */
 .plan-content .plan-code-title {
+	display: flex;
 	min-width: 0;
 	max-inline-size: 16rem;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
 	margin-inline-end: calc(var(--spacing) * 1.5);
 	font-size: var(--text-xs);
 	color: var(--color-text-secondary);
+
+	& > span {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
 }
 
 /* Columns ---------------------------------------------------------------- */
