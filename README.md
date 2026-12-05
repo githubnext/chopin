@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/72a85be8-685f-4d60-9937-b3855b46cebe
 On servers configured with a pool, Chopin runs remote Planners, codebase investigations, and builds on server-managed Linux and Windows virtual machines. You do not install a CLI or connect your own computer.
 
 - **One VM per document.** The first launch for a document claims a ready VM from the pool. Every Planner turn, investigation, and build runs there in its own sandbox (MXC on Linux, Windows isolation sessions on Windows). When done, the VM is retired and replaced.
-- **Per-document OS.** Pick **Linux** or **Windows** in the Chat composer to choose which pool runs a document's work.
+- **One OS per document.** Before you send a document its first message, choose **Linux** or **Windows** in the Chat composer. From that message on, the document's work runs on that OS. To work on the other OS, choose **New document on Windows** (or **Linux**) from the same menu.
 - **Operator-managed sizing.** Operators choose each OS's runner size on the **Runners** page (`/runners`), defaulting to 8 vCPU and 32 GB RAM. The page shows **Running**, **Idle**, and **Queued** counts for Linux and Windows.
 - **Your AI accounts.** Connect your AI accounts once on `/ai-accounts`. Chopin proxies model calls so raw API keys never leave the server.
 

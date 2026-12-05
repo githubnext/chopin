@@ -79,6 +79,18 @@ Tools accept either a document UUID or canonical URL (`/documents/:owner/:reposi
 - **Sessions and deletion.** `Mcp-Session-Id` persists across server restarts and expires after 30 days idle (`session-required` afterward). `list_documents` hides archived documents unless `includeArchived: true`. Permanent deletion is browser-only so a human always confirms it.
 - **Generated descriptions.** `list_documents` and `read_document` include an optional model-generated one-line `description` refreshed lazily in the background; treat it as catalogue metadata, not specification text.
 
+## Choose the OS of a new document
+
+Each document's Planner runs on one OS. To choose it, pass `os` to `create_document`, or on each document of `orchestrate` `open`: `linux` (the default) or `windows`. The OS is fixed from creation, so to work on the other OS, create another document. A retry with the same `idempotencyKey` and another `os` returns `idempotency-conflict`.
+
+For example, to create a document on Windows, add `os` to the `create_document` arguments:
+
+```json
+{ "idempotencyKey": "desktop-app-plan-1", "title": "Desktop app", "os": "windows" }
+```
+
+The example shows only the fields this section is about; `create_document` also requires `repository`, `baseBranch`, `baseCommit`, `brief`, and `plan`.
+
 ## Hand an instruction to the Planner
 
 `invoke_planner` posts an instruction to a document's Planner and returns as soon as it is accepted. On a child document, it posts to the parent's Chat with the child in focus.
@@ -195,13 +207,17 @@ Refusal codes: `conflict`, `member-draft` (a human's draft hold cannot be lifted
 
 ### `set_document_needs`
 
-Sets up to 16 capability labels a pool runner must provide (such as `os:windows` or `tool:verus`), replacing previous needs (`[]` clears them). Pool launches add the server's default OS label unless `needs` names one.
+Sets up to 16 capability labels a pool runner must provide (such as `tool:verus`), replacing previous needs (`[]` clears them). Pool launches add the server's default OS label unless `needs` names one.
+
+A document's OS is fixed once its Planner starts (its first message or turn) or, for a document an agent creates, from creation. After that, a list with no `os:` label keeps the document's OS, a list naming the same OS changes nothing of it, and a list naming another OS returns `os-fixed` with a message such as `This Planner runs on Linux. To use Windows, start a new Planner.`
+
+For example, to require `tool:verus` and keep the document's OS, send:
 
 ```json
-{ "id": "/documents/octo-org/score/release-readiness", "needs": ["os:windows", "tool:verus"] }
+{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
 ```
 
-Refusal codes: `invalid-needs`, `document-archived`, `repository-forbidden`, `document-unavailable`.
+Refusal codes: `invalid-needs`, `os-fixed`, `document-archived`, `repository-forbidden`, `document-unavailable`.
 
 ### `record_plan_source`
 
@@ -222,16 +238,16 @@ Refusal codes: `revision-conflict`, `invalid-plan-source`, `plan-source-unavaila
 
 Manages direct, unarchived, same-repository top-level documents created from an umbrella document (`createdFrom`, up to 200 documents; never grandchildren, nested research children, or archived docs). Pass `id`, `operation`, and that operation's arguments:
 
-| Operation   | Access                   | What it does                                                                                                                                     |
-| ----------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `open`      | Write (not launch token) | Create up to 20 linked top-level documents (`idempotencyKey`, `title`, `brief`, `document`, optional `instruction`) and refresh the index table. |
-| `list`      | Read                     | List created documents with `planner`, `openDecisions`, `build`, and `planState`.                                                                |
-| `read`      | Read                     | Read one `target` document with paginated text (`offset`, `limit`, `column`) and structured `blocks`, `questions`, `comments`, `source`.         |
-| `decisions` | Read                     | Read decisions across all or selected `targets` with optional `status` and `origin` filters.                                                     |
-| `answer`    | Write                    | Settle one decision on a `target` document using `answer_decision` rules.                                                                        |
-| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns.                            |
-| `build`     | Write                    | Start builds for all or selected `targets` (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`) on the runner pool.                  |
-| `index`     | Write                    | Create or refresh `## Documents created from this one` inside the umbrella document.                                                             |
+| Operation   | Access                   | What it does                                                                                                                                              |
+| ----------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `open`      | Write (not launch token) | Create up to 20 linked top-level documents (`idempotencyKey`, `title`, `brief`, `document`, optional `instruction` and `os`) and refresh the index table. |
+| `list`      | Read                     | List created documents with `os`, `planner`, `openDecisions`, `build`, and `planState`.                                                                   |
+| `read`      | Read                     | Read one `target` document with paginated text (`offset`, `limit`, `column`) and structured `blocks`, `questions`, `comments`, `source`.                  |
+| `decisions` | Read                     | Read decisions across all or selected `targets` with optional `status` and `origin` filters.                                                              |
+| `answer`    | Write                    | Settle one decision on a `target` document using `answer_decision` rules.                                                                                 |
+| `instruct`  | Write                    | Send an instruction (≤64 KiB) to all or selected `targets`; interrupts non-human turns and queues behind human turns.                                     |
+| `build`     | Write                    | Start builds for all or selected `targets` (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`) on the runner pool.                           |
+| `index`     | Write                    | Create or refresh `## Documents created from this one` inside the umbrella document.                                                                      |
 
 Targets not directly created from `id` return in `unknown` (or refuse with `target-not-created` on `read` and `answer`).
 
