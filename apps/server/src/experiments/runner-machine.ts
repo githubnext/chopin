@@ -387,6 +387,11 @@ export type PersistedRunner = {
 	connected: boolean;
 	/** Whether its Planner's last turn is saved, as stored; none where that isn't known. */
 	plannerSaved?: boolean;
+	/**
+	 * Storage holds a record of a Planner placed or turning here (`plannerRecord`). A runner leased
+	 * for a build alone has none.
+	 */
+	plannerKnown?: boolean;
 };
 
 /**
@@ -409,9 +414,12 @@ export function restore(persisted: PersistedRunner, now: number): RunnerState {
 		state.vm = "open";
 		state.planner = "starting";
 		// As stored: saved, or ended not saved; not known where a turn had started since, or nothing
-		// was stored.
-		state.saved = persisted.plannerSaved === true;
-		if (persisted.plannerSaved === undefined) state.savedUnknown = true;
+		// was stored. With no record of a Planner here, as on a runner leased for a build alone, the
+		// Planner it may have is ended as conservatively, with nothing of its to tell.
+		state.saved = persisted.plannerKnown === false || persisted.plannerSaved === true;
+		if (persisted.plannerKnown !== false && persisted.plannerSaved === undefined) {
+			state.savedUnknown = true;
+		}
 		state.restoredAt = now;
 		state.loadedAt = now;
 	}
@@ -661,11 +669,14 @@ export function step(
 		effects.push(effect);
 	};
 	let stopping = () => state.pending.some(effect => effect.type === "end-planner-copy");
-	/** End the Planner's copy here: it stops, and what it hadn't saved may go with it. */
+	/**
+	 * End the Planner's copy here: it stops, and what it hadn't saved may go with it. Its people are
+	 * told whenever its last turn isn't known saved, whatever ended it.
+	 */
 	let stop = (dropped: boolean) => {
 		if (state.planner === "none" || stopping()) return;
 		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
-		if (dropped) {
+		if (dropped || !state.saved || state.savedUnknown) {
 			effects.push({
 				type: "notice",
 				notice: state.savedUnknown ? "unconfirmed-dropped" : "unsaved-dropped",
@@ -878,8 +889,7 @@ export function step(
 				break;
 			}
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
-			// so its document's next turn may start here. Its people are told if its last turn wasn't
-			// known saved, as for a machine lost, since what it hadn't saved goes with the copy.
+			// so its document's next turn may start here.
 			if (
 				state.planner === "starting" && state.restoredAt !== undefined
 				&& now - state.restoredAt
@@ -887,7 +897,7 @@ export function step(
 			) {
 				delete state.restoredAt;
 				delete state.reported;
-				stop(!state.saved);
+				stop(false);
 			}
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
 				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined

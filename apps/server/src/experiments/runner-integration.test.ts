@@ -511,6 +511,34 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
+	it("a runner leased for a build alone, read back after a restart, tells nobody about a Planner it never had", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+			await env.runtime.pool.asked({
+				id: "b1",
+				user: "U_member",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			} as never, env.channel.id);
+			await m1.pollWork();
+			env.builds.get("b1")!.state = "running";
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).lease).toBeDefined();
+			await env.restart();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			await env.runtime.sweep();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			let told = env.notices.map(([, text]) => text);
+			expect(told).not.toContain(NOTICES["restart-unconfirmed"]());
+			expect(told).not.toContain(NOTICES["machine-lost-unsaved"]());
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("M4. a runner read back closing keeps the Planner its connector says it runs, rather than telling it to stop", async () => {
 		let env = await poolServer();
 		try {

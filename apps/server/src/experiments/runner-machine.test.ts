@@ -597,12 +597,28 @@ describe("a pool runner", () => {
 				spent: false,
 				draining: false,
 				connected: true,
+				plannerKnown: true,
 				...(plannerSaved === undefined ? {} : { plannerSaved }),
 			}, 100);
 			let late = step(restored, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS);
 			expect(late.effects.map(effect => effect.type)).toEqual(["end-planner-copy", "notice"]);
 			expect(late.effects[1]).toMatchObject({ notice });
 		}
+	});
+
+	test("read back after a restart with no record of a Planner, as a runner leased for a build alone, ends the Planner it may have by the deadline and tells nobody", () => {
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+			plannerKnown: false,
+		}, 100);
+		let late = step(restored, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS);
+		expect(late.effects.map(effect => effect.type)).toEqual(["end-planner-copy"]);
+		// Gone instead, it tells nobody either.
+		expect(step(restored, { type: "gone", why: "lost" }, 101).effects.map(effect => effect.type))
+			.not.toContain("notice");
 	});
 
 	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {
