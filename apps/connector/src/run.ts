@@ -606,6 +606,8 @@ export async function runWork(
 				...agentAi,
 				...(github ? githubEnvironment(github, repository) : {}),
 				...(mcp ? { CHOPIN_MCP_TOKEN_FILE: mcp.file } : {}),
+				// Where a build adds the worktrees beside its repository, as its prompt names it too.
+				...(implementation ? { CHOPIN_RUN_WORKTREES: worktrees.extras } : {}),
 			},
 			onStart: failure => {
 				startLines = failure?.heard?.lines(text => redacted(text, secrets())) ?? [];
