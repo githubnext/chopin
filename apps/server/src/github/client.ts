@@ -607,17 +607,14 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		clientSecret: string;
 		accessToken: string;
 	}): Promise<void> {
-		let response = await this.#applicationToken(
+		let status = await this.#applicationToken(
 			"DELETE",
 			input,
 			"GitHub token revocation is unavailable",
 		);
 		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
-		if (response.ok || response.status === 404 || response.status === 422) return;
-		throw new GitHubError(
-			"GitHub didn't revoke the token",
-			response.status >= 500 ? 502 : response.status,
-		);
+		if ((status >= 200 && status < 300) || status === 404 || status === 422) return;
+		throw new GitHubError("GitHub didn't revoke the token", status >= 500 ? 502 : status);
 	}
 
 	async checkToken(input: {
@@ -625,28 +622,30 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		clientSecret: string;
 		accessToken: string;
 	}): Promise<boolean> {
-		let response = await this.#applicationToken(
+		let status = await this.#applicationToken(
 			"POST",
 			input,
 			"GitHub's token check is unavailable",
 		);
-		if (response.ok) return true;
-		if (response.status === 404) return false;
+		if (status === 200) return true;
+		if (status === 404) return false;
 		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed").
-		throw new GitHubError(
-			"GitHub didn't check the token",
-			response.status >= 500 ? 502 : response.status,
-		);
+		throw new GitHubError("GitHub didn't check the token", status >= 500 ? 502 : status);
 	}
 
-	/** A user's token sent to GitHub's `/applications/{client_id}/token` with the App's own credentials. */
+	/**
+	 * Sends a user's token to GitHub's `/applications/{client_id}/token` with the App's own
+	 * credentials, and returns the status GitHub answered with. The answer's body, which can echo the
+	 * token, is never read.
+	 */
 	async #applicationToken(
 		method: "POST" | "DELETE",
 		input: { clientId: string; clientSecret: string; accessToken: string },
 		unavailable: string,
-	): Promise<Response> {
+	): Promise<number> {
+		let response: Response;
 		try {
-			return await this.#fetch(
+			response = await this.#fetch(
 				new URL(`/applications/${encodeURIComponent(input.clientId)}/token`, this.#endpoints.api),
 				{
 					method,
@@ -665,6 +664,8 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		} catch {
 			throw new GitHubError(unavailable);
 		}
+		await response.body?.cancel().catch(() => {});
+		return response.status;
 	}
 
 	async #token(parameters: Record<string, string>, refreshing: boolean): Promise<GitHubTokenGrant> {

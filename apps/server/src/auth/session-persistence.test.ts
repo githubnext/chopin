@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { StorageError } from "../storage/errors";
 import { Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
@@ -270,7 +271,7 @@ describe("encrypted hosted sessions", () => {
 		await Bun.sleep(5);
 		expect(settled).toBe(false);
 		write.resolve();
-		expect(await settling).toBe(true);
+		expect(await settling).toEqual([]);
 		expect((await using)?.access.token).toBe("ghu_rotated");
 		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(2);
 		let taking = new Sessions(storage, true, clock, { persistence });
@@ -278,20 +279,40 @@ describe("encrypted hosted sessions", () => {
 		expect((await taking.forUser("U_test"))?.access.token).toBe("ghu_rotated");
 	});
 
-	it("a stopping process waits for a refresh under way only so long, and says it gave up", async () => {
-		let { storage, clock, advance } = await fixture();
+	it("a stopping process waits for a refresh under way only so long, and names the sign-in it gave up on", async () => {
+		let { storage, issued, clock, advance } = await fixture();
 		let leaving = new Sessions(storage, true, clock, {
 			persistence,
 			refresh: () => new Promise<GitHubTokenGrant>(() => {}),
 		});
-		expect(await leaving.settled(0)).toBe(true);
+		expect(await leaving.settled(0)).toEqual([]);
 		expect(await leaving.restoreSealed()).toBe(1);
 		advance(grant.accessExpiresIn * 1_000 - 60_000);
 		void leaving.forUser("U_test");
 		leaving.stopRefreshing();
 		let started = performance.now();
-		expect(await leaving.settled(20)).toBe(false);
+		expect(await leaving.settled(20)).toEqual([issued.id]);
 		expect(performance.now() - started).toBeLessThan(1_000);
+	});
+
+	it("a stopping process names a sign-in whose refreshed tokens storage couldn't keep, nor end", async () => {
+		let { storage, issued, clock, advance } = await fixture();
+		let leaving = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => ({ ...grant, accessToken: "ghu_rotated", refreshToken: "ghr_rotated" }),
+		});
+		expect(await leaving.restoreSealed()).toBe(1);
+		storage.sessions.rotate = async () => {
+			throw new Error("database unavailable");
+		};
+		storage.sessions.delete = async () => {
+			throw new Error("database unavailable");
+		};
+		advance(grant.accessExpiresIn * 1_000 - 60_000);
+		let using = leaving.forUser("U_test").catch(() => undefined);
+		leaving.stopRefreshing();
+		expect(await leaving.settled(5_000)).toEqual([issued.id]);
+		expect(await using).toBeUndefined();
 	});
 
 	it("a refresh token the last writer spent, whose answer was never stored, ends that login alone: no refusal is recorded, and the person's other logins keep working", async () => {
@@ -360,6 +381,104 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
 		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
+	});
+
+	it("leaves a login whose refresh token GitHub refused as it is, ending nothing and recording nothing, where storage can't say whether a newer one was kept", async () => {
+		for (
+			let unsure of [
+				"storage can't be read",
+				"storage keeps a revision this process can't open",
+			] as const
+		) {
+			let storage = new MemoryStorage();
+			let now = new Date("2026-08-13T12:00:00.000Z");
+			let clock = () => now;
+			await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+			let github = new GitHubTokens();
+			let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+			let laptop = await leaving.issue("U_test", github.grant("laptop"));
+			let taking = new Sessions(storage, true, clock, {
+				persistence,
+				refresh: github.refresh,
+				checkToken: github.checkToken,
+			});
+			expect(await taking.restoreSealed()).toBe(1);
+			// The leaving writer refreshes the laptop's tokens and stores them after the next writer
+			// restored the login.
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+			expect((await leaving.resolve(laptop.id))?.access.token).toBe("ghu_rotated_1");
+			let get = storage.sessions.get.bind(storage.sessions);
+			if (unsure === "storage can't be read") {
+				storage.sessions.get = async () => {
+					throw new StorageError("unavailable", "database unavailable");
+				};
+			} else {
+				let kept = (await get(laptop.id, clock()))!.credentials!;
+				expect(
+					await storage.sessions.rotate(laptop.id, kept.revision, {
+						...kept,
+						revision: kept.revision + 1,
+						ciphertext: new Uint8Array(64),
+					}),
+				).toBe(true);
+			}
+			await expect(taking.resolve(laptop.id)).rejects.toBeInstanceOf(StorageError);
+			expect({ unsure, refused: await storage.githubRefusals.refusedAt("U_test") })
+				.toEqual({ unsure, refused: undefined });
+			expect(await get(laptop.id, clock())).toBeDefined();
+			if (unsure === "storage can't be read") {
+				// Storage answers again: the login goes on with what the leaving writer stored.
+				storage.sessions.get = get;
+				expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_rotated_1");
+			}
+		}
+	});
+
+	it("takes the token the last writer stored while GitHub was asked about the person, rather than ending the login", async () => {
+		let leavingUse: Promise<unknown> = Promise.resolve();
+		let write = Promise.withResolvers<void>();
+		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone({
+			// The leaving writer's late answer lands while GitHub is asked about the phone.
+			checkToken: async token => {
+				write.resolve();
+				await leavingUse;
+				return github.checkToken(token);
+			},
+		});
+		let taking = writer();
+		expect(await taking.restoreSealed()).toBe(2);
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		expect(await leaving.restoreSealed()).toBe(2);
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		storage.sessions.rotate = async (...args) => {
+			await write.promise;
+			return rotate(...args);
+		};
+		advance(63 * 60_000);
+		// GitHub spends the laptop's refresh token for the leaving writer, whose write waits.
+		leavingUse = leaving.resolve(laptop.id);
+		await Bun.sleep(1);
+		expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_rotated_2");
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
+		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+	});
+
+	it("asks GitHub about at most the three newest other logins of a person, and takes three refused as their refusal", async () => {
+		let { storage, clock, advance, github, laptop, writer } = await laptopAndPhone();
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		for (let name of ["tablet", "desktop", "studio"]) {
+			advance(60_000);
+			await leaving.issue("U_test", github.grant(name));
+		}
+		let taking = writer();
+		expect(await taking.restoreSealed()).toBe(5);
+		github.revokeAuthorization();
+		advance(60 * 60_000);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(github.checked).toEqual(["ghu_studio", "ghu_desktop", "ghu_tablet"]);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
+		expect(await storage.sessions.sealed(clock())).toEqual([]);
 	});
 
 	it("ends the login alone, recording no refusal, where GitHub can't say whether the person's authorization stands", async () => {
