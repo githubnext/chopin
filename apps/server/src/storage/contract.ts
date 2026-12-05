@@ -225,6 +225,12 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(await sealed()).toEqual([newer, older]);
 				await storage.sessions.delete(newer.id);
 				expect((await sealed()).map(found => found.id)).toEqual([older.id]);
+				// GitHub refused this person's authorization since they last signed in: none of theirs is
+				// restored, though a row's delete failed, until they sign in again.
+				expect(await storage.githubRefusals.refuse(userId, now, older.createdAt)).toBe(true);
+				expect(await sealed()).toEqual([]);
+				await storage.githubRefusals.signedIn(userId, new Date(now.getTime() + 1));
+				expect((await sealed()).map(found => found.id)).toEqual([older.id]);
 			} finally {
 				await storage.close();
 			}
