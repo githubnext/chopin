@@ -152,7 +152,7 @@ export function publicKeyFromRaw(raw: string): KeyObject {
 	}
 	let y = Buffer.from(bytes);
 	y[31] = y[31]! & 0x7f;
-	if (BigInt(`0x${Buffer.from(y).reverse().toString("hex")}`) >= ED25519_P) {
+	if (BigInt(`0x${Buffer.from(y.toReversed()).toString("hex")}`) >= ED25519_P) {
 		throw new TypeError("An Ed25519 public key's encoding must be canonical");
 	}
 	if (SMALL_ORDER.some(point => point.equals(y))) {
