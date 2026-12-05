@@ -636,6 +636,54 @@ describe("the connection a document is fetched over", () => {
 		}
 	});
 
+	test("connects directly, and checks the certificate, whatever the process's proxy and TLS settings", async () => {
+		let { server, hosts } = serve("127.0.0.1");
+		let asked: string[] = [];
+		let proxy = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, data) {
+					asked.push(data.toString().split("\r\n", 1)[0]!);
+					socket.end();
+				},
+			},
+		});
+		let names = [
+			"HTTPS_PROXY",
+			"https_proxy",
+			"HTTP_PROXY",
+			"http_proxy",
+			"ALL_PROXY",
+			"all_proxy",
+		];
+		let saved = Object.fromEntries(
+			[...names, "NO_PROXY", "no_proxy", "NODE_TLS_REJECT_UNAUTHORIZED"].map(name => [
+				name,
+				process.env[name],
+			]),
+		);
+		try {
+			for (let name of names) process.env[name] = `http://127.0.0.1:${proxy.port}`;
+			delete process.env.NO_PROXY;
+			delete process.env.no_proxy;
+			process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+			let url = new URL(`https://client.test:${server.port}/app.json`);
+			let response = await connectPinned(url, "127.0.0.1", AbortSignal.timeout(5_000), client.cert);
+			expect(response.status).toBe(200);
+			await expect(connectPinned(url, "127.0.0.1", AbortSignal.timeout(5_000))).rejects.toThrow();
+			expect(asked).toEqual([]);
+			expect(hosts).toEqual([`client.test:${server.port}`]);
+		} finally {
+			for (let [name, value] of Object.entries(saved)) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			proxy.stop(true);
+			server.stop(true);
+		}
+	});
+
 	test("refuses a trusted certificate for another host, and one it doesn't trust", async () => {
 		let { server, hosts } = serve("127.0.0.1");
 		try {
