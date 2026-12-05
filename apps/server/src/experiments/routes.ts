@@ -3392,10 +3392,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * A short-lived credential with which a pool machine's Planner backend attaches one document over
-	 * `/api/v1/agent`: only a document the pool placed on the machine, named by its id, for the
-	 * person whose request placed it there, who must be able to write it, asked with their own live
-	 * sign-in. No machine reads GitHub as itself, and a person's own machine runs no Planner. Under
-	 * AUTH_MODE=local there is no such credential to issue.
+	 * `/api/v1/agent`: only a document the pool placed on the machine, named by its id, or by the
+	 * address its Planner poll told the machine (`toldAddress`), for the person whose request placed
+	 * it there, who must be able to write it, asked with their own live sign-in. No machine reads
+	 * GitHub as itself, and a person's own machine runs no Planner. Under AUTH_MODE=local there is no
+	 * such credential to issue.
 	 */
 	route("POST", "/api/connector/planner", async request => {
 		let planners = options.planners;
@@ -3406,8 +3407,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { document } = z.object({ document: z.string().min(1).max(2048) }).strict().parse(
 			await body(request),
 		);
-		if (!isChannelId(document)) fail("not-found");
-		let channel = await placedDocument(document);
+		let id = isChannelId(document) ? document : await toldAddress(machine.id, document);
+		if (!id) fail("not-found");
+		let channel = await placedDocument(id);
 		let requester = plannerRequester(machine.id, channel);
 		if (
 			requester === undefined
@@ -5705,6 +5707,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function target(connection: Connection, documentId: string) {
 		if (!isPool(connection)) fail("repository-forbidden");
 		return placedDocument(documentId);
+	}
+	/**
+	 * The id of the document whose Planner `machineId` was told to run at `address`, as its Planner
+	 * poll told it (`plannerDocuments`). chopin 0.0.68 and before renew a running Planner's credential
+	 * by that address. Only the documents told to this machine are looked at, so an address says
+	 * nothing of any other document, and one whose Planner was taken from the machine is not found.
+	 */
+	async function toldAddress(machineId: string, address: string): Promise<string | undefined> {
+		for (let documentId of dispatched.get(machineId)?.keys() ?? []) {
+			let channel = await auth.storage.channels.get(documentId);
+			if (!channel) continue;
+			let told = await documentUrl(channel, auth.storage.channels).catch(() => undefined);
+			if (told && new URL(told, auth.config.origin).href === address) return documentId;
+		}
+		return undefined;
 	}
 	/** A document as a pool machine reaches it: the document alone, live. */
 	async function placedDocument(documentId: string) {

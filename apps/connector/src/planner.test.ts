@@ -2437,3 +2437,62 @@ test.skipIf(process.platform === "win32")(
 	},
 	30_000,
 );
+
+test.skipIf(process.platform === "win32")(
+	"a running Planner's credential is renewed by the document's id, and the Planner runs on",
+	async () => {
+		let asked: unknown[] = [];
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				if (new URL(request.url).pathname !== "/api/connector/planner") {
+					return new Response(null, { status: 503 });
+				}
+				let body = (await request.json()) as { document: string };
+				asked.push(body);
+				// As Chopin answers a document it doesn't know by that name.
+				if (body.document !== "D_1") return Response.json({ error: "not-found" }, { status: 404 });
+				return Response.json({
+					token: `chopin_p_${String(asked.length).padStart(43, "P")}`,
+					// The launch's credential is due for renewal at once; the next one isn't.
+					expiresAt: Date.now() + (asked.length === 1 ? 5 * 60_000 + 200 : 15 * 60_000),
+					document: { id: "D_1", repository: "octo-org/score", url: document },
+					guest: true,
+				});
+			},
+		});
+		let origin = `http://127.0.0.1:${chopin.port}`;
+		let document = `${origin}/documents/octo-org/score/plan`;
+		let state = await realpath(await mkdtemp(join(scratch, "renewal-state-")));
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
+		await writeFile(script, STAYING_BACKEND);
+		let quiet = { write: () => true };
+		let abort = new AbortController();
+		let serving = servePlanners({
+			url: origin,
+			machine: MACHINE,
+			documents: [{ id: "D_1", url: document }],
+			command: [process.execPath, script, log],
+			checkouts: localCheckouts({ "octo-org/score": await checkout() }),
+			directory: state,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			sandbox: hostSandbox(),
+		});
+		try {
+			await until(async () => asked.length >= 2, 15_000);
+			// Long enough for a backend stopped by its renewal to have started again.
+			await Bun.sleep(1_500);
+			expect(asked).toEqual([{ document: "D_1" }, { document: "D_1" }]);
+			expect((await entries(log)).filter(entry => entry.pid)).toHaveLength(1);
+			expect((await entries(log)).filter(entry => entry.stopped)).toEqual([]);
+		} finally {
+			abort.abort();
+			await serving;
+			await chopin.stop(true);
+		}
+	},
+	30_000,
+);

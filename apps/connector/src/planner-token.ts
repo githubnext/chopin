@@ -2,6 +2,7 @@ import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, plannerCredential } from "./machine";
 import { transient } from "./reconnect";
 import { later, removeQuietly } from "./background";
+import { ConnectorError } from "./mcp";
 
 /** A Planner credential opens links for 15 minutes; this one is replaced 5 before that ends. */
 export const RENEW_PLANNER_BEFORE_MS = 5 * 60_000;
@@ -126,7 +127,16 @@ export async function plannerTokenFile(options: {
 				stopped = true;
 				await removeQuietly(file);
 				if (guest) {
-					ending.abort(new Error("Chopin no longer runs this Planner here, so it stopped."));
+					// Said as Chopin refused it: a refusal that isn't the Planner leaving would otherwise
+					// read as one, and the backend that starts again would be stopped again unseen.
+					let why = error instanceof ConnectorError
+						? error.said ?? error.code
+						: error instanceof Error
+						? error.message
+						: String(error);
+					ending.abort(
+						new Error(`Chopin refused this Planner's new credential (${why}), so it stopped.`),
+					);
 				}
 			}
 		}
