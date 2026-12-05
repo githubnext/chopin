@@ -385,6 +385,8 @@ Three more checks passed:
 - **Grants (15):** a refusal that GitHub makes and Chopin learns later ends them, with and without the webhook.
 - **Invariant 12:** it holds under the held-login rule, assuming every renewal that can happen eventually does.
 
+**Deploys under the current rule.** That rule holds a login only while the work running at sign-out runs. With a deploy added to its model, invariants 5, 6, 11 and 12 hold, as long as the held state and the work resting on each held login are stored durably, as this design does. The failing control keeps the held state only in memory: a deploy then loses a held login while its turn runs, and that turn's token renewal goes from allowed to refused. That breaks 11, and it is the outage again.
+
 ### Launch tokens
 
 Each launch token is an OAuth access token minted by token exchange ([RFC 8693](https://datatracker.ietf.org/doc/html/rfc8693)) at `/oauth/token`.
@@ -1071,10 +1073,10 @@ The check covers every interleaving within those bounds, but it is not a proof f
        - a `PATCH` with `force: true`;
        - re-reading the ref after any lost answer;
        - re-reading only after a lost Create or compare-and-swap.
-   - 4b. **`prBranches(doc)` grows only from the document's own pull requests (checked on a small model):** those `open_pull_request` opened for it, or whose head it owns. Another document's creation of the ref, or the document's own delete, takes it out; the check needs both. Failing control: `open_pull_request` on any head.
-   - 4c. **No workflow change reaches GitHub through a launch** unless the repository's workflow edits were allowed (checked on a small model).
+   - 4b. **`prBranches(doc)` grows only from the document's own pull requests (checked on a small model):** those `open_pull_request` opened for it, or whose head it owns. Another document's creation of the ref, or the document's own delete, takes it out; the design has both. Failing control: `open_pull_request` on any head, which broke the check that no launch writes another document's branch, in the earlier ref-policy model.
+   - 4c. **No workflow change through a launch** unless the repository's workflow edits were allowed (checked on a small model): no workflow commit new to GitHub reaches it, and no existing or stacked workflow commit reaches a branch or runs.
      - **New workflow commits** are covered by a write token without `workflows`: the VM's from phase W, and the proxy's.
-     - **Existing commits and commits stacked on them** are covered by the proxy's staging check with the base-branch rule from phase 3. The check is exhaustive over the staging path. Before phase 3, this case is a remaining risk.
+     - **Existing commits and commits stacked on them** are covered by the proxy's staging check with the base-branch rule from phase 3. The check is exhaustive over the staging path, within its bounds. Before phase 3, this case is a remaining risk.
      - **Failing controls:**
        - a token with `workflows`;
        - GitHub's commit-level check alone, which accepts a commit stacked on an existing workflow edit;
@@ -1082,17 +1084,17 @@ The check covers every interleaving within those bounds, but it is not a proof f
    - 4d. **End to end, a launch never causes a write to the default branch or to another document's branch.** That includes writes through workflows it triggers. It has two halves.
      - **The default branch (checked on a small model).**
        - It holds under the assumption that no workflow triggered by a push to a non-default branch, or by a same-repository pull request, has write permissions or write secrets.
-       - It also holds without that assumption when a ruleset on the default branch closes both of `GITHUB_TOKEN`'s paths, its pushes and its merges. Both forms of that ruleset were checked, with merges and approvals by `GITHUB_TOKEN`: restricting updates to bypass actors without GitHub Actions, and requiring an approval with GitHub Actions unable to give one.
+       - It also holds without that assumption when a ruleset on the default branch closes both of `GITHUB_TOKEN`'s paths, its pushes and its merges. Both forms of that ruleset were checked, with merges by `GITHUB_TOKEN`, and approvals only by people: restricting updates to bypass actors without GitHub Actions, and requiring an approval with GitHub Actions unable to give one. The approval form assumes Chopin's App can't approve, which is why [Remaining risks](#remaining-risks) prefers the restrict form.
        - Failing controls: no ruleset with a workflow that merges; and, without the assumption, a new branch at an older commit whose push workflow writes the default branch.
      - **Another document's branch.**
        - With only the default-branch ruleset it does not hold: a workflow triggered by one document's push sets another document's branch. So this half needs the assumption.
-       - With a ruleset on every branch that Chopin's App and people bypass and GitHub Actions doesn't, it holds without the assumption (checked on a small model, with 4a's no-clobber check included).
+       - With a ruleset on every branch that Chopin's App and people bypass and GitHub Actions doesn't, it holds without the assumption (checked on a small model at a smaller bound than the other ref-policy checks, with 4a's no-clobber check included).
        - See [Remaining risks](#remaining-risks).
-5. **Revocation (checked on a small model).**
+5. **Revocation (checked on a small model, under the current held-login rule and across a deploy).**
    - After `EndLaunch(l)` or `RevokeMachine(m)` commits, no `Use` of a token of `l` or `m` is accepted.
    - After `RemoveUser(u)` at time τ, no `Use` with `sub = u` is accepted after τ + 30 s.
    - After `RevokeGrant(g)`, no token of `g` is accepted.
-6. **A sign-out is not a revocation (checked on a small model).**
+6. **A sign-out is not a revocation (checked on a small model, under the current held-login rule and across a deploy).**
    - `SignOut(s)` alone ends no running work, and a turn running at that moment completes.
    - After `SignOutEverywhere(p)` commits, or after Chopin learns of `GitHubRevokes(p)`, no launch or grant resting on `p` is live, and none of their tokens is accepted.
 7. **Held logins are bounded (checked on a small model).** A login with no cookie is kept only while work that was running at its sign-out is still running.
@@ -1111,8 +1113,8 @@ The check covers every interleaving within those bounds, but it is not a proof f
       - **What would close it, for a later phase (not this design):**
         - sender-constrained refresh tokens (DPoP, [RFC 9449](https://datatracker.ietf.org/doc/html/rfc9449)) for every client, so a stolen token is useless without the client's key;
         - or a shorter grace, with reuse allowed only from the same client instance, for example one bound to a per-installation key.
-11. **A deploy changes no decision, beyond the admission cache (checked on a small model).** A `Deploy` never turns a refusal into an acceptance. It turns an acceptance into a refusal only inside the 30-second grace of invariant 5.
-12. **Liveness (checked on a small model, assuming every renewal that can happen eventually does).** A launch that stays live on a live machine for an admitted person, whose authorization GitHub keeps, keeps obtaining tokens across any number of `Deploy`s, and across `SignOut`s while the work running at the sign-out runs. After that work, and its save, end, a launch resting on a held login stops renewing (invariant 7). The deploy side was checked in the first model of phase 1, and the held-login side in the second. This is the outage, stated as a property.
+11. **A deploy changes no decision, beyond the admission cache (checked on a small model, under the current held-login rule).** A `Deploy` never turns a refusal into an acceptance. It turns an acceptance into a refusal only inside the 30-second grace of invariant 5.
+12. **Liveness (checked on a small model, assuming every renewal that can happen eventually does).** A launch that stays live on a live machine for an admitted person, whose authorization GitHub keeps, keeps obtaining tokens across any number of `Deploy`s, and across `SignOut`s while the work running at the sign-out runs. After that work, and its save, end, a launch resting on a held login stops renewing (invariant 7). It was checked under the current held-login rule with a deploy in the model, so the deploy side and the held-login side hold together. This is the outage, stated as a property.
 13. **Consent binds the code.** A code is issued only after consent for the exact person, client, redirect, resource and scopes, given within 10 minutes of a GitHub authorization. A code is single-use and PKCE-bound, and the token endpoint's `resource` equals the one at authorize.
 14. **`work:start` is decided at use time,** from a live turn or the person's admission and paying accounts, never from a token's claim alone.
 15. **Grants end (checked on a small model, with and without the webhook).** A grant ends on revoke, on sign out everywhere, on the sign-out of the session that approved it, at 90 days, and once Chopin has learned of a refusal. It is never used after any of these. Learning of a refusal is a step of its own: the webhook, or the person's next login refresh.
