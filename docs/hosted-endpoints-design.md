@@ -335,7 +335,7 @@ So a pool launch's document-scoped credential rests on the person's **login**, w
 
 - **No new turns.** A held login admits no new turn, whoever asks.
 - **A teammate's message** moves the Planner to that teammate once the running work ends, as an idle Planner moves today ([Moving an idle Planner](agent-connection.md#moving-an-idle-planner)). So teammates' turns can't extend a held login.
-- **When the work ends,** the held login is deleted once the work, and its save, end. The Planner then follows the idle rule as any Planner does: its runner releases after its idle time (5 minutes on Linux, 30 on Windows), and the next message moves it, as a signed-in person's Planner.
+- **When the work ends,** the held login is deleted after the work and its save end. The Planner then follows the idle rule as any Planner does: its runner releases after its idle time (5 minutes on Linux, 30 on Windows), and the next message moves it, as a signed-in person's Planner.
 - **A build the running turn asks for** is a new launch, so a held login refuses it with "sign in again to start new work".
 
 | Event                                                                                              | Planner, build or investigation                                                                                                                                                                                                                  | Running turn            |
