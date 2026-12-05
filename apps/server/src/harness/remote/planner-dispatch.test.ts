@@ -1187,7 +1187,14 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		open.delete(channel.id);
 		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		await runtime.sweep();
-		expect(await laptop.poll([channel.id])).toMatchObject({ kind: "planners", planners: [] });
+		expect(await laptop.poll([channel.id])).toMatchObject({
+			kind: "planners",
+			planners: [],
+			stopped: {
+				[channel.id]:
+					"Nobody has used this document for 5 minutes, so laptop stopped running its Planner.",
+			},
+		});
 		expect(await upgrade(server.url, credential)).toBe(401);
 		expect(server.attachments.attached(channel.id)).toBe(false);
 	});

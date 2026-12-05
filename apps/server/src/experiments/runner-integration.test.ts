@@ -2497,6 +2497,60 @@ describe("a sweep that waits on storage for a document's idle time", () => {
 	}, 60_000);
 });
 
+describe("a sweep's idle check, for each document it reads", () => {
+	const LINUX = "os:linux,arch:x64,size:8";
+	/** A document's Planner placed on and attached to a new Linux runner named `label`. */
+	let attached = async (
+		env: Awaited<ReturnType<typeof poolServer>>,
+		label: string,
+		documentId: string,
+	) => {
+		let machine = await env.connectPool(label, LINUX);
+		await env.runtime.plannerUsed(documentId, false, "U_member");
+		expect((await machine.poll([])).planners).toHaveLength(1);
+		let link = await machine.backend(AGENT_FEATURES.portableIdle, documentId);
+		await link.next("attached");
+		await machine.poll([documentId]);
+		return machine;
+	};
+
+	it("leaves a document first used while it waits to the next sweep", async () => {
+		let env = await poolServer();
+		try {
+			await attached(env, "pool-1", env.channel.id);
+			let other = await document(env, "Other");
+			let read = holdNextRead(env, env.channel.id);
+			let sweep = env.runtime.sweep();
+			await read.held;
+			// Someone opens another document for the first time, and its Planner starts on a runner,
+			// while the sweep waits on storage.
+			let second = await attached(env, "pool-2", other);
+			read.release();
+			await sweep;
+			expect(env.runtime.runnerState(second.id)).toMatchObject({ vm: "open", planner: "idle" });
+			expect(env.runtime.runnerState(second.id).closeWhy).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	}, 60_000);
+
+	it("still releases the others when a document it reads has been deleted", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await attached(env, "pool-1", env.channel.id);
+			let gone = await document(env, "Gone");
+			await env.runtime.plannerUsed(gone, false, "U_member");
+			let read = env.storage.channels.get.bind(env.storage.channels);
+			env.storage.channels.get = async (id: string) => id === gone ? undefined : read(id);
+			env.advance(5 * 60_000 + 1_000);
+			await env.runtime.sweep();
+			expect(env.runtime.runnerState(machine.id)).toMatchObject({ vm: "spent", closeWhy: "idle" });
+		} finally {
+			await env.cleanup();
+		}
+	}, 60_000);
+});
+
 describe("an unused document's Planner with files it hasn't saved", () => {
 	type Env = Awaited<ReturnType<typeof poolServer>>;
 	/** What the Planner's client names as not saved, unless a test names other things. */
