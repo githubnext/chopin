@@ -1257,18 +1257,34 @@ export class Sessions {
 		return !!stored?.credentials && equal(hash(parsed.secret), stored.credentials.secretHash);
 	}
 
+	/**
+	 * Deletes the logins this process ended but couldn't delete yet, and every expired one, and
+	 * answers how many expired ones it deleted. Once this process finds it no longer holds the writer
+	 * lease, as it starts or partway through, it stops without an error and deletes nothing more: a
+	 * sign-out's retry at the next writer does, and that writer's own clean-up. A failure while it
+	 * still holds the lease is thrown.
+	 */
 	async cleanupExpired(): Promise<number> {
 		let now = this.#clock();
 		let removed = 0;
-		for (let id of this.#pendingDeletes) {
-			await this.#storage.sessions.delete(id, this.#fence());
-			this.#pendingDeletes.delete(id);
+		let past = () => this.#options.writer?.() === false;
+		try {
+			for (let id of this.#pendingDeletes) {
+				await this.#storage.sessions.delete(id, this.#fence());
+				this.#pendingDeletes.delete(id);
+			}
+			for (let current of this.#sessions.values()) {
+				if (current.session.expiresAt > now) continue;
+				let ended = await this.#revokeExact(current);
+				if (ended === "released") return removed;
+				if (ended === "revoked") removed++;
+			}
+			if (past()) return removed;
+			return removed + await this.#storage.sessions.deleteExpired(now);
+		} catch (err) {
+			if (past()) return removed;
+			throw err;
 		}
-		for (let current of this.#sessions.values()) {
-			if (current.session.expiresAt > now) continue;
-			if (await this.#revokeExact(current) === "revoked") removed++;
-		}
-		return removed + await this.#storage.sessions.deleteExpired(now);
 	}
 
 	clearCookie(): string {

@@ -527,6 +527,70 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
+	it("leaves the deletes it couldn't make to the next writer as it cleans up past the writer lease", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		let writer = true;
+		let leaving = new Sessions(storage, true, clock, { persistence, writer: () => writer });
+		let remove = storage.sessions.delete.bind(storage.sessions);
+		storage.sessions.delete = async () => {
+			throw new Error("database unavailable");
+		};
+		await expect(leaving.revoke(request)).rejects.toThrow("database unavailable");
+		storage.sessions.delete = remove;
+		writer = false;
+		expect(await leaving.cleanupExpired()).toBe(0);
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		// The browser's retry at the next writer deletes it.
+		let taking = new Sessions(storage, true, clock, { persistence });
+		expect(await taking.revoke(request)).toBe(issued.id);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+	});
+
+	it("stops cleaning up, without an error, once the writer lease passes partway through", async () => {
+		let { storage, sessions, request, clock } = await fixture();
+		let other = await sessions.issue("U_test", grant);
+		let otherRequest = new Request(request.url, {
+			headers: { cookie: other.cookie.split(";", 1)[0]! },
+		});
+		let writer = true;
+		let leaving = new Sessions(storage, true, clock, { persistence, writer: () => writer });
+		let remove = storage.sessions.delete.bind(storage.sessions);
+		storage.sessions.delete = async () => {
+			throw new Error("database unavailable");
+		};
+		for (let signingOut of [request, otherRequest]) {
+			await expect(leaving.revoke(signingOut)).rejects.toThrow("database unavailable");
+		}
+		// The lease passes while the first of them is deleted.
+		storage.sessions.delete = async (id, lease) => {
+			writer = false;
+			return remove(id, lease);
+		};
+		expect(await leaving.cleanupExpired()).toBe(0);
+		expect(await storage.sessions.sealed(clock())).toHaveLength(1);
+	});
+
+	it("deletes nothing expired, without an error, once the writer lease passes as the clean-up ends an expired login", async () => {
+		let { storage, sessions, issued, clock, advance } = await fixture();
+		let writer = true;
+		let restored = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => writer,
+			// The lease passes while the clean-up records the end of the login it holds.
+			onRevoked: async () => {
+				writer = false;
+			},
+		});
+		expect(await restored.restoreSealed()).toBe(1);
+		// Another login, which only storage keeps, expires with it.
+		let other = await sessions.issue("U_test", grant);
+		advance(issued.expiresAt.getTime() - clock().getTime());
+		expect(await restored.cleanupExpired()).toBe(0);
+		let before = new Date(issued.expiresAt.getTime() - 1);
+		expect(await storage.sessions.get(issued.id, before)).toBeDefined();
+		expect(await storage.sessions.get(other.id, before)).toBeDefined();
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);
