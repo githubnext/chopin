@@ -46,6 +46,57 @@ graph LR
 \`\`\`
 `;
 
+const ARCHITECTURE = JSON.stringify({
+	type: "architecture",
+	title: "Request path",
+	motion: "none",
+	nodes: [
+		{ id: "web", label: "Web", row: 0, col: 0 },
+		{ id: "api", label: "API", row: 0, col: 1 },
+	],
+	edges: [["web", "api"]],
+});
+
+/** A drawing, a sized image and an image that cannot load, each captioned and then bare. */
+const OTHER_FIGURES = `# Other figures
+
+<Figure>
+
+\`\`\`seecode
+${ARCHITECTURE}
+\`\`\`
+
+<Caption>Every request reaches the API from the web client.</Caption>
+
+</Figure>
+
+<Figure>
+
+<Image src="https://example.com/figure-sized.svg" alt="A sized document" width="128" />
+
+<Caption>A picture set narrower than it was drawn.</Caption>
+
+</Figure>
+
+<Figure>
+
+![A picture that is gone](https://example.invalid/figure-gone.png)
+
+<Caption>A picture that cannot be loaded.</Caption>
+
+</Figure>
+
+The same three with no caption.
+
+\`\`\`seecode
+${ARCHITECTURE}
+\`\`\`
+
+<Image src="https://example.com/figure-sized.svg" alt="A sized document" width="128" />
+
+![A picture that is gone](https://example.invalid/figure-gone.png)
+`;
+
 const UNCAPTIONED = `# Figures
 
 Before the image.
@@ -162,6 +213,47 @@ for (let scheme of ["light", "dark"] as const) {
 		await page.screenshot({ path: testInfo.outputPath(`figures-${scheme}.png`), fullPage: true });
 	});
 }
+
+test("a caption leaves a drawing, a sized image and a missing image where each is with no caption", async ({ join, page, seed }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	await images(page);
+	await page.route("https://example.invalid/**", route => route.abort());
+	await seed(OTHER_FIGURES);
+	await join("ana");
+
+	// A drawing draws a figure of its own inside its figure, so count the document's figures by class.
+	let [drawing, sized, gone] = [0, 1, 2].map(index =>
+		content(page).locator(".planFigure").nth(index)
+	);
+	let pairs: [Locator, Locator, Locator][] = [
+		[
+			drawing,
+			drawing.locator(".planCode"),
+			content(page).locator(":scope > .planCode[data-plan-language='seecode']"),
+		],
+		[
+			sized,
+			sized.locator(".plan-image-frame"),
+			content(page).locator(":scope > p .plan-image-frame").first(),
+		],
+		[
+			gone,
+			gone.locator(".plan-image-missing"),
+			content(page).locator(":scope > p .plan-image-missing"),
+		],
+	];
+	await expect(drawing.locator("svg.sc-svg")).toBeVisible();
+	await expect(gone.locator(".plan-image-missing")).toBeVisible();
+	await expect(content(page).locator(":scope > p .plan-image-missing")).toBeVisible();
+	for (let [figure, body, bare] of pairs) {
+		let [captioned, alone] = await Promise.all([body.boundingBox(), bare.boundingBox()]);
+		expect(Math.abs(captioned!.x - alone!.x)).toBeLessThan(1);
+		expect(Math.abs(captioned!.width - alone!.width)).toBeLessThan(1);
+		// The figure's own caption, not a drawing's status line inside it.
+		let caption = figure.locator(":scope > figcaption");
+		expect(Math.abs(middle(await words(caption)) - middle(captioned!))).toBeLessThan(2);
+	}
+});
 
 test(
 	"a caption is added from the block menu, typed, cleared and taken away, and reaches another reader",
