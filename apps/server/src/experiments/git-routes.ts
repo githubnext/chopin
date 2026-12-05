@@ -6,15 +6,17 @@
  * - `GET /api/internal/git/keys`: the git audience's public keys that verify, by ID.
  * - `POST /api/internal/git/access` `{ token }`: whether a git token names a live launch now, and its
  *   repository (`gitAccess`).
- * - `POST /api/internal/git/installation-token` `{ token, repositoryId, permissions }`: an
- *   installation token for exactly that launch's repository (`InstallationTokens`).
+ * - `POST /api/internal/git/installation-token` `{ token, repositoryId, permissions: "read" }`: a
+ *   read-only installation token for exactly that launch's repository (`InstallationTokens`). The
+ *   proxy serves no push, so a token that writes is minted for nobody.
  */
 
 import { timingSafeEqual } from "node:crypto";
 
 import { z } from "zod";
 
-import { MintRefusal, wirePermissions } from "./git-access";
+import { MintRefusal } from "./git-access";
+import { READ_PERMISSIONS } from "../github/installation-tokens";
 import type { AccessDecision } from "../git-proxy/access";
 import type { InstallationTokens } from "../github/installation-tokens";
 import type { Router } from "../http/router";
@@ -25,8 +27,6 @@ export type GitProxyRoutes = {
 	keys(): readonly { id: string; x: string }[];
 	access(token: string): Promise<AccessDecision>;
 	installations: InstallationTokens;
-	/** Whether the repository `owner/name` allowed its launches' workflow edits. */
-	workflowEdits(repository: string): boolean;
 };
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -90,20 +90,16 @@ export function registerGitProxyRoutes(router: Router, routes: GitProxyRoutes): 
 			repositoryId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_=-]+$/),
 			permissions: z.enum(["read", "write"]),
 		}).strict().parse(await jsonBody(request));
-		let workflowEdits = false;
-		if (asked.permissions === "write") {
-			let decision = await routes.access(asked.token);
-			if (!decision.ok) {
-				let { status, error, message } = decision.refusal;
-				return answer({ error, message }, status);
-			}
-			let { owner, name } = decision.context.repository;
-			workflowEdits = routes.workflowEdits(`${owner}/${name}`.toLowerCase());
+		if (asked.permissions !== "read") {
+			return answer({
+				error: "write-not-served",
+				message: "Pushes through Chopin's git proxy aren't on, so no token that writes is minted.",
+			}, 403);
 		}
 		let minted = await routes.installations.mint({
 			gitToken: asked.token,
 			repositoryId: asked.repositoryId,
-			permissions: wirePermissions(asked.permissions, workflowEdits),
+			permissions: READ_PERMISSIONS,
 		});
 		return answer({ token: minted.token, expiresAt: minted.expiresAt });
 	});

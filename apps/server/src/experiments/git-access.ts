@@ -15,7 +15,6 @@ import type {
 	InstallationToken,
 	InstallationTokenRequest,
 	InstallationTokens,
-	InstallationTokenWire,
 } from "../github/installation-tokens";
 import type { ChannelRecord } from "../storage/model";
 import type { Admitted } from "./machine-github";
@@ -43,7 +42,19 @@ export type GitAccessSources = {
 	user(id: string): Promise<{ id: string; login: string } | undefined>;
 	/** Whether Chopin still admits a person, as each use of a launch's token asks. */
 	admitted(user: { id: string; login: string }): Promise<Admitted>;
+	/**
+	 * Whether a person may push to the repository with node ID `repository.id` now, as GitHub says
+	 * through the App; at most `ROLE_MS` old. `missing` where GitHub shows the App no such
+	 * repository under that ID.
+	 */
+	role(
+		user: { id: string; login: string },
+		repository: { id: string; owner: string; name: string },
+	): Promise<"push" | "no-push" | "missing">;
 };
+
+/** How long a person's push access to a repository, as GitHub said it, is relied on. */
+export const ROLE_MS = 30_000;
 
 function refused(
 	status: AccessRefusal["status"],
@@ -59,8 +70,9 @@ const ENDED = "Chopin no longer runs the launch this git token is for.";
  * Whether `token` is a git token this deployment signed whose launch is live now: its machine
  * paired with the same token it was minted with and still allowed this launch, its Planner
  * credential stored and unexpired or its run still Chopin's on that machine, its document there and
- * not archived, and the person it acts for still admitted. The repository is the document's, by its
- * stored GitHub node ID. Nothing is kept from one call to the next.
+ * not archived, and the person it acts for still admitted and able to push to the document's
+ * repository, by its stored GitHub node ID (GitHub's answer kept `ROLE_MS`). Nothing else is kept
+ * from one call to the next.
  *
  * A token that doesn't verify is 401, which a launch's relay answers by renewing it. One whose
  * launch, machine, document or person ended is 403, which git shows its user in these words,
@@ -110,9 +122,10 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 		) return refused(403, "launch-ended", ENDED);
 	} else {
 		let run = await sources.run(claims.runId, documentId);
+		// The machine and document the run's record names now, exactly: a run with no machine on
+		// record, as one back in the queue, reaches nothing.
 		if (
-			!run || run.starter !== userId
-			|| (run.machineId !== undefined && run.machineId !== machineId)
+			!run || run.starter !== userId || run.machineId !== machineId
 			|| (run.documentId !== undefined && run.documentId !== documentId)
 		) return refused(403, "launch-ended", ENDED);
 	}
@@ -141,6 +154,22 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 				: `${login} is no longer admitted to this Chopin.`,
 		);
 	}
+	let repository = {
+		id: channel.repositoryId,
+		owner: channel.repositoryOwner,
+		name: channel.repositoryName,
+	};
+	let role = await sources.role(user!, repository);
+	if (role !== "push") {
+		let named = `${repository.owner}/${repository.name}`;
+		return refused(
+			403,
+			"repository-forbidden",
+			role === "missing"
+				? `GitHub no longer shows ${named} to Chopin's GitHub App.`
+				: `${user!.login} can't push to ${named}, so their launch reaches it no more.`,
+		);
+	}
 	return {
 		ok: true,
 		context: {
@@ -150,25 +179,8 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 			machineId,
 			userId,
 			documentId,
-			repository: {
-				id: channel.repositoryId,
-				owner: channel.repositoryOwner,
-				name: channel.repositoryName,
-			},
+			repository,
 		},
-	};
-}
-
-/** The permission set a wire request names, for a repository whose workflow edits may be allowed. */
-export function wirePermissions(
-	permissions: InstallationTokenWire["permissions"],
-	workflowEdits: boolean,
-): InstallationPermissions {
-	if (permissions === "read") return { contents: "read", metadata: "read" };
-	return {
-		contents: "write",
-		metadata: "read",
-		...(workflowEdits ? { workflows: "write" as const } : {}),
 	};
 }
 
@@ -192,16 +204,19 @@ export type AppInstallationTokenDeps = {
 	machineMay: MachineMay;
 	/** The App acting as itself; without it no installation token can be minted. */
 	app?: GitHubApp;
-	user(id: string): Promise<{ id: string; login: string } | undefined>;
+	/** Runs one read of `owner/name` with the server's own read-only token for it. */
+	read<T>(owner: string, name: string, operation: (token: string) => Promise<T>): Promise<
+		T | undefined
+	>;
 	log?: (line: string) => void;
 	now(): number;
 };
 
 /**
- * Installation tokens minted with this server's App key, for exactly the repository of a live git
- * token's launch, and only while the person it acts for can push there, as GitHub says each time,
- * as every launch's token is (`launchGitHubToken`). A token that fails a check after GitHub minted
- * it is revoked at once.
+ * Installation tokens minted with this server's App key for exactly the repository of a live git
+ * token's launch: `gitAccess` decides the launch and the person's push access first, and GitHub
+ * mints for the repository's numeric ID, found from its stored node ID, never for a name. A token
+ * GitHub minted for anything more is revoked at once.
  */
 export class AppInstallationTokens implements InstallationTokens {
 	#deps: AppInstallationTokenDeps;
@@ -230,7 +245,7 @@ export class AppInstallationTokens implements InstallationTokens {
 			);
 		}
 		let app = this.#deps.app;
-		if (!app) {
+		if (!app?.repositoryByNodeId || !app.tokenForRepositoryId) {
 			throw new MintRefusal(
 				403,
 				"no-grant",
@@ -252,12 +267,12 @@ export class AppInstallationTokens implements InstallationTokens {
 				`Chopin's GitHub App lacks what this needs on ${repository}.`,
 			);
 		}
-		let person = await this.#deps.user(context.userId);
-		if (!person) {
+		let found = await this.#deps.read(owner, name, token => app.repositoryByNodeId!(token, id));
+		if (!found) {
 			throw new MintRefusal(
 				403,
-				"starter-cannot-push",
-				"Chopin doesn't know whom this launch is for.",
+				"repository-forbidden",
+				`GitHub no longer shows ${repository} to Chopin's GitHub App.`,
 			);
 		}
 		// Asked again right before GitHub mints, as every launch's token is.
@@ -275,33 +290,17 @@ export class AppInstallationTokens implements InstallationTokens {
 				"Chopin no longer runs the launch this git token is for.",
 			);
 		}
-		let minted = await app.token(installation.id, name, request.permissions as AppPermissions);
-		try {
-			if (!await app.canPush(minted.token, owner, name, person.login)) {
-				throw new MintRefusal(
-					403,
-					"starter-cannot-push",
-					`${person.login} can't push to ${repository}, so their launch reaches it no more.`,
-				);
-			}
-			let account = await app.account(minted.token, person.login);
-			// A login can change hands; the stored GitHub node ID is who the launch is for.
-			if (!account || account.nodeId !== person.id) {
-				throw new MintRefusal(
-					403,
-					"starter-cannot-push",
-					`${person.login} can't push to ${repository}, so their launch reaches it no more.`,
-				);
-			}
-		} catch (error) {
-			await app.revoke(minted.token).catch(() => {});
-			throw error;
-		}
+		let minted = await app.tokenForRepositoryId(
+			installation.id,
+			found.databaseId,
+			request.permissions as AppPermissions,
+		);
 		let level = request.permissions.contents === "write" ? "write" : "read";
 		let launch = context.launch.kind === "run" ? `run ${context.launch.runId}` : "planner";
 		(this.#deps.log ?? console.info)(
 			`chopin: GitHub App token (git ${level}) for ${launch} on machine ${context.machineId} in `
-				+ `${repository}, document ${context.documentId}, for ${person.login}, expires in `
+				+ `${found.fullName} (repository ${id}), document ${context.documentId}, for user `
+				+ `${context.userId}, expires in `
 				+ `${Math.round((minted.expiresAt - this.#deps.now()) / 60_000)} min`,
 		);
 		return { token: minted.token, expiresAt: minted.expiresAt };

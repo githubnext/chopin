@@ -25,6 +25,7 @@ let state: {
 	archived: boolean;
 	admitted: Admitted;
 	may: boolean;
+	role: "push" | "no-push" | "missing";
 	now: number;
 };
 
@@ -36,6 +37,7 @@ beforeEach(() => {
 		archived: false,
 		admitted: "admitted",
 		may: true,
+		role: "push",
 		now: NOW,
 	};
 });
@@ -75,6 +77,7 @@ const sources: GitAccessSources = {
 			: undefined,
 	user: async id => (id.startsWith("U_") ? { id, login: id.slice(2) } : undefined),
 	admitted: async () => state.admitted,
+	role: async () => state.role,
 };
 
 const machineToken = Buffer.from(TOKEN_HASH).toString("base64url");
@@ -174,6 +177,9 @@ describe("a git token's access", () => {
 		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
 		state.run = { starter: "U_alice", machineId: "M_2" };
 		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
+		// A build back in the queue names no machine, and reaches nothing from the one it left.
+		state.run = { starter: "U_alice", documentId: "D_1" };
+		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
 		state.run = { starter: "U_mallory", machineId: "M_1" };
 		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
 	});
@@ -203,6 +209,18 @@ describe("a git token's access", () => {
 		state.admitted = "admitted";
 		expect((await gitAccess(sources, token)).ok).toBe(true);
 	});
+
+	it("ends when its person can no longer push to the repository, or GitHub no longer shows it", async () => {
+		let token = plannerToken();
+		state.role = "no-push";
+		let decision = await gitAccess(sources, token);
+		expect(refusal(decision)).toEqual([403, "repository-forbidden"]);
+		expect(!decision.ok && decision.refusal.message).toBe(
+			"bob can't push to octo-org/score, so their launch reaches it no more.",
+		);
+		state.role = "missing";
+		expect(refusal(await gitAccess(sources, token))).toEqual([403, "repository-forbidden"]);
+	});
 });
 
 describe("an installation token for the git proxy", () => {
@@ -214,19 +232,12 @@ describe("an installation token for the git proxy", () => {
 				suspended: false,
 				permissions: { contents: "write", metadata: "read" },
 			}),
-			token: async (_installation: string, name: string, permissions: unknown) => {
-				calls.push(`token ${name} ${JSON.stringify(permissions)}`);
+			repositoryByNodeId: async (_token: string, nodeId: string) =>
+				nodeId === "R_kgDOscore" ? { databaseId: 101, fullName: "octo-org/score" } : undefined,
+			tokenForRepositoryId: async (installation: string, id: number, permissions: unknown) => {
+				calls.push(`token ${installation} ${id} ${JSON.stringify(permissions)}`);
 				return { token: "ghs_minted", expiresAt: NOW + 3_600_000, permissions: {} };
 			},
-			revoke: async (token: string) => {
-				calls.push(`revoke ${token}`);
-			},
-			canPush: async () => true,
-			account: async (_token: string, login: string) => ({
-				login,
-				id: 1,
-				nodeId: `U_${login}`,
-			}),
 			...overrides,
 		} as unknown as GitHubApp;
 		return { value, calls };
@@ -237,31 +248,33 @@ describe("an installation token for the git proxy", () => {
 			access: token => gitAccess(sources, token),
 			machineMay: async () => state.may,
 			...(github ? { app: github } : {}),
-			user: async id => ({ id, login: id.slice(2) }),
+			read: async (_owner, _name, operation) => operation("ghs_reader"),
 			log: () => {},
 			now: () => NOW,
 		});
 	}
 
-	it("is minted for the launch's repository alone, with the set asked for", async () => {
+	const read = { contents: "read", metadata: "read" } as const;
+
+	async function refusedWith(promise: Promise<unknown>) {
+		let error = await promise.then(() => undefined, (caught: unknown) => caught);
+		expect(error).toBeInstanceOf(MintRefusal);
+		return (error as MintRefusal).code;
+	}
+
+	it("is minted for the repository's numeric ID, found from its node ID, with the set asked for", async () => {
 		let { value, calls } = app();
 		let minted = await minter(value).mint({
 			gitToken: plannerToken(),
 			repositoryId: "R_kgDOscore",
-			permissions: { contents: "read", metadata: "read" },
+			permissions: read,
 		});
 		expect(minted).toEqual({ token: "ghs_minted", expiresAt: NOW + 3_600_000 });
-		expect(calls).toEqual(['token score {"contents":"read","metadata":"read"}']);
+		expect(calls).toEqual(['token I_1 101 {"contents":"read","metadata":"read"}']);
 	});
 
-	it("is refused for another repository, a dead launch, or without an App", async () => {
+	it("is refused for another repository, a dead launch, a repository GitHub no longer shows, or without an App", async () => {
 		let { value, calls } = app();
-		let refusedWith = async (promise: Promise<unknown>) => {
-			let error = await promise.then(() => undefined, (caught: unknown) => caught);
-			expect(error).toBeInstanceOf(MintRefusal);
-			return (error as MintRefusal).code;
-		};
-		let read = { contents: "read", metadata: "read" } as const;
 		expect(
 			await refusedWith(
 				minter(value).mint({
@@ -282,6 +295,16 @@ describe("an installation token for the git proxy", () => {
 			),
 		).toBe("launch-ended");
 		state.planner = true;
+		let hidden = app({ repositoryByNodeId: async () => undefined } as Partial<GitHubApp>);
+		expect(
+			await refusedWith(
+				minter(hidden.value).mint({
+					gitToken: plannerToken(),
+					repositoryId: "R_kgDOscore",
+					permissions: read,
+				}),
+			),
+		).toBe("repository-forbidden");
 		expect(
 			await refusedWith(
 				minter(undefined).mint({
@@ -291,24 +314,37 @@ describe("an installation token for the git proxy", () => {
 				}),
 			),
 		).toBe("no-grant");
+		let byNameOnly = app({ tokenForRepositoryId: undefined } as Partial<GitHubApp>);
+		expect(
+			await refusedWith(
+				minter(byNameOnly.value).mint({
+					gitToken: plannerToken(),
+					repositoryId: "R_kgDOscore",
+					permissions: read,
+				}),
+			),
+		).toBe("no-grant");
 		expect(calls).toEqual([]);
+		expect(hidden.calls).toEqual([]);
 	});
 
-	it("is revoked at once when the person can't push or their login now names someone else", async () => {
-		for (
-			let overrides of [
-				{ canPush: async () => false },
-				{ account: async (_token: string, login: string) => ({ login, id: 2, nodeId: "U_else" }) },
-			]
-		) {
-			let { value, calls } = app(overrides as Partial<GitHubApp>);
-			let error = await minter(value).mint({
+	it("is refused when its machine may no longer hold the launch's credentials, asked right before minting", async () => {
+		let { value, calls } = app();
+		let mints = new AppInstallationTokens({
+			access: token => gitAccess(sources, token),
+			machineMay: async () => false,
+			app: value,
+			read: async (_owner, _name, operation) => operation("ghs_reader"),
+			log: () => {},
+			now: () => NOW,
+		});
+		expect(
+			await refusedWith(mints.mint({
 				gitToken: plannerToken(),
 				repositoryId: "R_kgDOscore",
-				permissions: { contents: "read", metadata: "read" },
-			}).catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(MintRefusal);
-			expect(calls.at(-1)).toBe("revoke ghs_minted");
-		}
+				permissions: read,
+			})),
+		).toBe("launch-ended");
+		expect(calls).toEqual([]);
 	});
 });

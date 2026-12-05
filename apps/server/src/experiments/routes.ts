@@ -166,7 +166,7 @@ import type {
 } from "./runner-machine";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
-import { AppInstallationTokens, gitAccess, type GitAccessSources } from "./git-access";
+import { AppInstallationTokens, gitAccess, type GitAccessSources, ROLE_MS } from "./git-access";
 import { registerGitProxyRoutes } from "./git-routes";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner } from "../github/app-signer";
@@ -4246,6 +4246,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	// The git proxy's process asks these, with the secret the two share; see `git-routes.ts`.
 	if (auth.config.gitProxy) {
+		/** Each person's push access to a repository as GitHub last said it, by user and node ID. */
+		let roles = new Map<
+			string,
+			{ until: number; role: Promise<"push" | "no-push" | "missing"> }
+		>();
+		let gitRole: GitAccessSources["role"] = (user, repository) => {
+			let app = options.app;
+			if (!app) return Promise.resolve("missing");
+			let key = `${user.id}\n${repository.id}`;
+			let now = auth.clock().getTime();
+			let kept = roles.get(key);
+			if (kept && kept.until > now) return kept.role;
+			let role = (async () => {
+				let found = await withRepositoryReader(
+					app,
+					repository.owner,
+					repository.name,
+					token =>
+						app.repositoryFor(token, repository.owner, repository.name, {
+							login: user.login,
+							nodeId: user.id,
+						}),
+				);
+				if (!found || found.id !== repository.id) return "missing" as const;
+				return found.permissions.push ? "push" as const : "no-push" as const;
+			})();
+			roles.set(key, { until: now + ROLE_MS, role });
+			if (roles.size > 4096) roles.delete(roles.keys().next().value!);
+			// GitHub not answering is asked again next time, never kept as an answer.
+			role.catch(() => {
+				if (roles.get(key)?.role === role) roles.delete(key);
+			});
+			return role;
+		};
 		let gitSources: GitAccessSources = {
 			get tokens() {
 				return mcpSources.tokens;
@@ -4258,6 +4292,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			channel: id => auth.storage.channels.get(id),
 			user: id => auth.storage.users.get(id),
 			admitted: vouched,
+			role: gitRole,
 		};
 		let access = (token: string): Promise<AccessDecision> =>
 			auth.machines.durable
@@ -4265,7 +4300,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				: Promise.resolve({
 					ok: false,
 					refusal: {
-						status: 401,
+						status: 403,
 						error: "launch-ended",
 						message: "This Chopin keeps no machines, so no launch reaches git through it.",
 					},
@@ -4278,10 +4313,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				access,
 				machineMay,
 				...(options.app ? { app: options.app } : {}),
-				user: id => auth.storage.users.get(id),
+				read: (owner, name, operation) =>
+					options.app
+						? withRepositoryReader(options.app, owner, name, operation)
+						: Promise.resolve(undefined),
 				now: mcpSources.now,
 			}),
-			workflowEdits: repository => !!auth.config.workflowRepositories?.has(repository),
 		});
 	}
 	/**
