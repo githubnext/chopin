@@ -11,22 +11,25 @@ description: >
   itself.
 ---
 
-# Local investigations
+# Run a local investigation
 
-A collaborator proposes an investigation in Chopin by typing `/` on a document line and selecting
-**Investigate**, then starts it by clicking **Run** on the card (or **Retry** after a failed or
-stopped run, which reuses the same investigation ID). Your job is to answer that scoped brief
-honestly using the local repository and submit clean, schema-valid evidence back to Chopin.
+Use this guide as the coding agent assigned to an investigation. Work in the provided checkout
+and submit evidence that answers the brief. A collaborator adds the card by typing `/` on a
+line in the document and selecting **Investigate**. They click **Run** to authorize the work or
+**Retry** after a failed or stopped run. A retry keeps the investigation ID. For editing the
+document directly or benchmarking outside a Chopin investigation, use a different workflow.
 
-## Workflow
+## Run the investigation
 
-1. **Read the brief first.** Call `read_investigation` before taking any action. Its sealed brief,
-   source context, and capability schema define the exact question, authorized scope, and allowed
-   output shapes for this run.
+1. **Read the brief first.** Before taking any action, call `read_investigation` with `{}`. The
+   tool is scoped to the run, so don't pass an investigation ID. Use `input.brief`, `input.source`,
+   and `input.context` to confirm the scope and source commit. Read `capabilities.resultSchema`
+   for the allowed result shape.
 2. **Work within scope and report real blockers.** Use your standard repository instructions and
    configured local tools to investigate the question. If required access, fixtures, tools, or the
    target source revision are unavailable, state the blocker clearly—never fabricate data, skip to
-   an undisclosed revision, or invent missing permissions.
+   an undisclosed revision, or invent missing permissions. Don't commit or push unless the
+   authorized brief asks you to.
 3. **Measure fairly on comparisons and benchmarks.** When comparing implementations or measuring
    performance, verify functional correctness first and run every variant under comparable
    conditions. Record units, sample sizes, warm-up passes, and aggregation methods (such as median
@@ -37,23 +40,29 @@ honestly using the local repository and submit clean, schema-valid evidence back
      the title of the published child document.
    - Include typed datasets, supported native view mappings, and bounded text excerpts that back up
      the finding.
-   - Include every required column on every row. Represent missing values explicitly as `null`
-     rather than `0`, because Chopin's native charts would plot `0` as a real measurement.
-   - Preserve source and capture provenance (commands, commits, environment details) while keeping
-     credentials, secrets, and raw unedited transcripts out of the output.
+   - Include exactly the declared columns in each row. Use `null` for missing values only in
+     columns declared with `nullable: true`. A chart treats `0` as a measured value, not missing
+     data.
+   - Record the commands, commits, and environment. Omit credentials, secrets, and raw transcripts.
+   - If the brief asks for screenshots, capture the real interface. Call `upload_image_file` with
+     `path` for each screenshot, up to three images of 1 MiB each. Embed the returned paths as
+     Markdown images in `result.report`.
 5. **Stick to supported native views.** Present data using tables, metric comparisons, bar charts,
-   or line charts defined in the schema from `read_investigation`. Do not generate custom frontend
+   or line charts defined in the schema from `read_investigation`. Don't generate custom frontend
    apps, executable chart scripts, or live localhost URLs—Chopin renders results safely from typed
    data alone.
-6. **Submit and validate before finishing.** Call `submit_investigation_result` with your completed
-   report and datasets. If Chopin returns schema or validation errors, fix them and resubmit until
-   a valid candidate is accepted. The connector handles durable publication; do not claim that a
-   document decision was accepted and do not start another investigation yourself.
+6. **Submit the result.** Call `submit_investigation_result` with one top-level `result`. If Chopin
+   returns validation errors, fix them and submit again. After Chopin accepts a valid candidate,
+   finish the run. The connector handles publication. Don't claim a decision was accepted or start
+   another investigation.
 
-## Output checklist before submitting
+## Check the result before submission
 
-- Leading `# <concise finding>` title summarizes the answer rather than restating the prompt.
-- Every dataset row contains all required columns, with explicit `null` for missing values.
+Confirm the result meets the following requirements:
+
+- The opening level-one heading states the finding, not the question.
+- Every dataset row contains exactly the declared columns. Missing values use `null` only in
+  nullable columns.
 - Units, sample counts, and provenance are recorded alongside numbers.
 - Only native view types from the capability schema are used (no HTML/JS apps or localhost links).
 - No secrets, tokens, or raw command dumps appear in the report or evidence snippets.
