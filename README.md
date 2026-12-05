@@ -197,7 +197,7 @@ Public web search for `/research` calls GitHub's Copilot MCP endpoint using your
 | Planner harnesses, AI accounts, and credential proxy | [Hosted agent (Planner)](docs/hosted-agent.md)              |
 | Remote Planner WebSocket wire protocol               | [Agent connection](docs/agent-connection.md)                |
 | Durable background jobs and isolated workers         | [Background jobs and workers](docs/background-jobs.md)      |
-| Design tokens, contrast checks, and exceptions       | [Working with the design contract](docs/design-contract.md) |
+| Design tokens, contrast checks, and exceptions       | [Design contract](docs/design-contract.md)              |
 | Copying and patching assistant-ui components         | [Adding an assistant-ui element](docs/assistant-ui.md)      |
 | Develop on a remote exe.dev VM                       | [exe.dev remote development](docs/exe-dev.md)               |
 | Verify authenticated PR previews with Playwright     | [PR preview testing](docs/preview-testing.md)               |

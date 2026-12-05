@@ -25,7 +25,7 @@ Chopin combines a live, repository-connected document with team conversation, at
 Chopin operates in these collaborative workflows:
 
 - A team selects a GitHub repository and works together in one channel containing a document, Chat, and Decisions.
-- The interface labels the document view **Plan**. The underlying document model also represents specifications, Requests for Comments (RFCs), proposals, and decision records.
+- The interface labels the document view **Document**; **plan** survives in the **Build plan** action and in implementation names. The underlying document model also represents specifications, Requests for Comments (RFCs), proposals, and decision records.
 - People can ask the Planner to investigate repository context and propose document changes. A `/research` request publishes a completed child document with its own collaboration context.
 - A separate coding agent can connect through Model Context Protocol (MCP) for document work and the experimental implementation handoff.
 
