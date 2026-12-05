@@ -1,6 +1,7 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
-import { machineUser } from "../model";
+import { conflict, PoolVmMappingMissing } from "../errors";
+import { machineUser, POOL_IMAGE_CHALLENGE_CAP } from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -9,6 +10,9 @@ import type {
 	MachineVmProblem,
 	PendingMachineToken,
 	PlannerRecord,
+	PoolImageChallenge,
+	PoolImageChallengeUse,
+	PoolImageReservation,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -36,6 +40,8 @@ type MachineRow = {
 	capabilities: string[] | string | null;
 	drainingAt: Date | string | null;
 	resourceId: string | null;
+	vmId: string | null;
+	helperPublicKey: string | null;
 	runnerKey: string | null;
 	leasedDocument: string | null;
 	leasedTo: string | null;
@@ -54,7 +60,8 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
-	resource_id AS "resourceId", runner_key AS "runnerKey", leased_document AS "leasedDocument",
+	resource_id AS "resourceId", vm_id AS "vmId", helper_public_key AS "helperPublicKey",
+	runner_key AS "runnerKey", leased_document AS "leasedDocument",
 	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
 	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn",
 	planner_turn_id AS "plannerTurnId", planner_jobs AS "plannerJobs"`;
@@ -102,6 +109,8 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.capabilities ? { capabilities: parsed(row.capabilities) } : {}),
 		...(row.drainingAt ? { drainingAt: new Date(row.drainingAt) } : {}),
 		...(row.resourceId ? { resourceId: row.resourceId } : {}),
+		...(row.vmId ? { vmId: row.vmId } : {}),
+		...(row.helperPublicKey ? { helperPublicKey: row.helperPublicKey } : {}),
 		...(row.runnerKey && row.leasedDocument && row.leasedTo && row.leasedAt
 			? {
 				lease: {
@@ -137,29 +146,207 @@ export class PostgresMachineStore implements MachineStore {
 		/** Told once a revocation settles, committed or not, before its caller hears so. */
 		private revoked: () => void,
 	) {}
-	create(input: CreateMachine) {
+	create(input: CreateMachine, challenge?: PoolImageChallengeUse) {
 		return this.run("pair machine", () =>
 			this.sql.begin(async transaction => {
+				if (challenge) {
+					if (!input.vmId || !input.resourceId) throw new PoolVmMappingMissing();
+					await this.#lockPoolVm(transaction, input.vmId, input.resourceId);
+					let blocked = await transaction`
+						SELECT 1 FROM pool_attestations a LEFT JOIN machines m ON m.id = a.machine_id
+						WHERE a.resource_id = ${input.resourceId} AND (
+							(a.machine_id IS NOT NULL AND m.revoked_at IS NULL)
+							OR (m.vm_id IS NULL AND a.superseded_vm_id IS DISTINCT FROM ${input.vmId}::uuid)
+						)
+					`;
+					if (blocked.length) throw conflict("The Azure resource already paired or was fenced");
+					if (!await this.#consumePoolImageChallenge(transaction, challenge, input.createdAt)) {
+						throw conflict("pool image challenge no longer usable");
+					}
+					let tombstone = await transaction`
+						INSERT INTO pool_vm_tombstones (vm_id) VALUES (${input.vmId}::uuid)
+						ON CONFLICT (vm_id) DO NOTHING RETURNING vm_id
+					`;
+					if (!tombstone.length) throw new PoolVmMappingMissing();
+					let mapped = await transaction`
+						UPDATE pool_vm_mappings SET consumed = true
+						WHERE resource_id = ${input.resourceId ?? null} AND vm_id = ${input.vmId ?? null}::uuid
+							AND NOT consumed
+						RETURNING resource_id
+					`;
+					if (!mapped.length) throw new PoolVmMappingMissing();
+				}
 				await transaction`
 				INSERT INTO machines (
 					id, kind, user_id, label, repositories, auto_run, token_hash,
-					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id
+					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id, vm_id
 				) VALUES (
 					${input.id}, ${input.owner.kind}, ${machineUser(input) ?? null}, ${input.label}, ${
 					JSON.stringify(input.repositories)
 				}::text::jsonb,
 					${input.autoRun}, ${input.tokenHash}, ${input.credentials?.ciphertext ?? null},
 					${input.credentials?.revision ?? null}, ${input.createdAt}, ${input.lastSeenAt},
-					${input.resourceId ?? null}
+					${input.resourceId ?? null}, ${input.vmId ?? null}::uuid
 				)
 			`;
-				// The VM's row is the gate: one that paired or was fenced before refuses this one.
-				if (input.resourceId !== undefined) {
+				if (input.resourceId !== undefined && challenge) {
+					let recorded = await transaction`
+						INSERT INTO pool_attestations (resource_id, machine_id, paired_at)
+						VALUES (${input.resourceId}, ${input.id}, ${input.createdAt})
+						ON CONFLICT (resource_id) DO UPDATE SET machine_id = EXCLUDED.machine_id, paired_at = EXCLUDED.paired_at
+						WHERE (pool_attestations.machine_id IS NULL AND pool_attestations.superseded_vm_id = ${input
+						.vmId!}::uuid)
+							OR EXISTS (SELECT 1 FROM machines WHERE id = pool_attestations.machine_id AND revoked_at IS NOT NULL
+								AND (vm_id IS NOT NULL OR pool_attestations.superseded_vm_id = ${input
+						.vmId!}::uuid))
+						RETURNING resource_id
+					`;
+					if (!recorded.length) throw conflict("The Azure resource already paired or was fenced");
+				} else if (input.resourceId !== undefined) {
 					await transaction`
-					INSERT INTO pool_attestations (resource_id, machine_id, paired_at)
-					VALUES (${input.resourceId}, ${input.id}, ${input.createdAt})
-				`;
+						INSERT INTO pool_attestations (resource_id, machine_id, paired_at)
+						VALUES (${input.resourceId}, ${input.id}, ${input.createdAt})
+					`;
 				}
+			}));
+	}
+	async #consumePoolImageChallenge(
+		transaction: TransactionSQL,
+		challenge: PoolImageChallengeUse,
+		now: Date,
+	) {
+		let rows = await transaction`
+			UPDATE pool_image_challenges SET consumed_at = clock_timestamp()
+			WHERE nonce = ${challenge.nonce} AND purpose = ${challenge.purpose} AND payload = ${challenge.payload}
+				AND consumed_at IS NULL AND expires_at > greatest(${now}::timestamptz, clock_timestamp())
+				AND ${challenge.documentExpiresAt}::timestamptz > greatest(${now}::timestamptz, clock_timestamp())
+			RETURNING nonce
+		`;
+		return rows.length > 0;
+	}
+	poolImageChallenge(nonce: string, now: Date) {
+		return this.run("read pool image challenge", async () => {
+			let [row] = await this.sql<PoolImageChallenge[]>`
+				SELECT nonce, purpose, payload, issued_at AS "issuedAt", expires_at AS "expiresAt"
+				FROM pool_image_challenges
+				WHERE nonce = ${nonce} AND consumed_at IS NULL AND expires_at > ${now}
+			`;
+			return row
+				&& { ...row, issuedAt: new Date(row.issuedAt), expiresAt: new Date(row.expiresAt) };
+		});
+	}
+	reservePoolImageChallenge(
+		challenge: PoolImageChallenge,
+		now: Date,
+	): Promise<PoolImageReservation> {
+		return this.run("reserve pool image challenge", () =>
+			this.sql.begin(async transaction => {
+				await transaction`SELECT pg_advisory_xact_lock(2043237435)`;
+				await transaction`
+					DELETE FROM pool_image_challenges WHERE nonce IN (
+						SELECT nonce FROM pool_image_challenges WHERE expires_at <= least(${now}::timestamptz, clock_timestamp())
+						ORDER BY expires_at LIMIT 64
+					)
+				`;
+				let [capacity] = await transaction<{ available: boolean }[]>`
+					SELECT count(*) < ${POOL_IMAGE_CHALLENGE_CAP} AS available FROM pool_image_challenges
+				`;
+				if (!capacity?.available) return "full";
+				let rows = await transaction`
+					INSERT INTO pool_image_challenges (nonce, purpose, payload, issued_at, expires_at)
+					VALUES (${challenge.nonce}, ${challenge.purpose}, ${challenge.payload},
+						${challenge.issuedAt}, ${challenge.expiresAt})
+					ON CONFLICT (nonce) DO NOTHING
+					RETURNING nonce
+				`;
+				return rows.length ? "reserved" : "collision";
+			}));
+	}
+	async #lockPoolVm(transaction: TransactionSQL, vmId: string, resourceId: string) {
+		await transaction`SELECT pg_advisory_xact_lock(2043237436, hashtext(${vmId}))`;
+		await transaction`SELECT pg_advisory_xact_lock(2043237437, hashtext(${resourceId}))`;
+	}
+	registerPoolVm(resourceId: string, vmId: string, createdAt?: Date) {
+		return this.run("register an Azure VM for pairing", () =>
+			this.sql.begin(async transaction => {
+				await this.#lockPoolVm(transaction, vmId, resourceId);
+				let prohibited = await transaction`
+					SELECT 1 FROM pool_vm_tombstones WHERE vm_id = ${vmId}::uuid
+					UNION ALL
+					SELECT 1 FROM machines WHERE resource_id = ${resourceId} AND revoked_at IS NULL
+					UNION ALL
+					SELECT 1 FROM pool_attestations a LEFT JOIN machines m ON a.machine_id = m.id
+					WHERE a.resource_id = ${resourceId} AND m.vm_id IS NULL AND (
+						${createdAt ?? null}::timestamptz IS NULL
+						OR ${
+					createdAt ?? null
+				}::timestamptz <= CASE WHEN a.machine_id IS NULL THEN a.fenced_at ELSE m.revoked_at END
+					)
+				`;
+				if (prohibited.length) return false;
+				await transaction`
+					INSERT INTO pool_vm_mappings (resource_id, vm_id) VALUES (${resourceId}, ${vmId}::uuid)
+					ON CONFLICT DO NOTHING
+				`;
+				let ready = await transaction`
+					SELECT resource_id FROM pool_vm_mappings
+					WHERE resource_id = ${resourceId} AND vm_id = ${vmId}::uuid AND NOT consumed
+				`;
+				if (!ready.length) return false;
+				await transaction`
+					UPDATE pool_attestations SET superseded_vm_id = ${vmId}::uuid
+					WHERE resource_id = ${resourceId} AND (
+						machine_id IS NULL OR EXISTS (SELECT 1 FROM machines WHERE id = pool_attestations.machine_id AND vm_id IS NULL)
+					)
+				`;
+				return true;
+			}));
+	}
+	removePoolVm(resourceId: string, vmId: string) {
+		return this.run("remove an Azure VM from pairing", () =>
+			this.sql.begin(async transaction => {
+				await this.#lockPoolVm(transaction, vmId, resourceId);
+				let elsewhere = await transaction`
+					SELECT 1 FROM pool_vm_mappings WHERE vm_id = ${vmId}::uuid AND resource_id <> ${resourceId}
+				`;
+				if (elsewhere.length) return false;
+				let [mapping] = await transaction<{ vmId: string | null }[]>`
+					SELECT vm_id AS "vmId" FROM pool_vm_mappings WHERE resource_id = ${resourceId} FOR UPDATE
+				`;
+				if (mapping?.vmId && mapping.vmId !== vmId) return false;
+				let live = await transaction`
+					SELECT m.id FROM pool_attestations a JOIN machines m ON m.id = a.machine_id
+					WHERE a.resource_id = ${resourceId} AND m.revoked_at IS NULL
+				`;
+				if (live.length) return false;
+				await transaction`
+					INSERT INTO pool_vm_tombstones (vm_id) VALUES (${vmId}::uuid) ON CONFLICT (vm_id) DO NOTHING
+				`;
+				await transaction`DELETE FROM pool_vm_mappings WHERE resource_id = ${resourceId}`;
+				return true;
+			}));
+	}
+	bindPoolImageKey(
+		machine: Pick<StoredMachine, "id" | "tokenHash">,
+		vmId: string,
+		publicKey: string,
+		challenge: PoolImageChallengeUse,
+		now: Date,
+	) {
+		return this.run("bind pool image key", () =>
+			this.sql.begin(async transaction => {
+				let rows = await transaction`
+					UPDATE machines SET helper_public_key = ${publicKey}
+					WHERE id = ${machine.id} AND token_hash = ${machine.tokenHash}
+						AND kind = 'pool' AND vm_id = ${vmId}::uuid AND revoked_at IS NULL
+						AND helper_public_key IS NULL AND leased_at IS NULL AND spent_at IS NULL
+					RETURNING id
+				`;
+				if (!rows.length) return false;
+				if (!await this.#consumePoolImageChallenge(transaction, challenge, now)) {
+					throw conflict("pool image challenge no longer usable");
+				}
+				return true;
 			}));
 	}
 	fenceResource(resourceId: string, now: Date) {

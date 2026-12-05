@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { loadAuth } from "./config";
 
 let saved = { ...process.env };
@@ -213,6 +214,37 @@ describe("pool machines' Azure attestation", () => {
 		});
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("user-assigned managed identities");
 	});
+});
+
+test("snapshot image pairing is opt-in and requires an Azure config and a private Ed25519 key", () => {
+	base({ SNAPSHOT_IMAGES: "off", POOL_SIGNING_KEY: "invalid" });
+	expect(loadAuth(8787, "127.0.0.1").snapshotImages).toBeUndefined();
+	base({ SNAPSHOT_IMAGES: "on" });
+	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires Azure pool attestation");
+	let resource = "/subscriptions/99999999-2222-3333-4444-555555555555/resourcegroups/pool";
+	base({
+		CHOPIN_POOL_ATTESTATION_TENANT: "11111111-2222-3333-4444-555555555555",
+		CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
+		CHOPIN_POOL_ATTESTATION_RESOURCES: resource,
+		CHOPIN_POOL_ATTESTATION_PRINCIPALS: "aaaaaaaa-0000-0000-0000-000000000001",
+		CHOPIN_POOL_ATTESTATION_IDENTITIES:
+			`${resource}/providers/microsoft.managedidentity/userassignedidentities/pool`,
+	});
+	process.env.CHOPIN_OPERATORS = "";
+	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires CHOPIN_OPERATORS");
+	process.env.CHOPIN_OPERATORS = "operator";
+	process.env.POOL_SIGNING_KEY =
+		"-----BEGIN PRIVATE KEY-----\nnot-a-key\n-----END PRIVATE KEY-----";
+	expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+		/^POOL_SIGNING_KEY must be an Ed25519 PKCS#8 PEM$/,
+	);
+	let keys = generateKeyPairSync("ed25519");
+	process.env.POOL_SIGNING_KEY = keys.privateKey.export({ format: "pem", type: "pkcs8" });
+	expect(loadAuth(8787, "127.0.0.1").snapshotImages?.signing.publicKey).toBe(
+		keys.publicKey.export({ format: "jwk" }).x,
+	);
+	process.env.PATH = "";
+	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires openssl");
 });
 
 describe("GITHUB_APP_WORKFLOW_REPOSITORIES", () => {

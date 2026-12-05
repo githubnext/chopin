@@ -1857,6 +1857,7 @@ if (url) {
 				"076_person_machines_revoked",
 				"077_document_os_fixed",
 				"078_oauth",
+				"080_snapshot_pairing",
 				"087_document_refs",
 			]);
 			expect([

@@ -17,6 +17,12 @@ export class WriterLeaseLost extends StorageError {
 	}
 }
 
+export class PoolVmMappingMissing extends StorageError {
+	constructor() {
+		super("conflict", "The Azure VM is not registered for pairing");
+	}
+}
+
 export function conflict(message: string): StorageError {
 	return new StorageError("conflict", message);
 }

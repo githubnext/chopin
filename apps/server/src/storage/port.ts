@@ -80,6 +80,9 @@ import type {
 	PlannerModelChoice,
 	PlannerRecord,
 	PoolCaps,
+	PoolImageChallenge,
+	PoolImageChallengeUse,
+	PoolImageReservation,
 	PoolOs,
 	PoolPairingKey,
 	PoolScalerToken,
@@ -202,7 +205,21 @@ export interface MachineStore {
 	 * Throws a conflict for a machine of a `resourceId` that paired before, even as a machine since
 	 * revoked, or that was fenced: an Azure VM pairs by its attestation once.
 	 */
-	create(machine: CreateMachine): Promise<void>;
+	create(machine: CreateMachine, challenge?: PoolImageChallengeUse): Promise<void>;
+	reservePoolImageChallenge(
+		challenge: PoolImageChallenge,
+		now: Date,
+	): Promise<PoolImageReservation>;
+	registerPoolVm(resourceId: string, vmId: string, createdAt?: Date): Promise<boolean>;
+	removePoolVm(resourceId: string, vmId: string): Promise<boolean>;
+	poolImageChallenge(nonce: string, now: Date): Promise<PoolImageChallenge | undefined>;
+	bindPoolImageKey(
+		machine: Pick<StoredMachine, "id" | "tokenHash">,
+		vmId: string,
+		publicKey: string,
+		challenge: PoolImageChallengeUse,
+		now: Date,
+	): Promise<boolean>;
 	/**
 	 * Fence the Azure VM `resourceId` (lower-cased), so it never pairs by its attestation, unless a
 	 * live machine paired as it, whose id is returned. One whose machine was revoked or retired

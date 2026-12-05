@@ -335,6 +335,8 @@ export type StoredMachine = {
 	 * attestation; a VM pairs so once, so no other machine, even a revoked one, has it.
 	 */
 	resourceId?: string;
+	vmId?: string;
+	helperPublicKey?: string;
 	/**
 	 * The runner a pool machine is leased as, set once (`MachineStore.lease`): its key
 	 * (`runnerKey`), its document, and who asked for the work that leased it, and when.
@@ -366,8 +368,24 @@ export type PlannerRecord =
 	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs">;
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
+export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
+export type PoolImageReservation = "reserved" | "collision" | "full";
+
+export type PoolImageChallenge = {
+	nonce: string;
+	purpose: "pair" | "register-key";
+	payload: string;
+	issuedAt: Date;
+	expiresAt: Date;
+};
+
+export type PoolImageChallengeUse = Pick<PoolImageChallenge, "nonce" | "purpose" | "payload"> & {
+	documentExpiresAt: Date;
+};
+
 export type CreateMachine = Omit<
 	StoredMachine,
+	| "helperPublicKey"
 	| "reauthorizeAt"
 	| "revokedAt"
 	| "vmProblem"

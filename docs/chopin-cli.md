@@ -55,6 +55,8 @@ Operators and scalers manage the pool through these HTTP endpoints:
 
 **Azure VM attestation:** Give pool VMs a user-assigned managed identity with **no Azure role**. Chopin verifies the IMDS JSON Web Token (JWT) (`RS256`, Entra v1 issuer, audience, `oid`, `xms_mirid`, and Flexible VM `xms_az_rid`—never Uniform scale sets). Each VM pairs by attestation at most once (`409 attestation-in-use` afterward, preventing retired VMs from returning).
 
+For Linux pool machines that use image snapshots, see [Pair Azure pool machines for snapshot images](pool-image-pairing.md).
+
 **Capability labels:** Every pool VM must report exactly one OS (`os:linux` or `os:windows`, added automatically) and exactly one `size:CORES` label on that OS's ladder (`422 pool-labels-invalid` otherwise).
 
 ## Built-in coding agents
