@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Resolved } from "./checkouts";
 import type { GitHubToken } from "./github-token";
 import { createOutput } from "./output";
@@ -133,7 +134,7 @@ async function build(
 		directory: state,
 		command: [
 			process.execPath,
-			new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+			fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 		],
 		url: "http://127.0.0.1:1",
 		signal: new AbortController().signal,

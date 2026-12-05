@@ -1,4 +1,5 @@
 import { createConnection, createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 
 import { AGENT_PATH, AGENT_SUBPROTOCOL } from "@chopin/agent-link";
 import { AgentRefused, agentUrl, connectAgent, WIRE } from "@chopin/agent-link/client";
@@ -784,7 +785,7 @@ export async function nodeClient(url: string, document: string) {
 	if (probe.stdout.toString().trim() !== "true") return undefined;
 	let child = Bun.spawn([
 		node,
-		new URL("./agent-link-node-client.mjs", import.meta.url).pathname,
+		fileURLToPath(new URL("./agent-link-node-client.mjs", import.meta.url)),
 		url,
 		MEMBER_TOKEN,
 		document,

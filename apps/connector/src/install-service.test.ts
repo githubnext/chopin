@@ -75,7 +75,7 @@ async function setup(
 	await mkdir(bin);
 	// An agent that answers ACP initialize, as install's check needs.
 	let fake = join(import.meta.dir, "testing", "fake-agent.ts");
-	await writeFile(join(bin, "agent"), `#!/bin/sh\nexec ${process.execPath} ${fake}\n`, {
+	await writeFile(join(bin, "agent"), `#!/bin/sh\nexec '${process.execPath}' '${fake}'\n`, {
 		mode: 0o755,
 	});
 	/** A pool machine's connect: the one size it was made for, and no checkout. */
@@ -245,7 +245,9 @@ test.skipIf(process.platform === "win32")(
 		// Fixed, the same key pairs.
 		await writeFile(
 			join(machine.bin, "agent"),
-			`#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "testing", "fake-agent.ts")}\n`,
+			`#!/bin/sh\nexec '${process.execPath}' '${
+				join(import.meta.dir, "testing", "fake-agent.ts")
+			}'\n`,
 			{ mode: 0o755 },
 		);
 		process.env.CHOPIN_POOL_KEY = POOL_KEY;

@@ -122,9 +122,9 @@ test.skipIf(!usable)(
 		let agent = join(bin, "atomic-acp");
 		writeFileSync(
 			agent,
-			`#!/bin/sh\nexec ${process.execPath} ${
+			`#!/bin/sh\nexec '${process.execPath}' '${
 				join(import.meta.dir, "../../../connector/src/testing/ai-agent.ts")
-			}\n`,
+			}'\n`,
 		);
 		chmodSync(agent, 0o755);
 

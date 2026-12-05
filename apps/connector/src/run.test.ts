@@ -13,6 +13,7 @@ import {
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
@@ -109,7 +110,7 @@ async function run(
 			directory: state,
 			command: [
 				process.execPath,
-				new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 				...flags,
 			],
 			url: "http://127.0.0.1:1",
@@ -214,7 +215,7 @@ test.skipIf(process.platform === "win32")(
 	"the agent runs with the --env connect saved",
 	async () => {
 		let file = join(await mkdtemp(join(tmpdir(), "chopin-env-")), "seen");
-		let implementer = new URL("./testing/fake-implementer.ts", import.meta.url).pathname;
+		let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
 		let { calls } = await run({}, [], undefined, undefined, {
 			command: [
 				"/bin/sh",
@@ -326,7 +327,7 @@ test(
 				directory: state,
 				command: [
 					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+					fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 					"--images",
 				],
 				url: `http://127.0.0.1:${chopin.port}`,
@@ -524,7 +525,7 @@ async function modelBuild(
 			output: terminal.output,
 			command: [
 				process.execPath,
-				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 				"--models",
 			],
 			env: { CHOPIN_TEST_RAN: ran, ...env },
@@ -931,7 +932,7 @@ async function connected(options: {
 					directory: state,
 					command: [
 						process.execPath,
-						new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+						fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 						...options.flags,
 					],
 					url,
@@ -1481,7 +1482,7 @@ test("a failed build names the provider and model Chopin gave it, never those it
 		let { calls, sent } = await run({ modelChoice }, [], () => ({}), undefined, {
 			command: [
 				process.execPath,
-				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 				"--models",
 				"--rate-limited",
 			],
@@ -1736,7 +1737,7 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 					directory: state,
 					command: [
 						process.execPath,
-						new URL("./testing/fake-implementer.ts", import.meta.url).pathname,
+						fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url)),
 						"--hang",
 					],
 					url: server.url,
@@ -1998,7 +1999,7 @@ test("a run handed AI grants gives its agent stand-ins through the relay and its
 	let ended: string[] = [];
 	try {
 		await run({}, [], undefined, undefined, {
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			command: [process.execPath, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
 			env: {
 				AI_AGENT_REPORT: report,
 				OPENAI_API_KEY: "sk-owner",
@@ -2078,9 +2079,9 @@ test("a run on people's AI accounts keeps its agent's sessions in a login of its
 	let atomic = join(folder, "atomic-acp");
 	await writeFile(
 		atomic,
-		`#!/bin/sh\nexec ${process.execPath} ${
-			new URL("./testing/ai-agent.ts", import.meta.url).pathname
-		}\n`,
+		`#!/bin/sh\nexec '${process.execPath}' '${
+			fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))
+		}'\n`,
 	);
 	await chmod(atomic, 0o755);
 	try {
@@ -2165,7 +2166,10 @@ test("a run Chopin answers has no AI account to run on starts no agent, and ends
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		try {
 			let { calls } = await run({}, [], undefined, undefined, {
-				command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+				command: [
+					process.execPath,
+					fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)),
+				],
 				env: { AI_AGENT_REPORT: report, OPENAI_API_KEY: "sk-owner" },
 				ai: {
 					launch: (run, signal) => machineAiLaunch(origin, "chopin_m_machine", run, signal),
@@ -2208,7 +2212,10 @@ test("a run whose AI launch can't be prepared now, or whose document ended first
 		let origin = `http://127.0.0.1:${chopin.port}`;
 		try {
 			let { calls } = await run({}, [], undefined, undefined, {
-				command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+				command: [
+					process.execPath,
+					fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)),
+				],
 				env: { AI_AGENT_REPORT: report },
 				ai: {
 					launch: (run, signal) => machineAiLaunch(origin, "chopin_m_machine", run, signal),
@@ -2234,9 +2241,9 @@ test("an agent that reads no provider's variables lists each granted provider's 
 	let atomic = join(folder, "atomic-acp");
 	await writeFile(
 		atomic,
-		`#!/bin/sh\nexec ${process.execPath} ${
-			new URL("./testing/ai-agent.ts", import.meta.url).pathname
-		}\n`,
+		`#!/bin/sh\nexec '${process.execPath}' '${
+			fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))
+		}'\n`,
 	);
 	await chmod(atomic, 0o755);
 	let seen: Array<{ path: string; key: string | null; launch: string | null }> = [];
@@ -2286,7 +2293,7 @@ test("an agent that reads no provider's variables lists each granted provider's 
 			await run({}, [], undefined, undefined, {
 				command: command.length === 1 && command[0] === atomic
 					? [atomic]
-					: [...command, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+					: [...command, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
 				env: { AI_AGENT_REPORT: report, AI_AGENT_LIST: list },
 				ai: {
 					launch: async () => ({
@@ -2414,7 +2421,7 @@ test(
 			let { calls } = await run({}, [], undefined, undefined, {
 				command: [
 					process.execPath,
-					new URL("./testing/long-build-agent.ts", import.meta.url).pathname,
+					fileURLToPath(new URL("./testing/long-build-agent.ts", import.meta.url)),
 				],
 				env: {
 					LONG_BUILD_REPORT: report,
@@ -2545,7 +2552,7 @@ test("a build whose agent has exited renews no credential and sends no heartbeat
 		},
 		undefined,
 		{
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			command: [process.execPath, fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))],
 			env: { AI_AGENT_REPORT: join(folder, "report.json") },
 			random: () => 0.01,
 			github: async request => {

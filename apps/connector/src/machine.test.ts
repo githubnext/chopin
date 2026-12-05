@@ -642,7 +642,7 @@ test.skipIf(process.platform === "win32")(
 		let home = await scratch("chopin-home-");
 		let bin = await scratch("chopin-agent-bin-");
 		let agent = join(import.meta.dir, "testing/fake-agent.ts");
-		await writeFile(join(bin, "fake-acp"), `#!/bin/sh\nexec ${process.execPath} ${agent}\n`, {
+		await writeFile(join(bin, "fake-acp"), `#!/bin/sh\nexec '${process.execPath}' '${agent}'\n`, {
 			mode: 0o755,
 		});
 		let chopin = fakeChopin();

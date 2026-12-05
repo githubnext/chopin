@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 
 import {
 	adoptedSize,
@@ -439,7 +440,7 @@ test("parameters never make SVG, markup or another type a raster image", () => {
 test(
 	"a data address is classified in time that grows with its length alone, whatever its parameters hold",
 	() => {
-		let module = new URL("./image-state.ts", import.meta.url).pathname;
+		let module = new URL("./image-state.ts", import.meta.url).href;
 		let script = `
 		import { imageSource, isDataImage } from ${JSON.stringify(module)};
 		let many = 100_000;
@@ -483,7 +484,7 @@ test(
 		console.log(JSON.stringify(outcomes));
 	`;
 		let run = Bun.spawnSync([process.execPath, "-e", script], {
-			cwd: new URL(".", import.meta.url).pathname,
+			cwd: fileURLToPath(new URL(".", import.meta.url)),
 			stderr: "pipe",
 			stdout: "pipe",
 			timeout: 5_000,
