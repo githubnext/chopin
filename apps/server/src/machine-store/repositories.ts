@@ -39,8 +39,8 @@ export const LAPSE_GRACE_MS = 10 * 60_000;
 /**
  * One launch on a machine, in its document's repository. `current` checks the credential it was
  * asked for with again, now: a Planner's login Chopin closed as it stopped running that Planner on
- * the machine comes back only for a credential Chopin still takes then, and a run's login another
- * machine holds ends only for an ask from the machine the run is on now.
+ * the machine comes back only for a credential Chopin still takes then; a run's login is made,
+ * renewed or ended only for an ask from the machine the run is on now, checked before and after.
  */
 export type RepositoryLaunch = {
 	machineId: string;
@@ -291,16 +291,11 @@ export class RepositoryStores {
 
 	async #open(launch: RepositoryLaunch, key: string): Promise<RepositoryStoreLogin> {
 		for (let attempt = 0; attempt < 4; attempt++) {
+			// A run's ask let in before the run moved makes, renews and ends nothing.
+			await this.#runHere(launch);
 			let record = await this.#record(launch, key);
 			// The run moved, and the machine it left keeps nothing that lets it in; or its launch ended
-			// and the drop is not done yet: it is finished now, and the slot gets a new login. An ask
-			// let in before the run moved, from the machine it left, ends nothing of the machine it is on.
-			if (
-				record.machineId !== launch.machineId && record.state !== "dropping"
-				&& !await launch.current?.()
-			) {
-				throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
-			}
+			// and the drop is not done yet: it is finished now, and the slot gets a new login.
 			if (record.machineId !== launch.machineId || record.state === "dropping") {
 				await this.#serial(record.role, () => this.#dropKept(record.role));
 				continue;
@@ -310,9 +305,22 @@ export class RepositoryStores {
 			}
 			await this.#returning(record, launch);
 			let renewed = await this.#renewed(record, launch.slot, key);
-			if (renewed) return await this.#login(renewed);
+			if (!renewed) continue;
+			// The run moved while this login was made or renewed: it ends again, its own role alone.
+			if (launch.slot.kind === "run" && !await launch.current?.()) {
+				await this.#serial(renewed.role, () => this.#dropKept(renewed.role));
+				throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
+			}
+			return await this.#login(renewed);
 		}
 		throw new MachineStoreRefusal("this launch's database login kept changing; try again");
+	}
+
+	/** Refuses a run's ask unless the run is on the asking machine now (`RepositoryLaunch.current`). */
+	async #runHere(launch: RepositoryLaunch) {
+		if (launch.slot.kind === "run" && !await launch.current?.()) {
+			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
+		}
 	}
 
 	/**
