@@ -83,7 +83,6 @@ export function useBuildPlan(
 		enabled,
 		hasContent,
 		planner,
-		plannerWaits,
 		room,
 		userId,
 		wire,
@@ -95,11 +94,6 @@ export function useBuildPlan(
 		enabled: boolean;
 		hasContent: boolean;
 		planner: boolean;
-		/**
-		 * Why the session that drafts the tasks isn't there to, in the strip's words for where it stands
-		 * (`sessionReason`), while no Planner is attached (remote harness only).
-		 */
-		plannerWaits?: string;
 		room: string;
 		userId?: string;
 		wire?: Wire;
@@ -246,7 +240,6 @@ export function useBuildPlan(
 			canEdit,
 			connected,
 			planner,
-			plannerWaits,
 			hasContent,
 			now,
 		})

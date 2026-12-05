@@ -437,7 +437,7 @@ describe("first build", () => {
 			});
 	});
 
-	it("keeps Build plan inert while no session drafts its tasks, saying where the session stands", () => {
+	it("blocks drafting only when the server doesn't run a Planner", () => {
 		let context = {
 			state: idle,
 			canEdit: true,
@@ -445,11 +445,11 @@ describe("first build", () => {
 			planner: true,
 			hasContent: true,
 		};
-		expect(buildLook(fresh, { ...context, plannerWaits: "Waiting for a machine, 2nd in line" }))
-			.toEqual({ kind: "plan", blocked: "Waiting for a machine, 2nd in line" });
-		expect(buildLook(fresh, context)).not.toMatchObject({
-			blocked: "Waiting for a machine, 2nd in line",
+		expect(buildLook(fresh, { ...context, planner: false })).toMatchObject({
+			kind: "plan",
+			blocked: expect.stringContaining("isn’t running for this document"),
 		});
+		expect(buildLook(fresh, context)).toEqual({ kind: "plan" });
 	});
 
 	it("maps refused starts and rebuilds to plain copy", () => {

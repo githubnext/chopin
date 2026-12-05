@@ -746,12 +746,6 @@ export type BuildContext = {
 	canEdit: boolean;
 	connected: boolean;
 	planner: boolean;
-	/**
-	 * Under the remote Planner harness, why no Planner is attached to draft tasks: the strip's own
-	 * words for where its session stands (`sessionReason`). Only drafting needs one: starting drafted
-	 * tasks, Retry and rebuilds do not.
-	 */
-	plannerWaits?: string;
 	hasContent: boolean;
 	/** The time now, which a provider's wait on a failed build is held until (`providerWait`). */
 	now?: number;
@@ -816,7 +810,6 @@ function planBlocker(snapshot: Snapshot | undefined, context: BuildContext): str
 	if (phase.kind === "drafting" && !context.planner) {
 		return PLANNER_OFF;
 	}
-	if (phase.kind === "drafting" && context.plannerWaits) return context.plannerWaits;
 }
 
 /** Who else built a living document: their login, `""` when it is unknown, or nothing for you. */
