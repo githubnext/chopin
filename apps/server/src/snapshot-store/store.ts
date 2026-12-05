@@ -13,6 +13,8 @@ export type SnapshotStoreConfig = {
 };
 
 const ACCOUNT = /^[a-z0-9]{3,24}$/;
+/** Azure's public Blob Storage endpoint, after the account name. */
+const BLOB_SUFFIX = ".blob.core.windows.net";
 const CONTAINER = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$/;
 
 export function snapshotStoreConfig(
@@ -36,17 +38,20 @@ export function snapshotStoreConfig(
 			`${shape}, with no credential, query or fragment: Chopin signs in with its managed identity`,
 		);
 	}
-	let [account, service] = url.hostname.split(".");
+	// Chopin sends its identity's token there, so only Azure's own Blob endpoint, on its usual port.
+	let account = url.hostname.endsWith(BLOB_SUFFIX)
+		? url.hostname.slice(0, -BLOB_SUFFIX.length)
+		: "";
 	let container = url.pathname.replace(/^\/|\/$/g, "");
 	if (
-		url.protocol !== "https:" || service !== "blob" || !ACCOUNT.test(account ?? "")
+		url.protocol !== "https:" || url.port !== "" || !ACCOUNT.test(account)
 		|| !CONTAINER.test(container)
 	) {
 		throw new Error(shape);
 	}
 	return {
 		url: `https://${url.hostname}/${container}`,
-		account: account!,
+		account,
 		container,
 		...clientId ? { clientId } : {},
 	};
@@ -77,7 +82,16 @@ const QUIET_MS = SNAPSHOT_SAS_MS + SKEW_MS;
 /** How old a machine's probe is before it goes. */
 const PROBE_KEPT_MS = 24 * 60 * 60_000;
 
-type Listed = { prefixes: string[]; blobs: Array<{ name: string; modified: number }> };
+/**
+ * A listing: the next level's prefixes, or the blobs with what each was when listed. `sound` is false
+ * when a blob came back without a name, a time or an ETag Chopin can read, or named outside the
+ * prefix asked for: a sweep then deletes nothing there.
+ */
+type Listed = {
+	prefixes: string[];
+	blobs: Array<{ name: string; modified: number; etag: string }>;
+	sound: boolean;
+};
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -94,6 +108,11 @@ export class SnapshotStoreError extends Error {
 export class SnapshotStore {
 	#key: DelegationKey | undefined;
 	#nextSweep = 0;
+	/**
+	 * When each sweep in this process first found a document gone, by its prefix: its files go only
+	 * once no SAS handed out for it before then can still write there. A restart starts the wait again.
+	 */
+	#goneSince = new Map<string, number>();
 	#keyEnds = 0;
 	#asking: Promise<DelegationKey> | undefined;
 
@@ -138,10 +157,11 @@ export class SnapshotStore {
 
 	/**
 	 * Deletes, once an hour at most, the saved files of documents that are gone (`gone`, by
-	 * repository and document id), and machines' probes older than a day. A prefix written in the
-	 * last 20 minutes is left to the next sweep: a SAS handed out before its document went may still
-	 * write there. An archived document isn't gone, as archiving can be undone. Resolves with how
-	 * many blobs went.
+	 * repository and document id), and machines' probes older than a day. A document's files go only
+	 * once 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out
+	 * before then lasts, and none was written in the last 20 minutes. Each blob goes only as it was
+	 * listed (its ETag), and a prefix whose listing Chopin can't fully read keeps everything. An
+	 * archived document isn't gone, as archiving can be undone. Resolves with how many blobs went.
 	 */
 	async sweep(gone: (repository: string, document: string) => Promise<boolean>): Promise<number> {
 		let now = this.#now();
@@ -152,21 +172,36 @@ export class SnapshotStore {
 			this.config.clientId,
 		);
 		let deleted = 0;
+		let seen = new Set<string>();
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
 			if (top === "_probe/") {
-				let { blobs } = await this.#list(token, top);
+				let { blobs, sound } = await this.#list(token, top);
+				if (!sound) continue;
 				for (let blob of blobs.filter(blob => blob.modified < now - PROBE_KEPT_MS)) {
-					deleted += await this.#delete(token, blob.name);
+					deleted += await this.#delete(token, blob);
 				}
 				continue;
 			}
 			for (let prefix of (await this.#list(token, top, "/")).prefixes) {
-				let [repository, document] = prefix.split("/");
-				if (!repository || !document || !await gone(repository, document)) continue;
-				let { blobs } = await this.#list(token, prefix);
-				if (blobs.some(blob => blob.modified >= now - QUIET_MS)) continue;
-				for (let blob of blobs) deleted += await this.#delete(token, blob.name);
+				let [repository, document, rest] = prefix.split("/");
+				// A name starting with `_` is the store's own, such as a repository's bases, never a document's.
+				if (
+					!repository || !document || rest !== "" || !SEGMENT.test(repository)
+					|| !SEGMENT.test(document) || document.startsWith("_") || repository.startsWith("_")
+					|| !await gone(repository, document)
+				) continue;
+				seen.add(prefix);
+				let since = this.#goneSince.get(prefix);
+				if (since === undefined) this.#goneSince.set(prefix, since = now);
+				if (now - since < QUIET_MS) continue;
+				let { blobs, sound } = await this.#list(token, prefix);
+				if (!sound || blobs.some(blob => blob.modified >= now - QUIET_MS)) continue;
+				for (let blob of blobs) deleted += await this.#delete(token, blob);
 			}
+		}
+		// A prefix no longer listed has gone, so its wait is forgotten.
+		for (let prefix of this.#goneSince.keys()) {
+			if (!seen.has(prefix)) this.#goneSince.delete(prefix);
 		}
 		return deleted;
 	}
@@ -174,7 +209,7 @@ export class SnapshotStore {
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
 	async #list(token: string, prefix: string, delimiter?: string): Promise<Listed> {
 		let fetch = this.options.fetch ?? globalThis.fetch;
-		let listed: Listed = { prefixes: [], blobs: [] };
+		let listed: Listed = { prefixes: [], blobs: [], sound: true };
 		let marker = "";
 		do {
 			let query = new URLSearchParams({
@@ -199,22 +234,34 @@ export class SnapshotStore {
 			}
 			for (let [, blob] of text.matchAll(/<Blob>([\s\S]*?)<\/Blob>/g)) {
 				let name = /<Name>([^<]*)<\/Name>/.exec(blob!)?.[1];
-				let modified = /<Last-Modified>([^<]*)<\/Last-Modified>/.exec(blob!)?.[1];
-				if (name && modified) {
-					listed.blobs.push({ name: unescapeXml(name), modified: Date.parse(modified) });
+				let modified = Date.parse(/<Last-Modified>([^<]*)<\/Last-Modified>/.exec(blob!)?.[1] ?? "");
+				let etag = /<Etag>([^<]*)<\/Etag>/.exec(blob!)?.[1];
+				let plain = name === undefined ? undefined : unescapeXml(name);
+				if (
+					plain === undefined || !etag || !Number.isFinite(modified) || !plain.startsWith(prefix)
+					|| plain.split("/").some(part => part === "" || part === "." || part === "..")
+				) {
+					listed.sound = false;
+					continue;
 				}
+				listed.blobs.push({ name: plain, modified, etag: unescapeXml(etag) });
 			}
 			marker = /<NextMarker>([^<]*)<\/NextMarker>/.exec(text)?.[1] ?? "";
 		} while (marker);
 		return listed;
 	}
 
-	async #delete(token: string, name: string): Promise<number> {
+	/** Deletes `blob` only as it was listed: one written since keeps (412). */
+	async #delete(token: string, blob: { name: string; etag: string }): Promise<number> {
 		let fetch = this.options.fetch ?? globalThis.fetch;
-		let path = name.split("/").map(encodeURIComponent).join("/");
+		let path = blob.name.split("/").map(encodeURIComponent).join("/");
 		let response = await fetch(`${this.config.url}/${path}`, {
 			method: "DELETE",
-			headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
+			headers: {
+				authorization: `Bearer ${token}`,
+				"x-ms-version": SAS_VERSION,
+				"if-match": blob.etag,
+			},
 			signal: AbortSignal.timeout(30_000),
 		});
 		await response.body?.cancel();

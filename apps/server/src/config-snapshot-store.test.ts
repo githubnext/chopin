@@ -22,6 +22,9 @@ test("a snapshot store setting Chopin can't use turns snapshots off with one lin
 			{ SNAPSHOT_STORE_URL: "http://acct1.blob.core.windows.net/snapshots" },
 			{ SNAPSHOT_STORE_URL: "https://acct1.blob.core.windows.net/snapshots?sv=1&sig=x" },
 			{ SNAPSHOT_STORE_URL: "not a url" },
+			{ SNAPSHOT_STORE_URL: "https://acct1.blob.evil.example/snapshots" },
+			{ SNAPSHOT_STORE_URL: "https://acct1.blob.core.windows.net.evil.example/snapshots" },
+			{ SNAPSHOT_STORE_URL: "https://acct1.blob.core.windows.net:8443/snapshots" },
 			{ SNAPSHOT_STORE_CLIENT_ID: "00000000-0000-0000-0000-000000000000" },
 		]
 	) {
