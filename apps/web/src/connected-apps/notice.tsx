@@ -7,21 +7,24 @@ import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 
 import "./notice.css";
 
-/** A tab coming back into view asks again at most this often. */
+/** While the tab is in view, the notice asks again this often. */
 const RECHECK_MS = 60_000;
 
 /**
  * The apps connected to the person's account from another browser that they haven't seen yet,
- * asked for when the page opens, when the person leaves Connected apps, and when the tab comes back
- * into view (at most once a minute).
+ * asked for when the page opens, once a minute while the tab is in view, when the tab comes back
+ * into view after a minute or more, and when the person leaves Connected apps. Apps dismissed here
+ * stay gone while their acknowledgement is on its way.
  */
 function useUnseenApps(paused: boolean) {
 	let [apps, setApps] = useState<ConnectedApp[]>([]);
+	let dismissed = useRef(new Set<string>());
 	let asked = useRef(0);
 	let ask = useCallback(async () => {
 		asked.current = Date.now();
 		try {
-			setApps(unseen(await listConnectedApps()));
+			let listed = unseen(await listConnectedApps());
+			setApps(listed.filter(app => !dismissed.current.has(app.id)));
 		} catch {
 			// The notice waits for the next ask; nothing else on the page depends on it.
 		}
@@ -29,15 +32,23 @@ function useUnseenApps(paused: boolean) {
 	useEffect(() => {
 		if (paused) return;
 		void ask();
-		let visible = () => {
+		let due = () => {
 			if (document.visibilityState === "visible" && Date.now() - asked.current >= RECHECK_MS) {
 				void ask();
 			}
 		};
-		document.addEventListener("visibilitychange", visible);
-		return () => document.removeEventListener("visibilitychange", visible);
+		let timer = setInterval(due, RECHECK_MS);
+		document.addEventListener("visibilitychange", due);
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener("visibilitychange", due);
+		};
 	}, [ask, paused]);
-	return [apps, setApps] as const;
+	let dismiss = useCallback((ids: readonly string[]) => {
+		for (let id of ids) dismissed.current.add(id);
+		setApps(current => current.filter(app => !ids.includes(app.id)));
+	}, []);
+	return [apps, dismiss] as const;
 }
 
 /**
@@ -48,11 +59,11 @@ function useUnseenApps(paused: boolean) {
 export default function ConnectedAppsNotice(
 	{ onReview, paused }: { onReview: () => void; paused: boolean },
 ) {
-	let [apps, setApps] = useUnseenApps(paused);
+	let [apps, dismiss] = useUnseenApps(paused);
 	if (paused || apps.length === 0) return null;
 	let shown = apps.map(app => app.id);
 	let acknowledge = () => {
-		setApps(current => current.filter(app => !shown.includes(app.id)));
+		dismiss(shown);
 		void acknowledgeApps(shown).catch(() => {});
 	};
 	return (

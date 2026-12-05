@@ -161,3 +161,22 @@ test("Connected apps opens from the account menu and lists an app approved in th
 		/^Approved .+ in this browser, for an app on this computer$/,
 	);
 });
+
+test("a browser left open on Chopin is told of an app connected meanwhile, within a minute", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	let watching = await browserFor(browser, handle, baseURL!);
+	await watching.clock.install();
+	await open(watching, "/runners");
+	await expect(watching.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await expect(notice(watching)).toHaveCount(0);
+
+	await connectAtomic(page, baseURL!);
+	let asked = watching.waitForResponse(response =>
+		new URL(response.url()).pathname === "/api/oauth/grants"
+	);
+	await watching.clock.fastForward(60_000);
+	await asked;
+	await expect(notice(watching)).toContainText("Atomic was connected to your Chopin account");
+	await expect(watching).toHaveURL(/\/runners$/);
+});

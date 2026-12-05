@@ -36,6 +36,7 @@ function failure(error: unknown): string {
 function useConnectedApps() {
 	let [apps, setApps] = useState<ConnectedApp[]>();
 	let [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
+	let [shown, setShown] = useState<readonly string[]>([]);
 	let [problem, setProblem] = useState<string>();
 	let request = useRef<AbortController>(undefined);
 	let load = useCallback(async () => {
@@ -49,7 +50,7 @@ function useConnectedApps() {
 			let seen = unseen(listed).map(app => app.id);
 			setApps(listed);
 			setFresh(current => new Set([...current, ...seen]));
-			if (seen.length > 0) void acknowledgeApps(seen).catch(() => {});
+			setShown(seen);
 		} catch (error) {
 			if (controller.signal.aborted) return;
 			setProblem(failure(error));
@@ -59,6 +60,10 @@ function useConnectedApps() {
 		void load();
 		return () => request.current?.abort();
 	}, [load]);
+	// Acknowledged once their rows are on the page, never by a page left before it drew them.
+	useEffect(() => {
+		if (shown.length > 0) void acknowledgeApps(shown).catch(() => {});
+	}, [shown]);
 	return { apps, setApps, fresh, problem, load };
 }
 
