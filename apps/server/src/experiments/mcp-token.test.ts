@@ -173,6 +173,12 @@ describe("a launch's MCP token", () => {
 		state.run = { starter: "U_alice", documentId: "D_1", machineId: "M_1" };
 		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
 		expect(await liveMcpLaunch(value, token)).toMatchObject({ runId: "B_1", machineId: "M_1" });
+		// Nor does the connection the credential was handed to: a build taken back from its machine
+		// is unassigned, though that connection may still hold the credential.
+		let handed = sources();
+		handed.state.run = { starter: "U_alice", documentId: "D_1" };
+		expect((await refused(mintMcpToken(handed.value, MACHINE, { run: "run-credential" }))).code)
+			.toBe("run-unknown");
 		// Its build back in the line, on no machine, or gone to another: the token works no more.
 		state.run = { starter: "U_alice", documentId: "D_1" };
 		expect(await liveMcpLaunch(value, token)).toBeUndefined();

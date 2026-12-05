@@ -4333,7 +4333,7 @@ test("a build's MCP token minted with a machine token replaced since acts as nob
 	expect(await caller()).toBeUndefined();
 });
 
-test("a build's credential read back after a restart gets a token for Chopin's tools only on the machine its build records", async () => {
+test("a build's credential gets a token for Chopin's tools only on the machine its build records now, before and after a restart", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let implementations = () =>
 		({
@@ -4353,6 +4353,14 @@ test("a build's credential read back after a restart gets a token for Chopin's t
 		1,
 		"implementation",
 	);
+	let ask = (server: typeof before) =>
+		server.request("/api/connector/mcp-token", { run: runToken }, undefined, connection.machineToken);
+	builds.set(key, { repository: "org/repo", starter: "bob", machineId: connection.machine });
+	expect((await ask(before)).status).toBe(200);
+	// Taken back from its machine, the build waits in the line again, though the connection it was
+	// handed to still holds its credential: that connection gets nothing more for it.
+	builds.set(key, { repository: "org/repo", starter: "bob" });
+	expect((await (await ask(before)).json()).error).toBe("run-unknown");
 	// After a restart nothing in memory says which connection holds the credential.
 	let { request } = await setup({ storage: before.storage, lease: before.lease }, {
 		implementations,
