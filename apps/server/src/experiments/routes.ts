@@ -4005,10 +4005,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * longer admitted: the App tokens minted on their word are revoked at once, and their launches'
 	 * next MCP call or token asks again.
 	 */
-	function userEnded(userId: string) {
+	function userEnded(userId: string, before?: Date) {
 		endings.set(userId, (endings.get(userId) ?? 0) + 1);
 		admittedUntil.delete(userId);
-		appTokens?.userEnded(userId);
+		appTokens?.userEnded(userId, before);
 	}
 	/**
 	 * A GitHub token for a paired machine's Planner or run: one of the App's installation tokens for

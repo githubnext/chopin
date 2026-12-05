@@ -28,6 +28,8 @@ export type IssuedToken = {
 	 * machine.
 	 */
 	user?: string;
+	/** When it was kept here, in ms. */
+	issuedAt?: number;
 };
 
 export type IssuedTokens = ReturnType<typeof issuedTokens>;
@@ -86,7 +88,10 @@ export function issuedTokens(options: {
 		);
 	let plannerEnded = (machineId: string, documentId: string) =>
 		revokeAll(item => item.machineId === machineId && item.planner === documentId);
-	let userEnded = (userId: string) => revokeAll(item => item.user === userId);
+	let userEnded = (userId: string, before?: Date) =>
+		revokeAll(item =>
+			item.user === userId && (!before || (item.issuedAt ?? 0) <= before.getTime())
+		);
 	return {
 		/**
 		 * Keeps a token just minted, at once, so an end that comes after it finds it. A Planner's token
@@ -101,7 +106,7 @@ export function issuedTokens(options: {
 					&& other.requester !== item.requester
 				);
 			}
-			held.set(item.token, item);
+			held.set(item.token, { ...item, issuedAt: item.issuedAt ?? Date.now() });
 		},
 		/** Revokes one token now, as one minted for a run that ended meanwhile. */
 		revoke(token: string) {
@@ -120,7 +125,8 @@ export function issuedTokens(options: {
 		plannerEnded,
 		/**
 		 * Revokes every token minted on the word of a person Chopin no longer vouches for: GitHub
-		 * refused their authorization, or they are no longer admitted.
+		 * refused their authorization, or they are no longer admitted; with `before`, only those minted
+		 * by then.
 		 */
 		userEnded,
 		/**

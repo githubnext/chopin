@@ -146,9 +146,10 @@ export type DelegatedSource = (rejected?: string) => Promise<{ token: string; ex
 /**
  * Whose login ended, and why when it wasn't their doing or its time: GitHub refused their
  * authorization (`refused`, a refreshed token answered with 401 or a refresh token GitHub ended),
- * or Chopin no longer admits them (`not-admitted`).
+ * or Chopin no longer admits them (`not-admitted`). `before`: where the refusal was recorded
+ * elsewhere and found here at that time, only what was minted on their word by then ends with it.
  */
-export type SessionEnd = { userId: string; because?: "refused" | "not-admitted" };
+export type SessionEnd = { userId: string; because?: "refused" | "not-admitted"; before?: Date };
 
 type SessionOptions = {
 	persistence?: {
@@ -1383,6 +1384,7 @@ export class Sessions {
 	async #revokeExact(
 		current: MemorySession,
 		because?: SessionEnd["because"],
+		recorded?: Date,
 	): Promise<Rejection> {
 		let id = current.session.id;
 		let active = this.#sessions.get(id);
@@ -1404,15 +1406,20 @@ export class Sessions {
 		// after GitHub last took this one, as a tab left open elsewhere is refused after they did. A
 		// delegated login's token is a machine's, refused for that machine alone.
 		// Recorded as the writer, in the same transaction as the lease is checked: past it, or where
-		// storage can't record it, nothing more happens here, and the next writer decides.
-		if (because === "refused") {
+		// storage can't record it, nothing more happens here, and the next writer decides. A refusal
+		// recorded already, found standing at `recorded`, is recorded again by nobody.
+		if (because === "refused" && !recorded) {
 			let refused = !current.source && await this.#storage.githubRefusals
 				.refuse(userId, this.#clock(), current.validAt, this.#fence());
 			if (!refused) because = undefined;
 		}
-		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) });
+		await this.#deleteRegistry(id, {
+			userId,
+			...(because ? { because } : {}),
+			...(recorded ? { before: recorded } : {}),
+		});
 		// Their other sign-ins here hold the same authorization GitHub refused: they end too.
-		if (because === "refused") {
+		if (because === "refused" && !recorded) {
 			// A copy: a sign-in made meanwhile is a new authorization, and isn't ended.
 			for (let other of Array.from(this.#sessions.values())) {
 				if (other.session.userId === userId && !other.source) await this.#revokeExact(other);
@@ -1456,6 +1463,45 @@ export class Sessions {
 			)
 		).finally(() => this.#revoking.delete(task));
 		this.#revoking.add(task);
+	}
+
+	/**
+	 * Ends the browser logins of `userId` held here that GitHub's refusal of them, recorded by another
+	 * process and found standing at `before`, covers: as if this process had learned it, without
+	 * recording it again, and with only what was minted on their word by `before` ending with it.
+	 * Storage decides each, as it deletes it (`sessions.deleteRefused`): a login they signed in with
+	 * after the refusal was recorded, or any once a sign-in ended the refusal, stays. As the writer.
+	 */
+	async revokedAtGitHub(userId: string, before: Date): Promise<void> {
+		if (this.#options.writer?.() === false) return;
+		this.#refusedAlone.delete(userId);
+		for (let current of Array.from(this.#sessions.values())) {
+			if (current.session.userId !== userId || current.source) continue;
+			let { id, createdAt } = current.session;
+			if (!await this.#storage.sessions.deleteRefused(id, userId, createdAt, this.#fence())) {
+				continue;
+			}
+			let held = this.#sessions.get(id);
+			if (held) await this.#revokeExact(held, "refused", before);
+		}
+	}
+
+	/**
+	 * Reads which of the people this process holds browser logins of GitHub refused, as another
+	 * process recorded it, and ends those logins here (`revokedAtGitHub`). Run every
+	 * `REFUSAL_RECHECK_MS`, so no login is used much longer than that after another process records
+	 * its person's refusal.
+	 */
+	async recheckRefusals(): Promise<void> {
+		let people = new Set<string>();
+		for (let current of this.#sessions.values()) {
+			if (!current.source && this.isLive(current.session.id)) people.add(current.session.userId);
+		}
+		if (people.size === 0) return;
+		let foundAt = this.#clock();
+		for (let userId of (await this.#storage.githubRefusals.refusedAmong([...people])).keys()) {
+			await this.revokedAtGitHub(userId, foundAt);
+		}
 	}
 
 	/** Resolves once every revocation at GitHub begun so far has ended, done or given up. */

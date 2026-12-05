@@ -271,6 +271,42 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("deletes a login only where GitHub's refusal of its person still stands and covers it, while the lease is held", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let later = (ms: number) => new Date(now.getTime() + ms);
+				let sessionId = id("refused-session");
+				await storage.sessions.create({
+					id: sessionId,
+					userId,
+					createdAt: now,
+					expiresAt: later(60_000),
+				});
+				let kept = async () => !!await storage.sessions.get(sessionId, now);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(false);
+				// A refusal recorded before the login began doesn't cover it.
+				expect(await storage.githubRefusals.refuse(userId, later(-1), later(-1))).toBe(true);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(false);
+				expect(await kept()).toBe(true);
+				expect(await storage.githubRefusals.refuse(userId, later(1), later(-1))).toBe(true);
+				// Not another person's, nor past the lease.
+				expect(await storage.sessions.deleteRefused(sessionId, "U_other", now, lease)).toBe(false);
+				await expect(
+					storage.sessions.deleteRefused(sessionId, userId, now, {
+						...lease,
+						fencing: lease.fencing + 1,
+					}),
+				).rejects.toMatchObject({ failure: "unavailable" });
+				expect(await kept()).toBe(true);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(true);
+				expect(await kept()).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("rotates encrypted credentials by revision without recreating deleted sessions", async () => {
 			let storage = await opened(factory);
 			try {

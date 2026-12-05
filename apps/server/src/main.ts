@@ -295,6 +295,12 @@ const LEASE_RETRY_MS = 1_000;
 /** How often a process waiting for the writer lease reads it. */
 const LEASE_POLL_MS = 100;
 const SESSION_CLEANUP_MS = 5 * 60_000;
+/**
+ * How often a process reads again which people it holds logins of GitHub refused, as another
+ * process recorded it, and ends those logins (`Sessions.recheckRefusals`): within twice this, with
+ * the read, no login is used after another process records its person's refusal.
+ */
+const REFUSAL_RECHECK_MS = 15_000;
 const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
 /** How long `@chopin` and `invoke_planner` wait for a Planner a machine is starting. */
@@ -331,6 +337,8 @@ let machineMay: MachineMay = async (machine, purpose, documentId, requester) =>
 let implementations: ReturnType<typeof registerImplementationRoutes> | undefined;
 let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
+let refusalRecheck: ReturnType<typeof setInterval> | undefined;
+let recheckingRefusals: Promise<void> | undefined;
 let cleaningSessions: Promise<void> | undefined;
 let aiCredentials: AiCredentials | undefined;
 /**
@@ -3042,8 +3050,11 @@ function drain(graceful: boolean): Promise<void> {
 		let expiring = experiments?.connections.stopExpiring();
 		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 		if (sessionCleanup) clearInterval(sessionCleanup);
+		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
-		for (let result of await Promise.allSettled([cleaningSessions, sweeping])) {
+		for (
+			let result of await Promise.allSettled([cleaningSessions, sweeping, recheckingRefusals])
+		) {
 			if (result.status === "rejected") record(result.reason);
 		}
 		if (serving) {
@@ -4103,7 +4114,7 @@ async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<vo
 	sessionSockets.revoke(sessionId);
 	// GitHub refused their authorization, or Chopin no longer admits them: what was minted on their
 	// word for work on machines ends with it, as signing out alone does not.
-	if (ended?.because) experiments?.userEnded(ended.userId);
+	if (ended?.because) experiments?.userEnded(ended.userId, ended.before);
 	let jobs = jobRunner?.ownerRevoked(sessionId);
 	ownerBindings?.revokeSession(sessionId);
 	await Promise.all([
@@ -4985,6 +4996,13 @@ try {
 writerLease.start();
 cleanSessions();
 sessionCleanup = setInterval(cleanSessions, SESSION_CLEANUP_MS);
+refusalRecheck = setInterval(() => {
+	recheckingRefusals ??= hostedAuth.sessions.recheckRefusals().catch(err => {
+		console.error("chopin: could not read again which people GitHub refused -", err);
+	}).finally(() => {
+		recheckingRefusals = undefined;
+	});
+}, REFUSAL_RECHECK_MS);
 
 try {
 	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
@@ -5096,6 +5114,7 @@ try {
 	if (listening) await listening.stop(true).catch(() => {});
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
+	if (refusalRecheck) clearInterval(refusalRecheck);
 	await sweeping;
 	let stoppingLease = writerLease.stop();
 	await cleaningSessions;

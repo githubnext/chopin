@@ -60,5 +60,26 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("says which of some people GitHub refused, and when, while they haven't signed in since", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let [refused, signedInAgain, never] = ["refused", "again", "never"].map(name =>
+					`U_${name}_${crypto.randomUUID()}`
+				) as [string, string, string];
+				for (let id of [refused, signedInAgain, never]) {
+					await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				}
+				expect(await storage.githubRefusals.refuse(refused, AT, SIGNED_IN)).toBe(true);
+				expect(await storage.githubRefusals.refuse(signedInAgain, AT, SIGNED_IN)).toBe(true);
+				await storage.githubRefusals.signedIn(signedInAgain, SIGNED_IN_AGAIN);
+				expect(
+					await storage.githubRefusals.refusedAmong([refused, signedInAgain, never, "U_unknown"]),
+				).toEqual(new Map([[refused, AT]]));
+				expect(await storage.githubRefusals.refusedAmong([])).toEqual(new Map());
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }

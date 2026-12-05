@@ -62,6 +62,17 @@ test("a person Chopin no longer vouches for has every token minted on their word
 	expect(revoked.sort()).toEqual(["ghs_guest", "ghs_run"]);
 });
 
+test("a person ended as of a time has the tokens minted on their word by then revoked, and keeps those minted after", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_before", expiresAt: hour(), machineId: "M_1", run: "A", user: "bob" });
+	let endedAt = new Date();
+	await Bun.sleep(5);
+	tokens.add({ token: "ghs_after", expiresAt: hour(), machineId: "M_1", run: "B", user: "bob" });
+	tokens.userEnded("bob", endedAt);
+	await Bun.sleep(10);
+	expect(revoked).toEqual(["ghs_before"]);
+});
+
 test("a revoked machine's tokens are all revoked, its Planner's too", async () => {
 	let { tokens, revoked } = registry();
 	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_1", run: "A" });

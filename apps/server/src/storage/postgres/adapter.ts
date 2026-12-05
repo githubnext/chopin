@@ -860,6 +860,31 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 					return deleted.length > 0;
 				})),
+		deleteRefused: (id, userId, createdAt, lease) =>
+			this.#run("delete a login GitHub refused", () =>
+				this.#sql.begin(async transaction => {
+					if (lease) {
+						await this.#assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable("ending a refused login needs the writer lease", err);
+						});
+					}
+					// Held until this commits, so a sign-in that ends the refusal waits for it.
+					let [refusal] = await transaction<{ refusedAt: Date | string | null }[]>`
+						SELECT refused_at AS "refusedAt" FROM github_refusals
+						WHERE user_id = ${userId}
+						FOR SHARE
+					`;
+					if (!refusal?.refusedAt || new Date(refusal.refusedAt) < createdAt) return false;
+					await transaction`
+						UPDATE agent_state
+						SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
+						WHERE owner_session_id = ${id}
+					`;
+					let deleted = await transaction<{ id: string }[]>`
+						DELETE FROM web_sessions WHERE id = ${id} AND user_id = ${userId} RETURNING id
+					`;
+					return deleted.length > 0;
+				})),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>
 				this.#sql.begin(async transaction => {
