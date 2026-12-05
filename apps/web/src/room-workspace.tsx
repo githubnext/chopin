@@ -966,7 +966,6 @@ export function RoomWorkspace(
 		enabled: profile.implementation,
 		hasContent: hasPlanContent,
 		planner: agent,
-		plannerWaits: plannerDetached ? session.reason : undefined,
 		room,
 		userId,
 		wire,

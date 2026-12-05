@@ -13,7 +13,7 @@ Four roles participate in a build lifecycle:
 
 ## Drafting tasks and starting a build
 
-Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. Opening the **Build** tab alone never drafts or starts a build. Child documents don't support builds.
+Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the Planner is asleep, clicking **Build plan** requests a runner. Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
 
 Task drafting and build queueing behave as follows:
 

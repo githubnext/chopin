@@ -10,7 +10,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
 
 import { buildLook, draftRefusalCopy } from "./build-model";
-import { SESSION_NOT_RUNNING, sessionReason } from "./session-status";
+import { SESSION_NOT_RUNNING } from "./session-status";
 import { REFUSALS } from "@chopin/protocol/reasons";
 
 import type { RefusalCode } from "@chopin/protocol/reasons";
@@ -407,41 +407,23 @@ const DRAFTING = {
 	lifecycle: { execution: { state: "idle" }, history: [] },
 } as ImplementationSnapshot;
 
-/** Every reason Build plan gives while no session drafts its tasks: the strip's words for each state. */
-const WAITS = [
-	{ kind: "idle" },
-	{ kind: "away" },
-	{ kind: "starting" },
-	{ kind: "waiting", position: 2 },
-	{ kind: "machine-coming", os: "linux" },
-	{ kind: "no-machine", os: "windows" },
-	{ kind: "unplaced" },
-	{ kind: "failed-after-retries" },
-	{ kind: "breaker-open" },
-	{ kind: "reconnecting" },
-].map(state => sessionReason(state as Parameters<typeof sessionReason>[0])!);
-
 test("every reason Build plan waits and every refusal Build shows is plain, machine-first words", () => {
 	let reasons: string[] = [];
 	for (let planner of [true, false]) {
 		for (let connected of [true, false]) {
 			for (let hasContent of [true, false]) {
-				for (let plannerWaits of [undefined, ...WAITS]) {
-					let look = buildLook(DRAFTING, {
-						state: { stage: "idle" },
-						canEdit: true,
-						connected,
-						planner,
-						plannerWaits,
-						hasContent,
-					});
-					if ("blocked" in look && look.blocked) reasons.push(look.blocked);
-				}
+				let look = buildLook(DRAFTING, {
+					state: { stage: "idle" },
+					canEdit: true,
+					connected,
+					planner,
+					hasContent,
+				});
+				if ("blocked" in look && look.blocked) reasons.push(look.blocked);
 			}
 		}
 	}
-	// Every reason the session gives is among them, so this is not vacuous.
-	for (let wait of WAITS) expect(reasons).toContain(wait);
+	expect(reasons).not.toHaveLength(0);
 	expectPlain("Build plan's reasons", reasons);
 
 	let refusals = [

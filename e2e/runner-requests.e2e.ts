@@ -134,6 +134,18 @@ test("a message kept across a server restart gets a runner without anyone openin
 	await pool.leaseOne();
 });
 
+test("Build plan can request a runner without a running Planner", async ({ pool, page }) => {
+	let id = crypto.randomUUID();
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n\nAdd tuning notes for the harp.\n");
+	await open(page, pool, id);
+	let build = page.getByRole("button", { name: "Build plan", exact: true });
+	await expect(build).toBeEnabled();
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	await build.click();
+	await pool.leaseOne();
+});
+
 test("drafting a comment leases nothing; sending it to the Planner leases one", async ({ pool, page }) => {
 	let id = crypto.randomUUID();
 	await createChannel(pool.port, id, undefined, MEMBER);
