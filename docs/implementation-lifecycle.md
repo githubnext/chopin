@@ -32,7 +32,7 @@ Verify that accepted comments are resolved, required investigations are complete
 After you start a build, Chopin runs it in this order:
 
 1. The pool runner clones from GitHub—the plan's recorded commit from `record_plan_source`, or else the default branch head. If the recorded commit is missing on GitHub, Chopin refuses with `"Push it, or rebuild the plan."`
-2. A document's builds run on its leased pool runner within that VM's capacity. Extra builds wait in line (`"Starts when a machine has room (N ahead)"`, where `N` is the queue depth; MCP returns `queued` with `position` and `machine: "Chopin pool"`) and start in turn by person.
+2. A document's builds run on its leased pool runner within that VM's capacity. Extra builds wait in line and start in turn by person. Chopin shows **Starts when a machine is free** and adds the number of builds ahead, such as **(2 ahead)**, if any. MCP returns `queued` with `position` and `machine: "Chopin pool"`.
 3. Inside the sandbox, the coding agent receives a run-scoped MCP server exposing only `read_implementation` and the task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, and `request_revision`). It implements ready tasks, opens reviewable PRs crediting the starter, and submits whole-graph verification.
 
 The starter can click **Stop build** at any time, including while queued. `#task-TASK_ID` links (where `TASK_ID` is a task identifier) open the **Build** tab with that task expanded.
