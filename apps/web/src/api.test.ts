@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 
 import * as Api from "./api";
 import { archiveChannel, channels, deleteChannel, restoreChannel } from "./api";
@@ -32,14 +32,33 @@ describe("signing out", () => {
 		expect(asked).toBe(3);
 	});
 
-	it("says it failed once the server still can't, after a few tries, and never on another refusal", async () => {
+	it("keeps asking for about 30 seconds, as long as a writer's takeover can take, then says it failed; another refusal is asked once", async () => {
+		let now = Date.now();
+		setSystemTime(new Date(now));
 		let asked = 0;
 		globalThis.fetch = Object.assign(async () => {
 			asked++;
+			// Each answer comes 4 seconds after the last: the takeover goes on past 5 tries.
+			now += 4_000;
+			setSystemTime(new Date(now));
+			return asked === 7
+				? new Response(null, { status: 204 })
+				: new Response(null, { status: 503, headers: { "retry-after": "0" } });
+		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
+		await Api.logout();
+		expect(asked).toBe(7);
+
+		asked = 0;
+		globalThis.fetch = Object.assign(async () => {
+			asked++;
+			now += 4_000;
+			setSystemTime(new Date(now));
 			return new Response(null, { status: 503, headers: { "retry-after": "0" } });
 		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
 		await expect(Api.logout()).rejects.toMatchObject({ status: 503 });
-		expect(asked).toBe(5);
+		// 32 seconds in, past the window: it stops there.
+		expect(asked).toBe(8);
+
 		asked = 0;
 		globalThis.fetch = Object.assign(async () => {
 			asked++;
@@ -47,6 +66,7 @@ describe("signing out", () => {
 		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
 		await expect(Api.logout()).rejects.toMatchObject({ status: 403 });
 		expect(asked).toBe(1);
+		setSystemTime();
 	});
 });
 

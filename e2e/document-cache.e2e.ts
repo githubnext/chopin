@@ -196,6 +196,30 @@ test("signing out deletes every document kept in this browser before the page le
 	await expect.poll(() => kept(page)).toEqual([]);
 });
 
+test("signing out during a writer's takeover says it is signing out and leaves once a server has signed out", async ({ join, page }) => {
+	await join("ana");
+	// The process answering is past its writer lease twice, as during a takeover, before the next
+	// writer signs out.
+	let refused = 0;
+	await page.route("**/auth/logout", async route => {
+		if (refused < 2) {
+			refused++;
+			await route.fulfill({
+				status: 503,
+				headers: { "retry-after": "1", "content-type": "application/json" },
+				body: JSON.stringify({ error: "storage is unavailable" }),
+			});
+		} else await route.continue();
+	});
+	let left = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
+	await page.getByRole("button", { name: "ana", exact: true }).click();
+	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await expect(page.getByRole("status").filter({ hasText: "Signing out…" })).toBeVisible();
+	await left;
+	expect(refused).toBe(2);
+	expect(await (await page.request.get("/api/session")).json()).toMatchObject({ user: null });
+});
+
 test("a page open before another tab signed out keeps nothing for the account when its document opens", async ({ join, page }) => {
 	await join("ana");
 	await expect.poll(async () => (await kept(page)).length).toBe(1);

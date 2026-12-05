@@ -884,7 +884,10 @@ export function NavigationShell(
 		[mode, showSidebar],
 	);
 
+	// Signing out until a server has: it may wait out a writer's takeover, quietly.
+	let [signingOut, setSigningOut] = useState(false);
 	let signOut = async () => {
+		setSigningOut(true);
 		try {
 			// Every document kept in this browser goes before the session does: the room's connection,
 			// refused once it is, reloads the page, which can come before anything after this. The
@@ -894,6 +897,7 @@ export function NavigationShell(
 			clearRepositoryCache(user.id);
 			location.assign("/");
 		} catch (reason) {
+			setSigningOut(false);
 			setError({ reason, retry: "refresh" });
 		}
 	};
@@ -1099,6 +1103,11 @@ export function NavigationShell(
 				<Suspense>
 					<NavigationNotice notice={notice} show={showNotice} />
 				</Suspense>
+			)}
+			{signingOut && (
+				<div className="navigation-creation-status" role="status">
+					<p>Signing out…</p>
+				</div>
 			)}
 			{!sidebarVisible && !drawerOpen && presentedDialog !== "new" && creation.pending.size > 0 && (
 				<div className="navigation-creation-status" role="status">
