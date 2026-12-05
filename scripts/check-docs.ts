@@ -100,7 +100,7 @@ function allowed(group: keyof typeof EXCEPTIONS, key: string): boolean {
 	return found;
 }
 
-/** Exceptions no doc needs any more, which should go. */
+/** Exceptions no doc needs anymore, which should go. */
 export function unusedExceptions(): string[] {
 	return Object.entries(EXCEPTIONS).flatMap(([group, entries]) =>
 		Object.keys(entries).filter(key => !USED.has(`${group}.${key}`)).map(key => `${group}.${key}`)
@@ -110,6 +110,37 @@ export function unusedExceptions(): string[] {
 const PATH_PREFIX = /^(?:apps|packages|scripts|docs|e2e|evals|deploy|skills)\//;
 const CLI_DOCS = /^docs\/(?:chopin-cli\.md|sessions\/[^/]+\.md|pool-[^/]+\.md)$/;
 const ENV_NAME = "[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*";
+
+function escaped(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** How many single-letter edits turn `a` into `b`. */
+function editDistance(a: string, b: string): number {
+	let row = Array.from({ length: b.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		let previous = row[0]!;
+		row[0] = i;
+		for (let j = 1; j <= b.length; j++) {
+			let current = row[j]!;
+			row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, previous + (a[i - 1] === b[j - 1] ? 0 : 1));
+			previous = current;
+		}
+	}
+	return row[b.length]!;
+}
+
+/** The closest of `known` to `word`, if close enough to be what was meant: "Did you mean …?". */
+export function closest(word: string, known: Iterable<string>): string {
+	let best: [string, number] | undefined;
+	for (let candidate of known) {
+		let score = editDistance(word, candidate);
+		if (!best || score < best[1]) best = [candidate, score];
+	}
+	return best && best[1] <= Math.max(2, Math.floor(word.length / 5))
+		? ` Did you mean ${best[0]}?`
+		: "";
+}
 
 /**
  * One line of a doc: its inline code spans outside fenced code, and inside a shell fence the
@@ -189,29 +220,45 @@ export function checkLinks(docs: Map<string, string>, facts: Facts): Problem[] {
 		for (let line of linesOf(text)) {
 			if (line.fenced) continue;
 			let prose = line.text.replace(/`[^`\n]*`/g, "");
-			for (let match of prose.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
-				let target = match[1]!;
+			let targets = [
+				...[...prose.matchAll(/\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)].map(match => match[1]!),
+				...[...prose.matchAll(/^\s*\[[^\]]+\]:\s+(\S+)/g)].map(match => match[1]!),
+				...[...prose.matchAll(/<a\s[^>]*href="([^"]+)"/g)].map(match => match[1]!),
+			];
+			for (let target of targets) {
 				if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("/")) continue;
 				let [path, anchor] = target.split("#") as [string, string | undefined];
-				let dest = path ? posix.normalize(posix.join(posix.dirname(file), decodeURI(path))) : file;
+				let decoded: string;
+				try {
+					decoded = decodeURI(path);
+				} catch {
+					problems.push({
+						file,
+						line: line.number,
+						message: `links to ${path}, whose % escapes aren't valid. Write the path as it is, `
+							+ "with %20 for a space.",
+					});
+					continue;
+				}
+				let dest = path ? posix.normalize(posix.join(posix.dirname(file), decoded)) : file;
 				if (path && !facts.files.has(dest) && !facts.dirs.has(dest.replace(/\/$/, ""))) {
 					problems.push({
 						file,
 						line: line.number,
-						message: `links to ${dest}, which doesn't exist. Fix the path, or remove the link.`,
+						message: `links to ${dest}, which doesn't exist. Fix the path, or remove the link.${
+							closest(dest, facts.files)
+						}`,
 					});
 					continue;
 				}
 				if (!anchor || !dest.endsWith(".md")) continue;
 				let known = anchors(docs.get(dest) ?? facts.read(dest));
 				if (known.has(anchor)) continue;
-				let near = [...known].filter(name => name.includes(anchor.split("-")[0]!)).slice(0, 3);
 				problems.push({
 					file,
 					line: line.number,
-					message: `links to #${anchor} in ${dest}, which has no such heading. ${
-						near.length ? `Its headings include #${near.join(", #")}. ` : ""
-					}Link to the heading's anchor as GitHub writes it.`,
+					message: `links to #${anchor} in ${dest}, which has no such heading. Link to the `
+						+ `heading's anchor as GitHub writes it.${closest(anchor, known)}`,
 				});
 			}
 		}
@@ -263,7 +310,7 @@ export function checkScripts(docs: Map<string, string>, facts: Facts): Problem[]
 						message: `runs \`bun run ${name}\`, but no package.json has a \`${name}\` script `
 							+ `(the root package.json has ${
 								[...facts.scripts.get("") ?? []].sort().join(", ")
-							}). Name a script that exists.`,
+							}). Name a script that exists.${closest(name, all)}`,
 					});
 				}
 			}
@@ -283,7 +330,9 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 			line,
 			message:
 				`names \`${name}\`, which no \`chopin\` command accepts (apps/connector/src/main.ts's `
-				+ `parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept ${accepted}). Fix the name.`,
+				+ `parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept ${accepted}). Fix the name.${
+					closest(name, facts.cli.options.keys())
+				}`,
 		});
 	};
 	for (let [file, text] of docs) {
@@ -301,7 +350,7 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 								`runs \`chopin ${word}\`, but apps/connector/src/main.ts's COMMANDS has no \`${word}\` `
 								+ `(it has ${
 									[...facts.cli.commands].filter(name => !name.startsWith("-")).join(", ")
-								}). Name a command that exists.`,
+								}). Name a command that exists.${closest(word!, facts.cli.commands)}`,
 						});
 					}
 					// What follows a bare `--` goes to the agent, not to chopin.
@@ -319,8 +368,7 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 	}
 	let guide = docs.get("docs/chopin-cli.md");
 	if (guide === undefined) return problems;
-	let named = (word: string) =>
-		new RegExp(`(?:^|[^\\w-])${word.replace(/[-]/g, "\\-")}(?![\\w-])`).test(guide);
+	let named = (word: string) => new RegExp(`(?:^|[^\\w-])${escaped(word)}(?![\\w-])`).test(guide);
 	for (let [option, command] of facts.cli.options) {
 		if (named(option) || allowed("cliUndocumented", option)) continue;
 		problems.push({
@@ -331,7 +379,7 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 		});
 	}
 	for (let code of facts.cli.exitCodes) {
-		if (new RegExp(`\\|\\s*\`${code}\`\\s*\\|`).test(guide)) continue;
+		if (new RegExp(`\\|\\s*\`${escaped(code)}\`\\s*\\|`).test(guide)) continue;
 		problems.push({
 			file: "docs/chopin-cli.md",
 			line: 1,
@@ -362,7 +410,7 @@ export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
 	let tools = new Set(facts.mcpTools);
 	let verbs = new Set(facts.mcpTools.map(tool => tool.split("_")[0]!));
 	for (let tool of tools) {
-		if (new RegExp(`\\b${tool}\\b`).test(guide)) continue;
+		if (new RegExp(`\\b${escaped(tool)}\\b`).test(guide)) continue;
 		problems.push({
 			file,
 			line: 1,
@@ -382,7 +430,7 @@ export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
 				line: line.number,
 				message: `names \`${span}\`, which isn't an MCP tool (apps/server/src/mcp.ts's TOOLS has ${
 					[...tools].join(", ")
-				}). Fix the name, or add it to EXCEPTIONS.mcpNames with what it is.`,
+				}). Fix the name, or add it to EXCEPTIONS.mcpNames with what it is.${closest(span, tools)}`,
 			});
 		}
 	}
@@ -443,7 +491,7 @@ export function checkEnvironment(docs: Map<string, string>, facts: Facts): Probl
 			for (let { name } of expandNames(line.text, read)) documented.add(name);
 		}
 		for (let [name, where] of reads) {
-			let named = new RegExp(`(?<![A-Z0-9_])${name}(?![A-Z0-9_])`).test(page);
+			let named = new RegExp(`(?<![A-Z0-9_])${escaped(name)}(?![A-Z0-9_])`).test(page);
 			if (documented.has(name) || named || tabled.has(name) || allowed(group, name)) continue;
 			problems.push({
 				file,
@@ -481,10 +529,6 @@ const INTERPOLATION = String.raw`(?:\$\{[^}]{1,120}\}|\{[^}]{1,120}\})`;
 
 function normalized(text: string): string {
 	return text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"').replace(/\\u2026/g, "…");
-}
-
-function escaped(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function copyPattern(words: (string | undefined)[]): RegExp {
@@ -784,7 +828,7 @@ if (import.meta.main) {
 		problems.push({
 			file: "scripts/check-docs.ts",
 			line: 1,
-			message: `EXCEPTIONS.${stale} lets nothing through any more. Remove it.`,
+			message: `EXCEPTIONS.${stale} lets nothing through anymore. Remove it.`,
 		});
 	}
 	for (let problem of problems) {
