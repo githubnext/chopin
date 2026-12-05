@@ -3053,7 +3053,12 @@ function drain(graceful: boolean): Promise<void> {
 		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
 		for (
-			let result of await Promise.allSettled([cleaningSessions, sweeping, recheckingRefusals])
+			let result of await Promise.allSettled([
+				cleaningSessions,
+				sweeping,
+				recheckingRefusals,
+				hostedAuth.sessions.refusalEnds(),
+			])
 		) {
 			if (result.status === "rejected") record(result.reason);
 		}

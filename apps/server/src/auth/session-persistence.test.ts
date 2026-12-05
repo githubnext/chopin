@@ -760,6 +760,7 @@ describe("encrypted hosted sessions", () => {
 		// Until this process reads it, it holds what it held.
 		expect(taking.signedIn("U_test")).toBe(true);
 		await taking.recheckRefusals();
+		await taking.refusalEnds();
 		expect(taking.signedIn("U_test")).toBe(false);
 		expect(await taking.forUser("U_test")).toBeUndefined();
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
@@ -811,11 +812,43 @@ describe("encrypted hosted sessions", () => {
 			return gone;
 		};
 		await taking.recheckRefusals();
+		await taking.refusalEnds();
 		expect(ended).toEqual([other.id]);
 		expect(await taking.resolve(other.id)).toBeUndefined();
 		expect(await storage.sessions.get(other.id, clock())).toBeUndefined();
 		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+	});
+
+	it("retires every login a refusal ends before telling of any, and one person's stalled end holds up neither their other logins nor the next recheck", async () => {
+		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		let stall = Promise.withResolvers<void>();
+		let told: string[] = [];
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			onRevoked: async id => {
+				told.push(id);
+				await stall.promise;
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		await taking.recheckRefusals();
+		await Bun.sleep(1);
+		// Both deleted and out of memory, though telling of them hasn't finished.
+		for (let login of [laptop, phone]) {
+			expect(taking.isLive(login.id)).toBe(false);
+			expect(await taking.inspect(login.id)).toBeUndefined();
+			expect(await storage.sessions.get(login.id, clock())).toBeUndefined();
+		}
+		expect(taking.signedIn("U_test")).toBe(false);
+		// The next recheck doesn't wait for it either, nor tells of them again.
+		await taking.recheckRefusals();
+		stall.resolve();
+		await taking.refusalEnds();
+		expect(told.toSorted()).toEqual([laptop.id, phone.id].toSorted());
 	});
 
 	it("lets go of a login storage no longer keeps for a refusal, and one whose end can't be told holds up no other", async () => {
@@ -835,6 +868,7 @@ describe("encrypted hosted sessions", () => {
 		// Another writer ended the phone's sign-in already.
 		expect(await storage.sessions.delete(phone.id)).toBe(true);
 		await taking.recheckRefusals();
+		await taking.refusalEnds();
 		expect(told.toSorted()).toEqual([laptop.id, phone.id].toSorted());
 		// Though telling the phone's end failed, nothing here hands out its tokens any more.
 		expect(taking.signedIn("U_test")).toBe(false);
@@ -864,6 +898,7 @@ describe("encrypted hosted sessions", () => {
 			return refused;
 		};
 		await taking.recheckRefusals();
+		await taking.refusalEnds();
 		expect((await taking.resolve(again!.id))?.access.token).toBe("ghu_again");
 		// The sign-ins from before stay too: GitHub refuses them at their next use.
 		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
