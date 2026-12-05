@@ -350,9 +350,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The design behaviour suite in eight shards placed by `e2e/design/shard-timings.json`, and the
-  # diagram gallery on a runner of its own. Suites cannot share one runner side by side: each
-  # starts its own Vite dev server over the same dependency cache.
+  # The design behaviour suite in eight shards placed by `e2e/design/shard-timings.json`, served
+  # from a production build of the design audit, and the diagram gallery on a runner of its own,
+  # served by a Vite dev server.
   browser-design:
     name: browser ${{ matrix.suite }}${{ matrix.shard && format(' ({0}/8)', matrix.shard) || '' }}
     runs-on: ubuntu-latest
@@ -386,7 +386,39 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
+      # The design audit's build is a function of these sources, the lockfile and Bun, so one
+      # built from the same ones is reused. Restored before the install, so the hash never walks
+      # node_modules.
+      - name: Restore a design audit client built from these sources
+        id: audit-client
+        if: ${{ matrix.suite == 'design' }}
+        uses: actions/cache@v6
+        with:
+          path: e2e/.scratch/design-audit-client
+          key: >-
+            design-audit-client-${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles(
+              'apps/web/**', 'packages/**', '!**/node_modules/**', '!**/dist/**',
+              'package.json', 'bun.lock', 'tsconfig.json', 'patches/**'
+            ) }}
+
       - run: bun install --frozen-lockfile
+
+      # Built once here, while Chromium is restored, instead of compiled module by module for every
+      # test's fresh browser by a dev server.
+      - name: Build the design audit client
+        id: audit
+        background: true
+        run: |
+          if [ "$SUITE" != design ]; then
+            echo "The $SUITE suite runs on the dev server; no design audit client to build."
+          elif [ "$CLIENT_RESTORED" = true ]; then
+            echo "Design audit client restored for these sources; not rebuilding."
+          else
+            bun run --cwd apps/web build:design-audit
+          fi
+        env:
+          SUITE: ${{ matrix.suite }}
+          CLIENT_RESTORED: ${{ steps.audit-client.outputs.cache-hit }}
 
       - name: Resolve the Playwright version
         id: playwright
@@ -401,8 +433,8 @@ jobs:
 
       - run: bun node_modules/@playwright/test/cli.js install chromium
 
-      - name: Wait for the emoji font
-        wait: [emoji]
+      - name: Wait for the emoji font and the design audit client
+        wait: [emoji, audit]
 
       # `e2e/shard-balance.ts` places files, and runs of a long file's tests, by recorded
       # duration; the `e2e` gate merges the shards' reports into one.
@@ -411,6 +443,8 @@ jobs:
         run: >-
           bun run design:behavior --shard=${{ matrix.shard }}/${{ env.DESIGN_SHARDS }}
           --reporter=list,blob,./e2e/shard-balance.ts
+        env:
+          DESIGN_AUDIT_CLIENT_BUILT: "1"
 
       - name: Development startup (optional feedback and navigation imports)
         if: ${{ matrix.suite == 'design' && matrix.shard == 1 }}

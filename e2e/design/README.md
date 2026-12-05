@@ -2,11 +2,13 @@
 
 This suite tests Chopin's rendered web UI on the development `/design-audit` route using Playwright and Chromium—with no database, GitHub login, API key, or paid model calls.
 
+The route is served from a production build of the development pages, not by the Vite dev server: `bun run --cwd apps/web build:design-audit` builds them with `VITE_DESIGN_AUDIT=on` into `e2e/.scratch/design-audit-client`, and `vite preview` serves that build. Each test's fresh browser then loads about a hundred bundled files instead of compiling some nine hundred modules one by one. Playwright builds and starts it before the tests; set `DESIGN_AUDIT_CLIENT_BUILT=1` to serve a build already there, as CI does after building or restoring it. A build without the flag, as every production build is, leaves the development pages out.
+
 ## Required vs. optional checks
 
 - **Required in CI (`bun run design:behavior`):** Runs the 15 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (1440 × 1000) and mobile (390 × 844) widths. They check keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, that the Build view's status card holds its task segments at any width, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Adding an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
 - **Optional visual review (`bun run design:browser`):** Builds and runs a disposable Linux amd64 container (Bun 1.4.5 + digest-pinned Playwright 1.62.1 Noble) for deterministic screenshot diffs and axe accessibility scans. Requires Docker.
-- **Local visual run (`bun run design:test`):** Runs visual checks against your host Chromium and Vite on port 5422 (`DESIGN_PORT` overrides it). Host screenshots are **not** canonical baselines; always use `bun run design:browser` to compare or update baselines.
+- **Local visual run (`bun run design:test`):** Runs visual checks against your host Chromium and the audit build served on port 5422 (`DESIGN_PORT` overrides it). Host screenshots are **not** canonical baselines; always use `bun run design:browser` to compare or update baselines.
 
 Static token and design-record checks remain required via `bun run ci`.
 

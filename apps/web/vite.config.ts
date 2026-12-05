@@ -67,14 +67,16 @@ export function devNetwork(exeHost: string | undefined, port = PORT): DevNetwork
 	};
 }
 
+/** The design suites' build of the development pages: no production client, so no first-load budgets. */
+const DESIGN_AUDIT = process.env.VITE_DESIGN_AUDIT === "on";
+
 export default defineConfig({
 	plugins: [
 		copiedElementsStyles(),
 		react(),
 		tailwindcss(),
 		tsconfigPaths(),
-		initialJavaScriptBudget(),
-		initialStylesheetBudget(),
+		...(DESIGN_AUDIT ? [] : [initialJavaScriptBudget(), initialStylesheetBudget()]),
 	],
 	build: {
 		rollupOptions: {

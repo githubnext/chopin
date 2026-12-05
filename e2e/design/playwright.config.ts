@@ -1,11 +1,14 @@
 import { defineConfig } from "@playwright/test";
 
 let port = Number(process.env.DESIGN_PORT ?? "5422");
+/** The pages are served from a production build of them; CI builds it beforehand, or restores it. */
+let build = process.env.DESIGN_AUDIT_CLIENT_BUILT
+	? ""
+	: "bun run --cwd apps/web build:design-audit && ";
 
 export default defineConfig({
 	testDir: ".",
 	testMatch: "*.e2e.ts",
-	globalSetup: "./warm.ts",
 	fullyParallel: false,
 	workers: 1,
 	forbidOnly: !!process.env.CI,
@@ -34,10 +37,10 @@ export default defineConfig({
 		{ name: "narrow", use: { viewport: { width: 390, height: 844 } } },
 	],
 	webServer: {
-		command: `CHOPIN_DEV_WEB_PORT=${port} bun run --cwd apps/web dev`,
+		command: `${build}bun run --cwd apps/web preview:design-audit --port ${port}`,
 		cwd: "../..",
 		url: `http://127.0.0.1:${port}/design-audit`,
 		reuseExistingServer: false,
-		timeout: 120_000,
+		timeout: 180_000,
 	},
 });

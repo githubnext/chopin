@@ -45,6 +45,14 @@ function PointerCapabilities() {
 	return null;
 }
 
+function developmentPage(): ReactNode | Promise<ReactNode> {
+	return isDesignAuditRoute(location.pathname, true)
+		? import("./design-audit/page").then(({ DesignAuditPage }) => <DesignAuditPage />)
+		: isDiagramGalleryRoute(location.pathname, true)
+		? import("./diagram-gallery/page").then(({ DiagramGalleryPage }) => <DiagramGalleryPage />)
+		: <Root />;
+}
+
 let mount = (
 	value: ReactNode,
 	{ IconTooltip }: typeof import("./icon-tooltip"),
@@ -60,18 +68,16 @@ let mount = (
 	);
 };
 
+/** The design suites' build (`VITE_DESIGN_AUDIT=on`) serves the development pages without the dev server. */
+const DEVELOPMENT_PAGES = import.meta.env.DEV || import.meta.env.VITE_DESIGN_AUDIT === "on";
+
 if (import.meta.env.DEV) {
-	let content = isDesignAuditRoute(location.pathname, true)
-		? import("./design-audit/page").then(({ DesignAuditPage }) => <DesignAuditPage />)
-		: isDiagramGalleryRoute(location.pathname, true)
-		? import("./diagram-gallery/page").then(({ DiagramGalleryPage }) => <DiagramGalleryPage />)
-		: <Root />;
 	let Feedback = lazy(() =>
 		import("agentation").then(({ Agentation }) => ({ default: Agentation })).catch(() => ({
 			default: () => null,
 		}))
 	);
-	void Promise.all([content, import("./icon-tooltip")]).then(
+	void Promise.all([developmentPage(), import("./icon-tooltip")]).then(
 		([value, tooltips]) =>
 			mount(
 				value,
@@ -80,6 +86,10 @@ if (import.meta.env.DEV) {
 					<Feedback appName="Chopin" endpoint="http://127.0.0.1:4747" />
 				</Suspense>,
 			),
+	);
+} else if (DEVELOPMENT_PAGES) {
+	void Promise.all([developmentPage(), import("./icon-tooltip")]).then(([value, tooltips]) =>
+		mount(value, tooltips)
 	);
 } else {
 	void import("./icon-tooltip").then(tooltips => mount(<Root />, tooltips));
