@@ -6,9 +6,16 @@ import { loadAuth } from "./config";
 let saved = { ...process.env };
 
 function base(extra: Record<string, string> = {}) {
-	for (let key of ["AUTH_MODE", "DEMO_PERSONAS", "GITHUB_APP_WEBHOOK_SECRET"]) {
-		delete process.env[key];
-	}
+	for (
+		let key of [
+			"AUTH_MODE",
+			"DEMO_PERSONAS",
+			"GITHUB_APP_WEBHOOK_SECRET",
+			"GITHUB_TOOLS",
+			"GITHUB_APP_ID",
+			"GITHUB_APP_PRIVATE_KEY",
+		]
+	) delete process.env[key];
 	Object.assign(process.env, {
 		GITHUB_APP_SLUG: "chopin-test",
 		GITHUB_APP_CLIENT_ID: "client",
@@ -49,6 +56,37 @@ describe("DEMO_PERSONAS", () => {
 	test("other values refuse startup", () => {
 		base({ AUTH_MODE: "local", DEMO_PERSONAS: "true" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("DEMO_PERSONAS must be on or off");
+	});
+});
+
+describe("GITHUB_TOOLS", () => {
+	let key = () =>
+		(require("node:crypto") as typeof import("node:crypto")).generateKeyPairSync("rsa", {
+			modulusLength: 2048,
+		})
+			.privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+
+	test("is off by default and when off", () => {
+		expect(loadAuth(8787, "127.0.0.1").githubTools).toBeUndefined();
+		base({ GITHUB_TOOLS: "off" });
+		expect(loadAuth(8787, "127.0.0.1").githubTools).toBeUndefined();
+	});
+
+	test("on with the App's key offers the pull request tools", () => {
+		base({ GITHUB_TOOLS: "on", GITHUB_APP_ID: "12345", GITHUB_APP_PRIVATE_KEY: key() });
+		expect(loadAuth(8787, "127.0.0.1").githubTools).toBe(true);
+	});
+
+	test("on without the App's key refuses startup and says what's missing", () => {
+		base({ GITHUB_TOOLS: "on" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's private key",
+		);
+	});
+
+	test("other values refuse startup", () => {
+		base({ GITHUB_TOOLS: "true" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GITHUB_TOOLS must be on or off");
 	});
 });
 

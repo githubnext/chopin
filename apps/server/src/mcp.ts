@@ -22,6 +22,7 @@ import { MAX_IMAGE_DATA_LENGTH, MAX_IMAGE_REQUEST_BYTES, prepareImage } from "./
 import { IMAGE_TYPES } from "./images/format";
 import { isLifecycleTool, LIFECYCLE_TOOLS, lifecycleCall } from "./mcp/lifecycle";
 import { toolScopes } from "./oauth/scopes";
+import { isPullRequestTool, PULL_REQUEST_TOOLS, pullRequestCall } from "./mcp/pull-requests";
 import { normalizedTitle } from "./channels/title";
 import { documentText, NOTE_BYTES, READING_IN_PARTS, ReadRangeError } from "./document-reading";
 import { planSourceSchema } from "./tasks/plan-source";
@@ -62,6 +63,7 @@ import type { PlanStateView } from "@chopin/protocol/implementation";
 import type { Run, Version } from "./tasks/graphs";
 import type { unapprovedContext } from "./tasks/open-decisions";
 import type { LifecycleArguments } from "./mcp/lifecycle";
+import type { PullRequestTools } from "./mcp/pull-requests";
 import type { ImplementationLifecycle } from "./tasks/lifecycle";
 
 export type { Brief, CreateDocumentInput, CreationOrigin } from "./mcp/create";
@@ -369,6 +371,8 @@ export type McpOptions<Caller> = {
 	planStates?: SetPlanState<Caller>;
 	documentNeeds?: SetDocumentNeeds<Caller>;
 	implementations?: Implementations<Caller>;
+	/** Pull request tools acting as the host's GitHub App, for a launch's own repository. */
+	pullRequests?: PullRequestTools<Caller>;
 	sessions?: McpSessions<Caller>;
 };
 
@@ -1350,6 +1354,7 @@ export const TOOLS: Tool[] = [
 		outputSchema: { type: "object", properties: {}, additionalProperties: true },
 	},
 	...LIFECYCLE_TOOLS,
+	...PULL_REQUEST_TOOLS,
 ];
 
 type Call = {
@@ -1738,6 +1743,7 @@ export function handler<Caller>(
 		&& (!["read_implementation", "start_implementation"].includes(tool.name)
 			|| options.implementations)
 		&& (!isLifecycleTool(tool.name) || options.implementations?.reportLifecycle)
+		&& (!isPullRequestTool(tool.name) || options.pullRequests)
 	);
 	let instructions = serviceInstructions(tools);
 
@@ -2354,6 +2360,16 @@ export function handler<Caller>(
 						return respond(text({ code: "document-unavailable" }, true));
 					}
 					return respond(text({ code: outcome.reason }, true));
+				}
+				let pullRequest = options.pullRequests && pullRequestCall(tool.name, tool.arguments);
+				if (pullRequest?.known) {
+					if ("error" in pullRequest) {
+						return notification ? undefined : error(call.id, -32602, pullRequest.error);
+					}
+					let outcome = await options.pullRequests!.call(caller, pullRequest.call);
+					return outcome.kind === "done"
+						? respond(text(outcome.value))
+						: respond(text({ code: outcome.code, message: outcome.message }, true));
 				}
 				let lifecycle = lifecycleCall(tool.name, tool.arguments);
 				if (lifecycle.known) {

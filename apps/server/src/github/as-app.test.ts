@@ -1,0 +1,611 @@
+import { describe, expect, test } from "bun:test";
+
+import { NOTE_MARKER } from "./attribution";
+import { DOCUMENT, DOCUMENT_URL, FORK_ID, MONA, OTHER, world } from "./as-app.test-fixtures";
+
+const note =
+	`Requested by @mona in ${DOCUMENT_URL}. Built by a coding agent with Chopin's GitHub App.`;
+
+function done<T>(
+	outcome: { kind: "done"; value: T } | { kind: "refused"; code: string; message: string },
+): T {
+	if (outcome.kind !== "done") throw new Error(`refused ${outcome.code}: ${outcome.message}`);
+	return outcome.value;
+}
+
+function code(outcome: { kind: string; code?: string }) {
+	return outcome.kind === "refused" ? outcome.code : "done";
+}
+
+describe("open_pull_request opens a draft only from a branch the document pushed", () => {
+	test("a branch the document pushed, still at its push, opens a draft that credits the person", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let opened = done(
+			await github.tools().openPullRequest({
+				head: "chopin/fix",
+				base: "main",
+				title: "Fix the score",
+				body: "What changed.",
+			}),
+		);
+		expect(opened).toMatchObject({
+			number: 1,
+			draft: true,
+			head: "chopin/fix",
+			base: "main",
+			recorded: true,
+		});
+		expect(opened.reviewers).toEqual({ requested: ["mona"] });
+		let pull = github.pulls.get(1)!;
+		expect(pull.draft).toBe(true);
+		expect(pull.body).toBe(`What changed.\n\n${NOTE_MARKER}\n${note}`);
+		expect(github.writes[0]!.body).toMatchObject({ draft: true });
+		expect(github.rows.get(`${DOCUMENT}#1`)).toBe("refs/heads/chopin/fix");
+		expect(github.logs).toEqual([
+			"chopin: open_pull_request for run run-1 on machine machine-1 in octo-org/score, document "
+			+ `${DOCUMENT}, for mona: #1 opened`,
+		]);
+	});
+
+	test.each([
+		[
+			"a branch no document pushed",
+			(g: ReturnType<typeof world>) => g.outside.recreate("chopin/fix", "p1"),
+			"branch-not-owned",
+		],
+		[
+			"another document's branch",
+			(g: ReturnType<typeof world>) => g.push(OTHER, "chopin/fix", "c9"),
+			"branch-not-owned",
+		],
+		[
+			"its branch with a commit pushed outside Chopin",
+			(g: ReturnType<typeof world>) => {
+				g.push(DOCUMENT, "chopin/fix", "c1");
+				g.outside.push("chopin/fix", "p2");
+			},
+			"branch-moved",
+		],
+		[
+			"its branch deleted and recreated outside Chopin",
+			(g: ReturnType<typeof world>) => {
+				g.push(DOCUMENT, "chopin/fix", "c1");
+				g.outside.delete("chopin/fix");
+				g.outside.recreate("chopin/fix", "p3");
+			},
+			"branch-moved",
+		],
+	])("%s is refused before GitHub is asked to open anything", async (_name, arrange, refusal) => {
+		let github = world();
+		arrange(github);
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(code(outcome)).toBe(refusal);
+		expect(github.writes).toEqual([]);
+		expect(github.rows.size).toBe(0);
+	});
+
+	test.each([
+		["owner:branch", "invalid-branch"],
+		["refs/heads/chopin/fix", "invalid-branch"],
+		["chopin/../fix", "invalid-branch"],
+		["chopin/fix.lock", "invalid-branch"],
+		["main", "same-branch"],
+	])("head %s is refused", async (head, refusal) => {
+		let github = world();
+		let outcome = await github.tools().openPullRequest({ head, base: "main", title: "Fix" });
+		expect(code(outcome)).toBe(refusal);
+		expect(github.writes).toEqual([]);
+	});
+
+	test("a Planner call outside a turn, a prototype run, and a person who can't push are refused", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let input = { head: "chopin/fix", base: "main", title: "Fix" };
+		const { person: _person, ...noPerson } = { person: MONA };
+		expect(
+			code(
+				await github.tools({ ...noPerson, person: undefined, launch: { kind: "planner" } })
+					.openPullRequest(input),
+			),
+		)
+			.toBe("turn-required");
+		expect(
+			code(
+				await github.tools({ launch: { kind: "run", runId: "run-2", readOnly: true } })
+					.openPullRequest(input),
+			),
+		)
+			.toBe("read-only-run");
+		github.pushers.delete("mona");
+		expect(code(await github.tools().openPullRequest(input))).toBe("person-cannot-push");
+		github.pushers.add("mona");
+		github.nodeIds.set("mona", "U_someone_else");
+		expect(code(await github.tools().openPullRequest(input))).toBe("person-cannot-push");
+		expect(github.writes).toEqual([]);
+	});
+
+	test("an App without pull request write, or not installed, is refused with what an admin does", async () => {
+		let readOnly = world({
+			permissions: { pull_requests: "read", contents: "read", metadata: "read" },
+		});
+		readOnly.push(DOCUMENT, "chopin/fix", "c1");
+		let refused = await readOnly.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(refused).toMatchObject({ code: "app-cannot-write" });
+		expect(refused.kind === "refused" && refused.message).toContain("pull_requests: write");
+		let missing = world({ installed: false });
+		missing.push(DOCUMENT, "chopin/fix", "c1");
+		expect(
+			code(
+				await missing.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }),
+			),
+		)
+			.toBe("app-not-installed");
+	});
+
+	test("its tokens never ask to write contents, and no answer carries one", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let opened = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		let read = await github.tools().readPullRequest({ pullNumber: 1 });
+		expect(github.minted.length).toBeGreaterThan(0);
+		for (let { token, permissions } of github.minted) {
+			expect(permissions.contents === "write" || permissions.workflows !== undefined).toBe(false);
+			expect(JSON.stringify([opened, read])).not.toContain(token);
+		}
+	});
+
+	test("an earlier note in the body, pasted or the server's, is replaced by exactly one", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+			body:
+				`Body.\n\nRequested by @someone in https://elsewhere.test/x. Built by a coding agent with Chopin's GitHub App.`,
+		});
+		expect(github.pulls.get(1)!.body).toBe(`Body.\n\n${NOTE_MARKER}\n${note}`);
+	});
+
+	test("reviewers are asked besides the person, never the App's bot; a refusal still leaves the draft open", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let opened = done(
+			await github.tools().openPullRequest({
+				head: "chopin/fix",
+				base: "main",
+				title: "Fix",
+				reviewers: ["hubot", "chopin-test[bot]"],
+			}),
+		);
+		expect(opened.reviewers).toEqual({ requested: ["hubot", "mona"] });
+		github.push(DOCUMENT, "chopin/other", "c2");
+		let second = done(
+			await github.tools().openPullRequest({
+				head: "chopin/other",
+				base: "main",
+				title: "Other",
+				reviewers: ["stranger"],
+			}),
+		);
+		expect(second.number).toBe(2);
+		expect(second.reviewers).toMatchObject({ requested: [] });
+		expect("message" in second.reviewers && second.reviewers.message).toContain("collaborators");
+	});
+});
+
+describe("the branch's lock fences open_pull_request against pushes through Chopin", () => {
+	test("while it opens, a push through Chopin to that branch waits, and the lock is given back after", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let raced: boolean | undefined;
+		github.hooks.beforeOpen = () => {
+			raced = github.push(OTHER, "chopin/fix", "c9");
+		};
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		expect(raced).toBe(false);
+		expect(github.rows.get(`${DOCUMENT}#1`)).toBe("refs/heads/chopin/fix");
+		expect(github.locks.size).toBe(0);
+	});
+
+	test("a push through Chopin that moves the branch just before the hold is caught on the read under the hold", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.beforeTake = () => {
+			github.hooks.beforeTake = undefined;
+			github.push(DOCUMENT, "chopin/fix", "c2");
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "branch-moved" });
+		expect(github.writes).toEqual([]);
+		expect(github.locks.size).toBe(0);
+	});
+
+	test("a branch another write holds is refused at once", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		await github.refs.take({
+			repositoryId: "R_score",
+			ref: "refs/heads/chopin/fix",
+			holder: "proxy",
+			documentId: OTHER,
+			until: Date.parse("2026-12-05T12:01:00Z"),
+		});
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "branch-busy" });
+		expect(github.writes).toEqual([]);
+	});
+
+	test("after a lost answer the lock stays until it lapses, since GitHub may still open it", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.open = async () => {
+			throw github.unavailable();
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "github-unavailable" });
+		expect(github.locks.get("refs/heads/chopin/fix")?.holder).toBe("holder-1");
+	});
+
+	test("a GitHub refusal gives the lock back and says why", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.open = async () => {
+			throw new (await import("./pull-requests")).GitHubRefusal(
+				422,
+				"A pull request already exists for octo-org:chopin/fix.",
+			);
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "github-refused" });
+		expect(outcome.kind === "refused" && outcome.message).toContain(
+			"A pull request already exists",
+		);
+		expect(github.locks.size).toBe(0);
+	});
+
+	test("a pull request GitHub opened at another commit than the one checked is closed at once and not recorded", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.openedAt = "p7";
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "branch-moved" });
+		expect(outcome.kind === "refused" && outcome.message).toContain(
+			"Chopin closed pull request #1 at once",
+		);
+		expect(github.writes.map(write => write.op)).toEqual(["open", "close"]);
+		expect(github.pulls.get(1)!.state).toBe("closed");
+		expect(github.rows.size).toBe(0);
+		expect(github.locks.size).toBe(0);
+	});
+
+	test("a record the storage refuses leaves the draft open but not the document's, and says so", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.add = () => false;
+		let opened = done(
+			await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }),
+		);
+		expect(opened.recorded).toBe(false);
+		expect(opened.note).toContain("can't edit this pull request");
+		expect(github.logs[0]).toEndWith("#1 opened, not recorded");
+	});
+});
+
+describe("update_pull_request edits only the document's own pull requests, title and body only", () => {
+	async function opened() {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(
+			await github.tools().openPullRequest({
+				head: "chopin/fix",
+				base: "main",
+				title: "Fix",
+				body: "First.",
+			}),
+		);
+		return github;
+	}
+
+	test("its own pull request, with a push of its own or a person's commit on top, takes a new title and body", async () => {
+		let github = await opened();
+		github.push(DOCUMENT, "chopin/fix", "c2");
+		github.outside.push("chopin/fix", "p1");
+		let updated = done(
+			await github.tools().updatePullRequest({
+				pullNumber: 1,
+				title: "Fix, again",
+				body: "Second.",
+			}),
+		);
+		expect(updated).toMatchObject({
+			number: 1,
+			title: "Fix, again",
+			head: "chopin/fix",
+			base: "main",
+		});
+		expect(github.pulls.get(1)!.body).toBe(`Second.\n\n${NOTE_MARKER}\n${note}`);
+		let patch = github.writes.find(write => write.op === "update")!;
+		expect(Object.keys(patch.body!).sort()).toEqual(["body", "title"]);
+	});
+
+	test("deleted outside Chopin, recreated by someone else and reopened, it is no longer the document's", async () => {
+		let github = await opened();
+		github.outside.delete("chopin/fix");
+		github.outside.recreate("chopin/fix", "p9");
+		github.outside.reopen(1);
+		let outcome = await github.tools().updatePullRequest({ pullNumber: 1, title: "Mine?" });
+		expect(outcome).toMatchObject({ code: "branch-changed" });
+		expect(github.rows.has(`${DOCUMENT}#1`)).toBe(false);
+		expect(github.writes.filter(write => write.op === "update")).toEqual([]);
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, title: "Mine?" }))).toBe(
+			"not-this-documents",
+		);
+	});
+
+	test("its branch deleted outside Chopin, the pull request is dropped and the edit refused", async () => {
+		let github = await opened();
+		github.outside.delete("chopin/fix");
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, body: "x" }))).toBe(
+			"branch-changed",
+		);
+		expect(github.rows.size).toBe(0);
+	});
+
+	test("another document's creation of the branch ends the document's pull request", async () => {
+		let github = await opened();
+		github.outside.delete("chopin/fix");
+		github.push(OTHER, "chopin/fix", "c9");
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, title: "x" }))).toBe(
+			"not-this-documents",
+		);
+		expect(
+			code(
+				await github.tools({ documentId: OTHER }).updatePullRequest({ pullNumber: 1, title: "x" }),
+			),
+		).toBe("done");
+	});
+
+	test.each([
+		["a person's pull request from a branch no document pushed", (g: ReturnType<typeof world>) => {
+			g.outside.recreate("people/change", "p1");
+			return g.outside.open("people/change");
+		}, "not-this-documents"],
+		[
+			"a person's pull request from the document's branch, at the document's last push",
+			(g: ReturnType<typeof world>) => {
+				g.push(DOCUMENT, "chopin/fix", "c1");
+				return g.outside.open("chopin/fix");
+			},
+			"done",
+		],
+		[
+			"a person's pull request from the document's branch, with their commit on top",
+			(g: ReturnType<typeof world>) => {
+				g.push(DOCUMENT, "chopin/fix", "c1");
+				g.outside.push("chopin/fix", "p2");
+				return g.outside.open("chopin/fix");
+			},
+			"not-this-documents",
+		],
+		[
+			"a fork's pull request whose branch has the document's branch name",
+			(g: ReturnType<typeof world>) => {
+				g.push(DOCUMENT, "chopin/fix", "c1");
+				return g.outside.open("chopin/fix", FORK_ID, "c1");
+			},
+			"not-this-documents",
+		],
+		["another document's pull request", (g: ReturnType<typeof world>) => {
+			g.push(OTHER, "chopin/theirs", "c9");
+			return g.outside.open("chopin/theirs");
+		}, "not-this-documents"],
+	])("%s", async (_name, arrange, outcome) => {
+		let github = world();
+		let number = arrange(github);
+		expect(code(await github.tools().updatePullRequest({ pullNumber: number, title: "Renamed" })))
+			.toBe(outcome);
+	});
+
+	test("a pull request that doesn't exist is said to be missing", async () => {
+		let github = world();
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 99, title: "x" }))).toBe(
+			"pull-request-not-found",
+		);
+	});
+});
+
+describe("read_pull_request and read_branch_rules read the launch's repository", () => {
+	test("a pull request's state, checks, statuses and workflow runs, with reads only", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		let report = done(
+			await github.tools({ person: undefined, launch: { kind: "planner" } }).readPullRequest({
+				pullNumber: 1,
+			}),
+		);
+		expect(report).toMatchObject({
+			number: 1,
+			state: "open",
+			draft: true,
+			headSha: "c1",
+			mergeableState: "unknown",
+		});
+		expect(report.checkRuns).toEqual([{
+			name: "test",
+			status: "completed",
+			conclusion: "success",
+		}]);
+		let read = github.minted.at(-1)!.permissions;
+		expect(Object.values(read).every(level => level === "read")).toBe(true);
+	});
+
+	test("what the App can't read is said to be unavailable, with the permission to grant", async () => {
+		let github = world({
+			permissions: { pull_requests: "write", contents: "write", metadata: "read" },
+		});
+		github.outside.recreate("people/change", "p1");
+		let number = github.outside.open("people/change");
+		let report = done(await github.tools().readPullRequest({ pullNumber: number }));
+		expect(report.checkRuns).toMatchObject({
+			unavailable: expect.stringContaining("checks: read"),
+		});
+		expect(report.workflowRuns).toMatchObject({
+			unavailable: expect.stringContaining("actions: read"),
+		});
+	});
+
+	test("a branch's rules", async () => {
+		let github = world();
+		let rules = done(await github.tools().readBranchRules({ branch: "main" }));
+		expect(rules).toEqual({
+			branch: "main",
+			rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1 } }],
+		});
+		expect(github.minted.at(-1)!.permissions).toEqual({ metadata: "read" });
+	});
+});
+
+function now(): Date {
+	return new Date("2026-12-05T12:00:00Z");
+}
+
+describe("with Chopin's stored branch records", () => {
+	async function stored() {
+		let { MemoryStorage } = await import("../storage/memory/adapter");
+		let { storedPullRequestRefs } = await import("./as-app");
+		let storage = new MemoryStorage();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		await storage.users.put({ id: MONA.id, login: MONA.login, avatarUrl: "", now: now() });
+		for (let id of [DOCUMENT, OTHER]) {
+			await storage.channels.create({
+				id,
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: id,
+				createdBy: MONA.id,
+				now: now(),
+			});
+		}
+		let refs = storedPullRequestRefs(storage.documentRefs, () => lease, now);
+		let key = { repositoryId: "R_score", ref: "refs/heads/chopin/fix" };
+		let until = new Date("2026-12-05T12:01:00Z");
+		/** A push through the git proxy, as it holds, records and lets go of the branch. */
+		let proxy = async (
+			documentId: string,
+			operation: "create" | "delete",
+			sha: string,
+			epoch?: number,
+		) => {
+			let holder = `proxy-${documentId}-${operation}`;
+			let taken = await storage.documentRefs.take(lease, {
+				...key,
+				holder,
+				documentId,
+				operation,
+				...(epoch === undefined ? {} : { epoch }),
+				now: now(),
+				until,
+			});
+			if (!taken) return false;
+			if (operation === "create") {
+				return storage.documentRefs.created(lease, { ...key, holder, sha });
+			}
+			await storage.documentRefs.deleted(lease, { ...key, holder, old: sha });
+			return true;
+		};
+		return { refs, key, proxy };
+	}
+
+	test("a pull request is recorded only while the held document still owns the branch in the epoch it read", async () => {
+		let { refs, key, proxy } = await stored();
+		let first = (await proxy(DOCUMENT, "create", "c1")) as { epoch: number };
+		let hold = {
+			...key,
+			documentId: DOCUMENT,
+			epoch: first.epoch,
+			until: Date.parse("2026-12-05T12:01:00Z"),
+		};
+		expect(await refs.take({ ...hold, holder: "tool-1" })).toBe(true);
+		expect(await refs.addPullRequestBranch({ ...key, holder: "tool-1", pullRequest: 1 })).toBe(
+			true,
+		);
+		expect(
+			await refs.pullRequestBranch({
+				documentId: DOCUMENT,
+				repositoryId: key.repositoryId,
+				pullRequest: 1,
+			}),
+		)
+			.toEqual({ ref: key.ref });
+		expect(await proxy(DOCUMENT, "delete", "c1", first.epoch)).toBe(true);
+		expect(await refs.take({ ...hold, holder: "tool-2" })).toBe(true);
+		expect(await refs.addPullRequestBranch({ ...key, holder: "tool-2", pullRequest: 2 })).toBe(
+			false,
+		);
+	});
+
+	test("while the tool holds the branch, the proxy can't take it, and it can once the tool lets go", async () => {
+		let { refs, key, proxy } = await stored();
+		let hold = {
+			...key,
+			holder: "tool",
+			documentId: DOCUMENT,
+			until: Date.parse("2026-12-05T12:01:00Z"),
+		};
+		expect(await refs.take(hold)).toBe(true);
+		expect(await proxy(OTHER, "create", "c9")).toBe(false);
+		await refs.release({ ...key, holder: "tool" });
+		expect(await proxy(OTHER, "create", "c9")).toMatchObject({ documentId: OTHER, sha: "c9" });
+	});
+
+	test("after a lost answer the hold stays until it lapses", async () => {
+		let { refs, key, proxy } = await stored();
+		expect(
+			await refs.take({
+				...key,
+				holder: "tool",
+				documentId: DOCUMENT,
+				until: Date.parse("2026-12-05T12:01:00Z"),
+			}),
+		)
+			.toBe(true);
+		await refs.unknown({ ...key, holder: "tool" });
+		expect(await proxy(OTHER, "create", "c9")).toBe(false);
+	});
+});

@@ -181,7 +181,7 @@ import {
 	McpTokens,
 	mintMcpToken,
 } from "./mcp-token";
-import type { McpTokenSources } from "./mcp-token";
+import type { McpLaunch, McpTokenSources } from "./mcp-token";
 import { exchangeRefusal } from "./token-exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
 import type { AccessDecision } from "../git-proxy/access";
@@ -191,6 +191,8 @@ import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai
 import type { AiCredentials } from "../ai/credentials";
 import type { HostedCaller } from "../mcp/hosted";
 import type { GitHubApp } from "../github/app";
+import type { GitHubTools } from "../github/as-app";
+import type { PullRequestApi } from "../github/pull-requests";
 import type { About, Connection } from "./connections";
 import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
@@ -209,6 +211,8 @@ import { connectorSchemas } from "./mcp-schema";
 import type { Lease } from "../storage/model";
 import { createHash, randomBytes } from "node:crypto";
 import { GitHubError } from "../github/client";
+import { AppTokens, githubAsApp, storedPullRequestRefs } from "../github/as-app";
+import { GitHubPullRequestApi } from "../github/pull-requests";
 import { imagePath } from "../images/format";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
 import { spikeReport, spikeSubmissionSchema } from "./spikes";
@@ -221,6 +225,8 @@ import type { SnapshotStore } from "../snapshot-store/store";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 type Options = {
+	/** GitHub's pull request endpoints for `/mcp`'s pull request tools; GitHub's own unless a test gives another. */
+	pullRequestApi?: PullRequestApi;
 	/** People's AI credentials, from which a run on a paired machine is handed stand-ins. */
 	ai?: () => AiCredentials | undefined;
 	machineStores?: MachineStores;
@@ -4523,6 +4529,54 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		return json({ ended: await credentials.endHeld(launch, machine.id) });
 	});
+	let pullRequestApi = options.pullRequestApi ?? new GitHubPullRequestApi();
+	let appToolTokens = new AppTokens(() => auth.clock().getTime());
+	/**
+	 * The pull request tools of a launch's `/mcp` calls, acting through `githubAsApp` in its
+	 * document's repository and crediting `person`: none unless GITHUB_TOOLS is on and the server
+	 * has the App's key. A prototype run's only read.
+	 */
+	async function launchGitHubTools(
+		launch: McpLaunch,
+		channel: ChannelRecord,
+		person: { id: string; login: string } | undefined,
+	): Promise<GitHubTools | undefined> {
+		let app = options.app;
+		if (!auth.config.githubTools || !app) return undefined;
+		// A run Chopin can't read now only reads: its writes wait until it can say which run it is.
+		let run = launch.kind === "run"
+			? await launchRun(launch.runId, launch.documentId).catch(() => undefined)
+			: undefined;
+		return githubAsApp(
+			{
+				app,
+				api: pullRequestApi,
+				refs: storedPullRequestRefs(auth.storage.documentRefs, options.lease, auth.clock),
+				bot: `${auth.config.appSlug}[bot]`,
+				tokens: appToolTokens,
+				clock: () => auth.clock().getTime(),
+			},
+			{
+				repository: {
+					id: channel.repositoryId,
+					owner: channel.repositoryOwner,
+					name: channel.repositoryName,
+				},
+				documentId: channel.id,
+				documentUrl: new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin)
+					.href,
+				...(person ? { person: { id: person.id, login: person.login } } : {}),
+				launch: launch.kind === "run"
+					? {
+						kind: "run",
+						runId: launch.runId,
+						readOnly: run?.kind !== "build" && run?.kind !== "investigation",
+					}
+					: { kind: "planner" },
+				machineId: launch.machineId,
+			},
+		);
+	}
 	/** The `/mcp` caller an MCP token names, while its launch and its machine are live. */
 	async function mcpCaller(
 		token: string,
@@ -4575,11 +4629,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		let documentId = launch.documentId;
+		let github = await launchGitHubTools(launch, channel, paying ? user : undefined);
 		return {
 			oauthToken: "",
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
 			launch: {
 				...(paying ? {} : { unpaid: true as const }),
+				...(github ? { github } : {}),
 				repository: async (owner, name) =>
 					options.app && await launchRepository(options.app, owner, name, {
 						login: requester.login,
