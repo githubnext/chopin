@@ -520,6 +520,20 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"a malformed Retry-After does not cause the pairing proof to be sent again",
+	async () => {
+		let image = await poolImage({
+			lifetimeMs: 2_500,
+			pair: () => new Response(null, { status: 429, headers: { "Retry-After": "1.5" } }),
+		});
+		let result = await image.connect();
+		expect(result.code).toBe(1);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"a pairing response that stalls after its headers stops at the signed expiry",
 	async () => {
 		let image = await poolImage({

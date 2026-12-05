@@ -799,8 +799,11 @@ function retryImageReply(endpoint: ImageRetryEndpoint, status: number, error: un
 function imageRetryAfter(value: string | null) {
 	if (value === null) return 0;
 	if (/^\d+$/.test(value)) return Number(value) * 1000;
-	let at = Date.parse(value);
-	return Number.isFinite(at) ? Math.max(0, at - Date.now()) : Infinity;
+	if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+		return Infinity;
+	}
+	let date = new Date(value);
+	return date.toUTCString() === value ? Math.max(0, date.getTime() - Date.now()) : Infinity;
 }
 
 async function retryImagePost(
