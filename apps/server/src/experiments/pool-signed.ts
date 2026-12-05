@@ -230,13 +230,14 @@ export type Verified = {
 	fields: Record<string, unknown>;
 };
 
-const BASE64URL = /^[A-Za-z0-9_-]*$/;
 /** The length of an Ed25519 signature, in bytes. */
 const SIGNATURE_BYTES = 64;
 
-/** The bytes `text` decodes to, if `text` is their one base64url encoding without padding. */
+/**
+ * The bytes `text` decodes to, if `text` is their one base64url encoding without padding. Decoding
+ * skips characters outside the alphabet, so re-encoding gives other text for any such `text`.
+ */
 function canonicalBase64url(text: string): Buffer | undefined {
-	if (!BASE64URL.test(text)) return undefined;
 	let bytes = Buffer.from(text, "base64url");
 	return bytes.toString("base64url") === text ? bytes : undefined;
 }
