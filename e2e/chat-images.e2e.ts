@@ -2744,6 +2744,22 @@ async function readWhole(page: Page, width: number): Promise<void> {
 	);
 	expect(clipped).toEqual([]);
 
+	// The caption is centred under its picture's frame, and no wider than it.
+	let captioned = chat(page).locator('[data-chat-image="single"]:has(.chat-image-text)');
+	let [frame, caption] = await Promise.all([
+		captioned.locator(".chat-image-stage").boundingBox(),
+		captioned.locator(".chat-image-text").evaluate(node => {
+			let range = document.createRange();
+			range.selectNodeContents(node);
+			let words = range.getBoundingClientRect();
+			let { x, width } = node.getBoundingClientRect();
+			return { box: { x, width }, middle: words.x + words.width / 2 };
+		}),
+	]);
+	expect(caption.box.x).toBeGreaterThanOrEqual(frame!.x - 1);
+	expect(caption.box.x + caption.box.width).toBeLessThanOrEqual(frame!.x + frame!.width + 1);
+	expect(Math.abs(caption.middle - (frame!.x + frame!.width / 2))).toBeLessThan(2);
+
 	let rem = await page.evaluate(() =>
 		parseFloat(getComputedStyle(document.documentElement).fontSize)
 	);

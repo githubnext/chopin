@@ -81,7 +81,7 @@ const STAGED: FileView[] = [
 export function ChatMediaPlate() {
 	return (
 		<AuditPlate
-			description="Slack's image block and its toolbar, its grid, the placeholders of images that cannot load, and its file cards, sent and staged."
+			description="Slack's image block and its toolbar, an image with its caption, its grid, the placeholders of images that cannot load, and its file cards, sent and staged."
 			item="chat-media"
 			title="Chat media"
 		>
@@ -96,6 +96,14 @@ export function ChatMediaPlate() {
 					<ImageGallery images={PICTURES} />
 					<StateLabel>Image that cannot be shown</StateLabel>
 					<ChatImage image={{ src: "/auth/logout", alt: "floor-plan.png" }} />
+					<StateLabel>Image with a caption, centred under it</StateLabel>
+					<ChatImage
+						image={{
+							...PICTURE,
+							alt: "write-through.png",
+							caption: "Write-through: each write reaches the database before it is acknowledged.",
+						}}
+					/>
 					<StateLabel>Files, and the icon of every type</StateLabel>
 					<MessageFiles channelId="audit" files={FILES} />
 					<div className="design-audit-chat-media-kinds">

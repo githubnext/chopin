@@ -449,7 +449,9 @@ test("a link containing only an empty-alt image is named by its title or destina
 
 test("a Markdown image's title is its caption on a single image, and a gallery keeps its tiles in order", () => {
 	let single = markdown('![alt text](https://example.invalid/u.png "The title of it")');
-	expect(single).toContain('<figcaption class="chat-image-text">The title of it</figcaption>');
+	expect(single).toContain(
+		'<figcaption class="chat-image-text caption">The title of it</figcaption>',
+	);
 
 	let gallery = markdown(
 		'![One](https://example.invalid/1.png "First caption") ![Two](https://example.invalid/2.png) ![Three][c]\n\n[c]: https://example.invalid/3.png "Third caption"',

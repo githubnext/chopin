@@ -308,6 +308,8 @@
 	--document-gutter-compact: calc(var(--spacing) * 6);
 	--document-trailing-space: 60vh;
 	--document-line-height: 1.6;
+	/* A caption's longest line: about 70 characters at the caption size, shorter than the prose's. */
+	--caption-measure: 24rem;
 	--decision-marker-size: calc(var(--spacing) * 6);
 	--choice-content-gap: calc(var(--spacing) * 3);
 

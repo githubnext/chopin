@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 
 import { content, expect, test, written } from "./room";
 
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 const IMAGE = readFileSync(new URL("./fixtures/gallery-document.svg", import.meta.url));
 
@@ -36,7 +36,14 @@ graph LR
 
 </Figure>
 
-After the figures.
+After the figures, the same image and drawing with no caption.
+
+![An open working document](https://example.com/figure-document.svg)
+
+\`\`\`mermaid
+graph LR
+  Request --> Check --> Save
+\`\`\`
 `;
 
 const UNCAPTIONED = `# Figures
@@ -47,6 +54,21 @@ Before the image.
 
 After the image.
 `;
+
+/** Where a box's middle is, across. */
+function middle(box: { x: number; width: number }): number {
+	return box.x + box.width / 2;
+}
+
+/** The box of the words in an element, not of the element. */
+function words(element: Locator): Promise<{ x: number; width: number }> {
+	return element.evaluate(node => {
+		let range = document.createRange();
+		range.selectNodeContents(node);
+		let { x, width } = range.getBoundingClientRect();
+		return { x, width };
+	});
+}
 
 async function images(page: Page): Promise<void> {
 	await page.route(
@@ -97,7 +119,6 @@ for (let scheme of ["light", "dark"] as const) {
 		await expect.poll(() => image.evaluate(node => (node as HTMLImageElement).complete)).toBe(true);
 		let [imageBox, captionBox] = await Promise.all([image.boundingBox(), caption.boundingBox()]);
 		expect(captionBox!.y).toBeGreaterThanOrEqual(imageBox!.y + imageBox!.height);
-		expect(captionBox!.y - (imageBox!.y + imageBox!.height)).toBeLessThan(24);
 
 		let sizes = await caption.evaluate(node => ({
 			caption: Number.parseFloat(getComputedStyle(node).fontSize),
@@ -107,14 +128,35 @@ for (let scheme of ["light", "dark"] as const) {
 			color: getComputedStyle(node).color,
 			body: getComputedStyle(document.querySelector(".plan-content p")!).color,
 		}));
-		expect(sizes.caption).toBeLessThan(sizes.prose);
+		// A caption's size, a step below the prose's: about three quarters of it.
+		expect(sizes.caption).toBeLessThan(sizes.prose * 0.8);
 		expect(sizes.color).not.toBe(sizes.body);
+		expect(captionBox!.y - (imageBox!.y + imageBox!.height)).toBeLessThan(12);
+
+		// The caption is centred under its image, and the caption leaves the image where it would be
+		// with none.
+		let bare = content(page).locator(":scope > p img.plan-image");
+		await expect.poll(() => bare.evaluate(node => (node as HTMLImageElement).complete)).toBe(true);
+		let bareBox = await bare.boundingBox();
+		expect(Math.abs(imageBox!.x - bareBox!.x)).toBeLessThan(1);
+		expect(Math.abs(imageBox!.width - bareBox!.width)).toBeLessThan(1);
+		expect(Math.abs(middle(await words(caption)) - middle(imageBox!))).toBeLessThan(2);
 
 		let drawing = content(page).getByRole("figure").last();
 		await expect(drawing.locator("figcaption")).toHaveText(
 			"Every request is checked before anything is saved.",
 		);
-		await expect(drawing.locator(".planCode")).toHaveAttribute("data-plan-language", "mermaid");
+		let frame = drawing.locator(".planCode");
+		await expect(frame).toHaveAttribute("data-plan-language", "mermaid");
+		// A captioned drawing keeps the width an uncaptioned one has, its caption centred under it.
+		let [frameBox, bareFrame] = await Promise.all([
+			frame.boundingBox(),
+			content(page).locator(":scope > .planCode[data-plan-language='mermaid']").boundingBox(),
+		]);
+		expect(Math.abs(frameBox!.x - bareFrame!.x)).toBeLessThan(1);
+		expect(Math.abs(frameBox!.width - bareFrame!.width)).toBeLessThan(1);
+		expect(Math.abs(middle(await words(drawing.locator("figcaption"))) - middle(frameBox!)))
+			.toBeLessThan(2);
 
 		await page.waitForTimeout(350);
 		await page.screenshot({ path: testInfo.outputPath(`figures-${scheme}.png`), fullPage: true });
@@ -136,6 +178,12 @@ test(
 		await page.getByRole("menuitem", { name: "Add caption" }).click();
 		let caption = content(page).locator("figure figcaption");
 		await expect(caption).toBeVisible();
+		// The placeholder is centred across the caption, where the caret is.
+		let placeholder = await caption.evaluate(node => {
+			let style = getComputedStyle(node, "::before");
+			return { start: style.insetInlineStart, end: style.insetInlineEnd, align: style.textAlign };
+		});
+		expect(placeholder).toEqual({ start: "0px", end: "0px", align: "center" });
 		await page.screenshot({ path: testInfo.outputPath("empty-caption.png") });
 		// Nothing written yet: the figure is not saved until its caption says something.
 		await written(page, room, /\n\n!\[An open working document\]\([^)]+\)\n\nAfter the image\.\n$/);
@@ -153,6 +201,10 @@ test(
 		await expect(content(reader).locator("figure figcaption")).toHaveText(
 			"A working document, kept together.",
 		);
+		// What is typed is centred under the image, as it reads.
+		let picture = await content(page).locator("figure img.plan-image").boundingBox();
+		expect(Math.abs(middle(await words(caption)) - middle(picture!))).toBeLessThan(2);
+		await page.screenshot({ path: testInfo.outputPath("typed-caption.png") });
 
 		// Enter leaves the caption for a line after the figure.
 		await page.keyboard.press("Enter");

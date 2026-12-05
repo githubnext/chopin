@@ -160,11 +160,6 @@
 	margin-block: 1.5rem;
 }
 
-.diagram-gallery-document figcaption {
-	font-size: var(--text-xs);
-	color: var(--color-text-tertiary);
-}
-
 .diagram-gallery-unmounted {
 	padding: 1rem;
 	border: var(--edge-width) dashed var(--color-edge);

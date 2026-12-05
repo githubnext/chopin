@@ -87,7 +87,7 @@ export class FigureCaptionNode extends ElementNode {
 
 	override createDOM(_config: EditorConfig): HTMLElement {
 		let dom = document.createElement("figcaption");
-		dom.className = "planFigureCaption";
+		dom.className = "planFigureCaption caption";
 		return dom;
 	}
 
