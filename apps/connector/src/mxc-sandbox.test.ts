@@ -18,6 +18,7 @@ import { type ChildProcess, spawnSync } from "node:child_process";
 import {
 	createMxcSandbox,
 	inWork,
+	linkHops,
 	mxcApparmorFix,
 	mxcLinuxSupport,
 	type MxcRequest,
@@ -540,6 +541,54 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		} finally {
 			await made.close();
 		}
+	});
+
+	test("a program whose link passes through a folder its sandbox doesn't read is refused, though it ends in one it reads", async () => {
+		let base = mkdtempSync(join(scratch, "hop-"));
+		let node = mkdtempSync(join(scratch, "node-"));
+		let elsewhere = mkdtempSync(join(scratch, "elsewhere-"));
+		mkdirSync(join(node, "bin"));
+		writeFileSync(join(node, "bin", "x"), "#!/bin/sh\n", { mode: 0o755 });
+		// bin/npm leads to a link outside every folder the sandbox reads, which leads back into bin.
+		symlinkSync(join(node, "bin", "x"), join(elsewhere, "npm"));
+		symlinkSync(join(elsewhere, "npm"), join(node, "bin", "npm"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandboxWith(base, {
+			path: [join(node, "bin")],
+			reads: [join(node, "bin")],
+			keys: [],
+		}, seen);
+		try {
+			expect(() =>
+				made.spawn({
+					command: ["npm", "--version"],
+					cwd: "/",
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+				})
+			).toThrow(
+				`Not run: npm leads through ${
+					join(realpathSync(elsewhere), "npm")
+				}, which isn't in a folder its sandbox reads.`,
+			);
+			expect(seen).toEqual([]);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("the places a program's path leads through are each link and its end, with their folders' real names", () => {
+		let root = mkdtempSync(join(scratch, "hops-"));
+		mkdirSync(join(root, "a"));
+		mkdirSync(join(root, "b"));
+		writeFileSync(join(root, "b", "x"), "");
+		symlinkSync("../b/x", join(root, "a", "y"));
+		symlinkSync(join(root, "a"), join(root, "c"));
+		let real = realpathSync(root);
+		expect(linkHops(join(root, "c", "y"))).toEqual([join(real, "a", "y"), join(real, "b", "x")]);
+		symlinkSync("loop", join(root, "loop"));
+		expect(() => linkHops(join(root, "loop"))).toThrow("more than 40 links");
 	});
 
 	test("a program in the tools' folder, linked within it as npm links an install, runs", async () => {

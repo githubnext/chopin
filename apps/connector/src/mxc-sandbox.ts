@@ -1,8 +1,17 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readlinkSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
@@ -38,9 +47,10 @@ import { type Proxy, startProxy } from "./sandbox-proxy";
 export const MXC_SYSTEM_READS = ["/usr/include", "/usr/local"];
 
 /**
- * Host folders bubblewrap gives every MXC sandbox by itself, read-only: what runs programs, and
- * `/etc` (see `docs/sessions/linux.md`). With `MXC_SYSTEM_READS` and a launch's tools, they are
- * all of the host a launch's programs can come from.
+ * Host folders bubblewrap gives every MXC sandbox by itself, read-only, in the `lxc-exec` of the
+ * pinned MXC release (`MXC_RELEASE`, 1.1.0): what runs programs, and `/etc` (see
+ * `docs/sessions/linux.md`). With `MXC_SYSTEM_READS` and a launch's tools, they are all of the host a
+ * launch's programs can come from. A new MXC release is checked against this list.
  */
 const BUBBLEWRAP_READS = [
 	"/usr/bin",
@@ -51,6 +61,26 @@ const BUBBLEWRAP_READS = [
 	"/usr/share",
 	"/etc",
 ];
+
+/** The most links a program's path is followed through, as Linux's own limit. */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Each place `file`'s path leads through, links followed one at a time, its folders named as they
+ * really are: the file itself, then each link's target, ending at the program. A sandbox finds the
+ * program only if it reads every one of them.
+ */
+export function linkHops(file: string): string[] {
+	let hops: string[] = [];
+	let current = file;
+	for (let hop = 0; hop <= MAX_LINK_HOPS; hop++) {
+		let here = join(realpathSync(dirname(current)), basename(current));
+		hops.push(here);
+		if (!lstatSync(here).isSymbolicLink()) return hops;
+		current = resolve(dirname(here), readlinkSync(here));
+	}
+	throw new Error(`${file} leads through more than ${MAX_LINK_HOPS} links`);
+}
 
 /**
  * How long lxc-exec lets a launch run: the longest it takes (a u32 of milliseconds, about 49 days),
@@ -288,12 +318,12 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 		hosts,
 		refused: (name, port, why) => options.refused?.(name, port, why),
 	});
-	// Where a launch finds its program, links followed: in the tools first, then where its sandbox has
-	// the machine's own. None where no folder on its PATH has it.
+	// Where a launch finds its program, each link on the way: in the tools first, then where its
+	// sandbox has the machine's own. None where no folder on its PATH has it.
 	let located = (program: string) => {
 		for (let folder of [...path, ...GUEST_PATH]) {
 			let file = join(folder, program);
-			if (existsSync(file)) return realpathSync(file);
+			if (existsSync(file)) return linkHops(file);
 		}
 		return undefined;
 	};
@@ -303,16 +333,20 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 		report,
 		spawn(given) {
 			let program = guestProgram(given.command[programAt(given.command)] ?? "", "linux");
-			let file = located(program);
-			if (file === undefined) {
+			let hops = located(program);
+			if (hops === undefined) {
 				throw new SandboxRefused(
 					`Not run: ${program || "this command"} isn't installed on this machine.`,
 				);
 			}
-			// A link that leads out of every folder the sandbox reads is dangling inside it.
-			if (!bound.some(folder => within(file, folder))) {
+			// A link that leads, at any step, out of every folder the sandbox reads is dangling inside it.
+			let file = hops.at(-1)!;
+			let outside = hops.find(hop => !bound.some(folder => within(hop, folder)));
+			if (outside !== undefined) {
 				throw new SandboxRefused(
-					`Not run: ${program} leads to ${file}, which isn't in a folder its sandbox reads.`,
+					outside === file
+						? `Not run: ${program} leads to ${file}, which isn't in a folder its sandbox reads.`
+						: `Not run: ${program} leads through ${outside}, which isn't in a folder its sandbox reads.`,
 				);
 			}
 			// A Planner's folder lasts between its launches; a run's is made once it is let in, and goes
