@@ -289,7 +289,7 @@ describe("PoolRunner walks through the real server", () => {
 								vms[r!] = await env.pairPool(r!, CAPS[r!]);
 								// The server's sweep (every 15 s) reads that a pool machine is paired. The document is in
 								// use meanwhile if its Planner is (an idle one isn't asked for by this).
-								if (a.st.p1 !== "idle") await env.runtime.plannerUsed(doc);
+								if (a.st.p1 !== "idle") await env.runtime.plannerSeen(doc);
 								await env.runtime.sweep();
 								break;
 							case "Connect":
@@ -504,7 +504,7 @@ describe("PoolRunner walks through the real server", () => {
 								// A turn asked of a Planner attached to a closing runner is held for the next one (the link's
 								// turnHeld hook).
 								if (prev.st.p1 === "running") await env.runtime.runnerTurnHeld(doc);
-								await env.runtime.plannerUsed(doc, true, "U_member");
+								await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 								// AskQueued: once asked, its Planner is in line, claimed or running, at once.
 								if (stages && a.st.p1 === "queued" && !(await env.runtime.plannerStarting(doc))) {
 									diverged.push(
@@ -548,7 +548,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "AdmitOpen": {
 								// The walk's Planner waits in the line with a turn asked: its client asks again (a held turn
 								// is retried) before the VM the walk leases polls.
-								await env.runtime.plannerUsed(doc, true, "U_member");
+								await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 								const poll = await vms[r!].poll([]);
 								expect(poll.planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
 								// With Stages the VM is only told to run it here; it attaches at Started.
@@ -717,7 +717,7 @@ describe("PoolRunner walks through the real server", () => {
 								// A turn the user had asked for is asked again by its client once the server is back; in a
 								// `race` walk the connector's first poll comes first.
 								const reask = async () => {
-									if (a.pask.d1) await env.runtime.plannerUsed(doc, true, "U_member");
+									if (a.pask.d1) await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 								};
 								if (!walk.race) await reask();
 								// The connector whose Planner ran on it before says so in its first poll.

@@ -101,7 +101,7 @@ The instruction appears under your GitHub handle and runs under normal Planner o
 - Otherwise, if you have an active browser sign-in on this server, Chopin claims ownership for you.
 - Without either, it returns `planner-owner-unavailable` and posts nothing.
 
-Under `HARNESS=remote`, if no Planner is attached (and none starts from the runner pool within the wait window), `invoke_planner` returns `planner-not-attached` without queueing.
+Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. An automatic follow-up (`"as": "system"`) uses an already attached Planner and doesn't request a runner. If Chopin can't deliver the instruction to a Planner, it returns `planner-not-attached`.
 
 ```json
 {

@@ -96,7 +96,7 @@ In this log line:
 
 Every Planner, build, and investigation on a pool VM runs as an isolated **guest launch** under its requester's identity:
 
-- **Credited requester:** Builds and investigations credit whoever clicks **Build plan**, **Build**, **Retry**, or **Run**; Planners credit whoever opened or started the Planner while it had no host.
+- **Credited requester:** Builds and investigations credit whoever clicks **Build plan**, **Build**, **Retry**, or **Run**; For a Planner without a machine, Chopin credits the person who first requested work from it. Opening the document doesn't request work.
 - **Rechecked on every mint and renewal:** Chopin rechecks instance admission and repository push access through the App on every token mint and renewal. For signed-out requesters, Chopin checks organization and team admission through the App (requiring **Members: Read-only**).
 - **Live sign-in for Planners:** A pool Planner attaches through its requester's live Chopin sign-in and ends if they sign out or lose access. It requires per-turn AI launches (`ai-credentials` and `turn-launches`; see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)).
 - **Document-scoped and revoked on exit:** Pool runners receive tokens only while serving that document (`open` or `closing`). Tokens revoke at GitHub when work ends, moves, or the runner becomes spent or revoked.

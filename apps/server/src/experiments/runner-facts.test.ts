@@ -187,7 +187,7 @@ const EFFECTS_EXCUSED = new Map([
 		"a Planner the line placed on a person's own machine that can't run it now moves; a runner's own is kept (`readyFor`)",
 	],
 	[
-		"experiments/routes.ts, plannerUsed(): movePoolPlanner",
+		"experiments/routes.ts, plannerAsked(): movePoolPlanner",
 		"a Planner placed for someone with no sign-in here moves to whoever asks, on a person's machine",
 	],
 	[

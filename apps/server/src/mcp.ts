@@ -979,11 +979,11 @@ export const TOOLS: Tool[] = [
 		description: "Post an instruction to a document's Planner, attributed to the caller, and "
 			+ "return its URL without waiting for the turn. The turn runs under the document's "
 			+ "Planner owner; without one, the caller's live Chopin browser login becomes the "
-			+ "owner, and otherwise the call is refused. Where the Planner runs in an attached "
-			+ "client, a document with no attached Planner refuses the call with "
-			+ "planner-not-attached and a message saying how to attach one. Questions appear in "
-			+ 'Decisions. With as: "system", for an automatic follow-up, Chat shows a short '
-			+ "system notice instead of the caller's message. To retry safely after a lost reply, "
+			+ "owner, and otherwise the call is refused. A member's instruction can request a pool "
+			+ 'runner. With as: "system", the instruction needs an already attached Planner when '
+			+ "the Planner runs remotely, and Chat shows a short notice instead of the caller's "
+			+ "message. If no Planner can take the instruction, the call returns planner-not-attached. "
+			+ "Questions appear in Decisions. To retry safely after a lost reply, "
 			+ "pass the same idempotencyKey: a repeat of the same request returns the first result "
 			+ "and posts nothing, and a different request under that key is refused with "
 			+ "idempotency-conflict.",

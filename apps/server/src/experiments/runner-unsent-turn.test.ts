@@ -18,7 +18,7 @@ for (let scenario of ["link", "restart", "machine"] as const) {
 				let machine = await env.connectPool("pool-1");
 				let record = env.storage.machines.plannerRecord.bind(env.storage.machines);
 				if (scenario === "restart") env.storage.machines.plannerRecord = async () => false;
-				await env.runtime.plannerUsed(doc, true, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				expect((await machine.poll([])).planners).toHaveLength(1);
 				env.storage.machines.plannerRecord = record;
 				let link = await machine.backend(AGENT_FEATURES.portableIdle);
@@ -74,7 +74,7 @@ for (let scenario of ["link", "restart", "machine"] as const) {
 				await next.next("attached");
 				for (let elapsed = 0; elapsed <= RELEASE_MS; elapsed += 15_000) {
 					env.advance(15_000);
-					await env.runtime.plannerUsed(doc);
+					await env.runtime.plannerSeen(doc);
 					await env.req("GET", "/api/pool/demand", { login: "member" });
 					await machine.poll([doc]).catch(() => {});
 				}

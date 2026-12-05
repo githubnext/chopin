@@ -47,7 +47,7 @@ describe("a pool machine renewing its Planner's credential", () => {
 		let { env, url, folder } = await pool();
 		let document = env.channel.id;
 		let vm = await env.connectPool("pool-1");
-		await env.runtime.plannerUsed(document, true, "U_member");
+		await env.runtime.plannerAsked(document, "chat-retry", "U_member");
 		let [planner] = (await vm.poll([])).planners as Array<{ id: string; url: string }>;
 		expect(planner!.id).toBe(document);
 		// The connector launches the backend with a credential asked for by the document's id.
@@ -99,7 +99,7 @@ describe("a pool machine renewing its Planner's credential", () => {
 		let { env } = await pool();
 		let document = env.channel.id;
 		let vm = await env.connectPool("pool-1");
-		await env.runtime.plannerUsed(document, true, "U_member");
+		await env.runtime.plannerAsked(document, "chat-retry", "U_member");
 		let [planner] = (await vm.poll([])).planners as Array<{ id: string; url: string }>;
 		let other = await env.connectPool("pool-2");
 		await other.pollWork();

@@ -26,7 +26,7 @@ The Planner creates decisions with three tools:
 Saving a decision triggers up to two follow-up actions:
 
 1. **Document prose update:** For decisions tied to specific passages, Chopin queues a background update to weave the saved answer into those passages while preserving answers from other decisions sharing them. If the passage was deleted or became ambiguous, the update fails cleanly rather than guessing.
-2. **Planner turn:** When a Planner-opened decision is saved, Chopin sends the answer to a Planner turn. Answers saved within 5 seconds (up to 30 seconds after the first) batch into one turn, and Chat posts a short notice such as `@ana answered 3 decisions`. Answers wait in storage until an authorized Planner is available and never deliver twice.
+2. **Planner turn:** When you save an answer to a decision the Planner opened, Chopin can start its runner and send the answer to the Planner. Drafting an answer doesn't start a runner. Answers saved within 5 seconds (up to 30 seconds after the first) batch into one turn, and Chat posts a short notice such as `@ana answered 3 decisions`. Answers wait in storage until an authorized Planner is available and never deliver twice.
    - **Browser Save authority:** Runs under whoever saved the earliest still-standing answer, allowing `create_document` or `orchestrate` under their write access.
    - **No delegated authority:** Agent-submitted answers (through MCP `answer_decision` or `orchestrate`), answers delivered after a server restart, or answers older than 1 hour run without person authority. Ask the Planner in Chat instead.
 

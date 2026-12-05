@@ -109,6 +109,7 @@ import {
 	view as breakerView,
 } from "./start-breaker";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
+import { type LeaseCause, mayLease } from "./lease-cause";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
 import type { CredentialPurpose } from "./machine-may";
@@ -998,6 +999,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		runners().set(machineId, state);
 		for (let effect of effects) {
+			if (effect.type === "released" || effect.type === "planner-started" && admits(state)) {
+				if (effect.document) plannerRequests.delete(effect.document);
+			}
+		}
+		for (let effect of effects) {
 			switch (effect.type) {
 				case "requeue-or-report": {
 					let lost = poolQueue.machineLost(machineId);
@@ -1040,15 +1046,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				case "planner-started":
 					// It started: its misses so far are forgiven, and Planners start on the pool.
-					if (effect.document) forgetStart(effect.document);
-					if (effect.document) toldLost.delete(effect.document);
+					if (effect.document) {
+						forgetStart(effect.document);
+						toldLost.delete(effect.document);
+					}
 					plannerStartedOnPool();
-					break;
-				case "released":
-					// Only a document still in use waits for a turn to ask for its Planner again: one
-					// nobody uses has its Planner placed as soon as someone opens it, whichever of the
-					// release and its going unused came first.
-					if (effect.document && inUse.has(effect.document)) runnerReleased.add(effect.document);
 					break;
 				case "closed":
 					console.info(
@@ -1217,6 +1219,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		poolQueue.release(id);
 		plannerStopped(machineId, documentId);
+		if (plannerRequests.has(documentId)) {
+			let channel = await auth.storage.channels.get(documentId);
+			if (channel) poolPlannerMachine(channel);
+		}
 		return true;
 	}
 	/**
@@ -1241,11 +1247,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function osOf(needs: readonly string[] | undefined): RunnerOs {
 		return documentOs(needs, options.poolDefaultNeeds);
 	}
-	/**
-	 * Documents whose runner was released, idle: their Planner waits for no machine until a turn asks
-	 * for it (`plannerUsed`), then takes a fresh runner.
-	 */
-	let runnerReleased = new Set<string>();
+	let plannerRequests = new Map<string, string | undefined>();
 	/**
 	 * Each document's Planner's start, as one record, so it all ends at once (`forgetStart`): how
 	 * many runners in a row it didn't start on, and why it last didn't where its machine said
@@ -1415,13 +1417,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let state = runnerOf(machineId);
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(state)) return admits(state) && !closing(machineId) && runnerOfKey(state, key);
-		// While the pool's start breaker is open, a Planner takes no fresh runner, nor one whose person
-		// isn't signed in, which can't start without them.
-		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
-		if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) return false;
+		if (item.kind === "planner" && !plannerCanLease(item)) return false;
 		return !liveRunner(key)
 			&& madeAt(connection.about?.capabilities, osOf(item.needs), poolCores[osOf(item.needs)]);
 	}
+	function plannerCanLease(item: PoolItem) {
+		return plannerRequests.has(item.documentId) && plannerLeasable(item.documentId)
+			&& auth.sessions.signedIn(item.userId);
+	}
+
 	/**
 	 * A pool machine takes `item`: leased as the runner of its key first where it is a spare, in
 	 * storage, before anything is offered it; false where it can't be, and nothing is offered.
@@ -1435,10 +1439,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let admitted = await runnerEvent(machineId, { type: "admit", kind: item.kind });
 			return admitted !== false && admits(runnerOf(machineId));
 		}
-		// While the pool's start breaker holds Planners back, none leases a fresh runner, whoever asks,
-		// and one whose person isn't signed in leases none.
-		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
-		if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) return false;
+		if (item.kind === "planner" && !plannerCanLease(item)) return false;
 		let leased = await runnerEvent(machineId, {
 			type: "lease",
 			key,
@@ -1826,12 +1827,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return attached?.holding(documentId)?.machineId === machineId && !!attached.busy(documentId);
 	}
 	/**
-	 * Whom a document's Planner is placed for: whoever's open or turn first asked for it while it had
-	 * no host (`plannerUsed`), by document. Kept while it stays where it was placed; forgotten once
-	 * nobody uses the document.
-	 */
-	let askedBy = new Map<string, string>();
-	/**
 	 * The machine a document's Planner runs on while someone uses it: the one whose connection
 	 * dropped with its work kept, however long that machine is away, as another machine taking the
 	 * document over would end that work; else the one the line admitted it to, while that machine can
@@ -1867,19 +1862,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !channel.archivedAt && !channel.parentChannelId
 			&& (inUse.has(channel.id) || !!options.attachments?.()?.keeping(channel.id));
 	}
-	/**
-	 * Whether a document's Planner may wait in the pool's line for a machine: its document still
-	 * wants one (`wantsPoolPlanner`); it hasn't stalled for missing its start too often
-	 * (`stalledSince`); and its runner wasn't released idle (`runnerReleased`), as open it would
-	 * take a fresh runner at once and release it again. Only someone asking for it lifts either
-	 * (`plannerUsed`). Every path that puts a Planner in the line or binds it to a machine asks
-	 * this: placing it (`poolPlannerMachine`), putting it back when its machine was lost
-	 * (`poolItemLost`), and binding it (`bindPool`). Adopting one a machine already runs, after a
-	 * restart, puts nothing new in the line, and needn't.
-	 */
 	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
-		return !!channel && wantsPoolPlanner(channel) && stalledSince(channel.id) === undefined
-			&& !runnerReleased.has(channel.id);
+		return !!channel && plannerRequests.has(channel.id) && wantsPoolPlanner(channel)
+			&& stalledSince(channel.id) === undefined;
 	}
 	/**
 	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
@@ -1924,7 +1909,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// It waits while some machine could take it, even while none is connected, so the pool's
 		// demand shows it.
 		if (!hasPool() && !connections.any()) return undefined;
-		let placer = askedBy.get(channel.id) ?? channel.createdBy;
+		let placer = plannerRequests.get(channel.id) ?? channel.createdBy;
 		let waiting = poolQueue.waiting().find(value => value.id === id);
 		if (waiting && waiting.userId !== placer) poolQueue.cancel(id);
 		poolQueue.enqueue({
@@ -2104,35 +2089,35 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return documents.map(({ id, url }) => ({ id, url }));
 	}
 
-	/**
-	 * Someone uses a document: they opened it, or asked its Planner for something. Its Planner waits
-	 * in the line for a machine, if none runs it yet, placed for whoever asked first while it had no
-	 * host (`by`, else its creator). A child's Planner is its root's. `ask` asks the machines again
-	 * even if this document is already in use, which is what a person pressing for a Planner that is
-	 * not there is owed. One placed for someone who can no longer run it (no live sign-in here) is
-	 * placed again for whoever asks now.
-	 */
-	async function plannerUsed(documentId: string, ask = false, by?: string, turn = false) {
+	async function useDocument(documentId: string) {
 		if (!options.planners || !auth.machines.durable) return;
 		let channel = await auth.storage.channels.get(documentId);
 		if (channel?.parentChannelId) {
 			channel = await auth.storage.channels.get(channel.parentChannelId);
 		}
 		if (!channel || channel.archivedAt) return;
-		// A turn asked of a Planner whose runner was released takes a fresh one, as does one that
-		// missed its start too often.
-		let unstalled = (ask || turn) && stalledSince(channel.id) !== undefined;
-		if (unstalled) forgetStart(channel.id);
-		let unreleased = (ask || turn) && runnerReleased.delete(channel.id) || unstalled;
-		let fresh = !inUse.has(channel.id) || unreleased;
 		inUse.set(channel.id, auth.clock().getTime());
+		return channel;
+	}
+
+	async function plannerSeen(documentId: string): Promise<void> {
+		await useDocument(documentId);
+	}
+
+	async function plannerAsked(documentId: string, cause: LeaseCause, by?: string) {
+		if (!mayLease(cause)) return;
+		let channel = await useDocument(documentId);
+		if (!channel) return;
 		let holder = options.attachments?.()?.holding(channel.id);
-		if (by !== undefined && !holder) {
-			let placed = askedBy.get(channel.id);
-			if (placed === undefined) askedBy.set(channel.id, by);
-			else if (placed !== by && !await auth.sessions.forUser(placed)) {
+		if (holder?.attached && !await runnerTurnHeld(channel.id, by ?? channel.createdBy)) return;
+		if (holder?.disconnected) return;
+		if (stalledSince(channel.id) !== undefined) forgetStart(channel.id);
+		let placed = plannerRequests.get(channel.id);
+		plannerRequests.set(channel.id, placed ?? by);
+		if (by !== undefined && !holder && placed !== undefined) {
+			if (placed !== by && !await auth.sessions.forUser(placed)) {
 				// Placed for someone with no sign-in here now: whoever asks takes it over.
-				askedBy.set(channel.id, by);
+				plannerRequests.set(channel.id, by);
 				let id = plannerItem(channel.id);
 				let machineId = poolQueue.machineOf(id);
 				let item = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
@@ -2140,11 +2125,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				else poolQueue.cancel(id);
 			}
 		}
-		if (!fresh && !ask) return;
-		if (ask) {
-			// Whoever asked is owed an attempt now: the machine that will start it hears so, and its
-			// connector cuts the wait of a backend that exited. Nothing is said for a Planner that is
-			// attached or held, which `plannerStarting` leaves out.
+		await readPoolRunners();
+		defaultMachine(channel);
+		if (cause === "chat-retry") {
 			let starting = await plannerStarting(channel.id);
 			if (starting) {
 				let asked = retryAsked.get(starting.machineId) ?? new Map<string, number>();
@@ -2183,7 +2166,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (options.attachments?.()?.holding(documentId)) return undefined;
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel || channel.archivedAt) return undefined;
-		let placed = defaultMachine(channel);
+		let placed = poolQueue.machineOf(plannerItem(documentId));
 		for (let machineId of placed ? [placed] : []) {
 			let live = connections.machine(machineId).find(value =>
 				serves(value, channel.repositoryId) && runsPlanners(value)
@@ -2282,7 +2265,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (now - seen < PLANNER_IDLE_MS || unsavedOnRunner(documentId)) continue;
 			inUse.delete(documentId);
-			runnerReleased.delete(documentId);
+			plannerRequests.delete(documentId);
 			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
 			// the document's deletion lifts it, so the reset still finds it and asks again for what
 			// waits in its line, and opening it while the fault lasts takes no new runner.
@@ -2775,11 +2758,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					poolIdleSince.delete(machineId);
 					movePoolPlanner(item, machineId);
 					if (await endPoolCopy(machineId, item, "move")) options.plannerStatus?.(item.documentId);
-				} else if (!channel || !wantsPoolPlanner(channel)) {
+				} else if (machineId === undefined && !mayQueuePlanner(channel)) {
 					release(item);
 					poolIdle.delete(item.id);
 				} else if (
-					machineId !== undefined && !readyFor(machineId, channel, item.userId)
+					channel && machineId !== undefined && !readyFor(machineId, channel, item.userId)
 					// One whose machine went quiet with its work kept waits for that machine, however long;
 					// one whose runner is waited for, as it may only be changing connections, until then.
 					&& !keptOn(machineId, channel) && !mayWait(machineId)
@@ -4601,7 +4584,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (open && !closing(open)) continue;
 			// A Planner whose person isn't signed in asks for none, nor is the start breaker's try: it
 			// can't start until they are back.
-			if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) continue;
+			if (
+				item.kind === "planner" && (
+					!plannerRequests.has(item.documentId) || !auth.sessions.signedIn(item.userId)
+				)
+			) continue;
 			// A Planner the start breaker holds back asks for no VM: while it is open, none does, and
 			// once it is half-open, only one, the first in line, until one tries.
 			if (item.kind === "planner" && startBreaker.phase !== "closed") {
@@ -4999,7 +4986,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let documentId of stalled) {
 			let [waiting] = await auth.storage.chatQueue.list(documentId);
 			if (waiting) {
-				await plannerUsed(documentId, true, waiting.userId);
+				await plannerAsked(documentId, "chat-retry", waiting.userId);
 				asked++;
 			}
 			options.plannerStatus?.(documentId);
@@ -5306,7 +5293,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * document's next runner. Answered once storage's runners are read; its runner then hears all
 	 * that, and the turn asked, so a Planner idle with its turn saved stops there.
 	 */
-	async function runnerTurnHeld(documentId: string): Promise<boolean> {
+	async function runnerTurnHeld(documentId: string, requestedBy?: string): Promise<boolean> {
 		await readPoolRunners();
 		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
 		if (machineId === undefined || runnerDocument(runnerOf(machineId)) !== documentId) return false;
@@ -5318,10 +5305,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		) return false;
 		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
 		// way, or one not saved, is kept to its save bound; then the turn asked.
-		void connections.locked("pool", async () => {
-			await settlePool();
-			await runnerEvent(machineId, { type: "turn-asked" });
-		}).catch(error => console.error("chopin: could not hold a turn on a closing runner -", error));
+		if (requestedBy !== undefined) {
+			if (!plannerRequests.has(documentId)) plannerRequests.set(documentId, requestedBy);
+			void connections.locked("pool", async () => {
+				await settlePool();
+				await runnerEvent(machineId, { type: "turn-asked" });
+			}).catch(error =>
+				console.error("chopin: could not hold a turn on a closing runner -", error)
+			);
+		}
 		return true;
 	}
 	/**
@@ -6572,6 +6564,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** A document's Planner attached, detached or was released: its chosen machines are asked again. */
 	function plannerChanged(channelId: string) {
+		let runner = attachedRunner(channelId);
+		if (runner !== undefined && !closing(runner) && options.attachments?.()?.attached(channelId)) {
+			plannerRequests.delete(channelId);
+		}
 		// It attached, so whatever kept it from starting is over.
 		if (options.attachments?.()?.attached(channelId)) forgetStartFailure(channelId);
 		void auth.storage.channels.get(channelId).then(
@@ -6587,6 +6583,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function documentsDeleted(deleted: ChannelRecord[], login: string) {
 		for (let channel of deleted) {
 			inUse.delete(channel.id);
+			plannerRequests.delete(channel.id);
 			defaults.delete(channel.id);
 			for (let asked of retryAsked.values()) asked.delete(channel.id);
 			for (let [machineId, told] of dispatched) {
@@ -6627,7 +6624,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		takers,
 		mayTake,
 		plannerChanged,
-		plannerUsed,
+		plannerSeen,
+		plannerAsked,
 		plannerStarting,
 		setNeeds,
 		fixOs,
