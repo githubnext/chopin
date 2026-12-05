@@ -157,6 +157,29 @@ describe("a launch's MCP token", () => {
 			.toBe("run-unknown");
 	});
 
+	it("goes from a run credential only to the machine Chopin records the run on, and works only there", async () => {
+		// A build's credential read back after a restart names no machine, and the runner's lease is
+		// this machine's: only the build's own record can say where the run is.
+		let { value, state } = sources({
+			runCredential: token =>
+				token === "run-credential" ? { runId: "B_1", documentId: "D_1" } : undefined,
+		});
+		state.run = { starter: "U_alice", documentId: "D_1" };
+		expect((await refused(mintMcpToken(value, MACHINE, { run: "run-credential" }))).code)
+			.toBe("run-unknown");
+		state.run = { starter: "U_alice", documentId: "D_1", machineId: "M_2" };
+		expect((await refused(mintMcpToken(value, MACHINE, { run: "run-credential" }))).code)
+			.toBe("run-unknown");
+		state.run = { starter: "U_alice", documentId: "D_1", machineId: "M_1" };
+		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
+		expect(await liveMcpLaunch(value, token)).toMatchObject({ runId: "B_1", machineId: "M_1" });
+		// Its build back in the line, on no machine, or gone to another: the token works no more.
+		state.run = { starter: "U_alice", documentId: "D_1" };
+		expect(await liveMcpLaunch(value, token)).toBeUndefined();
+		state.run = { starter: "U_alice", documentId: "D_1", machineId: "M_2" };
+		expect(await liveMcpLaunch(value, token)).toBeUndefined();
+	});
+
 	it("stops once it expires, and when it was changed or signed by another deployment", async () => {
 		let { value, state } = sources();
 		let token = (await mintMcpToken(value, MACHINE, { run: "run-credential" })).token;
