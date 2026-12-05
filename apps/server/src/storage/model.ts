@@ -1,4 +1,5 @@
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 import { StorageError } from "./errors";
 
 import type { OpenCard } from "../questions/open-cards";
@@ -361,11 +362,17 @@ export type StoredMachine = {
 	 * turn begun last: from that turn's start until the job's own word on it says they are saved.
 	 */
 	plannerJobs?: Record<string, string>;
+	/**
+	 * What that Planner's client named as not saved when it last said its own last turn isn't
+	 * (`flushed: false`): why, and the files, commits or stash it is. None once it says that turn is
+	 * saved, or a later turn begins.
+	 */
+	plannerUnsaved?: UnsavedThing[];
 };
 /** What storage keeps of the Planner a pool machine runs as its document's runner, written whole. */
 export type PlannerRecord =
 	& Required<Pick<StoredMachine, "plannerTurn">>
-	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs">;
+	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs" | "plannerUnsaved">;
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
@@ -407,6 +414,7 @@ export type CreateMachine = Omit<
 	| "plannerTurn"
 	| "plannerTurnId"
 	| "plannerJobs"
+	| "plannerUnsaved"
 >;
 /** The size every new pool VM of an OS is made at: its cores, at 4 GB per core. */
 export type PoolSize = { cores: number; updatedAt?: Date; updatedBy?: string };

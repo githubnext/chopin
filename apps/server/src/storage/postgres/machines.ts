@@ -1,5 +1,6 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 import { conflict, PoolImageProofRequired, PoolVmMappingMissing } from "../errors";
 import {
 	machineUser,
@@ -57,6 +58,7 @@ type MachineRow = {
 	plannerTurn: number | null;
 	plannerTurnId: string | null;
 	plannerJobs: Record<string, string> | string | null;
+	plannerUnsaved: UnsavedThing[] | string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
@@ -70,7 +72,8 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	runner_key AS "runnerKey", leased_document AS "leasedDocument",
 	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
 	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn",
-	planner_turn_id AS "plannerTurnId", planner_jobs AS "plannerJobs"`;
+	planner_turn_id AS "plannerTurnId", planner_jobs AS "plannerJobs",
+	planner_unsaved AS "plannerUnsaved"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -134,6 +137,9 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.plannerJobs === null || !Object.keys(parsed(row.plannerJobs)).length
 			? {}
 			: { plannerJobs: parsed(row.plannerJobs) }),
+		...(row.plannerUnsaved === null || !parsed(row.plannerUnsaved).length
+			? {}
+			: { plannerUnsaved: parsed(row.plannerUnsaved) }),
 	};
 }
 
@@ -648,6 +654,7 @@ export class PostgresMachineStore implements MachineStore {
 		let jobs = record.plannerJobs && Object.keys(record.plannerJobs).length
 			? JSON.stringify(record.plannerJobs)
 			: null;
+		let unsaved = record.plannerUnsaved?.length ? JSON.stringify(record.plannerUnsaved) : null;
 		return this.run("record a pool machine's Planner", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
@@ -656,7 +663,8 @@ export class PostgresMachineStore implements MachineStore {
 					SET planner_turn = ${record.plannerTurn}, planner_turn_id = ${
 					record.plannerTurnId ?? null
 				},
-						planner_saved = ${record.plannerSaved ?? null}, planner_jobs = ${jobs}::text::jsonb
+						planner_saved = ${record.plannerSaved ?? null}, planner_jobs = ${jobs}::text::jsonb,
+						planner_unsaved = ${unsaved}::text::jsonb
 					WHERE id = ${id} AND kind = 'pool'
 						AND planner_turn IS NOT DISTINCT FROM ${ifTurn ?? null}::integer
 					RETURNING id

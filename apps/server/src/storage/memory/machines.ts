@@ -368,11 +368,15 @@ export class MemoryMachineStore implements MachineStore {
 		delete found.plannerTurnId;
 		delete found.plannerSaved;
 		delete found.plannerJobs;
-		let { plannerJobs, ...rest } = record;
+		delete found.plannerUnsaved;
+		let { plannerJobs, plannerUnsaved, ...rest } = record;
 		Object.assign(
 			found,
 			rest,
 			plannerJobs && Object.keys(plannerJobs).length ? { plannerJobs: { ...plannerJobs } } : {},
+			plannerUnsaved?.length
+				? { plannerUnsaved: plannerUnsaved.map(thing => ({ ...thing })) }
+				: {},
 		);
 		return true;
 	}

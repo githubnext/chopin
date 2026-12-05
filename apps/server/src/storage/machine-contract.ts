@@ -841,11 +841,17 @@ export function machineContract(name: string, factory: StorageFactory) {
 					}, 1),
 				).toBe(false);
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
+				let unsaved = [
+					{ reason: "snapshots-off" },
+					{ reason: "untracked", path: "notes.md" },
+					{ reason: "unpushed", commits: 2 },
+				];
 				expect(
 					await storage.machines.plannerRecord(lease, first.id, {
 						plannerTurn: 2,
 						plannerTurnId: "turn-2",
 						plannerSaved: false,
+						plannerUnsaved: unsaved,
 					}, 2),
 				).toBe(true);
 				let written = (await storage.machines.pool()).find(value => value.id === first.id);
@@ -853,8 +859,25 @@ export function machineContract(name: string, factory: StorageFactory) {
 					plannerTurn: 2,
 					plannerTurnId: "turn-2",
 					plannerSaved: false,
+					plannerUnsaved: unsaved,
 				});
 				expect(written?.plannerJobs).toBeUndefined();
+				// What it named as not saved goes with a record that names none.
+				expect(
+					await storage.machines.plannerRecord(lease, first.id, {
+						plannerTurn: 2,
+						plannerTurnId: "turn-2",
+						plannerSaved: true,
+					}, 2),
+				).toBe(true);
+				expect((await storage.machines.get(first.id))?.plannerUnsaved).toBeUndefined();
+				expect(
+					await storage.machines.plannerRecord(lease, first.id, {
+						plannerTurn: 2,
+						plannerTurnId: "turn-2",
+						plannerSaved: false,
+					}, 2),
+				).toBe(true);
 				// Spent once, final; then the key may have a new runner.
 				let spent = new Date("2026-01-05T04:00:00.000Z");
 				expect(await storage.machines.spend(lease, first.id, spent)).toBe(true);

@@ -1905,6 +1905,7 @@ if (url) {
 				"088_oauth_device_requests",
 				"089_github_refusals_last",
 				"091_investigation_claim",
+				"092_planner_unsaved",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

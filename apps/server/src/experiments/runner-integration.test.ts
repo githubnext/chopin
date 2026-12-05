@@ -2254,8 +2254,13 @@ describe("a runner's release, against its document going unused", () => {
 
 describe("an unused document's Planner with files it hasn't saved", () => {
 	type Env = Awaited<ReturnType<typeof poolServer>>;
+	/** What the Planner's client names as not saved, unless a test names other things. */
+	let aFile = [{ reason: "uncommitted", path: "a.ts", bytes: 12 }];
 	/** A Planner whose last turn ended with a file it couldn't save, on a document nobody opens. */
-	let unsaved = async (env: Env) => {
+	let unsaved = async (
+		env: Env,
+		omitted: { reason: string; path?: string; commits?: number }[] = aFile,
+	) => {
 		let doc = env.channel.id;
 		let m1 = await env.connectPool("pool-1");
 		await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
@@ -2275,14 +2280,14 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 		let { turn } = await link.next("turn");
 		link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
 		await running;
-		let flushed = (saved: boolean) =>
+		let flushed = (saved: boolean, named = omitted) =>
 			link.send({
 				type: "flushed",
 				session: "s1",
 				turn,
 				flushed: saved,
 				snapshot: saved ? "snap-1" : null,
-				omitted: saved ? [] : [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
+				omitted: saved ? [] : named,
 			});
 		flushed(false);
 		await Bun.sleep(20);
@@ -2366,12 +2371,73 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 				expect(env.notices).toEqual([]);
 				await pass(env, 120_000);
 				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
-				expect(env.notices).toEqual([[env.channel.id, NOTICES["idle-released-unsaved"]()]]);
+				expect(env.notices).toEqual([[
+					env.channel.id,
+					"This session let its machine go after 4 hours idle. Files it hadn't saved there were "
+					+ "dropped: `a.ts`.",
+				]]);
 			} finally {
 				await env.cleanup();
 			}
 		},
 		120_000,
+	);
+
+	it(
+		"its runner's bound reached after a restart: the notice names what its Planner last said it hadn't saved, and why, as its runner stored it",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1 } = await unsaved(env, [
+					{ reason: "snapshots-off" },
+					{ reason: "untracked", path: "notes.md" },
+					{ reason: "unpushed", commits: 2 },
+				]);
+				expect((await env.storage.machines.get(m1.id))?.plannerUnsaved).toEqual([
+					{ reason: "snapshots-off" },
+					{ reason: "untracked", path: "notes.md" },
+					{ reason: "unpushed", commits: 2 },
+				]);
+				await env.restart("crash");
+				await m1.reconnect();
+				await m1.poll([env.channel.id]);
+				let next = await m1.backend(AGENT_FEATURES.portableIdle);
+				await next.next("attached");
+				await pass(env, POOL_RUNNER_UNSAVED_MS + 60_000);
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+				expect(env.notices).toEqual([[
+					env.channel.id,
+					"This session let its machine go after 4 hours idle. Files it hadn't saved there were "
+					+ "dropped: `notes.md`, plus 2 commits not pushed. Saving was off on this machine.",
+				]]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		120_000,
+	);
+
+	it(
+		"a later word replaces what its Planner named as not saved, and one that says it saved clears it",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { m1, flushed } = await unsaved(env);
+				flushed(false, [{ reason: "store-unavailable" }]);
+				await Bun.sleep(20);
+				expect((await env.storage.machines.get(m1.id))?.plannerUnsaved).toEqual([
+					{ reason: "store-unavailable" },
+				]);
+				flushed(true);
+				await Bun.sleep(20);
+				let stored = await env.storage.machines.get(m1.id);
+				expect(stored?.plannerSaved).toBe(true);
+				expect(stored?.plannerUnsaved).toBeUndefined();
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
 	);
 });
 

@@ -21,6 +21,7 @@ import { storedMachineMay } from "./machine-may";
 import type { GitHubApp } from "../github/app";
 import type { GitHubTokenGrant } from "../github/client";
 import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 
 function fakeApp(): GitHubApp {
 	let n = 0;
@@ -152,8 +153,8 @@ export async function poolServer(opts: {
 			// As main.ts wires them: a turn held on a runner that closes, and whether a turn is saved,
 			// stored with its runner.
 			turnHeld: async (id: string, start: TurnStart) => await runtime.runnerTurnStart(id, start),
-			flushed: (id: string, turn: PlannerTurnId, flushed: boolean) =>
-				void runtime.runnerFlushed(id, turn, flushed),
+			flushed: (id: string, turn: PlannerTurnId, flushed: boolean, omitted?: UnsavedThing[]) =>
+				void runtime.runnerFlushed(id, turn, flushed, omitted),
 			jobFlushed: (id: string, session: string, turn: string, flushed: boolean) =>
 				void runtime.runnerJobFlushed(id, session, turn, flushed),
 			saving: (id: string, machineId: string) => runtime.runnerSaving(id, machineId),

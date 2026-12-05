@@ -58,6 +58,7 @@ import type { PlannerTurn } from "../turn-level";
 import type { HandedOn, HandedTurn } from "./handed-turns";
 import type { RemotePlanner } from "./registry";
 import type { Payer } from "../../ai/payer";
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 
 const OPERATION_TIMEOUT_MS = 10_000;
 /** How soon a renewal of a session's AI launch that failed is tried again. */
@@ -273,8 +274,11 @@ export type LinkOptions = {
 	 * decided from is known. Where it may, its runner counts it as running from then.
 	 */
 	turnHeld?(start: TurnStart): Promise<TurnAdmission>;
-	/** Its client said whether the Planner turn `turn`, the one it ran last, is saved (`flushed`). */
-	flushed?(turn: PlannerTurnId, flushed: boolean): void;
+	/**
+	 * Its client said whether the Planner turn `turn`, the one it ran last, is saved (`flushed`), and,
+	 * where it isn't, what it named as not saved (`omitted`).
+	 */
+	flushed?(turn: PlannerTurnId, flushed: boolean, omitted?: UnsavedThing[]): void;
 	/**
 	 * Its client said whether the files a background job's turn `turn`, the one its session `session`
 	 * ran last, left are saved (`flushed`).
@@ -3613,7 +3617,7 @@ export class AgentLink {
 					&& (last.session === undefined || last.session === message.session)
 				) {
 					this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
-					this.#options.flushed?.(last.turn, message.flushed);
+					this.#options.flushed?.(last.turn, message.flushed, message.omitted);
 				} else if (this.#jobsUnsaved.get(message.session) === message.turn) {
 					// Only a job's own word makes its files saved.
 					if (message.flushed) this.#jobsUnsaved.delete(message.session);
