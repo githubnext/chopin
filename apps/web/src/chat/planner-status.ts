@@ -5,7 +5,7 @@ import { ordinal } from "./delivery";
 
 /** Where a machine that cannot be connected to is explained, and what to do about it. */
 export const PLANNER_HOW_TO_FIX =
-	"https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#troubleshoot-a-planner-that-cant-start";
+	"https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#a-planner-cant-start";
 
 /**
  * What the document says about its session when it is not simply running, which says nothing at

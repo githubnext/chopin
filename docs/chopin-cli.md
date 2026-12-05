@@ -215,11 +215,13 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 | `log`, `baseDir`             | Service log file path and active state directory.                                                                                                                                                                                                                                                                       |
 | `serviceRuns`, `lastConnect` | Saved `ConnectSettings` for the service and most recent `connect`, or `null`.                                                                                                                                                                                                                                           |
 
-## Troubleshoot a Planner that can't start
+## Troubleshoot
 
-When a document's Planner fails to start repeatedly, Chat shows **This session can't start**, then Chopin's reason: the kind of failure and how the launch ended. The last line says **Waiting since TIME.** when no machine has answered yet, or **Last tried at TIME.** after a launch ended. Beside the Planner's name, its presence reads **Can't start**. `chopin status` on the VM shows up to five recent `stderr` lines—sandbox launcher errors (`bwrap:`, `lxc-exec`) first, scrubbed of launch secrets—and the connector reports them to Chopin when accepted (`takesLines`). Launch output never goes to the connector terminal or `chopin.log`. Check `chopin status` and the VM's `chopin.log`.
+### A Planner can't start
 
-## Troubleshooting
+When a document's Planner fails to start repeatedly, Chat shows **This session can't start**, then Chopin's reason: the kind of failure and how the launch ended. The last line says **Waiting since TIME.** when no machine has answered yet, or **Last tried at TIME.** after a launch ended, where `TIME` is the local time, such as 6:29 PM. Beside the Planner's name, its presence reads **Can't start**. `chopin status` on the VM shows up to five recent `stderr` lines—sandbox launcher errors (`bwrap:`, `lxc-exec`) first, scrubbed of launch secrets—and the connector reports them to Chopin when Chopin accepts them. Launch output never goes to the connector terminal or `chopin.log`. Check `chopin status` and the VM's `chopin.log`.
+
+### CLI error messages
 
 The following table lists common `chopin` CLI errors and how to resolve them:
 
