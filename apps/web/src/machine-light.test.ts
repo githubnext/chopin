@@ -1,43 +1,67 @@
 import { expect, test } from "bun:test";
 
-import { machineLight } from "./machine-light";
+import { buildCardLight, machineLight } from "./machine-light";
 
 import type { SessionTone } from "./session-status";
 
 const TONES: (SessionTone | undefined)[] = [undefined, "neutral", "warning", "danger"];
 const PHASES = [undefined, "waiting", "starting", "connecting", "ready"] as const;
 
-/** Each phase against each tone (`undefined`: no words drawn), as `light` or `off`. */
-function lights(arrived: boolean) {
-	return PHASES.map(phase => TONES.map(tone => machineLight(phase, tone, arrived).light ?? "off"));
-}
-
-/** Each phase against each tone, as whether a light going out then goes out as ready. */
-function readies(arrived: boolean) {
-	return PHASES.map(phase => TONES.map(tone => machineLight(phase, tone, arrived).ready));
+/** Each phase against each tone (`undefined`: no words drawn), as `light` or `off`, and `ready`. */
+function table(arrived: boolean, connected = true) {
+	return PHASES.map(phase =>
+		TONES.map(tone => {
+			let { light, ready } = machineLight({ phase, tone, arrived, connected });
+			return `${light ?? "off"}${ready ? " ready" : ""}`;
+		})
+	);
 }
 
 test("the light is on only while the machine is on its way and neutral words say so", () => {
-	expect(lights(false)).toEqual([
+	expect(table(false)).toEqual([
 		["off", "off", "off", "off"],
 		["off", "waiting", "off", "off"],
 		["off", "starting", "off", "off"],
 		["off", "connecting", "off", "off"],
-		["off", "off", "off", "off"],
+		["off ready", "off ready", "off", "off"],
 	]);
 });
 
-test("the light never starts once the work has its machine, even while the words still read neutral", () => {
-	expect(lights(true).flat().every(light => light === "off")).toBe(true);
+test("once the work has its machine the light never starts, and goes out as ready unless a word warns", () => {
+	expect(table(true)).toEqual(PHASES.map(() => ["off ready", "off ready", "off", "off"]));
 });
 
-test("it goes out as ready only where the machine or the work says so and no word warns or failed", () => {
-	expect(readies(false)).toEqual([
-		[false, false, false, false],
-		[false, false, false, false],
-		[false, false, false, false],
-		[false, false, false, false],
-		[true, true, false, false],
-	]);
-	expect(readies(true)).toEqual(PHASES.map(() => [true, true, false, false]));
+test("while the room is not connected there is no light and no ready ring, whatever it last said", () => {
+	for (let arrived of [false, true]) {
+		expect(table(arrived, false).flat().every(cell => cell === "off")).toBe(true);
+	}
+});
+
+test("a queued build's card has the light while the machine is on its way, and the ring only when the build starts", () => {
+	let card = (
+		phase: (typeof PHASES)[number],
+		build: "queued" | "starting" | "running" | "stopped" | "failed" | undefined,
+		tone?: SessionTone,
+		connected = true,
+	) => {
+		let { light, ready } = buildCardLight({ phase, build, tone, connected });
+		return `${light ?? "off"}${ready ? " ready" : ""}`;
+	};
+	// Queued while the machine is on its way: on, in the placement's own tone or Queued's neutral.
+	expect(card("waiting", "queued", "neutral")).toBe("waiting");
+	expect(card("starting", "queued")).toBe("starting");
+	expect(card("connecting", "queued")).toBe("connecting");
+	// The pool has no machine of its OS, or new starts are paused: no light.
+	expect(card("waiting", "queued", "warning")).toBe("off");
+	// Still queued on a ready machine, waiting for room: out, with no ring.
+	expect(card("ready", "queued")).toBe("off");
+	// The build starts there: out as ready.
+	expect(card("connecting", "starting")).toBe("off ready");
+	expect(card("ready", "running")).toBe("off ready");
+	// It ended without starting, or the room lost its connection: out, with no ring.
+	expect(card("connecting", "stopped")).toBe("off");
+	expect(card("connecting", "failed")).toBe("off");
+	expect(card("connecting", undefined)).toBe("off");
+	expect(card("starting", "queued", undefined, false)).toBe("off");
+	expect(card("ready", "running", undefined, false)).toBe("off");
 });

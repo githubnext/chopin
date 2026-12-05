@@ -284,8 +284,8 @@ export type ChatProps = {
 	 * Where the server runs a pool, the document's runner as the room last said (`session:runner`):
 	 * its OS, which the composer's OS chip shows and `onChooseOs` changes until it is `fixed`, from
 	 * the document's first message on, and `onNewDocument` starts a document on the other. `phase`
-	 * is how far the machine its next launch uses has come, which the light on the composer's edge
-	 * follows while the session strip says so.
+	 * is how far the machine its next launch uses has come, as the room said since the socket last
+	 * connected, which the light on the composer's edge follows while the session strip says so.
 	 */
 	runner?: {
 		os: RunnerOs;
@@ -1562,11 +1562,12 @@ export function Chat(
 	// say what the light shows, and out the moment the strip warns, fails or goes. A refused send or
 	// a failed reply in the strip's place is a failure: the light goes out without the ready ring.
 	let light = useMachineLight(
-		machineLight(
-			runner?.phase,
-			slotTone(slot, strip),
-			plannerPlace === "attached",
-		),
+		machineLight({
+			phase: runner?.phase,
+			tone: slotTone(slot, strip),
+			arrived: plannerPlace === "attached",
+			connected,
+		}),
 	);
 	let leadNode = slot.lead === "send" && sendBanner
 		? (

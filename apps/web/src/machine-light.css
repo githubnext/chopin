@@ -36,7 +36,7 @@
 	background: var(--color-brand);
 	mask:
 		conic-gradient(
-			from var(--machine-light-angle),
+			from var(--machine-light-angle, 0turn),
 			transparent 0turn 0.7turn,
 			color-mix(in oklch, var(--color-text-primary) 18%, transparent) 0.86turn,
 			var(--color-text-primary) 0.99turn,

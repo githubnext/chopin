@@ -30,7 +30,7 @@ const LABELS: Record<MachineLight, string> = {
 function LitComposer({ state, light }: { state: SessionState | undefined; light?: MachineLight }) {
 	let status = state && sessionStatus(state);
 	let drawn = useMachineLight(
-		machineLight(light, status?.tone, state?.kind === "running"),
+		machineLight({ phase: light, tone: status?.tone, arrived: false, connected: true }),
 	);
 	return (
 		<ComposerSpecimen
@@ -73,6 +73,8 @@ const STEPS: {
 	label: string;
 	phase: Session.Runner["phase"];
 	state: SessionState | undefined;
+	/** The room's socket is connected. */
+	connected?: false;
 }[] = [
 	{ label: "No work", phase: undefined, state: undefined },
 	{ label: "Waiting", phase: "waiting", state: STRIPS.waiting },
@@ -80,14 +82,17 @@ const STEPS: {
 	{ label: "Connecting", phase: "connecting", state: STRIPS.connecting },
 	{ label: "Ready", phase: "ready", state: { kind: "running" } },
 	{ label: "Couldn't start", phase: "connecting", state: { kind: "failed-after-retries" } },
+	{ label: "Connection lost", phase: "connecting", state: STRIPS.connecting, connected: false },
 ];
 
 /** The composer driven by the server's phase, as Chat drives it: press a phase to move it on. */
 function LiveComposer() {
 	let [step, setStep] = useState(0);
-	let { phase, state } = STEPS[step]!;
+	let { phase, state, connected = true } = STEPS[step]!;
 	let status = state && sessionStatus(state);
-	let drawn = useMachineLight(machineLight(phase, status?.tone, state?.kind === "running"));
+	let drawn = useMachineLight(
+		machineLight({ phase, tone: status?.tone, arrived: state?.kind === "running", connected }),
+	);
 	return (
 		<div className="machine-light-live" data-machine-light-live="">
 			<div aria-label="The server says" className="machine-light-steps" role="group">

@@ -655,7 +655,11 @@ export function RoomWorkspace(
 		heard?: number;
 	}>({});
 	// Where the server runs a pool, the document's runner as the socket last said; scoped to it.
-	let [runner, setRunner] = useState<{ wire?: Wire; runner?: Session.Runner }>({});
+	// `current` is whether it said so since the socket last connected: a reconnect makes it stale
+	// until the runner's next word, which the server sends after every hello.
+	let [runner, setRunner] = useState<{ wire?: Wire; runner?: Session.Runner; current?: boolean }>(
+		{},
+	);
 	let [chatSendAcks, setChatSendAcks] = useState<{ wire?: Wire; enabled: boolean }>({
 		enabled: false,
 	});
@@ -842,6 +846,11 @@ export function RoomWorkspace(
 	// Where the document's session runs, as the strip on Chat's composer and Build plan say it. A
 	// placeholder the room sends after a restart says nothing, as the Planner's own status does.
 	let roomRunner = runner.wire === wire ? runner.runner : undefined;
+	// How far the document's machine has come, only while the room is connected and has said so
+	// since: the light on the composer and on a queued build's card follows nothing older.
+	let livePhase = status === "connected" && runner.wire === wire && runner.current
+		? runner.runner?.phase
+		: undefined;
 	let wake = useMemo(
 		() => wire ? () => wire.ask<ChatWire.Woke>("chat:wake") : undefined,
 		[wire],
@@ -1454,6 +1463,7 @@ export function RoomWorkspace(
 					transcription: frame.transcription,
 				});
 				setResearchExecution(frame.webResearch === true);
+				setRunner(state => state.wire === socket ? { ...state, current: false } : state);
 				updateMetadata(frame);
 				if (accessChanged) onRepositoryAccessChanged();
 			}),
@@ -1485,7 +1495,7 @@ export function RoomWorkspace(
 			}),
 			socket.on<Session.Runner>(
 				"session:runner",
-				frame => setRunner({ wire: socket, runner: frame }),
+				frame => setRunner({ wire: socket, runner: frame, current: true }),
 			),
 			socket.on<ManagedAccess>("session:access", frame => {
 				latestCanEdit.current = frame.canEdit;
@@ -2239,7 +2249,7 @@ export function RoomWorkspace(
 									? {
 										os: runner.runner.os,
 										fixed: !!runner.runner.fixed,
-										phase: runner.runner.phase,
+										phase: livePhase,
 										onChooseOs: chooseOs,
 										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
 									}
@@ -2449,7 +2459,7 @@ export function RoomWorkspace(
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
 								placement={placement}
-								runnerPhase={roomRunner?.phase}
+								runner={{ phase: livePhase, connected: status === "connected" }}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}

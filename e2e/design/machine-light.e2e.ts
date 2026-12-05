@@ -275,6 +275,20 @@ test.describe("with motion allowed", () => {
 		expect(await lightSeen(page)).toEqual(["ready", "none"]);
 	});
 
+	test("the light goes out at once when the room loses its connection, with no ring, though the strip stays", async ({ page }) => {
+		await live(page).scrollIntoViewIfNeeded();
+		await say(page, "Connecting");
+		await expect(live(page).locator('.machine-light[data-light="connecting"]')).toHaveCount(1);
+		await watchLight(page);
+		await say(page, "Connection lost");
+		await expect(live(page).locator(".machine-light")).toHaveCount(0, { timeout: 100 });
+		await expect(live(page).locator("[data-session-status]")).toContainText(
+			"Starting on a machine",
+		);
+		await page.waitForTimeout(800);
+		expect(await lightSeen(page)).toEqual(["none"]);
+	});
+
 	test("the light goes out at once when the session can't start, with no ring", async ({ page }) => {
 		await live(page).scrollIntoViewIfNeeded();
 		await say(page, "Connecting");

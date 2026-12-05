@@ -1,6 +1,7 @@
 import { useTransitionPresence } from "@chopin/editor/transition-presence";
 
 import type { Session } from "@chopin/protocol";
+import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { SessionTone } from "./session-status";
 
 /**
@@ -17,24 +18,58 @@ export type MachineLightDrawn = MachineLight | "ready";
 /** How long the ready ring takes to fade back to the edge: `--duration-linger`. */
 export const MACHINE_READY_MS = 600;
 
+/** What the light reads: the room's word of the machine, and the words drawn beside the light. */
+export type MachineFacts = {
+	/** The server's word of the document's runner (`session:runner`). */
+	phase: Session.Runner["phase"] | undefined;
+	/** The tone of the words drawn beside the light; none where nothing is drawn. */
+	tone: SessionTone | undefined;
+	/** The work waiting on the machine has it already: its Planner attached, or its build started. */
+	arrived: boolean;
+	/** The room's socket is connected now, so what it last said of the machine is current. */
+	connected: boolean;
+};
+
 /**
  * Whether the light is on, and whether a light going out now goes out as the machine being ready.
- *
- * `phase` is the server's word of the document's runner, `tone` that of the words drawn beside the
- * light (none where nothing is drawn), and `arrived` that the work waiting on the machine has it
- * already (its Planner attached, its build started), whatever the runner's word says yet. The light
- * is on while the machine is on its way, the words say so in the neutral tone, and nothing has
- * arrived. It goes out as ready only where the machine or the work says so and no word warns or
- * says it failed, so a failure never plays the ready ring.
+ * The light is on while the room is connected, the machine is on its way, the words say so in the
+ * neutral tone, and nothing has arrived. It goes out as ready only while the room is connected,
+ * the machine or the work says so, and no word warns or says it failed, so a failure or a lost
+ * connection never plays the ready ring.
  */
 export function machineLight(
-	phase: Session.Runner["phase"] | undefined,
-	tone: SessionTone | undefined,
-	arrived: boolean,
+	{ phase, tone, arrived, connected }: MachineFacts,
 ): { light?: MachineLight; ready: boolean } {
+	if (!connected) return { ready: false };
 	let ready = (phase === "ready" || arrived) && tone !== "warning" && tone !== "danger";
 	if (phase === "ready" || phase === undefined || tone !== "neutral" || arrived) return { ready };
 	return { light: phase, ready };
+}
+
+/**
+ * The light on a build's card: on while the build is queued for the document's machine and the
+ * machine is on its way (its placement words, or _Queued_, in the neutral tone where none is
+ * given). It goes out as ready only once the build starts there: a build can stay queued on a
+ * ready machine, waiting for room on it, and that is no arrival.
+ */
+export function buildCardLight(
+	{ phase, build, tone, connected }: {
+		phase: Session.Runner["phase"] | undefined;
+		/** The state of the build the card shows, if one is under way or queued. */
+		build: BuildRequest["state"] | undefined;
+		/** The tone of the card's placement line, where it has one. */
+		tone: SessionTone | undefined;
+		connected: boolean;
+	},
+): { light?: MachineLight; ready: boolean } {
+	let started = build === "starting" || build === "running";
+	let facts = machineLight({
+		phase,
+		tone: build === "queued" ? tone ?? "neutral" : undefined,
+		arrived: started,
+		connected,
+	});
+	return { ...facts, ready: started && facts.ready };
 }
 
 /**
