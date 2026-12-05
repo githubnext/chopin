@@ -2099,7 +2099,7 @@ for (let eager of [false, true]) {
 		try {
 			let doc = env.channel.id;
 			let machine = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await machine.poll([])).planners).toHaveLength(1);
 			let link = await machine.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");

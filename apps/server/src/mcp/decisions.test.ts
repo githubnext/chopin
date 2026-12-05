@@ -159,15 +159,13 @@ async function setupDoc(source = "# Release plan\n\nDeploy the new service.\n") 
 	};
 
 	let plannerAnswers: Array<
-		{ channelId: string; id: string; generation: number; saver?: unknown[] }
+		{ channelId: string; id: string; generation: number; userId: string }
 	> = [];
 	let lease = opened.lease;
 	let mcp = handler(
 		hosted(auth, { lease: () => lease }, {
-			// An agent's answer names no saver, so the turn it starts acts for no one: anything past the
-			// generation is kept, and fails the expectations below.
-			onPlannerAnswer: (channelId, id, generation, ...saver: unknown[]) => {
-				plannerAnswers.push({ channelId, id, generation, ...(saver.length ? { saver } : {}) });
+			onPlannerAnswer: (channelId, id, generation, userId) => {
+				plannerAnswers.push({ channelId, id, generation, userId });
 			},
 		}),
 	);
@@ -589,7 +587,7 @@ describe("answer_decision core and MCP protocol", () => {
 		});
 		let originalCommittedAt = firstSc.committedAt as number;
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card1.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card1.id, generation: 1, userId: "U_alice" },
 		]);
 
 		// Reopen card1 AND advance clock AND simulate active implementation — exact replay STILL returns original result!
@@ -648,8 +646,8 @@ describe("answer_decision core and MCP protocol", () => {
 			answers: { [q2.id]: "Redis" },
 		});
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card1.id, generation: 1 },
-			{ channelId: ctx.channel.id, id: card2.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card1.id, generation: 1, userId: "U_alice" },
+			{ channelId: ctx.channel.id, id: card2.id, generation: 1, userId: "U_alice" },
 		]);
 		expect(answerDecisionInvocationKey("k".repeat(128)).length).toBeLessThanOrEqual(128);
 	});
@@ -870,7 +868,7 @@ describe("answer_decision core and MCP protocol", () => {
 			answers: { [q.id]: "SQLite" },
 		});
 		expect(ctx.plannerAnswers).toEqual([
-			{ channelId: ctx.channel.id, id: card.id, generation: 1 },
+			{ channelId: ctx.channel.id, id: card.id, generation: 1, userId: "U_alice" },
 		]);
 
 		let reread = await ctx.call("read_document", {

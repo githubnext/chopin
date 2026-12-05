@@ -3,6 +3,7 @@ import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import { type LeaseCause, mayLease } from "./lease-cause";
+import { PLANNER_IDLE_MS } from "./routes";
 
 const LINUX = "os:linux,arch:x64,size:8";
 const RELEASE_MS = 5 * 60_000;
@@ -78,9 +79,86 @@ test("Build leases only one runner", async () => {
 	}
 });
 
+test("a waiting message still gets a runner after the document has been idle", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		await env.storage.chatQueue.put(env.lease, {
+			channelId: doc,
+			thread: "",
+			entryId: "message-1",
+			userId: "U_member",
+			handle: "member",
+			createdAt: new Date(env.now()),
+		});
+		await env.runtime.plannerAsked(doc, "queued-message", "U_member");
+		env.advance(PLANNER_IDLE_MS + 1_000);
+		await env.runtime.sweep();
+		let first = await env.connectPool("pool-1", LINUX);
+		let second = await env.connectPool("pool-2", LINUX);
+		expect((await first.poll([])).planners).toHaveLength(1);
+		expect(await second.poll([])).toEqual({ waiting: true });
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("a deleted document's waiting request doesn't lease a runner", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		expect(await env.runtime.plannerStarting(doc)).toBeDefined();
+		env.runtime.documentsDeleted([env.channel], "member");
+		let spare = await env.connectPool("pool-1", LINUX);
+		expect(await spare.poll([])).toEqual({ waiting: true });
+		expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
+test("a request isn't lost when the attached runner goes away during admission", async () => {
+	let env = await poolServer();
+	let checking = Promise.withResolvers<void>();
+	let resume = Promise.withResolvers<void>();
+	try {
+		let doc = env.channel.id;
+		let old = await env.connectPool("pool-1", LINUX);
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		await old.poll([]);
+		let link = await old.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await old.poll([doc]);
+		let spare = await env.connectPool("pool-2", LINUX);
+		let get = env.storage.channels.get.bind(env.storage.channels);
+		let reads = 0;
+		env.storage.channels.get = async id => {
+			if (id === doc && ++reads === 2) {
+				env.storage.channels.get = get;
+				checking.resolve();
+				await resume.promise;
+			}
+			return get(id);
+		};
+		let asked = env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		await checking.promise;
+		await old.disconnect();
+		await link.next("refused");
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		resume.resolve();
+		await asked;
+		expect((await spare.poll([])).planners).toHaveLength(1);
+	} finally {
+		resume.resolve();
+		await env.cleanup();
+	}
+});
+
 const causes: Array<[LeaseCause, boolean]> = [
 	["chat-send", true],
 	["chat-retry", true],
+	["queued-message", true],
 	["comment-send", true],
 	["decision-answer", true],
 	["build", true],
