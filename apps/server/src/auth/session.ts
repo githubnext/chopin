@@ -1069,11 +1069,11 @@ export class Sessions {
 	 * moves past the one read here, so a write from that revision, as the writer before this one's
 	 * late answer from GitHub, no longer lands. Where a later revision landed first, that is kept here
 	 * in its place, and it is false; also where the login changed here meanwhile. Throws where storage
-	 * can't say.
+	 * can't say. Past the writer lease nothing is written: the login is only let go of here.
 	 */
 	async #fence(current: MemorySession): Promise<boolean> {
 		let id = current.session.id;
-		if (this.#key && !current.source) {
+		if (this.#key && !current.source && this.#options.writer?.() !== false) {
 			let moved = await this.#storage.sessions.rotate(
 				id,
 				current.revision,
