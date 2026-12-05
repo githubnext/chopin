@@ -454,6 +454,11 @@ function teamApp() {
 			minted.push(`ghs_${minted.length + 1}`);
 			return { token: minted.at(-1)!, expiresAt: Date.now() + 3_600_000, permissions };
 		},
+		writeToken: async (_installation, _repository, permissions) => {
+			minted.push(`ghs_${minted.length + 1}`);
+			return { token: minted.at(-1)!, expiresAt: Date.now() + 3_600_000, permissions };
+		},
+		repositoryNumber: async () => 4321,
 		revoke: async token => void revoked.push(token),
 		account: async (_token, login) =>
 			login.endsWith("[bot]")

@@ -4929,6 +4929,11 @@ function fakeApp(pushers = new Set(["alice"]), readers = pushers) {
 			minted.push(permissions);
 			return { token: `ghs_${minted.length}`, expiresAt: Date.now() + 3_600_000, permissions };
 		},
+		writeToken: async (_installation, _repository, permissions) => {
+			minted.push(permissions);
+			return { token: `ghs_${minted.length}`, expiresAt: Date.now() + 3_600_000, permissions };
+		},
+		repositoryNumber: async () => 4321,
 		revoke: async token => void revoked.push(token),
 		account: async (_token, login) =>
 			login === "test[bot]"
@@ -4993,7 +4998,7 @@ test("a protocol 7 connector gets the App's token for the run it claimed, as the
 test("a build's token goes only to the build's machine, for whoever asked for it", async () => {
 	let { app } = fakeApp(new Set(["bob"]));
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { request, pairRunner } = await setup(undefined, {
+	let { storage, request, pairRunner } = await setup(undefined, {
 		app,
 		implementations: () =>
 			({
@@ -5002,6 +5007,16 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
+	});
+	// The build's document, in the repository Chopin recorded for it.
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "alice",
+		now: new Date(),
 	});
 	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
@@ -5039,7 +5054,7 @@ test("a run gets no token once Chopin can't vouch for its starter, signed out", 
 	let { app } = fakeApp(new Set(["bob"]));
 	app.memberOf = async (_organization, login) => members.get(login);
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { bob, request, pairRunner, sessions } = await setup(undefined, {
+	let { storage, bob, request, pairRunner, sessions } = await setup(undefined, {
 		app,
 		// bob was taken off the list of people; an organization still admits its members.
 		allowed: { users: ["alice"], organizations: ["org"] },
@@ -5050,6 +5065,16 @@ test("a run gets no token once Chopin can't vouch for its starter, signed out", 
 				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
+	});
+	// The build's document, in the repository Chopin recorded for it.
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "alice",
+		now: new Date(),
 	});
 	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
@@ -5091,7 +5116,7 @@ test("a signed-out person's run gets a token only while an allowed team still ha
 	};
 	app.team = async () => ({ organizationId: 1001, teamId: 2001 });
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
-	let { bob, request, pairRunner, sessions } = await setup(undefined, {
+	let { storage, bob, request, pairRunner, sessions } = await setup(undefined, {
 		app,
 		allowed: { users: ["alice"], teams: [{ organization: "org", slug: "core" }] },
 		implementations: () =>
@@ -5101,6 +5126,16 @@ test("a signed-out person's run gets a token only while an allowed team still ha
 				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
+	});
+	// The build's document, in the repository Chopin recorded for it.
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "alice",
+		now: new Date(),
 	});
 	let connection = await pairRunner("D", "bob");
 	builds.set("D bob-build", {
@@ -5278,9 +5313,10 @@ test("a GitHub token minted while GitHub's answer about its person became pendin
 	let world = await setup(undefined, { app });
 	let { auth, clock } = world;
 	let { id, machine } = await bobsRunOnPool(world);
-	let token = app.token.bind(app);
+	// The run's token is minted by the signer, as one that writes.
+	let token = app.writeToken.bind(app);
 	let given: string[] = [];
-	app.token = async (...args) => {
+	app.writeToken = async (...args) => {
 		let minted = await token(...args);
 		given.push(minted.token);
 		await auth.storage.githubRefusals.pend(

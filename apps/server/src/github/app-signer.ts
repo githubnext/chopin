@@ -1,0 +1,189 @@
+/**
+ * The one part of Chopin that mints installation tokens for launches. It mints each for exactly one
+ * repository, named by the node ID Chopin recorded and asked of GitHub by its number, never by a
+ * name a launch or a machine gives; and with no more than what that kind of launch may hold. Every
+ * other part of Chopin mints tokens that only read, for itself (`GitHubApp.token`).
+ *
+ * Whoever asks has decided, at that call, that the launch is live: the git proxy's and the hosted
+ * tools' check of a presented launch token, or a paired machine's checks of its run or Planner.
+ */
+
+import type { AppInstallation, AppPermissions, GitHubApp, InstallationToken } from "./app";
+
+/** Which kind of launch a token is for, which sets the most it may hold (`CEILINGS`). */
+export type LaunchKind = "git" | "mcp" | "machine";
+
+/** A repository as Chopin recorded it: GitHub's node ID, and its owner and name for GitHub's calls. */
+export type SignerRepository = { id: string; owner: string; name: string };
+
+/**
+ * The most each kind of launch's token may hold. `workflows` only where whoever runs Chopin allowed
+ * workflow edits for that repository (GITHUB_APP_WORKFLOW_REPOSITORIES).
+ *
+ * - `git`: what the git proxy fetches and pushes with.
+ * - `mcp`: what the hosted pull request tools use: they open and update pull requests and read code.
+ * - `machine`: what a paired machine is handed for its build, investigation or Planner, until the
+ *   hosted tools take its place: it pushes, opens pull requests and reads its CI.
+ */
+export const CEILINGS: Readonly<Record<LaunchKind, Readonly<Record<string, "read" | "write">>>> = {
+	git: { contents: "write", metadata: "read", workflows: "write" },
+	mcp: { pull_requests: "write", contents: "read", metadata: "read" },
+	machine: {
+		contents: "write",
+		pull_requests: "write",
+		metadata: "read",
+		actions: "read",
+		checks: "read",
+		statuses: "read",
+		workflows: "write",
+	},
+};
+
+/** The most a `kind` of launch's token may hold in a repository, given its workflow edits. */
+export function ceiling(
+	kind: LaunchKind,
+	workflowEdits: boolean,
+): Readonly<Record<string, "read" | "write">> {
+	if (workflowEdits) return CEILINGS[kind];
+	return Object.fromEntries(
+		Object.entries(CEILINGS[kind]).filter(([name]) => name !== "workflows"),
+	);
+}
+
+/** Whether every permission asked is in `limit`, at or below its level there. */
+export function within(
+	permissions: AppPermissions,
+	limit: Readonly<Record<string, "read" | "write">>,
+): boolean {
+	return Object.entries(permissions).every(([name, level]) =>
+		limit[name] === "write" || (level === "read" && limit[name] === "read")
+	);
+}
+
+export type SignerRefusalReason =
+	| "permissions-refused"
+	| "app-not-installed"
+	| "repository-not-found";
+
+/** The signer won't mint: what was asked is more than the launch may hold, or GitHub can't serve it. */
+export class SignerRefusal extends Error {
+	constructor(readonly reason: SignerRefusalReason, message: string) {
+		super(message);
+		this.name = "SignerRefusal";
+	}
+}
+
+/** What the signer asks GitHub, through the App. */
+export type SignerApp = Pick<GitHubApp, "installation" | "repositoryNumber" | "writeToken">;
+
+/** A token a launch kind shares is reused until this long before it expires. */
+const FRESH_MS = 5 * 60_000;
+
+function canonical(permissions: AppPermissions): string {
+	return JSON.stringify(Object.entries(permissions).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+export class AppSigner {
+	readonly #app: SignerApp;
+	readonly #workflowEdits: (repository: string) => boolean;
+	readonly #clock: () => number;
+	/** GitHub's number for each repository node ID, which never changes once found. */
+	readonly #numbers = new Map<string, Promise<number>>();
+	/**
+	 * Tokens Chopin keeps on its own side (git and mcp launches), by repository and permissions,
+	 * asked once however many ask at once. A token a machine is handed is never shared: its launch's
+	 * end revokes it.
+	 */
+	readonly #held = new Map<string, { until: number; token: Promise<InstallationToken> }>();
+
+	constructor(deps: {
+		app: SignerApp;
+		/** Whether `owner/name` (lowercase) may have its workflow files changed by a launch. */
+		workflowEdits: (repository: string) => boolean;
+		clock?: () => number;
+	}) {
+		this.#app = deps.app;
+		this.#workflowEdits = deps.workflowEdits;
+		this.#clock = deps.clock ?? Date.now;
+	}
+
+	/**
+	 * A token for `launch`, a launch its caller found live at this call, with exactly `permissions`.
+	 * Refused (`SignerRefusal`) where `permissions` is more than its kind may hold in its repository,
+	 * where the App isn't installed there, or where GitHub's repository with that name no longer has
+	 * the node ID Chopin recorded.
+	 */
+	async mint(
+		launch: { kind: LaunchKind; repository: SignerRepository },
+		permissions: AppPermissions,
+	): Promise<InstallationToken> {
+		let { kind, repository } = launch;
+		let full = `${repository.owner}/${repository.name}`;
+		if (!within(permissions, ceiling(kind, this.#workflowEdits(full.toLowerCase())))) {
+			throw new SignerRefusal(
+				"permissions-refused",
+				`A ${kind} launch's token for ${full} can't hold ${canonical(permissions)}.`,
+			);
+		}
+		if (kind === "machine") return this.#mint(repository, permissions);
+		let key = `${repository.id}\n${canonical(permissions)}`;
+		let now = this.#clock();
+		for (let [held, entry] of this.#held) {
+			if (entry.until <= now) this.#held.delete(held);
+		}
+		let known = this.#held.get(key);
+		if (known) return known.token;
+		let entry = { until: Number.POSITIVE_INFINITY, token: this.#mint(repository, permissions) };
+		this.#held.set(key, entry);
+		entry.token.then(
+			token => {
+				if (this.#held.get(key) === entry) entry.until = token.expiresAt - FRESH_MS;
+			},
+			() => {
+				if (this.#held.get(key) === entry) this.#held.delete(key);
+			},
+		);
+		return entry.token;
+	}
+
+	async #mint(
+		repository: SignerRepository,
+		permissions: AppPermissions,
+	): Promise<InstallationToken> {
+		let full = `${repository.owner}/${repository.name}`;
+		let installation = await this.#app.installation(repository.owner, repository.name);
+		if (!installation || installation.suspended) {
+			throw new SignerRefusal(
+				"app-not-installed",
+				`Chopin's GitHub App isn't installed on ${full}.`,
+			);
+		}
+		let number = await this.#number(installation, repository);
+		return this.#app.writeToken(installation.id, number, permissions);
+	}
+
+	#number(installation: AppInstallation, repository: SignerRepository): Promise<number> {
+		let known = this.#numbers.get(repository.id);
+		if (known) return known;
+		let found = this.#app.repositoryNumber(
+			installation.id,
+			repository.owner,
+			repository.name,
+			repository.id,
+		).then(number => {
+			if (number === undefined) {
+				throw new SignerRefusal(
+					"repository-not-found",
+					`GitHub's ${repository.owner}/${repository.name} isn't the repository Chopin recorded: it `
+						+ "was deleted, or its name now belongs to another repository.",
+				);
+			}
+			return number;
+		});
+		this.#numbers.set(repository.id, found);
+		found.catch(() => {
+			if (this.#numbers.get(repository.id) === found) this.#numbers.delete(repository.id);
+		});
+		return found;
+	}
+}

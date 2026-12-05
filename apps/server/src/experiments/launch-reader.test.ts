@@ -33,6 +33,10 @@ function app(installed = true) {
 			minted.push({ installation, name, permissions });
 			return { token: `ghs_read_${minted.length}`, expiresAt: at.now + 3_600_000, permissions };
 		},
+		writeToken: async (): Promise<never> => {
+			throw new Error("a reader never writes");
+		},
+		repositoryNumber: async () => undefined,
 		revoke: async () => {},
 		account: async () => undefined,
 		canPush: async () => false,

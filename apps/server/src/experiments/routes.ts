@@ -167,6 +167,7 @@ import type {
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
+import { AppSigner } from "../github/app-signer";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { EndedRuns } from "./ended-runs";
@@ -236,6 +237,8 @@ type Options = {
 	verifyPoolImds?: ImdsVerifier;
 	/** The GitHub App acting as itself, when the server has its key: it mints machines' tokens. */
 	app?: GitHubApp;
+	/** What mints launches' tokens; made from `app` unless given. */
+	signer?: AppSigner;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
 	attachments?: () => PlannerAttachments | undefined;
 	/** Whether someone has a document open in Chopin now, or one of its children. */
@@ -779,6 +782,13 @@ function answerOf(effects: RunnerEffect[] | false) {
 }
 
 export function registerExperimentRoutes(router: Router, auth: HostedAuth, options: Options) {
+	/** What mints every token a launch is handed or used for, with the App: the signer alone. */
+	let signer = options.signer ?? (options.app
+		? new AppSigner({
+			app: options.app,
+			workflowEdits: repository => !!auth.config.workflowRepositories?.has(repository),
+		})
+		: undefined);
 	let connections = new Connections(undefined, auth.config.encryptionKey);
 	if (options.caps) connections.caps = options.caps;
 	/**
@@ -4559,6 +4569,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				{
 					machines: auth.machines,
 					...(options.app ? { app: options.app } : {}),
+					...(signer ? { signer } : {}),
+					repository: async documentId => {
+						let channel = await auth.storage.channels.get(documentId);
+						return channel && {
+							id: channel.repositoryId,
+							owner: channel.repositoryOwner,
+							name: channel.repositoryName,
+						};
+					},
 					slug: auth.config.appSlug,
 					run: launchRun,
 					user: id => auth.storage.users.get(id),

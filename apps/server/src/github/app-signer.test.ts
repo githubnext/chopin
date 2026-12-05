@@ -1,0 +1,240 @@
+import { describe, expect, it } from "bun:test";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+
+import { AppSigner, ceiling, CEILINGS, SignerRefusal, within } from "./app-signer";
+
+import type { AppPermissions } from "./app";
+import type { LaunchKind } from "./app-signer";
+
+const NOW = Date.parse("2026-12-05T12:00:00Z");
+const SCORE = { id: "R_score", owner: "octo-org", name: "score" };
+
+/** What the signer failed with; a test fails where it didn't fail. */
+async function failure(promise: Promise<unknown>): Promise<SignerRefusal> {
+	try {
+		await promise;
+	} catch (error) {
+		return error as SignerRefusal;
+	}
+	throw new Error("expected a failure");
+}
+
+/** An App installed on octo-org/score, whose node ID GitHub numbers 4321, recording each call. */
+function github(options: { installed?: boolean; suspended?: boolean; number?: number } = {}) {
+	let calls: string[] = [];
+	let clock = { now: NOW };
+	let minted = 0;
+	return {
+		calls,
+		clock,
+		app: {
+			installation: async (owner: string, name: string) => {
+				calls.push(`installation ${owner}/${name}`);
+				return options.installed === false
+					? undefined
+					: { id: "77", suspended: !!options.suspended, permissions: {} };
+			},
+			repositoryNumber: async (
+				installation: string,
+				owner: string,
+				name: string,
+				nodeId: string,
+			) => {
+				calls.push(`number ${installation} ${owner}/${name} ${nodeId}`);
+				return nodeId === "R_score" ? options.number ?? 4321 : undefined;
+			},
+			writeToken: async (installation: string, repository: number, permissions: AppPermissions) => {
+				calls.push(`token ${installation} ${repository} ${JSON.stringify(permissions)}`);
+				await Bun.sleep(1);
+				return { token: `ghs_${++minted}`, expiresAt: clock.now + 3_600_000, permissions };
+			},
+		},
+	};
+}
+
+function signer(given = github(), workflowEdits = new Set<string>()) {
+	return new AppSigner({
+		app: given.app,
+		workflowEdits: repository => workflowEdits.has(repository),
+		clock: () => given.clock.now,
+	});
+}
+
+describe("the most each kind of launch's token may hold", () => {
+	/** Each row: a kind, whether its repository's workflow edits are allowed, and its whole ceiling. */
+	let rows: [LaunchKind, boolean, AppPermissions][] = [
+		["git", false, { contents: "write", metadata: "read" }],
+		["git", true, { contents: "write", metadata: "read", workflows: "write" }],
+		["mcp", false, { pull_requests: "write", contents: "read", metadata: "read" }],
+		["mcp", true, { pull_requests: "write", contents: "read", metadata: "read" }],
+		["machine", false, {
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+			actions: "read",
+			checks: "read",
+			statuses: "read",
+		}],
+		["machine", true, {
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+			actions: "read",
+			checks: "read",
+			statuses: "read",
+			workflows: "write",
+		}],
+	];
+
+	for (let [kind, workflowEdits, whole] of rows) {
+		it(`${kind}${workflowEdits ? ", with workflow edits allowed," : ""} mints its whole ceiling and nothing past it`, async () => {
+			expect(ceiling(kind, workflowEdits)).toEqual(whole);
+			let given = github();
+			let edits = new Set(workflowEdits ? ["octo-org/score"] : []);
+			expect((await signer(given, edits).mint({ kind, repository: SCORE }, whole)).permissions)
+				.toEqual(
+					whole,
+				);
+			// One more permission, or one raised to write, is refused before GitHub is asked.
+			let past: AppPermissions[] = [
+				...Object.entries(whole).filter(([, level]) => level === "read").map(([name]) => ({
+					...whole,
+					[name]: "write" as const,
+				})),
+				{ ...whole, administration: "read" },
+				...(workflowEdits ? [] : [{ ...whole, workflows: "write" as const }]),
+			];
+			for (let permissions of past) {
+				let refused = await failure(
+					signer(given, edits).mint({ kind, repository: SCORE }, permissions),
+				);
+				expect(refused).toBeInstanceOf(SignerRefusal);
+				expect(refused.reason).toBe("permissions-refused");
+			}
+			expect(given.calls.filter(call => call.startsWith("token"))).toHaveLength(1);
+		});
+	}
+
+	it("is one table, and `within` reads it level by level", () => {
+		expect(Object.keys(CEILINGS).sort()).toEqual(["git", "machine", "mcp"]);
+		expect(within({ contents: "read" }, { contents: "write" })).toBe(true);
+		expect(within({ contents: "write" }, { contents: "read" })).toBe(false);
+		expect(within({ issues: "read" }, { contents: "write" })).toBe(false);
+	});
+});
+
+describe("a launch's installation token", () => {
+	it("is minted for the repository Chopin recorded, by GitHub's number for its node ID", async () => {
+		let given = github();
+		let token = await signer(given).mint({ kind: "git", repository: SCORE }, {
+			contents: "write",
+			metadata: "read",
+		});
+		expect(token.token).toBe("ghs_1");
+		expect(given.calls).toEqual([
+			"installation octo-org/score",
+			"number 77 octo-org/score R_score",
+			'token 77 4321 {"contents":"write","metadata":"read"}',
+		]);
+	});
+
+	it("is refused where GitHub's repository by that name no longer has the recorded node ID, and asked again next time", async () => {
+		let given = github();
+		let moved = { ...SCORE, id: "R_replaced" };
+		let first = await failure(
+			signer(given).mint({ kind: "git", repository: moved }, { contents: "read" }),
+		);
+		expect(first.reason).toBe("repository-not-found");
+		expect(first.message).toBe(
+			"GitHub's octo-org/score isn't the repository Chopin recorded: it was deleted, or its name now "
+				+ "belongs to another repository.",
+		);
+		let again = signer(given);
+		await failure(again.mint({ kind: "git", repository: moved }, { contents: "read" }));
+		await failure(again.mint({ kind: "git", repository: moved }, { contents: "read" }));
+		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(3);
+		expect(given.calls.filter(call => call.startsWith("token"))).toHaveLength(0);
+	});
+
+	it("is refused where the App isn't installed, or its installation is suspended", async () => {
+		for (let options of [{ installed: false }, { suspended: true }]) {
+			let refused = await failure(
+				signer(github(options)).mint({ kind: "git", repository: SCORE }, { contents: "read" }),
+			);
+			expect(refused.reason).toBe("app-not-installed");
+			expect(refused.message).toBe("Chopin's GitHub App isn't installed on octo-org/score.");
+		}
+	});
+
+	it("for git and mcp launches is minted once however many ask, reused until five minutes before it expires", async () => {
+		let given = github();
+		let signs = signer(given);
+		let asked = { contents: "write", metadata: "read" } as const;
+		let tokens = await Promise.all([
+			signs.mint({ kind: "git", repository: SCORE }, asked),
+			signs.mint({ kind: "git", repository: SCORE }, { metadata: "read", contents: "write" }),
+		]);
+		expect(tokens.map(token => token.token)).toEqual(["ghs_1", "ghs_1"]);
+		// Other permissions are another token.
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, { pull_requests: "write" })).token)
+			.toBe("ghs_2");
+		given.clock.now += 54 * 60_000;
+		expect((await signs.mint({ kind: "git", repository: SCORE }, asked)).token).toBe("ghs_1");
+		given.clock.now += 2 * 60_000;
+		expect((await signs.mint({ kind: "git", repository: SCORE }, asked)).token).toBe("ghs_3");
+		// GitHub's number for the repository was asked once.
+		expect(given.calls.filter(call => call.startsWith("number"))).toHaveLength(1);
+	});
+
+	it("for a machine is minted anew each time: its launch's end revokes it", async () => {
+		let given = github();
+		let signs = signer(given);
+		let asked = { contents: "write", metadata: "read" } as const;
+		let tokens = await Promise.all([
+			signs.mint({ kind: "machine", repository: SCORE }, asked),
+			signs.mint({ kind: "machine", repository: SCORE }, asked),
+		]);
+		expect(new Set(tokens.map(token => token.token)).size).toBe(2);
+	});
+
+	it("isn't kept when minting it failed", async () => {
+		let given = github();
+		let failing = true;
+		let app = {
+			...given.app,
+			writeToken: async (installation: string, repository: number, permissions: AppPermissions) => {
+				if (failing) throw new Error("GitHub API is unavailable");
+				return given.app.writeToken(installation, repository, permissions);
+			},
+		};
+		let signs = new AppSigner({ app, workflowEdits: () => false, clock: () => given.clock.now });
+		await expect(signs.mint({ kind: "git", repository: SCORE }, { contents: "read" })).rejects
+			.toThrow(
+				"GitHub API is unavailable",
+			);
+		failing = false;
+		expect((await signs.mint({ kind: "git", repository: SCORE }, { contents: "read" })).token).toBe(
+			"ghs_1",
+		);
+	});
+});
+
+describe("tokens that can write", () => {
+	it("are minted nowhere in the server but the signer", () => {
+		let root = join(import.meta.dir, "..");
+		let callers: string[] = [];
+		let walk = (dir: string) => {
+			for (let entry of readdirSync(dir)) {
+				let path = join(dir, entry);
+				if (statSync(path).isDirectory()) walk(path);
+				else if (
+					path.endsWith(".ts") && !path.endsWith(".test.ts") && !path.includes(".test-fixtures")
+					&& /\.writeToken\(/.test(readFileSync(path, "utf8"))
+				) callers.push(relative(root, path));
+			}
+		};
+		walk(root);
+		expect(callers).toEqual(["github/app-signer.ts"]);
+	});
+});

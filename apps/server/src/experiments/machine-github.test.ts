@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
+import { AppSigner, SignerRefusal } from "../github/app-signer";
 import { launchGitHubToken } from "./machine-github";
 import type { PlannerHolder } from "./machine-github";
 import type { IssuedToken } from "./issued-tokens";
 import { MachineError } from "../auth/machines";
 
+import type { AppPermissions } from "../github/app";
 import type { StoredMachine } from "../storage/model";
 import type { CredentialPurpose } from "./machine-may";
 
@@ -55,6 +57,10 @@ describe("an App installation token for a launch on a machine", () => {
 					permissions: wanted,
 				};
 			},
+			writeToken: async (): Promise<never> => {
+				throw new Error("only the signer mints a token that writes");
+			},
+			repositoryNumber: async () => 4321,
 			revoke: async (token: string) => {
 				revoked.push(token);
 			},
@@ -82,16 +88,41 @@ describe("an App installation token for a launch on a machine", () => {
 		} = {},
 	) {
 		let logged: string[] = [];
+		let signed: string[] = [];
 		return {
 			logged,
+			signed,
 			value: {
 				machines: { current: async () => MACHINE },
-				...(github ? { app: github } : {}),
+				...(github
+					? {
+						app: github,
+						// The signer, here minting through the fake App as GitHub would by number.
+						signer: {
+							mint: async (
+								launch: { kind: string; repository: { name: string } },
+								permissions: Record<string, "read" | "write">,
+							) => {
+								signed.push(launch.kind);
+								return github.token("77", launch.repository.name, permissions);
+							},
+						},
+					}
+					: {}),
+				repository: async (documentId: string) =>
+					documentId === "D_other"
+						? { id: "R_other", owner: "octo-org", name: "other" }
+						: { id: "R_score", owner: "octo-org", name: "score" },
 				slug: "chopin-test",
 				// A run's record names the machine it is on: this one, unless the test says.
 				run: async (id: string) =>
 					id === "run-1" && options.run
-						? { repository: "octo-org/score", machineId: MACHINE.id, ...options.run }
+						? {
+							repository: "octo-org/score",
+							machineId: MACHINE.id,
+							documentId: "D_1",
+							...options.run,
+						}
 						: undefined,
 				user: async (id: string) =>
 					PEOPLE[id] ? { id: PEOPLE[id].nodeId, login: PEOPLE[id].login } : undefined,
@@ -564,7 +595,7 @@ describe("an App installation token for a launch on a machine", () => {
 			{
 				...value,
 				// A person stops the build while GitHub mints its token.
-				app: { ...github, token: (...args) => github.token(...args).finally(() => live = false) },
+				signer: { mint: (...args) => value.signer!.mint(...args).finally(() => live = false) },
 				run: id => live ? value.run(id) : Promise.resolve(undefined),
 				issued: {
 					add: item => void kept.push(item),
@@ -594,8 +625,8 @@ describe("an App installation token for a launch on a machine", () => {
 		let error = await refused(launchGitHubToken(
 			{
 				...value,
-				// The build goes back in the line while GitHub mints its token: Chopin still has it.
-				app: { ...github, token: (...args) => github.token(...args).finally(() => placed = false) },
+				// The build goes back in the line while the signer mints its token: Chopin still has it.
+				signer: { mint: (...args) => value.signer!.mint(...args).finally(() => placed = false) },
 				run: async id => {
 					let run = await value.run(id);
 					return run && (placed ? run : { ...run, machineId: undefined });
@@ -639,7 +670,7 @@ describe("an App installation token for a launch on a machine", () => {
 				{
 					...value,
 					// Its owner disconnects the machine while GitHub mints the token.
-					app: { ...github, token: (...args) => github.token(...args).finally(() => gone = true) },
+					signer: { mint: (...args) => value.signer!.mint(...args).finally(() => gone = true) },
 					machines: {
 						...value.machines,
 						current: async () => {
@@ -689,5 +720,101 @@ describe("an App installation token for a launch on a machine", () => {
 			message: "Chopin runs no work on a person's own machine, so it gets no token for "
 				+ "octo-org/score.",
 		});
+	});
+
+	it("is minted by the signer as a machine's, for the repository Chopin recorded for its document", async () => {
+		let github = app();
+		let { value, signed } = deps(github, {
+			run: { kind: "build", starter: "alice", machineId: "M_1" },
+		});
+		await launchGitHubToken(value, MACHINE, {
+			repository: "octo-org/score",
+			purpose: "run",
+			run: "run-1",
+			document: "D_1",
+		});
+		expect(signed).toEqual(["machine"]);
+		// A Planner asking for another repository than its document's gets nothing minted.
+		let other = deps(github);
+		let error = await refused(launchGitHubToken(other.value, MACHINE, {
+			repository: "octo-org/score",
+			purpose: "planner",
+			document: "D_other",
+		}));
+		expect(error).toMatchObject({
+			code: "run-unknown",
+			message:
+				"Chopin has no document of this machine's work in octo-org/score, so it gets no token there.",
+		});
+		expect(other.signed).toEqual([]);
+	});
+
+	it("is refused as the App's, saying why, when the signer won't mint it", async () => {
+		let github = app();
+		let { value } = deps(github);
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				signer: {
+					mint: async () => {
+						throw new SignerRefusal(
+							"repository-not-found",
+							"GitHub's octo-org/score isn't the repository Chopin recorded: it was deleted, or its name "
+								+ "now belongs to another repository.",
+						);
+					},
+				},
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error).toMatchObject({
+			code: "app-cannot-push",
+			message:
+				"GitHub's octo-org/score isn't the repository Chopin recorded: it was deleted, or its name "
+				+ "now belongs to another repository.",
+		});
+	});
+
+	it("is minted again for a renewal after a deploy, by a signer that kept nothing, never sharing a token", async () => {
+		let github = app();
+		let minted = 0;
+		let signerApp = {
+			installation: github.installation,
+			repositoryNumber: async () => 4321,
+			writeToken: async (
+				_installation: string,
+				_repository: number,
+				permissions: AppPermissions,
+			) => ({
+				token: `ghs_write_${++minted}`,
+				expiresAt: NOW.getTime() + 3_600_000,
+				permissions,
+			}),
+		};
+		let request = { repository: "octo-org/score", purpose: "planner", document: "D_1" } as const;
+		let before = new AppSigner({ app: signerApp, workflowEdits: () => false });
+		let first = await launchGitHubToken(
+			{ ...deps(github).value, signer: before },
+			MACHINE,
+			request,
+		);
+		let renewed = await launchGitHubToken(
+			{ ...deps(github).value, signer: before },
+			MACHINE,
+			request,
+		);
+		// The deploy: a new process, with a signer of its own and nothing kept from the old one.
+		let after = new AppSigner({ app: signerApp, workflowEdits: () => false });
+		let afterDeploy = await launchGitHubToken(
+			{ ...deps(github).value, signer: after },
+			MACHINE,
+			request,
+		);
+		expect([first, renewed, afterDeploy].map(grant => "token" in grant && grant.token)).toEqual([
+			"ghs_write_1",
+			"ghs_write_2",
+			"ghs_write_3",
+		]);
 	});
 });

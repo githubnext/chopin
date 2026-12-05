@@ -106,31 +106,93 @@ describe("the GitHub App acting as itself", () => {
 		await client.installation("octo-org", "paused");
 		expect(asked("/repos/octo-org/paused/installation")).toBe(2);
 		// GitHub no longer takes it: the next launch asks again.
-		await expect(client.token("77", "score", { contents: "write" })).rejects.toMatchObject({
+		await expect(client.token("77", "score", { contents: "read" })).rejects.toMatchObject({
 			status: 404,
 		});
 		await client.installation("octo-org", "score");
 		expect(asked(score)).toBe(2);
 	});
 
-	it("mints a token for one repository with exactly the permissions asked", async () => {
+	it("mints a token that only reads for one repository by name, and none that writes", async () => {
 		let { client, calls } = github({
 			"POST /app/installations/77/access_tokens": [201, {
 				token: "ghs_minted",
 				expires_at: "2026-11-12T13:00:00Z",
-				permissions: { contents: "write", metadata: "read" },
+				permissions: { contents: "read", metadata: "read" },
 			}],
 		});
-		expect(await client.token("77", "score", { contents: "write", metadata: "read" })).toEqual({
+		expect(await client.token("77", "score", { contents: "read", metadata: "read" })).toEqual({
 			token: "ghs_minted",
+			expiresAt: Date.parse("2026-11-12T13:00:00Z"),
+			permissions: { contents: "read", metadata: "read" },
+		});
+		expect(calls[0]).toMatchObject({
+			method: "POST",
+			body: { repositories: ["score"], permissions: { contents: "read", metadata: "read" } },
+		});
+		claims(calls[0]!.bearer);
+		let writes = { contents: "write" } as unknown as Record<string, "read">;
+		await expect(client.token("77", "score", writes)).rejects.toThrow(
+			"A token that can write is minted by the signer alone",
+		);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("mints a token that writes for one repository by GitHub's number, and gives back one for any other", async () => {
+		let minted = (repositories: unknown) => ({
+			token: "ghs_write",
+			expires_at: "2026-11-12T13:00:00Z",
+			permissions: { contents: "write", metadata: "read" },
+			repositories,
+		});
+		let { client, calls } = github({
+			"POST /app/installations/77/access_tokens": [201, minted([{ id: 4321, node_id: "R_score" }])],
+		});
+		expect(await client.writeToken("77", 4321, { contents: "write", metadata: "read" })).toEqual({
+			token: "ghs_write",
 			expiresAt: Date.parse("2026-11-12T13:00:00Z"),
 			permissions: { contents: "write", metadata: "read" },
 		});
 		expect(calls[0]).toMatchObject({
 			method: "POST",
-			body: { repositories: ["score"], permissions: { contents: "write", metadata: "read" } },
+			body: { repository_ids: [4321], permissions: { contents: "write", metadata: "read" } },
 		});
-		claims(calls[0]!.bearer);
+		for (
+			let answer of [[{ id: 999 }], [{ id: 4321 }, { id: 999 }], [], undefined] as unknown[]
+		) {
+			let other = github({
+				"POST /app/installations/77/access_tokens": [201, minted(answer)],
+				"DELETE /installation/token": [204],
+			});
+			await expect(other.client.writeToken("77", 4321, { contents: "write" })).rejects.toThrow(
+				"GitHub returned a token for another repository",
+			);
+			expect(other.calls.map(call => `${call.method} ${call.path} ${call.bearer}`).at(-1)).toBe(
+				"DELETE /installation/token ghs_write",
+			);
+		}
+	});
+
+	it("finds GitHub's number for a repository only while its node ID is the one recorded, giving its reader back", async () => {
+		let answers: Record<string, [number, unknown?]> = {
+			"POST /app/installations/77/access_tokens": [201, {
+				token: "ghs_reader",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { metadata: "read" },
+			}],
+			"GET /repos/octo-org/score": [200, { id: 4321, node_id: "R_score" }],
+			"DELETE /installation/token": [204],
+		};
+		let { client, calls } = github(answers);
+		expect(await client.repositoryNumber("77", "octo-org", "score", "R_score")).toBe(4321);
+		expect(calls[0]).toMatchObject({
+			body: { repositories: ["score"], permissions: { metadata: "read" } },
+		});
+		expect(calls.at(-1)).toMatchObject({ method: "DELETE", bearer: "ghs_reader" });
+		expect(await client.repositoryNumber("77", "octo-org", "score", "R_renamed_away"))
+			.toBeUndefined();
+		delete answers["GET /repos/octo-org/score"];
+		expect(await client.repositoryNumber("77", "octo-org", "score", "R_score")).toBeUndefined();
 	});
 
 	it("reads an account and whether it can push, with the installation token", async () => {
