@@ -18,6 +18,8 @@ export const KEY = new Uint8Array(32).fill(7);
 
 export type Harness = {
 	github: FakeGitHub;
+	/** The git audience's public keys the proxy verifies with. */
+	keys: Map<string, KeyObject>;
 	proxy: GitProxy;
 	/** The proxy's loopback URL for repository `owner/name`. */
 	url(fullName: string, suffix?: string): string;
@@ -101,6 +103,7 @@ export function harness(overrides: Partial<GitProxyDeps> = {}): Harness {
 	});
 	h = {
 		github,
+		keys,
 		proxy,
 		url: (fullName, suffix = "") => `http://127.0.0.1:${server.port}/git/${fullName}${suffix}`,
 		token(launch = {}, audience = "git") {

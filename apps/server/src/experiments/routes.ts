@@ -4274,8 +4274,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			secret: auth.config.gitProxy.secret,
 			keys: () => mcpSources.tokens.publicKeys("git"),
 			access,
-			tokens: new AppInstallationTokens({
+			installations: new AppInstallationTokens({
 				access,
+				machineMay,
 				...(options.app ? { app: options.app } : {}),
 				user: id => auth.storage.users.get(id),
 				now: mcpSources.now,

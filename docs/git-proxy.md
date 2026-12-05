@@ -1,0 +1,126 @@
+# The git proxy
+
+This page is for people who run a Chopin deployment. It explains what Chopin's git proxy does, how to run it beside the server, and what a git client sees when the proxy refuses a request. It doesn't cover the launch relay on pool machines, which sends a launch's git to the proxy.
+
+The proxy serves fetches only. It refuses pushes and Git LFS with `403`.
+
+## How the proxy works
+
+The git proxy is a separate process. It speaks git's smart HTTP protocol at `<origin>/git/<owner>/<repo>`, so a launch on a pool machine can fetch its own repository without holding any GitHub credential.
+
+For each request, the proxy does the following:
+
+1. Matches the request exactly: `GET …/info/refs?service=git-upload-pack`, or `POST …/git-upload-pack` with the content type `application/x-git-upload-pack-request`. The repository path may end with nothing, `.git`, or `/`. Any other path is an unknown repository path.
+2. Reads the launch's git token from the `Authorization` header, as a bearer token or as the password of Basic credentials, and verifies its signature with the git audience's public keys.
+3. Asks Chopin's server whether the token's launch is still live: its Planner or run, its machine and the machine's token, its document, and the person it acts for. The server answers from its own records on every request, and names the launch's repository by its GitHub node ID.
+4. Fetches from GitHub with a read-only installation token for that repository, at the name GitHub gives that node ID now. The request carries only `Git-Protocol`, `User-Agent`, `Accept`, and the body's content type. It never carries the client's `Authorization` header, and the proxy never follows a redirect.
+5. Streams GitHub's answer back to the client without buffering it.
+
+The proxy holds the git audience's public keys and the installation tokens it fetches with. It doesn't hold `SESSION_ENCRYPTION_KEY`, the database URL, the GitHub App's private key, or any key that signs tokens. It refuses to start if any of these is in its environment.
+
+## Before you begin
+
+- Chopin's server runs with the GitHub App's private key (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_FILE` or `GITHUB_APP_PRIVATE_KEY`), which mints the proxy's installation tokens.
+- Your reverse proxy can send `/git/` paths to a different upstream from the rest of `APP_ORIGIN`.
+- `openssl` is installed, or you have another way to generate 32 random bytes.
+
+## Run the proxy
+
+1. Generate a secret that the server and the proxy share:
+
+   ```sh
+   openssl rand -hex 32
+   ```
+
+2. Set these variables on Chopin's server, then restart it:
+
+   ```sh
+   GIT_PROXY=on
+   GIT_PROXY_SECRET=SHARED_SECRET
+   ```
+
+   Replace `SHARED_SECRET` with the value from step 1. It must be at least 32 characters and must not equal `SESSION_ENCRYPTION_KEY`.
+
+3. Start the proxy from the same image, with only its own settings:
+
+   ```sh
+   GIT_PROXY=on \
+   APP_ORIGIN=https://chopin.example.com \
+   GIT_PROXY_SERVER=http://CHOPIN_SERVER:8787 \
+   GIT_PROXY_SECRET=SHARED_SECRET \
+   GIT_PROXY_HOST=0.0.0.0 \
+   bun apps/server/src/git-proxy/main.ts
+   ```
+
+   Replace `CHOPIN_SERVER` with the address the proxy reaches Chopin's server at. Under a zero-downtime deploy, use the reverse proxy's internal address, so the proxy always reaches the slot that holds the writer lease.
+
+4. Route `/git/` to the proxy in your reverse proxy. In Caddy, add this before the server's `reverse_proxy` block:
+
+   ```caddyfile
+   handle /git/* {
+   	reverse_proxy GIT_PROXY_ADDRESS:8788
+   }
+   ```
+
+   Replace `GIT_PROXY_ADDRESS` with the proxy's address.
+
+5. Confirm that the proxy answers. Request a repository's refs without a token:
+
+   ```sh
+   curl -i https://chopin.example.com/git/OWNER/REPO/info/refs?service=git-upload-pack
+   ```
+
+   The answer is `401` with the text `Chopin's git proxy needs this launch's git token.`
+
+## Settings
+
+The proxy reads these environment variables:
+
+| Variable             | Default              | What it controls                                                                                          |
+| -------------------- | -------------------- | --------------------------------------------------------------------------------------------------------- |
+| `GIT_PROXY`          | required             | Must be `on`.                                                                                             |
+| `APP_ORIGIN`         | required             | Chopin's public origin, the same value the server has. A git token is valid for `APP_ORIGIN` plus `/git`. |
+| `GIT_PROXY_SERVER`   | required             | The HTTP address the proxy reaches Chopin's server at.                                                    |
+| `GIT_PROXY_SECRET`   | required             | The secret the server also has, at least 32 characters.                                                   |
+| `GIT_PROXY_SIGNER`   | `GIT_PROXY_SERVER`   | The address that mints installation tokens, if a separate signer runs.                                    |
+| `GIT_PROXY_HOST`     | `127.0.0.1`          | The address the proxy listens on. Set `0.0.0.0` in a container.                                           |
+| `GIT_PROXY_PORT`     | `8788`               | The port the proxy listens on.                                                                            |
+| `GIT_PROXY_DRAIN_MS` | `300000` (5 minutes) | How long the proxy keeps serving requests it accepted after it gets `SIGTERM`.                            |
+
+The proxy reads the public keys from Chopin's server when it starts and every 5 minutes after, so a rotated key verifies without a restart.
+
+## What a git client sees
+
+When the proxy refuses a request, it answers with plain text that git shows its user. The following table lists the answers:
+
+| Status | Text starts with                                           | What to do                                                       |
+| ------ | ---------------------------------------------------------- | ---------------------------------------------------------------- |
+| `401`  | `Chopin's git proxy needs this launch's git token.`        | Send the launch's git token.                                     |
+| `401`  | `This git token isn't one Chopin gave, or it has expired.` | Renew the token and try again.                                   |
+| `403`  | `Chopin no longer runs the launch this git token is for.`  | Nothing: the launch ended.                                       |
+| `403`  | `This launch's machine is no longer Chopin's.`             | Nothing: the machine was revoked, spent, or paired again.        |
+| `403`  | `This launch's document is archived`                       | Restore the document to start its work again.                    |
+| `403`  | The person's login, then why they aren't admitted          | The person signs in to Chopin again, or an operator admits them. |
+| `404`  | `unknown repository path`                                  | Fetch the launch's own repository, which the text names.         |
+| `429`  | `This launch already has its most git requests in flight.` | Wait for one of the launch's 4 requests to end.                  |
+| `503`  | `GitHub is limiting or not answering requests`             | Wait the seconds that `Retry-After` gives, then try again.       |
+| `503`  | `Chopin's git proxy is restarting.`                        | Try again after a second.                                        |
+
+## Limits
+
+The proxy applies the following limits:
+
+- A launch has at most 4 git requests in flight at once.
+- A fetch request's body is at most 64 MiB once decoded, and at most 16 MiB as gzip.
+- A client has 2 minutes to send a request's body.
+- A protocol version 2 request must start with one of the read-only commands `ls-refs`, `fetch`, `object-info`, or `bundle-uri`. The proxy checks the command before GitHub sees any of the request.
+
+## Audit lines
+
+The proxy logs one line for each fetch it streams, with IDs only:
+
+```text
+chopin: git fetch for planner on machine MACHINE_ID in OWNER/REPO (repository NODE_ID), document DOCUMENT_ID, for user USER_ID: sent, BYTES bytes
+```
+
+It also logs one line for each request Chopin's server refuses, with the reason. Chopin's server logs each installation token it mints for the proxy, with the launch, machine, repository, document, and person.

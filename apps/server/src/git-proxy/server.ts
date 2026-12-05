@@ -53,9 +53,12 @@ export type GitProxyDeps = BodyLimits & {
 	lfs?: { batch: AdmittedHandler };
 };
 
+/** The proxy's own short answers, which hold nothing open once made. */
+const own = new WeakSet<Response>();
+
 /** A plain-text answer, which git shows its user. */
 function says(status: number, message: string, headers: Record<string, string> = {}): Response {
-	return new Response(`${message}\n`, {
+	let response = new Response(`${message}\n`, {
 		status,
 		headers: {
 			"content-type": "text/plain; charset=utf-8",
@@ -63,6 +66,8 @@ function says(status: number, message: string, headers: Record<string, string> =
 			...headers,
 		},
 	});
+	own.add(response);
+	return response;
 }
 
 /** The git token a request carries, as a bearer or as the password of Basic credentials. */
@@ -399,6 +404,10 @@ export function createGitProxy(deps: GitProxyDeps): GitProxy {
 				return says(503, "Chopin's git proxy couldn't serve this request. Try again.", {
 					"retry-after": "5",
 				});
+			}
+			if (own.has(response)) {
+				ended();
+				return response;
 			}
 			return endingWith(response, ended);
 		},

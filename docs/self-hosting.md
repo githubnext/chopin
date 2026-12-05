@@ -141,6 +141,7 @@ Store secrets in a secret manager or a mode-`0600` env file outside Git. Generat
 | `SNAPSHOT_STORE_URL` / `SNAPSHOT_STORE_CLIENT_ID`                                                             | unset                                                | Azure Blob container where pool Planners save their files (see [Planner snapshot store](#planner-snapshot-store-snapshot_store_url)).                                   |
 | `MACHINE_STORE_URL` / `_PASSWORD_FILE` / `_PASSWORD` / `_RETENTION_DAYS` / `_OPEN_DATABASES`                  | unset                                                | PostgreSQL 16+ server for per-repository Atomic session databases (below).                                                                                              |
 | `HANDOVER` / `HANDOVER_TURN_WAIT_MS` / `_UNREADY_MS` / `_REQUEST_WAIT_MS` / `_PLANNER_WINDOW_MS` / `_HOLD_MS` | unset / `10000` / `300` / `1000` / `10000` / `20000` | Zero-downtime overlapping restart settings ([Deploys nobody can see](zero-downtime-deploys.md)).                                                                        |
+| `GIT_PROXY` / `GIT_PROXY_SECRET`                                                                              | `off` / unset                                        | `on` serves the git proxy's internal routes, with a shared secret of at least 32 characters ([The git proxy](git-proxy.md)).                                            |
 
 ### Decisions
 
@@ -203,6 +204,10 @@ Chopin verifies pool image pairing against the Microsoft issuer and root pins in
 5. Run `bun run verify:imds-pins` to compare the pins with Microsoft's current inventory.
 
 The **verify Azure IMDS certificate pins** workflow runs this comparison weekly, one run at a time. A failed run opens one issue titled _Weekly Azure IMDS certificate pin check failed_, or comments on it while it stays open. The issue names up to 10 added, removed, or replaced certificates when Microsoft's inventory differs from the pins, and says how many more there are. It says nothing is known to differ when the inventory couldn't be read or parsed. Check the run and confirm the difference before you change a pin. Only the reporting job can write issues, and it runs no repository code. The workflow doesn't change the pins or deploy the server.
+
+### Git proxy
+
+The git proxy is an optional separate process that serves pool launches' git fetches at `/git/<owner>/<repo>`, so a launch reaches its repository without a GitHub credential. To run it, see [The git proxy](git-proxy.md).
 
 ### Repository sessions database (`MACHINE_STORE_URL`)
 
