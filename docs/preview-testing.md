@@ -23,7 +23,7 @@ Never store a time-based one-time password (TOTP) seed, passkey, recovery code, 
 
 Keep untrusted preview pages separate from privileged repository tools by splitting work across two sessions:
 
-- **Provenance coordinator:** Has `git`, read-only `gh` on `githubnext/chopin`, `jq`, and repository read access, with no browser tools and no login secrets. Verifies the PR, exact head commit, Coolify bot comment timestamp, and preview URL.
+- **Provenance coordinator:** Has `git`, read-only `gh` on `githubnext/chopin`, `jq`, and repository read access, with no browser tools and no login secrets. Checks the PR metadata, preview URL, and Coolify ready comment, while the operator confirms the deployed commit matches the reviewed head.
 - **Browser worker:** Receives only the validated preview URL, expected commit markers, and test scope. Has only restricted Playwright browser tools backed by the secrets file and zero access to shells, files, `gh`, HTTP fetch, Chopin Model Context Protocol (MCP) tools, or code editing. Returns only pass or fail results, status codes, and screenshot paths.
 
 Don't attach the secrets file if your harness can't lock down the browser worker's tools.
@@ -84,7 +84,7 @@ This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution
    chmod 600 ~/.config/chopin/preview-playwright.env
    ```
 
-4. Complete first-time GitHub sign-in visibly. On headless Linux, run one headed session against the persistent browser profile (or Chrome extension mode on a clean profile) to finish any GitHub device check or 2FA prompt. Later runs can reuse the GitHub session. Chopin sessions apply to one preview origin; sign in again if a redeploy loses access to its existing sessions. Never pass `--isolated`; give concurrent harnesses separate `--user-data-dir` folders outside the repository.
+4. Complete first-time GitHub sign-in visibly against the persistent browser profile (on headless Linux, run one headed session or Chrome extension mode) to finish any GitHub device check or 2FA prompt.
 5. Register the Playwright MCP server in your client configuration:
 
    ```json
@@ -102,6 +102,8 @@ This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution
    ```
 
    Replace `SECRETS_FILE_PATH` with the absolute path to your `preview-playwright.env` file.
+
+Later runs can reuse the saved GitHub session. Chopin sessions apply to one preview origin; sign in again if a redeploy loses access to its existing sessions. Never pass `--isolated`; give concurrent harnesses separate `--user-data-dir` folders outside the repository.
 
 ### Restrict browser worker tools
 
@@ -133,10 +135,11 @@ The checked-in `opencode.json` provides a complete OpenCode V2 setup: it sets `c
 ## Run a smoke test
 
 1. Confirm that the test account and preview App expose only the single sandbox repository and that the PR commit is reviewed.
-2. Run the provenance coordinator to check the preview URL and Coolify ready comment for the reviewed PR. Before signing in, confirm that the running deployment matches the reviewed head commit. The comment's timestamp doesn't identify the deployed commit.
-3. Delegate to the restricted `preview-browser` worker with only that validated metadata.
-4. After filling the password field, confirm that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. Stop without submitting if it uses the key as a quoted literal.
-5. Confirm that the worker report lists the redacted username, the single sandbox repository, every check, and any failures.
+2. Run the provenance coordinator to check the preview URL and Coolify ready comment for the reviewed PR.
+3. Confirm that the running deployment matches the reviewed head commit; the comment's timestamp doesn't identify the deployed commit.
+4. Delegate to the restricted `preview-browser` worker with only that validated metadata.
+5. After filling the password field, confirm that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. Stop without submitting if it uses the key as a quoted literal.
+6. Confirm that the worker report lists the redacted username, the single sandbox repository, every check, and any failures.
 
 ## Troubleshoot preview runs
 
@@ -150,9 +153,11 @@ The following table lists common preview test failures and fixes:
 | Preview asks to sign in again after redeploy         | Database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, or Client ID changed.                              | Keep all four values identical across redeploys.                                                                                                                                                       |
 | More than one repository appears                     | The test account or preview App gained access to extra repositories.                                 | Stop immediately and restrict the test account and App back to the single sandbox repository.                                                                                                          |
 | Browser profile is locked                            | Another browser process holds the persistent profile directory.                                      | Close the other process or pass a separate `--user-data-dir` outside the repository.                                                                                                                   |
-| Coolify comment is older than the latest push        | The new preview build hasn't finished deploying yet.                                                 | Wait for the updated Coolify bot comment before signing in.                                                                                                                                            |
+| Coolify comment is older than the latest push        | The new preview build hasn't finished deploying yet.                                                 | Wait for the updated Coolify bot comment, then confirm the running deployment matches the reviewed head commit before signing in.                                                                      |
 
 ## Related guides
+
+See the following references for related MCP and authentication setup:
 
 - [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 - [Authentication and authorization](authentication.md)
