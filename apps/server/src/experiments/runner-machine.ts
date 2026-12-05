@@ -436,6 +436,14 @@ export function spent(state: RunnerState): boolean {
 	return state.vm === "spent";
 }
 
+/**
+ * Why a runner closed, while it closes or once it is spent, as this process saw it: "start-deadline"
+ * for a Planner that never attached. One read back after a restart doesn't say.
+ */
+export function runnerCloseWhy(state: RunnerState): CloseWhy | undefined {
+	return state.vm === "closing" || state.vm === "spent" ? state.closeWhy : undefined;
+}
+
 /** Whose live runner a VM is, if it is one. */
 export function runnerLease(state: RunnerState): RunnerLease | undefined {
 	if (!live(state) || !state.lease) return undefined;
