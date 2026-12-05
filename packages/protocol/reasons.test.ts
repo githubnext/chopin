@@ -23,7 +23,7 @@ const VALUES: Record<string, unknown[]> = {
 	"start-moved": ["Its program wasn't found (exit 127). The machine's log has the details"],
 	"start-failed": ["Its program wasn't found (exit 127). The machine's log has the details"],
 	"stopped-in-chopin": ["mona"],
-	"signed-out": ["mona"],
+	"signed-out": ["mona", "https://chopin.test"],
 	"owner-cannot-push": ["octo-org/score"],
 	"agent-timed-out": ["2 hours"],
 };

@@ -422,10 +422,11 @@ export async function poolServer(opts: {
 			how: "handover" | "crash" = "handover",
 			slowReadsMs = 0,
 			/**
-			 * `lost`: as a real deploy, the new process holds no browser login, and each comes back
-			 * when its person's browser calls again (`signIn`). `kept`: every login carries over.
+			 * `restored`: as a real deploy, the new process holds only the logins storage keeps sealed,
+			 * which it restores as it takes the writer lease (main.ts); `kept`: every login this
+			 * process holds carries over.
 			 */
-			logins: "kept" | "lost" = "kept",
+			logins: "kept" | "restored" = "kept",
 		) => {
 			// DB latency at startup: the new process's first reads of the pool (`scaled`, `pool`) take `slowReadsMs`.
 			if (slowReadsMs > 0) {
@@ -442,11 +443,19 @@ export async function poolServer(opts: {
 				let frozen = server.attachments.freeze(30_000);
 				await server.attachments.persist(frozen);
 			}
-			if (logins === "lost") {
-				sessions = new Sessions(storage, false, () => new Date(), {
+			if (logins === "restored") {
+				sessions = new Sessions(storage, false, () => new Date(Date.now() + linked.clock.skewMs), {
 					persistence: LINK_PERSISTENCE,
+					...opts.refresh ? { refresh: opts.refresh } : {},
+					beforeRefresh: async (id, revision) => {
+						for (let rotating of linked.rotations) await rotating(id, revision);
+					},
+					onRevoked: async id => {
+						for (let revoked of linked.revocations) await revoked(id);
+					},
 				});
 				auth.sessions = sessions;
+				await sessions.restoreSealed();
 			}
 			start();
 			let rows = await storage.plannerHolds.list();
@@ -471,7 +480,10 @@ export async function poolServer(opts: {
 			cookies.set(login, issued.cookie.split(";")[0]!);
 		},
 		/** `login` signs out of Chopin in their browser. */
-		signOut: (login: string) => linked.signOut(login),
+		signOut: (login: string) =>
+			sessions.revoke(
+				new Request(`${auth.config.origin}/`, { headers: { cookie: cookies.get(login)! } }),
+			),
 		/** Moves the browser logins' clock, so their GitHub tokens expire without the pool's moving. */
 		logins: linked.clock,
 		advance: (ms: number) => {

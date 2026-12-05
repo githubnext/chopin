@@ -69,6 +69,57 @@ describe("encrypted hosted sessions", () => {
 		});
 	});
 
+	it("restores a login it keeps sealed, without its browser, for its person's background work alone: a browser request still needs its cookie", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		// A deploy: the process that takes the writer lease restores what storage keeps.
+		let restarted = new Sessions(storage, true, clock, { persistence });
+		expect(await restarted.restoreSealed()).toBe(1);
+		expect((await restarted.forUser("U_test"))?.access.token).toBe(grant.accessToken);
+		expect(restarted.signedIn("U_test")).toBe(true);
+		// Nobody reaches the web UI as them without the browser's own cookie.
+		let origin = persistence.origin;
+		expect(await restarted.authenticate(new Request(`${origin}/api/session`))).toBeUndefined();
+		let guessed = new Request(`${origin}/api/session`, {
+			headers: {
+				cookie: `${restarted.cookieName}=${issued.id}.${Buffer.alloc(32, 8).toString("base64url")}`,
+			},
+		});
+		expect(await restarted.authenticate(guessed)).toBeUndefined();
+		expect((await restarted.authenticate(request))?.session.id).toBe(issued.id);
+		// Restoring again adds nothing.
+		expect(await restarted.restoreSealed()).toBe(0);
+	});
+
+	it("restores no login signed out of, expired, or refused by GitHub", async () => {
+		let signedOut = await fixture();
+		await signedOut.sessions.revoke(signedOut.request);
+		// Signing out deletes what storage kept of it.
+		expect(await signedOut.storage.sessions.get(signedOut.issued.id, signedOut.clock()))
+			.toBeUndefined();
+		let afterSignOut = new Sessions(signedOut.storage, true, signedOut.clock, { persistence });
+		expect(await afterSignOut.restoreSealed()).toBe(0);
+		expect(await afterSignOut.forUser("U_test")).toBeUndefined();
+
+		let expired = await fixture();
+		expired.advance(expired.issued.expiresAt.getTime() - expired.clock().getTime());
+		let afterExpiry = new Sessions(expired.storage, true, expired.clock, { persistence });
+		expect(await afterExpiry.restoreSealed()).toBe(0);
+		expect(afterExpiry.signedIn("U_test")).toBe(false);
+
+		// GitHub refuses its refresh: the login ends, and what storage kept of it goes.
+		let refused = await fixture();
+		let restored = new Sessions(refused.storage, true, refused.clock, {
+			persistence,
+			refresh: () => Promise.reject(new GitHubTokenError("revoked", 401, true)),
+		});
+		expect(await restored.restoreSealed()).toBe(1);
+		refused.advance(grant.accessExpiresIn * 1_000);
+		expect(await restored.forUser("U_test")).toBeUndefined();
+		expect(await refused.storage.sessions.get(refused.issued.id, refused.clock())).toBeUndefined();
+		let later = new Sessions(refused.storage, true, refused.clock, { persistence });
+		expect(await later.restoreSealed()).toBe(0);
+	});
+
 	it("rejects another key, deployment or GitHub App", async () => {
 		let { storage, request, clock } = await fixture();
 		for (

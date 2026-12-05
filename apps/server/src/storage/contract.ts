@@ -196,6 +196,40 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("lists every unexpired login whose credentials it keeps sealed, newest first", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, sessionId } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				let older = {
+					id: id("older-session"),
+					userId,
+					createdAt: new Date(now.getTime() - 60_000),
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				};
+				let newer = { ...older, id: id("newer-session"), createdAt: now };
+				await storage.sessions.create(older);
+				await storage.sessions.create(newer);
+				await storage.sessions.create({ ...older, id: id("expired-session"), expiresAt: now });
+				// Its storage may hold other tests' logins: only this user's are looked at.
+				let sealed = async () =>
+					(await storage.sessions.sealed(now)).filter(found => found.userId === userId);
+				// `userAndChannel`'s own login keeps no credentials: it is a browser's alone.
+				expect((await sealed()).map(found => found.id)).not.toContain(sessionId);
+				expect(await sealed()).toEqual([newer, older]);
+				await storage.sessions.delete(newer.id);
+				expect((await sealed()).map(found => found.id)).toEqual([older.id]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("rotates encrypted credentials by revision without recreating deleted sessions", async () => {
 			let storage = await opened(factory);
 			try {

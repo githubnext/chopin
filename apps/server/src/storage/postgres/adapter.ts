@@ -783,6 +783,16 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return found ? session(found) : undefined;
 			}),
+		sealed: now =>
+			this.#run("read sealed login sessions", async () => {
+				let rows = await this.#sql<SessionRow[]>`
+				SELECT ${this.#sql.unsafe(SESSION_COLUMNS)}
+				FROM web_sessions
+				WHERE expires_at > ${now} AND credential_ciphertext IS NOT NULL
+				ORDER BY created_at DESC, id
+			`;
+				return rows.map(session);
+			}),
 		rotate: (id, expectedRevision, credentials) =>
 			this.#run("rotate session credentials", async () => {
 				if (credentials.revision !== expectedRevision + 1) {

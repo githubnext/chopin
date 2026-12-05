@@ -390,6 +390,13 @@ export class MemoryStorage implements StorageAdapter {
 			let found = this.#sessions.get(id);
 			return Promise.resolve(found && found.expiresAt > now ? session(found) : undefined);
 		},
+		sealed: now =>
+			Promise.resolve(
+				[...this.#sessions.values()]
+					.filter(value => value.credentials && value.expiresAt > now)
+					.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+					.map(session),
+			),
 		rotate: (id, expectedRevision, credentials) => {
 			let current = this.#sessions.get(id);
 			if (current?.credentials?.revision !== expectedRevision) return Promise.resolve(false);

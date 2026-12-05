@@ -1675,6 +1675,62 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"a Planner whose person must sign in again says so, and where, in Chopin's words, and keeps asking",
+	async () => {
+		let asked = 0;
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: request => {
+				if (new URL(request.url).pathname !== "/api/connector/planner") {
+					return new Response(null, { status: 404 });
+				}
+				asked++;
+				return Response.json({
+					error: "requester-sign-in-required",
+					message: "@member isn't signed in to Chopin now, so their Planner can't run on this "
+						+ "machine. They can sign in again at https://chopin.test.",
+				}, { status: 409 });
+			},
+		});
+		let directory = await mkdtemp(join(scratch, "signed-out-"));
+		let abort = new AbortController();
+		let said = "";
+		let sink = {
+			write: (text: string) => {
+				said += text;
+				return true;
+			},
+		};
+		let planners = dispatchedPlanners({
+			sandbox: HOST_SANDBOX,
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			command: [process.execPath, "-e", ""],
+			checkouts: localCheckouts({}),
+			directory,
+			output: createOutput(sink, sink, {}),
+			signal: abort.signal,
+		});
+		try {
+			planners.assign([{ id: "D_1", url: "http://x/plan" }]);
+			await until(async () => asked >= 2, 10_000);
+			expect(said).toContain(
+				"@member isn't signed in to Chopin now, so their Planner can't run on this machine. They "
+					+ "can sign in again at https://chopin.test. Asking again in",
+			);
+			expect(said).not.toContain("Can't get a Planner credential");
+			expect(planners.running()).toEqual(["D_1"]);
+		} finally {
+			abort.abort();
+			await planners.stop();
+			await chopin.stop(true);
+		}
+	},
+	20_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"a dispatched Planner that exited starts again at once when Chopin says a person asked, and a running one is left as it is",
 	async () => {
 		let chopin = serve({

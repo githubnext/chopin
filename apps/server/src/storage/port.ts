@@ -143,6 +143,11 @@ export interface UserStore {
 export interface SessionStore {
 	create(session: CreateWebSession): Promise<void>;
 	get(id: string, now: Date): Promise<StoredWebSession | undefined>;
+	/**
+	 * Every login unexpired at `now` whose credentials storage keeps sealed, newest first: what a
+	 * process that takes the writer lease restores for its people's Planners and background work.
+	 */
+	sealed(now: Date): Promise<StoredWebSession[]>;
 	rotate(id: string, expectedRevision: number, credentials: SessionCredentials): Promise<boolean>;
 	delete(id: string): Promise<boolean>;
 	deleteExpired(now: Date): Promise<number>;
