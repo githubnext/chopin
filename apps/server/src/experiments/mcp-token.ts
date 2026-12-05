@@ -370,7 +370,9 @@ export async function mintMcpToken(
 
 /**
  * The run a run credential names, while Chopin has it on `machine` now, and the person it acts for:
- * whoever started it, on their own machine or a teammate's. Throws otherwise.
+ * whoever started it, on their own machine or a teammate's. Throws otherwise. Chopin has the run on
+ * `machine` only when it says so: the connection holding the credential is on it, or else the run's
+ * own record names it. A document's runner lease alone never places a run there.
  */
 export async function liveRun(
 	sources: Pick<McpTokenSources, "runCredential" | "run" | "machineMay">,
@@ -384,7 +386,8 @@ export async function liveRun(
 	}
 	let run = await sources.run(named.runId, named.documentId);
 	if (
-		!run || (run.machineId !== undefined && run.machineId !== machine.id)
+		!run || (named.machineId ?? run.machineId) !== machine.id
+		|| (run.machineId !== undefined && run.machineId !== machine.id)
 		|| (run.documentId !== undefined && run.documentId !== named.documentId)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	if (!await sources.machineMay(machine.id, purpose, named.documentId, run.starter)) {
@@ -395,8 +398,8 @@ export async function liveRun(
 
 /**
  * The launch an MCP token names, while that launch is live: its Planner credential still stored
- * and unexpired, or its run still Chopin's on that machine, which may still hold it. Undefined
- * otherwise.
+ * and unexpired, or its run still Chopin's on that machine, as the run's record names it, which
+ * may still hold it. Undefined otherwise.
  */
 export async function liveMcpLaunch(
 	sources: Omit<McpTokenSources, "runCredential">,
@@ -419,8 +422,7 @@ export async function liveMcpLaunch(
 			: undefined;
 	}
 	let run = await sources.run(launch.runId, launch.documentId);
-	return run && run.starter === launch.userId
-			&& (run.machineId === undefined || run.machineId === launch.machineId)
+	return run && run.starter === launch.userId && run.machineId === launch.machineId
 			&& (run.documentId === undefined || run.documentId === launch.documentId)
 		? launch
 		: undefined;

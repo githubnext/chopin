@@ -4333,6 +4333,45 @@ test("a build's MCP token minted with a machine token replaced since acts as nob
 	expect(await caller()).toBeUndefined();
 });
 
+test("a build's credential read back after a restart gets a token for Chopin's tools only on the machine its build records", async () => {
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let implementations = () =>
+		({
+			build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+			going: async () => [],
+			place: async () => {},
+			connected: async () => {},
+		}) as unknown as ImplementationConnector;
+	let before = await setup(undefined, { implementations });
+	let connection = await before.pairRunner(before.documentId, "bob");
+	let id = crypto.randomUUID();
+	let key = `${before.documentId} ${id}`;
+	let runToken = before.runtime.connections.runToken(
+		connection.connection.id,
+		before.documentId,
+		id,
+		1,
+		"implementation",
+	);
+	// After a restart nothing in memory says which connection holds the credential.
+	let { request } = await setup({ storage: before.storage, lease: before.lease }, {
+		implementations,
+	});
+	let mint = () =>
+		request("/api/connector/mcp-token", { run: runToken }, undefined, connection.machineToken);
+	// Back in the line, on no machine: the runner's lease alone doesn't put the build here.
+	builds.set(key, { repository: "org/repo", starter: "bob" });
+	let queued = await mint();
+	expect(queued.status).toBe(409);
+	expect((await queued.json()).error).toBe("run-unknown");
+	builds.set(key, { repository: "org/repo", starter: "bob", machineId: "another-machine" });
+	expect((await (await mint()).json()).error).toBe("run-unknown");
+	builds.set(key, { repository: "org/repo", starter: "bob", machineId: connection.machine });
+	let minted = await mint();
+	expect(minted.status).toBe(200);
+	expect((await minted.json()).token).toStartWith("chopin_mcp2_");
+});
+
 test("a launch's token reaches Chopin's tools until its machine token is replaced, and its token for another audience never does", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
