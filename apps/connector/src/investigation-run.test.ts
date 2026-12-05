@@ -3,6 +3,7 @@ import { HOST_SANDBOX } from "./testing/host-sandbox";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ConnectorError } from "./mcp";
 import { createOutput } from "./output";
 import { localCheckouts } from "./testing/local-checkouts";
@@ -66,7 +67,7 @@ test("an authorized retry starts despite an older receipt and reports why its ag
 				directory,
 				command: [
 					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+					fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 					"--no-result",
 				],
 				url: "http://127.0.0.1:1",
@@ -216,7 +217,7 @@ test("an investigation whose agent runs past its limit says so in Chopin and the
 				directory,
 				command: [
 					process.execPath,
-					new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+					fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 					"--hold",
 				],
 				url: "http://127.0.0.1:1",

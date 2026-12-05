@@ -76,7 +76,7 @@ test("a generic ACP process receives a cwd and produces protocol updates", async
 	let updates: unknown[] = [];
 	let stop = await runAgent({
 		sandbox: HOST_SANDBOX,
-		command: [process.execPath, new URL("./testing/fake-agent.ts", import.meta.url).pathname],
+		command: [process.execPath, fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url))],
 		cwd: process.cwd(),
 		prompt: "Investigate",
 		mcpServers: [],
@@ -89,7 +89,10 @@ test("a generic ACP process receives a cwd and produces protocol updates", async
 });
 
 test("the agent's name and version come from its ACP initialize answer, at a check or a run", async () => {
-	let command = [process.execPath, new URL("./testing/fake-agent.ts", import.meta.url).pathname];
+	let command = [
+		process.execPath,
+		fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
+	];
 	let checked: unknown[] = [];
 	expect(
 		await checkAgent(command, {
@@ -134,7 +137,7 @@ async function chosen(
 			sandbox: HOST_SANDBOX,
 			command: [
 				process.execPath,
-				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 				...flags,
 			],
 			cwd: process.cwd(),
@@ -258,7 +261,7 @@ async function switching(flags: string[], abort?: (switching: string) => Promise
 			sandbox: HOST_SANDBOX,
 			command: [
 				process.execPath,
-				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 				"--models",
 				...flags,
 			],
@@ -304,7 +307,7 @@ test("ACP cancellation finishes the active turn through the standard protocol", 
 		sandbox: HOST_SANDBOX,
 		command: [
 			process.execPath,
-			new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+			fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 			"--hold",
 		],
 		cwd: process.cwd(),
@@ -351,7 +354,10 @@ test.skipIf(process.platform === "win32")(
 		await runAgent({
 			sandbox: HOST_SANDBOX,
 			...options,
-			command: [process.execPath, new URL("./testing/fake-agent.ts", import.meta.url).pathname],
+			command: [
+				process.execPath,
+				fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
+			],
 		});
 		expect(starts).toEqual([NO_CREDENTIALS, undefined]);
 	},
@@ -389,7 +395,7 @@ async function heldFiveHours(limitMs?: number) {
 		sandbox: HOST_SANDBOX,
 		command: [
 			process.execPath,
-			new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+			fileURLToPath(new URL("./testing/fake-agent.ts", import.meta.url)),
 			"--hold",
 		],
 		cwd: process.cwd(),

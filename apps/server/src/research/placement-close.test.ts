@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 
 test("actual research host tool defers placement while document close drains Chat", async () => {
 	let child = Bun.spawn([
 		process.execPath,
-		new URL("./placement-close.test-fixtures.ts", import.meta.url).pathname,
+		fileURLToPath(new URL("./placement-close.test-fixtures.ts", import.meta.url)),
 	], {
 		stdout: "pipe",
 		stderr: "pipe",

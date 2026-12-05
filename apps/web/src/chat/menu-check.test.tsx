@@ -3,6 +3,7 @@ import { Menu } from "@base-ui/react/menu";
 import { CheckIcon } from "@chopin/icons";
 import { Glob } from "bun";
 import { renderToStaticMarkup } from "react-dom/server";
+import { fileURLToPath } from "node:url";
 
 import {
 	ModelSelectorItem,
@@ -14,7 +15,7 @@ import { OsChoices } from "./os-chip";
 
 import type { ReactElement } from "react";
 
-let chat = new URL("./", import.meta.url).pathname;
+let chat = fileURLToPath(new URL("./", import.meta.url));
 let composer = await Bun.file(new URL("./composer.css", import.meta.url)).text();
 
 type Rule = { selectors: string[]; body: string };
