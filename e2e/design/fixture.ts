@@ -6,9 +6,9 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 export type DesignOptions = { visualReview: boolean };
 
 /**
- * How long a test's fresh page may take to draw the audit page. `warm.ts` compiles its modules
- * once, but each new context still fetches every one of the dev server's unbundled modules, which a
- * loaded runner takes longer than an expectation's ten seconds to do.
+ * How long a test's fresh page may take to draw the audit page. Each new context fetches the audit
+ * build's files afresh; on a loaded runner that has taken a few seconds, so this leaves room above an
+ * expectation's ten seconds.
  */
 const FIRST_DRAW_LIMIT = 30_000;
 
