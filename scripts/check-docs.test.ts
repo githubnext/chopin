@@ -59,6 +59,8 @@ test("a link reaches a file, and its anchor a heading as GitHub writes it", () =
 				"See [the pool](guide.md#set-up-the-pool) and [setup](guide.md#install).",
 				"Read [missing](gone.md), [the site](https://example.com) and [root](/runners).",
 				"`[not a link](gone.md)`",
+				"[guide]: guid.md",
+				"See [the 100% page](100%.md).",
 			].join("\n"),
 		]),
 		facts(),
@@ -67,6 +69,10 @@ test("a link reaches a file, and its anchor a heading as GitHub writes it", () =
 		"docs/other.md:1: links to #install in docs/guide.md, which has no such heading. Link to the "
 		+ "heading's anchor as GitHub writes it.",
 		"docs/other.md:2: links to docs/gone.md, which doesn't exist. Fix the path, or remove the link.",
+		"docs/other.md:4: links to docs/guid.md, which doesn't exist. Fix the path, or remove the link. "
+		+ "Did you mean docs/guide.md?",
+		"docs/other.md:5: links to 100%.md, whose % escapes aren't valid. Write the path as it is, with "
+		+ "%20 for a space.",
 	]);
 });
 
@@ -159,7 +165,7 @@ test("the MCP guide names every tool, and nothing else as one", () => {
 		+ "apps/server/src/mcp.ts's TOOLS. Document it.",
 		"docs/local-agent-mcp.md:1: names `read_documents`, which isn't an MCP tool "
 		+ "(apps/server/src/mcp.ts's TOOLS has list_documents, read_document). Fix the name, or add it "
-		+ "to EXCEPTIONS.mcpNames with what it is.",
+		+ "to EXCEPTIONS.mcpNames with what it is. Did you mean read_document?",
 	]);
 });
 
