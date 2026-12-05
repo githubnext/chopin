@@ -4863,6 +4863,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let running = await poolHeld(machine.id);
 			let spent = spentMachine(machine.id) || !!machine.spentAt;
 			let leased = !!runnerDocument(runnerOf(machine.id)) || !!machine.lease;
+			let closingNow = leased && !spent && closing(machine.id);
+			// Why its runner closed, while it closes or once it is spent, as this process saw it: a
+			// Planner that never attached is "start-deadline", which the pool's scaler waits out before it
+			// adds a VM. A runner read back after a restart may not say.
+			let closeWhy = closingNow || spent ? runners().get(machine.id)?.closeWhy : undefined;
 			return {
 				id: machine.id,
 				label: machine.label,
@@ -4870,8 +4875,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				connected,
 				draining,
 				leased,
-				closing: leased && !spent && closing(machine.id),
+				closing: closingNow,
 				spent,
+				...(closeWhy ? { closeWhy } : {}),
 				spare: spareNow(machine),
 				capabilities: machine.capabilities ?? [],
 				room: {
