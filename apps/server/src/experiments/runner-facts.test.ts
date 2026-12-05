@@ -153,6 +153,8 @@ const STATE_FIELDS: Record<keyof RunnerState, true> = {
 	loadedAt: true,
 	savedUnknown: true,
 	startingSince: true,
+	signedOutSince: true,
+	startFault: true,
 };
 const RUNNER_FIELDS = new Set(Object.keys(STATE_FIELDS));
 

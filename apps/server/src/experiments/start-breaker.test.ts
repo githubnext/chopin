@@ -135,6 +135,30 @@ describe("the pool's start breaker", () => {
 		expect(leasable(ended.state, "d")).toBe(false);
 	});
 
+	test("hands its try on, still half-open, when that Planner waits for its person to sign in again", () => {
+		let open = after([[0, miss("a", "m1")], [0, miss("b", "m2")], [0, miss("c", "m3")]]).state;
+		let at = POOL_START_BREAKER_BACKOFF_MS;
+		let trying = after([[at, { type: "probe-due" }], [at, { type: "try", document: "d" }]], open)
+			.state;
+		// Another document's Planner waiting changes nothing.
+		expect(step(trying, { type: "probe-refused", document: "e" }, at + 1).state).toBe(trying);
+		let handed = step(trying, { type: "probe-refused", document: "d" }, at + 1);
+		expect(handed).toEqual({
+			state: {
+				phase: "half-open",
+				openedAt: 0,
+				retryAt: at,
+				backoffMs: POOL_START_BREAKER_BACKOFF_MS,
+			},
+		});
+		// The next Planner to take a runner is the try.
+		expect(leasable(handed.state, "e")).toBe(true);
+		expect(step(handed.state, { type: "try", document: "e" }, at + 2).state).toMatchObject({
+			phase: "half-open",
+			probe: "e",
+		});
+	});
+
 	test("gives its try up once it has taken longer than its runner's start deadline, however it ended", () => {
 		let open = after([[0, miss("a", "m1")], [0, miss("b", "m2")], [0, miss("c", "m3")]]).state;
 		let at = POOL_START_BREAKER_BACKOFF_MS;
@@ -187,9 +211,10 @@ describe("the pool's start breaker", () => {
 				{ type: "try", document },
 				{ type: "probe-ended", document },
 				{ type: "reset" },
+				{ type: "probe-refused", document },
 			];
 			// Resets and attaches are rarer, so the breaker spends time open and half-open.
-			let event = events[[0, 0, 0, 2, 2, 3, 3, 4, 1, 5][random(10)]!]!;
+			let event = events[[0, 0, 0, 2, 2, 3, 3, 4, 6, 1, 5][random(11)]!]!;
 			state = step(state, event, now).state;
 			if (state.phase === "closed") {
 				expect(state.documents.length).toBeLessThanOrEqual(POOL_START_BREAKER_DOCUMENTS);

@@ -2736,4 +2736,227 @@ describe("the pool's start breaker", () => {
 			await env.cleanup();
 		}
 	});
+
+	it("hands its try on, staying half-open, when the Planner trying waits for its person to sign in again", async () => {
+		let env = await poolServer();
+		try {
+			// rival's three Planners fail to start, each on a runner of its own: the breaker opens.
+			let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
+			for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_rival");
+			for (let index = 1; index <= docs.length; index++) {
+				let machine = await env.connectPool(`pool-${index}`);
+				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+				await startFailed(env, machine, doc!);
+			}
+			expect(await breaker(env)).toMatchObject({ state: "open" });
+			let mine = await document(env, "Mine");
+			await env.runtime.plannerUsed(mine, false, "U_member");
+			let first = await env.connectPool("pool-4");
+			let second = await env.connectPool("pool-5");
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			// The first in line, one of rival's, is the try.
+			let [tried] = (await first.poll([])).planners!.map((planner: { id: string }) => planner.id);
+			expect(docs).toContain(tried!);
+			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+			// rival signs out before it starts: that says nothing of the pool's machines.
+			await env.signOut("rival");
+			let state = await breaker(env);
+			expect(state).toMatchObject({ state: "half-open" });
+			expect(state).not.toHaveProperty("probing");
+			// The next Planner that may start is the try, and its start closes the breaker.
+			expect((await second.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([mine]);
+			let link = await second.backend(undefined, mine);
+			await link.next("attached");
+			expect(await breaker(env)).toEqual({ state: "closed" });
+			// However long rival stays away, their Planner's hold never opens it again.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS + 60_000);
+			expect(await breaker(env)).toEqual({ state: "closed" });
+			expect(env.runtime.runnerState(first.id)).toMatchObject({ vm: "open", planner: "starting" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/** The documents a pool machine's poll says to run the Planners of. */
+function told(poll: { planners?: Array<{ id: string }> }) {
+	return poll.planners?.map(planner => planner.id);
+}
+
+/** The pool settles, as the scaler's read of its demand makes it, as member, who is signed in. */
+async function tick(env: Awaited<ReturnType<typeof poolServer>>) {
+	return (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+}
+
+describe("a Planner whose person isn't signed in to Chopin now", () => {
+	it("takes no runner and asks for no VM, and a spare takes it once its person's browser is back", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			// A deploy: the new process holds no browser login until each person's browser calls again.
+			await env.restart("handover", 0, "lost");
+			await env.signIn("member");
+			let spare = await env.connectPool("pool-1");
+			// A message rival sent before the deploy asks for their Planner again.
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			expect((await tick(env)).unplaceable).toEqual([]);
+			expect(env.runtime.runnerState(spare.id).vm).toBe("spare");
+			// However long they are away, nothing of it counts against the pool.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS + 60_000);
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			expect((await tick(env)).startBreaker).toEqual({ state: "closed" });
+			await env.signIn("rival");
+			expect(told(await spare.poll([]))).toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("waits on its runner when its person signs out as it starts, never missing its start for that, and lets the runner go 30 minutes on, saying why, though someone keeps the document open", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(told(await m1.poll([]))).toEqual([doc]);
+			// Its backend is slow to start, and rival signs out before it attaches.
+			env.advance(POOL_RUNNER_START_DEADLINE_MS - 30_000);
+			await tick(env);
+			await env.signOut("rival");
+			await tick(env);
+			// member keeps the document open all the while, and asks nothing of its Planner: it waits
+			// out the release time, from when rival signed out.
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
+				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+				await env.runtime.plannerUsed(doc);
+				await env.runtime.sweep();
+				let demand = await tick(env);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
+				expect(demand.startBreaker).toEqual({ state: "closed" });
+			}
+			expect(env.notices).toEqual([]);
+			env.advance(1_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "spent", closeWhy: "idle" });
+			expect(env.notices).toEqual([[
+				doc,
+				"This session let its machine go because @rival isn't signed in to Chopin, and it runs on "
+				+ "their sign-in. Send a message to start it again.",
+			]]);
+			expect((await env.runtime.plannerStarting(doc))?.failure).toBeUndefined();
+			// Whoever asks next has it started for them, on a runner of its own.
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect(told(await m2.poll([]))).toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("still misses its start where its machine says it failed to start it while its person is signed out", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(told(await m1.poll([]))).toEqual([doc]);
+			await env.signOut("rival");
+			await tick(env);
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
+			// Its backend exits before it attaches, for the machine's sake: the deadline counts again.
+			expect((await startFailed(env, m1, doc, 1)).status).toBe(200);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id).closeWhy).toBe("start-deadline");
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				NOTICES["start-moved"](
+					"It stopped before it connected (exit 1). The machine's log has the details",
+				),
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("after a crash, waits on its runner for its person's browser when asked for again, missing nothing, and lets the runner go 30 minutes on", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(told(await m1.poll([]))).toEqual([doc]);
+			await (await m1.backend(undefined, doc)).next("attached");
+			await env.restart("crash", 0, "lost");
+			await m1.reconnect();
+			// A message rival sent before the crash asks for their Planner again.
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await m1.poll([doc]);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
+				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+				await m1.poll([doc]);
+				let demand = await tick(env);
+				expect(demand.startBreaker).toEqual({ state: "closed" });
+				expect(env.runtime.runnerState(m1.id).vm).toBe("open");
+			}
+			expect(env.notices).toEqual([]);
+			env.advance(1_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "idle" });
+			expect(env.notices).toEqual([[
+				doc,
+				"This session let its machine go because @rival isn't signed in to Chopin, and it runs on "
+				+ "their sign-in. Send a message to start it again.",
+			]]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("after a deploy, re-attaches on its runner once its person's browser is back; one whose person never comes back has its runner let go 30 minutes on, saying why, with no missed start", async () => {
+		let env = await poolServer();
+		try {
+			let [mine, theirs] = [env.channel.id, await document(env, "Theirs")];
+			let m1 = await env.connectPool("pool-1");
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(mine, false, "U_member");
+			expect(told(await m1.poll([]))).toEqual([mine]);
+			await (await m1.backend(undefined, mine)).next("attached");
+			await env.runtime.plannerUsed(theirs, false, "U_rival");
+			expect(told(await m2.poll([]))).toEqual([theirs]);
+			await (await m2.backend(undefined, theirs)).next("attached");
+			await tick(env);
+			await env.restart("handover", 0, "lost");
+			await m1.reconnect();
+			await m2.reconnect();
+			// member's browser is back at once, and their Planner attaches on its runner again.
+			await env.signIn("member");
+			await m1.poll([mine]);
+			await (await m1.backend(undefined, mine)).next("attached");
+			await tick(env);
+			expect(env.server.attachments.attached(mine)).toBe(true);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "idle" });
+			// rival's never is: theirs waits on its runner out the release time, missing nothing.
+			await m2.poll([theirs]);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
+				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+				let demand = await tick(env);
+				expect(demand.startBreaker).toEqual({ state: "closed" });
+				expect(env.runtime.runnerState(m2.id).vm).toBe("open");
+			}
+			expect(env.notices).toEqual([]);
+			env.advance(1_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m2.id)).toMatchObject({ closeWhy: "idle" });
+			expect(env.notices).toEqual([[
+				theirs,
+				"This session let its machine go because @rival isn't signed in to Chopin, and it runs on "
+				+ "their sign-in. Send a message to start it again.",
+			]]);
+		} finally {
+			await env.cleanup();
+		}
+	});
 });

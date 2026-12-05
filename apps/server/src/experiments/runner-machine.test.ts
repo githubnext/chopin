@@ -364,6 +364,7 @@ describe("a pool runner", () => {
 			revoked: false,
 			drained: false,
 			covered: true,
+			signedIn: true,
 		};
 		let attached =
 			run([[0, { ...LEASE, kind: "planner" }], [0, { type: "planner-attached", saved: true }]])
@@ -648,6 +649,7 @@ describe("a pool runner", () => {
 			revoked: false,
 			drained: false,
 			covered: true,
+			signedIn: true,
 		};
 		// Read back after a restart, one that attaches again on a fresh link, which has run no turn,
 		// is still taken as unsaved: its last turn may not have been.
