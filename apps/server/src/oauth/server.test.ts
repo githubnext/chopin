@@ -20,6 +20,7 @@ import type { ExchangeAnswer, ExchangeAsked } from "./exchange";
 
 import type { JWK } from "jose";
 import type { AuthConfig } from "../auth/config";
+import type { DocumentFetching } from "./client-document";
 import type {
 	GitHub,
 	GitHubTokenGrant,
@@ -156,7 +157,11 @@ function form(values: Record<string, string>, headers: Record<string, string> = 
 	};
 }
 
-function setup(config: AuthConfig = CONFIG, storage = new MemoryStorage()) {
+function setup(
+	config: AuthConfig = CONFIG,
+	documents?: DocumentFetching,
+	storage = new MemoryStorage(),
+) {
 	let now = new Date("2026-09-01T09:00:00.000Z");
 	let github = new FakeGitHub();
 	let router = new Router();
@@ -167,6 +172,7 @@ function setup(config: AuthConfig = CONFIG, storage = new MemoryStorage()) {
 		github,
 		clock: () => now,
 		writer: () => lease.writing,
+		...(documents ? { clientDocuments: documents } : {}),
 	});
 	registerMcpRoutes(router, auth);
 	let handle = async (path: string, init: RequestInit = {}) =>
@@ -374,6 +380,7 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
+			client_id_metadata_document_supported: true,
 			dpop_signing_alg_values_supported: ["ES256", "Ed25519", "EdDSA"],
 			scopes_supported: [
 				"documents:read",
@@ -383,7 +390,6 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 				"offline_access",
 			],
 		});
-		expect(server).not.toHaveProperty("client_id_metadata_document_supported");
 	});
 
 	it("challenges a request with no token with where to sign in and the scopes to ask for", async () => {
@@ -3093,8 +3099,8 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 
 	it("refuses a proof used before, at any server sharing the storage, and changes nothing", async () => {
 		let storage = new MemoryStorage();
-		let { register, connect, refresh, clock } = setup(CONFIG, storage);
-		let other = setup(CONFIG, storage);
+		let { register, connect, refresh, clock } = setup(CONFIG, undefined, storage);
+		let other = setup(CONFIG, undefined, storage);
 		let clientId = await register();
 		let key = await proofKey();
 		let used = await proof(key, clock.now);
@@ -3534,5 +3540,195 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 				error: "invalid_dpop_proof",
 			}]);
 		}
+	});
+});
+
+const APP = "https://editor.example/oauth/client.json";
+const APP_DOCUMENT = {
+	client_id: APP,
+	client_name: "Editor",
+	redirect_uris: ["http://127.0.0.1/callback"],
+	token_endpoint_auth_method: "none",
+};
+
+/**
+ * Apps' metadata documents on a made-up internet: every host at one public address, each URL in
+ * `served` answered with its document, kept a minute.
+ */
+function hosted(served: Map<string, unknown>, fetched: string[] = []): DocumentFetching {
+	return {
+		lookup: async () => ["93.184.216.34"],
+		connect: async url => {
+			fetched.push(url.href);
+			let document = served.get(url.href);
+			return document === undefined
+				? new Response("", { status: 404 })
+				: Response.json(document, { headers: { "cache-control": "max-age=60" } });
+		},
+	};
+}
+
+describe("apps that name themselves by the URL of their metadata document", () => {
+	it("connects one, and its consent page says where its details came from", async () => {
+		let fetched: string[] = [];
+		let { connect, consent, signIn, authorizePath, handle, mcp, refresh, storage, clock } = setup(
+			CONFIG,
+			hosted(new Map([[APP, APP_DOCUMENT]]), fetched),
+		);
+		let path = authorizePath(APP, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let page = await (await handle(path, { headers: { cookie } })).text();
+		expect(page).toContain("Connect Editor to Chopin?");
+		expect(page).toContain("Chopin read this app's details from <strong>editor.example</strong>");
+		expect(page).toContain("That address is on this computer");
+		expect(Object.keys(await consent(path, cookie))).toContain("consent");
+
+		let tokens = await connect(APP);
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(200);
+		let [grant] = await storage.oauth.list("U_alice");
+		expect(await storage.oauth.client(grant!.clientId)).toMatchObject({
+			name: "Editor",
+			redirectUris: ["http://127.0.0.1/callback"],
+		});
+		// One fetch served every page and approval within the minute its headers allow.
+		expect(fetched).toEqual([APP]);
+
+		clock.advance(10 * 60_000);
+		let refreshed = await refresh(APP, tokens.refresh_token);
+		expect(refreshed.status).toBe(200);
+		// A refresh reads the grant, not the document.
+		expect(fetched).toEqual([APP]);
+	});
+
+	it("answers with a page, never at a redirect, when the app's description can't be used", async () => {
+		let cases: [DocumentFetching, number, string][] = [
+			[
+				hosted(new Map([[APP, { ...APP_DOCUMENT, client_id: "https://other.example/c.json" }]])),
+				400,
+				"names a client_id other than its own URL",
+			],
+			[hosted(new Map()), 400, "answered 404"],
+			[
+				{ ...hosted(new Map([[APP, APP_DOCUMENT]])), lookup: async () => ["10.0.0.7"] },
+				400,
+				"editor.example has an address that",
+			],
+			[
+				{
+					...hosted(new Map()),
+					connect: async () => {
+						throw new Error("connection refused");
+					},
+				},
+				503,
+				"reach editor.example. Try again in a minute.",
+			],
+		];
+		for (let [documents, status, words] of cases) {
+			let { handle, authorizePath } = setup(CONFIG, documents);
+			let response = await handle(authorizePath(APP, {}, await challengeOf(VERIFIER)));
+			expect(response.status).toBe(status);
+			expect(response.headers.get("location")).toBeNull();
+			expect(await response.text()).toContain(words);
+		}
+		let { handle, authorizePath } = setup(CONFIG, hosted(new Map([[APP, APP_DOCUMENT]])));
+		let shaped = await handle(authorizePath("https://editor.example:8443/client.json"));
+		expect(shaped.status).toBe(400);
+		expect(shaped.headers.get("location")).toBeNull();
+	});
+
+	it("approves only a redirect URI its document lists now, and each code keeps its own", async () => {
+		let served = new Map<string, unknown>([[APP, APP_DOCUMENT]]);
+		let { consent, signIn, authorizePath, handle, clock } = setup(CONFIG, hosted(served));
+		let challenge = await challengeOf(VERIFIER);
+		let loopback = "http://127.0.0.1:43123/callback";
+		let web = "https://editor.example/callback";
+		let first = authorizePath(APP, {}, challenge);
+		let { cookie } = await signIn(first);
+		let fields = await consent(first, cookie);
+		clock.advance(59_000);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let loopbackCode = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+
+		// The app's document now lists only its web callback.
+		served.set(APP, { ...APP_DOCUMENT, redirect_uris: [web] });
+		clock.advance(2_000);
+		let refused = await handle(first, { headers: { cookie } });
+		expect(refused.status).toBe(400);
+		expect(refused.headers.get("location")).toBeNull();
+		let second = authorizePath(APP, { redirect_uri: web }, challenge);
+		approved = await handle(
+			"/oauth/authorize",
+			form({ ...await consent(second, cookie), decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let back = new URL(approved.headers.get("location")!);
+		expect(back.origin + back.pathname).toBe(web);
+		let webCode = back.searchParams.get("code")!;
+
+		let redeem = (code: string, redirect: string) =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: APP,
+					code,
+					code_verifier: VERIFIER,
+					redirect_uri: redirect,
+					resource: RESOURCE,
+				}),
+			);
+		expect(await (await redeem(loopbackCode, web)).json()).toMatchObject({
+			error: "invalid_grant",
+		});
+		expect(await (await redeem(webCode, loopback)).json()).toMatchObject({
+			error: "invalid_grant",
+		});
+		expect((await redeem(loopbackCode, loopback)).status).toBe(200);
+		expect((await redeem(webCode, web)).status).toBe(200);
+	});
+
+	it("holds an approval to the name its page showed", async () => {
+		let served = new Map<string, unknown>([[APP, APP_DOCUMENT]]);
+		let { consent, signIn, authorizePath, handle, clock } = setup(CONFIG, hosted(served));
+		let path = authorizePath(APP, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		served.set(APP, { ...APP_DOCUMENT, client_name: "Chopin" });
+		clock.advance(61_000);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		expect(approved.status).toBe(403);
+		expect(approved.headers.get("location")).toBeNull();
+	});
+
+	it("refuses a token request in which such an app authenticates", async () => {
+		let { connect, handle } = setup(CONFIG, hosted(new Map([[APP, APP_DOCUMENT]])));
+		let tokens = await connect(APP);
+		let refreshing = {
+			grant_type: "refresh_token",
+			client_id: APP,
+			refresh_token: tokens.refresh_token,
+		};
+		for (
+			let init of [
+				form({ ...refreshing, client_secret: "secret" }),
+				form({
+					...refreshing,
+					client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+					client_assertion: "a.b.c",
+				}),
+				form(refreshing, { authorization: `Basic ${btoa(`${APP}:`)}` }),
+			]
+		) {
+			let response = await handle("/oauth/token", init);
+			expect(response.status).toBe(401);
+			expect(await response.json()).toMatchObject({ error: "invalid_client" });
+		}
+		expect((await handle("/oauth/token", form(refreshing))).status).toBe(200);
 	});
 });

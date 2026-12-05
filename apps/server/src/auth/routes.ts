@@ -18,6 +18,7 @@ import type { SessionEnd } from "./session";
 import type { GitHubApp } from "../github/app";
 import type { GitHub, GitHubConditional } from "../github/client";
 import type { Router } from "../http/router";
+import type { DocumentFetching } from "../oauth/client-document";
 import type { OAuthServer } from "../oauth/server";
 import type { Lease } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
@@ -58,6 +59,8 @@ type Dependencies = {
 	 * minted on their word by then ends, signed in here or not.
 	 */
 	onGitHubRevoked?: (userId: string, before: Date) => void;
+	/** How the authorization server fetches the metadata documents apps name themselves by. */
+	clientDocuments?: DocumentFetching;
 };
 
 export type HostedAuth = {
@@ -358,6 +361,7 @@ export function registerAuthRoutes(
 			sessions,
 			admission,
 			clock,
+			...(dependencies.clientDocuments ? { clientDocuments: dependencies.clientDocuments } : {}),
 			signIn: async (path, expectedUser) => {
 				let issued = await attempts.issue(path, expectedUser);
 				let location = github.authorize({

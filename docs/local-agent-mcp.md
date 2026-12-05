@@ -17,7 +17,7 @@ export CHOPIN_URL="https://CHOPIN_HOST"
 
 Replace `CHOPIN_HOST` with your Chopin's host name, for example `chopin.example.com`.
 
-Then follow the steps for your client. When a client first connects, Chopin opens in your browser: sign in with GitHub, check what the app asks for, and click **Approve**. The client keeps the sign-in and renews it.
+Then follow the steps for your client. When a client first connects, Chopin opens in your browser: sign in with GitHub, check what the app asks for, and click **Approve**. The client keeps the sign-in and renews it. If the app names itself by a web address instead of registering, the approval page also shows the site its details came from, such as `vscode.dev`: approve only if that's the app's own site.
 
 ### Claude Code
 
