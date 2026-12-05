@@ -53,6 +53,7 @@ Build duration, Planner handoffs, and boundaries follow these rules:
 
 - **No fixed time limit:** Builds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes; configurable from 1 second to 60 minutes). Pool runners renew GitHub App tokens, MCP tokens, and AI launches automatically, surviving brief server restarts (`503` triggers retries).
 - **Failure handoff to the Planner:** When a build ends blocked, failed, unfinished, or returned for changes (or a rebuild fails), Chopin posts a one-line summary in Chat and asks the document's Planner once (`build-handoff:BUILD_ID`, where `BUILD_ID` is the build ID) to explain why and recommend next steps without starting a new build. Manual stops and successes trigger no handoff.
+- **Where a build works:** the agent's repository is its own clone in the run's sandbox, and it adds extra worktrees in a folder beside it. The build's prompt names both paths, and `CHOPIN_RUN_WORKTREES` holds the worktrees folder, so tools and hooks can find it without parsing the prompt.
 - **Known limits:** Only ACP-compatible agents are supported, the agent schedules ready tasks from the graph, reported PRs always wait for human review, and mid-build blockers don't auto-resume.
 
 ## Draft or ready to build

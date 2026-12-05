@@ -8,11 +8,12 @@ import {
 	readFile,
 	realpath,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
@@ -229,6 +230,27 @@ test.skipIf(process.platform === "win32")(
 		expect(calls.findLast(([name]) => name !== "renew_implementation_build")?.[1])
 			.toMatchObject({ state: "stopped" });
 		expect(await readFile(file, "utf8")).toBe("from connect");
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a build's agent is told where its extra worktrees go in CHOPIN_RUN_WORKTREES, a folder of its sandbox",
+	async () => {
+		let file = join(await mkdtemp(join(tmpdir(), "chopin-worktrees-")), "seen");
+		let implementer = new URL("./testing/fake-implementer.ts", import.meta.url).pathname;
+		await run({}, [], undefined, undefined, {
+			command: [
+				"/bin/sh",
+				"-c",
+				'printf %s "$CHOPIN_RUN_WORKTREES" > "$0"; exec "$1" "$2" --end-turn',
+				file,
+				process.execPath,
+				implementer,
+			],
+		});
+		let worktrees = await readFile(file, "utf8");
+		expect(isAbsolute(worktrees)).toBe(true);
+		expect((await stat(worktrees)).isDirectory()).toBe(true);
 	},
 );
 
