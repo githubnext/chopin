@@ -12,7 +12,11 @@ function utc(date: Date) {
 	return `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(2, 4)} ${iso.slice(11, 19)} -0000`;
 }
 
-export function imdsFixture(dns = "test.metadata.azure.com", selfSigned = false, expired = false) {
+export function imdsFixture(
+	dns: string | null = "test.metadata.azure.com",
+	selfSigned = false,
+	expired = false,
+) {
 	let cwd = mkdtempSync(join(tmpdir(), "chopin-imds-test-"));
 	let openssl = (args: string[], stdin?: string) => {
 		let result = Bun.spawnSync({
@@ -108,8 +112,7 @@ export function imdsFixture(dns = "test.metadata.azure.com", selfSigned = false,
 			"-noenc",
 			"-subj",
 			"/CN=metadata.azure.com",
-			"-addext",
-			`subjectAltName=DNS:${dns}`,
+			...(dns === null ? [] : ["-addext", `subjectAltName=DNS:${dns}`]),
 			"-keyout",
 			"leaf.key",
 			"-out",

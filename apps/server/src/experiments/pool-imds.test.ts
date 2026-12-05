@@ -38,6 +38,16 @@ test("a trusted certificate still needs an Azure metadata DNS name in its SAN", 
 	}
 });
 
+test("a pinned issuer can sign a metadata subject when the leaf has no SAN", async () => {
+	let fixture = imdsFixture(null);
+	try {
+		await expect(fixture.verify(fixture.document("0123456789", new Date())))
+			.resolves.toMatchObject({ vmId: azureVm });
+	} finally {
+		fixture.close();
+	}
+});
+
 test("a metadata DNS name does not make a self-signed certificate trusted", async () => {
 	let fixture = imdsFixture("metadata.azure.com", true);
 	try {
