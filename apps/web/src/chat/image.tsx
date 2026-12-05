@@ -34,6 +34,7 @@ import {
 	SparkleIcon,
 } from "@chopin/icons";
 
+import { flushSync } from "react-dom";
 import { formatBytes } from "@chopin/protocol/attachment";
 import { ImagePlace } from "@chopin/editor/image-place";
 import { ImageActions, ImagePreview, ImageRoot } from "@/components/assistant-ui/elements/image";
@@ -501,14 +502,82 @@ export function screenDensity(): number {
 
 /** Slack's bounds for an image in a message: its `thumb_480` width and `thumb_360` height. */
 const MESSAGE_BOUNDS = { width: 480, height: 360 };
-/**
- * The widest picture drawn as a small one, with its 1px frame: its toolbar can't stand on it, so it
- * stands beside it or takes a row of its own under it (`chat/image.css`).
- */
+/** The widest frame, as drawn, that keeps its toolbar off the picture, as Slack's small images do. */
 const SMALL_FRAME = 160;
+/** How far the toolbar stands into a picture's corner (`chat/image.css`). */
+const TOOLBAR_INSET = 10;
+
+type ToolbarPlace = "on" | "beside" | "row";
+
+/**
+ * Where an image's toolbar fits, read from what is drawn rather than from the picture's own size:
+ * on the picture's corner where the frame is wider than a small one and holds the toolbar; beside
+ * a frame with no caption under it where the message has room; otherwise a row of its own under the
+ * picture and its caption (`chat/image.css`). The gap beside a picture is a quarter of an action's
+ * width (2 spacing units to its 8), and the stylesheet draws the gap it was placed with.
+ *
+ * Sizes come only from a ResizeObserver, which reports what layout found and asks for none: a row
+ * far from the reader isn't laid out (`content-visibility: auto`), so its image is placed as the
+ * reader comes near it, a frame later, and opening a long Chat measures nothing.
+ */
+function useToolbarPlace(
+	figure: { current: HTMLElement | null },
+	captioned: boolean,
+	drawn: string,
+): { place: ToolbarPlace; gap?: number } {
+	let [placed, setPlaced] = useState<{ place: ToolbarPlace; gap?: number }>({ place: "on" });
+	useLayoutEffect(() => {
+		let element = figure.current;
+		// What is watched keeps its size wherever the toolbar goes, so placing it asks for no second
+		// round of sizes: the name's line is as wide as the message, then the frame and one action.
+		let line = element?.querySelector(".chat-image-meta");
+		let frame = element?.querySelector(".chat-image-frame");
+		// The actions' own bar, the first thing in their slot.
+		let actions = element?.querySelector(".chat-image-actions-slot")?.firstElementChild;
+		let action = actions?.firstElementChild;
+		if (!element || !line || !frame || !actions || !action) return;
+		let sizes = new Map<Element, number>();
+		let frameRequest = 0;
+		let observer = new ResizeObserver(entries => {
+			for (let entry of entries) sizes.set(entry.target, entry.borderBoxSize[0]?.inlineSize ?? 0);
+			let message = sizes.get(line);
+			let picture = sizes.get(frame);
+			let one = sizes.get(action);
+			// Nothing is known of a row that hasn't been laid out yet.
+			if (!message || !picture || !one) return;
+			// The toolbar's width on one line, however it wraps in a row of its own. Its style is
+			// already worked out here, as the row has just been laid out.
+			let style = getComputedStyle(actions);
+			let toolbar = one * actions.children.length + parseFloat(style.paddingInlineStart)
+				+ parseFloat(style.paddingInlineEnd);
+			let gap = one / 4;
+			let place: ToolbarPlace = picture > SMALL_FRAME && picture >= toolbar + TOOLBAR_INSET * 2
+				? "on"
+				: !captioned && picture + gap + toolbar <= message
+				? "beside"
+				: "row";
+			// Moving the toolbar changes the row's height, which other observers of the Chat watch; a
+			// change made while sizes are being delivered would leave theirs undelivered. So it is made
+			// at the next frame, before that frame is painted.
+			cancelAnimationFrame(frameRequest);
+			frameRequest = requestAnimationFrame(() =>
+				flushSync(() =>
+					setPlaced(last => last.place === place && last.gap === gap ? last : { place, gap })
+				)
+			);
+		});
+		for (let part of [line, frame, action]) observer.observe(part);
+		return () => {
+			observer.disconnect();
+			cancelAnimationFrame(frameRequest);
+		};
+	}, [figure, captioned, drawn]);
+	return placed;
+}
 
 export function SingleImage({ host, image }: { host: ImageHost; image: ChatImageData }) {
 	let anchor = useRef<HTMLSpanElement>(null);
+	let figure = useRef<HTMLElement>(null);
 	let { id, label, pending, source, type, url } = useImageEntry(host, image, anchor);
 	let { image: preview, load, natural, onError, onLoad } = useLoad(url, pending);
 	let framed = framedImage(useFrameImage(image, source), natural);
@@ -518,6 +587,7 @@ export function SingleImage({ host, image }: { host: ImageHost; image: ChatImage
 	let placeholder = placeholderOf(source.kind === "unavailable" ? "unavailable" : "loadable", load);
 	let brokenMessage = placeholder && "words" in placeholder ? placeholder.words : undefined;
 	let isBroken = brokenMessage !== undefined;
+	let toolbar = useToolbarPlace(figure, !!image.caption, isBroken ? "broken" : load);
 	// An upload is read at Slack's thumbnail widths; any other address is drawn as it is.
 	let copies = source.kind === "hosted" && url
 		? thumbnailUrl(url, copyWidth(MESSAGE_BOUNDS.width, screenDensity()))
@@ -525,21 +595,25 @@ export function SingleImage({ host, image }: { host: ImageHost; image: ChatImage
 
 	return (
 		<figure
+			ref={figure}
 			className="chat-image"
 			data-chat-image="single"
 			data-generated={image.generated ? "" : undefined}
 			data-load={isBroken ? "broken" : load}
 			data-sized={box ? "" : undefined}
-			data-small={!isBroken && box && box.width + 2 <= SMALL_FRAME ? "" : undefined}
+			data-toolbar={isBroken ? undefined : toolbar.place}
 			onFocus={() => setEngaged(true)}
 			onPointerEnter={() => setEngaged(true)}
-			style={box
-				? {
-					"--image-width": framed.width,
-					"--image-height": framed.height,
-					"--image-box": `${box.width}px`,
-				} as CSSProperties
-				: undefined}
+			style={{
+				...(box
+					? {
+						"--image-width": framed.width,
+						"--image-height": framed.height,
+						"--image-box": `${box.width}px`,
+					}
+					: {}),
+				...(toolbar.gap === undefined ? {} : { "--chat-image-toolbar-gap": `${toolbar.gap}px` }),
+			} as CSSProperties}
 		>
 			<span className="chat-image-anchor" ref={anchor} />
 			<ImageMeta image={image} label={label} />
