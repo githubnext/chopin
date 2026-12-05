@@ -61,6 +61,8 @@ test.each([false, true])(
 			[
 				"Chopin's MCP contract and current tool descriptions are authoritative.",
 				"create_document: Create a Chopin document from a structured brief and canonical plan. "
+				+ "Each Planner runs on one OS, chosen when its document is created (`os`: linux, the "
+				+ "default, or windows), and it never changes after. "
 				+ "Caption an image or fence by putting it in a <Figure> that ends with "
 				+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
 				+ '<Details summary="…">…</Details>. A <Callout fold="0"> closes to its title alone, and '

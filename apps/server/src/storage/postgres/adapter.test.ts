@@ -1636,6 +1636,52 @@ if (url) {
 		}
 	});
 
+	it("fixes the OS of every document made before 077 on the one it runs on now, and none made after", async () => {
+		let sql = new SQL(url, { max: 1 });
+		let schema = `document_os_fixed_${crypto.randomUUID().replaceAll("-", "")}`;
+		try {
+			await sql.unsafe(`CREATE SCHEMA "${schema}"`).simple();
+			await sql.unsafe(`SET search_path TO "${schema}"`).simple();
+			await migrate(sql);
+			// A database from before 077: a document on the pool's default OS and one on Windows.
+			await sql`ALTER TABLE channels DROP COLUMN os_fixed`;
+			await sql`DELETE FROM chopin_migrations WHERE id = '077_document_os_fixed'`;
+			await sql`
+				INSERT INTO users (id, login, avatar_url, created_at, updated_at)
+				VALUES ('U_ana', 'ana', '', now(), now())
+			`;
+			let channel = (id: string, needs: string[]) => ({
+				id,
+				repository_id: "R_score",
+				repository_owner: "octo-org",
+				repository_name: "score",
+				title: id,
+				created_by: "U_ana",
+				created_at: new Date("2026-01-02T03:04:05Z"),
+				updated_at: new Date("2026-01-02T03:04:05Z"),
+				needs: sql.array(needs, "text"),
+			});
+			await sql`INSERT INTO channels ${sql(channel("C_default", []))}`;
+			await sql`INSERT INTO channels ${sql(channel("C_windows", ["os:windows", "tool:verus"]))}`;
+
+			await migrate(sql);
+			await verifyMigrations(sql);
+			await sql`INSERT INTO channels ${sql(channel("C_after", []))}`;
+			let rows = await sql<{ id: string; fixed: boolean; needs: string[] }[]>`
+				SELECT id, os_fixed AS fixed, needs FROM channels ORDER BY id
+			`;
+			// Fixed on what they need now, which 077 leaves as it was.
+			expect([...rows]).toEqual([
+				{ id: "C_after", fixed: false, needs: [] },
+				{ id: "C_default", fixed: true, needs: [] },
+				{ id: "C_windows", fixed: true, needs: ["os:windows", "tool:verus"] },
+			]);
+		} finally {
+			await sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).simple();
+			await sql.close();
+		}
+	});
+
 	it("revokes every person's own machine still paired, dropping its GitHub authorization, and leaves pool machines and earlier revocations as they were", async () => {
 		let sql = new SQL(url, { max: 1 });
 		let schema = `person_machines_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -1809,6 +1855,7 @@ if (url) {
 				"074_pool_runners",
 				"075_pool_size",
 				"076_person_machines_revoked",
+				"077_document_os_fixed",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

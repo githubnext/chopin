@@ -21,10 +21,9 @@ import {
 } from "./routes";
 import { POOL_START_BREAKER_BACKOFF_MS } from "./start-breaker";
 import {
-	POOL_RUNNER_MAXLIFE_SAVE_MS,
+	POOL_RUNNER_CLOSING_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
-	POOL_RUNNER_SWITCH_SAVE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 } from "./runner-machine";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
@@ -299,6 +298,75 @@ async function unsavedTurn(env: Awaited<ReturnType<typeof poolServer>>) {
 	return { m1, link, session };
 }
 
+describe("a document's OS is fixed once its Planner starts", () => {
+	it("fixes it as the Planner's first turn starts: another OS is refused, 409 os-fixed, and the runner keeps its Planner", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, link, session } = await unsavedTurn(env);
+			// Placed, attached and idle, with no turn run: its OS isn't fixed yet.
+			expect(await env.runtime.runnerStatus(doc)).toMatchObject({ os: "linux" });
+			expect((await env.storage.channels.get(doc))?.osFixed).toBeUndefined();
+			let turn = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+			let { turn: id } = await link.next("turn");
+			expect(await env.storage.channels.get(doc)).toMatchObject({
+				needs: ["os:linux"],
+				osFixed: true,
+			});
+			expect(await env.runtime.runnerStatus(doc)).toMatchObject({ os: "linux", fixed: true });
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			let refused = await env.req("PUT", `/api/documents/${doc}/needs`, {
+				login: "member",
+				body: { os: "windows" },
+			});
+			expect(refused.status).toBe(409);
+			expect(await refused.json()).toEqual({
+				error: "This Planner runs on Linux. To use Windows, start a new Planner.",
+				code: "os-fixed",
+			});
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "idle" });
+			expect((await env.storage.channels.get(doc))?.needs).toEqual(["os:linux"]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("moves a Planner whose OS was chosen just before its first turn to that OS's runner, and the turn waits for it", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1, session } = await unsavedTurn(env);
+			// Chosen before the turn starts, and before any settle tells the runner.
+			await env.storage.channels.setNeeds({ id: doc, needs: ["os:windows"] });
+			await expect(
+				session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} }),
+			).rejects.toThrow();
+			expect(await env.storage.channels.get(doc)).toMatchObject({
+				needs: ["os:windows"],
+				osFixed: true,
+			});
+			// It ran no turn there, so it stops at once, and the runner is let go.
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				closeWhy: "needs-change",
+				planner: "none",
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
 describe("a runner decides on what is so now, and every request of it is its own (round 3)", () => {
 	it("H1. a turn asked past a runner's life keeps a turn that ran and wasn't saved, and closes the runner to its save bound, rather than spending it", async () => {
 		let env = await poolServer();
@@ -401,7 +469,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
 			// Past its save bound, its files known unsaved are dropped, saying so.
-			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
@@ -550,8 +618,8 @@ describe("a runner decides on what is so now, and every request of it is its own
 describe("what a restart and a connector's drain leave a runner (round 3 delta)", () => {
 	/**
 	 * A runner whose attached Planner ran one turn and said `flushed` of it (or nothing, as a crash
-	 * right after it ended leaves), then a crash, the document's OS switched, and the Planner attached
-	 * again on a fresh link.
+	 * right after it ended leaves), then a crash, the document coming to need what its machine lacks
+	 * (`tool:verus`), and the Planner attached again on a fresh link.
 	 */
 	async function crashAfterTurn(env: Awaited<ReturnType<typeof poolServer>>, flushed?: boolean) {
 		let { m1, link, session } = await unsavedTurn(env);
@@ -571,7 +639,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		await env.restart("crash");
 		await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 			login: "member",
-			body: { os: "windows" },
+			body: { needs: ["tool:verus"] },
 		});
 		await m1.reconnect();
 		await m1.poll([env.channel.id]);
@@ -587,13 +655,13 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			let m1 = await crashAfterTurn(env, false);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({
 				vm: "closing",
-				closeWhy: "os-switch",
+				closeWhy: "needs-change",
 				planner: "idle",
 				saved: false,
 			});
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
-			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
@@ -613,7 +681,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				saved: false,
 			});
 			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
-			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
@@ -676,7 +744,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			await env.restart("crash");
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { os: "windows" },
+				body: { needs: ["tool:verus"] },
 			});
 			await m1.reconnect();
 			await m1.poll([env.channel.id]);
@@ -688,7 +756,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				planner: "idle",
 				saved: false,
 			});
-			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
@@ -1125,7 +1193,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 			await Bun.sleep(20);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
-			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
@@ -1182,11 +1250,14 @@ describe("a background job's files on a runner", () => {
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			return turn;
 		};
-		/** The document's OS changes: its runner closes, and an idle saved Planner stops at once. */
+		/**
+		 * The document comes to need what its machine lacks: its runner closes, and an idle saved
+		 * Planner stops at once.
+		 */
 		let close = async () => {
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { os: "windows" },
+				body: { needs: ["tool:verus"] },
 			});
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 		};
@@ -1235,7 +1306,7 @@ describe("a background job's files on a runner", () => {
 				planner: "idle",
 				stopping: false,
 			});
-			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
 				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
@@ -1354,11 +1425,11 @@ describe("a background job's files on a runner", () => {
 			await running;
 			await Bun.sleep(20);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			// The document's OS changes: the runner closes, and keeps its Planner while the job's files
-			// aren't known saved.
+			// The document comes to need what its machine lacks: the runner closes, and keeps its Planner
+			// while the job's files aren't known saved.
 			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
 				login: "member",
-				body: { os: "windows" },
+				body: { needs: ["tool:verus"] },
 			});
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({
@@ -1379,7 +1450,7 @@ describe("a background job's files on a runner", () => {
 			expect(stored).toMatchObject({ plannerSaved: true });
 			expect(stored?.plannerJobs).toBeUndefined();
 			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
-			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS + 1_000);
+			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices).toEqual([]);
 		} finally {

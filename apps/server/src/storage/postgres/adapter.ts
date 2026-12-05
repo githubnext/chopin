@@ -43,7 +43,12 @@ import { PostgresPlannerLinkHoldStore } from "./planner-holds";
 import { PostgresPlannerCatalogStore } from "./planner-catalogs";
 import { PostgresPlannerModelChoiceStore } from "./planner-model-choices";
 import { PostgresResearchWorkspaceStore } from "./research";
-import { researchProjectionAllowed, ResearchProjectionConflict } from "../model";
+import {
+	changesOs,
+	fixedOsNeeds,
+	researchProjectionAllowed,
+	ResearchProjectionConflict,
+} from "../model";
 
 import type { TransactionSQL } from "bun";
 import type {
@@ -55,6 +60,7 @@ import type {
 	ChannelDecisionCount,
 	ChannelDelete,
 	ChannelNeedsInput,
+	ChannelNeedsResult,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -65,6 +71,7 @@ import type {
 	CommitChannel,
 	CommitResult,
 	CreateChannel,
+	FixChannelOsInput,
 	JsonValue,
 	Lease,
 	LeasePeek,
@@ -130,6 +137,7 @@ type ChannelRow = {
 	archivedAt: Timestamp | null;
 	fullWidth: boolean;
 	needs: string[] | null;
+	osFixed: boolean;
 	description: string | null;
 	descriptionRevision: Integer;
 	descriptionPlanRevision: Integer | null;
@@ -277,6 +285,7 @@ function channel(row: ChannelRow): ChannelRecord {
 		archivedAt,
 		fullWidth,
 		needs,
+		osFixed,
 		parentChannelId,
 		createdFrom,
 		description,
@@ -333,6 +342,7 @@ function channel(row: ChannelRow): ChannelRecord {
 		...(projected ? { description: projected } : {}),
 		...(fullWidth ? { fullWidth: true as const } : {}),
 		...(needs?.length ? { needs: [...needs] } : {}),
+		...(osFixed ? { osFixed: true as const } : {}),
 		unansweredDecisions: integer(unansweredDecisions, "channel unanswered decisions"),
 	};
 }
@@ -437,6 +447,7 @@ const CHANNEL_COLUMNS = `
 	channels.archived_at AS "archivedAt",
 	channels.full_width AS "fullWidth",
 	channels.needs,
+	channels.os_fixed AS "osFixed",
 	channels.generated_description AS description,
 	channels.generated_description_revision AS "descriptionRevision",
 	channels.generated_description_plan_revision AS "descriptionPlanRevision",
@@ -466,6 +477,7 @@ const CHANNEL_RETURNING = `
 	archived_at AS "archivedAt",
 	full_width AS "fullWidth",
 	needs,
+	os_fixed AS "osFixed",
 	generated_description AS description,
 	generated_description_revision AS "descriptionRevision",
 	generated_description_plan_revision AS "descriptionPlanRevision",
@@ -963,6 +975,7 @@ export class PostgresStorage implements StorageAdapter {
 		rename: input => this.#renameChannel(input),
 		setFullWidth: input => this.#setChannelWidth(input),
 		setNeeds: input => this.#setChannelNeeds(input),
+		fixOs: input => this.#fixChannelOs(input),
 		markPlannerReset: (id, now) => this.#markPlannerReset(id, now),
 		plannerReset: id => this.#plannerReset(id),
 		archive: input =>
@@ -1119,13 +1132,13 @@ export class PostgresStorage implements StorageAdapter {
 		let [saved] = await transaction<ChannelRow[]>`
 			INSERT INTO channels (
 				id, repository_id, repository_owner, repository_name, parent_channel_id, created_from,
-				title, created_by, revision, next_sequence, created_at, updated_at
+				title, created_by, revision, next_sequence, created_at, updated_at, needs, os_fixed
 			) VALUES (
 				${input.id}, ${input.repositoryId}, ${input.repositoryOwner},
 				${input.repositoryName}, ${input.parentChannelId ?? null}, ${input.createdFrom ?? null},
 				${input.title},
 				${input.createdBy}, 0, 1,
-				${input.now}, ${input.now}
+				${input.now}, ${input.now}, ${input.needs ?? []}::text[], ${input.osFixed ?? false}
 			)
 			RETURNING ${transaction.unsafe(CHANNEL_RETURNING)}
 		`;
@@ -1255,7 +1268,7 @@ export class PostgresStorage implements StorageAdapter {
 			}));
 	}
 
-	#setChannelNeeds(input: ChannelNeedsInput): Promise<RenameResult> {
+	#setChannelNeeds(input: ChannelNeedsInput): Promise<ChannelNeedsResult> {
 		return this.#run("set channel needs", () =>
 			this.#sql.begin(async transaction => {
 				let [current] = await transaction<ChannelRow[]>`
@@ -1270,12 +1283,38 @@ export class PostgresStorage implements StorageAdapter {
 				if ((existing.needs ?? []).join(",") === input.needs.join(",")) {
 					return { channel: existing, changed: false };
 				}
+				if (existing.osFixed && changesOs(existing, input.needs)) {
+					return { channel: existing, changed: false, refused: "os-fixed" as const };
+				}
 				let [saved] = await transaction<ChannelRow[]>`
 					UPDATE channels SET needs = ${input.needs}::text[]
 					WHERE id = ${input.id}
 					RETURNING ${transaction.unsafe(CHANNEL_RETURNING)}
 				`;
 				if (!saved) throw corrupt("setting a channel's needs returned no record");
+				return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
+			}));
+	}
+
+	#fixChannelOs(input: FixChannelOsInput): Promise<RenameResult> {
+		return this.#run("fix channel os", () =>
+			this.#sql.begin(async transaction => {
+				let [current] = await transaction<ChannelRow[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}
+					FROM channels
+					WHERE id = ${input.id}
+					FOR UPDATE
+				`;
+				if (!current) throw missing(`channel ${input.id} does not exist`);
+				let existing = channel(current);
+				if (existing.osFixed) return { channel: existing, changed: false };
+				let [saved] = await transaction<ChannelRow[]>`
+					UPDATE channels
+					SET needs = ${fixedOsNeeds(existing.needs, input.fallback)}::text[], os_fixed = true
+					WHERE id = ${input.id}
+					RETURNING ${transaction.unsafe(CHANNEL_RETURNING)}
+				`;
+				if (!saved) throw corrupt("fixing a channel's OS returned no record");
 				return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
 			}));
 	}

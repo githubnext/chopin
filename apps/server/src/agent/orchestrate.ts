@@ -26,6 +26,7 @@ import {
 } from "../mcp/decisions";
 import { parseDecisionOrigin, parseDecisionStatusFilter } from "../questions/read-decisions";
 import { ArgumentError, readRange } from "./arguments";
+import { osOf } from "../experiments/needs";
 import { readableView } from "./document-ops";
 import {
 	createNewDocument,
@@ -36,6 +37,7 @@ import {
 } from "./new-documents";
 
 import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { AuthenticatedSession } from "../auth/session";
 import type { ReadRange } from "../document-reading";
 import type { Placed } from "../chat/service";
@@ -121,7 +123,7 @@ export const ORCHESTRATE_SCHEMA = {
 			type: "string",
 			enum: [...ORCHESTRATE_OPERATIONS],
 			description: "`open` creates documents from `documents`; `list` reports every document "
-				+ "this one created, with its Planner, plan state (draft or ready, with its reason), "
+				+ "this one created, with its OS (`os`), its Planner, plan state (draft or ready, with its reason), "
 				+ "open Decisions and build; `read` reads one "
 				+ "created `target` (its revision, addressable blocks, decisions, accepted comments and "
 				+ "source, in parts) without changing it; `decisions` reads decisions across created "
@@ -143,7 +145,7 @@ export const ORCHESTRATE_SCHEMA = {
 			maxItems: MAX_OPEN,
 			items: NEW_DOCUMENT_SCHEMA,
 			description: "For `open` only: each new document, exactly as `create_document` takes it, "
-				+ "with its own idempotencyKey.",
+				+ "with its own idempotencyKey and its own `os` (linux unless it says windows).",
 		},
 		instruction: {
 			type: "string",
@@ -391,6 +393,8 @@ export type CreatedDocumentState = {
 	id: string;
 	title: string;
 	url: string;
+	/** The OS its Planner runs on, fixed from its creation. */
+	os: RunnerOs;
 	planner: PlannerState;
 	openDecisions: number;
 	build: BuildState;
@@ -666,6 +670,7 @@ async function states(
 			id: channel.id,
 			title: channel.title,
 			url: url(deps, channel),
+			os: osOf(channel.needs),
 			planner: deps.planner(channel.id),
 			openDecisions: channel.unansweredDecisions,
 			build: await deps.build(channel.id),

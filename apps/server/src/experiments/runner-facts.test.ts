@@ -18,6 +18,7 @@ const FACT_CALLS = new Map([
 	["machines.drain", "draining"],
 	["connections.drain", "draining"],
 	["channels.setNeeds", "needs"],
+	["channels.fixOs", "needs"],
 	["machines.lease", "lease"],
 	["machines.spend", "spend"],
 ]);
@@ -36,12 +37,14 @@ const EXCUSED = new Map([
 		"puts the drain mark storage keeps, which its runner was read back with, on a new connection",
 	],
 	[
-		"chat/service.ts, setNeeds(): context.auth.storage.channels.setNeeds",
-		"the Planner's own set_document_needs, which waits for `needsChanged`: its runner hears it first",
+		"experiments/needs.ts, setDocumentNeeds(): channels.setNeeds",
+		"every way needs are set goes through it, and the runtime's `setNeeds` (the needs route and "
+		+ "both set_document_needs) then waits for `needsChanged`: its runner hears it first",
 	],
 	[
-		"mcp/hosted.ts, set(): auth.storage.channels.setNeeds",
-		"set_document_needs, which waits for `onNeedsChanged`: its runner hears it first",
+		"experiments/routes.ts, fixOs(): auth.storage.channels.fixOs",
+		"names the OS the document runs on now, the pool's default where it named none: what it needs "
+		+ "of a machine is the same",
 	],
 ]);
 

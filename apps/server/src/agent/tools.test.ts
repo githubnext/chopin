@@ -313,6 +313,7 @@ test("orchestrate hands checked arguments and this room's index to the member tu
 				id: "doc",
 				title: "Login",
 				url: "https://chopin.test/d",
+				os: "linux",
 				planner: "idle",
 				openDecisions: 0,
 				build: "not built",
@@ -1577,8 +1578,14 @@ test("the Planner says what a machine must have to run its document's work for s
 		id: "doc",
 		plan: {},
 		setNeeds: async (needs: string[]) => {
+			if (needs.includes("os:linux")) {
+				return {
+					refused: "os-fixed" as const,
+					message: "This Planner runs on Windows. To use Linux, start a new Planner.",
+				};
+			}
 			saved.push(needs);
-			return needs;
+			return { needs };
 		},
 	};
 	let call = async (needs: unknown) =>
@@ -1593,6 +1600,12 @@ test("the Planner says what a machine must have to run its document's work for s
 		needs: ["os:windows", "tool:verus"],
 	});
 	expect(saved).toEqual([["os:windows", "tool:verus"]]);
+	// Its OS is fixed once its Planner has started: another is refused, saying where to go instead.
+	expect(await call(["os:linux"])).toEqual({
+		ok: false,
+		reason: "os-fixed",
+		message: "This Planner runs on Windows. To use Linux, start a new Planner.",
+	});
 	expect(await call([1])).toEqual({ ok: false, reason: "invalid-needs" });
 	// Where nothing can save it, such as outside a turn of the document's own.
 	expect(

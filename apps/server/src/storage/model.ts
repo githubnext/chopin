@@ -459,6 +459,12 @@ export type ChannelRecord = {
 	 * such as `os:windows` or `tool:verus`. Absent: none.
 	 */
 	needs?: string[];
+	/**
+	 * Its OS is fixed: its Planner has started (its first Chat message or turn), or an agent made it.
+	 * The `os:` labels of `needs` never change from then on (`ChannelStore.setNeeds`). Absent: its OS
+	 * may still be chosen.
+	 */
+	osFixed?: true;
 	unansweredDecisions: number;
 };
 
@@ -481,7 +487,6 @@ export type CreateChannel =
 		| "archivedAt"
 		| "description"
 		| "fullWidth"
-		| "needs"
 		| "unansweredDecisions"
 	>
 	& {
@@ -506,6 +511,40 @@ export type ChannelWidthInput = {
 };
 
 export type ChannelNeedsInput = { id: string; needs: string[] };
+
+/**
+ * A document's needs set (`changed`), or left as they were, where they are already those or would
+ * change the `os:` labels of a document whose OS is fixed (`refused`).
+ */
+export type ChannelNeedsResult = RenameResult & { refused?: "os-fixed" };
+
+/**
+ * Fixes a document's OS: its needs keep the `os:` labels they have, or take `fallback` (the pool's
+ * default ones) where they name none, so the OS it runs on now is the one it keeps.
+ */
+export type FixChannelOsInput = { id: string; fallback: string[] };
+
+/** The `os:` labels of a document's needs, in order. */
+export function osLabels(needs: readonly string[] = []): string[] {
+	return needs.filter(value => value.startsWith("os:"));
+}
+
+/**
+ * Whether `needs` would change the `os:` labels of `channel`, which a document whose OS is fixed
+ * never lets them do: the same labels in another order change nothing.
+ */
+export function changesOs(channel: Pick<ChannelRecord, "needs">, needs: readonly string[]) {
+	let key = (labels: readonly string[] | undefined) => osLabels(labels).toSorted().join(",");
+	return key(channel.needs) !== key(needs);
+}
+
+/**
+ * A document's needs once its OS is fixed: as they are, with `fallback`'s `os:` labels where they
+ * name none.
+ */
+export function fixedOsNeeds(needs: readonly string[] = [], fallback: readonly string[]) {
+	return osLabels(needs).length ? [...needs] : [...needs, ...osLabels(fallback)];
+}
 
 export type RenameResult = {
 	channel: ChannelRecord;

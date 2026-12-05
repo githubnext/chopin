@@ -40,9 +40,11 @@ import {
 	parseDecisionAnswerPayload,
 } from "./mcp/decisions";
 import { parseDecisionOrigin, parseDecisionStatusFilter } from "./questions/read-decisions";
+import { OS_PER_PLANNER, OS_SCHEMA } from "./agent/new-documents";
 import { ORCHESTRATE_SCHEMA, orchestrateArguments } from "./agent/orchestrate";
 import { createdText } from "./agent/reading-output";
 
+import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { Brief, CreateDocumentInput } from "./mcp/create";
 import type { UpdateDocument } from "./mcp/update";
 import type { UploadImageInput } from "./mcp/image";
@@ -176,9 +178,11 @@ export type Implementations<Caller> = {
 };
 
 export type CreateDocument<Caller> = {
+	/** Creates it with its Planner on `os`, fixed from creation. */
 	create(
 		caller: Caller,
 		input: CreateDocumentInput,
+		os: RunnerOs,
 	): Promise<
 		| { kind: "created"; document: LinkedDocument }
 		| { kind: "replayed"; document: LinkedDocument }
@@ -277,6 +281,8 @@ export type SetDocumentNeeds<Caller> = {
 	set(caller: Caller, input: SetDocumentNeedsInput): Promise<
 		| { kind: "set"; needs: string[] }
 		| { kind: "invalid-needs"; message: string }
+		/** It would change the OS of a document whose Planner has started: only a new one can. */
+		| { kind: "os-fixed"; message: string }
 		| { kind: "archived" | "forbidden" | "unavailable" }
 	>;
 };
@@ -756,8 +762,8 @@ export const TOOLS: Tool[] = [
 		name: "orchestrate",
 		description: "Coordinate top-level documents created from a source Chopin document "
 			+ "(`createdFrom`), each a separate document with its own Planner, not one nested in it: "
-			+ "`open` creates up to 20 documents at once; `list` reports Planner, plan state (draft or "
-			+ "ready, with its reason), open Decisions, and build states; `read` reads one created `target` document's revision, addressable "
+			+ "`open` creates up to 20 documents at once, each on its own `os`; `list` reports OS, "
+			+ "Planner, plan state (draft or ready, with its reason), open Decisions, and build states; `read` reads one created `target` document's revision, addressable "
 			+ "blocks, decisions, accepted comments and source, in parts (`offset`, `limit`, "
 			+ "`column`), without changing it; `decisions` reads decisions across created documents "
 			+ "with optional status/origin filters; `answer` settles one decision on a created target "
@@ -766,7 +772,8 @@ export const TOOLS: Tool[] = [
 			+ "earlier instruction from the same document, finishes first, with it right behind); "
 			+ "`build` starts builds of every ready document (drafting first when needed) and refuses "
 			+ "each draft one `not-ready` with its reason; `index` writes or refreshes the table in the source document. Strictly "
-			+ "contained to direct unarchived same-repository top-level documents created from `id`.",
+			+ "contained to direct unarchived same-repository top-level documents created from `id`. "
+			+ OS_PER_PLANNER,
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -786,8 +793,8 @@ export const TOOLS: Tool[] = [
 	},
 	{
 		name: "create_document",
-		description: "Create a Chopin document from a structured brief and canonical plan."
-			+ AUTHORING_HINT,
+		description: "Create a Chopin document from a structured brief and canonical plan. "
+			+ OS_PER_PLANNER + AUTHORING_HINT,
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -798,6 +805,7 @@ export const TOOLS: Tool[] = [
 				title: { type: "string", maxLength: MAX_TITLE_LENGTH },
 				brief: BRIEF,
 				plan: { type: "string", minLength: 1 },
+				os: OS_SCHEMA,
 			},
 			required: [
 				"idempotencyKey",
@@ -1110,9 +1118,9 @@ export const TOOLS: Tool[] = [
 	{
 		name: "set_document_needs",
 		description: "Say what a machine must have to run a document's work: capability labels "
-			+ "such as os:windows or "
-			+ `tool:verus, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an empty one `
-			+ "needs nothing. A pool launch needs the pool's default os: label unless this names one.",
+			+ `such as tool:verus, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an `
+			+ `empty one needs nothing. ${OS_PER_PLANNER} Once its Planner has started, a list naming `
+			+ "no os: label keeps its OS, and naming another OS is refused (`os-fixed`).",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -1143,7 +1151,7 @@ export const TOOLS: Tool[] = [
 				{
 					type: "object",
 					properties: {
-						code: { type: "string", const: "invalid-needs" },
+						code: { type: "string", enum: ["invalid-needs", "os-fixed"] },
 						message: { type: "string" },
 					},
 					required: ["code", "message"],
@@ -1968,14 +1976,20 @@ export function handler<Caller>(
 					}, true));
 				}
 				if (tool.name === "create_document" && creation) {
-					let prepared = prepare(tool.arguments);
+					let { os, ...draft } = tool.arguments;
+					if (os !== undefined && os !== "linux" && os !== "windows") {
+						return notification
+							? undefined
+							: error(call.id, -32602, "create_document's os must be linux or windows");
+					}
+					let prepared = prepare(draft);
 					if (!prepared) {
 						return notification
 							? undefined
 							: error(call.id, -32602, "create_document requires a valid draft");
 					}
 					if ("issues" in prepared) return respond(text({ issues: prepared.issues }, true));
-					let outcome = await creation.create(caller, prepared.input);
+					let outcome = await creation.create(caller, prepared.input, os ?? "linux");
 					if (outcome.kind === "created" || outcome.kind === "replayed") {
 						return respond(text(outcome.document));
 					}
@@ -2148,7 +2162,7 @@ export function handler<Caller>(
 					}
 					let outcome = await options.documentNeeds.set(caller, { id, needs: needs as string[] });
 					if (outcome.kind === "set") return respond(text({ needs: outcome.needs }));
-					if (outcome.kind === "invalid-needs") {
+					if (outcome.kind === "invalid-needs" || outcome.kind === "os-fixed") {
 						return respond(text({ code: outcome.kind, message: outcome.message }, true));
 					}
 					return respond(text({

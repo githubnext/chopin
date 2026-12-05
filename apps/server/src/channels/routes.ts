@@ -5,6 +5,7 @@ import { documentPath } from "@chopin/protocol/document-url";
 import { MAX_GITHUB_REFERENCES, parseGitHubReferenceKey } from "@chopin/protocol/github-reference";
 
 import { ownOrigin } from "../auth/config";
+import { withOs } from "../experiments/needs";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 
@@ -160,13 +161,6 @@ function titleOf(
 	if (body.title === undefined) return { valid: optional };
 	let title = normalizedTitle(body.title);
 	return title !== undefined ? { valid: true, title } : { valid: false };
-}
-
-async function requestedTitle(
-	request: Request,
-	optional: boolean,
-): Promise<{ title?: string; valid: boolean }> {
-	return titleOf(await requestedBody(request), optional);
 }
 
 async function failure(err: unknown, _request: Request, auth: HostedAuth): Promise<Response> {
@@ -380,9 +374,16 @@ export function registerChannelRoutes(
 				if (!repo.permissions.push && !repo.permissions.admin) {
 					return json({ error: "repository write access is required" }, 403);
 				}
-				let title = await requestedTitle(request, true);
+				let body = await requestedBody(request);
+				let title = titleOf(body, true);
 				if (!title.valid) {
 					return json({ error: "title must be a string" }, 400);
+				}
+				// The OS its Planner runs on, the pool's default unless asked for: it may change until its
+				// Planner starts.
+				let os = body?.os;
+				if (os !== undefined && os !== "linux" && os !== "windows") {
+					return json({ error: "os must be linux or windows" }, 400);
 				}
 				let channel: ChannelRecord | undefined;
 				let candidates = title.title === undefined
@@ -399,6 +400,7 @@ export function registerChannelRoutes(
 							initial: await Plan.initial("", undefined, candidate),
 							createdBy: session.user.id,
 							now: auth.clock(),
+							...(os ? { needs: withOs([], os) } : {}),
 						});
 						break;
 					} catch (err) {

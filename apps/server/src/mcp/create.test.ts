@@ -104,6 +104,38 @@ describe("the MCP creation protocol", () => {
 		).toMatch(/<Callout (?=[^>]*id="[0-7][0-9A-HJKMNP-TV-Z]{25}")(?=[^>]*type="note")/);
 	});
 
+	it("gives the host the OS the document's Planner runs on, Linux unless it names Windows", async () => {
+		let asked: string[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			create: {
+				async create(_caller: string, input: CreateDocumentInput, os) {
+					asked.push(os);
+					return {
+						kind: "created" as const,
+						document: {
+							id: "created",
+							title: input.title,
+							brief: input.brief,
+							source: input.plan,
+							revision: 0,
+							url: "/channels/created",
+						},
+					};
+				},
+			},
+		});
+		expect((await json(await mcp(call(7, creation)))).error).toBeUndefined();
+		expect((await json(await mcp(call(8, { ...creation, os: "windows" })))).error)
+			.toBeUndefined();
+		expect((await json(await mcp(call(9, { ...creation, os: "linux" })))).error).toBeUndefined();
+		expect(asked).toEqual(["linux", "windows", "linux"]);
+		let refused = await json(await mcp(call(10, { ...creation, os: "macos" })));
+		expect(refused.error).toMatchObject({ code: -32602 });
+		expect(asked).toHaveLength(3);
+	});
+
 	it("returns dialect issues without asking the host to persist an invalid plan", async () => {
 		let created = false;
 		let mcp = handler({

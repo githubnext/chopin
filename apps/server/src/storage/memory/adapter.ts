@@ -29,7 +29,12 @@ import { MemoryPlannerLinkHoldStore } from "./planner-holds";
 import { MemoryPlannerCatalogStore } from "./planner-catalogs";
 import { MemoryPlannerModelChoiceStore } from "./planner-model-choices";
 import { MemoryResearchWorkspaceStore } from "./research";
-import { researchProjectionAllowed, ResearchProjectionConflict } from "../model";
+import {
+	changesOs,
+	fixedOsNeeds,
+	researchProjectionAllowed,
+	ResearchProjectionConflict,
+} from "../model";
 
 import type {
 	AddUserProject,
@@ -41,6 +46,7 @@ import type {
 	ChannelDecisionCount,
 	ChannelDelete,
 	ChannelNeedsInput,
+	ChannelNeedsResult,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -52,6 +58,7 @@ import type {
 	CommitChannel,
 	CommitResult,
 	CreateChannel,
+	FixChannelOsInput,
 	JsonValue,
 	Lease,
 	LeasePeek,
@@ -141,6 +148,12 @@ function project(value: UserProject): UserProject {
 
 function navigation(value: UserNavigation): UserNavigation {
 	return { ...value, updatedAt: new Date(value.updatedAt) };
+}
+
+/** `value` needing `needs`, none where the list is empty. */
+function withNeeds(value: ChannelRecord, needs: readonly string[]): ChannelRecord {
+	let { needs: _, ...rest } = value;
+	return needs.length ? { ...rest, needs: [...needs] } : rest;
 }
 
 function channel(value: ChannelRecord): ChannelRecord {
@@ -540,6 +553,7 @@ export class MemoryStorage implements StorageAdapter {
 		rename: input => this.#renameChannel(input),
 		setFullWidth: input => this.#setChannelWidth(input),
 		setNeeds: input => this.#setChannelNeeds(input),
+		fixOs: async input => this.#fixChannelOs(input),
 		markPlannerReset: (id, now) => this.#markPlannerReset(id, now),
 		plannerReset: async id => {
 			let at = this.#plannerResets.get(id);
@@ -784,16 +798,16 @@ export class MemoryStorage implements StorageAdapter {
 				throw conflict(`channel ${input.id} must be created from a document of its repository`);
 			}
 		}
-		let { initial, now, modelChoice: _modelChoice, ...record } = input;
+		let { initial, now, modelChoice: _modelChoice, needs, ...record } = input;
 		let slug = this.#reserveSlug(input.repositoryId, input.id, input.title);
-		let saved: ChannelRecord = {
+		let saved = withNeeds({
 			...record,
 			slug,
 			revision: 0,
 			createdAt: now,
 			updatedAt: now,
 			unansweredDecisions: sidecarUnansweredDecisions(initial?.sidecar),
-		};
+		}, needs ?? []);
 		this.#channels.set(saved.id, saved);
 		this.#sequences.set(saved.id, 1);
 		this.#sidecars.set(saved.id, initial ? json(initial.sidecar) : null);
@@ -842,15 +856,29 @@ export class MemoryStorage implements StorageAdapter {
 		return { channel: channel(saved), changed: true };
 	}
 
-	async #setChannelNeeds(input: ChannelNeedsInput): Promise<RenameResult> {
+	async #setChannelNeeds(input: ChannelNeedsInput): Promise<ChannelNeedsResult> {
 		let found = this.#channels.get(input.id);
 		if (!found) throw missing(`channel ${input.id} does not exist`);
 		if (found.archivedAt) throw conflict(`channel ${input.id} is archived`);
 		if ((found.needs ?? []).join(",") === input.needs.join(",")) {
 			return { channel: channel(found), changed: false };
 		}
-		let { needs: _, ...rest } = found;
-		let saved: ChannelRecord = input.needs.length ? { ...rest, needs: [...input.needs] } : rest;
+		if (found.osFixed && changesOs(found, input.needs)) {
+			return { channel: channel(found), changed: false, refused: "os-fixed" };
+		}
+		let saved = withNeeds(found, input.needs);
+		this.#channels.set(saved.id, saved);
+		return { channel: channel(saved), changed: true };
+	}
+
+	async #fixChannelOs(input: FixChannelOsInput): Promise<RenameResult> {
+		let found = this.#channels.get(input.id);
+		if (!found) throw missing(`channel ${input.id} does not exist`);
+		if (found.osFixed) return { channel: channel(found), changed: false };
+		let saved: ChannelRecord = {
+			...withNeeds(found, fixedOsNeeds(found.needs, input.fallback)),
+			osFixed: true,
+		};
 		this.#channels.set(saved.id, saved);
 		return { channel: channel(saved), changed: true };
 	}

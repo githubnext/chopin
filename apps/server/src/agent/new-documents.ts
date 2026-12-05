@@ -14,6 +14,7 @@ import { deterministicChannelId } from "../channels/id";
 import { BRIEF, prepare } from "../mcp/create";
 import { MAX_TITLE_LENGTH } from "../channels/title";
 
+import type { RunnerOs } from "@chopin/protocol/pool-size";
 import type { AuthenticatedSession } from "../auth/session";
 import type { HostedRepository } from "./repository";
 import type { InvokePlannerError } from "../mcp";
@@ -39,7 +40,29 @@ export type NewDocumentArguments = {
 	brief: Brief;
 	document: string;
 	instruction?: string;
+	/** The OS its Planner runs on, fixed from its creation. Absent: Linux. */
+	os?: RunnerOs;
 };
+
+/** What every tool that makes a Planner, or sets what one needs, says of its OS. */
+export const OS_PER_PLANNER = "Each Planner runs on one OS, chosen when its document is created "
+	+ "(`os`: linux, the default, or windows), and it never changes after.";
+
+/** The OS a new document's Planner runs on, as each tool that creates one takes it. */
+export const OS_SCHEMA = {
+	type: "string",
+	enum: ["linux", "windows"],
+	default: "linux",
+	description: "The OS this document's Planner runs on: linux (the default) or windows. It is "
+		+ "fixed from creation; another OS needs another document.",
+};
+
+/** A tool's `os` argument, checked: absent is Linux. Throws a sentence the model can act on. */
+export function osArgument(value: unknown): RunnerOs {
+	if (value === undefined || value === "linux") return "linux";
+	if (value === "windows") return "windows";
+	throw new Error('os must be "linux" or "windows"');
+}
 
 export const NEW_DOCUMENT_SCHEMA = {
 	type: "object",
@@ -64,6 +87,7 @@ export const NEW_DOCUMENT_SCHEMA = {
 			description: "Optional. What the new document's own Planner should do first. It is posted "
 				+ "in the new document's Chat as the requesting person's message and starts its turn.",
 		},
+		os: OS_SCHEMA,
 	},
 	required: ["idempotencyKey", "title", "brief", "document"],
 	additionalProperties: false,
@@ -75,7 +99,7 @@ export function newDocumentArguments(raw: unknown): NewDocumentArguments {
 		throw new Error("create_document arguments must be an object");
 	}
 	let args = raw as Record<string, unknown>;
-	let allowed = new Set(["idempotencyKey", "title", "brief", "document", "instruction"]);
+	let allowed = new Set(["idempotencyKey", "title", "brief", "document", "instruction", "os"]);
 	let unknown = Object.keys(args).find(key => !allowed.has(key));
 	if (unknown) throw new Error(`create_document does not take \`${unknown}\``);
 	if (typeof args.idempotencyKey !== "string" || !KEY.test(args.idempotencyKey)) {
@@ -92,12 +116,14 @@ export function newDocumentArguments(raw: unknown): NewDocumentArguments {
 		&& (typeof args.instruction !== "string" || !args.instruction.trim()
 			|| Buffer.byteLength(args.instruction, "utf8") > MAX_INSTRUCTION_BYTES)
 	) throw new Error("instruction must be non-empty text of at most 64 KiB");
+	let os = osArgument(args.os);
 	return {
 		idempotencyKey: args.idempotencyKey,
 		title: args.title,
 		brief: args.brief as Brief,
 		document: args.document,
 		...(typeof args.instruction === "string" ? { instruction: args.instruction } : {}),
+		...(os === "windows" ? { os } : {}),
 	};
 }
 
@@ -249,6 +275,7 @@ export async function createNewDocument(
 			repository,
 			modelChoice: () => deps.modelChoice(sourceId, creator.userId),
 			createdFrom: sourceId,
+			os: args.os ?? "linux",
 			...(request.signal ? { signal: request.signal } : {}),
 		},
 		prepared.input,

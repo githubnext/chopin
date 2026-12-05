@@ -5,17 +5,13 @@ import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import {
+	POOL_RUNNER_CLOSING_SAVE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
-	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
-	POOL_RUNNER_SWITCH_SAVE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 } from "./runner-machine";
-/** How long a closing runner's Planner has to save its last turn, by why it closes. */
-const saveBound = (why: string | undefined) =>
-	why === "os-switch" ? POOL_RUNNER_SWITCH_SAVE_MS : POOL_RUNNER_MAXLIFE_SAVE_MS;
 
 /**
  * PoolRunner.tla random walks (config Integ: one document and its Planner, Linux L1 and L2, Windows W1, an OS
@@ -487,7 +483,7 @@ describe("PoolRunner walks through the real server", () => {
 									break;
 								}
 								const notes = env.notices.length;
-								env.advance(saveBound(env.runtime.runnerState(vms[r!].id).closeWhy) + 1_000);
+								env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 								await settle();
 								if (env.notices.length === notes) {
 									diverged.push(

@@ -989,7 +989,7 @@ function conversation(
 			}
 			: undefined,
 		plannerStarting: plannerAttachments ? by => plannerStarting(room.id, by) : undefined,
-		...(experiments ? { needsChanged: experiments.needsChanged } : {}),
+		...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 		aiAccount: plannerAttachments
 			? userId =>
 				aiCredentials ? aiAccountRefusal(aiCredentials, userId) : Promise.resolve(undefined)
@@ -1537,6 +1537,11 @@ async function plannerNotAttached(
  * Planner if none runs it, and the request waits a bounded time for it to attach.
  */
 async function plannerStarting(channelId: string, by?: string): Promise<void> {
+	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
+	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
+	await experiments?.fixOs(channelId).catch(err =>
+		console.error("chopin: could not fix a document's OS as its Planner was asked -", err)
+	);
 	if (!plannerAttachments || plannerAttachments.attached(channelId)) return;
 	// A Planner a cut closed is shown as attached through its window and is on its way back: the
 	// request waits for it there, never refused for arriving first.
@@ -4560,7 +4565,7 @@ registerMcpRoutes(router, hostedAuth, {
 	archiveChannel,
 	isChannelDeleting: channelId => deletingChannels.has(channelId),
 	onChannelRenamed: announceChannel,
-	...(experiments ? { onNeedsChanged: experiments.needsChanged } : {}),
+	...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 	onChannelCreated: announceCatalogue,
 	onDocumentPersisted: documentPersisted,
 	onDecisionCommitted: opened => conversationRuntime.wake(opened),

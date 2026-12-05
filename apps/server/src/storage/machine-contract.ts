@@ -861,5 +861,61 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		it("fixes a document's OS once, naming the fallback where it names none, and refuses needs that would change it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId } = await userAndChannel(storage);
+				expect((await storage.channels.get(channelId))?.osFixed).toBeUndefined();
+				// Not fixed: any OS may be set.
+				await storage.channels.setNeeds({ id: channelId, needs: ["tool:verus", "os:windows"] });
+				await storage.channels.setNeeds({ id: channelId, needs: ["tool:verus"] });
+				let fixed = await storage.channels.fixOs({ id: channelId, fallback: ["os:linux"] });
+				expect(fixed.changed).toBe(true);
+				expect(fixed.channel).toMatchObject({ needs: ["tool:verus", "os:linux"], osFixed: true });
+				expect(await storage.channels.get(channelId)).toMatchObject({
+					needs: ["tool:verus", "os:linux"],
+					osFixed: true,
+				});
+				// Fixed already: a second fix, even with another fallback, changes nothing.
+				let again = await storage.channels.fixOs({ id: channelId, fallback: ["os:windows"] });
+				expect(again.changed).toBe(false);
+				expect(again.channel.needs).toEqual(["tool:verus", "os:linux"]);
+				for (let needs of [["os:windows"], [], ["tool:verus"], ["os:linux", "os:windows"]]) {
+					let refused = await storage.channels.setNeeds({ id: channelId, needs });
+					expect(refused, needs.join(",")).toMatchObject({ changed: false, refused: "os-fixed" });
+					expect(refused.channel.needs).toEqual(["tool:verus", "os:linux"]);
+				}
+				// Its other needs still change, its OS labels kept in any order.
+				let set = await storage.channels.setNeeds({ id: channelId, needs: ["os:linux"] });
+				expect(set).toMatchObject({ changed: true, channel: { needs: ["os:linux"] } });
+				expect(set.refused).toBeUndefined();
+				// A document already naming its OS keeps it as named; one created fixed is fixed.
+				let named = await storage.channels.create({
+					id: id("channel"),
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Windows plan",
+					createdBy: userId,
+					now: new Date("2026-01-02T03:04:05.000Z"),
+					needs: ["os:windows"],
+					osFixed: true,
+				});
+				expect(named).toMatchObject({ needs: ["os:windows"], osFixed: true });
+				expect(await storage.channels.get(named.id)).toMatchObject({
+					needs: ["os:windows"],
+					osFixed: true,
+				});
+				expect(
+					(await storage.channels.fixOs({ id: named.id, fallback: ["os:linux"] })).changed,
+				).toBe(false);
+				expect(
+					(await storage.channels.setNeeds({ id: named.id, needs: ["os:linux"] })).refused,
+				).toBe("os-fixed");
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }
