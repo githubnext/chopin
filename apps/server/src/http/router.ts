@@ -81,6 +81,10 @@ export class Router {
 		if (url.pathname === "/auth" || url.pathname.startsWith("/auth/")) {
 			return plain(404, "authentication route not found");
 		}
+		// Where an OAuth client looks for an authorization server: never the web app's page.
+		if (url.pathname.startsWith("/.well-known/") || url.pathname.startsWith("/oauth/")) {
+			return plain(404, "not found");
+		}
 		return undefined;
 	}
 

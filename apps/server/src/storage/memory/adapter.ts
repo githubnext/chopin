@@ -22,6 +22,7 @@ import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credenti
 import { MemoryAiUsageStore } from "./ai-usage";
 import { MemoryAllowedTeamStore } from "./allowed-teams";
 import { MemoryGitHubRefusalStore } from "./github-refusals";
+import { MemoryOAuthStore } from "./oauth";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { MemoryChatThreadStore } from "./chat-threads";
@@ -101,6 +102,7 @@ import type {
 	McpInvocationStore,
 	McpSessionStore,
 	NavigationStore,
+	OAuthStore,
 	PlannerCatalogStore,
 	PlannerCredentialStore,
 	PlannerLinkHoldStore,
@@ -351,15 +353,29 @@ export class MemoryStorage implements StorageAdapter {
 	readonly allowedTeams: AllowedTeamStore = new MemoryAllowedTeamStore({
 		assertLease: held => this.#assertLease(held),
 	});
-	readonly githubRefusals: GitHubRefusalStore = new MemoryGitHubRefusalStore({
+	readonly #githubRefusals = new MemoryGitHubRefusalStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
+		endGrants: (userId, at) => this.#oauth.endFor(userId, at),
 	});
+	readonly githubRefusals: GitHubRefusalStore = this.#githubRefusals;
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly mcpSessions: McpSessionStore = new MemoryMcpSessionStore();
+	readonly #oauth = new MemoryOAuthStore({
+		userExists: id => this.#users.has(id),
+		loginLive: (sessionId, userId, at) => {
+			let login = this.#sessions.get(sessionId);
+			return !!login && login.userId === userId && login.expiresAt > at;
+		},
+		logins: userId =>
+			[...this.#sessions.values()].filter(login => login.userId === userId).map(login => login.id),
+		loginKept: sessionId => this.#sessions.has(sessionId),
+		refused: userId => this.#githubRefusals.refusedNow(userId),
+	});
+	readonly oauth: OAuthStore = this.#oauth;
 	readonly #mcpInvocations = new MemoryMcpInvocationStore({
 		channelExists: id => this.#channels.has(id),
 		assertLease: held => this.#assertLease(held),

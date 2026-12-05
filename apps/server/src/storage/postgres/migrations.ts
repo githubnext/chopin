@@ -258,6 +258,9 @@ const MIGRATIONS = [{
 }, {
 	id: "077_document_os_fixed",
 	path: join(import.meta.dir, "migrations/077_document_os_fixed.sql"),
+}, {
+	id: "078_oauth",
+	path: join(import.meta.dir, "migrations/078_oauth.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

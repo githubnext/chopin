@@ -21,6 +21,7 @@ import { prepareUpdate } from "./mcp/update";
 import { MAX_IMAGE_DATA_LENGTH, MAX_IMAGE_REQUEST_BYTES, prepareImage } from "./mcp/image";
 import { IMAGE_TYPES } from "./images/format";
 import { isLifecycleTool, LIFECYCLE_TOOLS, lifecycleCall } from "./mcp/lifecycle";
+import { toolScopes } from "./oauth/scopes";
 import { normalizedTitle } from "./channels/title";
 import { documentText, NOTE_BYTES, READING_IN_PARTS, ReadRangeError } from "./document-reading";
 import { planSourceSchema } from "./tasks/plan-source";
@@ -346,6 +347,13 @@ export type McpOptions<Caller> = {
 	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
 	 */
 	unpaid?: (caller: Caller) => boolean;
+	/**
+	 * The scopes the caller's token holds, when it holds any: a tool call it doesn't cover is
+	 * answered by `insufficient` before anything runs.
+	 */
+	scopes?: (caller: Caller) => readonly string[] | undefined;
+	/** The HTTP answer to a call needing `scope` (space-separated), which the caller's token lacks. */
+	insufficient?: (request: Request, scope: string) => Response;
 	documents: DocumentReader<Caller>;
 	create?: CreateDocument<Caller>;
 	update?: UpdateDocument<Caller>;
@@ -1677,6 +1685,25 @@ async function requestBody(request: Request): Promise<{ body?: unknown; tooLarge
 	return { body: JSON.parse(new TextDecoder().decode(bytes)), tooLarge: false };
 }
 
+/**
+ * Every scope a tool call in `body` needs, space-separated, when the caller's token lacks one of
+ * them; undefined when it holds them all, or holds no scopes.
+ */
+function missingScope<Caller>(
+	options: McpOptions<Caller>,
+	caller: Caller,
+	body: unknown,
+): string | undefined {
+	let held = options.scopes?.(caller);
+	if (!held) return undefined;
+	let call = record(body);
+	if (call?.method !== "tools/call") return undefined;
+	let name = record(call.params)?.name;
+	if (typeof name !== "string") return undefined;
+	let needed = toolScopes(name, isLifecycleTool);
+	return needed.every(scope => held.includes(scope)) ? undefined : needed.join(" ");
+}
+
 /** A stateless JSON-response Streamable HTTP MCP handler. */
 export function handler<Caller>(
 	options: McpOptions<Caller>,
@@ -2384,6 +2411,10 @@ export function handler<Caller>(
 			body = read.body;
 		} catch {
 			return Response.json(error(null, -32700, "parse error"));
+		}
+		let lacking = missingScope(options, caller, body);
+		if (lacking) {
+			return options.insufficient?.(request, lacking) ?? new Response("forbidden", { status: 403 });
 		}
 		let result = await dispatch(body, caller, client, created, known !== undefined);
 		return result

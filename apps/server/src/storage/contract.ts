@@ -15,6 +15,7 @@ import { plannerModelChoiceContract } from "./planner-model-choice-contract";
 import { plannerCatalogContract } from "./planner-catalog-contract";
 import { allowedTeamContract } from "./allowed-team-contract";
 import { githubRefusalContract } from "./github-refusal-contract";
+import { oauthContract } from "./oauth-contract";
 import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
@@ -88,6 +89,7 @@ export function storageContract(name: string, factory: Factory): void {
 	waitingChatContract(name, factory);
 	mcpSessionContract(name, factory);
 	mcpInvocationContract(name, factory);
+	oauthContract(name, factory);
 	leasePeekContract(name, factory);
 	userContract(name, factory);
 	describe(`${name} storage`, () => {

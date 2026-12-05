@@ -3172,6 +3172,7 @@ function cleanSessions(): void {
 		let now = hostedAuth.clock();
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);
+		await hostedAuth.oauth?.sweep();
 		await storage.plannerCredentials.deleteExpired(
 			new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
 		);

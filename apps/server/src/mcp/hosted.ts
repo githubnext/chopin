@@ -18,6 +18,7 @@ import type { NeedsOutcome } from "../experiments/needs";
 import { deterministicChannelId, isChannelId } from "../channels/id";
 import { documentSlug } from "../channels/slug";
 import { claimsMcpToken } from "../experiments/mcp-token";
+import { claimsAccessToken } from "../oauth/tokens";
 import { checkedNeeds, osOf, setDocumentNeeds, withOs } from "../experiments/needs";
 import { ExperimentError } from "@chopin/experiment";
 import { GitHubError } from "../github/client";
@@ -89,9 +90,15 @@ import type { PlanSource } from "../tasks/plan-source";
 import type { PlanState, PlanStateMarked } from "../tasks/plan-state";
 
 export type HostedCaller = {
+	/** The GitHub token this caller's GitHub reads use: their own bearer, or a server-held login's. */
 	oauthToken: string;
 	user: GitHubUser;
 	signal?: AbortSignal;
+	/**
+	 * The scopes a Chopin-issued token holds: each tool needs one of them. Undefined for callers
+	 * whose credential carries no scopes (a launch's token, a person's GitHub token).
+	 */
+	scopes?: readonly string[];
 	/**
 	 * A launch's MCP token: the documents it may reach, in one repository, and how that
 	 * repository's access is read (with the machine's own grant) instead of `oauthToken`.
@@ -494,6 +501,21 @@ const MCP_SESSION_TOUCH_MS = 60_000;
 /** An MCP session nobody used for this long is forgotten with the expired login sessions. */
 export const MCP_SESSION_IDLE_MS = 30 * 24 * 60 * 60_000;
 
+/** When each person was last told their GitHub token at `/mcp` is deprecated, by user id. */
+const deprecationsLogged = new Map<string, number>();
+const DEPRECATION_LOG_MS = 60 * 60_000;
+
+/** Logs, at most hourly per person, that a GitHub token reached `/mcp` as a bearer. */
+function deprecatedBearer(user: GitHubUser): void {
+	let now = Date.now();
+	if (now - (deprecationsLogged.get(user.id) ?? 0) < DEPRECATION_LOG_MS) return;
+	deprecationsLogged.set(user.id, now);
+	console.warn(
+		`[mcp] ${user.login} reached /mcp with a GitHub token, which is deprecated: their MCP client `
+			+ "should sign in with OAuth (MCP_GITHUB_BEARER=deny refuses it)",
+	);
+}
+
 /** Bind the backend-neutral MCP surface to hosted GitHub authentication. */
 export function hosted(
 	auth: HostedAuth,
@@ -796,6 +818,7 @@ export function hosted(
 			}
 			: undefined,
 		unpaid: caller => !!caller.launch?.unpaid,
+		scopes: caller => caller.scopes,
 		async caller(request) {
 			let match = request.headers.get("authorization")?.match(BEARER);
 			if (!match) return undefined;
@@ -808,15 +831,30 @@ export function hosted(
 				);
 				return caller && { ...caller, signal: request.signal };
 			}
+			// A token Chopin issued for `/mcp` names a person through their grant. Their GitHub reads use
+			// their own login's token, held here; the bearer itself goes nowhere.
+			if (claimsAccessToken(oauthToken)) {
+				let person = await auth.oauth?.accept(oauthToken);
+				return person && {
+					oauthToken: person.githubToken,
+					user: person.user,
+					scopes: person.scopes,
+					signal: request.signal,
+				};
+			}
 			// A GitHub App installation token reaches GitHub only, never Chopin's tools; a launch's own
 			// Planner or build credential reaches its link or its run, never `/mcp`.
 			if (oauthToken.startsWith("ghs_") || oauthToken.startsWith("chopin_")) return undefined;
+			if (auth.config.refuseGitHubBearer) return undefined;
+			let user: GitHubUser;
 			try {
-				return { oauthToken, user: await auth.admission.user(oauthToken), signal: request.signal };
+				user = await auth.admission.user(oauthToken);
 			} catch (err) {
 				if (err instanceof GitHubError && err.status === 401) return undefined;
 				throw err;
 			}
+			deprecatedBearer(user);
+			return { oauthToken, user, signal: request.signal };
 		},
 		documents: {
 			async list(caller, repository, includeArchived = false) {

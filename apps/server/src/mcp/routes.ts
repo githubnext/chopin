@@ -2,10 +2,11 @@ import { handler } from "../mcp";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { claimsMcpToken } from "../experiments/mcp-token";
+import { BASELINE } from "../oauth/scopes";
+import { claimsAccessToken } from "../oauth/tokens";
 import { GitHubError } from "../github/client";
 import { BEARER, hosted } from "./hosted";
 
-import type { AuthConfig } from "../auth/config";
 import type { HostedAuth } from "../auth/routes";
 import type { Router } from "../http/router";
 import type { HostedCallbacks, ImplementationPersistence } from "./hosted";
@@ -15,24 +16,40 @@ function failure(err: unknown): Response {
 	if (err instanceof GitHubError) {
 		if (err.status === 401) return new Response("unauthorized", { status: 401 });
 		if (err.status === 429 || err.status >= 500) {
-			return new Response("GitHub access is temporarily unavailable", { status: 503 });
+			return new Response("GitHub access is temporarily unavailable", {
+				status: 503,
+				headers: { "retry-after": "5" },
+			});
 		}
 	}
 	return new Response("MCP request failed", { status: 500 });
 }
 
+/** Only what RFC 6750 lets a challenge's quoted words hold. */
+function quotable(value: string): string {
+	return value.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "");
+}
+
+/**
+ * The start of every challenge /mcp makes: a `Bearer` challenge in the server's realm and, where
+ * Chopin is the authorization server, where its Protected Resource Metadata is (RFC 9728 §5.1).
+ */
+function bearer(auth: Pick<HostedAuth, "config" | "oauth">): string {
+	let realm = `Bearer realm="${quotable(auth.config.origin)}"`;
+	return auth.oauth ? `${realm}, resource_metadata="${quotable(auth.oauth.metadata)}"` : realm;
+}
+
 /**
  * What /mcp answers a request whose own bearer names nobody, as RFC 6750 and MCP's authorization
- * spec ask: a `Bearer` challenge in the server's realm, and, where the request bore a token,
- * `invalid_token` with why, in the header and in the body alike; a bearer token that isn't one,
- * `invalid_request`. A person's token whose sign-in has ended or expired
- * is told where they sign in again, the server's configured origin; a launch's token, which nobody
- * at its machine signs in for, only that it no longer works. Once Chopin serves its OAuth Protected
- * Resource Metadata, its address goes here too, as `resource_metadata`.
+ * spec ask: a `Bearer` challenge naming the Protected Resource Metadata and, with no token, the
+ * scopes to ask for; where the request bore a token, `invalid_token` with why, in the header and in
+ * the body alike; a bearer token that isn't one, `invalid_request`. A person whose sign-in has
+ * ended or expired is told where they sign in again, the server's configured origin; a launch's
+ * token, which nobody at its machine signs in for, only that it no longer works.
  */
-function challenge(config: Pick<AuthConfig, "origin">, request: Request): Response {
-	let origin = config.origin;
-	let realm = `Bearer realm="${origin.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "")}"`;
+function challenge(auth: Pick<HostedAuth, "config" | "oauth">, request: Request): Response {
+	let origin = auth.config.origin;
+	let realm = bearer(auth);
 	let authorization = request.headers.get("authorization");
 	let token = authorization?.match(BEARER)?.[1];
 	// A bearer token that isn't one as RFC 6750 writes it is a malformed request, not a token that
@@ -48,11 +65,13 @@ function challenge(config: Pick<AuthConfig, "origin">, request: Request): Respon
 	}
 	let description = token === undefined
 		? `Sign in at ${origin} to use these tools.`
+		: claimsAccessToken(token)
+		? `This app's sign-in to ${new URL(origin).host} has ended or expired. Sign in at ${origin}, `
+			+ "or connect the app again."
 		: claimsMcpToken(token) || token.startsWith("chopin_")
 		? "This launch's Chopin token is no longer valid."
 		: `Your ${new URL(origin).host} session has expired. Sign in again at ${origin}.`;
-	// Only what RFC 6750 lets a challenge's quoted words hold.
-	let quoted = description.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "");
+	let scope = auth.oauth ? `, scope="${BASELINE.join(" ")}"` : "";
 	return Response.json(
 		token === undefined
 			? { error_description: description }
@@ -61,11 +80,25 @@ function challenge(config: Pick<AuthConfig, "origin">, request: Request): Respon
 			status: 401,
 			headers: {
 				"www-authenticate": token === undefined
-					? realm
-					: `${realm}, error="invalid_token", error_description="${quoted}"`,
+					? `${realm}${scope}`
+					: `${realm}, error="invalid_token", error_description="${quotable(description)}"`,
 			},
 		},
 	);
+}
+
+/** A tool call whose token lacks the scope it needs: which one, to ask for at a new sign-in. */
+function insufficient(auth: Pick<HostedAuth, "config" | "oauth">, scope: string): Response {
+	let description =
+		`This call needs the scopes ${scope}, which this app's sign-in doesn't all hold.`;
+	return Response.json({ error: "insufficient_scope", error_description: description }, {
+		status: 403,
+		headers: {
+			"www-authenticate": `${bearer(auth)}, error="insufficient_scope", scope="${
+				quotable(scope)
+			}", error_description="${quotable(description)}"`,
+		},
+	});
 }
 
 function protectedResponse(response: Response): Response {
@@ -90,7 +123,8 @@ export function registerMcpRoutes(
 	// holds, which a tool's work met, says nothing of the caller's token.
 	let endpoint = handler({
 		...hosted(auth, persistence, callbacks),
-		refuse: request => challenge(auth.config, request),
+		refuse: request => challenge(auth, request),
+		insufficient: (_request, scope) => insufficient(auth, scope),
 	});
 	let route = async (request: Request): Promise<Response> => {
 		if (request.headers.has("origin") && !ownOrigin(auth.config, request.headers.get("origin"))) {

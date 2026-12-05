@@ -44,6 +44,11 @@ export type AuthConfig = {
 	 * installation tokens may change `.github/workflows`. None: no launch's token can.
 	 */
 	workflowRepositories?: ReadonlySet<string>;
+	/**
+	 * MCP_GITHUB_BEARER=deny: `/mcp` refuses a person's GitHub token as its bearer, so only tokens
+	 * Chopin issued for it work. Unset or `allow`: still accepted, and logged as deprecated.
+	 */
+	refuseGitHubBearer?: true;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -233,6 +238,10 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	if (demo === "on" && mode !== "local") {
 		throw new Error("DEMO_PERSONAS=on requires AUTH_MODE=local on a loopback bind");
 	}
+	let bearer = process.env.MCP_GITHUB_BEARER || "allow";
+	if (bearer !== "allow" && bearer !== "deny") {
+		throw new Error("MCP_GITHUB_BEARER must be allow or deny");
+	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
@@ -285,6 +294,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			"GITHUB_APP_WORKFLOW_REPOSITORIES",
 			process.env.GITHUB_APP_WORKFLOW_REPOSITORIES,
 		),
+		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 	};
 }
 
