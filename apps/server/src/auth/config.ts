@@ -39,12 +39,18 @@ export type AuthConfig = {
 	demoPersonas?: true;
 	/** GITHUB_APP_ID and its private key; without them no installation token is minted. */
 	app?: AppCredentials;
+	/**
+	 * GITHUB_APP_WORKFLOW_REPOSITORIES: the repositories, as lowercase `owner/name`, whose launches'
+	 * installation tokens may change `.github/workflows`. None: no launch's token can.
+	 */
+	workflowRepositories?: ReadonlySet<string>;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
 const GITHUB_ORGANIZATION_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 /** GitHub makes a team's slug from its name: lowercase letters, digits, `-` and `_`. */
 const GITHUB_TEAM_SLUG = /^[a-z0-9_-]+$/i;
+const GITHUB_REPOSITORY_NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 function origin(raw: string | undefined, name = "APP_ORIGIN"): string {
 	if (!raw) throw new Error(`${name} is required`);
@@ -182,6 +188,22 @@ function teams(raw: string | undefined): readonly AllowedTeam[] | undefined {
 	return [...found.values()];
 }
 
+/** The `owner/name` repositories a list setting names, lowercase. */
+function repositories(name: string, raw: string | undefined): ReadonlySet<string> | undefined {
+	let values = listed(raw);
+	if (!values) return undefined;
+	let found = new Set<string>();
+	for (let value of values) {
+		let [owner = "", repository = "", ...rest] = value.split("/");
+		if (
+			rest.length || !GITHUB_ORGANIZATION_LOGIN.test(owner)
+			|| !GITHUB_REPOSITORY_NAME.test(repository) || /^\.+$/.test(repository)
+		) throw new Error(`${name} must be a comma-separated list of owner/repository entries`);
+		found.add(`${owner}/${repository}`.toLowerCase());
+	}
+	return found;
+}
+
 export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0.1"): AuthConfig {
 	let appSlug = process.env.GITHUB_APP_SLUG;
 	let clientId = process.env.GITHUB_APP_CLIENT_ID;
@@ -257,6 +279,10 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		allowedTeams,
 		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
 		...poolAttestation(),
+		workflowRepositories: repositories(
+			"GITHUB_APP_WORKFLOW_REPOSITORIES",
+			process.env.GITHUB_APP_WORKFLOW_REPOSITORIES,
+		),
 	};
 }
 

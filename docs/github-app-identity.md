@@ -10,17 +10,23 @@ This guide explains how to configure `GITHUB_APP_ID` and the App's private key. 
 
 Every runner token requests only these repository permissions (required ones must be declared on the App and accepted on the installation; optional ones are omitted when absent):
 
-| Permission      | Access         | Used for                                                              |
-| --------------- | -------------- | --------------------------------------------------------------------- |
-| Contents        | Read and write | Required. Fetches code and pushes branches.                           |
-| Pull requests   | Read and write | Required. Opens and updates pull requests and requests reviewers.     |
-| Metadata        | Read-only      | Automatic. Lets Chopin check user push access.                        |
-| Workflows       | Read and write | Optional. Lets builds modify `.github/workflows`.                     |
-| Actions         | Read-only      | Optional. Lets builds read PR workflow runs (`gh run list` / `view`). |
-| Checks          | Read-only      | Optional. Lets builds read PR check runs (`gh pr checks`).            |
-| Commit statuses | Read-only      | Optional. Lets builds read PR commit statuses.                        |
+| Permission      | Access         | Used for                                                                                                                                                          |
+| --------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Contents        | Read and write | Required. Fetches code and pushes branches.                                                                                                                       |
+| Pull requests   | Read and write | Required. Opens and updates pull requests and requests reviewers.                                                                                                 |
+| Metadata        | Read-only      | Automatic. Lets Chopin check user push access.                                                                                                                    |
+| Workflows       | Read and write | Optional. Asked only for repositories in `GITHUB_APP_WORKFLOW_REPOSITORIES`, where it lets builds modify `.github/workflows` ([Workflow edits](#workflow-edits)). |
+| Actions         | Read-only      | Optional. Lets builds read PR workflow runs (`gh run list` / `view`).                                                                                             |
+| Checks          | Read-only      | Optional. Lets builds read PR check runs (`gh pr checks`).                                                                                                        |
+| Commit statuses | Read-only      | Optional. Lets builds read PR commit statuses.                                                                                                                    |
 
 Without **Actions**, **Checks**, and **Commit statuses**, GitHub refuses CI queries with `Resource not accessible by integration`. See [Repository permissions](authentication.md#repository-permissions) for browser permissions.
+
+## Workflow edits
+
+By default, no runner token gets **Workflows**, even where the App has it, so GitHub refuses any push from a build that adds or changes a file under `.github/workflows`. A workflow pushed that way would run with the repository's secrets and could raise its own `GITHUB_TOKEN` through `permissions:`, writing branches Chopin's own checks never would. Builds are told this before they start, and a task that needs a workflow change is blocked with these words: "Workflow edits are off for `<owner>/<repo>`, so Chopin's builds can't change files under .github/workflows. To allow them, a repository admin asks whoever runs this Chopin to add `<owner>/<repo>` to GITHUB_APP_WORKFLOW_REPOSITORIES."
+
+To let builds edit workflows in a repository, such as for an agent wiring up CI, whoever runs Chopin adds it to `GITHUB_APP_WORKFLOW_REPOSITORIES` (comma-separated `owner/repo`, case-insensitive) and restarts Chopin. Do it only at the request of the repository's admins, and prefer [environment](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment)-scoped secrets and a read-only default `GITHUB_TOKEN` there.
 
 ## Set it up
 

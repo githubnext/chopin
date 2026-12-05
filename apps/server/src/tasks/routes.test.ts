@@ -297,6 +297,8 @@ async function setup(
 		app?: GitHubApp;
 		/** Launches' logins to their repositories' databases, as a fake ends them. */
 		repositoryStores?: Pick<RepositoryStores, "endSlot" | "withdrawn">;
+		/** GITHUB_APP_WORKFLOW_REPOSITORIES: whose builds may change `.github/workflows`. */
+		workflowRepositories?: ReadonlySet<string>;
 	} = {},
 ) {
 	let context = await openPlan("# Launcher plan\n");
@@ -337,6 +339,7 @@ async function setup(
 		clientSecret: "test",
 		encryptionKey: new Uint8Array(32).fill(4),
 		operators: new Set(["test"]),
+		...(options.workflowRepositories ? { workflowRepositories: options.workflowRepositories } : {}),
 	};
 	let sessions = new Sessions(context.storage, true, () => context.now);
 	await context.storage.users.put({
@@ -1171,6 +1174,65 @@ test("a document with no open decision tells the builder nothing to assume", asy
 		});
 		expect(await tool(context, claim.runToken, "read_implementation")).not.toHaveProperty(
 			"unapprovedDecisions",
+		);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build whose repository's workflow edits weren't allowed is told to leave them, and how an admin allows them", async () => {
+	for (let allowed of [undefined, new Set(["owner/elsewhere"])]) {
+		let context = await setup(allowed ? { workflowRepositories: allowed } : {});
+		try {
+			let connection = await paired(context);
+			let built = await (await context.call(context.path, {
+				planRevision: 0,
+				graphVersion: 1,
+				graphRevision: 1,
+			})).json();
+			let claim = await tool(context, connection.token, "claim_implementation_build", {
+				id: built.id,
+			});
+			await tool(context, connection.token, "report_implementation_build", {
+				id: built.id,
+				state: "running",
+				session: "acp-session",
+			});
+			let read = await tool(context, claim.runToken, "read_implementation");
+			expect(read.workflowEdits).toEqual({
+				allowed: false,
+				instructions: "Leave every file under .github/workflows unchanged: GitHub refuses a push "
+					+ "from this build that adds or changes one. If a task needs a workflow change, don't "
+					+ "retry the push: call block_task for it with workflowEdits.blocked as the reason.",
+				blocked: "Workflow edits are off for owner/repository, so Chopin's builds can't change "
+					+ "files under .github/workflows. To allow them, a repository admin asks whoever runs "
+					+ "this Chopin to add owner/repository to GITHUB_APP_WORKFLOW_REPOSITORIES.",
+			});
+		} finally {
+			await Plan.close(context.plan);
+		}
+	}
+});
+
+test("a build whose repository's workflow edits were allowed is told nothing of them", async () => {
+	let context = await setup({ workflowRepositories: new Set(["owner/repository"]) });
+	try {
+		let connection = await paired(context);
+		let built = await (await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		})).json();
+		let claim = await tool(context, connection.token, "claim_implementation_build", {
+			id: built.id,
+		});
+		await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "running",
+			session: "acp-session",
+		});
+		expect(await tool(context, claim.runToken, "read_implementation")).not.toHaveProperty(
+			"workflowEdits",
 		);
 	} finally {
 		await Plan.close(context.plan);
@@ -2761,6 +2823,8 @@ test("a running rebuild leaves editing open and reads its sealed delta", async (
 			pullRequests: [{ url: pullRequest, title: "First" }],
 			tasks: [{ title: "First", goal: "Launch", pullRequest, summary: "Launched" }],
 			requestedBy: expect.objectContaining({ login: "test" }),
+			// A rebuild is told what a build is: its token can't change .github/workflows here.
+			workflowEdits: expect.objectContaining({ allowed: false }),
 		});
 		expect(read.after).not.toContain("An edit during the rebuild.");
 	} finally {

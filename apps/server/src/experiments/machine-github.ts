@@ -70,6 +70,11 @@ export type LaunchGitHub = {
 	admitted?: (user: { id: string; login: string }) => Promise<Admitted>;
 	/** The one gate every credential a machine is handed, and every use of a live one, passes. */
 	machineMay: MachineMay;
+	/**
+	 * Whether a launch's token for `repository` (`owner/name`) may change `.github/workflows`: only
+	 * where whoever runs Chopin allowed it (GITHUB_APP_WORKFLOW_REPOSITORIES). Without it, none may.
+	 */
+	workflowEdits?: (repository: string) => boolean;
 	log?: (line: string) => void;
 };
 
@@ -119,18 +124,21 @@ const CI_READS = ["actions", "checks", "statuses"];
 
 /**
  * What a launch's token asks GitHub for: what it wants, and for one that pushes, what else the
- * installation grants that it can use, none of it required. Workflows write lets it push workflow
- * files; Actions, Checks and Commit statuses, asked read-only however the installation grants them,
- * let it see its own pull request's workflow runs, check runs and statuses.
+ * installation grants that it can use, none of it required. Actions, Checks and Commit statuses,
+ * asked read-only however the installation grants them, let it see its own pull request's workflow
+ * runs, check runs and statuses. Workflows write, which lets it push workflow files, is asked only
+ * for a repository whose workflow edits were allowed (`workflowEdits`): a workflow it pushed would
+ * run with the repository's secrets and could raise its own `GITHUB_TOKEN`, so without it GitHub
+ * refuses any push that adds or changes a file under `.github/workflows`.
  */
 function launchPermissions(
 	wanted: AppPermissions,
 	granted: Record<string, string>,
+	workflowEdits: boolean,
 ): AppPermissions {
 	if (wanted.contents !== "write") return wanted;
 	let extra: AppPermissions = {};
-	// Workflow files can be pushed only with the Workflows permission, which the App asks for.
-	if (granted.workflows === "write") extra.workflows = "write";
+	if (workflowEdits && granted.workflows === "write") extra.workflows = "write";
 	for (let name of CI_READS) {
 		if (granted[name] === "read" || granted[name] === "write") extra[name] = "read";
 	}
@@ -265,7 +273,7 @@ export async function launchGitHubToken(
 	let minted = await app.token(
 		installation.id,
 		name,
-		launchPermissions(wanted, installation.permissions),
+		launchPermissions(wanted, installation.permissions, !!deps.workflowEdits?.(repository)),
 	);
 	// Kept before anything else is awaited, so the end of its run, whenever it comes, finds it.
 	deps.issued?.add({

@@ -181,3 +181,38 @@ describe("pool machines' Azure attestation", () => {
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("user-assigned managed identities");
 	});
 });
+
+describe("GITHUB_APP_WORKFLOW_REPOSITORIES", () => {
+	test("allows no repository's workflow edits when unset or blank", () => {
+		delete process.env.GITHUB_APP_WORKFLOW_REPOSITORIES;
+		expect(loadAuth(8787, "127.0.0.1").workflowRepositories).toBeUndefined();
+		base({ GITHUB_APP_WORKFLOW_REPOSITORIES: " \t" });
+		expect(loadAuth(8787, "127.0.0.1").workflowRepositories).toBeUndefined();
+	});
+
+	test("lists the repositories it names, lower-cased", () => {
+		base({ GITHUB_APP_WORKFLOW_REPOSITORIES: "Octo-Org/Score, octo-org/ci.tools,mona/dot_files" });
+		expect(loadAuth(8787, "127.0.0.1").workflowRepositories).toEqual(
+			new Set(["octo-org/score", "octo-org/ci.tools", "mona/dot_files"]),
+		);
+	});
+
+	test("refuses startup for anything but owner/repository entries", () => {
+		for (
+			let value of [
+				"octo-org",
+				"octo-org/score/extra",
+				"octo-org/",
+				"/score",
+				"-org/score",
+				"o/..",
+				"o/s,",
+			]
+		) {
+			base({ GITHUB_APP_WORKFLOW_REPOSITORIES: value });
+			expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+				"GITHUB_APP_WORKFLOW_REPOSITORIES must be a comma-separated list of owner/repository entries",
+			);
+		}
+	});
+});

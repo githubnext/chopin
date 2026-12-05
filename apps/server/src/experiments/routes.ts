@@ -4040,6 +4040,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					planner: plannerHolder,
 					admitted: stillAdmitted,
 					machineMay,
+					workflowEdits: repository =>
+						!!auth.config.workflowRepositories?.has(repository.toLowerCase()),
 				},
 				machine,
 				{

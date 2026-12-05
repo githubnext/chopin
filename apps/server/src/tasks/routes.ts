@@ -194,6 +194,8 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				);
 			},
 			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls, options.launchRead),
+			workflowEdits: repository =>
+				!!auth.config.workflowRepositories?.has(repository.toLowerCase()),
 			...options.pool ? { pool: options.pool } : {},
 			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
 			modelChoice: async id => {
