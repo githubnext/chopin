@@ -377,9 +377,9 @@ Viewing uploaded images requires a browser session with read access to that docu
 - **HTTP `401` with "Sign in at …":** The app hasn't signed in, or its sign-in ended. Sign in again from the client (`/mcp` in Claude Code, `codex mcp login chopin`, `/mcp auth chopin`, `atomic mcp login chopin`). If the message says the app's sign-in "has ended or expired", your Chopin sign-ins may all have ended: open Chopin in a browser and sign in.
 - **HTTP `403` with `insufficient_scope`:** The call needs a scope the app wasn't given, usually `work:start`. Sign in again from the client and approve it.
 - **HTTP `403` without a challenge:** Your account failed the server allowlist, or the client sent a foreign `Origin` header.
-- **HTTP `503`:** GitHub was unreachable or rate-limited while Chopin checked your identity, membership or role. Try again shortly.
+- **HTTP `503`:** GitHub was unreachable or rate-limited while Chopin checked your identity, membership, or role. Try again shortly.
 - **The consent page says you signed in to GitHub as someone else:** Your browser's GitHub session belongs to another account than your Chopin sign-in. Sign out of Chopin, then start again from the app.
-- **`repository-forbidden`:** Your account cannot reach the repository or lacks the required role (read for `list`, `read` and decisions; write for changes). `invoke_planner` also needs a Planner owner or a live browser sign-in.
+- **`repository-forbidden`:** Your account can't reach the repository or lacks the required role (read for `list`, `read`, and decisions; write for changes). `invoke_planner` also needs a Planner owner or a live browser sign-in.
 
 Use [creating-chopin-plans](../skills/creating-chopin-plans/SKILL.md) to turn a conversation into a Chopin document and [implementing-chopin-plans](../skills/implementing-chopin-plans/SKILL.md) to build from an approved plan.
 
