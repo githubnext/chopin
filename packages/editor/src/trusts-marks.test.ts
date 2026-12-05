@@ -116,7 +116,7 @@ test("it keeps no earlier state alive once the editor has let go of it", () => {
 	// In a process of its own whose JIT compiles on the thread that asks: a compilation still waiting
 	// for JavaScriptCore's compiler threads keeps the values it read alive through any collection, so
 	// how many of the latest states outlived one depended on how busy the machine was.
-	let module = new URL("./trusts-marks.ts", import.meta.url).pathname;
+	let module = new URL("./trusts-marks.ts", import.meta.url).href;
 	let script = `
 		import { createHeadlessEditor } from "@lexical/headless";
 		import { $createParagraphNode, $createTextNode, $getRoot } from "lexical";
@@ -152,7 +152,7 @@ test("it keeps no earlier state alive once the editor has let go of it", () => {
 		}));
 	`;
 	let run = Bun.spawnSync([process.execPath, "-e", script], {
-		cwd: new URL(".", import.meta.url).pathname,
+		cwd: import.meta.dir,
 		env: { ...process.env, BUN_JSC_useConcurrentJIT: "false" },
 		stderr: "pipe",
 		stdout: "pipe",
