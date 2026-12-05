@@ -326,6 +326,47 @@ if (database) {
 			);
 		}, 40_000);
 
+		it("keeps the writer lease until the running experiment sweep finishes", async () => {
+			await migrate();
+			let holder = spawn(9172, { HANDOVER: "wait" });
+			await until("the holder to be ready", async () => (await health(9172, "ready"))?.[0] === 200);
+			let first = await lease();
+			let unlock = Promise.withResolvers<void>();
+			let locking = sql.begin(async transaction => {
+				await transaction`LOCK TABLE experiments IN ACCESS EXCLUSIVE MODE`;
+				await unlock.promise;
+			});
+			try {
+				await until("the sweep to wait on its experiment read", async () => {
+					let [blocked] = await sql`
+						SELECT pid FROM pg_locks
+						WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+							AND relation = 'experiments'::regclass AND NOT granted
+					`;
+					return blocked;
+				}, 20_000);
+				spawn(9173, { HANDOVER: "wait" });
+				await until(
+					"standby to answer",
+					async () => (await health(9173, "live"))?.[1] === "standby",
+				);
+				holder.child.kill("SIGTERM");
+				let prematureExit = await Promise.race([holder.child.exited, Bun.sleep(1_000)]);
+				expect(prematureExit).toBeUndefined();
+				expect(await health(9172, "ready")).toEqual([200, "ready"]);
+				expect(await health(9173, "ready")).toEqual([503, "standby"]);
+				expect(await lease()).toMatchObject({ owner: first!.owner, free: false });
+			} finally {
+				unlock.resolve();
+				await locking;
+			}
+			expect(await holder.child.exited).toBe(0);
+			await until(
+				"the successor to be ready",
+				async () => (await health(9173, "ready"))?.[0] === 200,
+			);
+		}, 40_000);
+
 		it("without HANDOVER=wait a second process still exits 1 while the lease is held", async () => {
 			await migrate();
 			spawn(9170);
