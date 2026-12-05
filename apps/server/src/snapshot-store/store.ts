@@ -72,6 +72,8 @@ const SKEW_MS = 5 * 60_000;
 export const SNAPSHOT_SAS_MS = 15 * 60_000;
 
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+/** What Azure takes as a SAS's correlation ID (`scid`). */
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** How often the store is swept for what deleted documents and old probes left. */
 export const SNAPSHOT_SWEEP_MS = 60 * 60_000;
 /**
@@ -89,7 +91,10 @@ const PROBE_KEPT_MS = 24 * 60 * 60_000;
  */
 type Listed = {
 	prefixes: string[];
-	blobs: Array<{ name: string; modified: number; etag: string }>;
+	/** Each blob, and on an account with a hierarchical namespace each directory under the prefix. */
+	blobs: Array<{ name: string; modified: number; etag: string; directory: boolean }>;
+	/** A listed entry said the account has a hierarchical namespace: its folders are real. */
+	hierarchical: boolean;
 	sound: boolean;
 };
 
@@ -132,6 +137,9 @@ export class SnapshotStore {
 	async grant(segments: string[], endsAt: number, correlationId?: string): Promise<SnapshotGrant> {
 		if (!segments.length || !segments.every(segment => SEGMENT.test(segment))) {
 			throw new SnapshotStoreError("A snapshot prefix is made of plain ids only.");
+		}
+		if (correlationId !== undefined && !GUID.test(correlationId)) {
+			throw new SnapshotStoreError("A snapshot credential's correlation ID is a GUID.");
 		}
 		let now = this.#now();
 		let expiry = Math.min(endsAt, now + SNAPSHOT_SAS_MS);
@@ -177,9 +185,10 @@ export class SnapshotStore {
 			if (top === "_probe/") {
 				let { blobs, sound } = await this.#list(token, top);
 				if (!sound) continue;
-				for (let blob of blobs.filter(blob => blob.modified < now - PROBE_KEPT_MS)) {
-					deleted += await this.#delete(token, blob);
-				}
+				deleted += await this.#deleteAll(
+					token,
+					blobs.filter(blob => blob.directory || blob.modified < now - PROBE_KEPT_MS),
+				);
 				continue;
 			}
 			for (let prefix of (await this.#list(token, top, "/")).prefixes) {
@@ -194,9 +203,11 @@ export class SnapshotStore {
 				let since = this.#goneSince.get(prefix);
 				if (since === undefined) this.#goneSince.set(prefix, since = now);
 				if (now - since < QUIET_MS) continue;
-				let { blobs, sound } = await this.#list(token, prefix);
+				let { blobs, sound, hierarchical } = await this.#list(token, prefix);
 				if (!sound || blobs.some(blob => blob.modified >= now - QUIET_MS)) continue;
-				for (let blob of blobs) deleted += await this.#delete(token, blob);
+				deleted += await this.#deleteAll(token, blobs);
+				// A hierarchical account keeps the document's folder itself; it goes once empty.
+				if (hierarchical) await this.#deleteFolder(token, prefix.slice(0, -1));
 			}
 		}
 		// A prefix no longer listed has gone, so its wait is forgotten.
@@ -209,7 +220,7 @@ export class SnapshotStore {
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
 	async #list(token: string, prefix: string, delimiter?: string): Promise<Listed> {
 		let fetch = this.options.fetch ?? globalThis.fetch;
-		let listed: Listed = { prefixes: [], blobs: [], sound: true };
+		let listed: Listed = { prefixes: [], blobs: [], sound: true, hierarchical: false };
 		let marker = "";
 		do {
 			let query = new URLSearchParams({
@@ -229,8 +240,16 @@ export class SnapshotStore {
 					`Azure refused to list ${this.host} (${response.status} ${errorCode(text) ?? ""})`,
 				);
 			}
-			for (let [, name] of text.matchAll(/<BlobPrefix><Name>([^<]*)<\/Name><\/BlobPrefix>/g)) {
+			// An account with a hierarchical namespace gives each prefix its directory's properties.
+			for (
+				let [, name, properties] of text.matchAll(
+					/<BlobPrefix><Name>([^<]*)<\/Name>(<Properties>[\s\S]*?<\/Properties>)?<\/BlobPrefix>/g,
+				)
+			) {
 				listed.prefixes.push(unescapeXml(name!));
+				if (properties?.includes("<ResourceType>directory</ResourceType>")) {
+					listed.hierarchical = true;
+				}
 			}
 			for (let [, blob] of text.matchAll(/<Blob>([\s\S]*?)<\/Blob>/g)) {
 				let name = /<Name>([^<]*)<\/Name>/.exec(blob!)?.[1];
@@ -244,11 +263,40 @@ export class SnapshotStore {
 					listed.sound = false;
 					continue;
 				}
-				listed.blobs.push({ name: plain, modified, etag: unescapeXml(etag) });
+				let directory = blob!.includes("<ResourceType>directory</ResourceType>");
+				if (directory) listed.hierarchical = true;
+				listed.blobs.push({ name: plain, modified, etag: unescapeXml(etag), directory });
 			}
 			marker = /<NextMarker>([^<]*)<\/NextMarker>/.exec(text)?.[1] ?? "";
 		} while (marker);
 		return listed;
+	}
+
+	/**
+	 * Deletes listed blobs, then their folders deepest first, as a hierarchical account refuses a folder
+	 * that still holds anything (409), which a folder something was written to since keeps.
+	 */
+	async #deleteAll(token: string, blobs: Listed["blobs"]): Promise<number> {
+		let deleted = 0;
+		for (let blob of blobs.filter(blob => !blob.directory)) {
+			deleted += await this.#delete(token, blob);
+		}
+		let folders = blobs.filter(blob => blob.directory)
+			.sort((a, b) => b.name.split("/").length - a.name.split("/").length);
+		for (let folder of folders) await this.#deleteFolder(token, folder.name);
+		return deleted;
+	}
+
+	/** Deletes an empty folder of a hierarchical account; one that holds anything stays (409). */
+	async #deleteFolder(token: string, name: string): Promise<void> {
+		let fetch = this.options.fetch ?? globalThis.fetch;
+		let path = name.split("/").map(encodeURIComponent).join("/");
+		let response = await fetch(`${this.config.url}/${path}`, {
+			method: "DELETE",
+			headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
+			signal: AbortSignal.timeout(30_000),
+		});
+		await response.body?.cancel();
 	}
 
 	/** Deletes `blob` only as it was listed: one written since keeps (412). */
