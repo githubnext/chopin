@@ -73,6 +73,13 @@ export type RunnerState = {
 	turnAsked: boolean;
 	turnEndedAt?: number;
 	idleSince?: number;
+	unsentTurn?: {
+		id: string;
+		saved: boolean;
+		savedUnknown?: true;
+		turnEndedAt?: number;
+		idleSince?: number;
+	};
 	/** What it owes, in order, until each is done (`effect-done`). */
 	pending: PendingEffect[];
 	/** Copies of launches taken from this VM whose credentials haven't ended yet (from `pending`). */
@@ -162,7 +169,8 @@ export type RunnerEvent =
 	 * new now, its life up by the clock included; else running from now, so a close that comes before
 	 * it is sent keeps it to its end. Its check and its start are this one step.
 	 */
-	| { type: "turn-begin" }
+	| { type: "turn-begin"; turn?: string }
+	| { type: "turn-unsent"; turn: string }
 	| { type: "turn-started" }
 	| { type: "turn-ended" }
 	| { type: "saved"; flushed: boolean }
@@ -808,6 +816,7 @@ export function step(
 			// A turn already running when it attaches, even on a closing runner, is bound as running:
 			// (g) refuses new turns, never one under way.
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
+			delete state.unsentTurn;
 			state.saved = event.turn === "running" ? false : event.saved;
 			state.attachedAt = now;
 			if (state.saved) delete state.savedUnknown;
@@ -835,9 +844,29 @@ export function step(
 		case "turn-begin":
 			lifeUp();
 			if (askTurn() || state.vm !== "open" || state.planner !== "idle") break;
+			if (event.turn !== undefined) {
+				state.unsentTurn = {
+					id: event.turn,
+					saved: state.saved,
+					savedUnknown: state.savedUnknown,
+					turnEndedAt: state.turnEndedAt,
+					idleSince: state.idleSince,
+				};
+			}
 			state.planner = "running-turn";
 			state.saved = false;
 			state.turnAsked = false;
+			break;
+		case "turn-unsent":
+			if (state.gone || state.planner !== "running-turn" || state.unsentTurn?.id !== event.turn) {
+				break;
+			}
+			state.planner = "idle";
+			state.saved = state.unsentTurn.saved;
+			state.savedUnknown = state.unsentTurn.savedUnknown;
+			state.turnEndedAt = state.unsentTurn.turnEndedAt;
+			state.idleSince = state.unsentTurn.idleSince;
+			delete state.unsentTurn;
 			break;
 		case "turn-started":
 			// A closing runner starts no turn (g).
@@ -850,6 +879,7 @@ export function step(
 			if (state.planner !== "running-turn") break;
 			state.planner = "idle";
 			state.saved = false;
+			delete state.unsentTurn;
 			delete state.savedUnknown;
 			state.turnEndedAt = now;
 			state.idleSince = now;

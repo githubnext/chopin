@@ -2980,9 +2980,13 @@ describe("Agent connection AI launches", () => {
 		made = launches(),
 		caused: { by: Payer | undefined } = { by: MEMBER },
 		features = "ai-credentials, turn-launches",
+		turnHeld?: AgentHooks["turnHeld"],
 	) {
 		let { auth, channel } = await linkAuth();
-		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
+		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, {
+			ai: made.ai,
+			turnHeld,
+		});
 		cleanups.push(server.stop);
 		let raw = await rawLink(server.url, undefined, features);
 		raw.send({ type: "attach", version: 1, document: channel.id });
@@ -3281,11 +3285,16 @@ describe("Agent connection AI launches", () => {
 		await raw.closed;
 
 		let caused: { by: Payer | undefined } = { by: MEMBER };
-		let opened = await paying(launches(), caused);
+		let starts = 0;
+		let opened = await paying(launches(), caused, undefined, async () => {
+			starts++;
+			return undefined;
+		});
 		caused.by = undefined;
 		let { refused, order } = await opened.turn();
 		expect(refused).toMatchObject({ code: "no-payer" });
 		expect(order).toEqual([]);
+		expect(starts).toBe(0);
 		opened.raw.send({ type: "detach" });
 		await opened.raw.closed;
 	});

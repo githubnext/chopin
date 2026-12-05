@@ -100,6 +100,8 @@ export type TurnStart =
 	| { kind: "planner"; turn: PlannerTurnId }
 	| { kind: "job"; session: string; turn: string };
 
+export type TurnAdmission = string | { unsent: () => Promise<void> } | undefined;
+
 /**
  * What the server recorded of what a document's Planner ran where it runs now (its pool runner's):
  * the Planner turn begun last and whether its client said it is saved, and the background jobs
@@ -241,7 +243,7 @@ export type LinkOptions = {
 	 * the Planner's own, with the id it will have, or a background job's; and answered once what it is
 	 * decided from is known. Where it may, its runner counts it as running from then.
 	 */
-	turnHeld?(start: TurnStart): Promise<string | undefined>;
+	turnHeld?(start: TurnStart): Promise<TurnAdmission>;
 	/** Its client said whether the Planner turn `turn`, the one it ran last, is saved (`flushed`). */
 	flushed?(turn: PlannerTurnId, flushed: boolean): void;
 	/**
@@ -453,7 +455,7 @@ type Port = {
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
 	/** Why a turn doesn't start on the link now (`LinkOptions.turnHeld`); nothing when it may. */
-	turnHeld(start: TurnStart): Promise<string | undefined>;
+	turnHeld(start: TurnStart): Promise<TurnAdmission>;
 	timeoutMs: number;
 	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
 	startTimeoutMs: number;
@@ -1707,17 +1709,18 @@ class RemoteSession {
 		// From its check until it is sent, or fails to be, the turn is starting: where its runner counted
 		// it as running once its check let it, that holds meanwhile (`AgentLink.turnStarting`).
 		this.#starting = true;
+		let unsent: (() => Promise<void>) | undefined;
 		try {
-			let held = await this.#port.turnHeld(
+			let payer = this.planner.payer?.();
+			await this.#payFor(payer);
+			this.#ready();
+			let admission = await this.#port.turnHeld(
 				plannerTurn
 					? { kind: "planner", turn: plannerTurn }
 					: { kind: "job", session: this.id, turn: id },
 			);
-			if (held) throw new Error(held);
-			this.#ready();
-			// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
-			let payer = this.planner.payer?.();
-			await this.#payFor(payer);
+			if (typeof admission === "string") throw new Error(admission);
+			unsent = admission?.unsent;
 			this.#ready();
 			// A client that did not ask for option previews is not offered the tool that makes their images.
 			let previews = this.#port.features?.includes(AGENT_FEATURES.decisionOptionPreviews);
@@ -1753,7 +1756,7 @@ class RemoteSession {
 				decided: [],
 				reads: new Map(),
 			};
-			let sent = this.#port.send({
+			let message: ServerMessageOf<"turn"> = {
 				type: "turn",
 				session: this.id,
 				turn: turn.id,
@@ -1775,13 +1778,21 @@ class RemoteSession {
 				...(options.responseFormat
 					? { responseFormat: options.responseFormat as ServerMessageOf<"turn">["responseFormat"] }
 					: {}),
-			});
-			if (!sent) throw new Error("The agent connection could not carry this turn.");
+			};
+			unsent = undefined;
+			if (!this.#port.send(message)) {
+				throw new Error("The agent connection could not carry this turn.");
+			}
 			this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
 			this.planner.activeTools = hostNames;
 			this.#current = turn;
 			this.#listen(turn, options.abortSignal);
 			return this.#control(turn);
+		} catch (error) {
+			await unsent?.().catch(err =>
+				console.error("chopin: could not cancel an unsent turn -", err)
+			);
+			throw error;
 		} finally {
 			this.#starting = false;
 		}
