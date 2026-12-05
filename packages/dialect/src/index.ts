@@ -115,7 +115,7 @@ export {
 } from "./nodes/investigation";
 export { $createResearchNode, $isResearchNode, ResearchNode } from "./nodes/research";
 export type { SerializedResearch } from "./nodes/research";
-export { PLAN_STATES } from "./nodes/states";
+export { $restate, PLAN_STATES, registerStateReading } from "./nodes/states";
 
 export {
 	$createQuestionnaireNode,

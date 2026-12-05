@@ -2,7 +2,7 @@ import { createHeadlessEditor } from "@lexical/headless";
 import { createYjsBinding, syncLexicalUpdateToYjs, syncYjsChangesToLexical } from "@lexical/yjs";
 import * as Y from "yjs";
 
-import { registry } from "@chopin/dialect";
+import { registerStateReading, registry } from "@chopin/dialect";
 
 import type { Binding, Provider } from "@lexical/yjs";
 import type { LexicalEditor } from "lexical";
@@ -34,6 +34,7 @@ export function peer(): { editor: LexicalEditor; doc: Y.Doc; binding: Binding } 
 	});
 	let doc = new Y.Doc();
 	let binding = createYjsBinding({ editor, id: "plan", doc, docMap: new Map([["plan", doc]]) });
+	registerStateReading(editor);
 
 	editor.registerUpdateListener(
 		({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {

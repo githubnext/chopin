@@ -32,13 +32,12 @@ import {
 	KEY_DOWN_COMMAND,
 	OUTDENT_CONTENT_COMMAND,
 } from "lexical";
-import { $isCodeBlockNode, $isMathNode } from "@chopin/dialect";
+import { $isCodeBlockNode, $isMathNode, $restate } from "@chopin/dialect";
 
 import { $isDocumentTitle } from "../document-title";
 import { $liveRangeSelection, $syncLiveRangeSelection } from "../live-selection";
 import { isApplePlatform } from "../toolbar/shortcut";
 import { $isBlockHost } from "./block-hosts";
-import { $restate } from "./restate";
 
 import type { LexicalEditor, LexicalNode, SerializedLexicalNode } from "lexical";
 

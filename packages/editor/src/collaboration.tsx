@@ -29,6 +29,7 @@ import {
 } from "@lexical/yjs";
 import { $getNodeByKey, BLUR_COMMAND, COMMAND_PRIORITY_EDITOR, FOCUS_COMMAND } from "lexical";
 import * as Y from "yjs";
+import { registerStateReading } from "@chopin/dialect";
 
 import { collapsed, enclosing } from "./collapse";
 import { registerPlanHistory } from "./history";
@@ -165,6 +166,7 @@ function Collaboration(options: CollaborationOptions) {
 		setCollab({ binding, provider });
 		options.onProvider?.(provider);
 		options.onBinding?.(binding);
+		let stopReading = registerStateReading(editor);
 
 		let stopLocal = editor.registerUpdateListener(
 			({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
@@ -252,6 +254,7 @@ function Collaboration(options: CollaborationOptions) {
 			focus();
 			blur();
 			stopLocal();
+			stopReading();
 			history.dispose();
 			binding.root.getSharedType().unobserveDeep(observer);
 			// Announce the departure while the transport is still up.

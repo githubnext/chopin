@@ -72,6 +72,7 @@ import {
 	$isResearchNode,
 	$isTabNode,
 	$isTabsNode,
+	$restate,
 } from "@chopin/dialect";
 
 import { $isDocumentTitle } from "../document-title";
@@ -79,7 +80,6 @@ import { $liveRangeSelection } from "../live-selection";
 import { isApplePlatform } from "../toolbar/shortcut";
 import { $plainBlock, $serializeBlock } from "./block-keys";
 import { $isBlockHost } from "./block-hosts";
-import { $restate } from "./restate";
 import { leftCode } from "./code-keys";
 
 import type { EditorState, ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";

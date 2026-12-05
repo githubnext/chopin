@@ -11,9 +11,8 @@ import {
 	$isRootNode,
 } from "lexical";
 
-import { $isColumnNode, $isColumnsNode } from "@chopin/dialect";
+import { $isColumnNode, $isColumnsNode, $restate } from "@chopin/dialect";
 import { useElements, useNodeList } from "../node-list";
-import { $restate } from "./restate";
 
 import type { ColumnsNode } from "@chopin/dialect";
 import type { LexicalNode } from "lexical";

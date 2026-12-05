@@ -29,6 +29,7 @@ import {
 	$componentsAround,
 	$createDetailsNode,
 	$isDetailsNode,
+	$restate,
 	componentOf,
 	DETAILS,
 	DetailsNode,
@@ -40,7 +41,6 @@ import { ChevronIcon } from "@chopin/icons";
 import { useElements, useNodeList } from "../node-list";
 import { pastePlainTitle, plainTitle } from "./plain-title";
 import { $isBlockHost } from "./block-hosts";
-import { $restate } from "./restate";
 
 import type { LexicalCommand, LexicalEditor, LexicalNode, NodeKey } from "lexical";
 

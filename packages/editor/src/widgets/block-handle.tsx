@@ -32,7 +32,7 @@ import {
 	KEY_DOWN_COMMAND,
 } from "lexical";
 import { GripIcon } from "@chopin/icons";
-import { $isDetailsNode, $isFigureNode } from "@chopin/dialect";
+import { $isDetailsNode, $isFigureNode, $restate } from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
 import { useTransitionPresence } from "../transition-presence";
@@ -42,7 +42,6 @@ import { $plainBlock } from "./block-keys";
 import { $addCaption, $captionable, $removeCaption } from "./figure";
 import { $addDisclosure, $canDisclose, $removeDisclosure, OPEN_DETAILS_COMMAND } from "./details";
 import { $isBlockHost } from "./block-hosts";
-import { $restate } from "./restate";
 import { $liveRangeSelection } from "../live-selection";
 import {
 	$blockOf,
