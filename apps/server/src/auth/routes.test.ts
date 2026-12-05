@@ -306,13 +306,14 @@ describe("hosted authentication routes", () => {
 		let github = new FakeGitHub();
 		let router = new Router();
 		let revoked: string[] = [];
-		let writing = true;
+		// How many more times this process finds it holds the writer lease.
+		let held = Infinity;
 		let auth = registerAuthRoutes(router, {
 			config: CONFIG,
 			storage,
 			github,
 			clock: () => now,
-			writer: () => writing,
+			writer: () => held-- > 0,
 			onSessionRevoked: async id => {
 				revoked.push(id);
 			},
@@ -422,19 +423,22 @@ describe("hosted authentication routes", () => {
 			}),
 		);
 		expect(refused!.status).toBe(403);
-		// A process past its writer lease can't make a sign-out last: the browser keeps its cookie.
-		writing = false;
-		let unavailable = await router.handle(
-			new Request("https://chopin.test/auth/logout", {
-				method: "POST",
-				headers: { cookie: sessionCookie, origin: "https://chopin.test" },
-			}),
-		);
-		expect(unavailable!.status).toBe(503);
-		expect(unavailable!.headers.get("retry-after")).toBe("1");
-		expect(cookies(unavailable!)).toEqual([]);
-		expect(revoked).toEqual([]);
-		writing = true;
+		// A process past its writer lease can't make a sign-out last: the browser keeps its cookie,
+		// whether the lease ran out before the sign-out or while it ran.
+		for (let checks of [0, 1]) {
+			held = checks;
+			let unavailable = await router.handle(
+				new Request("https://chopin.test/auth/logout", {
+					method: "POST",
+					headers: { cookie: sessionCookie, origin: "https://chopin.test" },
+				}),
+			);
+			expect(unavailable!.status).toBe(503);
+			expect(unavailable!.headers.get("retry-after")).toBe("1");
+			expect(cookies(unavailable!)).toEqual([]);
+			expect(revoked).toEqual([]);
+		}
+		held = Infinity;
 		let logout = await router.handle(
 			new Request("https://chopin.test/auth/logout", {
 				method: "POST",
