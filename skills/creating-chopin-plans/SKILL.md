@@ -95,8 +95,9 @@ row flush h=xl
         lines n=2
 ```
 
-If a wireframe is invalid, Chopin refuses the write and names the failing line number counted
-inside the fence.
+Check wireframe syntax before writing. `create_document` can save a document with an invalid
+wireframe. `update_document` refuses a new or changed invalid fence, but it can return
+`protected-projection` without a wireframe line number.
 
 #### Captioned figures
 
@@ -194,18 +195,18 @@ nor re-approves the graph; coordinate a graph update and approval before expecti
 
 ### Resolve refusals
 
-If the response contains an `issues` array, fix the reported Markdown or wireframe and submit the
+If the response contains an `issues` array, fix the reported Markdown problems and submit the
 corrected update with a new key. For responses with a `code`, use the recovery steps in this table:
 
-| Refusal code           | Why it happened and how to respond                                                                                                                                                                    |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `revision-conflict`    | Collaborators edited the document after your read. Re-read the full document, merge your edit with theirs, and submit with a new idempotency key.                                                     |
-| `idempotency-conflict` | The key was reused with different arguments. Use identical arguments for an uncertain retry, or re-read and pick a new key for a new edit.                                                            |
-| `protected-projection` | A server-owned component was altered or failed reconciliation. Re-read and preserve projections verbatim; if unchanged projections still fail, stop and report the refusal instead of stripping them. |
-| `document-locked`      | An active implementation run holds the lock. Stop document edits and use the implementation revision/graph-release workflow; never fork a copy.                                                       |
-| `document-archived`    | The document is archived. Stop and ask the user whether to restore it rather than restoring or replacing it implicitly.                                                                               |
-| `repository-forbidden` | The caller lacks push/admin access to the repository. Report the access issue rather than recreating elsewhere.                                                                                       |
-| `document-unavailable` | Chopin couldn't find or load the document. Report the error instead of creating a replacement.                                                                                                        |
+| Refusal code           | Why it happened and how to respond                                                                                                                                                                        |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `revision-conflict`    | Collaborators edited the document after your read. Re-read the full document, merge your edit with theirs, and submit with a new idempotency key.                                                         |
+| `idempotency-conflict` | The key was reused with different arguments. Use identical arguments for an uncertain retry, or re-read and pick a new key for a new edit.                                                                |
+| `protected-projection` | Chopin refused the replacement. Re-read and preserve server-owned components verbatim. Check any changed wireframe for invalid syntax. If the refusal persists, report it instead of dropping components. |
+| `document-locked`      | An active implementation run holds the lock. Stop document edits and use the implementation revision/graph-release workflow; never fork a copy.                                                           |
+| `document-archived`    | The document is archived. Stop and ask the user whether to restore it rather than restoring or replacing it implicitly.                                                                                   |
+| `repository-forbidden` | The caller lacks push/admin access to the repository. Report the access issue rather than recreating elsewhere.                                                                                           |
+| `document-unavailable` | Chopin couldn't find or load the document. Report the error instead of creating a replacement.                                                                                                            |
 
 ## Handoff format
 
