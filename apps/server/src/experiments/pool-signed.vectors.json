@@ -15,8 +15,8 @@
 	"keyProof": {
 		"domain": "chopin-pool-key-proof/v1\n",
 		"publicKey": "MmPvxMBMjz7FC9OMUFTJIsndc_n4puyjDDCMx7sKi94",
-		"payload": "eyJleHBpcmVzQXQiOjE3OTg3NTgzMDAwMDAsIm1hY2hpbmVJZCI6Im1hY2hpbmUtMSIsIm5vbmNlIjoiMDEyMzQ1Njc4OSIsInB1YmxpY0tleSI6Ik1tUHZ4TUJNano3RkM5T01VRlRKSXNuZGNfbjRwdXlqRERDTXg3c0tpOTQiLCJwdXJwb3NlIjoicmVnaXN0ZXIta2V5In0",
-		"proof": "LVu6CG3V7R2tvxjJTJuh1cQHDBpKQsBYhu7iFXIEuAxmTgc6CiOomosAHieA88EZ8S47y55XN0pRJhF1YC0gBg"
+		"payload": "eyJleHBpcmVzQXQiOjE3OTg3NTgzMDAwMDAsIm1hY2hpbmVJZCI6Im1hY2hpbmUtMSIsIm5vbmNlIjoiNTEyMzQ1Njc4OSIsInB1YmxpY0tleSI6Ik1tUHZ4TUJNano3RkM5T01VRlRKSXNuZGNfbjRwdXlqRERDTXg3c0tpOTQiLCJwdXJwb3NlIjoicmVnaXN0ZXIta2V5In0",
+		"proof": "Xi7aFxmAmvlJAn78wvGO96GAKCSUsahyKJRtXpVT_1gvBteF4CAMN1Feh_X7TwSqElyrRnVUHqNWwoysT99OAA"
 	},
 	"valid": [
 		{

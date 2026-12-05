@@ -210,6 +210,7 @@ export interface MachineStore {
 		challenge: PoolImageChallenge,
 		now: Date,
 	): Promise<PoolImageReservation>;
+	poolVmCanPair(resourceId: string): Promise<boolean>;
 	registerPoolVm(resourceId: string, vmId: string, createdAt?: Date): Promise<boolean>;
 	removePoolVm(resourceId: string, vmId: string): Promise<boolean>;
 	poolImageChallenge(nonce: string, now: Date): Promise<PoolImageChallenge | undefined>;
@@ -225,7 +226,11 @@ export interface MachineStore {
 	 * live machine paired as it, whose id is returned. One whose machine was revoked or retired
 	 * never pairs again either, and reads as fenced. Fencing one fenced already is no change.
 	 */
-	fenceResource(resourceId: string, now: Date): Promise<{ machineId?: string }>;
+	fenceResource(
+		resourceId: string,
+		now: Date,
+		windows?: boolean,
+	): Promise<{ machineId?: string; uuidRequired?: true }>;
 	get(id: string): Promise<StoredMachine | undefined>;
 	/**
 	 * The machine whose token, or pending token, has this hash. Revoked machines are returned too, so

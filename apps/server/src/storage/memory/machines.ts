@@ -1,7 +1,7 @@
 import type { ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing, PoolVmMappingMissing } from "../errors";
 
-import { machineUser, POOL_IMAGE_CHALLENGE_CAP } from "../model";
+import { machineUser, POOL_IMAGE_CHALLENGE_CAP, POOL_IMAGE_NONCE_QUARANTINE_MS } from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -45,11 +45,12 @@ export class MemoryMachineStore implements MachineStore {
 	/** Each Azure VM that paired by its attestation, with its machine, or was fenced. */
 	#attestations = new Map<
 		string,
-		{ machineId?: string; fencedAt?: Date; supersededVmId?: string }
+		{ machineId?: string; fencedAt?: Date; supersededVmId?: string; windowsFenced?: true }
 	>();
 	#machines = new Map<string, StoredMachine>();
 	#tokens = new Map<string, string>();
 	#poolImageChallenges = new Map<string, PoolImageChallenge & { consumed?: true }>();
+	#usedPairNonces = new Map<string, Date>();
 	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
 	#poolVmTombstones = new Set<string>();
 	constructor(
@@ -70,7 +71,7 @@ export class MemoryMachineStore implements MachineStore {
 		let prior = input.resourceId ? this.#attestations.get(input.resourceId) : undefined;
 		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
 		if (
-			prior && (!challenge || (previous && !previous.revokedAt)
+			prior && (prior.windowsFenced || !challenge || (previous && !previous.revokedAt)
 				|| (!previous?.vmId && prior.supersededVmId !== input.vmId))
 		) {
 			throw conflict(`${input.resourceId} paired or was fenced already`);
@@ -83,7 +84,7 @@ export class MemoryMachineStore implements MachineStore {
 			) {
 				throw new PoolVmMappingMissing();
 			}
-			if (!this.#consumePoolImageChallenge(challenge, input.createdAt)) {
+			if (!this.#consumePairNonce(challenge, input.createdAt)) {
 				throw conflict("pool image challenge no longer usable");
 			}
 			mapping.consumed = true;
@@ -94,6 +95,24 @@ export class MemoryMachineStore implements MachineStore {
 		if (input.resourceId !== undefined) {
 			this.#attestations.set(input.resourceId, { ...prior, machineId: input.id });
 		}
+	}
+	#consumePairNonce(challenge: PoolImageChallengeUse, now: Date): boolean {
+		if (challenge.expiresAt <= now || challenge.documentExpiresAt <= now) return false;
+		let cutoff = now.getTime() - POOL_IMAGE_NONCE_QUARANTINE_MS;
+		let deleted = 0;
+		for (let [nonce, expiresAt] of this.#usedPairNonces) {
+			if (expiresAt.getTime() <= cutoff && this.#usedPairNonces.delete(nonce) && ++deleted === 64) {
+				break;
+			}
+		}
+		if (this.#usedPairNonces.has(challenge.nonce)) return false;
+		this.#usedPairNonces.set(challenge.nonce, new Date(challenge.expiresAt));
+		return true;
+	}
+	async poolVmCanPair(resourceId: string) {
+		let ready = this.#poolVmMappings.get(resourceId);
+		let current = this.#attestations.get(resourceId)?.machineId;
+		return !!ready && !ready.consumed && (!current || !!this.#machines.get(current)?.revokedAt);
 	}
 	#availablePoolImageChallenge(nonce: string, now: Date) {
 		let issued = this.#poolImageChallenges.get(nonce);
@@ -116,12 +135,16 @@ export class MemoryMachineStore implements MachineStore {
 		now: Date,
 	): Promise<PoolImageReservation> {
 		let deleted = 0;
+		let active = 0;
+		let reclaimBefore = now.getTime() - POOL_IMAGE_NONCE_QUARANTINE_MS;
 		for (let [nonce, issued] of this.#poolImageChallenges) {
-			if (issued.expiresAt <= now && this.#poolImageChallenges.delete(nonce) && ++deleted === 64) {
-				break;
+			if (issued.expiresAt > now) active++;
+			else if (deleted < 64 && issued.expiresAt.getTime() <= reclaimBefore) {
+				this.#poolImageChallenges.delete(nonce);
+				deleted++;
 			}
 		}
-		if (this.#poolImageChallenges.size >= POOL_IMAGE_CHALLENGE_CAP) return "full";
+		if (active >= POOL_IMAGE_CHALLENGE_CAP) return "full";
 		if (this.#poolImageChallenges.has(challenge.nonce)) return "collision";
 		this.#poolImageChallenges.set(challenge.nonce, structuredClone(challenge));
 		return "reserved";
@@ -129,11 +152,13 @@ export class MemoryMachineStore implements MachineStore {
 	async registerPoolVm(resourceId: string, vmId: string, createdAt?: Date) {
 		let prior = this.#attestations.get(resourceId);
 		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
-		if (this.#poolVmTombstones.has(vmId) || (previous && !previous.revokedAt)) return false;
-		let legacyFence = previous
-			? (!previous.vmId ? previous.revokedAt : undefined)
-			: prior?.fencedAt;
-		if (legacyFence && (!createdAt || createdAt <= legacyFence)) return false;
+		if (
+			prior?.windowsFenced || this.#poolVmTombstones.has(vmId) || (previous && !previous.revokedAt)
+		) return false;
+		let legacyFence = previous?.vmId
+			? 0
+			: Math.max(prior?.fencedAt?.getTime() ?? 0, previous?.revokedAt?.getTime() ?? 0);
+		if (legacyFence && (!createdAt || createdAt.getTime() <= legacyFence)) return false;
 		let found = this.#poolVmMappings.get(resourceId);
 		if (found) {
 			if (found.vmId !== vmId || found.consumed) return false;
@@ -148,7 +173,7 @@ export class MemoryMachineStore implements MachineStore {
 		let resource = this.#attestations.get(resourceId);
 		if (resource?.machineId && !this.#machines.get(resource.machineId)?.revokedAt) return false;
 		let found = this.#poolVmMappings.get(resourceId);
-		if (found?.vmId && found.vmId !== vmId) return false;
+		if (found && found.vmId !== vmId) return false;
 		if ([...this.#poolVmMappings].some(([id, entry]) => id !== resourceId && entry.vmId === vmId)) {
 			return false;
 		}
@@ -166,7 +191,8 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(machine.id);
 		if (
 			!found || found.owner.kind !== "pool" || found.vmId !== vmId || found.revokedAt
-			|| found.lease || found.spentAt || found.helperPublicKey
+			|| found.lease || found.spentAt
+			|| (found.helperPublicKey !== undefined && found.helperPublicKey !== publicKey)
 			|| hex(found.tokenHash) !== hex(machine.tokenHash)
 		) {
 			return false;
@@ -177,11 +203,19 @@ export class MemoryMachineStore implements MachineStore {
 		found.helperPublicKey = publicKey;
 		return true;
 	}
-	async fenceResource(resourceId: string, now: Date) {
+	async fenceResource(resourceId: string, now: Date, windows = false) {
+		if (windows && this.#poolVmMappings.has(resourceId)) return { uuidRequired: true as const };
 		let found = this.#attestations.get(resourceId);
-		if (!found) this.#attestations.set(resourceId, { fencedAt: new Date(now) });
 		let paired = found?.machineId === undefined ? undefined : this.#machines.get(found.machineId);
-		return paired && !paired.revokedAt ? { machineId: paired.id } : {};
+		if (paired && !paired.revokedAt) return { machineId: paired.id };
+		if (windows) {
+			this.#attestations.set(resourceId, {
+				...found,
+				windowsFenced: true,
+				fencedAt: found?.fencedAt ?? new Date(now),
+			});
+		} else if (!found) this.#attestations.set(resourceId, { fencedAt: new Date(now) });
+		return {};
 	}
 	has(id: string): boolean {
 		return this.#machines.has(id);

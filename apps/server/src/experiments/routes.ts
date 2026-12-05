@@ -93,11 +93,13 @@ import {
 } from "./pool-attestation";
 import {
 	attestPoolImageChallenge,
-	issuePoolImageChallenge,
+	issuePairChallenge,
+	issuePoolKeyChallenge,
 	PoolImageAdmission,
 	poolImageAnswer,
 	PoolImageBusy,
 	poolImagePublicKey,
+	PoolImageTimingRefused,
 	readPoolImageChallenge,
 	registerPoolImageKey,
 } from "./pool-image-challenges";
@@ -210,6 +212,7 @@ type Options = {
 	repositoryStores?: RepositoryStores;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
+	requestSource?: (request: Request) => string | undefined;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
 	changed: (id: string) => void;
 	canMutate?: (id: string) => Promise<boolean>;
@@ -3188,6 +3191,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (answer.ok) await stillAsked(request);
 				return answer;
 			} catch (error) {
+				if (error instanceof PoolImageTimingRefused) {
+					console.warn(
+						`chopin: Azure IMDS document time refused (difference ${error.differenceMs} ms); check clock synchronization`,
+					);
+					let retry = json({
+						error: "attestation-clock",
+						message:
+							"The Azure document's time differs from the server clock. Check clock synchronization and retry the same proof while its challenge is live.",
+					}, 503);
+					retry.headers.set("retry-after", "5");
+					return retry;
+				}
 				if (error instanceof PoolImageBusy || error instanceof PoolVmMappingMissing) {
 					let response = error instanceof PoolImageBusy
 						? json({
@@ -3245,7 +3260,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		json({
 			...versions,
 			...(options.ai?.() && options.planners && auth.machines.durable ? { ai: "chopin" } : {}),
-			...(auth.config.snapshotImages ? { snapshotImages: true } : {}),
+			...(auth.config.snapshotImages ? { snapshotImages: true, snapshotImagesOs: ["linux"] } : {}),
 		}));
 	let imageAdmission = new PoolImageAdmission();
 	if (auth.config.snapshotImages) {
@@ -3316,6 +3331,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		async function snapshotMachineOf(request: Request) {
 			compatible(request, auth.config.origin, recommended);
 			let machine = await machineOf(request);
+			let labels = poolLabels(machine.capabilities);
+			if (labels.ok && labels.labels.os === "windows") {
+				fail(
+					"snapshot-os-unsupported",
+					"Image snapshots are available on Linux pool machines only for now.",
+				);
+			}
 			if (machine.owner.kind !== "pool" || !machine.vmId || !machine.resourceId) {
 				fail("attestation-required");
 			}
@@ -3327,11 +3349,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		route("POST", "/api/connector/pair-challenges", async request => {
 			compatible(request, auth.config.origin, recommended);
-			imageAdmission.issue(auth.clock());
-			let challenge = await issuePoolImageChallenge(store, signing, auth.clock, {
-				purpose: "pair",
-			});
-			return json({ challenge });
+			imageAdmission.pair(options.requestSource?.(request) ?? "unattributed", auth.clock());
+			if (poolLabelsSaid(aboutMachine(request).capabilities).os !== "linux") {
+				fail(
+					"snapshot-os-unsupported",
+					"Image snapshots are available on Linux pool machines only for now.",
+				);
+			}
+			let asked = z.strictObject({ resourceId: z.string().min(1).max(1024) }).safeParse(
+				await body(request, 2048),
+			);
+			let vm = asked.success && virtualMachine(asked.data.resourceId);
+			let config = auth.config.poolAttestation;
+			if (
+				!vm || !config || !allowedPoolVm(config, vm) || !await store.poolVmCanPair(vm.resourceId)
+			) {
+				throw new PoolVmMappingMissing();
+			}
+			return json({ challenge: issuePairChallenge(signing, vm.resourceId, auth.clock()) });
 		});
 		route("POST", "/api/connector/register-key-challenges", async request => {
 			let { machine } = await snapshotMachineOf(request);
@@ -3346,8 +3381,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			}
 			imageAdmission.issue(auth.clock());
-			let challenge = await issuePoolImageChallenge(store, signing, auth.clock, {
-				purpose: "register-key",
+			let challenge = await issuePoolKeyChallenge(store, signing, auth.clock, {
 				machineId: machine.id,
 				publicKey: key.data,
 			});
@@ -3362,7 +3396,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let { issued, fields } = await readPoolImageChallenge(
 				store,
 				signing.publicKey,
-				"register-key",
+				{ purpose: "register-key" },
 				challenge,
 				now,
 			);
@@ -3405,7 +3439,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// counts it before it first connects.
 		let capabilities = aboutMachine(request).capabilities;
 		if (asked && typeof asked === "object" && "attestation" in asked) {
-			if (auth.config.snapshotImages) {
+			if (auth.config.snapshotImages && poolLabelsSaid(capabilities).os === "linux") {
 				let parsed = attestedPairingSchema.extend(poolImageAnswer.partial().shape).parse(asked);
 				let proof = poolImageAnswer.safeParse(parsed);
 				if (!proof.success) fail("attestation-invalid");
@@ -3480,8 +3514,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	) {
 		let config = auth.config.poolAttestation;
 		if (!config) fail("attestation-disabled");
-		// Before its VM pairs, which it does once ever.
-		poolLabelsSaid(capabilities);
+		let { os } = poolLabelsSaid(capabilities);
 		let keys = tenantKeys ??= options.tenantKeys ?? remoteTenantKeys();
 		let vm;
 		try {
@@ -3501,12 +3534,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Its row of pool attestations, written with the machine's, is the gate: storage refuses a
 		// second pairing of one VM, however close, and one of a fenced VM.
 		let verified;
-		if (auth.config.snapshotImages) {
+		if (auth.config.snapshotImages && os === "linux") {
 			if (!proof) fail("attestation-invalid");
 			let { issued } = await readPoolImageChallenge(
 				auth.storage.machines,
 				auth.config.snapshotImages.signing.publicKey,
-				"pair",
+				{ purpose: "pair", resourceId: vm.resourceId },
 				proof.challenge,
 				auth.clock(),
 			);
@@ -4749,14 +4782,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * it, so `invalid-request` for one that names no virtual machine, which would fence none.
 	 */
 	route("POST", "/api/pool/attestations/fence", async request => {
-		if (auth.config.snapshotImages) fail("not-found");
-		await scalerOrOperator(request);
-		let { resourceId } = z.object({ resourceId: z.string().min(1).max(1024) }).strict().parse(
-			await body(request),
-		);
+		let who = await scalerOrOperator(request);
+		let schema = z.strictObject({ resourceId: z.string().min(1).max(1024) });
+		let asked = await body(request);
+		if (auth.config.snapshotImages) {
+			let windows = schema.extend({ os: z.literal("windows") }).safeParse(asked);
+			if (who.kind !== "scaler" || !windows.success) {
+				fail(
+					"snapshot-uuid-required",
+					"Fence Linux pool VMs by UUID with DELETE /api/pool/attestations/mappings.",
+				);
+			}
+		}
+		let { resourceId } = (auth.config.snapshotImages ? schema.strip() : schema).parse(asked);
 		let vm = virtualMachine(resourceId);
 		if (!vm) fail("invalid-request");
-		let fenced = await auth.storage.machines.fenceResource(vm.resourceId, auth.clock());
+		let fenced = await auth.storage.machines.fenceResource(
+			vm.resourceId,
+			auth.clock(),
+			!!auth.config.snapshotImages,
+		);
+		if (fenced.uuidRequired) {
+			fail(
+				"snapshot-uuid-required",
+				"Fence Linux pool VMs by UUID with DELETE /api/pool/attestations/mappings.",
+			);
+		}
 		if (fenced.machineId) {
 			return json({ error: "attestation-in-use", machine: fenced.machineId }, 409);
 		}
@@ -4926,6 +4977,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function poolLabelsSaid(capabilities: readonly string[] | undefined) {
 		let found = poolLabels(capabilities);
 		if (!found.ok) fail("pool-labels-invalid", found.problem);
+		return found.labels;
 	}
 	/**
 	 * The pool now, per OS: its runners (leased, not yet spent), its spares (connected, taking work,

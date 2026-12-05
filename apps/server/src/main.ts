@@ -4189,6 +4189,7 @@ machinePlanners = config.agent && config.harness === "remote"
 	? new MachinePlanners({ ...hostedAuth, machineMay, lease: heldLease })
 	: undefined;
 experiments = registerExperimentRoutes(router, hostedAuth, {
+	requestSource: request => server?.requestIP(request)?.address,
 	ai: () => aiCredentials,
 	...(machineStores ? { machineStores } : {}),
 	...(repositoryStores ? { repositoryStores } : {}),
