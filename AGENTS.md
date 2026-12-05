@@ -7,7 +7,7 @@ Chopin is an experimental collaborative authoring system: several people and a h
 - **New to this repo?** Follow [Run locally](README.md#run-locally) for prerequisites, GitHub App setup, `.env`, PostgreSQL, and starting Chopin locally.
 - **Changing cross-package behavior?** Read [README.md](README.md) for product framing and [Architecture](docs/architecture.md) first.
 - **Changing UI or interface copy?** Read [design guidance](apps/web/DESIGN.md) first. Design jigs are temporary local artifacts—keep them out of commits and pull requests.
-- **Writing or auditing documentation?** Follow [Local style](#local-style) and the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`).
+- **Writing or auditing documentation?** Follow [Local style](#local-style) and the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) that Atomic 0.11.0 and later bundles (`skill://technical-documentation`, or `/skill:technical-documentation`).
 - **Opening a PR or fixing CI?** Use the [PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
 
 Key technical references:
@@ -396,7 +396,7 @@ Run `bun run fix` after code edits and inspect its changes. For documentation ed
 Chopin splits writing rules by surface:
 
 - **Interface copy** (every word rendered in the web app, including the reasons in `packages/protocol/reasons.ts`): [`apps/web/DESIGN.md`](apps/web/DESIGN.md) governs.
-- **Documentation** (docs pages, READMEs, CLI help text, and PR descriptions): the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) governs, with the following Chopin rules taking precedence:
+- **Documentation** (docs pages, READMEs, CLI help text, and PR descriptions): the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) bundled with Atomic (`skill://technical-documentation`) governs, with the following Chopin rules taking precedence:
   - **Terminology:** The terminology list under [Coding conventions](#coding-conventions) (**Planner**, **coding agent**, **GitHub App for Chopin**, **room**, and **document** rather than **plan**) overrides word-list rule W7.
   - **Spelling:** Use American English (W8), except `cancelled`, which is Chopin's house form (W8 deferred for `cancelled` only). Mixed British forms (`colour`, `behaviour`) in prose are findings; code identifiers and CSS stay untouched.
   - **Headings:** Use sentence case (S1 agrees with local style).
