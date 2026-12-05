@@ -57,7 +57,11 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		this.deps.assertLease(lease);
 		let held = this.#holds.get(key(hold));
 		if (held && held.holder === hold.holder) {
-			held.until = new Date(hold.until);
+			if (
+				held.resolved || held.until <= hold.now || held.documentId !== hold.documentId
+				|| held.operation !== hold.operation || held.epoch !== hold.epoch
+			) return false;
+			if (hold.until > held.until) held.until = new Date(hold.until);
 			return true;
 		}
 		if (held && held.until > hold.now) return false;
@@ -75,7 +79,12 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		let held = this.#held(input, ["create"]);
 		if (!held) return undefined;
 		this.#holds.delete(key(input));
-		if (!this.deps.channelExists(held.documentId)) return undefined;
+		if (!this.deps.channelExists(held.documentId)) {
+			// GitHub made the branch anew for a document that is gone: nobody's claim on it stands.
+			this.#owners.delete(key(input));
+			this.#leave(input, () => false);
+			return undefined;
+		}
 		let owner = { documentId: held.documentId, sha: input.sha, epoch: ++this.#epoch };
 		this.#owners.set(key(input), owner);
 		this.#leave(input, branch => branch.documentId === held.documentId);

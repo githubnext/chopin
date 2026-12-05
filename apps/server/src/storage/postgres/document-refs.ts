@@ -108,8 +108,14 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				await this.fence(sql, lease);
 				let held = await this.#hold(sql, hold);
 				if (held && held.holder === hold.holder) {
+					if (
+						held.resolved || new Date(held.until) <= hold.now
+						|| held.documentId !== hold.documentId || held.operation !== hold.operation
+						|| held.epoch !== hold.epoch
+					) return false;
 					await sql`
-						UPDATE document_ref_holds SET until = ${hold.until}, fencing = ${lease.fencing}
+						UPDATE document_ref_holds
+						SET until = GREATEST(until, ${hold.until}), fencing = ${lease.fencing}
 						WHERE repository_id = ${hold.repositoryId} AND ref = ${hold.ref}
 					`;
 					return true;
@@ -155,7 +161,12 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 						fencing = EXCLUDED.fencing
 					RETURNING document_id AS "documentId", sha, epoch
 				`;
-				if (!row) return undefined;
+				if (!row) {
+					// GitHub made the branch anew for a document that is gone: nobody's claim on it stands.
+					await sql`DELETE FROM document_refs WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}`;
+					await this.#leaveAll(sql, input);
+					return undefined;
+				}
 				await this.#leaveOthers(sql, input, held.documentId);
 				return owner(row);
 			}));

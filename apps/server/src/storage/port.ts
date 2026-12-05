@@ -928,7 +928,8 @@ export interface DocumentRefStore {
 	/**
 	 * Holds `ref` for `hold` until `until`: true, unless another holder has it and their `until` is
 	 * still after `now`. Taking it over from an expired hold whose outcome was never recorded
-	 * settles that outcome as unknown first. The same holder taking it again only moves `until`.
+	 * settles that outcome as unknown first. The same holder taking it again for the same document,
+	 * operation and epoch, while its hold is unexpired and unsettled, only moves `until` later.
 	 */
 	take(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
 	/** Nothing of the operation reached GitHub, or GitHub refused it: lets the branch go. */
@@ -936,7 +937,8 @@ export interface DocumentRefStore {
 	/**
 	 * GitHub said ok to the held creation, at `sha`: its document alone owns the branch from now,
 	 * in a new epoch, the branch leaves every other document's pull-request branches, and the hold
-	 * ends. Nothing is recorded, and undefined, unless `holder` holds a creation of the branch.
+	 * ends. Nothing is recorded, and undefined, unless `holder` holds a creation of the branch. If
+	 * that document is gone, nobody's claim on the branch stands, and undefined.
 	 */
 	created(
 		lease: Lease,

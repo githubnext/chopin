@@ -182,11 +182,69 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 						until: LATER,
 					}),
 				).toBe(true);
+				// A holder can't reuse its hold for another operation, or move its time earlier.
+				for (
+					let changed of [
+						{ documentId: second },
+						{ operation: "delete" as const },
+						{ epoch: 2 },
+					]
+				) {
+					expect(
+						await refs.take(lease, {
+							...at,
+							holder,
+							documentId: first,
+							operation: "create",
+							...changed,
+							now: NOW,
+							until: LATER,
+						}),
+					).toBe(false);
+				}
+				expect(
+					await refs.take(lease, {
+						...at,
+						holder,
+						documentId: first,
+						operation: "create",
+						now: NOW,
+						until: NOW,
+					}),
+				).toBe(true);
 				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(false);
 				await refs.release(lease, { ...at, holder: other });
 				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(false);
 				await refs.release(lease, { ...at, holder });
 				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(true);
+				// A holder can't keep a hold past its time, or one already settled.
+				let expired = await held(storage, lease, { ...at, ref: `${ref}-late` }, first, "update", 1);
+				expect(
+					await refs.take(lease, {
+						...at,
+						ref: `${ref}-late`,
+						holder: expired,
+						documentId: first,
+						operation: "update",
+						epoch: 1,
+						now: LATER,
+						until: LATER,
+					}),
+				).toBe(false);
+				let settled = await held(storage, lease, { ...at, ref: `${ref}-lost` }, first, "update", 1);
+				await refs.unknown(lease, { ...at, ref: `${ref}-lost`, holder: settled });
+				expect(
+					await refs.take(lease, {
+						...at,
+						ref: `${ref}-lost`,
+						holder: settled,
+						documentId: first,
+						operation: "update",
+						epoch: 1,
+						now: NOW,
+						until: LATER,
+					}),
+				).toBe(false);
 				// Past its holder's time, anyone may take it.
 				expect(
 					await refs.take(lease, {
@@ -460,7 +518,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 		test("a deleted document's claims go with it", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
+				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
 				let at = { repositoryId, ref };
 				let mine = (await refs.created(lease, {
@@ -473,13 +531,30 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					holder: await held(storage, lease, at, first, "pull-request", mine.epoch),
 					pullRequest: 2,
 				});
-				let creating = await held(storage, lease, { ...at, ref: `${ref}-2` }, first, "create");
+				// The second document owns another branch, which the first is about to create anew.
+				let other = { repositoryId, ref: `${ref}-2` };
+				let theirs = (await refs.created(lease, {
+					...other,
+					holder: await held(storage, lease, other, second, "create"),
+					sha: A2,
+				}))!;
+				await refs.addPullRequestBranch(lease, {
+					...other,
+					holder: await held(storage, lease, other, second, "pull-request", theirs.epoch),
+					pullRequest: 5,
+				});
+				let creating = await held(storage, lease, other, first, "create");
+
 				expect(await storage.channels.delete({ id: first, lease })).toHaveLength(1);
 				expect(await refs.owner(at)).toBeUndefined();
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 2 }))
 					.toBeUndefined();
-				// A creation GitHub confirms after its document was deleted owns nothing.
-				expect(await refs.created(lease, { ...at, ref: `${ref}-2`, holder: creating, sha: A1 }))
+				// GitHub confirms the creation after its document was deleted: it owns nothing, and the
+				// branch's earlier claims end with it.
+				expect(await refs.created(lease, { ...other, holder: creating, sha: A1 })).toBeUndefined();
+				expect(await refs.owner(other)).toBeUndefined();
+				expect(await refs.inPullRequestBranches({ ...other, documentId: second })).toBe(false);
+				expect(await refs.pullRequestBranch({ documentId: second, repositoryId, pullRequest: 5 }))
 					.toBeUndefined();
 			} finally {
 				await storage.close();
