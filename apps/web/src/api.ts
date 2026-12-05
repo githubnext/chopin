@@ -301,7 +301,26 @@ export async function resetAgent(id: string): Promise<void> {
 	if (!result.ok) throw new ApiError(`agent reset failed (${result.status})`, result.status);
 }
 
+/** How many times signing out is asked for while the server answers it can't make it last yet. */
+const LOGOUT_TRIES = 5;
+
+/**
+ * Signs out. A 503 is a server that can't make the sign-out last yet, as one handing over to the
+ * next: it is asked again, after the wait it names (Retry-After) or a growing one, a few times, and
+ * this resolves only once a server signed out, so nothing says signed out before one did.
+ */
 export async function logout(): Promise<void> {
-	let result = await fetch("/auth/logout", { method: "POST" });
-	if (!result.ok) throw new ApiError(`logout failed (${result.status})`, result.status);
+	for (let attempt = 1;; attempt++) {
+		let result = await fetch("/auth/logout", { method: "POST" });
+		if (result.ok) return;
+		if (result.status !== 503 || attempt >= LOGOUT_TRIES) {
+			throw new ApiError(`logout failed (${result.status})`, result.status);
+		}
+		let header = result.headers.get("retry-after");
+		let named = header === null || header.trim() === "" ? Number.NaN : Number(header);
+		let wait = Number.isFinite(named) && named >= 0
+			? Math.min(named, 8) * 1_000
+			: Math.min(8_000, 500 * 2 ** (attempt - 1));
+		await new Promise(resolve => setTimeout(resolve, wait));
+	}
 }

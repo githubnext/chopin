@@ -306,11 +306,13 @@ describe("hosted authentication routes", () => {
 		let github = new FakeGitHub();
 		let router = new Router();
 		let revoked: string[] = [];
+		let writing = true;
 		let auth = registerAuthRoutes(router, {
 			config: CONFIG,
 			storage,
 			github,
 			clock: () => now,
+			writer: () => writing,
 			onSessionRevoked: async id => {
 				revoked.push(id);
 			},
@@ -420,6 +422,19 @@ describe("hosted authentication routes", () => {
 			}),
 		);
 		expect(refused!.status).toBe(403);
+		// A process past its writer lease can't make a sign-out last: the browser keeps its cookie.
+		writing = false;
+		let unavailable = await router.handle(
+			new Request("https://chopin.test/auth/logout", {
+				method: "POST",
+				headers: { cookie: sessionCookie, origin: "https://chopin.test" },
+			}),
+		);
+		expect(unavailable!.status).toBe(503);
+		expect(unavailable!.headers.get("retry-after")).toBe("1");
+		expect(cookies(unavailable!)).toEqual([]);
+		expect(revoked).toEqual([]);
+		writing = true;
 		let logout = await router.handle(
 			new Request("https://chopin.test/auth/logout", {
 				method: "POST",

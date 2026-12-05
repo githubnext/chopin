@@ -314,6 +314,35 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
 	});
 
+	it("answers a sign-out a process past its writer lease can't make last as unavailable, so the browser keeps its cookie and asks the next writer", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		let revoked: string[] = [];
+		let writer = true;
+		let leaving = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => writer,
+			revokeToken: async token => {
+				revoked.push(token);
+			},
+		});
+		expect(await leaving.authenticate(request)).toBeDefined();
+		writer = false;
+		await expect(leaving.revoke(request)).rejects.toMatchObject({ failure: "unavailable" });
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		// The next writer takes the same sign-out, and it lasts.
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			revokeToken: async token => {
+				revoked.push(token);
+			},
+		});
+		expect(await taking.revoke(request)).toBe(issued.id);
+		await taking.revocations();
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(revoked).toEqual([grant.accessToken]);
+		expect(await new Sessions(storage, true, clock, { persistence }).restoreSealed()).toBe(0);
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);

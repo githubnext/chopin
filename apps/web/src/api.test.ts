@@ -15,6 +15,41 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 });
 
+describe("signing out", () => {
+	it("asks again, as told, while the server can't make the sign-out last yet, and is done only once it did", async () => {
+		let asked = 0;
+		globalThis.fetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				expect([String(input), init?.method]).toEqual(["/auth/logout", "POST"]);
+				asked++;
+				return asked < 3
+					? new Response(null, { status: 503, headers: { "retry-after": "0" } })
+					: new Response(null, { status: 204 });
+			},
+			{ preconnect: originalFetch.preconnect },
+		) as typeof fetch;
+		await Api.logout();
+		expect(asked).toBe(3);
+	});
+
+	it("says it failed once the server still can't, after a few tries, and never on another refusal", async () => {
+		let asked = 0;
+		globalThis.fetch = Object.assign(async () => {
+			asked++;
+			return new Response(null, { status: 503, headers: { "retry-after": "0" } });
+		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
+		await expect(Api.logout()).rejects.toMatchObject({ status: 503 });
+		expect(asked).toBe(5);
+		asked = 0;
+		globalThis.fetch = Object.assign(async () => {
+			asked++;
+			return new Response(null, { status: 403 });
+		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
+		await expect(Api.logout()).rejects.toMatchObject({ status: 403 });
+		expect(asked).toBe(1);
+	});
+});
+
 describe("document lifecycle API", () => {
 	it("omits the removed standalone research workspace contracts", () => {
 		for (
