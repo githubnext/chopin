@@ -136,3 +136,16 @@ test keys, published on purpose; never use them for anything else. It contains:
   to verify at, if it differs from `now`, and sometimes a `note` saying what's wrong with it. Some are signed by
   `signingKey` over a payload that isn't canonical JSON, isn't a JSON object, or has no integer `expiresAt`, so a
   verifier that skips step 6 or step 8 accepts them.
+
+## Shared corpus
+
+`apps/server/src/experiments/pool-signed.corpus.json` holds 500 envelopes that every verifier must decide the same
+way. Run it in your implementation's tests, and copy the file byte for byte when it changes. It contains:
+
+- `trustedKeys`: the one key to trust, the published test signing key;
+- `now`: the time at which to verify;
+- `cases`: each envelope as the JSON text a verifier reads, with its verdict for the purposes `record` and `pair`.
+  A verdict is a refusal reason, or the `expiresAt` and fields the verifier accepts.
+
+The cases cover every refusal reason and the limits on size, depth, encoding and expiry. A lone surrogate appears
+only as a `\uXXXX` escape inside an envelope's text, so the file itself is well-formed Unicode.
