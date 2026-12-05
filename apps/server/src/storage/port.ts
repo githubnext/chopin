@@ -887,88 +887,90 @@ export interface GitHubRefusalStore {
 export type RepositoryRef = { repositoryId: string; ref: string };
 
 /**
+ * What a hold on a branch is for: a push command the git proxy sends GitHub (a creation, a
+ * compare-and-swap update or delete, a fast-forward of a pull-request branch), or a pull-request
+ * write that depends on who owns the branch.
+ */
+export type RefOperation = "create" | "update" | "delete" | "fast-forward" | "pull-request";
+
+/**
+ * A hold on a branch for one operation of one document, written before the operation is sent to
+ * GitHub. `epoch` is the epoch of the document's record the operation was decided against, where it
+ * read one.
+ */
+export type RefHold = RepositoryRef & {
+	holder: string;
+	documentId: string;
+	operation: RefOperation;
+	epoch?: number;
+};
+
+/**
  * What Chopin's git proxy decides a push by: which document owns each branch it pushed
  * (`owned(doc, ref)`), and which branches are a document's pull-request branches
  * (`prBranches(doc)`), keyed by repository ID and full ref name (`refs/heads/…`).
  *
- * A push to a branch, or a pull-request write that depends on who owns it, first takes the branch
- * (`take`), so no other push or write is decided or sent to GitHub until it ends. Ownership is then
- * recorded only from GitHub's answer `ok`, by the holder of the branch, and the record lets the
- * branch go. A lost answer records nothing and keeps the branch taken until `until`, so a request
- * still on its way to GitHub can't race the next one.
+ * Every push command, and every pull-request write that depends on who owns a branch, first holds
+ * the branch (`take`), recording the operation before it is sent to GitHub. Its outcome is then
+ * recorded by its holder alone, once: `created`, `updated`, `deleted` and `addPullRequestBranch`
+ * from GitHub's ok, `release` when nothing reached GitHub, `unknown` when the answer was lost. A
+ * hold whose holder never recorded an outcome (its process stopped) is settled as unknown by
+ * whoever takes the branch after it expires, before they read any claim. An unknown outcome grants
+ * nothing and ends every claim it can no longer vouch for, and its hold stays until it expires, so a
+ * request still on its way to GitHub can't race the next one.
  *
- * Also the staging refs the proxy pushes packs to, recorded before each push, so a sweep can
- * delete one a crash left. Writes are fenced by the writer lease.
+ * Also the staging refs the proxy uploads packs to before any branch moves, recorded before each
+ * upload, so a sweep can delete one a crash left. Writes are fenced by the writer lease.
  */
 export interface DocumentRefStore {
 	/** The document that owns `ref`, if any. */
 	owner(ref: RepositoryRef): Promise<DocumentRefOwner | undefined>;
 	/**
-	 * Takes `ref` for one push or write by `holder` until `until`: true, unless another holder has
-	 * it and `until` of theirs is still after `now`.
+	 * Holds `ref` for `hold` until `until`: true, unless another holder has it and their `until` is
+	 * still after `now`. Taking it over from an expired hold whose outcome was never recorded
+	 * settles that outcome as unknown first. The same holder taking it again only moves `until`.
 	 */
-	take(
-		lease: Lease,
-		input: RepositoryRef & { holder: string; now: Date; until: Date },
-	): Promise<boolean>;
-	/** Lets `ref` go, if `holder` still has it. */
+	take(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
+	/** Nothing of the operation reached GitHub, or GitHub refused it: lets the branch go. */
 	release(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
 	/**
-	 * GitHub said ok to `documentId`'s creation of `ref` at `sha`: it alone owns the branch from
-	 * now, in a new epoch, the branch leaves every other document's pull-request branches, and
-	 * `holder` lets it go. Nothing is recorded, and undefined, unless `holder` still has the branch.
+	 * GitHub said ok to the held creation, at `sha`: its document alone owns the branch from now,
+	 * in a new epoch, the branch leaves every other document's pull-request branches, and the hold
+	 * ends. Nothing is recorded, and undefined, unless `holder` holds a creation of the branch.
 	 */
 	created(
 		lease: Lease,
-		input: RepositoryRef & { holder: string; documentId: string; sha: string },
+		input: RepositoryRef & { holder: string; sha: string },
 	): Promise<DocumentRefOwner | undefined>;
 	/**
-	 * GitHub said ok to `documentId`'s compare-and-swap of `ref` from `old` to `sha`: recorded, and
-	 * true, only while `holder` has the branch and the document's record is still `old` in `epoch`.
-	 * `holder` lets it go.
+	 * GitHub said ok to the held compare-and-swap from `old` to `sha`: recorded, and true, only
+	 * while its document's record is still `old` in the epoch the hold names. The hold ends.
 	 */
 	updated(
 		lease: Lease,
-		input: RepositoryRef & {
-			holder: string;
-			documentId: string;
-			old: string;
-			sha: string;
-			epoch: number;
-		},
+		input: RepositoryRef & { holder: string; old: string; sha: string },
 	): Promise<boolean>;
 	/**
-	 * GitHub said ok to `documentId`'s delete of `ref` at `old`: while `holder` has the branch, the
-	 * document's record goes if it is still `old` in `epoch`, and the branch leaves its own
-	 * pull-request branches. `holder` lets it go.
+	 * GitHub said ok to the held delete at `old`: the document's record goes if it is still `old` in
+	 * the hold's epoch, the branch leaves the document's own pull-request branches, and the hold
+	 * ends.
 	 */
-	deleted(
-		lease: Lease,
-		input: RepositoryRef & { holder: string; documentId: string; old: string; epoch: number },
-	): Promise<void>;
+	deleted(lease: Lease, input: RepositoryRef & { holder: string; old: string }): Promise<void>;
 	/**
-	 * GitHub's answer to `documentId`'s push to `ref` was lost, so nobody knows whose push set the
-	 * branch now. After a creation, no document keeps a record of it and it leaves every document's
-	 * pull-request branches. After an update or a delete, the document's own record goes while it is
-	 * still `epoch`, and after a delete the branch also leaves its own pull-request branches. The
-	 * branch stays taken until the holder's `until`.
+	 * GitHub's answer to the held operation was lost, so nobody knows whose push set the branch now.
+	 * After a creation, no document keeps a claim on the branch: no record and no pull-request
+	 * branch. After an update, a delete or a fast-forward, the document keeps none: neither its
+	 * record nor its pull-request branches for it. After a pull-request write, claims stay as they
+	 * were. The hold stays until its `until`.
 	 */
-	unknown(
-		lease: Lease,
-		input: RepositoryRef & {
-			documentId: string;
-			command: "create" | "update" | "delete";
-			epoch?: number;
-		},
-	): Promise<void>;
+	unknown(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
 	/**
-	 * The pull request `pullRequest`, opened for `documentId` from `ref`: recorded, and true, only
-	 * while the document owns `ref` (and, given `epoch`, in that epoch), in one step with any
-	 * creation of the branch by another document.
+	 * The held pull-request write opened `pullRequest` from the branch: recorded, and true, only
+	 * while the hold's document owns the branch in the epoch the hold names. The hold ends.
 	 */
 	addPullRequestBranch(
 		lease: Lease,
-		input: RepositoryRef & { documentId: string; pullRequest: number; epoch?: number },
+		input: RepositoryRef & { holder: string; pullRequest: number },
 	): Promise<boolean>;
 	/** Forgets `documentId`'s pull request `pullRequest`, whatever its branch. */
 	dropPullRequestBranch(
@@ -981,7 +983,7 @@ export interface DocumentRefStore {
 	): Promise<{ ref: string } | undefined>;
 	/** Whether `ref` is one of `documentId`'s pull-request branches, or a branch it owns. */
 	inPullRequestBranches(input: RepositoryRef & { documentId: string }): Promise<boolean>;
-	/** Records a staging ref before the proxy pushes to it. */
+	/** Records a staging ref before the proxy uploads a pack to it. */
 	staging(lease: Lease, staged: GitStagingRef): Promise<void>;
 	/** The proxy deleted a staging ref, or GitHub doesn't have it. */
 	unstaged(lease: Lease, ref: RepositoryRef): Promise<void>;

@@ -1,5 +1,5 @@
 import type { DocumentRefOwner, GitStagingRef, Lease } from "../model";
-import type { DocumentRefStore, RepositoryRef } from "../port";
+import type { DocumentRefStore, RefHold, RepositoryRef } from "../port";
 
 type PullRequestBranch = {
 	documentId: string;
@@ -7,6 +7,7 @@ type PullRequestBranch = {
 	pullRequest: number;
 	ref: string;
 };
+type Held = RefHold & { until: Date; resolved: boolean };
 
 function key(ref: RepositoryRef) {
 	return JSON.stringify([ref.repositoryId, ref.ref]);
@@ -20,7 +21,7 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 	#owners = new Map<string, DocumentRefOwner>();
 	#pullRequests: PullRequestBranch[] = [];
 	#staged = new Map<string, GitStagingRef>();
-	#taken = new Map<string, { holder: string; until: Date }>();
+	#holds = new Map<string, Held>();
 	#epoch = 0;
 	constructor(
 		private deps: { channelExists: (id: string) => boolean; assertLease: (lease: Lease) => void },
@@ -30,107 +31,104 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 			branch.repositoryId !== ref.repositoryId || branch.ref !== ref.ref || keep(branch)
 		);
 	}
-	#owns(input: RepositoryRef & { documentId: string; epoch?: number }) {
-		let owner = this.#owners.get(key(input));
-		return !!owner && owner.documentId === input.documentId
-			&& (input.epoch === undefined || owner.epoch === input.epoch);
+	/** The unsettled hold `holder` has on `ref`, if it has one. */
+	#held(ref: RepositoryRef & { holder: string }, operation?: RefHold["operation"][]) {
+		let held = this.#holds.get(key(ref));
+		if (!held || held.holder !== ref.holder || held.resolved) return undefined;
+		if (operation && !operation.includes(held.operation)) return undefined;
+		return held;
 	}
-	/** Whether `holder` has `ref`; if so, lets it go. */
-	#letGo(ref: RepositoryRef & { holder: string }) {
-		if (this.#taken.get(key(ref))?.holder !== ref.holder) return false;
-		this.#taken.delete(key(ref));
-		return true;
+	/** Ends every claim an operation whose outcome nobody knows could have made stale. */
+	#settleUnknown(held: Held) {
+		if (held.operation === "pull-request") return;
+		if (held.operation === "create") {
+			this.#owners.delete(key(held));
+			this.#leave(held, () => false);
+			return;
+		}
+		if (this.#owners.get(key(held))?.documentId === held.documentId) this.#owners.delete(key(held));
+		this.#leave(held, branch => branch.documentId !== held.documentId);
 	}
 	async owner(ref: RepositoryRef) {
 		let owner = this.#owners.get(key(ref));
 		return owner && { ...owner };
 	}
-	async take(lease: Lease, input: RepositoryRef & { holder: string; now: Date; until: Date }) {
+	async take(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
 		this.deps.assertLease(lease);
-		let taken = this.#taken.get(key(input));
-		if (taken && taken.holder !== input.holder && taken.until > input.now) return false;
-		this.#taken.set(key(input), { holder: input.holder, until: new Date(input.until) });
+		let held = this.#holds.get(key(hold));
+		if (held && held.holder === hold.holder) {
+			held.until = new Date(hold.until);
+			return true;
+		}
+		if (held && held.until > hold.now) return false;
+		if (held && !held.resolved) this.#settleUnknown(held);
+		let { now: _, ...kept } = hold;
+		this.#holds.set(key(hold), { ...kept, until: new Date(hold.until), resolved: false });
 		return true;
 	}
 	async release(lease: Lease, input: RepositoryRef & { holder: string }) {
 		this.deps.assertLease(lease);
-		this.#letGo(input);
+		if (this.#held(input)) this.#holds.delete(key(input));
 	}
-	async created(
-		lease: Lease,
-		input: RepositoryRef & { holder: string; documentId: string; sha: string },
-	) {
+	async created(lease: Lease, input: RepositoryRef & { holder: string; sha: string }) {
 		this.deps.assertLease(lease);
-		if (!this.deps.channelExists(input.documentId)) {
-			throw new Error(`document ${input.documentId} does not exist`);
-		}
-		if (!this.#letGo(input)) return undefined;
-		let owner = { documentId: input.documentId, sha: input.sha, epoch: ++this.#epoch };
+		let held = this.#held(input, ["create"]);
+		if (!held) return undefined;
+		this.#holds.delete(key(input));
+		if (!this.deps.channelExists(held.documentId)) return undefined;
+		let owner = { documentId: held.documentId, sha: input.sha, epoch: ++this.#epoch };
 		this.#owners.set(key(input), owner);
-		this.#leave(input, branch => branch.documentId === input.documentId);
+		this.#leave(input, branch => branch.documentId === held.documentId);
 		return { ...owner };
 	}
-	async updated(
-		lease: Lease,
-		input: RepositoryRef & {
-			holder: string;
-			documentId: string;
-			old: string;
-			sha: string;
-			epoch: number;
-		},
-	) {
+	async updated(lease: Lease, input: RepositoryRef & { holder: string; old: string; sha: string }) {
 		this.deps.assertLease(lease);
-		if (!this.#letGo(input)) return false;
+		let held = this.#held(input, ["update"]);
+		if (!held) return false;
+		this.#holds.delete(key(input));
 		let owner = this.#owners.get(key(input));
-		if (!this.#owns(input) || owner!.sha !== input.old) return false;
-		this.#owners.set(key(input), { ...owner!, sha: input.sha });
+		if (
+			!owner || owner.documentId !== held.documentId || owner.epoch !== held.epoch
+			|| owner.sha !== input.old
+		) return false;
+		this.#owners.set(key(input), { ...owner, sha: input.sha });
 		return true;
 	}
-	async deleted(
-		lease: Lease,
-		input: RepositoryRef & { holder: string; documentId: string; old: string; epoch: number },
-	) {
+	async deleted(lease: Lease, input: RepositoryRef & { holder: string; old: string }) {
 		this.deps.assertLease(lease);
-		if (!this.#letGo(input)) return;
-		if (this.#owns(input) && this.#owners.get(key(input))!.sha === input.old) {
-			this.#owners.delete(key(input));
-		}
-		this.#leave(input, branch => branch.documentId !== input.documentId);
+		let held = this.#held(input, ["delete"]);
+		if (!held) return;
+		this.#holds.delete(key(input));
+		let owner = this.#owners.get(key(input));
+		if (
+			owner && owner.documentId === held.documentId && owner.epoch === held.epoch
+			&& owner.sha === input.old
+		) this.#owners.delete(key(input));
+		this.#leave(input, branch => branch.documentId !== held.documentId);
 	}
-	async unknown(
-		lease: Lease,
-		input: RepositoryRef & {
-			documentId: string;
-			command: "create" | "update" | "delete";
-			epoch?: number;
-		},
-	) {
+	async unknown(lease: Lease, input: RepositoryRef & { holder: string }) {
 		this.deps.assertLease(lease);
-		if (input.command === "create") {
-			this.#owners.delete(key(input));
-			this.#leave(input, () => false);
-			return;
-		}
-		if (input.epoch !== undefined && this.#owns({ ...input, epoch: input.epoch })) {
-			this.#owners.delete(key(input));
-		}
-		if (input.command === "delete") {
-			this.#leave(input, branch => branch.documentId !== input.documentId);
-		}
+		let held = this.#held(input);
+		if (!held) return;
+		this.#settleUnknown(held);
+		held.resolved = true;
 	}
 	async addPullRequestBranch(
 		lease: Lease,
-		input: RepositoryRef & { documentId: string; pullRequest: number; epoch?: number },
+		input: RepositoryRef & { holder: string; pullRequest: number },
 	) {
 		this.deps.assertLease(lease);
-		if (!this.#owns(input)) return false;
+		let held = this.#held(input, ["pull-request"]);
+		if (!held) return false;
+		this.#holds.delete(key(input));
+		let owner = this.#owners.get(key(input));
+		if (!owner || owner.documentId !== held.documentId || owner.epoch !== held.epoch) return false;
 		this.#pullRequests = this.#pullRequests.filter(branch =>
-			branch.documentId !== input.documentId || branch.repositoryId !== input.repositoryId
+			branch.documentId !== held.documentId || branch.repositoryId !== input.repositoryId
 			|| branch.pullRequest !== input.pullRequest
 		);
 		this.#pullRequests.push({
-			documentId: input.documentId,
+			documentId: held.documentId,
 			repositoryId: input.repositoryId,
 			pullRequest: input.pullRequest,
 			ref: input.ref,
@@ -157,7 +155,7 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		return found && { ref: found.ref };
 	}
 	async inPullRequestBranches(input: RepositoryRef & { documentId: string }) {
-		return this.#owns(input)
+		return this.#owners.get(key(input))?.documentId === input.documentId
 			|| this.#pullRequests.some(branch =>
 				branch.documentId === input.documentId && branch.repositoryId === input.repositoryId
 				&& branch.ref === input.ref

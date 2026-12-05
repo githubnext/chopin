@@ -5,7 +5,7 @@ import { StorageError } from "./errors";
 
 import type { StorageFactory } from "./contract-support";
 import type { Lease } from "./model";
-import type { StorageAdapter } from "./port";
+import type { RefOperation, StorageAdapter } from "./port";
 
 const A1 = "a".repeat(40);
 const A2 = "b".repeat(40);
@@ -31,13 +31,29 @@ async function twoDocuments(storage: StorageAdapter) {
 	return { first, second, repositoryId, ref, lease };
 }
 
-/** Takes `ref` as `holder` for a push and returns the holder, failing the test if it is busy. */
-async function taken(storage: StorageAdapter, lease: Lease, repositoryId: string, ref: string) {
+/** Holds `ref` for `operation` of `documentId` and returns the holder, failing the test if busy. */
+async function held(
+	storage: StorageAdapter,
+	lease: Lease,
+	at: { repositoryId: string; ref: string },
+	documentId: string,
+	operation: RefOperation,
+	epoch?: number,
+	now = NOW,
+	until = SOON,
+) {
 	let holder = contractId("push");
 	expect(
-		await storage.documentRefs.take(lease, { repositoryId, ref, holder, now: NOW, until: SOON }),
-	)
-		.toBe(true);
+		await storage.documentRefs.take(lease, {
+			...at,
+			holder,
+			documentId,
+			operation,
+			...(epoch === undefined ? {} : { epoch }),
+			now,
+			until,
+		}),
+	).toBe(true);
 	return holder;
 }
 
@@ -48,115 +64,92 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				expect(await refs.owner({ repositoryId, ref })).toBeUndefined();
+				let at = { repositoryId, ref };
+				expect(await refs.owner(at)).toBeUndefined();
 
-				let holder = await taken(storage, lease, repositoryId, ref);
 				let mine = await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder,
-					documentId: first,
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
 					sha: A1,
 				});
 				expect(mine).toEqual({ documentId: first, sha: A1, epoch: mine!.epoch });
-				expect(await refs.owner({ repositoryId, ref })).toEqual(mine);
+				expect(await refs.owner(at)).toEqual(mine);
 				expect(
 					await refs.addPullRequestBranch(lease, {
-						repositoryId,
-						ref,
-						documentId: first,
+						...at,
+						holder: await held(storage, lease, at, first, "pull-request", mine!.epoch),
 						pullRequest: 7,
 					}),
 				).toBe(true);
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: first })).toBe(
-					true,
-				);
+				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 7 }))
+					.toEqual({ ref });
 
 				// The second document recreates it at the very same commit: the branch is its alone now.
-				let other = await taken(storage, lease, repositoryId, ref);
 				let theirs = await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder: other,
-					documentId: second,
+					...at,
+					holder: await held(storage, lease, at, second, "create"),
 					sha: A1,
 				});
 				expect(theirs!.epoch).toBeGreaterThan(mine!.epoch);
-				expect(await refs.owner({ repositoryId, ref })).toEqual(theirs);
+				expect(await refs.owner(at)).toEqual(theirs);
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 7 }))
 					.toBeUndefined();
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: first })).toBe(
-					false,
-				);
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: second })).toBe(
-					true,
-				);
+				expect(await refs.inPullRequestBranches({ ...at, documentId: first })).toBe(false);
+				expect(await refs.inPullRequestBranches({ ...at, documentId: second })).toBe(true);
 
-				// The first document's push decided before that creation records nothing.
-				let late = await taken(storage, lease, repositoryId, ref);
+				// The first document's push decided against its record before that creation records nothing.
 				expect(
 					await refs.updated(lease, {
-						repositoryId,
-						ref,
-						holder: late,
-						documentId: first,
+						...at,
+						holder: await held(storage, lease, at, first, "update", mine!.epoch),
 						old: A1,
 						sha: A2,
-						epoch: mine!.epoch,
 					}),
 				).toBe(false);
-				expect(await refs.owner({ repositoryId, ref })).toEqual(theirs);
+				expect(await refs.owner(at)).toEqual(theirs);
 			} finally {
 				await storage.close();
 			}
 		});
 
-		test("moves a record only from the document's own last push, in its epoch, by the holder", async () => {
+		test("moves a record only by its own update hold, from its last push, in its epoch", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				let holder = await taken(storage, lease, repositoryId, ref);
-				let mine =
-					(await refs.created(lease, { repositoryId, ref, holder, documentId: first, sha: A1 }))!;
-				let move = (holder: string, documentId: string, old: string, epoch: number) =>
-					refs.updated(lease, { repositoryId, ref, holder, documentId, old, sha: A3, epoch });
+				let at = { repositoryId, ref };
+				let mine = (await refs.created(lease, {
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
+					sha: A1,
+				}))!;
 
-				// Nobody holds the branch: nothing is recorded.
-				expect(await move(contractId("push"), first, A1, mine.epoch)).toBe(false);
-				expect(await move(await taken(storage, lease, repositoryId, ref), second, A1, mine.epoch))
+				// Nobody holds the branch, or it is held for something else: nothing is recorded.
+				expect(await refs.updated(lease, { ...at, holder: contractId("push"), old: A1, sha: A3 }))
 					.toBe(false);
-				expect(await move(await taken(storage, lease, repositoryId, ref), first, A2, mine.epoch))
-					.toBe(false);
-				expect(
-					await move(await taken(storage, lease, repositoryId, ref), first, A1, mine.epoch + 1),
-				)
-					.toBe(false);
-				expect(await refs.owner({ repositoryId, ref })).toEqual(mine);
+				let deleting = await held(storage, lease, at, first, "delete", mine.epoch);
+				expect(await refs.updated(lease, { ...at, holder: deleting, old: A1, sha: A3 })).toBe(
+					false,
+				);
+				await refs.release(lease, { ...at, holder: deleting });
+				for (
+					let [documentId, old, epoch] of [
+						[second, A1, mine.epoch],
+						[first, A2, mine.epoch],
+						[first, A1, mine.epoch + 1],
+					] as const
+				) {
+					let holder = await held(storage, lease, at, documentId, "update", epoch);
+					expect(await refs.updated(lease, { ...at, holder, old, sha: A3 })).toBe(false);
+				}
+				expect(await refs.owner(at)).toEqual(mine);
 
-				let push = await taken(storage, lease, repositoryId, ref);
-				expect(
-					await refs.updated(lease, {
-						repositoryId,
-						ref,
-						holder: push,
-						documentId: first,
-						old: A1,
-						sha: A2,
-						epoch: mine.epoch,
-					}),
-				).toBe(true);
-				expect(await refs.owner({ repositoryId, ref })).toEqual({ ...mine, sha: A2 });
-				// Recording let the branch go.
-				expect(
-					await refs.take(lease, {
-						repositoryId,
-						ref,
-						holder: contractId("push"),
-						now: NOW,
-						until: SOON,
-					}),
-				).toBe(true);
+				let holder = await held(storage, lease, at, first, "update", mine.epoch);
+				expect(await refs.updated(lease, { ...at, holder, old: A1, sha: A2 })).toBe(true);
+				expect(await refs.owner(at)).toEqual({ ...mine, sha: A2 });
+				// Recording ended the hold, and it records once.
+				expect(await refs.updated(lease, { ...at, holder, old: A2, sha: A3 })).toBe(false);
+				await held(storage, lease, at, second, "create");
 			} finally {
 				await storage.close();
 			}
@@ -165,46 +158,48 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 		test("one holder at a time, until it lets go or its time runs out", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { repositoryId, ref, lease } = await twoDocuments(storage);
+				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				let holder = await taken(storage, lease, repositoryId, ref);
+				let at = { repositoryId, ref };
+				let holder = await held(storage, lease, at, first, "create");
 				let other = contractId("push");
-				expect(await refs.take(lease, { repositoryId, ref, holder: other, now: NOW, until: LATER }))
-					.toBe(false);
-				// The same holder may take it again, to wait longer.
-				expect(await refs.take(lease, { repositoryId, ref, holder, now: NOW, until: LATER })).toBe(
-					true,
-				);
-				expect(
-					await refs.take(lease, { repositoryId, ref, holder: other, now: SOON, until: LATER }),
-				)
-					.toBe(false);
-				await refs.release(lease, { repositoryId, ref, holder: other });
-				expect(
-					await refs.take(lease, { repositoryId, ref, holder: other, now: SOON, until: LATER }),
-				)
-					.toBe(false);
-				await refs.release(lease, { repositoryId, ref, holder });
-				expect(
-					await refs.take(lease, { repositoryId, ref, holder: other, now: SOON, until: LATER }),
-				)
-					.toBe(true);
-				// Past its holder's time, anyone may take it.
-				let third = contractId("push");
-				expect(
-					await refs.take(lease, { repositoryId, ref, holder: third, now: LATER, until: LATER }),
-				)
-					.toBe(true);
-				// Other branches are free.
+				let theirs = {
+					...at,
+					holder: other,
+					documentId: second,
+					operation: "create" as const,
+					until: LATER,
+				};
+				expect(await refs.take(lease, { ...theirs, now: NOW })).toBe(false);
+				// The same holder may hold it longer.
 				expect(
 					await refs.take(lease, {
-						repositoryId,
-						ref: `${ref}-tools`,
-						holder: other,
+						...at,
+						holder,
+						documentId: first,
+						operation: "create",
 						now: NOW,
-						until: SOON,
+						until: LATER,
 					}),
 				).toBe(true);
+				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(false);
+				await refs.release(lease, { ...at, holder: other });
+				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(false);
+				await refs.release(lease, { ...at, holder });
+				expect(await refs.take(lease, { ...theirs, now: SOON })).toBe(true);
+				// Past its holder's time, anyone may take it.
+				expect(
+					await refs.take(lease, {
+						...at,
+						holder: contractId("push"),
+						documentId: first,
+						operation: "create",
+						now: LATER,
+						until: LATER,
+					}),
+				).toBe(true);
+				// Other branches are free.
+				await held(storage, lease, { repositoryId, ref: `${ref}-tools` }, second, "create");
 			} finally {
 				await storage.close();
 			}
@@ -215,198 +210,205 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				let holder = await taken(storage, lease, repositoryId, ref);
-				let mine =
-					(await refs.created(lease, { repositoryId, ref, holder, documentId: first, sha: A1 }))!;
+				let at = { repositoryId, ref };
+				let mine = (await refs.created(lease, {
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
+					sha: A1,
+				}))!;
 				await refs.addPullRequestBranch(lease, {
-					repositoryId,
-					ref,
-					documentId: first,
+					...at,
+					holder: await held(storage, lease, at, first, "pull-request", mine.epoch),
 					pullRequest: 3,
 				});
 
 				// Another document's delete of a branch it doesn't own records nothing.
 				await refs.deleted(lease, {
-					repositoryId,
-					ref,
-					holder: await taken(storage, lease, repositoryId, ref),
-					documentId: second,
+					...at,
+					holder: await held(storage, lease, at, second, "delete", mine.epoch),
 					old: A1,
-					epoch: mine.epoch,
 				});
-				expect(await refs.owner({ repositoryId, ref })).toEqual(mine);
+				expect(await refs.owner(at)).toEqual(mine);
+				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 3 }))
+					.toEqual({ ref });
 
 				await refs.deleted(lease, {
-					repositoryId,
-					ref,
-					holder: await taken(storage, lease, repositoryId, ref),
-					documentId: first,
+					...at,
+					holder: await held(storage, lease, at, first, "delete", mine.epoch),
 					old: A1,
-					epoch: mine.epoch,
 				});
-				expect(await refs.owner({ repositoryId, ref })).toBeUndefined();
+				expect(await refs.owner(at)).toBeUndefined();
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 3 }))
 					.toBeUndefined();
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: first })).toBe(
-					false,
-				);
+				expect(await refs.inPullRequestBranches({ ...at, documentId: first })).toBe(false);
 			} finally {
 				await storage.close();
 			}
 		});
 
-		test("a lost answer grants nothing and leaves no claim it can't vouch for", async () => {
+		test("a lost answer grants nothing and ends every claim it can't vouch for", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				let holder = await taken(storage, lease, repositoryId, ref);
-				let mine =
-					(await refs.created(lease, { repositoryId, ref, holder, documentId: first, sha: A1 }))!;
-				await refs.addPullRequestBranch(lease, {
-					repositoryId,
-					ref,
-					documentId: first,
-					pullRequest: 4,
+				let owned = async (documentId: string, branch: string, pullRequest: number) => {
+					let at = { repositoryId, ref: branch };
+					let made = (await refs.created(lease, {
+						...at,
+						holder: await held(storage, lease, at, documentId, "create"),
+						sha: A1,
+					}))!;
+					await refs.addPullRequestBranch(lease, {
+						...at,
+						holder: await held(storage, lease, at, documentId, "pull-request", made.epoch),
+						pullRequest,
+					});
+					return made;
+				};
+				let claims = async (documentId: string, branch: string, pullRequest: number) => ({
+					owner: (await refs.owner({ repositoryId, ref: branch }))?.documentId,
+					pullRequest: await refs.pullRequestBranch({ documentId, repositoryId, pullRequest }),
+					fastForward: await refs.inPullRequestBranches({ repositoryId, ref: branch, documentId }),
 				});
+				let none = { owner: undefined, pullRequest: undefined, fastForward: false };
 
-				// An update whose answer was lost: the document no longer owns the branch, and the push
-				// keeps it taken until its time runs out.
-				let lost = await taken(storage, lease, repositoryId, ref);
-				await refs.unknown(lease, {
-					repositoryId,
-					ref,
-					documentId: first,
-					command: "update",
-					epoch: mine.epoch,
-				});
-				expect(await refs.owner({ repositoryId, ref })).toBeUndefined();
-				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 4 }))
-					.toEqual({ ref });
-				expect(
-					await refs.take(lease, {
-						repositoryId,
-						ref,
-						holder: contractId("push"),
-						now: NOW,
-						until: SOON,
-					}),
-				).toBe(false);
-				await refs.release(lease, { repositoryId, ref, holder: lost });
+				// An update, a delete or a fast-forward: the document keeps no claim, neither its
+				// record nor its pull-request branch, and the branch stays held until its time runs out.
+				for (let [n, operation] of (["update", "delete", "fast-forward"] as const).entries()) {
+					let branch = `${ref}-${operation}`;
+					let at = { repositoryId, ref: branch };
+					let made = await owned(first, branch, 10 + n);
+					let holder = await held(storage, lease, at, first, operation, made.epoch);
+					await refs.unknown(lease, { ...at, holder });
+					expect(await claims(first, branch, 10 + n)).toEqual(none);
+					expect(
+						await refs.take(lease, {
+							...at,
+							holder: contractId("push"),
+							documentId: second,
+							operation: "create",
+							now: NOW,
+							until: SOON,
+						}),
+					).toBe(false);
+					// Settled once: its own late answer records nothing.
+					expect(await refs.updated(lease, { ...at, holder, old: A1, sha: A2 })).toBe(false);
+					await held(storage, lease, at, second, "create", undefined, SOON, LATER);
+				}
 
-				// A creation whose answer was lost: nobody keeps a record or a pull-request branch of it.
-				let again = await taken(storage, lease, repositoryId, ref);
-				let theirs = (await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder: again,
-					documentId: second,
-					sha: A2,
-				}))!;
-				await refs.addPullRequestBranch(lease, {
-					repositoryId,
-					ref,
-					documentId: second,
-					pullRequest: 5,
-				});
-				await refs.unknown(lease, { repositoryId, ref, documentId: first, command: "create" });
-				expect(await refs.owner({ repositoryId, ref })).toBeUndefined();
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: second })).toBe(
-					false,
-				);
+				// A creation: nobody keeps a claim on the branch.
+				let theirs = await owned(second, ref, 20);
+				let creating = await held(storage, lease, { repositoryId, ref }, first, "create");
+				await refs.unknown(lease, { repositoryId, ref, holder: creating });
+				expect(await claims(second, ref, 20)).toEqual(none);
 				expect(theirs.documentId).toBe(second);
 
-				// A delete whose answer was lost also ends the document's own pull-request branches.
-				let third = await taken(storage, lease, repositoryId, `${ref}-2`);
-				let next = (await refs.created(lease, {
-					repositoryId,
-					ref: `${ref}-2`,
-					holder: third,
-					documentId: first,
+				// A pull-request write: claims stay as they were.
+				let branch = `${ref}-pull-request`;
+				let at = { repositoryId, ref: branch };
+				let made = await owned(first, branch, 30);
+				let writing = await held(storage, lease, at, first, "pull-request", made.epoch);
+				await refs.unknown(lease, { ...at, holder: writing });
+				expect(await claims(first, branch, 30)).toEqual({
+					owner: first,
+					pullRequest: { ref: branch },
+					fastForward: true,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a hold whose holder stopped is settled as unknown before anyone else uses the branch", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
+				let refs = storage.documentRefs;
+				let at = { repositoryId, ref };
+				let mine = (await refs.created(lease, {
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
 					sha: A1,
 				}))!;
 				await refs.addPullRequestBranch(lease, {
-					repositoryId,
-					ref: `${ref}-2`,
-					documentId: first,
-					pullRequest: 6,
+					...at,
+					holder: await held(storage, lease, at, first, "pull-request", mine.epoch),
+					pullRequest: 4,
 				});
-				await refs.unknown(lease, {
-					repositoryId,
-					ref: `${ref}-2`,
-					documentId: first,
-					command: "delete",
-					epoch: next.epoch,
-				});
-				expect(await refs.owner({ repositoryId, ref: `${ref}-2` })).toBeUndefined();
-				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 6 }))
+				// A push was sent to GitHub, and its process stopped before recording anything.
+				let stopped = await held(storage, lease, at, first, "update", mine.epoch);
+				expect(await refs.owner(at)).toEqual(mine);
+
+				// Past its time, the next holder's take settles it first: the document's claims end.
+				let next = await held(storage, lease, at, second, "create", undefined, SOON, LATER);
+				expect(await refs.owner(at)).toBeUndefined();
+				expect(await refs.inPullRequestBranches({ ...at, documentId: first })).toBe(false);
+				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 4 }))
 					.toBeUndefined();
+
+				// The stopped holder's late answers change nothing, whatever they say.
+				expect(await refs.updated(lease, { ...at, holder: stopped, old: A1, sha: A2 })).toBe(false);
+				await refs.unknown(lease, { ...at, holder: stopped });
+				await refs.release(lease, { ...at, holder: stopped });
+				let theirs = await refs.created(lease, { ...at, holder: next, sha: A3 });
+				expect(theirs).toEqual({ documentId: second, sha: A3, epoch: theirs!.epoch });
+				expect(await refs.created(lease, { ...at, holder: stopped, sha: A1 })).toBeUndefined();
+				await refs.deleted(lease, { ...at, holder: stopped, old: A3 });
+				expect(await refs.owner(at)).toEqual(theirs);
 			} finally {
 				await storage.close();
 			}
 		});
 
-		test("records a pull request only while the document owns its branch, in the epoch it read", async () => {
+		test("records a pull request only by its own hold, while the document owns its branch in that epoch", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
+				let at = { repositoryId, ref };
 				expect(
 					await refs.addPullRequestBranch(lease, {
-						repositoryId,
-						ref,
-						documentId: first,
+						...at,
+						holder: await held(storage, lease, at, first, "pull-request", 1),
 						pullRequest: 8,
 					}),
 				).toBe(false);
 				let mine = (await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder: await taken(storage, lease, repositoryId, ref),
-					documentId: first,
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
 					sha: A1,
 				}))!;
-				// Read ownership, then another document creates the branch before the add.
+				// Ownership was read, then another document created the branch before the hold.
 				await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder: await taken(storage, lease, repositoryId, ref),
-					documentId: second,
+					...at,
+					holder: await held(storage, lease, at, second, "create"),
 					sha: A1,
 				});
 				expect(
 					await refs.addPullRequestBranch(lease, {
-						repositoryId,
-						ref,
-						documentId: first,
-						pullRequest: 8,
-						epoch: mine.epoch,
-					}),
-				).toBe(false);
-				expect(
-					await refs.addPullRequestBranch(lease, {
-						repositoryId,
-						ref,
-						documentId: first,
+						...at,
+						holder: await held(storage, lease, at, first, "pull-request", mine.epoch),
 						pullRequest: 8,
 					}),
 				).toBe(false);
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 8 }))
 					.toBeUndefined();
+				// A push's hold records no pull request.
+				let theirs = (await refs.owner(at))!;
+				let pushing = await held(storage, lease, at, second, "update", theirs.epoch);
+				expect(await refs.addPullRequestBranch(lease, { ...at, holder: pushing, pullRequest: 9 }))
+					.toBe(false);
+				await refs.release(lease, { ...at, holder: pushing });
 
-				let theirs = await refs.owner({ repositoryId, ref });
 				expect(
 					await refs.addPullRequestBranch(lease, {
-						repositoryId,
-						ref,
-						documentId: second,
+						...at,
+						holder: await held(storage, lease, at, second, "pull-request", theirs.epoch),
 						pullRequest: 9,
-						epoch: theirs!.epoch,
 					}),
 				).toBe(true);
 				expect(await refs.pullRequestBranch({ documentId: second, repositoryId, pullRequest: 9 }))
 					.toEqual({ ref });
-				// Only that document's pull request: another document asking for it gets nothing.
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 9 }))
 					.toBeUndefined();
 				await refs.dropPullRequestBranch(lease, {
@@ -421,16 +423,14 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				});
 				expect(await refs.pullRequestBranch({ documentId: second, repositoryId, pullRequest: 9 }))
 					.toBeUndefined();
-				// It still owns the branch, so the branch is still one of its pull-request branches.
-				expect(await refs.inPullRequestBranches({ repositoryId, ref, documentId: second })).toBe(
-					true,
-				);
+				// It still owns the branch, so the branch is still one it may fast-forward.
+				expect(await refs.inPullRequestBranches({ ...at, documentId: second })).toBe(true);
 			} finally {
 				await storage.close();
 			}
 		});
 
-		test("keeps staging refs from before their push until they are gone, oldest first", async () => {
+		test("keeps staging refs from before their upload until they are gone, oldest first", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { repositoryId, lease } = await twoDocuments(storage);
@@ -446,39 +446,40 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				await refs.staging(lease, staged(2, SOON));
 				await refs.staging(lease, staged(1, NOW));
 				await refs.staging(lease, staged(1, LATER));
-				let left = (await refs.stagedBefore(LATER, 1000)).filter(row => row.ref.startsWith(prefix));
-				expect(left).toEqual([staged(1, NOW), staged(2, SOON)]);
-				expect((await refs.stagedBefore(SOON, 1000)).filter(row => row.ref.startsWith(prefix)))
-					.toEqual([staged(1, NOW)]);
+				let mine = async (before: Date) =>
+					(await refs.stagedBefore(before, 1000)).filter(row => row.ref.startsWith(prefix));
+				expect(await mine(LATER)).toEqual([staged(1, NOW), staged(2, SOON)]);
+				expect(await mine(SOON)).toEqual([staged(1, NOW)]);
 				await refs.unstaged(lease, { repositoryId, ref: `${prefix}/1` });
-				expect((await refs.stagedBefore(LATER, 1000)).filter(row => row.ref.startsWith(prefix)))
-					.toEqual([staged(2, SOON)]);
+				expect(await mine(LATER)).toEqual([staged(2, SOON)]);
 			} finally {
 				await storage.close();
 			}
 		});
 
-		test("a deleted document's records go with it", async () => {
+		test("a deleted document's claims go with it", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
-				await refs.created(lease, {
-					repositoryId,
-					ref,
-					holder: await taken(storage, lease, repositoryId, ref),
-					documentId: first,
+				let at = { repositoryId, ref };
+				let mine = (await refs.created(lease, {
+					...at,
+					holder: await held(storage, lease, at, first, "create"),
 					sha: A1,
-				});
+				}))!;
 				await refs.addPullRequestBranch(lease, {
-					repositoryId,
-					ref,
-					documentId: first,
+					...at,
+					holder: await held(storage, lease, at, first, "pull-request", mine.epoch),
 					pullRequest: 2,
 				});
+				let creating = await held(storage, lease, { ...at, ref: `${ref}-2` }, first, "create");
 				expect(await storage.channels.delete({ id: first, lease })).toHaveLength(1);
-				expect(await refs.owner({ repositoryId, ref })).toBeUndefined();
+				expect(await refs.owner(at)).toBeUndefined();
 				expect(await refs.pullRequestBranch({ documentId: first, repositoryId, pullRequest: 2 }))
+					.toBeUndefined();
+				// A creation GitHub confirms after its document was deleted owns nothing.
+				expect(await refs.created(lease, { ...at, ref: `${ref}-2`, holder: creating, sha: A1 }))
 					.toBeUndefined();
 			} finally {
 				await storage.close();
@@ -490,40 +491,26 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 			try {
 				let { first, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
+				let at = { repositoryId, ref };
 				await storage.leases.release(lease);
 				let holder = contractId("push");
 				for (
 					let write of [
-						() => refs.take(lease, { repositoryId, ref, holder, now: NOW, until: SOON }),
-						() => refs.release(lease, { repositoryId, ref, holder }),
-						() => refs.created(lease, { repositoryId, ref, holder, documentId: first, sha: A1 }),
 						() =>
-							refs.updated(lease, {
-								repositoryId,
-								ref,
+							refs.take(lease, {
+								...at,
 								holder,
 								documentId: first,
-								old: A1,
-								sha: A2,
-								epoch: 1,
+								operation: "create",
+								now: NOW,
+								until: SOON,
 							}),
-						() =>
-							refs.deleted(lease, {
-								repositoryId,
-								ref,
-								holder,
-								documentId: first,
-								old: A1,
-								epoch: 1,
-							}),
-						() => refs.unknown(lease, { repositoryId, ref, documentId: first, command: "create" }),
-						() =>
-							refs.addPullRequestBranch(lease, {
-								repositoryId,
-								ref,
-								documentId: first,
-								pullRequest: 1,
-							}),
+						() => refs.release(lease, { ...at, holder }),
+						() => refs.created(lease, { ...at, holder, sha: A1 }),
+						() => refs.updated(lease, { ...at, holder, old: A1, sha: A2 }),
+						() => refs.deleted(lease, { ...at, holder, old: A1 }),
+						() => refs.unknown(lease, { ...at, holder }),
+						() => refs.addPullRequestBranch(lease, { ...at, holder, pullRequest: 1 }),
 						() =>
 							refs.dropPullRequestBranch(lease, {
 								documentId: first,

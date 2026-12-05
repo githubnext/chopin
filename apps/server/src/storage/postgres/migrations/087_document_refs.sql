@@ -1,12 +1,13 @@
 -- What Chopin's git proxy decides a push by. document_refs is the document that owns each branch it
--- pushed through the proxy: the commit GitHub said the branch holds after that document's last push,
--- recorded only from GitHub's answer "ok". Every creation the proxy sees succeed takes a new epoch
--- from document_ref_epochs, so a record a push was decided against is never moved after anyone else
+-- pushed through the proxy: the commit GitHub confirmed for that document's last push, recorded only
+-- from GitHub's answer "ok". Chopin assigns a new epoch from document_ref_epochs whenever it records a
+-- creation GitHub confirmed, so a record a push was decided against is never moved after anyone else
 -- created the branch again, even at the same commit. document_pull_request_branches is each
 -- document's pull requests and their branches, recorded only while the document owns the branch.
--- document_ref_locks holds a branch for one push, so no other push or pull-request write is decided
--- or sent until it ends. git_staging_refs is each staging ref the proxy pushes a pack to, written
--- before the push and deleted with the ref, so a sweep can delete one a crash left. Additive: an
+-- document_ref_holds is the one operation on a branch in flight: written before it is sent to GitHub,
+-- and settled by its holder, or as unknown by whoever takes the branch after it expires.
+-- git_staging_refs is each staging ref the proxy uploads a pack to before any branch moves, written
+-- before the upload and deleted with the ref, so a sweep can delete one a crash left. Additive: an
 -- earlier release never reads them.
 CREATE SEQUENCE document_ref_epochs;
 
@@ -31,11 +32,16 @@ CREATE TABLE document_pull_request_branches (
 );
 CREATE INDEX document_pull_request_branches_ref ON document_pull_request_branches (repository_id, ref);
 
-CREATE TABLE document_ref_locks (
+CREATE TABLE document_ref_holds (
 	repository_id text NOT NULL,
 	ref text NOT NULL CHECK (ref LIKE 'refs/heads/%'),
 	holder text NOT NULL,
+	document_id text NOT NULL,
+	operation text NOT NULL
+		CHECK (operation IN ('create', 'update', 'delete', 'fast-forward', 'pull-request')),
+	epoch bigint CHECK (epoch >= 1),
 	until timestamptz NOT NULL,
+	resolved boolean NOT NULL DEFAULT false,
 	fencing bigint NOT NULL CHECK (fencing >= 1),
 	PRIMARY KEY (repository_id, ref)
 );
