@@ -261,6 +261,7 @@ Snapshots are off until you set it. A value Chopin can't use also leaves them of
   - Each blob goes only with the ETag it was listed with, so one written since stays.
   - A prefix whose listing Chopin can't fully read keeps everything.
   - A name starting with `_`, such as a repository's bases, is never a document's.
+  - On an account with a hierarchical namespace, it deletes the files first, then the empty folders, deepest first, and the document's own folder last. A folder that something was written to since stays.
   - An archived document's files stay. Nothing is deleted for age.
 - **Account settings:**
   - shared-key access off and public access off;

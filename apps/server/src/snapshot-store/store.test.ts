@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
 import { fakeAzure as azure } from "./fake-azure.test-fixtures";
-import { SNAPSHOT_SAS_MS, SnapshotStore, snapshotStoreConfig } from "./store";
+import {
+	SNAPSHOT_SAS_MS,
+	snapshotCorrelation,
+	SnapshotStore,
+	snapshotStoreConfig,
+	SnapshotStoreError,
+} from "./store";
 
 describe("SNAPSHOT_STORE_URL", () => {
 	test("leaves the feature off without it", () => {
@@ -83,6 +89,16 @@ describe("a document's snapshot credential", () => {
 		now += 3 * 60 * 60_000;
 		await store.grant(["repo", "d"], now + 600_000);
 		expect(asked.filter(url => url.includes("userdelegationkey"))).toHaveLength(2);
+	});
+
+	test("refuses a correlation ID that isn't a GUID, which Azure would refuse", async () => {
+		let store = new SnapshotStore(config, { fetch: azure().fetch, now: () => Date.now() });
+		await expect(store.grant(["repo", "doc"], Date.now() + 60_000, "not-a-guid")).rejects.toThrow(
+			SnapshotStoreError,
+		);
+		await expect(
+			store.grant(["repo", "doc"], Date.now() + 60_000, snapshotCorrelation("m", "doc")),
+		).resolves.toBeDefined();
 	});
 
 	test("refuses a prefix that isn't plain ids, and a launch credential already ended", async () => {
