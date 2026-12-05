@@ -68,6 +68,8 @@ const AI_RETRY_MS = 60_000;
  */
 export const REPLACED_LAUNCH_GRACE_MS = 2 * 60_000;
 const REVALIDATE_EVERY_MS = 5 * 60_000;
+/** The frames that act for the caller, which a `gate` checks before they take effect. */
+const GATED = new Set<ClientMessage["type"]>(["host-tool-call", "input-request", "ai-catalog"]);
 const MAX_OPEN_INPUTS = 16;
 /** How many settled `input-request` ids a link remembers to refuse their reuse. */
 const REMEMBERED_INPUTS = 1_024;
@@ -242,6 +244,14 @@ export type LinkOptions = {
 	attach(message: ClientMessageOf<"attach">): Promise<AttachOutcome>;
 	/** Rechecks the caller's access; false closes the link. */
 	revalidate?(): Promise<boolean>;
+	/**
+	 * Rechecks, before a frame that acts for the caller takes effect (a host tool call, a request for
+	 * a person's input, a catalog launch), that the caller may still act: for a link attached with a
+	 * Chopin-issued token, the grant it rests on. False closes the link with `access-revoked`, and
+	 * the frame takes no effect. Frames after it wait their turn, so the order the client sent them in
+	 * is the order they take effect in.
+	 */
+	gate?(): Promise<boolean>;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
 	 * pool runner closes); nothing when it may. Asked before every turn starts, with what it is: one of
@@ -2008,6 +2018,8 @@ export class AgentLink {
 	#queued: ClientMessage[] = [];
 	/** What the client sent while its `resume` waited to be answered, in order. */
 	#resuming: ClientMessage[] | undefined;
+	/** Frames waiting, in order, behind a `gate` check of a frame that acts for the caller. */
+	#gated: ClientMessage[] | undefined;
 	/** The link that took this suspended link's sessions; what is still sent here goes there. */
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
@@ -2634,7 +2646,53 @@ export class AgentLink {
 			this.#resuming.push(message);
 			return;
 		}
-		this.#dispatch(message);
+		this.#admit(message);
+	}
+
+	/** Dispatches `message`, after a `gate` check when it acts for the caller, and in the order received. */
+	#admit(message: ClientMessage): void {
+		if (this.#gated) {
+			this.#gated.push(message);
+			return;
+		}
+		if (!this.#options.gate || !GATED.has(message.type)) return this.#dispatch(message);
+		this.#gated = [message];
+		void this.#drainGated();
+	}
+
+	async #drainGated(): Promise<void> {
+		while (this.#gated?.length) {
+			let next = this.#gated[0]!;
+			if (GATED.has(next.type)) {
+				let allowed: boolean | "unchecked";
+				try {
+					allowed = await this.#options.gate!();
+				} catch (error) {
+					console.error("[agent] checking a caller's grant failed:", error);
+					allowed = "unchecked";
+				}
+				if (this.#state !== "attached") {
+					this.#gated = undefined;
+					return;
+				}
+				if (allowed !== true) {
+					this.#gated = undefined;
+					// Nothing acts for a caller whose grant can't be read now: the client connects again.
+					if (allowed === "unchecked") {
+						this.#refuse("unavailable", "Chopin couldn't check this connection's sign-in.");
+					} else {
+						this.#refuse(
+							"access-revoked",
+							"The connected account can no longer act for this document.",
+						);
+					}
+					return;
+				}
+			}
+			this.#gated.shift();
+			this.#dispatch(next);
+		}
+		this.#gated = undefined;
 	}
 
 	/**
@@ -2660,8 +2718,8 @@ export class AgentLink {
 			}
 			if (!outcome.ok) return this.#refuse(outcome.code, outcome.message);
 			this.#bind(outcome);
-			this.#dispatch(message);
-			for (let later of this.#queued.splice(0)) this.#dispatch(later);
+			this.#admit(message);
+			for (let later of this.#queued.splice(0)) this.#admit(later);
 		}, error => {
 			console.error("[agent] taking over an attachment failed:", error);
 			this.#confirming = false;
@@ -2914,7 +2972,7 @@ export class AgentLink {
 		}
 		let waiting = this.#resuming;
 		this.#resuming = undefined;
-		for (let later of waiting ?? []) this.#dispatch(later);
+		for (let later of waiting ?? []) this.#admit(later);
 	}
 
 	/** Whether a turn the process before handed over is this link's to take back: same account and machine. */

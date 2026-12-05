@@ -27,7 +27,7 @@ const NO_SCOPE_TOKEN = "chopin_at_unscoped";
  * grant at one resource. A grant acts for the member through their held login, whose GitHub token is
  * `githubToken`, until the test ends it.
  */
-function grants() {
+function grants(delayMs = 0) {
 	let issued = new Map([
 		[AGENT_TOKEN, { grantId: "G_agent", resource: AGENT, scopes: ["planner:attach"] }],
 		[MCP_TOKEN, { grantId: "G_mcp", resource: MCP, scopes: ["documents:read"] }],
@@ -54,6 +54,7 @@ function grants() {
 		},
 		async current(grantId, resource) {
 			state.read++;
+			if (delayMs) await Bun.sleep(delayMs);
 			let found = [...issued.values()].find(value => value.grantId === grantId);
 			if (!found || found.resource !== resource || ended.has(grantId)) return undefined;
 			return person(grantId, found.scopes);
@@ -72,9 +73,11 @@ afterEach(async () => {
 	for (let stop of stops.splice(0)) await stop();
 });
 
-async function setup(options: { revalidateEveryMs?: number; deny?: boolean } = {}) {
+async function setup(
+	options: { revalidateEveryMs?: number; deny?: boolean; checkMs?: number } = {},
+) {
 	let base = await linkAuth();
-	let issued = grants();
+	let issued = grants(options.checkMs);
 	let auth = Object.assign(base.auth, {
 		oauth: issued.oauth,
 		config: { ...base.auth.config, ...(options.deny ? { refuseAgentGitHubBearer: true } : {}) },
@@ -87,8 +90,8 @@ async function setup(options: { revalidateEveryMs?: number; deny?: boolean } = {
 	return { ...base, ...issued, server, granted };
 }
 
-async function attached(url: string, token: string, document: string) {
-	let raw = await rawLink(url, token);
+async function attached(url: string, token: string, document: string, features?: string) {
+	let raw = await rawLink(url, token, features);
 	raw.send({ type: "attach", version: AGENT_VERSION, document });
 	await raw.next("attached");
 	return raw;
@@ -174,6 +177,121 @@ describe("the agent link as a protected resource", () => {
 		).rejects.toThrow();
 		expect(raw.messages.filter(message => message.type === "start")).toEqual([]);
 		await raw.closed;
+	});
+
+	it("lets no document be attached once the grant the link opened with has ended", async () => {
+		let { server, channel, ended } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let raw = await rawLink(server.url, AGENT_TOKEN);
+		ended.add("G_agent");
+		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
+		await raw.closed;
+		expect(server.links).toEqual([]);
+	});
+
+	it("lets no link take over a document's Planner once its grant has ended", async () => {
+		let { server, channel, ended } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let first = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		let second = await attached(server.url, AGENT_TOKEN, channel.id, "resumable-sessions");
+		ended.add("G_agent");
+		second.send({ type: "resume", sessions: [] });
+		expect(await second.next("refused")).toMatchObject({ code: "access-revoked" });
+		await second.closed;
+		// The earlier link was not displaced by a takeover nobody may make.
+		expect(server.links).toHaveLength(1);
+		expect(first.socket.readyState).toBe(WebSocket.OPEN);
+		first.socket.close();
+	});
+
+	it("runs no host tool a turn asks for once the grant has ended mid-turn", async () => {
+		let { server, channel, ended } = await setup({ revalidateEveryMs: 60 * 60_000 });
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		let started = raw.next("start").then(start => {
+			raw.send({ type: "started", session: start.session });
+		});
+		let session = await server.links.at(-1)!.startSession("planner-session", {
+			channelId: channel.id,
+			isolated: false,
+		});
+		await started;
+		let events: Array<{ type: string }> = [];
+		let sent = raw.next("turn");
+		let control = await session.doPromptTurn({
+			prompt: "go on",
+			skills: [],
+			tools: [],
+			emit: event => events.push(event),
+		});
+		let done = Promise.resolve(control.done).then(() => "ended", (error: Error) => error.message);
+		let { turn } = await sent;
+		// While the grant stands, the call is taken and answered (here: no such host tool).
+		raw.send({
+			type: "host-tool-call",
+			session: "planner-session",
+			turn,
+			toolCallId: "call-1",
+			toolName: "read_document",
+			input: "{}",
+		});
+		expect(await raw.next("host-tool-result")).toMatchObject({
+			toolCallId: "call-1",
+			isError: true,
+		});
+		ended.add("G_agent");
+		raw.send({
+			type: "host-tool-call",
+			session: "planner-session",
+			turn,
+			toolCallId: "call-2",
+			toolName: "read_document",
+			input: "{}",
+		});
+		expect(await raw.next("refused")).toMatchObject({ code: "access-revoked" });
+		await raw.closed;
+		expect(raw.messages.filter(message => message.toolCallId === "call-2")).toEqual([]);
+		expect(events.filter(event => event.type === "tool-call")).toEqual([]);
+		expect(await done).toContain("disconnected");
+	});
+
+	it("takes the frames after a checked one in the order the client sent them", async () => {
+		let { server, channel } = await setup({ revalidateEveryMs: 60 * 60_000, checkMs: 50 });
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		let started = raw.next("start").then(start => {
+			raw.send({ type: "started", session: start.session });
+		});
+		let session = await server.links.at(-1)!.startSession("planner-session", {
+			channelId: channel.id,
+			isolated: false,
+		});
+		await started;
+		let sent = raw.next("turn");
+		let control = await session.doPromptTurn({
+			prompt: "go on",
+			skills: [],
+			tools: [],
+			emit: () => {},
+		});
+		let turnDone = Promise.resolve(control.done).then(() => "ended", () => "failed");
+		let { turn } = await sent;
+		// The call waits on its check; the turn's end, sent right after, waits behind it.
+		raw.send({
+			type: "host-tool-call",
+			session: "planner-session",
+			turn,
+			toolCallId: "call-1",
+			toolName: "read_document",
+			input: "{}",
+		});
+		raw.send({ type: "turn-end", session: "planner-session", turn, status: "finished" });
+		// Taken within its turn, before the turn's end: had the end gone first, the call would find the
+		// turn over.
+		expect(await raw.next("host-tool-result")).toMatchObject({
+			toolCallId: "call-1",
+			output: { error: "read_document is not available in this turn." },
+			isError: true,
+		});
+		expect(await turnDone).toBe("ended");
+		raw.socket.close();
 	});
 
 	it("rechecks a link at once when the login that approved its grant signs out here", async () => {

@@ -716,6 +716,15 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				expect(await storage.oauth.startDevice(deviceRequest(client, first.expiresAt), 2)).toBe(
 					true,
 				);
+				// Started all at once at the limit: exactly as many as it leaves room for.
+				let crowded = new Date(first.expiresAt.getTime() + 24 * 60 * MINUTE);
+				let started = await Promise.all(
+					Array.from(
+						{ length: 8 },
+						() => storage.oauth.startDevice(deviceRequest(client, crowded), 3),
+					),
+				);
+				expect(started.filter(Boolean)).toHaveLength(3);
 			} finally {
 				await storage.close();
 			}
