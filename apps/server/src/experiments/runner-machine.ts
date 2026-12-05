@@ -328,6 +328,8 @@ export type RunnerEffect =
 			| "start-failed"
 			| "signed-out";
 		why?: CloseWhy;
+		/** Dropped by the bound on an open runner's idle unsaved Planner (`POOL_RUNNER_UNSAVED_MS`). */
+		unsavedBound?: true;
 		document?: string;
 	}
 	/** Its document's Planner started there: it attached. */
@@ -673,7 +675,7 @@ export function step(
 	 * End the Planner's copy here: it stops, and what it hadn't saved may go with it. Its people are
 	 * told whenever its last turn isn't known saved, whatever ended it.
 	 */
-	let stop = (dropped: boolean) => {
+	let stop = (dropped: boolean, unsavedBound = false) => {
 		if (state.planner === "none" || stopping()) return;
 		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
 		if (dropped || !state.saved || state.savedUnknown) {
@@ -685,6 +687,7 @@ export function step(
 					? "unconfirmed-dropped"
 					: "unsaved-dropped",
 				...(state.closeWhy ? { why: state.closeWhy } : {}),
+				...(unsavedBound ? { unsavedBound: true as const } : {}),
 			});
 		}
 	};
@@ -923,7 +926,7 @@ export function step(
 					if (released && state.signedOutSince !== undefined) {
 						effects.push({ type: "notice", notice: "signed-out" });
 					}
-					stop(unsaved && !released);
+					stop(unsaved && !released, unsaved && !released);
 					effects.push({ type: "released" });
 					spend();
 					break;

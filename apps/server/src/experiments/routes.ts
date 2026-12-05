@@ -1030,7 +1030,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							effect.document,
 							effect.notice === "unconfirmed-dropped"
 								? NOTICES["restart-unconfirmed"]()
-								: effect.why === "idle"
+								: effect.unsavedBound
 								? NOTICES["idle-released-unsaved"]()
 								: NOTICES["closed-unsaved"](),
 						);
