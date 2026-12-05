@@ -304,12 +304,12 @@ const WIDE = [
 	"| --- | --- | --- | --- | --- | --- |",
 	"| shared-queue-for-everyone-in-the-organisation | platform-engineering-and-reliability | retiring-in-march | eu-west-1 | needs-a-rollback-step-first | 1200 |",
 	"",
-	"```ts",
-	"export const longLine = 'a line that is much longer than the Chat pane is wide, so its block has to scroll sideways and cannot wrap';",
+	"```text",
+	"$ bun run e2e --grep 'a plain-text block keeps its lines, so this one is much wider than the Chat pane'",
 	"```",
 ].join("\n");
 
-test("a code block and a table wider than the message scroll, and the keyboard can reach and scroll them", async ({ join, page, seed }) => {
+test("a plain-text block and a table wider than the message scroll, and the keyboard can reach and scroll them", async ({ join, page, seed }) => {
 	await seed("# Lanes\n", { transcript: transcript(WIDE) });
 	await join("ana");
 	let message = messageOf(page);

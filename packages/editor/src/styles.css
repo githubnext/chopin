@@ -3903,9 +3903,9 @@
 }
 
 /*
- * A diagram a little wider than the measure shrinks to fit; one that would
- * have to shrink past legibility keeps its drawn size and scrolls, with the
- * hidden side faded so the cut reads as "more this way" rather than a crop.
+ * A diagram opens scaled to the measure's width (`data-fit`). At its drawn
+ * size, one wider than the measure scrolls, with the hidden side faded so the
+ * cut reads as "more this way" rather than a crop.
  */
 .plan-content .plan-diagram {
 	--ace-diagram-fade: calc(var(--spacing) * 8);
@@ -4236,35 +4236,26 @@
 }
 
 /*
- * Wrap lines, the block's own setting: long lines wrap at any width instead of scrolling, the
- * coloured copy with the hanging indent it has on a phone, and the source as plain wrapped text.
+ * Code wraps (`code-paint.css`), and so does a diff's coloured copy, with the hanging indent it has
+ * on a phone, until the block's fence says `nowrap`.
  */
-.plan-content .planCode[data-plan-wrap] .plan-code-view > diffs-container {
+.plan-content .planCode:not([data-plan-nowrap]) .plan-code-view > diffs-container {
 	min-inline-size: 0;
-}
-
-.plan-content .planCode[data-plan-wrap] [data-plan-source] {
-	white-space: pre-wrap;
-	overflow-wrap: anywhere;
 }
 
 /*
  * Wrapped lines reach the block's end, where nothing could scroll them out from under its
  * controls, so where the controls float over the code they take a row of their own above it, as
- * they already do on touch.
+ * they already do on touch. A patch keeps room for them in its file header instead.
  */
 @media (hover: hover) and (pointer: fine) {
 	.plan-content
-		.planCode[data-plan-wrap]:not([data-plan-presentation], [data-plan-language="wireframe"], [data-plan-text]) {
+		.planCode[data-plan-language]:not([data-plan-nowrap], [data-plan-presentation], [data-plan-language="mermaid"], [data-plan-language="seecode"], [data-plan-language="wireframe"], [data-plan-language="diff"], [data-plan-text]) {
 		/* The controls' 40px row, less the 12px the code already starts below the block's edge. */
 		padding-block-start: calc(var(--spacing) * 7);
 
 		& .plan-code-chrome {
 			background: none;
-		}
-
-		& .plan-diff-chrome-room {
-			display: none;
 		}
 	}
 }

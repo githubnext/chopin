@@ -65,29 +65,32 @@ export const identifierState = createState("plan-identifier", { parse: text });
 // -- code ------------------------------------------------------------------
 
 /**
- * The word in a fence's info string that wraps its long lines instead of scrolling them:
- * ```` ```ts wrap ````. It is a word of its own, outside any quoted value, so a title that
- * happens to contain it does not turn it on.
+ * Code wraps; plain text keeps its layout. A code block's long lines wrap unless its fence says
+ * `nowrap`, a word of its own outside any quoted value (so a title that happens to contain it
+ * does not count): ```` ```ts nowrap ````. A fence named as plain text holds an ASCII drawing or
+ * a terminal transcript, whose meaning is its layout, so it never wraps and has no such word.
  */
-export const CODE_WRAP = "wrap";
+export const CODE_NOWRAP = "nowrap";
+
+/** A retired word that turned wrapping on when code scrolled by default. It means nothing. */
+const RETIRED_WRAP = "wrap";
 
 /** The info string's words, a quoted value kept whole with its key. */
 function metaWords(meta: string): string[] {
 	return meta.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
 }
 
-export function codeWraps(meta: string): boolean {
-	return metaWords(meta).includes(CODE_WRAP);
+export function codeScrolls(meta: string): boolean {
+	return metaWords(meta).includes(CODE_NOWRAP);
 }
 
 /**
- * The info string with wrapping turned on or off. Turning it on adds the word at the end; turning
- * it off takes it out and keeps every other word in order.
+ * The info string with scrolling turned on or off. Turning it on adds `nowrap` at the end; turning
+ * it off takes it out. Either way the retired `wrap` goes, and every other word keeps its order.
  */
-export function withCodeWrap(meta: string, wrap: boolean): string {
-	if (codeWraps(meta) === wrap) return meta;
-	if (wrap) return meta.trim() ? `${meta.trim()} ${CODE_WRAP}` : CODE_WRAP;
-	return metaWords(meta).filter(word => word !== CODE_WRAP).join(" ");
+export function withCodeScroll(meta: string, scroll: boolean): string {
+	let words = metaWords(meta).filter(word => word !== CODE_NOWRAP && word !== RETIRED_WRAP);
+	return (scroll ? [...words, CODE_NOWRAP] : words).join(" ");
 }
 
 type SerializedCode = Spread<{ planLanguage: string; planMeta: string }, SerializedElementNode>;
@@ -141,7 +144,7 @@ export class CodeBlockNode extends ElementNode {
 		let dom = document.createElement("div");
 		dom.className = config.theme.planCode ?? "planCode";
 		if (this.getLanguage()) dom.dataset.planLanguage = this.getLanguage();
-		if (codeWraps(this.getMeta())) dom.dataset.planWrap = "";
+		if (codeScrolls(this.getMeta())) dom.dataset.planNowrap = "";
 
 		// Rendered output (a diagram, say) lives beside the source rather than
 		// replacing it, so the text Yjs synchronises stays editable.
@@ -171,12 +174,11 @@ export class CodeBlockNode extends ElementNode {
 		return super.getDOMSlot(element).withElement(source ?? element);
 	}
 
-	override updateDOM(prev: CodeBlockNode, dom: HTMLElement): boolean {
-		if (prev.getLanguage() !== this.getLanguage()) {
-			dom.dataset.planLanguage = this.getLanguage();
-		}
-		if (codeWraps(this.getMeta())) dom.dataset.planWrap = "";
-		else delete dom.dataset.planWrap;
+	override updateDOM(_prev: CodeBlockNode, dom: HTMLElement): boolean {
+		if (this.getLanguage()) dom.dataset.planLanguage = this.getLanguage();
+		else delete dom.dataset.planLanguage;
+		if (codeScrolls(this.getMeta())) dom.dataset.planNowrap = "";
+		else delete dom.dataset.planNowrap;
 		return false;
 	}
 

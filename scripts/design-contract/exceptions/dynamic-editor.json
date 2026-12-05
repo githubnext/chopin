@@ -431,7 +431,7 @@
 				1
 			]
 		],
-		"sourceHash": "80b9b15831538ab0e073d209e519dcc22309d66566f15a97ff192be65778eaa2"
+		"sourceHash": "2f708ffba696808e3fa85a73dd7a3ba83cf91065f3bc39d5b7ee9631ccc0ba00"
 	},
 	{
 		"file": "packages/editor/src/widgets/diagram-contrast.ts",

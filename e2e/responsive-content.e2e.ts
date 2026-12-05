@@ -150,8 +150,8 @@ async function expectVisibleMermaidSvg(page: Page): Promise<void> {
 	expect(result.visible.every(value => value.inside), "Mermaid scrollers must fit the document")
 		.toBe(true);
 	expect(
-		result.visible.every(value => value.overflows),
-		"wide Mermaid diagrams must scroll internally",
+		result.visible.every(value => !value.overflows),
+		"wide Mermaid diagrams must open fitted to the document",
 	)
 		.toBe(true);
 	expect(
@@ -416,15 +416,12 @@ for (let viewport of RESPONSIVE_VIEWPORTS) {
 		);
 		let code = document.locator("[data-plan-language='typescript'] [data-plan-source]");
 		let table = document.locator("table");
-		if (viewport.name === "compact") {
-			await expectOwnScroller("long code line", code);
-			await expectOwnScroller("wide table", table);
-			await expectHorizontalScroll("long code line", code);
-			await expectHorizontalScroll("wide table", table);
-		} else {
-			await expectInsideDocumentWidth("long code line", code);
-			await expectOwnScroller("wide table", table);
-		}
+		// Code wraps, an unbroken line too, so it never needs a lane of its own.
+		await expectInsideDocumentWidth("long code line", code);
+		await expect.poll(() => code.evaluate(node => node.scrollWidth - node.clientWidth))
+			.toBeLessThanOrEqual(1);
+		await expectOwnScroller("wide table", table);
+		if (viewport.name === "compact") await expectHorizontalScroll("wide table", table);
 
 		let strip = document.getByRole("tablist");
 		await expectOwnScroller("tab strip", strip);

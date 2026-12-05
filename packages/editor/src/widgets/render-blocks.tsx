@@ -59,7 +59,7 @@ import {
 	mergeRegister,
 } from "lexical";
 import { $isTableCellNode, $isTableRowNode } from "@lexical/table";
-import { $isCodeBlockNode, $isMathNode, codeWraps, withCodeWrap } from "@chopin/dialect";
+import { $isCodeBlockNode, $isMathNode, codeScrolls, withCodeScroll } from "@chopin/dialect";
 
 import { enclosing, remember } from "../collapse";
 import { $liveRangeSelection } from "../live-selection";
@@ -324,17 +324,17 @@ function Language(
 }
 
 /**
- * Wrap lines, as Notion has it: a setting of the block, written into its fence as `wrap`, so every
- * reader sees the block wrap. Code that scrolls is offered it; a fence nobody named already wraps
- * its source, and a phone wraps code anyway.
+ * Wrap lines, as Notion has it: a setting of the block. Code wraps, so the switch starts on, and
+ * turning it off writes `nowrap` into the fence, so every reader sees the block scroll. A fence
+ * named as plain text keeps its layout and is offered no switch, and a phone wraps code anyway.
  */
 function Wrap({ block, editor }: { block: Block; editor: LexicalEditor }) {
-	let wraps = codeWraps(block.meta);
+	let wraps = !codeScrolls(block.meta);
 	let toggle = useCallback(() => {
 		editor.update(() => {
 			let node = $getNodeByKey(block.key);
 			if (!$isCodeBlockNode(node)) return;
-			node.setMeta(withCodeWrap(node.getMeta(), !codeWraps(node.getMeta())));
+			node.setMeta(withCodeScroll(node.getMeta(), !codeScrolls(node.getMeta())));
 		});
 	}, [editor, block.key]);
 	return (
@@ -585,8 +585,7 @@ const Preview = memo(function Preview(
 
 	let title = block.kind !== "diff" ? titleOf(block.meta) : undefined;
 	let phone = usePhone();
-	let wrappable = !disabled && !phone
-		&& (block.kind === "code" || block.kind === "diff" || plainText(block.language));
+	let wrappable = !disabled && !phone && (block.kind === "code" || block.kind === "diff");
 
 	// These portals are siblings, so their stable keys also need distinct roles.
 	return (
@@ -699,25 +698,17 @@ function Formula({ html, inline }: { html: string; inline: boolean }) {
 /**
  * A drawn diagram in its own horizontal scroller.
  *
- * Mermaid lays text out at its authored size, so shrinking a wide chart to the
- * measure makes its labels unreadable. A modest overshoot is scaled to fit;
- * anything wider keeps its size and scrolls from its start, fading the side
- * with more to see, and offers its whole shape scaled to the frame's width.
- * `fitted` opens it at that width instead, as a card does, offering its
- * actual size.
+ * It opens with its whole shape scaled to the frame's width. Mermaid lays text
+ * out at its authored size, so a chart too wide to read at that scale offers
+ * its actual size, where it scrolls from its start, fading the side with more
+ * to see, and offers to fit again.
  */
-export function Diagram(
-	{ id, html, stale, fitted: opensFitted = false }: {
-		id: string;
-		html: string;
-		stale: boolean;
-		fitted?: boolean;
-	},
-) {
+export function Diagram({ id, html, stale }: { id: string; html: string; stale: boolean }) {
 	let region = useRef<HTMLDivElement>(null);
+	/** Whether the drawing can be scaled to the frame's width and still be read. */
 	let [fit, setFit] = useState(false);
 	/** The whole shape at the frame's width, as the reader last chose. */
-	let [fitted, setFitted] = useState(opensFitted);
+	let [fitted, setFitted] = useState(true);
 	let [expanded, setExpanded] = useState(false);
 	let phone = usePhone();
 	let expand = useRef<HTMLButtonElement>(null);

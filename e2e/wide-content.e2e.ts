@@ -2,10 +2,10 @@
  * Wide authored blocks on a phone.
  *
  * A table keeps its own scroll lane and fades whichever side still hides
- * columns; code wraps instead of scrolling a few characters at a time; a
- * diagram too dense for the measure opens full screen. The phone class is a
- * coarse pointer on a small screen, so a narrow desktop window with Chat open
- * keeps all three exactly as they were.
+ * columns; code wraps, even a block whose fence says `nowrap`, instead of
+ * scrolling a few characters at a time; a diagram too dense for the measure
+ * opens full screen. The phone class is a coarse pointer on a small screen, so
+ * a narrow desktop window with Chat open keeps all three exactly as they were.
  */
 
 import { content, expect, test } from "./room";
@@ -23,7 +23,8 @@ const TABLE = `| Case | Today | After | Owner | Risk | Verification |
 | Tab closed offline | Edits lost | Replayed on next open | Client | Medium | Browser test |
 `;
 
-const CODE = `\`\`\`typescript
+/** Code that scrolls rather than wrapping where it can. */
+const CODE = `\`\`\`typescript nowrap
 export async function replayPending(socket: PlanSocket, pending: Pending, current: string): Promise<"replayed" | "conflict"> {
 	return pending.epoch === current ? "replayed" : "conflict";
 }
@@ -100,7 +101,7 @@ test("a wide table fades only the sides that still hide columns", async ({ join,
 	await expect(table).toHaveAttribute("data-more", "end");
 });
 
-test("code wraps on a phone, read or edited, and scrolls when it stops being one", async ({ join, seed }) => {
+test("code that doesn't wrap still wraps on a phone, read or edited, and scrolls when it stops being one", async ({ join, seed }) => {
 	await seed(CODE);
 	let page = await join("ana", PHONE);
 	let source = content(page).locator("[data-plan-source]");
@@ -188,47 +189,47 @@ test("a dense diagram opens full screen at a readable size and closes", async ({
 });
 
 for (let width of [1280, 1920]) {
-	test(`a wide flowchart starts at its first step and fits the frame on request at ${width}px`, async ({ join, seed }) => {
+	test(`a wide flowchart opens fitted to the frame and shows its actual size on request at ${width}px`, async ({ join, seed }) => {
 		await seed(`# Delivery\n\nHow a document becomes pull requests.\n\n${FLOW}\nThen it ships.\n`);
 		let page = await join("ana", { viewport: { width, height: 900 } });
 		let region = content(page).getByRole("region", { name: "Diagram preview" });
 		await expect(region).toBeVisible();
-		let fit = content(page).getByRole("button", { name: "Fit diagram to width" });
-
-		// Too wide to read at the measure: its first screen is its start, and the frame says so.
-		await expect(fit).toBeVisible();
-		let shown = await frame(region);
-		expect(shown).toMatchObject({ scrolls: true, first: true, last: false });
-		await expect(region).toHaveAttribute("data-more", "end");
+		let actual = content(page).getByRole("button", { name: "Actual size" });
 
 		// Fitted, the whole shape is in the frame, with no band above or below it.
-		await fit.click();
+		await expect(actual).toBeVisible();
 		await expect.poll(async () => (await frame(region)).fits).toBe(true);
 		let fitted = await frame(region);
 		expect(fitted).toMatchObject({ scrolls: false, first: true, last: true });
-		expect(fitted.drawn).toBeLessThan(shown.drawn);
 		await expect(region).not.toHaveAttribute("data-more");
 
-		// Actual size scrolls again, from its start.
-		await content(page).getByRole("button", { name: "Actual size" }).click();
+		// Too wide to read at the measure: at its actual size, its first screen is its start, and the
+		// frame says so.
+		await actual.click();
 		await expect.poll(async () => (await frame(region)).scrolls).toBe(true);
-		expect(await frame(region)).toMatchObject({ first: true, last: false });
-		await expect(fit).toBeVisible();
+		let shown = await frame(region);
+		expect(shown).toMatchObject({ first: true, last: false });
+		expect(shown.drawn).toBeGreaterThan(fitted.drawn);
+		await expect(region).toHaveAttribute("data-more", "end");
+
+		// Fitted again on request.
+		let fit = content(page).getByRole("button", { name: "Fit diagram to width" });
+		await fit.click();
+		await expect.poll(async () => (await frame(region)).fits).toBe(true);
+		await expect(actual).toBeVisible();
 		await expectNoHorizontalOverflow(page);
 	});
 }
 
-test("a wide flowchart on a phone starts at its first step and offers its full-screen reading", async ({ join, seed }) => {
+test("a wide flowchart on a phone opens fitted and offers its full-screen reading", async ({ join, seed }) => {
 	await seed(`# Delivery\n\nHow a document becomes pull requests.\n\n${FLOW}\nThen it ships.\n`);
 	let page = await join("ana", PHONE);
 	let region = content(page).getByRole("region", { name: "Diagram preview" });
 	await expect(region).toBeVisible();
 	await expect(content(page).getByRole("button", { name: "Expand diagram" })).toBeVisible();
-	await expect(content(page).getByRole("button", { name: "Fit diagram to width" })).toHaveCount(0);
-	expect(await frame(region)).toMatchObject({ scrolls: true, first: true, last: false });
-	await expect(region).toHaveAttribute("data-more", "end");
-	// A swipe reaches its last step.
-	await region.evaluate(node => (node.scrollLeft = node.scrollWidth));
-	await expect.poll(async () => (await frame(region)).last).toBe(true);
+	await expect(content(page).getByRole("button", { name: "Actual size" })).toHaveCount(0);
+	await expect.poll(async () => (await frame(region)).fits).toBe(true);
+	expect(await frame(region)).toMatchObject({ scrolls: false, first: true, last: true });
+	await expect(region).not.toHaveAttribute("data-more");
 	await expectNoHorizontalOverflow(page);
 });

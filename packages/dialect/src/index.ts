@@ -86,14 +86,14 @@ export {
 	$isFootnoteReferenceNode,
 	$isImageNode,
 	$isMathNode,
-	CODE_WRAP,
+	CODE_NOWRAP,
 	CodeBlockNode,
-	codeWraps,
+	codeScrolls,
 	FootnoteDefinitionNode,
 	FootnoteReferenceNode,
 	ImageNode,
 	MathNode,
-	withCodeWrap,
+	withCodeScroll,
 } from "./nodes/content";
 export { $createDetailsNode, $isDetailsNode, DETAILS, DetailsNode } from "./nodes/details";
 export { $createExperimentNode, $isExperimentNode, ExperimentNode } from "./nodes/experiment";
