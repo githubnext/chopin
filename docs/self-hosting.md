@@ -197,7 +197,30 @@ Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQ
 
 #### Downgrade with an independent repository database
 
-A Chopin binary that predates revisioned login markers cannot renew roles marked with a revision on the repository PostgreSQL server. Before downgrading, stop all newer Chopin processes. Review `pg_roles` and each role's comment on the repository server, not in Chopin's primary database. For a live or suspended role you intend to keep, restore its `chopin:repository-login` comment without changing its login setting or password. For retired roles, leave them disabled; remove them only after their `VALID UNTIL` deadline passes. Do not restore the live comment on an ending or retired role.
+Older Chopin builds look for a `chopin:repository-login` comment on live roles. These builds refuse to renew roles with a revision suffix, such as `chopin:repository-login:live:12`. The launch can't open new connections once its login deadline passes.
+
+1. Stop every newer Chopin server that uses the repository database.
+2. Connect to the repository PostgreSQL server as its administrator, not to Chopin's primary database.
+3. List the roles with revisioned comments:
+
+   ```sql
+   SELECT rolname, rolcanlogin, rolvaliduntil,
+          shobj_description(oid, 'pg_authid') AS comment
+   FROM pg_roles
+   WHERE shobj_description(oid, 'pg_authid') LIKE 'chopin:repository-login:%'
+   ORDER BY rolname;
+   ```
+
+4. Restore the legacy comment for each `live` or `suspended` role you intend to keep. Replace `ROLE_NAME` with the role name from the list. This command changes neither the password nor whether the role can sign in:
+
+   ```sql
+   COMMENT ON ROLE "ROLE_NAME" IS 'chopin:repository-login';
+   ```
+
+5. Leave all other roles unchanged. Don't restore a live comment on an ending or retired role. Remove a retired role only after its `rolvaliduntil` deadline passes on the repository server.
+6. Rerun the list to verify that the roles you changed no longer appear.
+7. Start the older Chopin server.
+8. Open a Planner that uses the repository database to verify that it can load its earlier sessions.
 
 ### Writer lease
 
