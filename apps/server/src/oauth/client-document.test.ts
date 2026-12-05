@@ -544,12 +544,17 @@ describe("keeping client documents", () => {
 				{ expires: "Tue, 01 Sep 2026 08:50:00 GMT", date: "Tue, 01 Sep 2026 08:30:00 GMT" },
 				0,
 			],
+			[{ "cache-control": "max-age=0, max-age=600" }, 0],
+			[{ "cache-control": "s-maxage=0, max-age=600, s-maxage=600" }, 0],
 			[{ "cache-control": "max-age=600", date: "yesterday" }, 0],
 			[{ "cache-control": "max-age=600", age: "a while" }, 0],
 		];
 		for (let [headers, fresh] of cases) {
 			expect([headers, freshFor(new Headers(headers), now)]).toEqual([headers, fresh]);
 		}
+		// Repeated as separate header lines, a lifetime is just as untrustworthy.
+		let twice = new Headers([["cache-control", "max-age=0"], ["cache-control", "max-age=600"]]);
+		expect(freshFor(twice, now)).toBe(0);
 		// The time the answer took counts as age too.
 		expect(
 			freshFor(new Headers({ "cache-control": "max-age=600", age: "100" }), now, now - 2 * SECOND),
