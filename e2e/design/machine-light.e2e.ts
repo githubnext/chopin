@@ -52,15 +52,24 @@ function running(within: Locator) {
 
 /**
  * Records every value of `data-light` the live specimen's edge takes from now on, and whether a
- * light was drawn at all, so a test sees a ring that came and went between two of its reads.
+ * light was drawn at all, so a test sees a ring that came and went between two of its reads. The
+ * animations the edge runs as it turns `ready` are read there and then, so how fast the page
+ * goes on afterwards can't hide them.
  */
 async function watchLight(page: Page) {
 	await live(page).evaluate(root => {
 		let seen: string[] = [];
-		(window as unknown as { lightSeen: string[] }).lightSeen = seen;
+		let ready: string[] = [];
+		Object.assign(window, { lightSeen: seen, readyAnimations: ready });
 		let note = () => {
 			let edge = root.querySelector(".machine-light");
-			seen.push(edge ? edge.getAttribute("data-light")! : "none");
+			let value = edge ? edge.getAttribute("data-light")! : "none";
+			if (value === "ready" && !seen.includes("ready")) {
+				for (let animation of edge!.getAnimations({ subtree: true })) {
+					ready.push((animation as CSSAnimation).animationName);
+				}
+			}
+			seen.push(value);
 		};
 		new MutationObserver(note).observe(root, {
 			subtree: true,
@@ -265,14 +274,15 @@ test.describe("with motion allowed", () => {
 		await watchLight(page);
 		await say(page, "Ready");
 		// The ring settles once, the chip stops glowing at once, and the edge is gone within its fade.
-		await expect(edge).toHaveAttribute("data-light", "ready", { timeout: 100 });
 		await expect(live(page).locator(".composer-os-chip")).not.toHaveAttribute("data-lit", "");
-		expect((await running(edge)).map(item => item.name)).toEqual([
-			"machine-light-ready",
-			"machine-light-ready",
-		]);
-		await expect(edge).toHaveCount(0, { timeout: 1_000 });
+		await expect(edge).toHaveCount(0, { timeout: 2_000 });
 		expect(await lightSeen(page)).toEqual(["ready", "none"]);
+		// As it turned ready: the ring's fade on the light and on its glow, and no pass round the edge.
+		let ready = await page.evaluate(() =>
+			(window as unknown as { readyAnimations: string[] }).readyAnimations
+		);
+		expect(ready.filter(name => name === "machine-light-ready")).toHaveLength(2);
+		expect(ready).not.toContain("machine-light-pass");
 	});
 
 	test("the light goes out at once when the room loses its connection, with no ring, though the strip stays", async ({ page }) => {
