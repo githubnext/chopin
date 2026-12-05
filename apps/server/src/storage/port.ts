@@ -53,10 +53,12 @@ import type {
 	DecisionInboxQuery,
 	DecisionInboxRow,
 	DecisionSeen,
+	DocumentRefOwner,
 	DocumentVersion,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
 	FixChannelOsInput,
+	GitStagingRef,
 	JsonValue,
 	Lease,
 	LeasePeek,
@@ -881,6 +883,112 @@ export interface GitHubRefusalStore {
 	signedIn(userId: string, at: Date): Promise<void>;
 }
 
+/** A branch, or a staging ref, by GitHub's repository ID and the full ref name. */
+export type RepositoryRef = { repositoryId: string; ref: string };
+
+/**
+ * What Chopin's git proxy decides a push by: which document owns each branch it pushed
+ * (`owned(doc, ref)`), and which branches are a document's pull-request branches
+ * (`prBranches(doc)`), keyed by repository ID and full ref name (`refs/heads/…`).
+ *
+ * A push to a branch, or a pull-request write that depends on who owns it, first takes the branch
+ * (`take`), so no other push or write is decided or sent to GitHub until it ends. Ownership is then
+ * recorded only from GitHub's answer `ok`, by the holder of the branch, and the record lets the
+ * branch go. A lost answer records nothing and keeps the branch taken until `until`, so a request
+ * still on its way to GitHub can't race the next one.
+ *
+ * Also the staging refs the proxy pushes packs to, recorded before each push, so a sweep can
+ * delete one a crash left. Writes are fenced by the writer lease.
+ */
+export interface DocumentRefStore {
+	/** The document that owns `ref`, if any. */
+	owner(ref: RepositoryRef): Promise<DocumentRefOwner | undefined>;
+	/**
+	 * Takes `ref` for one push or write by `holder` until `until`: true, unless another holder has
+	 * it and `until` of theirs is still after `now`.
+	 */
+	take(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; now: Date; until: Date },
+	): Promise<boolean>;
+	/** Lets `ref` go, if `holder` still has it. */
+	release(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
+	/**
+	 * GitHub said ok to `documentId`'s creation of `ref` at `sha`: it alone owns the branch from
+	 * now, in a new epoch, the branch leaves every other document's pull-request branches, and
+	 * `holder` lets it go. Nothing is recorded, and undefined, unless `holder` still has the branch.
+	 */
+	created(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; documentId: string; sha: string },
+	): Promise<DocumentRefOwner | undefined>;
+	/**
+	 * GitHub said ok to `documentId`'s compare-and-swap of `ref` from `old` to `sha`: recorded, and
+	 * true, only while `holder` has the branch and the document's record is still `old` in `epoch`.
+	 * `holder` lets it go.
+	 */
+	updated(
+		lease: Lease,
+		input: RepositoryRef & {
+			holder: string;
+			documentId: string;
+			old: string;
+			sha: string;
+			epoch: number;
+		},
+	): Promise<boolean>;
+	/**
+	 * GitHub said ok to `documentId`'s delete of `ref` at `old`: while `holder` has the branch, the
+	 * document's record goes if it is still `old` in `epoch`, and the branch leaves its own
+	 * pull-request branches. `holder` lets it go.
+	 */
+	deleted(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; documentId: string; old: string; epoch: number },
+	): Promise<void>;
+	/**
+	 * GitHub's answer to `documentId`'s push to `ref` was lost, so nobody knows whose push set the
+	 * branch now. After a creation, no document keeps a record of it and it leaves every document's
+	 * pull-request branches. After an update or a delete, the document's own record goes while it is
+	 * still `epoch`, and after a delete the branch also leaves its own pull-request branches. The
+	 * branch stays taken until the holder's `until`.
+	 */
+	unknown(
+		lease: Lease,
+		input: RepositoryRef & {
+			documentId: string;
+			command: "create" | "update" | "delete";
+			epoch?: number;
+		},
+	): Promise<void>;
+	/**
+	 * The pull request `pullRequest`, opened for `documentId` from `ref`: recorded, and true, only
+	 * while the document owns `ref` (and, given `epoch`, in that epoch), in one step with any
+	 * creation of the branch by another document.
+	 */
+	addPullRequestBranch(
+		lease: Lease,
+		input: RepositoryRef & { documentId: string; pullRequest: number; epoch?: number },
+	): Promise<boolean>;
+	/** Forgets `documentId`'s pull request `pullRequest`, whatever its branch. */
+	dropPullRequestBranch(
+		lease: Lease,
+		input: { documentId: string; repositoryId: string; pullRequest: number },
+	): Promise<void>;
+	/** The branch of `documentId`'s pull request `pullRequest`, while it is still one of its own. */
+	pullRequestBranch(
+		input: { documentId: string; repositoryId: string; pullRequest: number },
+	): Promise<{ ref: string } | undefined>;
+	/** Whether `ref` is one of `documentId`'s pull-request branches, or a branch it owns. */
+	inPullRequestBranches(input: RepositoryRef & { documentId: string }): Promise<boolean>;
+	/** Records a staging ref before the proxy pushes to it. */
+	staging(lease: Lease, staged: GitStagingRef): Promise<void>;
+	/** The proxy deleted a staging ref, or GitHub doesn't have it. */
+	unstaged(lease: Lease, ref: RepositoryRef): Promise<void>;
+	/** Up to `limit` staging refs recorded before `before`, oldest first. */
+	stagedBefore(before: Date, limit: number): Promise<GitStagingRef[]>;
+}
+
 /** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
 export interface AllowedTeamStore {
 	list(): Promise<AllowedTeamRecord[]>;
@@ -1141,6 +1249,7 @@ export interface StorageAdapter {
 	readonly copilotAnswers: CopilotAnswerStore;
 	readonly allowedTeams: AllowedTeamStore;
 	readonly githubRefusals: GitHubRefusalStore;
+	readonly documentRefs: DocumentRefStore;
 	readonly aiUsage: AiUsageStore;
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;

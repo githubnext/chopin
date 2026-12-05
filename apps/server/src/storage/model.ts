@@ -1546,6 +1546,26 @@ export type AiCredentialRecord = {
  * for the team its slug named the first time Chopin used the entry. A slug is free again once its
  * team is renamed or deleted, so a team made later with it never takes the entry over.
  */
+/**
+ * The document that owns a branch it pushed through Chopin's git proxy: the commit GitHub said the
+ * branch holds after that document's last push (`sha`), and the epoch of the creation its ownership
+ * began with. Every creation the proxy sees succeed starts a new epoch, so a record a push decided
+ * against is never moved after anyone else created the branch again, even at the same commit.
+ */
+export type DocumentRefOwner = { documentId: string; sha: string; epoch: number };
+
+/**
+ * A ref the git proxy pushes a pack to before any branch moves (`refs/chopin/staging/…`), kept
+ * from before the push until the proxy deletes the ref, so a sweep can delete one a crash left.
+ */
+export type GitStagingRef = {
+	repositoryId: string;
+	owner: string;
+	name: string;
+	ref: string;
+	createdAt: Date;
+};
+
 export type AllowedTeamRecord = {
 	entry: string;
 	organizationId: number;
