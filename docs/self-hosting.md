@@ -198,6 +198,9 @@ Chopin verifies pool image pairing against the Microsoft issuer and root pins in
 2. Download the issuing certificate from Microsoft's certificate repository and verify its published identity and chain.
 3. Add its PEM certificate to `apps/server/src/experiments/pool-imds-chain.pem` and its SHA-256 fingerprint to the matching position in `pool-imds.ts`. If Microsoft changes the root, update `pool-imds-roots.pem` and its fingerprint list too.
 4. Run `bun test apps/server/src/experiments/pool-imds.test.ts` before you deploy the updated server.
+5. Run `bun run verify:imds-pins` to compare the pins with Microsoft's current inventory.
+
+The **verify Azure IMDS certificate pins** workflow runs this comparison weekly. A failure names the added, removed, or replaced certificate. The workflow doesn't change the pins or deploy the server.
 
 ### Repository sessions database (`MACHINE_STORE_URL`)
 

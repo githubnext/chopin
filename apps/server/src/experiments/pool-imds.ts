@@ -50,7 +50,7 @@ async function pinnedCertificates(file: string, fingerprints: readonly string[])
 	return certificates;
 }
 
-async function microsoftTrust(): Promise<ImdsTrust> {
+export async function microsoftImdsTrust(): Promise<ImdsTrust> {
 	let [issuers, roots] = await Promise.all([
 		pinnedCertificates("./pool-imds-chain.pem", INTERMEDIATE_FINGERPRINTS),
 		pinnedCertificates("./pool-imds-roots.pem", ROOT_FINGERPRINTS),
@@ -125,7 +125,7 @@ export async function verifyImdsDocument(
 	if (der.length === 0 || der.toString("base64") !== response.signature) {
 		return refused("IMDS encoding");
 	}
-	let chain = trust ?? await (pinnedTrust ??= microsoftTrust());
+	let chain = trust ?? await (pinnedTrust ??= microsoftImdsTrust());
 	let directory = await mkdtemp(join(tmpdir(), "chopin-imds-"));
 	try {
 		let signerPath = join(directory, "signer.pem");
