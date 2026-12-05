@@ -266,6 +266,45 @@ describe("the GitHub client", () => {
 		await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
 	});
 
+	it("asks GitHub whether it still knows a user's token with the App's own credentials, and fails where GitHub can't say", async () => {
+		let asked: Array<{ url: string; method: string; authorization: string | null; body: unknown }> =
+			[];
+		let answer = Response.json({ token: "ghu_checked", user: { login: "mona" } });
+		let client = new GitHubClient({
+			fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+				asked.push({
+					url: String(input),
+					method: init?.method ?? "GET",
+					authorization: new Headers(init?.headers).get("authorization"),
+					body: JSON.parse(String(init?.body)),
+				});
+				return answer.clone();
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_checked" };
+		expect(await client.checkToken(input)).toBe(true);
+		expect(asked).toEqual([{
+			url: "https://api.github.test/applications/Iv1.client/token",
+			method: "POST",
+			authorization: `Basic ${Buffer.from("Iv1.client:secret").toString("base64")}`,
+			body: { access_token: "ghu_checked" },
+		}]);
+		answer = new Response(null, { status: 404 });
+		expect(await client.checkToken(input)).toBe(false);
+		// Spammed, rate limited or down: GitHub said nothing about the token.
+		for (let status of [422, 403, 429, 502]) {
+			answer = new Response(null, { status });
+			await expect(client.checkToken(input)).rejects.toBeInstanceOf(GitHubError);
+		}
+		let unreachable = new GitHubClient({
+			fetch: (async () => {
+				throw new TypeError("fetch failed");
+			}) as unknown as typeof fetch,
+		});
+		await expect(unreachable.checkToken(input)).rejects.toBeInstanceOf(GitHubError);
+	});
+
 	it("normalizes the user, installations and installation repositories", async () => {
 		let requests: Array<{ url: URL; authorization: string | null }> = [];
 		let client = new GitHubClient({

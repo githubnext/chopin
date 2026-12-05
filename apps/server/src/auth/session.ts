@@ -139,6 +139,11 @@ type SessionOptions = {
 	 */
 	revokeToken?: (accessToken: string) => Promise<void>;
 	/**
+	 * Whether GitHub still knows a user's access token (`GitHub.checkToken`): what tells a person's
+	 * refused authorization from one of their logins' refresh tokens spent elsewhere.
+	 */
+	checkToken?: (accessToken: string) => Promise<boolean>;
+	/**
 	 * Whether this process holds the writer lease now. One that doesn't records no refusal, deletes
 	 * no login and revokes nothing at GitHub as a login ends here: that is the next writer's to do.
 	 */
@@ -316,6 +321,13 @@ export class Sessions {
 	readonly #revoking = new Set<Promise<void>>();
 	readonly #revocations = new Map<string, Promise<boolean>>();
 	readonly #pendingDeletes = new Set<string>();
+	/** Each person's decision under way on whether GitHub refused them, one at a time (`#endRefused`). */
+	readonly #deciding = new Map<string, Promise<void>>();
+	/**
+	 * By person, when GitHub last took a login of theirs that ended alone after GitHub refused its
+	 * refresh token (`#endRefused`): a refusal recorded for them later covers that login too.
+	 */
+	readonly #refusedAlone = new Map<string, Date>();
 	#refreshing = true;
 	#migrated = false;
 	readonly cookieName: string;
@@ -349,6 +361,7 @@ export class Sessions {
 		if (!user) throw new Error("cannot create a session for a missing user");
 		// Signing in is GitHub authorizing them anew.
 		await this.#storage.githubRefusals.signedIn(userId, createdAt);
+		this.#refusedAlone.delete(userId);
 		let session = { id, userId, expiresAt, createdAt };
 		let current = this.#fromGrant(session, user, hash(secret), grant, 1, createdAt);
 		let credentials = this.#key ? await this.#encrypt(current) : undefined;
@@ -761,6 +774,30 @@ export class Sessions {
 		this.#refreshing = false;
 	}
 
+	/**
+	 * Resolves once no refresh is under way, each having stored what GitHub answered, or once
+	 * `withinMs` has passed: whether they all had. GitHub spends a refresh token as it answers, so a
+	 * process that lets go of the writer lease before storing the answer leaves the next writer a
+	 * refresh token GitHub no longer takes.
+	 */
+	async settled(withinMs: number): Promise<boolean> {
+		let deadline = Date.now() + withinMs;
+		while (this.#refreshes.size > 0) {
+			let left = deadline - Date.now();
+			if (left <= 0) return false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let late = await Promise.race([
+				Promise.allSettled(this.#refreshes.values()).then(() => false),
+				new Promise<boolean>(resolve => {
+					timer = setTimeout(() => resolve(true), left);
+				}),
+			]);
+			clearTimeout(timer);
+			if (late) return false;
+		}
+		return true;
+	}
+
 	/** Run one idempotent GitHub read, refreshing and retrying once after a 401. */
 	async use<T>(
 		authenticated: AuthenticatedSession,
@@ -960,9 +997,14 @@ export class Sessions {
 			if (err instanceof GitHubTokenError && err.terminal) {
 				// Its refresh token may be spent by the writer before this one, whose refresh landed
 				// after this process restored the login: what it stored since is the login now.
-				let stored = err.status === 401 ? await this.#storedSince(current) : undefined;
+				let stored = err.status === 401
+					? await this.#storedSince(current).catch(() => undefined)
+					: undefined;
 				if (stored) return stored;
-				await this.#revokeExact(current, err.status === 401 ? "refused" : undefined);
+				// GitHub ended it: nothing is left to refresh, or to revoke with.
+				current.refreshExpiresAt = this.#clock();
+				if (err.status === 401) await this.#endRefused(current);
+				else await this.#revokeExact(current);
 				return this.#sessions.get(id);
 			}
 			if (
@@ -978,12 +1020,12 @@ export class Sessions {
 
 	/**
 	 * The login as storage keeps it, where it was rotated since `current` was read (a later revision),
-	 * opened and kept here in its place; else undefined.
+	 * opened and kept here in its place; else undefined. Throws where storage can't be read.
 	 */
 	async #storedSince(current: MemorySession): Promise<MemorySession | undefined> {
 		if (!this.#key || current.source) return undefined;
 		let id = current.session.id;
-		let stored = await this.#storage.sessions.get(id, this.#clock()).catch(() => undefined);
+		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || stored.credentials.revision <= current.revision) return undefined;
 		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 		let newer = await this.#unseal(stored, current.secretHash, true, current.user);
@@ -991,9 +1033,105 @@ export class Sessions {
 		console.info(
 			`[sessions] took @${current.user.login}'s sign-in ${
 				id.slice(0, 8)
-			}… as the writer before stored it, its own refresh token spent`,
+			}… as the writer before this one stored it`,
 		);
 		return newer;
+	}
+
+	/**
+	 * Ends a login whose refresh token GitHub refused, as GitHub refusing its person where it is
+	 * (`#refusesPerson`). A person's are decided one at a time, each once the one before has left
+	 * memory: two refused together would otherwise each find the other being refreshed, and both end
+	 * alone with the refusal never recorded.
+	 */
+	async #endRefused(current: MemorySession): Promise<void> {
+		let userId = current.session.userId;
+		let before = this.#deciding.get(userId) ?? Promise.resolve();
+		let decided = Promise.withResolvers<void>();
+		let turn = before.then(() => decided.promise);
+		this.#deciding.set(userId, turn);
+		await before;
+		let ending: Promise<Rejection>;
+		try {
+			let refused = await this.#refusesPerson(current);
+			let earlier = this.#refusedAlone.get(userId);
+			if (refused) {
+				this.#refusedAlone.delete(userId);
+				// GitHub took their authorization as late as it took that login, and has refused both.
+				if (earlier && earlier > current.validAt) current.validAt = earlier;
+			} else if (!earlier || current.validAt > earlier) {
+				this.#refusedAlone.set(userId, current.validAt);
+			}
+			// Ending takes it out of memory before its first wait.
+			ending = this.#revokeExact(current, refused ? "refused" : undefined);
+		} finally {
+			decided.resolve();
+			if (this.#deciding.get(userId) === turn) this.#deciding.delete(userId);
+		}
+		await ending;
+	}
+
+	/**
+	 * Whether GitHub refusing `current`'s refresh token is GitHub refusing its person, which ends every
+	 * login of theirs, or that login's tokens alone ending: a writer before this one may have spent the
+	 * token and never stored what GitHub gave for it. Spending a refresh token ends the access token
+	 * that came with it too, so only the person's other logins here can tell, newest first, each as
+	 * storage last keeps it: GitHub still knowing the access token of one means their authorization
+	 * stands. GitHub knowing none of them, or there being no other, is their refusal. Where GitHub or
+	 * storage can't say, or a token is too near its end or being refreshed to ask about, the login ends
+	 * alone, and the refusal, if it was one, is learned as their other logins refresh.
+	 */
+	async #refusesPerson(current: MemorySession): Promise<boolean> {
+		let others = Array.from(this.#sessions.values()).filter(other =>
+			other !== current && other.session.userId === current.session.userId && !other.source
+			&& this.isLive(other.session.id)
+		);
+		if (others.length === 0) return true;
+		let alone = (why: string) => {
+			console.info(
+				`[sessions] GitHub refused the refresh token of @${current.user.login}'s sign-in ${
+					current.session.id.slice(0, 8)
+				}…, which ends alone: ${why}`,
+			);
+			return false;
+		};
+		let check = this.#options.checkToken;
+		if (!check) return alone("GitHub can't be asked whether their authorization stands");
+		for (let other of others.toReversed()) {
+			let id = other.session.id;
+			if (this.#refreshes.has(id)) return alone("another sign-in of theirs is being refreshed");
+			// The writer before this one may have refreshed it, and stored that, after this process
+			// restored it: the tokens kept here are then spent.
+			try {
+				await this.#storedSince(other);
+			} catch (error) {
+				return alone(
+					`storage couldn't say (${error instanceof Error ? error.message : String(error)})`,
+				);
+			}
+			let latest = this.#sessions.get(id);
+			// One that ended meanwhile is no longer a sign-in of theirs.
+			if (!latest || !this.isLive(id)) continue;
+			if (
+				this.#refreshes.has(id)
+				|| latest.accessExpiresAt.getTime() <= this.#clock().getTime() + REFRESH_EARLY_MS
+			) return alone("another sign-in of theirs is being refreshed or near its end");
+			let known: boolean;
+			try {
+				known = await check(latest.accessToken);
+			} catch (error) {
+				return alone(
+					`GitHub couldn't say whether their authorization stands (${
+						error instanceof Error ? error.message : String(error)
+					})`,
+				);
+			}
+			if (known) return alone("GitHub still takes another sign-in of theirs");
+			if (this.#sessions.get(id) !== latest) {
+				return alone("another sign-in of theirs changed while GitHub was asked");
+			}
+		}
+		return true;
 	}
 
 	/** Takes a delegated login's newer token from its source; nothing is stored. */

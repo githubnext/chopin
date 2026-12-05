@@ -458,6 +458,7 @@ describe("hosted login sessions", () => {
 					if (refused.has(token)) throw new GitHubError("Bad credentials", 401);
 					return true;
 				},
+				checkToken: async token => !refused.has(token),
 				onRevoked: async (id, end) => void ended.push({ process: name, id, ...end }),
 			});
 		let first = process("first");
