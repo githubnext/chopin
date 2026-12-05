@@ -36,6 +36,7 @@ type GrantRow = {
 	usedAt: Date | string;
 	endedAt: Date | string | null;
 	acknowledgedAt: Date | string | null;
+	dpopJkt: string | null;
 };
 
 /** The advisory lock device sign-ins start under, so the waiting cap holds across processes. */
@@ -103,6 +104,7 @@ function grant(row: GrantRow): OAuthGrantRecord {
 		usedAt: new Date(row.usedAt),
 		...(row.endedAt ? { endedAt: new Date(row.endedAt) } : {}),
 		...(row.acknowledgedAt ? { acknowledgedAt: new Date(row.acknowledgedAt) } : {}),
+		...(row.dpopJkt ? { dpopJkt: row.dpopJkt } : {}),
 	};
 }
 
@@ -118,7 +120,8 @@ export class PostgresOAuthStore implements OAuthStore {
 				session_id AS "sessionId", created_at AS "createdAt", code_hash AS "codeHash",
 				code_challenge AS "codeChallenge", redirect_uri AS "redirectUri",
 				code_expires_at AS "codeExpiresAt", generation, rotated_at AS "rotatedAt",
-				used_at AS "usedAt", ended_at AS "endedAt", acknowledged_at AS "acknowledgedAt"
+				used_at AS "usedAt", ended_at AS "endedAt", acknowledged_at AS "acknowledgedAt",
+				dpop_jkt AS "dpopJkt"
 			FROM oauth_grants
 		`;
 	}
@@ -217,7 +220,7 @@ export class PostgresOAuthStore implements OAuthStore {
 		});
 	}
 
-	redeem(id: string, at: Date) {
+	redeem(id: string, at: Date, dpopJkt?: string) {
 		return this.run("redeem an OAuth code", () =>
 			this.sql.begin(async sql => {
 				// A code that can't be redeemed is said so first, so its reuse is found, hold or not.
@@ -227,11 +230,23 @@ export class PostgresOAuthStore implements OAuthStore {
 				if (grant.generation !== 0 || grant.ended || grant.codeExpiresAt <= at) return false;
 				if (held.pending) return "pending" as const;
 				await sql`
-					UPDATE oauth_grants SET generation = 1, rotated_at = ${at}, used_at = ${at}
+					UPDATE oauth_grants SET generation = 1, rotated_at = ${at}, used_at = ${at},
+						dpop_jkt = ${dpopJkt ?? null}
 					WHERE id = ${id}
 				`;
 				return true;
 			}));
+	}
+
+	spendProof(digest: Uint8Array, until: Date) {
+		return this.run("record a DPoP proof's use", async () => {
+			let rows = await this.sql<{ digest: Uint8Array }[]>`
+				INSERT INTO oauth_dpop_proofs (digest, expires_at) VALUES (${digest}, ${until})
+				ON CONFLICT (digest) DO NOTHING
+				RETURNING digest
+			`;
+			return rows.length > 0;
+		});
 	}
 
 	rotate(id: string, from: number, at: Date) {
@@ -456,7 +471,7 @@ export class PostgresOAuthStore implements OAuthStore {
 	}
 
 	sweep(now: Date) {
-		return this.run("forget ended OAuth grants and unused clients", async () => {
+		return this.run("forget ended OAuth grants, unused clients and old DPoP proofs", async () => {
 			let idle = new Date(now.getTime() - OAUTH_CLIENT_IDLE_MS);
 			let grants = await this.sql<{ id: string }[]>`
 				DELETE FROM oauth_grants
@@ -484,7 +499,10 @@ export class PostgresOAuthStore implements OAuthStore {
 				WHERE expires_at <= ${new Date(now.getTime() - OAUTH_DEVICE_KEPT_MS)}
 				RETURNING device_hash AS "deviceHash"
 			`;
-			return clients.length + grants.length + signOuts.length + devices.length;
+			let proofs = await this.sql<{ digest: Uint8Array }[]>`
+				DELETE FROM oauth_dpop_proofs WHERE expires_at <= ${now} RETURNING digest
+			`;
+			return clients.length + grants.length + signOuts.length + devices.length + proofs.length;
 		});
 	}
 }

@@ -1817,6 +1817,11 @@ export type OAuthGrantRecord = {
 	 * browser session of theirs shows the notice. Nothing that decides what the app can do reads it.
 	 */
 	acknowledgedAt?: Date;
+	/**
+	 * The thumbprint of the key whose DPoP proof came with its code (RFC 9449): every refresh then
+	 * needs a proof by that key. Set only when the code is redeemed, and never changed.
+	 */
+	dpopJkt?: string;
 };
 
 /** A grant ends this long after its code was redeemed or a token refreshed. */
