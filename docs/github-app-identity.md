@@ -24,7 +24,7 @@ Without **Actions**, **Checks**, and **Commit statuses**, GitHub refuses CI quer
 
 By default, no runner token receives the **Workflows** permission—even when the App declares it—so GitHub refuses any build push containing a new commit that adds or changes files under `.github/workflows`. A workflow pushed that way would run with the repository's secrets and could elevate its own `GITHUB_TOKEN` through `permissions:`, writing branches Chopin's checks would not allow.
 
-Builds and rebuilds receive this constraint before they start. A build blocks any task that requires a workflow change, and a rebuild reports it in `report_rebuild` with the message: `Workflow edits are off for OWNER/REPO, so Chopin's builds can't change files under .github/workflows. To allow them, a repository admin asks whoever runs this Chopin to add OWNER/REPO to GITHUB_APP_WORKFLOW_REPOSITORIES.`
+Builds and rebuilds receive this constraint before they start. A build blocks any task that requires a workflow change, and a rebuild reports it in `report_rebuild` (as an outstanding task's blocker, or in its summary) with the message: `Workflow edits are off for OWNER/REPO, so Chopin's builds can't change files under .github/workflows. To allow them, a repository admin asks whoever runs this Chopin to add OWNER/REPO to GITHUB_APP_WORKFLOW_REPOSITORIES.`
 
 To allow builds to edit workflows in a specific repository, add it to `GITHUB_APP_WORKFLOW_REPOSITORIES` (a comma-separated, case-insensitive list of `OWNER/REPO` names) and restart Chopin. Do this only at the request of the repository's administrators, and prefer [environment](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment)-scoped secrets and a read-only default `GITHUB_TOKEN` in that repository. Because the list matches by repository name, remove an entry if the repository is renamed, transferred, or deleted so a new repository reusing that name doesn't inherit workflow edit permissions.
 
@@ -32,22 +32,26 @@ GitHub checks the **Workflows** permission only on commits new to the repository
 
 - **Scope secrets to [environments](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment):** Require reviewers or deployment branch rules instead of repository-wide secrets.
 - **Set the default `GITHUB_TOKEN` to read-only:** Grant write access only in the specific workflows that need it (see [`permissions`](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions)).
-- **Protect the default branch with a ruleset closing both pushes and merges by `GITHUB_TOKEN`:** Either restrict updates to bypass actors that exclude GitHub Actions, or require at least one approving review with **Allow GitHub Actions to create and approve pull requests** turned off.
+- **Protect the default branch with a ruleset closing both pushes and merges by `GITHUB_TOKEN`:** Either restrict updates to bypass actors that exclude GitHub Actions, or require at least one approving review with **Allow GitHub Actions to create and approve pull requests** turned off. A ruleset applies to everyone not on its bypass list.
 
 ## Set it up
 
+Install a private key for your registered GitHub App and point Chopin's server environment at its numeric App ID and key file.
+
 ### Before you begin
 
-- An organization owner, GitHub App manager, or personal App owner account
-- Access to edit Chopin's server environment and restart the service
-- A registered GitHub App (see [Register the GitHub App](self-hosting.md#register-the-github-app))
+You need the following:
+
+- An organization owner, GitHub App manager, or personal App owner account.
+- Access to edit Chopin's server environment and restart the service.
+- A registered GitHub App (see [Register the GitHub App](self-hosting.md#register-the-github-app)).
 
 ### Configure the App ID and private key
 
 1. Open your GitHub App settings at `https://github.com/settings/apps/APP_SLUG` (or `https://github.com/organizations/ORG/settings/apps/APP_SLUG` for an organization App).
 2. Under **Permissions & events**, confirm **Contents** and **Pull requests** are set to **Read and write**, and **Actions**, **Checks**, and **Commit statuses** are set to **Read-only**. Save your changes and accept updated permissions on installed accounts.
 3. Under **General > About**, copy the numeric **App ID** (not the OAuth Client ID).
-4. Under **Credentials > Key pairs**, click **Generate a private key** to download the PEM file, then verify its fingerprint:
+4. Under **Credentials > Key pairs**, click **Generate a private key** to download `APP_SLUG.DATE.private-key.pem` (where `APP_SLUG` is your App URL slug and `DATE` is the generation date), then verify its fingerprint:
 
    ```bash
    openssl rsa -in DOWNLOADED_KEY.pem -pubout -outform DER \
@@ -81,6 +85,12 @@ Confirm that token minting works by starting a pool launch and checking the serv
 ```text
 chopin: GitHub App token (run build) for machine MACHINE_ID in octo-org/score, run RUN_ID, document DOCUMENT_ID, for mona
 ```
+
+In this log line:
+
+- `MACHINE_ID` is the pool runner's machine ID.
+- `RUN_ID` is the build or investigation run ID.
+- `DOCUMENT_ID` is the Chopin document's UUID.
 
 ## Guest launches
 
@@ -122,7 +132,13 @@ If a key leaks, follow the same steps immediately. Deleting the leaked key block
 Chopin attributes pool-created commits and PRs as follows:
 
 - Commits and PRs are authored by `APP_SLUG[bot]` (`BOT_ID+APP_SLUG[bot]@users.noreply.github.com`).
-- Chopin instructs the agent to end the PR description with `Requested by @LOGIN in DOCUMENT_URL. Built by a coding agent with Chopin's GitHub App.`, request review from the requester, and add `Co-authored-by: NAME <USER_ID+LOGIN@users.noreply.github.com>` to every commit.
+- Chopin instructs the agent to end the PR description with `Requested by @LOGIN in DOCUMENT_URL. Built by a coding agent with Chopin's GitHub App.` (using `a teammate` in place of `@LOGIN` when there's no requester login), request review from the requester, and add `Co-authored-by: NAME <USER_ID+LOGIN@users.noreply.github.com>` to every commit.
+
+In these templates:
+
+- `APP_SLUG` and `BOT_ID` are the GitHub App's URL slug and numeric bot user ID.
+- `LOGIN`, `NAME`, and `USER_ID` are the requester's GitHub login, display name, and numeric GitHub user ID.
+- `DOCUMENT_URL` is the Chopin document's URL.
 
 ## What's next
 

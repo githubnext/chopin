@@ -14,8 +14,10 @@ Publishing requires a protected GitHub Actions environment named `chopin-cli-rel
 
 ### Before you begin
 
-- Repository administrator access on `githubnext/chopin`
-- GitHub CLI (`gh`) signed in with admin permissions
+You need the following:
+
+- Repository administrator access on `githubnext/chopin`.
+- GitHub CLI (`gh`) signed in with administrator permissions.
 
 ### Create the environment once
 
@@ -56,10 +58,14 @@ A running server advertises the version in `apps/connector/package.json` on `/ap
 
 ## Cut a release
 
+Tagging a merged commit on `main` builds all five binaries, runs the Defender scan, and waits for reviewer approval before publishing the GitHub release.
+
 ### Before you begin
 
-- Write and tag-push access to `githubnext/chopin`
-- A required reviewer available to approve the `chopin-cli-release` deployment
+You need the following:
+
+- Write and tag-push access to `githubnext/chopin`.
+- A required reviewer available to approve the `chopin-cli-release` deployment.
 
 ### Tag and publish
 
@@ -77,7 +83,7 @@ A running server advertises the version in `apps/connector/package.json` on `/ap
    - `COMMIT_SHA`: the merged commit on `main`.
 4. Wait for the workflow to build all five binaries, generate `checksums.txt`, scan `chopin-windows-x64.exe` and its bundled helper binaries with Microsoft Defender (any detection fails the run), and upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
 5. Wait for `preflight` to pass and have a required reviewer approve the `publish` job in GitHub **Actions**.
-6. After `publish` completes, confirm the release by verifying the attestation of a downloaded binary:
+6. Wait for `publish` to run `sha256sum --check --strict checksums.txt`, attest build provenance, and create the `cli-vVERSION` release with `--latest`, then confirm the release by verifying the attestation of a downloaded binary:
 
    ```bash
    gh attestation verify chopin-linux-x64 -R githubnext/chopin

@@ -14,16 +14,16 @@ Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:w
 
 Sending `SIGTERM` to the active slot drains it in four phases:
 
-1. **Stop taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`).
-2. **Wait for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
-3. **Checkpoint documents:** Saves and checkpoints open documents while continuing to serve traffic.
-4. **Run the cut in strict order:**
-   1. Return `503 draining` from `/api/health/ready` for `HANDOVER_UNREADY_MS` while finishing in-flight requests (logs readiness-check count; zero indicates proxy misconfiguration).
-   2. Stop accepting new TCP connections while keeping open sockets alive.
-   3. Wait up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancel any leftovers.
-   4. Stop document edits, commit final state, and save remote Planner holds to `planner_link_holds`.
-   5. Release `chopin:writer`.
-   6. Send restart notices, close WebSockets with code `1012`, and exit `0`.
+1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`).
+2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
+3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
+4. **Runs the cut in strict order:**
+   1. Returns `503 draining` from `/api/health/ready` for `HANDOVER_UNREADY_MS` while finishing in-flight requests (logs readiness-check count; zero indicates proxy misconfiguration).
+   2. Stops accepting new TCP connections while keeping open sockets alive.
+   3. Waits up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancels any leftovers.
+   4. Stops document edits, commits final state, and saves remote Planner holds to `planner_link_holds`.
+   5. Releases `chopin:writer`.
+   6. Sends restart notices, closes WebSockets with code `1012`, and exits `0`.
 
 The new slot claims the lease within about 100 ms, returns `200` from `/api/health/ready`, and serves held requests within a 750 ms worst-case budget. Browsers stay silent for 5 seconds after an announced restart, unacknowledged editor updates replay cleanly, and Chat messages sent during the cut resend with the same request ID.
 
@@ -49,11 +49,15 @@ Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNRE
 
 ## Deploy across two slots
 
+Run two alternating container slots (`chopin-a` and `chopin-b`) so a new release warms in standby before the serving slot drains.
+
 ### Before you begin
+
+Confirm the following prerequisites:
 
 - Both slots share one PostgreSQL database and identical `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, `PREVIOUS_ORIGINS`, and `GITHUB_APP_CLIENT_ID` values (plus `/var/lib/chopin` when running `HARNESS=atomic`).
 - Every new database migration is **expand-only** so old and new slots can share PostgreSQL during handover.
-- Both slots set the handover environment variables listed in the following table:
+- Both slots use the handover settings listed in the following table:
 
 | Setting                                      | Reference value            | Notes                                                       |
 | -------------------------------------------- | -------------------------- | ----------------------------------------------------------- |
@@ -82,7 +86,7 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
    Replace `IDLE_SLOT` with `a` or `b`.
 4. Poll `GET /api/health/live` on the new slot until it returns `200 standby` (or `200 ready`).
-5. Wait at least `health_timeout + health_interval` (1.5 seconds in the Caddy reference) so proxy DNS discovers the new slot.
+5. Wait at least `health_timeout + health_interval` (1.25 seconds in the Caddy reference; the reference script waits 1.5 seconds) so proxy DNS discovers the new slot.
 6. Stop the active slot gracefully (`SIGTERM`):
 
    ```bash
@@ -99,7 +103,7 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
 ## A Planner turn across a deploy
 
-- **Remote clients with `turn-handover`:** The outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), saves the turn cursor and completed write results in `planner_link_holds`, and exits. The new server resumes the same reply without replaying frames. If the client doesn't return within the 30-second window, Chat posts a reconnect notice. See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
+- **Remote clients with `turn-handover`:** The outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), saves the turn cursor and completed write results in `planner_link_holds`, and exits. The new server resumes the same reply without replaying frames. If the client doesn't return within the window (at least 30 seconds), Chat posts a reconnect notice. See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
 - **Other turns:** Stopped cleanly with a notice; read-only or `HARNESS=atomic` turns re-queue once in place, and background jobs return to `pending` without spending retry attempts.
 
 **Rollback:** Keep migrations expand-only so old and new slots can share PostgreSQL during handover. Rolling back past new migrations requires restoring a pre-upgrade backup.
@@ -140,4 +144,4 @@ bun scripts/deploy-under-load.ts \
 
 - **Release safety (Stage 2):** Automated expand-only migration checks, canary rollback, and out-of-band migrations aren't implemented.
 - **Multi-process scaling (Stage 3):** Multiple active writer servers with per-document routing aren't implemented.
-- **Load test scheduling:** Run `.github/workflows/deploy-under-load.yml` manually from GitHub Actions.
+- **Load test scheduling:** Scheduled load runs aren't implemented; run `.github/workflows/deploy-under-load.yml` manually from GitHub Actions.

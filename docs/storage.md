@@ -21,15 +21,14 @@ The storage adapter enforces these invariants:
 
 ## Counters
 
-Chopin maintains five separate counters per document:
+Storage keeps these counters for each document:
 
 - **Storage revision:** Increments on every durable channel commit.
 - **Storage sequence:** Strictly orders all channel commits. Sidecar-only commits advance it without adding a `channel_updates` row.
 - **Checkpoint `through_sequence` and Yjs epoch:** Tracks updates folded into the checkpoint and isolates incompatible collaborative histories.
 - **Generated-description revision:** Tracks `document-summary@1` updates without bumping document revision or `updated_at`.
-- **Archive and restore:** Updates `archived_at` and `updated_at` only.
 
-For the complete counter table, see [Architecture](architecture.md); for job generations, see [Background jobs](background-jobs.md).
+Archiving or restoring a document changes only `archived_at` and `updated_at`, not any counter. For the complete counter table, see [Architecture](architecture.md); for job generations, see [Background jobs](background-jobs.md).
 
 ## PostgreSQL schema
 
@@ -83,7 +82,7 @@ The browser cache enforces these bounds and safety rules:
 
 ## Writer lease and migrations
 
-Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease (30-second time to live (TTL), renewed every 10 seconds on a dedicated connection). Writes acquire `FOR KEY SHARE` plus an advisory lock so renewals don't stall behind writes, and standby `HANDOVER=wait` processes poll lock-free with `leases.peek`.
+Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Writes acquire `FOR KEY SHARE` plus an advisory lock so renewals don't stall behind writes, and standby `HANDOVER=wait` processes poll lock-free with `leases.peek`.
 
 To run migrations manually from source with all required runtime environment variables set, run:
 

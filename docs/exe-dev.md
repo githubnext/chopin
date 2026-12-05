@@ -4,9 +4,11 @@ This guide shows contributors how to run Chopin's development server on a remote
 
 ## Before you begin
 
-- An exe.dev VM with SSH access
-- Bun `1.4.5` and PostgreSQL running on the VM (see [Run locally](../README.md#run-locally))
-- A local development GitHub App you can edit
+You need the following:
+
+- An exe.dev VM with SSH access.
+- Bun `1.4.5` and PostgreSQL running on the VM (see [Run locally](../README.md#run-locally)).
+- A local development GitHub App you can edit.
 
 ## Forward the proxy to port 8787
 
