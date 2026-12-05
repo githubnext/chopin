@@ -482,6 +482,20 @@ export class Sessions {
 		return undefined;
 	}
 
+	/**
+	 * Whether this process holds a live browser login of `userId`, without yielding or asking GitHub:
+	 * what a Planner on a machine runs on (`forUser`). A new process holds none until each person's
+	 * browser calls it again, as only the browser's cookie restores a stored login.
+	 */
+	signedIn(userId: string): boolean {
+		for (let current of this.#sessions.values()) {
+			if (current.session.userId === userId && !current.source && this.isLive(current.session.id)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Whether the login is still signed in, without yielding: false once it has begun to end. */
 	isLive(id: string): boolean {
 		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return false;

@@ -226,6 +226,13 @@ export const NOTICES = {
 	/** Chopin moved it off the machine it ran on. */
 	"moved-off": () =>
 		"Chopin moved this session off its machine. Its next reply starts on another one.",
+	/**
+	 * Its runner let it go after waiting, as for an idle one, for `login`, whose sign-in it runs on,
+	 * to sign in to Chopin again.
+	 */
+	"signed-out": (login: string) =>
+		`This session let its machine go because @${login} isn't signed in to Chopin, and it runs on `
+		+ "their sign-in. Send a message to start it again.",
 } satisfies Record<string, (...values: never[]) => string>;
 
 export type NoticeCode = keyof typeof NOTICES;

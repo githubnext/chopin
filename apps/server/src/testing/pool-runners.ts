@@ -9,9 +9,10 @@ import {
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
 } from "@chopin/protocol/connector";
-import { linkAuth, linkServer, rawLink } from "./agent-link";
+import { LINK_PERSISTENCE, linkAuth, linkServer, rawLink } from "./agent-link";
 import { Router } from "../http/router";
 import { Machines } from "../auth/machines";
+import { Sessions } from "../auth/session";
 import { MachinePlanners } from "../harness/remote/machine-planners";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/routes";
 import { MICROVMS } from "./microvms";
@@ -80,7 +81,9 @@ export async function poolServer(opts: {
 	/** POOL_RUNNER_RELEASE_MINUTES, in milliseconds. */
 	poolRunnerReleaseMs?: number;
 } = {}) {
-	let linked = await linkAuth();
+	// Browser logins kept as a hosted server keeps them, so a new process restores one only from
+	// its browser's cookie (`restart`'s `logins`).
+	let linked = await linkAuth(undefined, { persistent: true });
 	let { auth, storage, sessions, cookies, channel } = linked;
 	let origSpend = storage.machines.spend.bind(storage.machines);
 	storage.machines.spend = async (id, at) => {
@@ -409,7 +412,15 @@ export async function poolServer(opts: {
 		 * freezes and writes its Planner holds, and the new one rebuilds them and asks again for the
 		 * Planners their machines ran (main.ts). `crash`: the old process is gone, nothing is written.
 		 */
-		restart: async (how: "handover" | "crash" = "handover", slowReadsMs = 0) => {
+		restart: async (
+			how: "handover" | "crash" = "handover",
+			slowReadsMs = 0,
+			/**
+			 * `lost`: as a real deploy, the new process holds no browser login, and each comes back
+			 * when its person's browser calls again (`signIn`). `kept`: every login carries over.
+			 */
+			logins: "kept" | "lost" = "kept",
+		) => {
 			// DB latency at startup: the new process's first reads of the pool (`scaled`, `pool`) take `slowReadsMs`.
 			if (slowReadsMs > 0) {
 				let until = Date.now() + 4 * slowReadsMs;
@@ -425,11 +436,36 @@ export async function poolServer(opts: {
 				let frozen = server.attachments.freeze(30_000);
 				await server.attachments.persist(frozen);
 			}
+			if (logins === "lost") {
+				sessions = new Sessions(storage, false, () => new Date(), {
+					persistence: LINK_PERSISTENCE,
+				});
+				auth.sessions = sessions;
+			}
 			start();
 			let rows = await storage.plannerHolds.list();
 			await server.attachments.restore(rows);
 			for (let row of rows) if (row.machineId) await runtime.plannerUsed(row.channelId);
 		},
+		/**
+		 * `login`'s browser calls Chopin: the process restores their login from its cookie, or, where
+		 * they signed out, they sign in again.
+		 */
+		signIn: async (login: string) => {
+			let cookie = cookies.get(login);
+			let request = (value: string) =>
+				new Request(`${auth.config.origin}/`, { headers: { cookie: value } });
+			if (cookie && await sessions.authenticate(request(cookie))) return;
+			let issued = await sessions.issue(`U_${login}`, {
+				accessToken: `${login}-browser-login`,
+				accessExpiresIn: 28_800,
+				refreshToken: "refresh-token",
+				refreshExpiresIn: 86_400,
+			});
+			cookies.set(login, issued.cookie.split(";")[0]!);
+		},
+		/** `login` signs out of Chopin in their browser. */
+		signOut: (login: string) => linked.signOut(login),
 		advance: (ms: number) => {
 			nowMs += ms;
 		},

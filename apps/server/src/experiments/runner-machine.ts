@@ -105,6 +105,19 @@ export type RunnerState = {
 	 * that hasn't attached by `POOL_RUNNER_START_DEADLINE_MS` closes the runner.
 	 */
 	startingSince?: number;
+	/**
+	 * Since when the person its Planner runs for has held no live sign-in in this process, as it
+	 * last observed (`RunnerFacts.signedIn`). A Planner runs on its person's sign-in alone, so one
+	 * starting here meanwhile can't: it waits as an idle one does (`quiet`), released by the same
+	 * clock, and never misses its start deadline for that, unless its machine said it failed to
+	 * start it there (`startFault`).
+	 */
+	signedOutSince?: number;
+	/**
+	 * Its connector said the Planner starting here failed to start for the machine's sake: its start
+	 * deadline counts even while its person is signed out.
+	 */
+	startFault?: true;
 };
 
 export type RunnerEvent =
@@ -168,6 +181,13 @@ export type RunnerEvent =
 	 */
 	| { type: "start-failed" }
 	/**
+	 * Its connector says the backend of the Planner dispatched here exited once before it attached,
+	 * for the machine's sake: its start deadline counts whoever is signed in.
+	 */
+	| { type: "start-fault" }
+	/** Whether the person its Planner runs for holds a live sign-in in this process now. */
+	| { type: "sign-in"; live: boolean }
+	/**
 	 * What the routes see of it and its document's work now, read just before: whatever of it has
 	 * changed since it last heard is told it, in order, so nothing is decided on stale facts.
 	 */
@@ -212,6 +232,8 @@ export type RunnerFacts = {
 	drained: boolean;
 	/** It has what its document needs. */
 	covered: boolean;
+	/** The person its document's Planner runs for here holds a live sign-in in this process. */
+	signedIn: boolean;
 };
 
 /**
@@ -270,12 +292,18 @@ export type RunnerEffect =
 	| { type: "hold-turn" }
 	/**
 	 * What its document's people are told (`document`, filled in as the step ends): files its Planner
-	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been; or it
-	 * didn't start: by its deadline, or its backend exited first (`start-failed`).
+	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been; it
+	 * didn't start: by its deadline, or its backend exited first (`start-failed`); or it was let go
+	 * while the person its Planner runs for wasn't signed in (`signed-out`).
 	 */
 	| {
 		type: "notice";
-		notice: "unsaved-dropped" | "unconfirmed-dropped" | "start-deadline" | "start-failed";
+		notice:
+			| "unsaved-dropped"
+			| "unconfirmed-dropped"
+			| "start-deadline"
+			| "start-failed"
+			| "signed-out";
 		why?: CloseWhy;
 		document?: string;
 	}
@@ -299,6 +327,14 @@ export type RunnerEffect =
  */
 export function startingDispatched(state: RunnerState) {
 	return state.vm === "open" && state.planner === "starting" && state.startingSince !== undefined;
+}
+
+/**
+ * Whether the Planner dispatched to an open runner waits there for its person to sign in again:
+ * starting, it can't until they are back.
+ */
+export function waitsForSignIn(state: RunnerState) {
+	return startingDispatched(state) && state.signedOutSince !== undefined;
 }
 
 /** A VM paired as a spare: connected or not, it serves nobody yet. */
@@ -487,10 +523,14 @@ function saveBound(why: CloseWhy | undefined): number {
 	return why === "os-switch" ? POOL_RUNNER_SWITCH_SAVE_MS : POOL_RUNNER_MAXLIFE_SAVE_MS;
 }
 
-/** Whether an open runner has nothing of its document to do: what its idle wait counts. */
+/**
+ * Whether an open runner has nothing of its document to do: what its idle wait counts. A Planner
+ * starting while its person is signed out does nothing until they are back.
+ */
 function quiet(state: RunnerState): boolean {
 	return state.vm === "open" && state.runs === 0 && !state.queued
-		&& (state.planner === "none" || state.planner === "idle" && state.saved);
+		&& (state.planner === "none" || state.planner === "idle" && state.saved
+			|| state.planner === "starting" && state.signedOutSince !== undefined);
 }
 
 /**
@@ -514,6 +554,10 @@ function observe(
 		hear({ type: facts.connected ? "connected" : "disconnected" });
 	}
 	if (!state.lease || state.vm === "spent") return { state, effects };
+	// Its Planner's person's sign-in, which its Planner runs on.
+	if (facts.signedIn === (state.signedOutSince !== undefined)) {
+		hear({ type: "sign-in", live: facts.signedIn });
+	}
 	// Its Planner, as the line and its link say.
 	if (state.planner === "none" && facts.placed && !facts.stopping) {
 		hear({ type: "adopt", kind: "planner" });
@@ -686,6 +730,7 @@ export function step(
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
 				state.startingSince = now;
+				delete state.startFault;
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -697,6 +742,7 @@ export function step(
 				state.saved = true;
 				effects.push({ type: "persist-placed" });
 				state.startingSince = now;
+				delete state.startFault;
 			} else state.runs++;
 			effects.push({ type: "announce" });
 			break;
@@ -712,6 +758,7 @@ export function step(
 			if (state.planner !== "starting" || !state.connected) break;
 			delete state.restoredAt;
 			delete state.startingSince;
+			delete state.startFault;
 			// A turn already running when it attaches, even on a closing runner, is bound as running:
 			// (g) refuses new turns, never one under way.
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
@@ -792,8 +839,11 @@ export function step(
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
 			// copy ends and its document takes a fresh VM, saying so. Not while the machine is away: a
 			// miss counts against its document and the pool, and it may only be changing connections.
+			// Nor while its person is signed out, unless its machine said it failed to start it: it
+			// can't start without them, which says nothing of the machine.
 			if (
 				startingHere() && state.connected
+				&& (state.signedOutSince === undefined || state.startFault)
 				&& now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS
 			) {
 				startMissed("start-deadline");
@@ -811,14 +861,23 @@ export function step(
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
 				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined
 					&& now - state.idleSince >= POOL_RUNNER_UNSAVED_MS;
-				let released = state.quietSince !== undefined
-					&& (state.unused || now - state.quietSince >= releaseMs);
+				// Its release time runs from when it went quiet, or from when its person signed out if
+				// that was sooner: a Planner waiting for them waits out one release time in all.
+				let quietFrom = state.quietSince === undefined
+					? undefined
+					: Math.min(state.quietSince, state.signedOutSince ?? state.quietSince);
+				let released = quietFrom !== undefined
+					&& (state.unused || now - quietFrom >= releaseMs);
 				if (unsaved || released) {
 					state.vm = "closing";
 					state.closeWhy = "idle";
 					delete state.quietSince;
 					delete state.unused;
 					effects.push({ type: "announce" });
+					// Let go while its person wasn't signed in: its people hear why.
+					if (released && state.signedOutSince !== undefined) {
+						effects.push({ type: "notice", notice: "signed-out" });
+					}
 					stop(unsaved && !released);
 					effects.push({ type: "released" });
 					spend();
@@ -851,6 +910,7 @@ export function step(
 				delete state.idleSince;
 				delete state.restoredAt;
 				delete state.startingSince;
+				delete state.startFault;
 			}
 			if (event.effect === "persist-spend") {
 				state.vm = "spent";
@@ -870,6 +930,7 @@ export function step(
 			delete state.idleSince;
 			delete state.restoredAt;
 			delete state.startingSince;
+			delete state.startFault;
 			spend();
 			break;
 		case "gone":
@@ -921,6 +982,17 @@ export function step(
 			return observe(state, event.facts, now, releaseMs);
 		case "start-failed":
 			if (startingHere()) startMissed("start-failed");
+			break;
+		case "start-fault":
+			if (startingHere()) state.startFault = true;
+			break;
+		case "sign-in":
+			if (event.live) {
+				if (state.signedOutSince === undefined) break;
+				delete state.signedOutSince;
+				// It can start only once its person is back: its deadline runs from now.
+				if (startingHere()) state.startingSince = now;
+			} else if (state.vm === "open") state.signedOutSince ??= now;
 			break;
 		case "planner-reported": {
 			let lease = runnerLease(state);

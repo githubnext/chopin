@@ -70,6 +70,12 @@ export type StartBreakerEvent =
 	 * breaker waits again, as long as last time, before the next.
 	 */
 	| { type: "probe-ended"; document: string }
+	/**
+	 * The try's Planner waits for its person to sign in to Chopin again, which says nothing of the
+	 * pool's machines: it is no longer the try, and the next Planner to take a runner is, the breaker
+	 * still half-open.
+	 */
+	| { type: "probe-refused"; document: string }
 	/** An operator closes it. */
 	| { type: "reset" };
 
@@ -113,6 +119,11 @@ export function step(
 		case "probe-ended":
 			if (state.phase !== "half-open" || state.probe !== event.document) return { state };
 			return { state: rearmed(state, now), change: "rearmed" };
+		case "probe-refused": {
+			if (state.phase !== "half-open" || state.probe !== event.document) return { state };
+			let { probe: _probe, probeAt: _probeAt, ...waiting } = state;
+			return { state: waiting };
+		}
 		case "miss": {
 			if (state.phase !== "closed") {
 				// Only the try failing counts while it is open: it opens again, waiting twice as long.

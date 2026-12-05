@@ -125,6 +125,7 @@ import {
 	spent,
 	startingDispatched,
 	step,
+	waitsForSignIn,
 } from "./runner-machine";
 import type {
 	PendingEffect,
@@ -898,12 +899,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				revoked,
 				drained,
 				covered: true,
+				signedIn: true,
 			};
 		}
 		let attachments = options.attachments?.();
 		let id = plannerItem(documentId);
 		let holder = attachments?.holding(documentId);
 		let here = holder?.machineId === machineId;
+		let person = plannerPerson(machineId, documentId);
 		let held = await poolHeld(machineId);
 		let left = copiesLeftOn(machineId).filter(item => item.kind === "run").length;
 		return {
@@ -925,7 +928,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			revoked,
 			drained,
 			covered: await runnerCovers(machineId, documentId),
+			signedIn: person === undefined || auth.sessions.signedIn(person),
 		};
+	}
+	/**
+	 * The person a runner's document's Planner runs for there: whoever holds it there, else whoever
+	 * the line placed it there for, else whoever its runner was leased for.
+	 */
+	function plannerPerson(machineId: string, documentId: string): string | undefined {
+		let holder = options.attachments?.()?.holding(documentId);
+		if (holder?.machineId === machineId) return holder.userId;
+		let id = plannerItem(documentId);
+		return poolQueue.admittedTo(machineId).find(item => item.id === id)?.userId
+			?? runnerLease(runnerOf(machineId))?.userId;
 	}
 	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
 	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
@@ -990,6 +1005,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					);
 					if (effect.notice === "start-deadline" || effect.notice === "start-failed") {
 						runnerStartMissed(effect.document, machineId, effect.notice);
+					} else if (effect.notice === "signed-out") {
+						let person = plannerPerson(machineId, effect.document);
+						let user = person === undefined ? undefined : await auth.storage.users.get(person);
+						options.plannerNotice?.(
+							effect.document,
+							NOTICES["signed-out"](user?.login ?? person ?? "someone"),
+						);
 					} else if (effect.why === "gone" && effect.notice === "unsaved-dropped") {
 						lostUnsaved(effect.document, true);
 					} else {
@@ -1047,6 +1069,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let starting = runnerDocument(from);
 		if (starting !== undefined && startingDispatched(from) && !startingDispatched(state)) {
 			breakerStep({ type: "probe-ended", document: starting });
+		}
+		// One that waits for its person to sign in again tells nothing of the pool: if it was the
+		// start breaker's try, the next Planner to take a runner is.
+		let waiting = runnerDocument(state);
+		if (waiting !== undefined && waitsForSignIn(state) && !waitsForSignIn(from)) {
+			breakerStep({ type: "probe-refused", document: waiting });
 		}
 		return effects;
 	}
@@ -1374,8 +1402,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let state = runnerOf(machineId);
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
-		// While the pool's start breaker is open, a Planner takes no fresh runner.
+		// While the pool's start breaker is open, a Planner takes no fresh runner, nor one whose person
+		// isn't signed in, which can't start without them.
 		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
+		if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) return false;
 		return !liveRunner(key)
 			&& madeAt(connection.about?.capabilities, osOf(item.needs), poolCores[osOf(item.needs)]);
 	}
@@ -1389,8 +1419,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!admits(runnerOf(machineId)) || !runnerOfKey(runnerOf(machineId), key)) return false;
 			return await runnerEvent(machineId, { type: "admit", kind: item.kind }) !== false;
 		}
-		// While the pool's start breaker holds Planners back, none leases a fresh runner, whoever asks.
+		// While the pool's start breaker holds Planners back, none leases a fresh runner, whoever asks,
+		// and one whose person isn't signed in leases none.
 		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
+		if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) return false;
 		let leased = await runnerEvent(machineId, {
 			type: "lease",
 			key,
@@ -3549,14 +3581,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// would, rather than holding a VM until then. One exit alone may be a blip that the next
 			// try gets past. One for the person's sake (their AI account) keeps its runner: no fresh
 			// machine fixes it, and its status says why from now, so they can.
-			if (
-				machine.owner.kind === "pool" && failure.attempts >= PLANNER_FAILURE_SHOWN_AT
-				&& START_FAILURE_SIDE[kind] === "machine"
-			) {
+			// Once is enough for its start deadline to count whoever is signed in: the fault is the
+			// machine's.
+			if (machine.owner.kind === "pool" && START_FAILURE_SIDE[kind] === "machine") {
 				await connections.locked("pool", async () => {
 					await readPoolRunners();
 					if (runnerDocument(runnerOf(machine.id)) !== documentId) return;
-					await runnerEvent(machine.id, { type: "start-failed" });
+					await runnerEvent(machine.id, {
+						type: failure.attempts >= PLANNER_FAILURE_SHOWN_AT ? "start-failed" : "start-fault",
+					});
 				});
 			}
 		}
@@ -4545,6 +4578,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (found.has(item.documentId)) continue;
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open)) continue;
+			// A Planner whose person isn't signed in asks for none, nor is the start breaker's try: it
+			// can't start until they are back.
+			if (item.kind === "planner" && !auth.sessions.signedIn(item.userId)) continue;
 			// A Planner the start breaker holds back asks for no VM: while it is open, none does, and
 			// once it is half-open, only one, the first in line, until one tries.
 			if (item.kind === "planner" && startBreaker.phase !== "closed") {
