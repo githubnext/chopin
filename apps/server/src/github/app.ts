@@ -168,7 +168,9 @@ export class GitHubAppClient implements GitHubApp {
 							`chopin: could not sign the GitHub App's token - ${(error as Error).message}`,
 						);
 					}
-					throw new GitHubError("Chopin can't act as its GitHub App right now");
+					throw new GitHubError("Chopin can't act as its GitHub App right now", 502, {
+						cause: error,
+					});
 				},
 			),
 		};
@@ -454,7 +456,10 @@ export class GitHubAppClient implements GitHubApp {
 		if (options.missing && response.status === 404) return undefined;
 		if (!response.ok) {
 			let status = [401, 403, 404, 422].includes(response.status) ? response.status : 502;
-			throw new GitHubError("GitHub API rejected the request", status);
+			let rateLimited = (response.status === 403 || response.status === 429)
+				&& (response.headers.has("retry-after")
+					|| response.headers.get("x-ratelimit-remaining") === "0");
+			throw new GitHubError("GitHub API rejected the request", status, { rateLimited });
 		}
 		return response;
 	}

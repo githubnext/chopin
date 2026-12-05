@@ -146,12 +146,23 @@ describe("the key check as the server starts", () => {
 				throw error;
 			},
 		});
-	let signing: AppKey = { where: "key-vault", signRs256: async () => new Uint8Array(256) };
-	/** GitHub answering `GET /app` with `status` and, for a 200, App `id`. */
-	let github = (status: number, id = 4242) => async (input: string | URL | Request) => {
-		expect(new URL(String(input)).pathname).toBe("/app");
-		return status === 200 ? Response.json({ id, slug: "chopin" }) : new Response(null, { status });
+	let signatures = 0;
+	let signing: AppKey = {
+		where: "key-vault",
+		signRs256: async () => {
+			signatures++;
+			return new Uint8Array(256);
+		},
 	};
+	/** GitHub answering `GET /app` with `status` and, for a 200, App `id`. */
+	let github =
+		(status: number, id = 4242, headers: Record<string, string> = {}) =>
+		async (input: string | URL | Request) => {
+			expect(new URL(String(input)).pathname).toBe("/app");
+			return status === 200
+				? Response.json({ id, slug: "chopin" })
+				: new Response(null, { status, headers });
+		};
 
 	it("stops the start with the fix when Key Vault refuses the key or doesn't have it", async () => {
 		let refused = keyFailing(
@@ -186,14 +197,44 @@ describe("the key check as the server starts", () => {
 		);
 	});
 
-	it("starts when GitHub takes the key as this App's", async () => {
+	it("starts when GitHub takes the key as this App's, having asked the vault to sign once", async () => {
 		let lines: string[] = [];
+		signatures = 0;
 		await checkAppKey({ id: "4242", key: signing }, {
 			fetch: github(200),
 			api: "https://api.github.test",
 			log: line => lines.push(line),
 		});
 		expect(lines).toEqual([]);
+		expect(signatures).toBe(1);
+	});
+
+	it("tells GitHub's rate limit from a refusal of the key", async () => {
+		let lines: string[] = [];
+		for (
+			let headers of [{ "x-ratelimit-remaining": "0" }, { "retry-after": "60" }] as Record<
+				string,
+				string
+			>[]
+		) {
+			await checkAppKey({ id: "4242", key: signing }, {
+				fetch: github(403, 4242, headers),
+				api: "https://api.github.test",
+				log: line => lines.push(line),
+			});
+		}
+		expect(lines).toEqual([
+			"chopin: GitHub can't confirm the GitHub App's key now - GitHub API rejected the request",
+			"chopin: GitHub can't confirm the GitHub App's key now - GitHub API rejected the request",
+		]);
+		await expect(
+			checkAppKey({ id: "4242", key: signing }, {
+				fetch: github(403, 4242, { "x-ratelimit-remaining": "4999" }),
+				api: "https://api.github.test",
+			}),
+		).rejects.toThrow(
+			"GitHub doesn't take the key GITHUB_APP_KEY_VAULT_KEY names as GitHub App 4242's (HTTP 403).",
+		);
 	});
 
 	it("starts anyway, saying so, when Key Vault or GitHub is busy or unreachable", async () => {

@@ -80,6 +80,18 @@ You need the following:
    Replace `APP_ID` with the numeric App ID from step 3. In Docker, mount `--volume /etc/chopin/github-app.pem:/run/secrets/github-app.pem:ro` and set `GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem`.
 7. Restart Chopin. Both the server and `bun run migrate` validate key format at startup, failing fast on non-numeric `GITHUB_APP_ID`, missing or unreadable keys, more than one key variable set at once, or non-RSA PEM data.
 
+Confirm that token minting works by starting a pool launch and checking the server logs for one redacted line per minted token:
+
+```text
+chopin: GitHub App token (run build) for machine MACHINE_ID in octo-org/score, run RUN_ID, document DOCUMENT_ID, for mona
+```
+
+In this log line:
+
+- `MACHINE_ID` is the pool runner's machine ID.
+- `RUN_ID` is the build or investigation run ID.
+- `DOCUMENT_ID` is the Chopin document's UUID.
+
 ### Keep the key in Azure Key Vault
 
 GitHub recommends storing the App's private key in a key vault and making it sign-only ([best practices for creating a GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app)). With `GITHUB_APP_KEY_VAULT_KEY` set, Chopin sends Key Vault the SHA-256 of each App token it signs, and Key Vault signs it. The private key never leaves the vault, so nobody can copy it from the server, its files, or its backups. Someone who takes over the server can still sign as the App while they hold it, and the App tokens and installation tokens already issued keep working until they expire (ten minutes and one hour at most) or are revoked.
@@ -102,29 +114,30 @@ To keep the key in Key Vault:
 
    Replace `VAULT` with your vault's name. The command prints the key's `kid`, which is the key identifier, such as `https://VAULT.vault.azure.net/keys/github-app/VERSION`.
 3. Delete every local copy of the downloaded `.pem` file. On Linux, `shred -u DOWNLOADED_KEY.pem` overwrites the file before it deletes it.
-4. Let the server's managed identity sign with that key, and nothing more. Create a role with only the sign action, then assign it on the key itself:
+4. Let the server's managed identity sign with that key, and nothing more. How you do this depends on your vault's permission model:
 
-   ```bash
-   az role definition create --role-definition '{
-     "Name": "GitHub App key signer",
-     "Description": "Sign with a Key Vault key. Nothing else.",
-     "Actions": [],
-     "DataActions": ["Microsoft.KeyVault/vaults/keys/sign/action"],
-     "AssignableScopes": ["/subscriptions/SUBSCRIPTION_ID"]
-   }'
-   az role assignment create --assignee-object-id PRINCIPAL_ID --assignee-principal-type ServicePrincipal \
-     --role "GitHub App key signer" \
-     --scope "$(az keyvault show --name VAULT --query id -o tsv)/keys/github-app"
-   ```
+   - **Azure role-based access control** (the default for new vaults): create a role with only the sign action, then assign it on the key itself:
 
-   Replace `SUBSCRIPTION_ID` with your subscription's ID and `PRINCIPAL_ID` with the managed identity's object (principal) ID. If your vault uses access policies rather than Azure role-based access control, grant only the sign permission instead:
+     ```bash
+     az role definition create --role-definition '{
+       "Name": "GitHub App key signer",
+       "Description": "Sign with a Key Vault key. Nothing else.",
+       "Actions": [],
+       "DataActions": ["Microsoft.KeyVault/vaults/keys/sign/action"],
+       "AssignableScopes": ["/subscriptions/SUBSCRIPTION_ID"]
+     }'
+     az role assignment create --assignee-object-id PRINCIPAL_ID --assignee-principal-type ServicePrincipal \
+       --role "GitHub App key signer" \
+       --scope "$(az keyvault show --name VAULT --query id -o tsv)/keys/github-app"
+     ```
 
-   ```bash
-   az keyvault set-policy --name VAULT --object-id PRINCIPAL_ID --key-permissions sign
-   ```
+   - **Access policies:** grant only the sign permission. An access policy applies to every key in the vault, so keep the App's key in a vault of its own:
 
-   An access policy applies to every key in the vault, so with access policies, keep the App's key in a vault of its own.
+     ```bash
+     az keyvault set-policy --name VAULT --object-id PRINCIPAL_ID --key-permissions sign
+     ```
 
+   Replace `SUBSCRIPTION_ID` with your subscription's ID and `PRINCIPAL_ID` with the managed identity's object (principal) ID.
 5. Set the App's ID and the key identifier in Chopin's environment, and remove any `GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_FILE`:
 
    ```dotenv
@@ -133,7 +146,8 @@ To keep the key in Key Vault:
    ```
 
    Replace `APP_ID` with the numeric App ID, and `VERSION` with the version at the end of the `kid` from step 2. If the host has more than one managed identity, also set `AZURE_CLIENT_ID` to the client ID of the one you gave the role.
-6. Restart Chopin. As it starts, it signs once with the key and asks GitHub which App the signature belongs to (`GET /app`). If Key Vault refuses or doesn't have the key, or GitHub doesn't take it as `GITHUB_APP_ID`'s, the start stops with the reason and the fix. If Key Vault or GitHub is busy or unreachable, Chopin starts, logs `chopin: the GitHub App's key can't be checked now` or `chopin: GitHub can't confirm the GitHub App's key now`, and uses the key once they answer.
+6. Restart Chopin. As it starts, it signs one App token with the key and asks GitHub which App it belongs to (`GET /app`). If Key Vault refuses or doesn't have the key, or GitHub doesn't take it as `GITHUB_APP_ID`'s, the start stops with the reason and the fix. If Key Vault or GitHub is busy, rate limited, or unreachable, Chopin starts, logs `chopin: the GitHub App's key can't be checked now` or `chopin: GitHub can't confirm the GitHub App's key now`, and uses the key once they answer.
+7. Start a pool launch and confirm that the server logs its `chopin: GitHub App token` line, as [Configure the App ID and private key](#configure-the-app-id-and-private-key) shows after its steps. If you admit people by organization or team, also sign in as one of them. Only then delete the previous key under **Credentials > Key pairs** on GitHub, and any copy of its `.pem` file. If either check fails, set the previous key setting back (`GITHUB_APP_PRIVATE_KEY_FILE`, or `GITHUB_APP_KEY_VAULT_KEY` with the previous version), restart Chopin, and read the server log for the reason.
 
 While Key Vault can't sign, every request that acts as the App (a pool launch's token, organization and team admission) answers as if GitHub were unavailable, and the server logs `chopin: could not sign the GitHub App's token` with Key Vault's reason, at most once a minute.
 
@@ -171,7 +185,14 @@ A GitHub App holds up to 25 private keys at once. Always install the replacement
 3. Start a pool launch and confirm the token mint log line succeeds.
 4. Delete the old key under **Credentials > Key pairs** on GitHub.
 
-With Key Vault, generate the replacement on GitHub and import it as a new version of the same key (steps 2 and 3 of [Keep the key in Azure Key Vault](#keep-the-key-in-azure-key-vault)). Set `GITHUB_APP_KEY_VAULT_KEY` to the new version's identifier and restart Chopin. Then delete the old key on GitHub and disable the old version in the vault.
+With Key Vault, keep the old key until the new one works:
+
+1. Generate the replacement on GitHub and import it as a new version of the same key (steps 1 to 3 of [Keep the key in Azure Key Vault](#keep-the-key-in-azure-key-vault)).
+2. Set `GITHUB_APP_KEY_VAULT_KEY` to the new version's identifier and restart Chopin.
+3. Start a pool launch and confirm its `chopin: GitHub App token` log line. If you admit people by organization or team, also sign in as one of them.
+4. Delete the old key on GitHub, and disable the old version in the vault.
+
+If step 3 fails, set `GITHUB_APP_KEY_VAULT_KEY` back to the old version's identifier, restart Chopin, and read the server log for the reason.
 
 If a key leaks, follow the same steps immediately. Deleting the leaked key blocks new tokens, and existing tokens expire within 1 hour.
 
