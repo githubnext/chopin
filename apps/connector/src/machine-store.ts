@@ -32,7 +32,7 @@ import { background, later } from "./background";
 import { redacted, shownText } from "./terminal-text";
 
 /** The adapter releases agents here are given, as the Atomic they run. */
-export const STORE_ADAPTER_RANGE = "^0.10.30";
+export const STORE_ADAPTER_RANGE = "^0.10.31";
 export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_RANGE}`;
 export const STORE_MAX_CONNECTIONS = 4;
 export const UNUSABLE_STORE_URL =

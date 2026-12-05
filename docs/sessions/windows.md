@@ -27,7 +27,7 @@ The **session helper** (`apps/session-helper`), installed by `chopin windows set
 
 ### Tools
 
-`chopin` never runs host Node.js or Git. During `--prepare`, it builds a read-only tools folder (`C:\ProgramData\chopin-<id>\tools\ready\<key>`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js 24 (`NODE_WINDOWS_RELEASE`), x64 Git for Windows (`2.56.1.2`, `GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.30` + `@bastani/atomic-acp@0.0.29`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\<key>`. Large multi-toolchain recipes (~80,000 files) take ~9 minutes on first publish under Windows Defender; if opting into a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
+`chopin` never runs host Node.js or Git. During `--prepare`, it builds a read-only tools folder (`C:\ProgramData\chopin-<id>\tools\ready\<key>`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js 24 (`NODE_WINDOWS_RELEASE`), x64 Git for Windows (`2.56.1.2`, `GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` + `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\<key>`. Large multi-toolchain recipes (~80,000 files) take ~9 minutes on first publish under Windows Defender; if opting into a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
 
 ### Its CPU and memory share
 
