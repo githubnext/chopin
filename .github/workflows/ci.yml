@@ -703,6 +703,9 @@ jobs:
       - name: Connector dependencies
         run: bun install --frozen-lockfile --filter @chopin/connector --ignore-scripts
 
+      - name: Windows pool pairing
+        run: bun test apps/connector/src/pool-image-pairing.test.ts
+
       - name: Windows tools directories, folders and the helper's pipe (NTFS, ACLs, PowerShell 5.1)
         run: bun test --timeout 60000 apps/connector/src/windows-tools.test.ts apps/connector/src/windows-pipe.test.ts apps/connector/src/windows-acl.test.ts
 

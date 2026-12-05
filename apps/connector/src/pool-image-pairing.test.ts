@@ -1,0 +1,510 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+	CONNECTOR_POOL_HEADER,
+	CONNECTOR_PROTOCOL_HEADER,
+	CONNECTOR_VERSION_HEADER,
+} from "@chopin/protocol/connector";
+import { CONNECTOR_PROTOCOL, VERSION } from "./version";
+import { pair } from "./machine";
+import { createOutput } from "./output";
+
+const RESOURCE_ID = "/subscriptions/479660e3-f962-4d06-8206-a5854ef0d862/resourceGroups/pool"
+	+ "/providers/Microsoft.Compute/virtualMachines/linux-01";
+const CONNECTOR = join(import.meta.dir, "testing", "chopin-on-host.ts");
+const AZURE_TOKEN = "azure-token-never-stored";
+const DOCUMENT = { encoding: "pkcs7", signature: "azure-document-never-stored" };
+const PUBLIC_KEY = "p-aOmPXFqGcMFWaz3Qgj5NWL04JDfF5bMIRcSuD22jU";
+const PROOF = "A".repeat(86);
+const MACHINE_TOKEN = `chopin_m_${"T".repeat(43)}`;
+const VERSION_PATH = "/api/connector/version";
+const CHALLENGE_PATH = "/api/connector/pair-challenges";
+const PAIR_PATH = "/api/connector/pairings";
+const KEY_CHALLENGE_PATH = "/api/connector/register-key-challenges";
+const KEY_PATH = "/api/connector/register-key";
+const CONNECTION_PATH = "/api/connector/connections";
+
+function helperReply(request: { op: string }) {
+	let { op } = request;
+	let publicKey = { publicKey: PUBLIC_KEY, keyId: "1b2d300542522717" };
+	let value = op === "identity-token"
+		? { token: AZURE_TOKEN, attested: DOCUMENT }
+		: op === "register-key"
+		? { ...publicKey, attested: DOCUMENT, proof: PROOF }
+		: publicKey;
+	return `${JSON.stringify({ ok: true, op, ...value })}\n`;
+}
+
+function envelope(fields: Record<string, unknown>, expiresAt: number) {
+	return {
+		v: 1,
+		keyId: "1b2d300542522717",
+		payload: Buffer.from(JSON.stringify({ ...fields, expiresAt })).toString("base64url"),
+		signature: PROOF,
+	};
+}
+
+type Call = {
+	path: string;
+	body: string;
+	headers: Headers;
+	at: number;
+};
+
+let cleanup: Array<() => Promise<unknown> | unknown> = [];
+afterEach(async () => {
+	for (let close of cleanup.splice(0).toReversed()) await close();
+});
+
+async function poolImage(options: {
+	reply?: (request: { op: string; challenge?: unknown }) => string | undefined;
+	pair?: (call: Call) => Response;
+	register?: (call: Call) => Response;
+	lifetimeMs?: number;
+} = {}) {
+	let home = await mkdtemp(join(tmpdir(), "chopin-pair-"));
+	cleanup.push(() => rm(home, { recursive: true, force: true }));
+	let socketPath = join(home, "helper.sock");
+	let helperRequests: Array<{ op: string; challenge?: unknown }> = [];
+	let helper = createServer(socket => {
+		let line = "";
+		socket.on("data", bytes => {
+			line += bytes.toString("utf8");
+			if (!line.endsWith("\n")) return;
+			let request = JSON.parse(line);
+			helperRequests.push(request);
+			let reply = (options.reply ?? helperReply)(request);
+			if (reply !== undefined) socket.end(reply);
+		});
+	});
+	await new Promise<void>((resolve, reject) => {
+		helper.once("error", reject);
+		helper.listen(socketPath, resolve);
+	});
+	cleanup.push(() => new Promise<void>(resolve => helper.close(() => resolve())));
+	let calls: Call[] = [];
+	let pairChallenge: ReturnType<typeof envelope> | undefined;
+	let keyChallenges: Array<ReturnType<typeof envelope>> = [];
+	let interrupt: () => void;
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/connector/mcp") {
+				let server = new Server({ name: "test-server", version: "1" }, {
+					capabilities: { tools: {} },
+				});
+				server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+				server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
+					if (params.name === "wait_for_work") interrupt();
+					return { content: [{ type: "text", text: "{}" }] };
+				});
+				let transport = new WebStandardStreamableHTTPServerTransport({
+					sessionIdGenerator: undefined,
+					enableJsonResponse: true,
+				});
+				await server.connect(transport);
+				return transport.handleRequest(request);
+			}
+			let call = {
+				path,
+				headers: request.headers,
+				at: performance.now(),
+				body: await request.text(),
+			};
+			calls.push(call);
+			if (path === VERSION_PATH) {
+				return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+			}
+			if (path === CHALLENGE_PATH) {
+				pairChallenge = envelope(
+					{ purpose: "pair", nonce: "0123456789", resourceId: RESOURCE_ID },
+					Date.now() + (options.lifetimeMs ?? 5 * 60_000),
+				);
+				return Response.json({ challenge: pairChallenge });
+			}
+			if (path === PAIR_PATH) {
+				return options.pair?.(call) ?? Response.json({ token: MACHINE_TOKEN });
+			}
+			if (path === KEY_CHALLENGE_PATH) {
+				let challenge = envelope({
+					purpose: "register-key",
+					nonce: String(5123456789 + keyChallenges.length),
+					machineId: "machine-01",
+					publicKey: PUBLIC_KEY,
+				}, Date.now() + 5 * 60_000);
+				keyChallenges.push(challenge);
+				return Response.json({ challenge });
+			}
+			if (path === KEY_PATH) return options.register?.(call) ?? new Response(null, { status: 204 });
+			if (path === CONNECTION_PATH) return Response.json({ token: "connection" });
+			return new Response(null, { status: 404 });
+		},
+	});
+	cleanup.push(() => chopin.stop(true));
+	let url = `http://127.0.0.1:${chopin.port}`;
+	return {
+		helperRequests,
+		calls,
+		keyChallenges,
+		socketPath,
+		pairChallenge: () => pairChallenge,
+		stored: () => readFile(join(home, "machine.json"), "utf8"),
+		async connect(flags: string[] = [], env: Record<string, string> = {}) {
+			let child = Bun.spawn([
+				process.execPath,
+				"--no-env-file",
+				CONNECTOR,
+				"connect",
+				"--pool",
+				"--attest",
+				"https://management.azure.com/",
+				"--capability",
+				"size:8",
+				...flags,
+				"--",
+				process.execPath,
+				"--version",
+			], {
+				env: {
+					...process.env,
+					CHOPIN_URL: url,
+					CHOPIN_HOME: home,
+					CHOPIN_IMAGE_HELPER: socketPath,
+					CHOPIN_POOL_KEY: "",
+					CHOPIN_POOL_RESOURCE_ID: RESOURCE_ID,
+					...env,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 7_000,
+				killSignal: "SIGKILL",
+			});
+			cleanup.push(() => child.kill("SIGKILL"));
+			interrupt = () => child.kill("SIGINT");
+			let [code, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			return { code, stdout, stderr };
+		},
+	};
+}
+
+test.skipIf(process.platform !== "win32")(
+	"a Linux-only snapshot advertisement leaves Windows managed identity pairing unchanged",
+	async () => {
+		let requests: Array<[string, string]> = [];
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				requests.push([path, await request.text()]);
+				if (path === VERSION_PATH) {
+					return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+				}
+				return Response.json({ error: "attestation-invalid" }, { status: 403 });
+			},
+		});
+		cleanup.push(() => chopin.stop(true));
+		await expect(pair({
+			url: `http://127.0.0.1:${chopin.port}`,
+			label: "windows-01",
+			directory: tmpdir(),
+			output: createOutput(),
+			signal: new AbortController().signal,
+			attestation: { legacy: async () => AZURE_TOKEN },
+		})).rejects.toThrow("Chopin refused this VM's attested identity");
+		expect(requests).toEqual([[VERSION_PATH, ""], [
+			PAIR_PATH,
+			`{"pool":true,"attestation":"${AZURE_TOKEN}"}`,
+		]]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an already used pairing token stops the VM join without another helper call",
+	async () => {
+		let image = await poolImage({
+			reply: () => '{"ok":false,"code":"paired","message":"private reply text"}\n',
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(3);
+		expect(result.stderr).toBe(
+			"this VM's pairing token was already used; the scaler replaces this VM\n",
+		);
+		expect(result.stdout).not.toContain("private reply text");
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"snapshot pairing registers the helper key before opening a connection",
+	async () => {
+		let image = await poolImage();
+		let result = await image.connect([
+			"--pool-resource-id",
+			RESOURCE_ID,
+			"--image-helper",
+			image.socketPath,
+		], {
+			CHOPIN_POOL_RESOURCE_ID: "wrong-environment-resource",
+			CHOPIN_IMAGE_HELPER: `${image.socketPath}.missing`,
+		});
+		expect(result.code, result.stderr).toBe(0);
+		expect(image.calls.map(call => call.path)).toEqual([
+			VERSION_PATH,
+			CHALLENGE_PATH,
+			PAIR_PATH,
+			KEY_CHALLENGE_PATH,
+			KEY_PATH,
+			"/api/connector/machine-store",
+			CONNECTION_PATH,
+		]);
+		let challenge = image.pairChallenge();
+		let [keyChallenge] = image.keyChallenges;
+		expect(image.helperRequests).toEqual([
+			{ op: "identity-token", challenge },
+			{ op: "public-key" },
+			{ op: "register-key", challenge: keyChallenge },
+		]);
+		let [, issue, pair, askKey, registerKey] = image.calls;
+		expect(JSON.parse(issue!.body)).toEqual({ resourceId: RESOURCE_ID });
+		expect(JSON.parse(pair!.body)).toEqual({
+			pool: true,
+			attestation: AZURE_TOKEN,
+			challenge,
+			document: DOCUMENT,
+		});
+		expect(JSON.parse(askKey!.body)).toEqual({ publicKey: PUBLIC_KEY });
+		expect(JSON.parse(registerKey!.body)).toEqual({
+			challenge: keyChallenge,
+			document: DOCUMENT,
+			proof: PROOF,
+		});
+		for (let call of image.calls) {
+			expect(call.headers.get(CONNECTOR_PROTOCOL_HEADER)).toBe(String(CONNECTOR_PROTOCOL));
+			expect(call.headers.get(CONNECTOR_VERSION_HEADER)).toBe(VERSION);
+		}
+		expect(pair!.headers.get(CONNECTOR_POOL_HEADER)).toBe("1");
+		expect(pair!.headers.get("authorization")).toBeNull();
+		expect(askKey!.headers.get("authorization")).toBe(`Bearer ${MACHINE_TOKEN}`);
+		expect(registerKey!.headers.get("authorization")).toBe(`Bearer ${MACHINE_TOKEN}`);
+		let saved = await image.stored();
+		expect(saved).toContain(MACHINE_TOKEN);
+		expect(saved).not.toContain("helperKeyPending");
+		for (let secret of [AZURE_TOKEN, DOCUMENT.signature]) {
+			expect(saved + result.stdout + result.stderr).not.toContain(secret);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		["", "Set --image-helper PATH or CHOPIN_IMAGE_HELPER", [VERSION_PATH]],
+		["missing", "Can't reach the pool image helper", [VERSION_PATH, CHALLENGE_PATH]],
+	] as const,
+)(
+	"advertised snapshot pairing fails closed without a usable helper (%s)",
+	async (setting, message, paths) => {
+		let image = await poolImage();
+		let result = await image.connect([], {
+			CHOPIN_IMAGE_HELPER: setting ? `${image.socketPath}.missing` : "",
+		});
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain(message);
+		expect(image.calls.map(call => call.path)).toEqual([...paths]);
+		expect(image.helperRequests).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"the connector does not pair when the provisioned resource ID is missing",
+	async () => {
+		let image = await poolImage();
+		let result = await image.connect([], { CHOPIN_POOL_RESOURCE_ID: "" });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain(
+			"Set --pool-resource-id RESOURCE_ID or CHOPIN_POOL_RESOURCE_ID",
+		);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH]);
+		expect(image.helperRequests).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		[
+			"metadata unavailable",
+			'{"ok":false,"code":"imds-unavailable","message":"private reply text"}\n',
+			"couldn't reach Azure metadata",
+		],
+		["malformed JSON", "{private reply text\n", "returned an invalid reply"],
+		[
+			"extra reply line",
+			'{"ok":true,"op":"identity-token"}\nprivate reply text\n',
+			"returned an invalid reply",
+		],
+		["timeout", undefined, "didn't answer in time"],
+	] as const,
+)(
+	"the connector stops without posting proof when the helper fails (%s)",
+	async (_label, reply, message) => {
+		let image = await poolImage({ reply: () => reply, lifetimeMs: 1_200 });
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(1);
+		expect(result.stderr).toContain(message);
+		expect(result.stdout + result.stderr).not.toContain("private reply text");
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"timed refusals wait and replay the same proof without calling the helper again",
+	async () => {
+		let refusals = ["attestation-not-registered", "attestation-clock"];
+		let image = await poolImage({
+			pair: () => {
+				let error = refusals.shift();
+				return error
+					? Response.json({ error }, { status: 503, headers: { "Retry-After": "1" } })
+					: Response.json({ token: MACHINE_TOKEN });
+			},
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(0);
+		let posts = image.calls.filter(call => call.path === PAIR_PATH);
+		expect(posts).toHaveLength(3);
+		expect(posts[1]!.body).toBe(posts[0]!.body);
+		expect(posts[2]!.body).toBe(posts[0]!.body);
+		expect(posts[1]!.at - posts[0]!.at).toBeGreaterThanOrEqual(990);
+		expect(posts[2]!.at - posts[1]!.at).toBeGreaterThanOrEqual(990);
+		expect(image.helperRequests.map(request => request.op)).toEqual([
+			"identity-token",
+			"public-key",
+			"register-key",
+		]);
+	},
+	10_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a Retry-After beyond the signed expiry does not cause another pairing attempt",
+	async () => {
+		let image = await poolImage({
+			lifetimeMs: 2_000,
+			pair: () =>
+				Response.json({ error: "attestation-clock" }, {
+					status: 503,
+					headers: { "Retry-After": "5" },
+				}),
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(1);
+		expect(result.stderr).toContain("can't be retried in time");
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an unconfirmed pairing never saves a bearer or asks the helper for another token",
+	async () => {
+		let image = await poolImage({
+			pair: () =>
+				Response.json({ message: `${AZURE_TOKEN} ${DOCUMENT.signature}` }, { status: 502 }),
+		});
+		let result = await image.connect();
+		expect(result.code).toBe(1);
+		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
+		expect(result.stdout + result.stderr).not.toContain(DOCUMENT.signature);
+		await expect(image.stored()).rejects.toMatchObject({ code: "ENOENT" });
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"the next connect confirms the same key with a fresh challenge after registration goes unconfirmed",
+	async () => {
+		let alreadyBound = false;
+		let image = await poolImage({
+			register: () => {
+				if (alreadyBound) return new Response(null, { status: 204 });
+				alreadyBound = true;
+				return Response.json({ message: `${AZURE_TOKEN} ${DOCUMENT.signature}` }, { status: 502 });
+			},
+		});
+		let first = await image.connect();
+		expect(first.code).toBe(1);
+		expect(first.stderr).toContain("didn't confirm this VM's helper key");
+		expect(first.stdout + first.stderr).not.toContain(AZURE_TOKEN);
+		expect(first.stdout + first.stderr).not.toContain(DOCUMENT.signature);
+		expect(await image.stored()).toContain('"helperKeyPending": true');
+		expect(image.calls.map(call => call.path)).toEqual([
+			VERSION_PATH,
+			CHALLENGE_PATH,
+			PAIR_PATH,
+			KEY_CHALLENGE_PATH,
+			KEY_PATH,
+		]);
+		image.calls.length = 0;
+		let resumed = await image.connect();
+		expect(resumed.code, resumed.stderr).toBe(0);
+		expect(image.calls.map(call => call.path)).toEqual([
+			KEY_CHALLENGE_PATH,
+			KEY_PATH,
+			"/api/connector/machine-store",
+			CONNECTION_PATH,
+		]);
+		expect(image.calls[0]!.headers.get("authorization")).toBe(`Bearer ${MACHINE_TOKEN}`);
+		expect(image.keyChallenges[1]).not.toEqual(image.keyChallenges[0]);
+		expect(image.helperRequests.map(request => request.op)).toEqual([
+			"identity-token",
+			"public-key",
+			"register-key",
+			"public-key",
+			"register-key",
+		]);
+		expect(await image.stored()).not.toContain("helperKeyPending");
+		image.calls.length = 0;
+		expect((await image.connect([], { CHOPIN_IMAGE_HELPER: "" })).code).toBe(0);
+		expect(image.calls.map(call => call.path)).toEqual([
+			"/api/connector/machine-store",
+			CONNECTION_PATH,
+		]);
+	},
+	10_000,
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		[409, "key-registration-refused"],
+		[401, "machine-revoked"],
+	] as const,
+)("permanent helper-key refusal exits for replacement (HTTP %i)", async (status, error) => {
+	let image = await poolImage({ register: () => Response.json({ error }, { status }) });
+	let result = await image.connect();
+	expect(result.code).toBe(3);
+	expect(result.stderr).toBe(
+		"this VM can't register its helper key any more; the scaler replaces it\n",
+	);
+	expect(image.calls.map(call => call.path)).toEqual([
+		VERSION_PATH,
+		CHALLENGE_PATH,
+		PAIR_PATH,
+		KEY_CHALLENGE_PATH,
+		KEY_PATH,
+	]);
+});

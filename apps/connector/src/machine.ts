@@ -57,6 +57,13 @@ import { writeWholeLater } from "./whole-file";
 import { configFile } from "./config";
 import { every, later } from "./background";
 import { errorLine, shownText } from "./terminal-text";
+import {
+	askImageHelper,
+	imageChallenge,
+	imageDocument,
+	imageHelperPath,
+	PoolImageReplacement,
+} from "./pool-image-helper";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -169,7 +176,14 @@ export type Checkout = { repository: string; commit: string; branch?: string; la
  * it is used (`machineTokenToUse`). `previous`: the token `token` was issued to replace, kept until
  * Chopin took `token`.
  */
-type Server = { token: string; label: string; pool?: true; rotate?: true; previous?: string };
+type Server = {
+	token: string;
+	label: string;
+	pool?: true;
+	rotate?: true;
+	previous?: string;
+	helperKeyPending?: true;
+};
 type Stored = { servers: Record<string, Server> };
 
 const MACHINE_FILE = "machine.json";
@@ -566,14 +580,15 @@ export function runAgentsIn(report: Exclude<SandboxReport, { engine: "none" }> |
 	agentsRun = report ? { [CONNECTOR_SANDBOX_HEADER]: report.engine } : {};
 }
 
-async function post(
+function postResponse(
 	url: string,
-	body: unknown,
+	body: string,
 	token?: string,
 	signal?: AbortSignal,
 	headers: Record<string, string> = {},
+	redirect?: RequestRedirect,
 ) {
-	let response = await fetch(url, {
+	return fetch(url, {
 		method: "POST",
 		headers: {
 			"content-type": "application/json",
@@ -583,9 +598,20 @@ async function post(
 			...CONNECTOR_HEADERS,
 			...(token ? { authorization: `Bearer ${token}` } : {}),
 		},
-		body: JSON.stringify(body),
+		body,
 		signal,
+		...redirect === undefined ? {} : { redirect },
 	});
+}
+
+async function post(
+	url: string,
+	body: unknown,
+	token?: string,
+	signal?: AbortSignal,
+	headers?: Record<string, string>,
+) {
+	let response = await postResponse(url, JSON.stringify(body), token, signal, headers);
 	let refused = await refusal(response);
 	if (refused) throw refused;
 	let value = await jsonObject(response);
@@ -621,14 +647,19 @@ export async function pair(options: {
 	signal: AbortSignal;
 	/** A pool pairing key: this machine joins the server's pool, which owns it. */
 	pool?: string;
-	/**
-	 * An attested identity of this VM's (see `vmIdentity`), with which it joins the server's pool at
-	 * once, as a pool pairing key does: Chopin names the machine after the VM.
-	 */
-	attestation?: string;
+	attestation?: {
+		legacy: () => Promise<string>;
+		helperPath?: string | undefined;
+		resourceId?: string | undefined;
+	};
 }) {
+	let attestation = options.attestation;
+	let image = attestation && await snapshotPairingEnabled(options.url, options.signal)
+		? attestation
+		: undefined;
+	let legacy = image ? undefined : await attestation?.legacy();
 	try {
-		return await pairOnce(options);
+		return await pairOnce(options, legacy, image);
 	} catch (error) {
 		throw pairingFailure(error, options.url);
 	}
@@ -647,12 +678,135 @@ function pairingFailure(error: unknown, url: string) {
 	return error;
 }
 
-async function pairOnce(options: Parameters<typeof pair>[0]) {
+async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
+	let response = await fetch(`${url}/api/connector/version`, {
+		headers: CONNECTOR_HEADERS,
+		redirect: "error",
+		signal,
+	});
+	if (!response.ok) {
+		throw await refusal(response)
+			?? new Error(`Can't check pairing support at ${url} (HTTP ${response.status}).`);
+	}
+	let version: unknown = await response.json().catch(() => undefined);
+	if (!version || typeof version !== "object" || Array.isArray(version)) {
+		throw new Error(`Can't check pairing support at ${url}: invalid server version reply.`);
+	}
+	if (!("snapshotImages" in version) || version.snapshotImages !== true) return false;
+	let os = "snapshotImagesOs" in version ? version.snapshotImagesOs : undefined;
+	if (os === undefined) return true;
+	if (!Array.isArray(os) || os.some(value => typeof value !== "string")) {
+		throw new Error(`Can't check pairing support at ${url}: invalid snapshot OS list.`);
+	}
+	return os.includes(process.platform);
+}
+
+async function imagePost(
+	url: string,
+	endpoint: string,
+	body: string,
+	signal: AbortSignal,
+	token?: string,
+) {
+	try {
+		return await postResponse(
+			`${url}/api/connector/${endpoint}`,
+			body,
+			token,
+			signal,
+			undefined,
+			"error",
+		);
+	} catch {
+		signal.throwIfAborted();
+		throw new ConnectorError(
+			"pool-image-request-failed",
+			"Can't reach Chopin to finish setting up this pool VM. Check CHOPIN_URL and network settings.",
+		);
+	}
+}
+
+async function pairPoolImage(
+	url: string,
+	path: string,
+	resourceId: string,
+	signal: AbortSignal,
+) {
+	let issued = await imagePost(url, "pair-challenges", JSON.stringify({ resourceId }), signal);
+	if (!issued.ok) {
+		throw await refusal(issued)
+			?? new ConnectorError(
+				"pool-image-challenge-refused",
+				"Chopin didn't issue a pairing challenge. Check that the scaler registered this VM's resource ID.",
+				issued.status,
+			);
+	}
+	let { challenge, expiresAt } = imageChallenge((await jsonObject(issued)).challenge);
+	let deadline = performance.now() + expiresAt - Date.now();
+	let liveFor = () => Math.min(expiresAt - Date.now(), deadline - performance.now());
+	let identity = await askImageHelper(path, { op: "identity-token", challenge }, signal, expiresAt);
+	if (typeof identity.token !== "string" || !identity.token) {
+		throw new ConnectorError(
+			"pool-image-helper",
+			"The pool image helper returned no pairing token. Check its service logs.",
+		);
+	}
+	let body = JSON.stringify({
+		pool: true,
+		attestation: identity.token,
+		challenge,
+		document: imageDocument(identity.attested),
+	});
+	while (liveFor() > 0) {
+		signal.throwIfAborted();
+		let response = await imagePost(url, "pairings", body, signal);
+		let result = await jsonObject(response);
+		if (response.ok) {
+			if (typeof result.token !== "string" || !result.token) {
+				throw new Error("Missing machine token.");
+			}
+			return result.token;
+		}
+		if (
+			response.status !== 503 || !(result.error === "attestation-not-registered"
+				|| result.error === "attestation-clock" || result.error === "attestation-busy")
+		) {
+			throw new ConnectorError(
+				"pool-image-pairing-refused",
+				"Chopin refused this VM's pairing proof. Check the scaler registration and VM identity settings.",
+				response.status,
+			);
+		}
+		let retry = response.headers.get("retry-after");
+		let wait = retry && /^[1-9][0-9]*$/.test(retry) ? Number(retry) * 1000 : Infinity;
+		if (wait >= liveFor()) break;
+		await delay(wait, signal);
+	}
+	signal.throwIfAborted();
+	throw new ConnectorError(
+		"pool-image-pairing-expired",
+		"This VM's pairing challenge expired or can't be retried in time; the scaler replaces this VM.",
+	);
+}
+
+async function pairOnce(
+	options: Parameters<typeof pair>[0],
+	attestation?: string,
+	image?: { resourceId?: string | undefined; helperPath?: string | undefined },
+) {
 	let token: string | undefined;
-	if (options.attestation) {
+	if (image) {
+		let path = imageHelperPath(image.helperPath);
+		if (!image.resourceId) {
+			throw new Error(
+				"Snapshot pairing requires this VM's Azure resource ID. Set --pool-resource-id RESOURCE_ID or CHOPIN_POOL_RESOURCE_ID from VM provisioning.",
+			);
+		}
+		token = await pairPoolImage(options.url, path, image.resourceId, options.signal);
+	} else if (attestation) {
 		let paired = await post(
 			options.url + "/api/connector/pairings",
-			{ pool: true, attestation: options.attestation },
+			{ pool: true, attestation },
 			undefined,
 			options.signal,
 		);
@@ -677,9 +831,77 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 			token: paired,
 			label: options.label,
 			pool: true as const,
+			...image ? { helperKeyPending: true as const } : {},
 		};
 	});
 	return token;
+}
+
+async function keyRegistrationRefused(response: Response): Promise<never> {
+	let answer = await jsonObject(response);
+	if (
+		response.status === 409 && answer.error === "key-registration-refused"
+		|| response.status === 401 && answer.error === "machine-revoked"
+	) throw new PoolImageReplacement("key");
+	throw new ConnectorError(
+		"pool-image-key-registration",
+		"Chopin didn't confirm this VM's helper key. Check the server and helper, then run connect again.",
+		response.status,
+	);
+}
+
+export async function registerPendingImageKey(options: {
+	url: string;
+	directory: string;
+	token: string;
+	helperPath: string | undefined;
+	signal: AbortSignal;
+}) {
+	let { url, directory, token, helperPath, signal } = options;
+	let entry = (await stored(directory)).servers[url];
+	if (entry?.token !== token) {
+		throw new Error("The saved machine token changed before connecting. Run connect again.");
+	}
+	if (entry.helperKeyPending !== true) return;
+	let path = imageHelperPath(helperPath);
+	let { publicKey } = await askImageHelper(path, { op: "public-key" }, signal);
+	if (typeof publicKey !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(publicKey)) {
+		throw new Error(
+			"The pool image helper returned an invalid public key. Check its service logs.",
+		);
+	}
+	let issued = await imagePost(
+		url,
+		"register-key-challenges",
+		JSON.stringify({ publicKey }),
+		signal,
+		token,
+	);
+	if (!issued.ok) await keyRegistrationRefused(issued);
+	let { challenge, expiresAt } = imageChallenge((await jsonObject(issued)).challenge);
+	let key = await askImageHelper(path, { op: "register-key", challenge }, signal, expiresAt);
+	if (
+		key.publicKey !== publicKey || typeof key.proof !== "string"
+		|| !/^[A-Za-z0-9_-]{86}$/.test(key.proof)
+	) {
+		throw new Error("The pool image helper returned an invalid key proof. Check its service logs.");
+	}
+	let bound = await imagePost(
+		url,
+		"register-key",
+		JSON.stringify({
+			challenge,
+			document: imageDocument(key.attested),
+			proof: key.proof,
+		}),
+		signal,
+		token,
+	);
+	if (bound.status !== 204) await keyRegistrationRefused(bound);
+	await update(directory, value => {
+		let current = value.servers[url];
+		if (current?.token === token) delete current.helperKeyPending;
+	});
 }
 
 /** What a connector tells its owner's Chopin about the machine as it connects. */
