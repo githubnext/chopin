@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, jest } from "bun:test";
 
 import * as Api from "./api";
 import { archiveChannel, channels, deleteChannel, restoreChannel } from "./api";
@@ -13,60 +13,76 @@ let originalFetch = globalThis.fetch;
 
 afterEach(() => {
 	globalThis.fetch = originalFetch;
+	jest.useRealTimers();
 });
 
 describe("signing out", () => {
+	/** `fetch` as the server answers each sign-out, at the (fake) time it is asked. */
+	function answering(answer: (asked: number) => Response) {
+		let times: number[] = [];
+		globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+			expect([String(input), init?.method]).toEqual(["/auth/logout", "POST"]);
+			times.push(Date.now());
+			return answer(times.length);
+		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
+		return times;
+	}
+	let unavailable = (retryAfter?: string) =>
+		new Response(null, {
+			status: 503,
+			...retryAfter === undefined ? {} : { headers: { "retry-after": retryAfter } },
+		});
+	/** Runs `work` to its end, the fake clock moving 50 ms at a time while it waits. */
+	async function settle<T>(work: Promise<T>): Promise<T> {
+		let done = false;
+		work.then(() => (done = true), () => (done = true));
+		for (let waited = 0; !done && waited < 600_000; waited += 50) {
+			for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+			jest.advanceTimersByTime(50);
+		}
+		return work;
+	}
+
 	it("asks again, as told, while the server can't make the sign-out last yet, and is done only once it did", async () => {
-		let asked = 0;
-		globalThis.fetch = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				expect([String(input), init?.method]).toEqual(["/auth/logout", "POST"]);
-				asked++;
-				return asked < 3
-					? new Response(null, { status: 503, headers: { "retry-after": "0" } })
-					: new Response(null, { status: 204 });
-			},
-			{ preconnect: originalFetch.preconnect },
-		) as typeof fetch;
-		await Api.logout();
-		expect(asked).toBe(3);
+		jest.useFakeTimers();
+		let times = answering(asked =>
+			asked < 3 ? unavailable("1") : new Response(null, { status: 204 })
+		);
+		await settle(Api.logout());
+		expect(times.map(at => at - times[0]!)).toEqual([0, 1_000, 2_000]);
 	});
 
-	it("keeps asking for about 30 seconds, as long as a writer's takeover can take, then says it failed; another refusal is asked once", async () => {
-		let now = Date.now();
-		setSystemTime(new Date(now));
-		let asked = 0;
-		globalThis.fetch = Object.assign(async () => {
-			asked++;
-			// Each answer comes 4 seconds after the last: the takeover goes on past 5 tries.
-			now += 4_000;
-			setSystemTime(new Date(now));
-			return asked === 7
-				? new Response(null, { status: 204 })
-				: new Response(null, { status: 503, headers: { "retry-after": "0" } });
-		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
-		await Api.logout();
-		expect(asked).toBe(7);
+	it("keeps asking for 30 seconds, as long as a writer's takeover can take, its last try at the end of them; another refusal is asked once", async () => {
+		jest.useFakeTimers();
+		let times = answering(() => unavailable("8"));
+		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 503 });
+		// The last wait is cut to what is left, so the last try comes at 30 seconds, not 24.
+		expect(times.map(at => at - times[0]!)).toEqual([0, 8_000, 16_000, 24_000, 30_000]);
 
-		asked = 0;
-		globalThis.fetch = Object.assign(async () => {
-			asked++;
-			now += 4_000;
-			setSystemTime(new Date(now));
-			return new Response(null, { status: 503, headers: { "retry-after": "0" } });
-		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
-		await expect(Api.logout()).rejects.toMatchObject({ status: 503 });
-		// 32 seconds in, past the window: it stops there.
-		expect(asked).toBe(8);
+		let refused = answering(() => new Response(null, { status: 403 }));
+		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 403 });
+		expect(refused).toHaveLength(1);
+	});
 
-		asked = 0;
-		globalThis.fetch = Object.assign(async () => {
-			asked++;
-			return new Response(null, { status: 403 });
-		}, { preconnect: originalFetch.preconnect }) as typeof fetch;
-		await expect(Api.logout()).rejects.toMatchObject({ status: 403 });
-		expect(asked).toBe(1);
-		setSystemTime();
+	it("never asks again sooner than a quarter second, nor more than 20 times, whatever the server names", async () => {
+		jest.useFakeTimers();
+		let times = answering(() => unavailable("0"));
+		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 503 });
+		expect(times).toHaveLength(20);
+		let gaps = times.slice(1).map((at, index) => at - times[index]!);
+		expect(Math.min(...gaps)).toBeGreaterThanOrEqual(250);
+	});
+
+	it("asks no more once it wakes past its 30 seconds, as a computer that slept does", async () => {
+		jest.useFakeTimers();
+		let times = answering(() => unavailable("1"));
+		let signingOut = Api.logout();
+		for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+		expect(times).toHaveLength(1);
+		// The computer sleeps a minute during the wait.
+		jest.setSystemTime(Date.now() + 60_000);
+		await expect(settle(signingOut)).rejects.toMatchObject({ status: 503 });
+		expect(times).toHaveLength(1);
 	});
 });
 
