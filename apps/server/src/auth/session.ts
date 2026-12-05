@@ -3,6 +3,7 @@ import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
 import { GitHubError, GitHubTokenError } from "../github/client";
 
 import { StorageError } from "../storage/errors";
+import { REVOCATION_LOGINS } from "../storage/port";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
@@ -22,6 +23,12 @@ const VET_FIRST_WAIT_MS = 30_000;
 const VET_MAX_WAIT_MS = 10 * 60_000;
 /** How many times a sign-out reads a login that changed while it was read, before it asks again. */
 const SIGN_OUT_READS = 3;
+/**
+ * How many of the tokens refreshed last among a person's newest sign-ins (`REVOCATION_LOGINS`)
+ * GitHub is asked about, and for how long. Past that, a no is taken: at worst they sign in again.
+ */
+const AUTHORIZATION_CHECKS = 3;
+const AUTHORIZATION_CHECK_MS = 3_000;
 /** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
 const REVOKE_ATTEMPTS = 5;
 const REVOKE_BACKOFF_MS = 250;
@@ -85,6 +92,11 @@ async function within<T>(
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** A sign-in storage keeps that this deployment can't open: what it rests on can't be told. */
+function unreadable(): StorageError {
+	return new StorageError("unavailable", "a sign-in storage keeps can't be read");
 }
 
 /** A sign-out or sign-in only the writer can make last, refused as unavailable so it is asked again. */
@@ -489,6 +501,105 @@ export class Sessions {
 		return id;
 	}
 
+	/**
+	 * Whether GitHub still takes an authorization of `userId` that a browser sign-in of theirs holds,
+	 * here or kept sealed in storage, whichever is newer (`stands`): true once one of the unexpired
+	 * tokens of their newest sign-ins that were refreshed last checks valid. False where none does,
+	 * or none is held, or tokens can't be checked. `kept`: the revision of each sign-in storage kept,
+	 * as read, for the refusal to be recorded only while they are still so. Throws, as unavailable,
+	 * where storage or GitHub can't say in time, a sign-in storage keeps can't be read, or one
+	 * changed while GitHub was asked.
+	 */
+	async authorization(
+		userId: string,
+	): Promise<{ stands: boolean; kept: ReadonlyMap<string, number> }> {
+		let check = this.#options.checkToken;
+		let asked = await this.#credentialsOf(userId);
+		if (!check) return { stands: false, kept: asked.kept };
+		if (!asked.tokens.length) {
+			if (asked.unreadable) throw unreadable();
+			return { stands: false, kept: asked.kept };
+		}
+		let late = Promise.withResolvers<never>();
+		let timer = setTimeout(
+			() => late.reject(new GitHubError("GitHub didn't say in time whether it takes a token")),
+			AUTHORIZATION_CHECK_MS,
+		);
+		try {
+			let answers = await Promise.race([Promise.allSettled(asked.tokens.map(check)), late.promise]);
+			if (answers.some(answer => answer.status === "fulfilled" && answer.value)) {
+				return { stands: true, kept: asked.kept };
+			}
+			let failed = answers.find(answer => answer.status === "rejected");
+			if (failed) throw failed.reason;
+		} finally {
+			clearTimeout(timer);
+		}
+		if (asked.unreadable) throw unreadable();
+		// A no holds only for the credentials it was about.
+		if ((await this.#credentialsOf(userId)).revisions !== asked.revisions) {
+			throw new StorageError("unavailable", "a sign-in changed while GitHub was asked about it");
+		}
+		return { stands: false, kept: asked.kept };
+	}
+
+	/**
+	 * The unexpired access tokens of `userId`'s newest browser sign-ins, refreshed last first, each
+	 * from this process or storage, whichever holds its later revision; whether one storage keeps
+	 * can't be read; and every revision looked at.
+	 */
+	async #credentialsOf(
+		userId: string,
+	): Promise<{
+		tokens: string[];
+		unreadable: boolean;
+		revisions: string;
+		kept: ReadonlyMap<string, number>;
+	}> {
+		let now = this.#clock();
+		let logins = new Map<
+			string,
+			{ createdAt: Date; revision: number; token?: string; expiresAt?: Date }
+		>();
+		for (let current of this.#sessions.values()) {
+			if (current.session.userId !== userId || current.source) continue;
+			logins.set(current.session.id, {
+				createdAt: current.session.createdAt,
+				revision: current.revision,
+				token: current.accessToken,
+				expiresAt: current.accessExpiresAt,
+			});
+		}
+		let unreadable = false;
+		let kept = this.#key
+			? await this.#storage.sessions.sealedOf(userId, now, REVOCATION_LOGINS)
+			: [];
+		for (let stored of kept) {
+			let held = logins.get(stored.id);
+			let revision = stored.credentials!.revision;
+			if (held && held.revision >= revision) continue;
+			let token = await this.#storedToken(stored);
+			if (!token) unreadable = true;
+			logins.set(stored.id, {
+				createdAt: stored.createdAt,
+				revision,
+				...(token ? { token: token.token, expiresAt: token.expiresAt } : {}),
+			});
+		}
+		let all = [...logins.entries()].toSorted(([a], [b]) => a.localeCompare(b));
+		return {
+			// The token that runs out last was refreshed last.
+			tokens: all
+				.filter(([, login]) => login.token && login.expiresAt && login.expiresAt > now)
+				.toSorted(([, a], [, b]) => b.expiresAt!.getTime() - a.expiresAt!.getTime())
+				.slice(0, AUTHORIZATION_CHECKS)
+				.map(([, login]) => login.token!),
+			unreadable,
+			revisions: all.map(([id, login]) => `${id}:${login.revision}`).join(","),
+			kept: new Map(kept.map(stored => [stored.id, stored.credentials!.revision])),
+		};
+	}
+
 	/** Ends a login this process holds, as signing out does. */
 	async end(id: string): Promise<void> {
 		this.#leading();
@@ -706,6 +817,34 @@ export class Sessions {
 		});
 		this.#vetting.set(id, task);
 		return task;
+	}
+
+	/** A stored login's access token and its expiry, read without keeping or moving it. */
+	async #storedToken(
+		stored: StoredWebSession,
+	): Promise<{ token: string; expiresAt: Date } | undefined> {
+		if (!stored.credentials) return undefined;
+		let { credentials, ...session } = stored;
+		let scope = this.#options.persistence!;
+		for (let origin of [scope.origin, ...scope.previousOrigins ?? []]) {
+			let payload: unknown;
+			try {
+				payload = await decrypted(
+					await this.#key!,
+					this.#aad(session, credentials.secretHash, credentials.revision, origin),
+					credentials.ciphertext,
+				);
+			} catch {
+				continue;
+			}
+			let value = payload as Record<string, unknown> | null;
+			if (
+				!value || typeof value.accessToken !== "string" || !value.accessToken
+				|| typeof value.accessExpiresAt !== "number" || !Number.isSafeInteger(value.accessExpiresAt)
+			) return undefined;
+			return { token: value.accessToken, expiresAt: new Date(value.accessExpiresAt) };
+		}
+		return undefined;
 	}
 
 	/**

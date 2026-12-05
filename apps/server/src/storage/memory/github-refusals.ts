@@ -1,7 +1,7 @@
 import { unavailable } from "../errors";
 
 import type { Lease } from "../model";
-import type { GitHubRefusalStore, PendingGitHubRefusal } from "../port";
+import type { GitHubRefusalStore, GitHubRevocation, PendingGitHubRefusal } from "../port";
 
 type Person = {
 	refusedAt?: Date;
@@ -15,12 +15,16 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	#people = new Map<string, Person>();
 	/** When GitHub last refused each person; a sign-in never clears it. */
 	#lastRefused = new Map<string, Date>();
+	/** The webhook deliveries of revocations taken, by delivery. */
+	#revocations = new Map<string, GitHubRevocation>();
 	constructor(
 		private deps: {
 			userExists: (id: string) => boolean;
 			assertLease: (held: Lease) => void;
 			/** Ends every OAuth grant of the person, with the refusal. */
 			endGrants: (userId: string, at: Date) => unknown;
+			/** The revisions of the person's newest sealed logins unexpired at `at`, read at once. */
+			sealedRevisions: (userId: string, at: Date) => ReadonlyMap<string, number>;
 		},
 	) {}
 	#fenced(lease: Lease | undefined, what: string): void {
@@ -33,10 +37,15 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	}
 	async refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease) {
 		this.#fenced(lease, "recording a refusal");
+		return this.#refuse(userId, at, signedInAt);
+	}
+	#refuse(userId: string, at: Date, signedInAt: Date) {
 		if (!this.deps.userExists(userId)) return false;
 		let { pending: _ended, ...person } = this.#people.get(userId) ?? {};
 		if (person.signedInAt && person.signedInAt > signedInAt) return false;
-		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
+		// Never moved back: a refusal that took longer to record keeps the later one's time.
+		let refusedAt = person.refusedAt && person.refusedAt > at ? person.refusedAt : at;
+		this.#people.set(userId, { ...person, refusedAt: new Date(refusedAt) });
 		let last = this.#lastRefused.get(userId);
 		if (!last || last < at) this.#lastRefused.set(userId, new Date(at));
 		this.deps.endGrants(userId, at);
@@ -79,6 +88,39 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 			if (at) refused.set(userId, new Date(at));
 		}
 		return refused;
+	}
+	async revoked(
+		userId: string,
+		delivery: string,
+		at: Date,
+		stale: boolean,
+		kept?: ReadonlyMap<string, number>,
+	) {
+		if (!this.deps.userExists(userId)) return undefined;
+		if (kept && !stale) {
+			let logins = this.deps.sealedRevisions(userId, at);
+			if ([...logins].some(([id, revision]) => kept.get(id) !== revision)) {
+				return "changed" as const;
+			}
+		}
+		let taken = this.#revocations.get(delivery);
+		if (taken) return { ...taken, at: new Date(taken.at), first: false };
+		let revocation = { userId, at: new Date(at), refused: !stale && this.#refuse(userId, at, at) };
+		this.#revocations.set(delivery, revocation);
+		return { ...revocation, at: new Date(at), first: true };
+	}
+	async revocation(delivery: string) {
+		let taken = this.#revocations.get(delivery);
+		return taken && { ...taken, at: new Date(taken.at) };
+	}
+	async forgetRevocations(before: Date) {
+		let forgotten = 0;
+		for (let [delivery, taken] of this.#revocations) {
+			if (taken.at >= before) continue;
+			this.#revocations.delete(delivery);
+			forgotten++;
+		}
+		return forgotten;
 	}
 	async signedIn(userId: string, at: Date) {
 		if (!this.deps.userExists(userId)) return;

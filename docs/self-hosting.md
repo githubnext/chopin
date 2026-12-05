@@ -65,7 +65,7 @@ Callback URL: <APP_ORIGIN>/auth/github/callback
 Setup URL:    <APP_ORIGIN>/auth/github/setup
 ```
 
-1. Enable **Expire user authorization tokens**; disable **OAuth during installation**, **webhooks**, and **Device flow** (unless running `AUTH_MODE=local`).
+1. Enable **Expire user authorization tokens**; disable **OAuth during installation** and **Device flow** (unless running `AUTH_MODE=local`). Disable **webhooks**, or enable them with `GITHUB_APP_WEBHOOK_SECRET` so someone revoking the App is signed out at once (see [End sign-ins when someone revokes the App](authentication.md#end-sign-ins-when-someone-revokes-the-app)).
 2. Allow installation on **Any account** and grant these repository permissions (explained in [Authentication](authentication.md#repository-permissions)):
 
 ```text
@@ -105,6 +105,7 @@ Store secrets in a secret manager or a mode-`0600` env file outside Git. Generat
 | `AZURE_CLIENT_ID`                                                                                             | empty                                                | Client ID of the managed identity used for Key Vault, where the host has more than one.                                                                   |
 | `GITHUB_APP_PRIVATE_KEY_FILE` / `GITHUB_APP_PRIVATE_KEY`                                                      | empty                                                | Mode-`0600` `.pem` path or inline PEM with `\n`. Set only one of these and `GITHUB_APP_KEY_VAULT_KEY`.                                                    |
 | `GITHUB_APP_WORKFLOW_REPOSITORIES`                                                                            | empty                                                | Comma-separated `owner/repo` list whose builds may change `.github/workflows`; none by default ([Workflow edits](github-app-identity.md#workflow-edits)). |
+| `GITHUB_APP_WEBHOOK_SECRET`                                                                                   | empty                                                | Hosted only: App webhook secret; signs out someone who revokes the App ([End sign-ins](authentication.md#end-sign-ins-when-someone-revokes-the-app)).     |
 | `MCP_GITHUB_BEARER`                                                                                           | `allow`                                              | `deny` refuses a GitHub token as `/mcp`'s bearer, so only apps signed in with OAuth reach it ([MCP clients](authentication.md#mcp-clients-and-oauth)).    |
 | `GITHUB_ALLOWED_USERS` / `_ORGANIZATIONS` / `_TEAMS`                                                          | empty                                                | Comma-separated admission lists ([Instance admission](authentication.md#instance-admission)).                                                             |
 | `SESSION_ENCRYPTION_KEY`                                                                                      | required                                             | 64 hex characters encrypting sessions, AI keys, and store passwords. Keep stable across deploys.                                                          |

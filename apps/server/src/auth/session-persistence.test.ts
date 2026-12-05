@@ -107,6 +107,135 @@ async function laptopAndPhone(
 }
 
 describe("encrypted hosted sessions", () => {
+	it("asks GitHub about a sign-in at the newer of its held and stored revisions", async () => {
+		let { storage, sessions: here, issued, clock } = await fixture();
+		let valid = new Set(["ghu_refreshed"]);
+		let asking = new Sessions(storage, true, clock, {
+			persistence,
+			checkToken: async token => valid.has(token),
+		});
+		// Another process holds the same login and refreshes it: storage keeps the newer token.
+		let writer = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => ({
+				...grant,
+				accessToken: "ghu_refreshed",
+				refreshToken: "ghr_refreshed",
+			}),
+		});
+		expect(await writer.restoreSealed()).toBe(1);
+		expect(await asking.restoreSealed()).toBe(1);
+		let first = true;
+		await writer.use((await writer.resolve(issued.id))!, async token => {
+			if (first) {
+				first = false;
+				throw new GitHubError("Bad credentials", 401);
+			}
+			return token;
+		});
+		expect((await asking.authorization("U_test")).stands).toBe(true);
+		expect(here).toBeDefined();
+	});
+
+	it("asks GitHub about the tokens refreshed last, and takes its no for the rest", async () => {
+		let { storage, sessions, issued, clock, advance } = await fixture();
+		let refreshing = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => ({
+				...grant,
+				accessToken: "ghu_refreshed",
+				refreshToken: "ghr_refreshed",
+			}),
+		});
+		for (let n = 2; n <= 4; n++) {
+			advance(1_000);
+			await sessions.issue("U_test", { ...grant, accessToken: `ghu_${n}` });
+		}
+		// The oldest sign-in is refreshed after the others began: its token runs out last.
+		advance(1_000);
+		expect(await refreshing.restoreSealed()).toBe(4);
+		let first = true;
+		await refreshing.use((await refreshing.resolve(issued.id))!, async token => {
+			if (first) {
+				first = false;
+				throw new GitHubError("Bad credentials", 401);
+			}
+			return token;
+		});
+		let valid = new Set(["ghu_refreshed"]);
+		let asked: string[] = [];
+		let asking = new Sessions(storage, true, clock, {
+			persistence,
+			checkToken: async token => {
+				asked.push(token);
+				return valid.has(token);
+			},
+		});
+		expect((await asking.authorization("U_test")).stands).toBe(true);
+		expect(asked).toHaveLength(3);
+		// GitHub takes none of the three refreshed last: its no stands for the rest too.
+		valid.clear();
+		for (let n = 5; n <= 12; n++) {
+			advance(1_000);
+			await sessions.issue("U_test", { ...grant, accessToken: `ghu_${n}` });
+		}
+		expect((await asking.authorization("U_test")).stands).toBe(false);
+	});
+
+	it("ends in storage, for a revocation GitHub reported, the sign-ins this process doesn't hold, a failed delete's too", async () => {
+		let { storage, sessions: elsewhere, issued, clock, advance } = await fixture();
+		let here = new Sessions(storage, true, clock, { persistence });
+		let mine = await here.issue("U_test", { ...grant, accessToken: "ghu_mine" });
+		let at = clock();
+		advance(1_000);
+		let later = await elsewhere.issue("U_test", { ...grant, accessToken: "ghu_later" });
+		let remove = storage.sessions.delete;
+		let failing = true;
+		storage.sessions.delete = async (...args) => {
+			if (failing) {
+				failing = false;
+				throw new Error("storage is unavailable");
+			}
+			return remove(...args);
+		};
+		await expect(here.revokedAtGitHub("U_test", at, clock())).rejects.toThrow();
+		expect(here.isLive(mine.id)).toBe(false);
+		// Asked again, as a redelivery does: what storage keeps from by then ends there.
+		await here.revokedAtGitHub("U_test", at, clock());
+		expect(await storage.sessions.get(mine.id, clock())).toBeUndefined();
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await storage.sessions.get(later.id, clock())).toBeDefined();
+	});
+
+	it("can't say whether GitHub takes a sign-in storage keeps but can't open, nor one that changed while asked", async () => {
+		let { storage, issued, clock } = await fixture();
+		let asked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let asking = new Sessions(storage, true, clock, {
+			persistence,
+			checkToken: async () => {
+				asked.resolve();
+				await answer.promise;
+				return false;
+			},
+		});
+		let checking = asking.authorization("U_test");
+		await asked.promise;
+		// Rotated elsewhere while GitHub answers about the token it had.
+		let stored = (await storage.sessions.get(issued.id, clock()))!;
+		await storage.sessions.rotate(issued.id, stored.credentials!.revision, {
+			...stored.credentials!,
+			revision: stored.credentials!.revision + 1,
+		});
+		answer.resolve();
+		await expect(checking).rejects.toMatchObject({ failure: "unavailable" });
+
+		// A sign-in kept under credentials this deployment can't open.
+		await expect(asking.authorization("U_test")).rejects.toMatchObject({
+			failure: "unavailable",
+		});
+	});
+
 	it("restores only with the browser proof and never exposes ciphertext in session metadata", async () => {
 		let { storage, issued, request, clock } = await fixture();
 		let saved = (await storage.sessions.get(issued.id, clock()))!;

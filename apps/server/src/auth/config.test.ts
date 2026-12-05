@@ -6,7 +6,9 @@ import { loadAuth } from "./config";
 let saved = { ...process.env };
 
 function base(extra: Record<string, string> = {}) {
-	for (let key of ["AUTH_MODE", "DEMO_PERSONAS"]) delete process.env[key];
+	for (let key of ["AUTH_MODE", "DEMO_PERSONAS", "GITHUB_APP_WEBHOOK_SECRET"]) {
+		delete process.env[key];
+	}
 	Object.assign(process.env, {
 		GITHUB_APP_SLUG: "chopin-test",
 		GITHUB_APP_CLIENT_ID: "client",
@@ -324,5 +326,46 @@ describe("GITHUB_APP_WORKFLOW_REPOSITORIES", () => {
 				"GITHUB_APP_WORKFLOW_REPOSITORIES must be a comma-separated list of owner/repository entries",
 			);
 		}
+	});
+});
+
+describe("GITHUB_APP_WEBHOOK_SECRET", () => {
+	test("turns the App's webhook on with its secret, and is off when unset or empty", () => {
+		expect(loadAuth(8787, "127.0.0.1").webhookSecret).toBeUndefined();
+		base({ GITHUB_APP_WEBHOOK_SECRET: "" });
+		expect(loadAuth(8787, "127.0.0.1").webhookSecret).toBeUndefined();
+		let secret = "0123456789abcdef0123456789abcdef";
+		base({ GITHUB_APP_WEBHOOK_SECRET: secret });
+		expect(loadAuth(8787, "127.0.0.1").webhookSecret).toBe(secret);
+	});
+
+	test("refuses startup with a short secret, or one with spaces or control characters", () => {
+		for (
+			let secret of [
+				"s3cret",
+				"0123456789abcdef0123456789abcde",
+				" ".repeat(40),
+				"0123456789abcdef 0123456789abcdef",
+				"0123456789abcdef0123456789abcdef\n",
+			]
+		) {
+			base({ GITHUB_APP_WEBHOOK_SECRET: secret });
+			let error = (() => {
+				try {
+					loadAuth(8787, "127.0.0.1");
+				} catch (err) {
+					return err as Error;
+				}
+			})();
+			expect(error?.message).toContain("openssl rand -hex 32");
+			if (secret.trim()) expect(error?.message).not.toContain(secret.trim());
+		}
+	});
+
+	test("refuses startup with local sign-in, which GitHub can't deliver to", () => {
+		base({ AUTH_MODE: "local", GITHUB_APP_WEBHOOK_SECRET: "0123456789abcdef0123456789abcdef" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+			"GITHUB_APP_WEBHOOK_SECRET needs AUTH_MODE=hosted",
+		);
 	});
 });

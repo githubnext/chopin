@@ -226,6 +226,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 - **What Chopin does instead:** when a call needs the person's GitHub authority, it uses the person's durable login (`forUser`). Otherwise it uses the App, exactly as admission already does for a signed-out requester (`experiments/routes.ts:3948-3977`).
 - **How a grant learns of a refusal** (decision [D14](#decisions)). If a grant leans on the App, it can't see GitHub refusing the person's authorization by itself. So the authorization server requires the App's [`github_app_authorization`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#github_app_authorization) webhook. With it, a revocation ends the person's grants at once.
 - **Deployments without the webhook.** A grant there works only while the person has a durable login, which learns of a refusal at its next refresh (GitHub user tokens last eight hours).
+- **Where it is served.** `POST /api/github/webhook` exists only where `GITHUB_APP_WEBHOOK_SECRET` is set. It checks `X-Hub-Signature-256` over the raw body, at most 1 MiB, before it parses anything. A `revoked` delivery is taken once per delivery ID, with the refusal in the same write, which ends the person's grants; then the sign-ins that began before it end. The signed body carries no time, so a delivery refuses nothing while GitHub still takes a token of the person's that Chopin holds (Check a token). Grants still need a durable login with the webhook: none leans on the App yet.
 
 **A grant ends** on any of:
 

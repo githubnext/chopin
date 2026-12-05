@@ -442,6 +442,74 @@ describe("hosted login sessions", () => {
 		]);
 	});
 
+	it("ends, for a revocation GitHub reported, only the browser sign-ins that began by its time", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let ended: unknown[] = [];
+		let checked: string[] = [];
+		let sessions = new Sessions(storage, false, () => now, {
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+			checkToken: async token => {
+				checked.push(token);
+				return token === "ghu_after";
+			},
+		});
+		let before = await sessions.issue("U_test", grant("ghu_before"));
+		let machine = await sessions.delegate("U_test", async () => ({
+			token: "ghu_machine",
+			expiresAt: new Date(now.getTime() + 3_600_000),
+		}));
+		expect((await sessions.authorization("U_test")).stands).toBe(false);
+		let revokedAt = now;
+		now = new Date("2026-08-13T12:01:00.000Z");
+		let after = await sessions.issue("U_test", grant("ghu_after"));
+		// GitHub takes the newer one: whatever revoked the older one, the person authorized again.
+		expect((await sessions.authorization("U_test")).stands).toBe(true);
+		expect(checked).not.toContain("ghu_machine");
+
+		let standing = new Date("2026-08-13T12:02:00.000Z");
+		await sessions.revokedAtGitHub("U_test", revokedAt, standing);
+		// What was minted on their word by the time the refusal was found standing ends with it.
+		expect(ended).toEqual([
+			{ id: before.id, userId: "U_test", because: "refused", before: standing },
+		]);
+		expect(sessions.isLive(after.id)).toBe(true);
+		expect(sessions.isLive(machine)).toBe(true);
+		// The refusal the caller recorded isn't recorded again.
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+	});
+
+	it("ends, for a revocation GitHub reported, a sign-in refreshed while another of theirs ended", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let held = Promise.withResolvers<void>();
+		let ended: string[] = [];
+		let sessions = new Sessions(storage, false, () => now, {
+			refresh: async () => grant("ghu_refreshed", "ghr_refreshed"),
+			onRevoked: async id => {
+				ended.push(id);
+				await held.promise;
+			},
+		});
+		let first = await sessions.issue("U_test", grant("ghu_first"));
+		let second = await sessions.issue("U_test", grant("ghu_second"));
+		let revoking = sessions.revokedAtGitHub("U_test", now, now);
+		while (!ended.length) await Bun.sleep(1);
+		// The other sign-in's token is refreshed while the first one's end is under way.
+		let other = ended[0] === first.id ? second : first;
+		let refreshed = await sessions.use((await sessions.resolve(other.id))!, async token => {
+			if (token !== "ghu_refreshed") throw new GitHubError("Bad credentials", 401);
+			return token;
+		});
+		expect(refreshed.value).toBe("ghu_refreshed");
+		held.resolve();
+		await revoking;
+		expect(ended.toSorted()).toEqual([first.id, second.id].toSorted());
+		expect(sessions.signedIn("U_test")).toBe(false);
+	});
+
 	it("never takes a sign-in GitHub refused after the person signed in again for GitHub refusing them now", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");

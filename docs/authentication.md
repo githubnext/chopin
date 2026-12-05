@@ -22,7 +22,8 @@ Replace `APP_ORIGIN` with your deployment's exact origin, for example `https://c
 Configure the following settings on your GitHub App:
 
 - Turn on **Expire user authorization tokens** and **Redirect on update** (when **Setup URL** is set).
-- Turn off **OAuth during installation**, **Webhooks**, and **Device flow** (unless you run [local device-flow sign-in](#local-device-flow-sign-in)).
+- Turn off **OAuth during installation** and **Device flow** (unless you run [local device-flow sign-in](#local-device-flow-sign-in)).
+- Turn off **Webhooks**, or turn them on for a hosted deployment as [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app) describes. Subscribe to no events either way.
 - Allow installation on **Any account** and prefer **Only select repositories**.
 
 ### Repository permissions
@@ -121,7 +122,7 @@ A browser request restores its login only by presenting its cookie's secret. Whe
 The following rules govern token lifetime, origin checks, and revocation:
 
 - **Pool machine tokens:** Only pool VMs pair (by using an operator pairing key or Azure attestation) and store only token hashes; pool VMs hold no GitHub authorization of their own (see [Guest launches](github-app-identity.md#guest-launches)).
-- **Token refresh and revocation:** GitHub user tokens expire after 8 hours and refresh 5 minutes early, saving rotated refresh tokens before use. When GitHub permanently refuses a token refresh, Chopin ends that sign-in, and also ends every sign-in of the person when GitHub confirms it refused the person (see [When GitHub refuses a token refresh](#when-github-refuses-a-token-refresh)).
+- **Token refresh and revocation:** GitHub user tokens expire after 8 hours and refresh 5 minutes early, saving rotated refresh tokens before use. When GitHub permanently refuses a token refresh, Chopin ends that sign-in, and also ends every sign-in of the person when GitHub confirms it refused the person (see [When GitHub refuses a token refresh](#when-github-refuses-a-token-refresh)). When the App's webhook reports that they revoked it, Chopin records the refusal at once (see [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app)).
 - **Session lifetime and origin checks:** Sessions expire after 30 days and survive restarts while PostgreSQL, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and `GITHUB_APP_CLIENT_ID` stay unchanged. State-changing browser routes and WebSockets require an `Origin` header matching `APP_ORIGIN` or `PREVIOUS_ORIGINS`.
 - **Sign-out cleanup:** Signing out deletes the session row under the writer lease before the server answers `204`, so no later server process restores that login. If the server process finds that it no longer holds the writer lease when it goes to delete the row, it answers `503` with `Retry-After: 1` and keeps the cookie. The browser then asks again, for up to 30 seconds, until the process that holds the lease answers. Any ended login (signed out, expired, removed from admission, or refused by GitHub) also revokes its token at GitHub with the App's credentials (`DELETE /applications/CLIENT_ID/token`) in the background with retries so sign-out stays fast. If the access token already expired, Chopin refreshes it once and revokes that token. A login stored under credentials the server can't decrypt, such as one stored under an origin it doesn't list, is still deleted on sign-out, but has no token for the server to revoke. The user's authorization grant for the App remains, matching GitHub's own sign-out behavior.
 - **Bearer-token borrowing:** A request to `/mcp` with a Chopin OAuth token, or to `/mcp` or `/api/v1/agent` with a GitHub token, borrows that user's login for their own work (AI accounts paying for turns or Planner ownership), whether their browser or the takeover restored it. Grants stand apart from a browser sign-out, and active launches outlive a browser sign-out; signing out everywhere, GitHub refusing the authorization, or losing access ends them (see [Hosted endpoints design](hosted-endpoints-design.md), decisions D8 and D9).
@@ -147,7 +148,7 @@ The following rules govern challenges, scopes, approvals, grants, and tokens:
 - **What a grant holds.** One person, one client, the resource `APP_ORIGIN/mcp`, its scopes, and the browser session that approved it. It holds no GitHub token: Chopin reads GitHub for the person with their own Chopin sign-in, so a grant works only while they have one. Its code is stored only as a SHA-256 digest, and its refresh tokens are not stored at all: each is derived from the grant and its generation with a key from `SESSION_ENCRYPTION_KEY`.
 - **Tokens.** An access token (`chopin_at_…`) lasts an hour, names its grant, its audience, and its scopes, and is signed with a key of that audience alone, so a token issued for another resource never verifies at `/mcp`. Each use reads its grant again, so a revoked grant's tokens stop at once. A token is never passed on to GitHub.
 - **Refresh tokens rotate.** Each refresh issues the next one. A client that lost the answer may send the previous one again within 60 seconds and gets the same successor. Any older token, or the previous one later than that, ends the grant, because only a stolen copy or a client that lost track sends it.
-- **A grant ends** when the client revokes it, when the browser session that approved it signs out, when GitHub refuses the person's authorization (with the refusal, in one write), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant. While a refusal of the person is pending, a grant waits instead of ending (see [Pending refusals](#pending-refusals)).
+- **A grant ends** when the client revokes it, when the browser session that approved it signs out, when Chopin learns that GitHub refused the person's authorization (with the refusal, in one write: at once from the App's webhook, else at the person's next token refresh), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant. While a refusal of the person is pending, a grant waits instead of ending (see [Pending refusals](#pending-refusals)).
 - **Registrations store nothing.** Anyone may register a client, so the client ID itself carries the registered name and redirect URIs, signed with a key from `SESSION_ENCRYPTION_KEY`, and a client is stored only when a person first approves it. A stored client unused for 90 days is forgotten. Every OAuth request body is read no further than 16 KiB and for at most 10 seconds, at most 32 at once in each process (`503` with `Retry-After` beyond that), and each process takes at most 600 registrations a minute (`429`). Fairness between sources belongs to a trusted ingress in front of Chopin: Chopin reads no forwarded address.
 
 ### Launch tokens by token exchange
@@ -223,7 +224,7 @@ A refusal recorded by one Chopin process ends the person's sign-ins on every oth
 
 Chopin decides for one sign-in of a person at a time. When two of a person's sign-ins are refused together, the second decision finds the first sign-in already ended, so it has no other sign-in to ask about, and records the refusal. A recorded refusal covers every sign-in GitHub refused in the decisions that led to it, so a newer sign-in that ended alone doesn't keep it from being recorded. Checks count against the App's client-credential rate limit of 5,000 requests per hour (15,000 for an App owned by a GitHub Enterprise Cloud organization). Chopin checks only when GitHub refuses a refresh, and then three tokens at most.
 
-A graceful restart rarely leaves a spent refresh token behind: the stopping process waits up to 20 seconds for refreshes already under way to save GitHub's answer before it hands over, and logs the sign-ins whose refresh hadn't (see [Zero-downtime deploys](zero-downtime-deploys.md)). A refresh that finishes after that can still save its tokens before the process exits, and the next process takes them when it reloads that sign-in. Once the next process has decided to end that sign-in, it first moves the sign-in's stored revision on, so a late save is refused rather than saved and then deleted. An answer that is never saved leaves the next process a spent refresh token, as described in this section. One case remains. If a process crashes while it refreshes every sign-in a person has (usually their only one), the next process can't tell that from a revocation. It records a refusal although GitHub refused nobody, and the person must sign in again. Chopin doesn't receive GitHub's [`github_app_authorization`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#github_app_authorization) webhook, which reports a revoked authorization directly. With that webhook, this case could end the sign-in alone instead.
+A graceful restart rarely leaves a spent refresh token behind: the stopping process waits up to 20 seconds for refreshes already under way to save GitHub's answer before it hands over, and logs the sign-ins whose refresh hadn't (see [Zero-downtime deploys](zero-downtime-deploys.md)). A refresh that finishes after that can still save its tokens before the process exits, and the next process takes them when it reloads that sign-in. Once the next process has decided to end that sign-in, it first moves the sign-in's stored revision on, so a late save is refused rather than saved and then deleted. An answer that is never saved leaves the next process a spent refresh token, as described in this section. One case remains. If a process crashes while it refreshes every sign-in a person has (usually their only one), the next process can't tell that from a revocation. It records a refusal although GitHub refused nobody, and the person must sign in again. This check doesn't wait for GitHub's [`github_app_authorization`](https://docs.github.com/en/webhooks/webhook-events-and-payloads#github_app_authorization) webhook, which reports a revoked authorization directly where it's set up (see [End sign-ins when someone revokes the App](#end-sign-ins-when-someone-revokes-the-app)): it records the refusal either way.
 
 ### Pending refusals
 
@@ -263,6 +264,63 @@ To move signing from key 1 to key 2 without refusing any token in use, follow th
 1. Deploy with `LAUNCH_KEYS = { sign: 1, verify: [1, 2] }`. After this deploy, every server reads tokens signed with either key, so a rollback from step 2 refuses none.
 2. Deploy with `{ sign: 2, verify: [1, 2] }`. After this deploy, servers sign every new token with key 2.
 3. After 1 hour, when every token signed with key 1 has expired, deploy with `{ sign: 2, verify: [2] }`.
+
+## End sign-ins when someone revokes the App
+
+When a person revokes the GitHub App for Chopin under **Settings > Applications > Authorized GitHub Apps** on GitHub, GitHub sends the App's webhook a `github_app_authorization` event. With the webhook set up, Chopin acts on that event at once. It records the refusal, which ends the grants of every app the person connected to `/mcp` in the same write and stops new launch tokens for them. It ends the person's Chopin sign-ins that began before the refusal. In the background, each server process revokes the launch tokens it issued for them and still tracks; a token issued by a process that has since stopped stays valid with GitHub until it expires, within the hour, and is never renewed. Without the webhook, Chopin learns of the revocation at the person's next GitHub token refresh, at most 8 hours later. Until then, their connected apps keep working while they have a Chopin sign-in.
+
+Set up the webhook on hosted deployments only. GitHub can't deliver to a loopback server, so Chopin refuses to start with `GITHUB_APP_WEBHOOK_SECRET` under `AUTH_MODE=local`.
+
+### Before you begin
+
+- Chopin serves `APP_ORIGIN` over HTTPS, and GitHub can reach it.
+- You own the GitHub App or manage it, so you can edit its settings.
+- Your ingress lets only GitHub's webhook addresses (the `hooks` list from `https://api.github.com/meta`) reach `/api/github/webhook`, and rate-limits that path. Chopin itself reads at most 8 deliveries at once, each within 3 seconds.
+
+### Set up the webhook
+
+1. Generate a webhook secret:
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+   Chopin refuses to start with a secret shorter than 32 characters, or one with spaces or control characters.
+
+2. Set `GITHUB_APP_WEBHOOK_SECRET` to that secret in Chopin's environment.
+3. Restart Chopin. It then answers `POST /api/github/webhook`; without the secret, that route doesn't exist.
+4. On GitHub, go to **Settings > Developer settings > GitHub Apps** (your organization's **Settings** for an App it owns), and click **Edit** next to the App.
+5. Under **Webhook**, select **Active**.
+6. In **Webhook URL**, enter `APP_ORIGIN/api/github/webhook`, replacing `APP_ORIGIN` with your deployment's origin.
+7. In **Webhook secret**, enter the same secret.
+8. Click **Save changes**.
+
+Leave every event under **Permissions & events > Subscribe to events** cleared: GitHub sends `github_app_authorization` to every App with an active webhook.
+
+### How Chopin checks a revocation
+
+GitHub signs each delivery's body, but the body carries no time, and the delivery's ID and event name aren't signed. So a signed revocation could reach Chopin long after the person authorized the App again: a delivery that failed and was redelivered later, or a replay under a new delivery ID by whoever captured it. Before it records a refusal, Chopin asks GitHub whether it still takes the 3 tokens refreshed last among the person's 10 newest sign-ins, whether this server process holds them or storage keeps them, (GitHub's [check a token](https://docs.github.com/en/rest/apps/oauth-applications#check-a-token) endpoint, with the App's client ID and secret). If GitHub takes one, the person authorized the App since, and Chopin refuses nothing.
+
+The check errs toward signing out: if GitHub takes none of those tokens, Chopin acts on the delivery even when the person has older sign-ins it didn't ask about, or sign-ins unused for over 8 hours, whose tokens have expired. Such a delivery signs them out, and they sign in again. If storage or GitHub can't answer, storage keeps a sign-in of theirs that Chopin can't open, or a sign-in of theirs is refreshed or begins between GitHub's answer and the moment the delivery is taken, Chopin takes nothing and answers `503`.
+
+### Check the deliveries
+
+The App's **Advanced** page lists each delivery under **Recent deliveries**, with Chopin's answer:
+
+| Answer                                | Meaning                                                                                                                                                                                                                                                                      |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`, `{"result":"refused"}`         | Chopin recorded the refusal and ended the person's sign-ins that began before it. It revokes the App tokens of their launches in the background.                                                                                                                             |
+| `200`, `{"result":"already handled"}` | Chopin took this delivery before. While the refusal stands, it ended any sign-in left from before it; otherwise nothing changed.                                                                                                                                             |
+| `202`, `{"result":"stale"}`           | GitHub still takes a token of the person's, or they signed in again while Chopin took the delivery. Nothing changed.                                                                                                                                                         |
+| `202`, `{"result":"ignored"}`         | Another event or action, a person who never signed in to Chopin, or a delivery ID Chopin took for another person. Nothing changed.                                                                                                                                           |
+| `400`                                 | The delivery has no `X-GitHub-Event` or `X-GitHub-Delivery` header. Nothing changed.                                                                                                                                                                                         |
+| `401`                                 | The signature is missing or doesn't match: `GITHUB_APP_WEBHOOK_SECRET` differs from the App's **Webhook secret**. Nothing changed.                                                                                                                                           |
+| `408` or `413`                        | The body took over 3 seconds to arrive, or is larger than 1 MiB, which no revocation is. Chopin read no more of it and changed nothing.                                                                                                                                      |
+| `500` or `503`                        | Chopin couldn't finish: storage or GitHub's token check failed or couldn't tell, 8 other deliveries were being read at once, a deploy was handing over, or the delivery was still being taken, or its sign-ins still ending, when GitHub's 10 seconds ran out. Redeliver it. |
+
+GitHub doesn't retry a failed delivery. Redeliver a `500` or `503` from **Recent deliveries** within 3 days, or redeliver failed deliveries automatically with GitHub's [script for a GitHub App webhook](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook). A `503` answered during a deploy's hand-over, or while sign-ins were still ending, already recorded the refusal, so the person's connected apps and new launch tokens stop at once; the redelivery ends, or confirms the end of, their sign-ins on the server process serving it. Without a redelivery, those sign-ins end at their next call to GitHub.
+
+Chopin takes each delivery ID once, with the refusal in the same write, and remembers it for 7 days. Redelivering a delivery it took never records another refusal, and never ends a sign-in that began after the first one.
 
 ## Local device-flow sign-in
 
