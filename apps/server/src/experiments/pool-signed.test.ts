@@ -8,10 +8,10 @@ import {
 	SignedObjectRefused,
 	type SignedPurpose,
 	signer,
-	signingKeyId,
 	trustedKeys,
 	verifySigned,
 } from "./pool-signed";
+import { signingKeyId } from "../auth/signing-keys";
 import published from "./pool-signed.vectors.json";
 
 /** The vectors file as the format describes it. */

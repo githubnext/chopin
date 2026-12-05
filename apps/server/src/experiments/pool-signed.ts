@@ -1,11 +1,6 @@
-import {
-	createHash,
-	createPrivateKey,
-	createPublicKey,
-	type KeyObject,
-	sign,
-	verify,
-} from "node:crypto";
+import { createPrivateKey, createPublicKey, type KeyObject, sign, verify } from "node:crypto";
+
+import { rawPublicKey, signingKeyId } from "../auth/signing-keys";
 
 /**
  * Signed objects between Chopin and a pool machine's privileged image helper: what each says it's
@@ -110,20 +105,6 @@ export function canonicalJson(value: CanonicalValue): string {
 		}}`;
 	}
 	throw new TypeError(`Canonical JSON can't hold ${typeof value}`);
-}
-
-/** The ID of an Ed25519 public key: the first 16 hex digits of the SHA-256 of its 32 raw bytes. */
-export function signingKeyId(publicKey: KeyObject): string {
-	return createHash("sha256").update(rawPublicKey(publicKey)).digest("hex").slice(0, 16);
-}
-
-/** The 32 raw bytes of an Ed25519 public key. */
-export function rawPublicKey(publicKey: KeyObject): Buffer {
-	let jwk = publicKey.export({ format: "jwk" });
-	if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.x !== "string") {
-		throw new TypeError("A signing key must be an Ed25519 key");
-	}
-	return Buffer.from(jwk.x, "base64url");
 }
 
 /** The prime of Ed25519's field. */
