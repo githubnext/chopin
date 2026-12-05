@@ -884,6 +884,23 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 		return { env, doc, m1, m2, link, turn };
 	}
 
+	it("tells the pool's scaler why a closing runner closes, before it is spent", async () => {
+		let { env, m1 } = await closingWithUnsavedTurn(false);
+		try {
+			let view = async () => {
+				let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+				return demand.machines.find((machine: { id: string }) => machine.id === m1.id);
+			};
+			expect((await view()).closeWhy).toBeUndefined();
+			// Its life is up: it closes, keeping its unsaved Planner to the save bound, and says why.
+			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
+			expect(await view()).toMatchObject({ closing: true, spent: false, closeWhy: "max-life" });
+			expect(env.runtime.runnerState(m1.id).vm).toBe("closing");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("said on the link that ran the turn, the Planner stops and the next turn takes a fresh runner", async () => {
 		let { env, doc, m1, m2, link, turn } = await closingWithUnsavedTurn();
 		try {
@@ -1482,7 +1499,7 @@ describe("what the server's log says of a runner", () => {
 		}
 	});
 
-	it("tells the pool's scaler why a runner closed: start-deadline for a Planner that never attached, idle for one released; an open runner says nothing", async () => {
+	it("tells the pool's scaler why a runner closed: start-deadline for a Planner that never attached, idle for one released; an open runner, and a spent one read back after a hand-over, say nothing", async () => {
 		let env = await poolServer();
 		let said = spyOn(console, "info").mockImplementation(() => {});
 		try {
@@ -1514,6 +1531,13 @@ describe("what the server's log says of a runner", () => {
 				await env.req("GET", "/api/pool/demand", { login: "member" });
 			}
 			expect(await view(released.id)).toMatchObject({ spent: true, closeWhy: "idle" });
+
+			// A deploy's hand-over: the new process reads the spent runners back from storage, which keeps no reason.
+			await env.restart("handover");
+			await released.reconnect();
+			let readBack = await view(missed.id);
+			expect(readBack.spent).toBe(true);
+			expect(readBack.closeWhy).toBeUndefined();
 		} finally {
 			said.mockRestore();
 			await env.cleanup();
