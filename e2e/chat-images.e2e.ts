@@ -2822,9 +2822,13 @@ function smallTurns(): Chat.Entry[] {
  * each toolbar action, shown by focus, inside the message and the window, over neither the picture
  * nor its caption, and the element a pointer finds at its middle.
  */
-async function smallPictures(page: Page, width: number): Promise<void> {
+async function smallPictures(
+	page: Page,
+	width: number,
+	count = SMALL_SIZES.length * 3,
+): Promise<void> {
 	let all = figures(page);
-	await expect(all).toHaveCount(SMALL_SIZES.length * 3);
+	await expect(all).toHaveCount(count);
 	for (let figure of await all.all()) await expect(figure).toHaveAttribute("data-load", "shown");
 	for (let direction of ["ltr", "rtl"]) {
 		for (let figure of await all.all()) {
@@ -2942,6 +2946,130 @@ test(
 		await shoot(page, testInfo.outputPath("small-pictures-390.png"));
 	},
 );
+
+test("a large picture squeezed into a narrow message keeps its caption centred and every toolbar action in reach, at 320px and twice the text size", async ({ join, page, seed }) => {
+	await page.setViewportSize({ width: 320, height: 800 });
+	await routeSmall(page);
+	let ts = 1_700_000_000_000;
+	await seed("# Large\n", {
+		transcript: [LONG_CAPTION_SMALL, undefined].map((caption, index) => ({
+			id: `large-${index}`,
+			author: { kind: "member" as const, handle: "bo" },
+			text: `![Swatch 400](https://example.invalid/small/400-${index}.png${
+				caption ? ` "${caption}"` : ""
+			})`,
+			ts: ts + index * 1000,
+		})),
+	});
+	await join("ana");
+	// A narrow window with a mouse shows Chat as a view of its own.
+	let tab = page.getByRole("navigation", { name: "Workspace view" }).getByRole("button", {
+		name: /^Chat/,
+	});
+	if (await tab.isVisible()) await tab.click();
+	await expect(chat(page)).toBeVisible();
+	await page.evaluate(() => document.documentElement.style.setProperty("font-size", "200%"));
+
+	await smallPictures(page, 320, 2);
+});
+
+test("a small picture's toolbar keeps to the message where its gap beside the picture grows with the text", async ({ join, page, seed }) => {
+	await page.setViewportSize({ width: 478, height: 900 });
+	await routeSmall(page);
+	await seed("# Small\n", { transcript: smallTurns() });
+	await join("ana");
+	let tab = page.getByRole("navigation", { name: "Workspace view" }).getByRole("button", {
+		name: /^Chat/,
+	});
+	if (await tab.isVisible()) await tab.click();
+	await expect(chat(page)).toBeVisible();
+	await page.evaluate(() => document.documentElement.style.setProperty("font-size", "200%"));
+	// The 36px picture with no caption: its frame, its toolbar on one line, and its message.
+	let bare = figures(page).nth(2);
+	await expect(bare).toHaveAttribute("data-load", "shown");
+	let { frame, toolbar, message } = await bare.evaluate(element => {
+		let actions = element.querySelector('[data-slot="image-actions"]')!;
+		let one = actions.firstElementChild!.getBoundingClientRect().width;
+		let style = getComputedStyle(actions);
+		return {
+			frame: element.querySelector(".chat-image-frame")!.getBoundingClientRect().width,
+			toolbar: one * actions.children.length + parseFloat(style.paddingInlineStart)
+				+ parseFloat(style.paddingInlineEnd),
+			message: element.getBoundingClientRect().width,
+		};
+	});
+	// Narrow the window until the message fits the toolbar beside the frame with 12px between them:
+	// room enough for an 8px gap, too little for the 16px the stylesheet draws at this text size.
+	let width = Math.round(478 + frame + 12 + toolbar - message);
+	await page.setViewportSize({ width, height: 900 });
+
+	await smallPictures(page, width);
+});
+test("opening a long Chat measures no image, and a picture far up is placed when the reader reaches it", async ({ join, page, seed }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	await routeSmall(page);
+	// Every read of an image frame's or toolbar's geometry by the page, from before it loads.
+	await page.addInitScript(() => {
+		let reads = { count: 0 };
+		let loops: string[] = [];
+		Object.assign(window, { imageGeometryReads: reads, resizeLoops: loops });
+		// A placement made while sizes are being delivered would leave other sizes undelivered.
+		addEventListener("error", (event: ErrorEvent) => {
+			if (/ResizeObserver loop/.test(event.message)) loops.push(event.message);
+		});
+		let read = Element.prototype.getBoundingClientRect;
+		Element.prototype.getBoundingClientRect = function(this: Element) {
+			if (this.closest('.chat-image-frame, [data-slot="image-actions"]')) reads.count++;
+			return read.call(this);
+		};
+	});
+	let ts = 1_700_000_000_000;
+	await seed("# Long\n", {
+		transcript: Array.from({ length: 60 }, (_, index) => ({
+			id: `long-${index}`,
+			author: { kind: "member" as const, handle: "bo" },
+			text:
+				`![Swatch 36](https://example.invalid/small/36-${index}.png "Swatch ${index}, at its own size.")`,
+			ts: ts + index * 1000,
+		})),
+	});
+	await join("ana");
+	let all = figures(page);
+	await expect(all.last()).toHaveAttribute("data-load", "shown");
+	await expect(all.last()).toHaveAttribute("data-toolbar", "row");
+	expect(
+		await page.evaluate(() =>
+			(window as { imageGeometryReads?: { count: number } }).imageGeometryReads!.count
+		),
+	)
+		.toBe(0);
+	expect(await page.evaluate(() => (window as { resizeLoops?: string[] }).resizeLoops)).toEqual([]);
+
+	// The first picture, far up and not yet laid out, is placed as the reader reaches it.
+	let first = all.first();
+	// Scrolled up the way a reader does, a wheel step at a time, until it is in view.
+	let transcript = chat(page).locator("[data-chat-scroll]").first();
+	let box = (await transcript.boundingBox())!;
+	await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+	await expect.poll(async () => {
+		await page.mouse.wheel(0, -2000);
+		return first.evaluate(element => {
+			let { top, bottom } = element.getBoundingClientRect();
+			return top >= 0 && bottom <= innerHeight;
+		});
+	}, { timeout: 30_000 }).toBe(true);
+	// It loads as it comes near (`loading="lazy"`), and is placed once its frame is drawn.
+	await expect(first).toHaveAttribute("data-load", "shown", { timeout: 20_000 });
+	await expect(first).toHaveAttribute("data-toolbar", "row");
+	await first.locator('[data-chat-image-action="open"]').focus();
+	let hit = await first.locator('[data-chat-image-action="open"]').evaluate(element => {
+		let box = element.getBoundingClientRect();
+		let found = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+		return !!found && element.contains(found);
+	});
+	expect(hit).toBe(true);
+	expect(await page.evaluate(() => (window as { resizeLoops?: string[] }).resizeLoops)).toEqual([]);
+});
 
 test("a placeholder's caption is centred under it, in either direction", async ({ join, page, seed }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });

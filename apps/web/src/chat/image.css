@@ -18,8 +18,6 @@
 	 * frame is narrower than one, so a caption under the smallest picture is still a readable line.
 	 */
 	--chat-image-track: max(var(--chat-image-stage-size), min(100%, 10rem));
-	/* The message's width, which decides whether a small image's toolbar has room beside it. */
-	container: chat-image-message / inline-size;
 	position: relative;
 	display: flex;
 	flex-direction: column;
@@ -173,73 +171,49 @@
 	visibility: hidden;
 }
 
-/* An image narrower than its toolbar keeps the toolbar beside it, so it never covers the picture. */
-@container chat-image (max-width: 160px) {
-	.chat-image-actions-slot {
-		inset-block-start: 0;
-		inset-inline-start: calc(100% + var(--spacing) * 2);
-		inset-inline-end: auto;
-	}
+/*
+ * Where the toolbar fits is read from what is drawn (`useToolbarPlace` in `image.tsx`). Beside a
+ * small frame with no caption, where the message has room, it stands beside the picture rather than
+ * over it.
+ */
+.chat-image[data-toolbar="beside"] .chat-image-actions-slot {
+	inset-block-start: 0;
+	inset-inline-start: calc(100% + var(--chat-image-toolbar-gap, var(--spacing) * 2));
+	inset-inline-end: auto;
 }
 
 /*
- * A small image's toolbar stands beside it only where nothing else is beside it: with no caption,
- * in a message with room for it (about 19rem: the widest small frame, the gap and four 2rem
- * buttons). Otherwise the toolbar takes a row of its own under the image and its caption, centred
- * on a captioned one and wrapping within the message, so it covers nothing and every action stays
- * in reach. The frame then stands in the image's row by itself.
+ * Anywhere else it fits on neither the picture nor beside it (a small captioned picture, a narrow
+ * message, large text), it takes a row of its own under the picture and its caption: centred on a
+ * captioned one, wrapping within the message, so it covers nothing and every action stays in reach.
+ * The frame then stands in the picture's row by itself.
  */
-.chat-image[data-small]:has(> .chat-image-text) {
-	--chat-image-actions-row: var(--chat-image-track);
-	--chat-image-actions-align: center;
-}
-
-.chat-image[data-small]:has(> .chat-image-text) .chat-image-stage {
+.chat-image[data-toolbar="row"] .chat-image-stage {
 	display: contents;
 }
 
-.chat-image[data-small]:has(> .chat-image-text) .chat-image-frame {
+.chat-image[data-toolbar="row"] .chat-image-frame {
 	inline-size: var(--chat-image-stage-size);
 	margin-inline-start: var(--chat-image-frame-offset, 0px);
 }
 
-.chat-image[data-small]:has(> .chat-image-text) .chat-image-actions-slot {
+.chat-image[data-toolbar="row"] .chat-image-actions-slot {
 	position: static;
 	order: 1;
 	display: flex;
-	justify-content: var(--chat-image-actions-align, start);
-	inline-size: var(--chat-image-actions-row, 100%);
+	justify-content: start;
+	inline-size: 100%;
 	margin-block-start: var(--spacing);
 }
 
-.chat-image[data-small]:has(> .chat-image-text) [data-slot="image-actions"] {
-	flex-wrap: wrap;
-	max-inline-size: 100%;
+.chat-image[data-toolbar="row"]:has(> .chat-image-text) .chat-image-actions-slot {
+	justify-content: center;
+	inline-size: var(--chat-image-track);
 }
 
-@container chat-image-message (width < 19rem) {
-	.chat-image[data-small] .chat-image-stage {
-		display: contents;
-	}
-
-	.chat-image[data-small] .chat-image-frame {
-		inline-size: var(--chat-image-stage-size);
-		margin-inline-start: var(--chat-image-frame-offset, 0px);
-	}
-
-	.chat-image[data-small] .chat-image-actions-slot {
-		position: static;
-		order: 1;
-		display: flex;
-		justify-content: var(--chat-image-actions-align, start);
-		inline-size: var(--chat-image-actions-row, 100%);
-		margin-block-start: var(--spacing);
-	}
-
-	.chat-image[data-small] [data-slot="image-actions"] {
-		flex-wrap: wrap;
-		max-inline-size: 100%;
-	}
+.chat-image[data-toolbar="row"] [data-slot="image-actions"] {
+	flex-wrap: wrap;
+	max-inline-size: 100%;
 }
 
 @media (prefers-reduced-motion: reduce) {
