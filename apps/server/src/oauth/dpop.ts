@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from "jose";
 
+import { publicKeyFromRaw } from "../experiments/pool-signed";
+
 /** The algorithms a DPoP proof may be signed with. `EdDSA` is the name RFC 9864 deprecated. */
 export const DPOP_ALGORITHMS = ["ES256", "Ed25519", "EdDSA"] as const;
 /** How far a proof's `iat` may be from the server's clock, either way, when it is used. */
@@ -23,7 +25,7 @@ export type DPoPProof = {
 	jkt: string;
 	/** What it is remembered as, so a second use of it is refused. */
 	digest: Uint8Array;
-	/** When its window closes: it is refused if it would be used after this. */
+	/** When its window closes: from this moment on it is refused. */
 	validUntil: Date;
 	/** Until when it must be remembered once used. */
 	rememberUntil: Date;
@@ -87,13 +89,24 @@ export async function readProof(
 	if (typeof htu !== "string" || target(htu) !== target(endpoint)) {
 		return invalid(`The DPoP proof's htu must be ${endpoint}`);
 	}
-	if (
-		typeof iat !== "number" || !Number.isFinite(iat)
-		|| Math.abs(now.getTime() - iat * 1_000) > DPOP_WINDOW_MS
-	) {
-		return invalid(STALE);
+	if (typeof iat !== "number" || !Number.isFinite(iat)) return invalid(STALE);
+	// The window ends exclusively, so a store that forgets a proof at its end plus a minute never
+	// forgets it while a server up to a minute behind still takes it.
+	let age = now.getTime() - iat * 1_000;
+	if (age >= DPOP_WINDOW_MS || age < -DPOP_WINDOW_MS) return invalid(STALE);
+	let jwk = protectedHeader.jwk!;
+	if (jwk.kty === "OKP") {
+		// The runtime's import takes any 32 bytes; a key of small order, or one encoded two ways,
+		// would let anyone make proofs that check against it.
+		try {
+			publicKeyFromRaw(String(jwk.x));
+		} catch {
+			return invalid(
+				"The DPoP proof's Ed25519 key must be encoded canonically and not be of small order",
+			);
+		}
 	}
-	let jkt = await calculateJwkThumbprint(protectedHeader.jwk!, "sha256");
+	let jkt = await calculateJwkThumbprint(jwk, "sha256");
 	let digest = new Uint8Array(
 		createHash("sha256").update(["chopin:dpop-proof:v1", jkt, jti].join("\n")).digest(),
 	);
