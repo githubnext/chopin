@@ -5,6 +5,13 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 
 export type DesignOptions = { visualReview: boolean };
 
+/**
+ * How long a test's fresh page may take to draw the audit page. `warm.ts` compiles its modules
+ * once, but each new context still fetches every one of the dev server's unbundled modules, which a
+ * loaded runner takes longer than an expectation's ten seconds to do.
+ */
+const FIRST_DRAW_LIMIT = 30_000;
+
 export let test = base.extend<DesignOptions>({
 	visualReview: [true, { option: true }],
 	page: async ({ page, visualReview }, use) => {
@@ -24,7 +31,7 @@ export let test = base.extend<DesignOptions>({
 		await page.route("https://github.com/design-audit--unreachable.png**", route => route.abort());
 		await page.goto("/design-audit");
 		await expect(page.getByRole("heading", { name: "Chopin design audit", exact: true }))
-			.toBeVisible();
+			.toBeVisible({ timeout: FIRST_DRAW_LIMIT });
 		if (visualReview) {
 			// Late diagram/math/code rendering above the last plate changes its scroll position.
 			// Wait for those real renderers, not an arbitrary delay or a clipped screenshot.
