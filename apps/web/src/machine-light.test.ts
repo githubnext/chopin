@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { buildCardLight, machineLight } from "./machine-light";
+import { buildCardLight, machineLight, savedAnswerAsks } from "./machine-light";
 
 import type { SessionTone } from "./session-status";
 
@@ -75,4 +75,21 @@ test("a queued build's card has the light while the machine is on its way, and t
 	// Somebody else's build, or one this person didn't start from this page: no light.
 	expect(card("starting", "queued", undefined, true, false)).toBe("off");
 	expect(card("ready", "running", undefined, false)).toBe("off");
+});
+
+test("only a taken Save of a card chopin asked asks for the machine", () => {
+	let origins = ["planner", "conversation", "human", undefined] as const;
+	expect(origins.map(origin => savedAnswerAsks({ ok: true }, origin))).toEqual([
+		true,
+		false,
+		false,
+		false,
+	]);
+	// A stale, invalid or already resolved Save is refused, and asks for nothing.
+	expect(origins.map(origin => savedAnswerAsks({ ok: false }, origin))).toEqual([
+		false,
+		false,
+		false,
+		false,
+	]);
 });

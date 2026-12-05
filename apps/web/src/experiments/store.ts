@@ -91,13 +91,34 @@ export class ExperimentStore {
 			}
 		}
 	}
+	/** Who hears that this page asked to run an investigation, and whether the server refused it. */
+	#runs = new Set<(event: "asked" | "refused") => void>();
+	/** Calls `listener` as this page runs or retries an investigation, and if that is refused. */
+	onRun(listener: (event: "asked" | "refused") => void): () => void {
+		this.#runs.add(listener);
+		return () => this.#runs.delete(listener);
+	}
+	#heard(event: "asked" | "refused") {
+		for (let listener of this.#runs) {
+			try {
+				listener(event);
+			} catch (err) {
+				console.error("[experiments] run listener failed:", err);
+			}
+		}
+	}
 	async action(id: string, action: string, body: unknown) {
+		let running = action === "run" || action === "retry";
+		if (running) this.#heard("asked");
 		let value = await experimentRequest<PublishedInvestigation>(
 			`/api/documents/${this.documentId}/experiments${id ? `/${id}` : ""}${
 				action ? `/${action}` : ""
 			}`,
 			body,
-		);
+		).catch(error => {
+			if (running) this.#heard("refused");
+			throw error;
+		});
 		this.#accept(value);
 		void this.refresh();
 		return value;

@@ -79,7 +79,7 @@ import {
 	spokenPlanner,
 } from "./session-status";
 import { useSessionStrip } from "./use-session-status";
-import { machineLight, useMachineLight } from "./machine-light";
+import { machineLight, savedAnswerAsks, useMachineLight } from "./machine-light";
 import {
 	ConnectionAnnouncement,
 	NO_TRANSCRIPT,
@@ -912,13 +912,22 @@ export function RoomWorkspace(
 		if (sessionFailing) setAsks(NO_ASKS);
 	}, [sessionFailing]);
 	useEffect(() => threads.onAsk(thread => askMachine("comment", thread)), [threads, askMachine]);
-	// Answering a Decision card asks for the machine too: its answer is the Planner's next turn.
+	// A saved answer to a card chopin asked is the Planner's to act on: it asks for the machine too.
+	// The server answers the Save to this page alone, and a card a person asked starts nothing.
 	useEffect(
 		() =>
-			wire?.onAsk(kind => {
-				if (kind === "question:submit") askMachine("decision");
+			wire?.on<Question.Submit.Reply>("question:submit", reply => {
+				if (savedAnswerAsks(reply, cardMeta.get(reply.id)?.origin)) askMachine("decision");
 			}),
-		[wire, askMachine],
+		[wire, cardMeta, askMachine],
+	);
+	// Running or retrying an investigation asks for the machine; a refused run ends that ask.
+	useEffect(
+		() =>
+			experiments.onRun(event =>
+				event === "asked" ? askMachine("investigation") : endAsk("investigation")
+			),
+		[experiments, askMachine, endAsk],
 	);
 	// A comment sent to chopin lights its reply's edge too, with the same words in the strip.
 	let commentLight = useMachineLight(
@@ -1818,13 +1827,7 @@ export function RoomWorkspace(
 		};
 	}, [experiments, profile.research, research, workspaceCanEdit]);
 	let investigations = useMemo<InvestigationResources>(() => ({
-		create: (brief, requestId) => {
-			askMachine("investigation");
-			return experiments.action("", "", { id: requestId, brief }).catch(error => {
-				endAsk("investigation");
-				throw error;
-			});
-		},
+		create: (brief, requestId) => experiments.action("", "", { id: requestId, brief }),
 		cancel: id => experiments.action(id, "cancel", {}),
 		removable: id => removableInvestigation(experiments, id),
 		render: (id, remove) => (
@@ -1857,8 +1860,6 @@ export function RoomWorkspace(
 		onResearchChildOpen,
 		room,
 		placement,
-		askMachine,
-		endAsk,
 	]);
 	let experimentResources = useMemo<ExperimentResources>(() => ({
 		subscribe: experiments.subscribe,

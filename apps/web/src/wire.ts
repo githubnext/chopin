@@ -166,8 +166,6 @@ export class Wire {
 	#options: WireOptions;
 	#socket: WebSocket | undefined;
 	#listeners = new Map<string, Set<Listener>>();
-	/** Who hears each request this page sends, by its kind, as it goes out. */
-	#asking = new Set<(kind: string) => void>();
 	#pending = new Map<string, Pending>();
 	#attempts = 0;
 	/** Attempts that ended without opening since the last connection did. */
@@ -691,12 +689,6 @@ export class Wire {
 			?? Promise.reject(new Error("not connected"));
 	}
 
-	/** Calls `listener` with the kind of each request this page sends, as it goes out. */
-	onAsk(listener: (kind: string) => void): Unsubscribe {
-		this.#asking.add(listener);
-		return () => this.#asking.delete(listener);
-	}
-
 	#request<T>(
 		kind: string,
 		payload: Record<string, unknown>,
@@ -705,7 +697,6 @@ export class Wire {
 		let id = rid();
 		let task = Promise.withResolvers<T>();
 		this.#pending.set(id, task as unknown as Pending);
-		for (let listener of this.#asking) listener(kind);
 		this.#socket.send(JSON.stringify({
 			...payload,
 			kind,
