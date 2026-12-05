@@ -2121,6 +2121,7 @@ test("everything a machine's replaced token was handed ends with it, issuer by i
 		machines: auth.machines,
 		sessions,
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config,
@@ -2309,6 +2310,7 @@ test("every connector route writes or hands back what a machine's token asks for
 		machines: auth.machines,
 		sessions,
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config,
@@ -3671,23 +3673,35 @@ test("an investigation's GitHub tokens are revoked at GitHub once it is cancelle
 test("a machine Chopin revokes by itself has every GitHub token it was handed revoked, its Planner's too", async () => {
 	let { app, revoked } = fakeApp();
 	let held: { planners?: MachinePlanners } = {};
-	let { alice, documentId, request, tool, pairPool, auth, runtime, storage, sessions, config } =
-		await setup(undefined, {
-			app,
-			implementations: () => noBuilds(),
-			// The server runs Planners on machines; its own gate is made once the routes are.
-			planners: new Proxy({}, {
-				get: (_target, key) => {
-					let target = held.planners as unknown as Record<PropertyKey, unknown>;
-					let value = target[key];
-					return typeof value === "function" ? value.bind(target) : value;
-				},
-			}),
-		} as never);
+	let {
+		alice,
+		documentId,
+		request,
+		tool,
+		pairPool,
+		auth,
+		runtime,
+		storage,
+		sessions,
+		config,
+		lease,
+	} = await setup(undefined, {
+		app,
+		implementations: () => noBuilds(),
+		// The server runs Planners on machines; its own gate is made once the routes are.
+		planners: new Proxy({}, {
+			get: (_target, key) => {
+				let target = held.planners as unknown as Record<PropertyKey, unknown>;
+				let value = target[key];
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}),
+	} as never);
 	held.planners = new MachinePlanners({
 		machines: auth.machines,
 		sessions,
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config,
@@ -4018,7 +4032,7 @@ test("a launch's MCP token reaches Chopin's tools only for its own documents, wh
 		),
 	).toEqual({ kind: "forbidden" });
 	// The Planner stopped on the machine: its credential is gone, and so is the token's reach.
-	await storage.plannerCredentials.deleteForMachine(connection.machine, documentId);
+	await storage.plannerCredentials.deleteForMachine(lease, connection.machine, documentId);
 	expect(await caller(planner.token)).toBeUndefined();
 	expect(await mint({ planner: credential })).toMatchObject({ error: "credential-invalid" });
 
@@ -4725,13 +4739,13 @@ test("a launch gets a login of its own to its repository's database, shown its o
 });
 
 test("a Planner Chopin stopped on a machine gets its login back only with a credential issued since", async () => {
-	let { documentId, pairRunner, planner, ask, server, storage, repositoryStores } =
+	let { documentId, pairRunner, planner, ask, server, storage, repositoryStores, lease } =
 		await repositoryStoreSetup();
 	let laptop = await pairRunner(documentId);
 	let before = await planner(laptop.machine, documentId);
 	let login = await (await ask(laptop.machineToken, { planner: before })).json();
 	// Chopin stops running it there: its credentials go, then its login.
-	await storage.plannerCredentials.deleteForMachine(laptop.machine, documentId);
+	await storage.plannerCredentials.deleteForMachine(lease, laptop.machine, documentId);
 	await repositoryStores.withdrawn(laptop.machine, documentId);
 	expect(server.logins.has(login.login)).toBe(false);
 	expect((await ask(laptop.machineToken, { planner: before })).ok).toBe(false);

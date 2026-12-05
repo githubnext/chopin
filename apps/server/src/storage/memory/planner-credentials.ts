@@ -1,6 +1,6 @@
 import { conflict, missing } from "../errors";
 
-import type { PlannerCredential } from "../model";
+import type { Lease, PlannerCredential } from "../model";
 import type { PlannerCredentialStore } from "../port";
 
 function hex(value: Uint8Array): string {
@@ -20,6 +20,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	#credentials = new Map<string, PlannerCredential>();
 	constructor(
 		private deps: {
+			assertLease: (lease: Lease) => void;
 			machineExists: (id: string) => boolean;
 			/** Whether `id` is a live machine whose token is `tokenHash`'s. */
 			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
@@ -63,7 +64,8 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	async delete(digest: Uint8Array) {
 		return this.#credentials.delete(hex(digest));
 	}
-	async deleteForMachine(machineId: string, channelId?: string) {
+	async deleteForMachine(lease: Lease, machineId: string, channelId?: string) {
+		this.deps.assertLease(lease);
 		let removed = 0;
 		for (let [key, value] of this.#credentials) {
 			if (

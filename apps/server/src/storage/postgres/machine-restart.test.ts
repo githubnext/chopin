@@ -40,6 +40,7 @@ if (url) {
 					sessions,
 					machines: machines(storage),
 					storage,
+					lease: () => lease,
 					...clock ? { clock } : {},
 					machineMay: storedMachineMay(storage.machines),
 				});

@@ -100,6 +100,7 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
 - **Persisted holds:** At the cut, Chopin saves active remote Planner links, sessions, open questions, and unacknowledged answers to `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (counted from lease load). Chat requests, `invoke_planner`, and **Retry** wait inside that window, and model pickers keep their state until the client reports back.
 - **Fast reconnect (`restart-notice`):** Clients receive `restarting` (`reconnectWithinMs`) before WebSocket close `1012` and retry `resume` every 250 ms. Pool runner `chopin_p_` credentials validate immediately from PostgreSQL with no `401`. See [When the server is restarting](agent-connection.md#when-the-server-is-restarting).
+- **Credential withdrawal:** Only the server holding the writer lease can remove a machine's Planner credentials. If a withdrawal finishes late, it can't remove credentials issued by the next server.
 
 ## A Planner turn across a deploy
 

@@ -4133,7 +4133,7 @@ let hostedAuth = registerAuthRoutes(router, {
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
 machinePlanners = config.agent && config.harness === "remote"
-	? new MachinePlanners({ ...hostedAuth, machineMay })
+	? new MachinePlanners({ ...hostedAuth, machineMay, lease: heldLease })
 	: undefined;
 experiments = registerExperimentRoutes(router, hostedAuth, {
 	ai: () => aiCredentials,
