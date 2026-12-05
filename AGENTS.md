@@ -67,6 +67,14 @@ bun run docker:down         # tear down the local Compose project
 
 Browser shards reuse a client build cached on a hash of its sources. A documentation-only change must still pass `bun run ci`.
 
+**First-load budgets:** A production build of the web client fails when the first page loads more JavaScript or stylesheet than `apps/web/bundle-budget.ts` allows. Each build prints both measurements, as `[bundle-budget] initial JavaScript: RAW B raw / GZIP B gzip` and `[bundle-budget] initial stylesheet: RAW B raw / GZIP B gzip`. Code that the first paint doesn't need loads later through `import()` instead of raising a budget. A change that has to load on the first paint raises the budget in the same pull request:
+
+1. Read the measurement from the build the budget is set against. `INITIAL_JAVASCRIPT_BUDGET` follows the `container` job's log, because that Linux build's gzip runs about 870 B above a local build. `INITIAL_STYLESHEET_BUDGET` follows a local build.
+2. Add one comment line directly before the budget constant that says what the change adds, with its raw and gzip measurements.
+3. Set the JavaScript budget about 400 B raw and 200 B gzip above the container's measurement, or the stylesheet budget about 800 B raw and 375 B gzip above the local one.
+
+The reviewer checks those numbers against the build's log, and checks that the new code can't load after the first paint.
+
 **Merging:** `main` accepts pull requests through GitHub's merge queue. **Merge when ready** (`gh pr merge PR_NUMBER --repo githubnext/chopin --auto`) enqueues a pull request after its checks pass. Replace `PR_NUMBER` with the pull request number. The queue chooses the merge method. The queue rebases it onto `main` behind earlier pull requests, runs `ci.yml` on the `merge_group`, and merges once `format, lint, types, tests`, `e2e`, and `container` pass (failures leave the queue). Pull requests need not be up to date with `main` first, and `main` stays linear (rebase merges only, no merge commits).
 
 ## Repository map
