@@ -1482,6 +1482,44 @@ describe("what the server's log says of a runner", () => {
 		}
 	});
 
+	it("tells the pool's scaler why a runner closed: start-deadline for a Planner that never attached, idle for one released; an open runner says nothing", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let doc = env.channel.id;
+			let missed = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await missed.poll([])).planners).toHaveLength(1);
+			let view = async (id: string) => {
+				let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+				return demand.machines.find((machine: { id: string }) => machine.id === id);
+			};
+			expect((await view(missed.id)).closeWhy).toBeUndefined();
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(await view(missed.id)).toMatchObject({ spent: true, closeWhy: "start-deadline" });
+
+			let released = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await released.poll([])).planners).toHaveLength(1);
+			let link = await released.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await released.poll([doc]);
+			expect(await view(released.id)).toMatchObject({ leased: true, spent: false });
+			expect((await view(released.id)).closeWhy).toBeUndefined();
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await released.poll([doc]).catch(() => {});
+			for (let i = 0; i < 3; i++) {
+				env.advance(15_000);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+			}
+			expect(await view(released.id)).toMatchObject({ spent: true, closeWhy: "idle" });
+		} finally {
+			said.mockRestore();
+			await env.cleanup();
+		}
+	});
+
 	it("says a Planner that never attached missed its start: the close, and what its people were told", async () => {
 		let env = await poolServer();
 		let said = spyOn(console, "info").mockImplementation(() => {});
