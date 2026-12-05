@@ -39,7 +39,7 @@ export function osNote(os: RunnerOs, fixed: boolean) {
 export function OsChip(
 	{ os, fixed, lit = false, disabled, onChoose, onNewDocument }: {
 		os: RunnerOs;
-		/** The document's first message has gone: its OS never changes again. */
+		/** chopin has started working on the document: its OS never changes again. */
 		fixed: boolean;
 		/** The document's machine is on its way: the mark glows with the light on the composer's edge. */
 		lit?: boolean;
