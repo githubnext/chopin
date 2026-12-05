@@ -15,7 +15,9 @@
  *
  * A spare may instead be leased as a builder (`BuilderLease`): it runs one base build of a
  * repository, for no document, and is spent once that build ends. A builder never takes a launch,
- * and a runner never becomes a builder, since nothing returns to spare.
+ * and a runner never becomes a builder, since nothing returns to spare. It is the one timer that
+ * cuts work under way: at `POOL_BUILDER_LIFE_MS` a builder whose build still goes is let go, as
+ * nothing it builds can be recorded after its lease ends. Its document-less build is nobody's turn.
  */
 
 /**

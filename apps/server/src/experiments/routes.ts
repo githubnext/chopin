@@ -170,6 +170,7 @@ import {
 	owed,
 	owes,
 	plannerUnsaved,
+	POOL_BUILDER_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	restore,
@@ -1140,10 +1141,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let effect of effects) {
 			if (effect.type === "persist-lease" && effect.builder !== undefined) {
 				let leasing = leasingBuilders.get(effect.builder);
-				let ok = !!leasing && leasing.builder.machineId === machineId
+				// Its lease runs from this step, as its runner's does: one instant for both clocks.
+				let builder = leasing && {
+					...leasing.builder,
+					leasedAt: now,
+					expiresAt: new Date(now.getTime() + POOL_BUILDER_LIFE_MS),
+				};
+				let ok = !!leasing && !!builder && builder.machineId === machineId
 					&& await auth.storage.machines.leaseBuilder(
 						options.lease(),
-						leasing.builder,
+						builder,
 						now,
 						leasing.tokenHash,
 					).catch(error => {
@@ -5838,13 +5845,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
 			baseBuilds!.take(wait, record.id);
+			// As storage keeps it, its times those of the step that leased it.
+			let leased = await auth.storage.machines.builderLease(record.id);
+			if (!leased) return undefined;
 			await runnerEvent(machine.id, { type: "run-started" });
 			console.info(
 				`chopin: pool builder leased machine=${machine.id} lease=${record.id} `
 					+ `repository=${record.repositoryId} commit=${record.commit} os=${record.os} `
 					+ `image=${record.image}`,
 			);
-			return record;
+			return leased;
 		});
 		if (!lease) return new Response(null, { status: 204 });
 		await auth.machines.seen(machine);

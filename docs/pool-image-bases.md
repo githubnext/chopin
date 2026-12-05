@@ -10,7 +10,7 @@ Chopin builds bases only when all of these hold:
 
 - `SNAPSHOT_IMAGES=on`, with pairing set up as [Pair Azure pool machines for snapshot images](pool-image-pairing.md) describes.
 - `SNAPSHOT_STORE_URL` names the snapshot store. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
-- Each pool VM reports the pool image it was made from as one capability label, `image:<name>`, beside its OS and size labels. For example, a VM made from image version `2026.1205.1345` reports `image:2026.1205.1345`.
+- Each pool VM reports the pool image it was made from as one capability label, `image:NAME`, beside its OS and size labels, where `NAME` is the image's version. For example, a VM made from image version `2026.1205.1345` reports `image:2026.1205.1345`.
 - The GitHub App for Chopin is installed on the repository, so Chopin can read the commit to build and hand the builder a credential to clone it.
 
 A pool machine without an `image:` label isn't leased as a builder, and its Planners get no base. They start from a plain clone, as they do with snapshot images off. The `image:` label describes the machine only: never add it to a document's needs.
@@ -57,18 +57,18 @@ A builder's connector keeps its connection to Chopin open while it builds, as ev
 
 The `200` answer to step 1 holds these fields:
 
-| Field        | Value                                                                                                                                                                                                                             |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lease`      | The builder lease, a [pool signed object](pool-signed-objects.md) that Chopin signs for the purpose `builder-lease`. Pass it to the helper unchanged.                                                                             |
-| `leaseId`    | The builder lease's ID, a universally unique identifier (UUID). Report the build under it.                                                                                                                                        |
-| `baseId`     | The base's ID, a UUID, new for each lease.                                                                                                                                                                                        |
-| `repository` | `{ "id", "owner", "name" }`: the repository's GitHub node ID, and its owner and name as Chopin last knew them.                                                                                                                    |
-| `commit`     | The commit to build: the head of the repository's default branch as Chopin read it when it leased the builder. It's the same on every answer for the lease.                                                                       |
-| `github`     | `{ "token", "expiresAt" }`: a GitHub App token that reads this repository's contents alone, to clone it. Keep it on the host: never write it into the image, the guest, or the base. Chopin revokes it when the builder is spent. |
-| `os`         | `linux` or `windows`.                                                                                                                                                                                                             |
-| `image`      | The pool image the base is for, as the machine's `image:` label names it.                                                                                                                                                         |
-| `expiresAt`  | When the builder lease ends, in ISO 8601 UTC.                                                                                                                                                                                     |
-| `store`      | `{ "url", "host", "credential" }`: the base's prefix in the store, `<repository id>/_bases/<base id>/`, and a credential that reads, creates, and writes there alone.                                                             |
+| Field        | Value                                                                                                                                                                                                                                         |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lease`      | The builder lease, a [pool signed object](pool-signed-objects.md) that Chopin signs for the purpose `builder-lease`. Pass it to the helper unchanged.                                                                                         |
+| `leaseId`    | The builder lease's ID, a universally unique identifier (UUID). Report the build under it.                                                                                                                                                    |
+| `baseId`     | The base's ID, a UUID, new for each lease.                                                                                                                                                                                                    |
+| `repository` | `{ "id", "owner", "name" }`: the repository's GitHub node ID, and its owner and name as Chopin last knew them.                                                                                                                                |
+| `commit`     | The commit to build: the head of the repository's default branch as Chopin read it when it leased the builder. It's the same on every answer for the lease.                                                                                   |
+| `github`     | `{ "token", "expiresAt" }`: a GitHub App token that reads this repository's contents alone, to clone it. Keep it on the host: never write it into the image, the guest, or the base. Chopin revokes it when the builder is spent.             |
+| `os`         | `linux` or `windows`.                                                                                                                                                                                                                         |
+| `image`      | The pool image the base is for, as the machine's `image:` label names it.                                                                                                                                                                     |
+| `expiresAt`  | When the builder lease ends, in ISO 8601 UTC.                                                                                                                                                                                                 |
+| `store`      | `{ "url", "host", "credential" }`: the base's prefix in the store, `REPOSITORY_ID/_bases/BASE_ID/`, where `REPOSITORY_ID` is the repository's node ID and `BASE_ID` the base's, and a credential that reads, creates, and writes there alone. |
 
 The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`:
 
