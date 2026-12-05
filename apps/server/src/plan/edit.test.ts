@@ -181,6 +181,20 @@ describe("applying a batch", () => {
 		);
 	});
 
+	it("writes a callout folded to its title as the agent wrote it", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: '<Callout type="note" title="Invariant: only an admin lists promotions" fold="0">\n\n'
+				+ "Only an admin sees the list.\n\n</Callout>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toMatch(
+			/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}" type="note" title="Invariant: only an admin lists promotions" fold="0">\n {2}Only an admin sees the list\.\n<\/Callout>\n/,
+		);
+	});
+
 	it("refuses a disclosure inside another, and says where one may sit", () => {
 		let outcome = edit.apply(subject, 1, [{
 			op: "insert",

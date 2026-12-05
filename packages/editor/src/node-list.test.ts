@@ -86,7 +86,7 @@ type Block = Said & {
 	meta: string;
 };
 /** What a callout's heading and fold read. */
-type Callout = Said & { title: string; type: string; fold: number; blocks: number };
+type Callout = Said & { title: string; type: string; fold: number | null; blocks: number };
 /** A node that reads where it sits, as the columns' chrome does. */
 type TopLevel = Said & { type: string };
 
@@ -422,7 +422,11 @@ const EDITS: Record<string, Edit> = {
 			if (choice < 0.4) callout.setTitle(`${callout.getTitle()}!`);
 			else if (choice < 0.7) {
 				callout.setCalloutType(callout.getCalloutType() === "note" ? "warning" : "note");
-			} else $setState(callout, calloutFoldState, $getState(callout, calloutFoldState) ? 0 : 1);
+			} else {$setState(
+					callout,
+					calloutFoldState,
+					$getState(callout, calloutFoldState) === null ? 1 : null,
+				);}
 		}, { discrete: true });
 	},
 	paste(editor, next) {

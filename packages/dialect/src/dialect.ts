@@ -304,8 +304,11 @@ export const COMPONENTS: Readonly<Record<string, Component>> = Object.freeze({
 		attributes: {
 			type: { type: "enum", required: true, values: CALLOUT_TYPES },
 			title: { type: "text", required: false, max: limits.MAX_CALLOUT_TITLE },
-			/** How many leading blocks stay visible; the rest fold behind a disclosure. */
-			fold: { type: "integer", required: false, min: 1, max: limits.MAX_CALLOUT_FOLD },
+			/**
+			 * How many leading blocks stay in view while it is closed, 0 for only its title; the rest
+			 * fold behind a disclosure. Without it, it never folds.
+			 */
+			fold: { type: "integer", required: false, min: 0, max: limits.MAX_CALLOUT_FOLD },
 		},
 	}),
 

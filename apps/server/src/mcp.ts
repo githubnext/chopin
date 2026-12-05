@@ -486,10 +486,14 @@ const IMPLEMENTATION = {
 	additionalProperties: false,
 };
 
-/** How a document writer captions a figure and folds blocks, said where every writer reads it. */
-const FIGURE_HINT = " Caption an image or fence by putting it in a <Figure> that ends with "
+/**
+ * How a document writer captions a figure, folds blocks and folds a callout, said where every
+ * writer reads it.
+ */
+const AUTHORING_HINT = " Caption an image or fence by putting it in a <Figure> that ends with "
 	+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
-	+ '<Details summary="…">…</Details>.';
+	+ '<Details summary="…">…</Details>. A <Callout fold="0"> closes to its title alone, and '
+	+ 'fold="1" to "3" keeps that many leading blocks in view.';
 
 /** The host can change readers, but never the public tool contract. */
 export const TOOLS: Tool[] = [
@@ -778,7 +782,7 @@ export const TOOLS: Tool[] = [
 	{
 		name: "create_document",
 		description: "Create a Chopin document from a structured brief and canonical plan."
-			+ FIGURE_HINT,
+			+ AUTHORING_HINT,
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -824,7 +828,7 @@ export const TOOLS: Tool[] = [
 	{
 		name: "update_document",
 		description: "Replace a Chopin document's canonical plan against the revision last read."
-			+ FIGURE_HINT,
+			+ AUTHORING_HINT,
 		inputSchema: {
 			type: "object",
 			properties: {

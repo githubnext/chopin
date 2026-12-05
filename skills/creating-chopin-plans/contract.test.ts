@@ -63,13 +63,15 @@ test.each([false, true])(
 				"create_document: Create a Chopin document from a structured brief and canonical plan. "
 				+ "Caption an image or fence by putting it in a <Figure> that ends with "
 				+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
-				+ '<Details summary="…">…</Details>.',
+				+ '<Details summary="…">…</Details>. A <Callout fold="0"> closes to its title alone, and '
+				+ 'fold="1" to "3" keeps that many leading blocks in view.',
 				...(updating
 					? [
 						"update_document: Replace a Chopin document's canonical plan against the revision "
 						+ "last read. Caption an image or fence by putting it in a <Figure> that ends with "
 						+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
-						+ '<Details summary="…">…</Details>.',
+						+ '<Details summary="…">…</Details>. A <Callout fold="0"> closes to its title alone, '
+						+ 'and fold="1" to "3" keeps that many leading blocks in view.',
 					]
 					: []),
 			].join("\n"),
@@ -91,6 +93,7 @@ test("the skill's figure and disclosure examples are valid", async () => {
 	expect(examples).toHaveLength(2);
 	expect(examples[0]).toContain("<Caption>");
 	expect(examples[1]).toContain("<Details summary=");
+	expect(examples[1]).toContain('fold="0"');
 	// As create_document reads them: Chopin assigns the IDs the skill tells agents to leave out.
 	for (let source of examples) expect(canonical(source)).not.toHaveProperty("issues");
 });

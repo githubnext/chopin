@@ -72,8 +72,9 @@ export const MdastCalloutVisitor = importer("Callout", node => {
 		(attribute(node, "type") ?? "note") as CalloutType,
 		attribute(node, "title") ?? "",
 	);
-	let fold = calloutFoldState.parse(Number(attribute(node, "fold") ?? 0));
-	return fold ? $setState(callout, calloutFoldState, fold) : callout;
+	let value = attribute(node, "fold");
+	let fold = value ? calloutFoldState.parse(Number(value)) : null;
+	return fold === null ? callout : $setState(callout, calloutFoldState, fold);
 });
 
 export const MdastColumnsVisitor = importer(
@@ -105,9 +106,7 @@ export const LexicalCalloutVisitor: Exporter<CalloutNode> = exporter(
 		identity(node.getId(), {
 			type: node.getCalloutType(),
 			title: node.getTitle(),
-			fold: $getState(node, calloutFoldState)
-				? String($getState(node, calloutFoldState))
-				: undefined,
+			fold: $getState(node, calloutFoldState)?.toString(),
 		}),
 );
 
