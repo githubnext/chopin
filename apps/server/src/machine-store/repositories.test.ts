@@ -255,7 +255,7 @@ describe("repository database logins", () => {
 		);
 	});
 
-	test("finish a withdrawal's drop that failed halfway before the Planner's login comes back", async () => {
+	test("return the same login after a withdrawal disables it but cannot close all its sessions", async () => {
 		let { server, stores, paired, launch, now } = await setup();
 		let laptop = await paired("doc-1");
 		let taken = true;
@@ -264,10 +264,14 @@ describe("repository database logins", () => {
 			current: async () => taken,
 		};
 		let held = await stores.open(planner);
-		// The role is shut and marked ending, then its drop fails.
 		taken = false;
 		server.stuck.add(held.login);
-		await expect(stores.withdrawn(laptop.id, "doc-1")).rejects.toThrow("can't be dropped");
+		await expect(stores.withdrawn(laptop.id, "doc-1")).rejects.toThrow(
+			"could not close all sessions",
+		);
+		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
+			false,
+		);
 		server.stuck.delete(held.login);
 		// Moved back before any sweep.
 		taken = true;
@@ -278,32 +282,14 @@ describe("repository database logins", () => {
 		);
 	});
 
-	test("finish a drop that began on a live login's role, so its launch can ask for it again", async () => {
-		let { server, stores, paired, launch, now } = await setup();
-		let laptop = await paired("doc-1");
-		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
-		let held = await stores.open(planner);
-		server.ending.add(held.login);
-		await expect(stores.open(planner)).rejects.toThrow("ending");
-		await stores.sweep();
-		expect(server.logins.has(held.login)).toBe(false);
-		let back = await stores.open(planner);
-		expect(back.login).toBe(held.login);
-		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
-			true,
-		);
-	});
-
-	test("never drop a role the sweep saw ending that a launch's ask has since made anew", async () => {
+	test("an expiry sweep does not suspend a login renewed after listing roles", async () => {
 		let { server, stores, paired, launch, advance, now } = await setup();
 		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
-		advance(LAPSE_GRACE_MS);
-		server.ending.add(held.login);
-		// After the sweep read its list, the drop is finished and the role made anew by an ask.
+		advance(REPOSITORY_LOGIN_MS.planner + MINUTE);
 		server.afterList = async () => {
-			server.ending.delete(held.login);
+			await stores.open(planner);
 		};
 		await stores.sweep();
 		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
@@ -399,7 +385,8 @@ describe("repository database logins", () => {
 			// A later ask is answered first, then the role goes, as one past its deadline would.
 			advance(MINUTE);
 			await other.open(planner);
-			await server.dropLogin(held.login);
+			let current = (await storage.repositoryLogins.get(held.login))!;
+			await server.suspendLogin(held.login, current.revision - 1, current.expiresAt);
 		};
 		let late = await stores.open(planner);
 		let kept = (await storage.repositoryLogins.get(held.login))!;
@@ -484,7 +471,8 @@ describe("repository database logins", () => {
 		let [first] = [a, b, c].map(held => held.login).sort();
 		server.stuck.add(first!);
 		await expect(stores.machineEnded(laptop.id)).rejects.toThrow("can't be dropped");
-		expect([...server.logins.keys()]).toEqual([first]);
+		expect([...server.logins.keys()]).toEqual([]);
+		expect(server.ending.has(first!)).toBe(true);
 	});
 
 	test("finish a drop that didn't finish before giving the slot's next launch a new login", async () => {

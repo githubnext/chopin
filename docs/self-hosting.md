@@ -186,13 +186,18 @@ Set `CHOPIN_OPERATORS` (and `CHOPIN_POOL_ATTESTATION_*` for Azure VMs) so server
 
 ### Repository sessions database (`MACHINE_STORE_URL`)
 
-Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQL 16+) plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE` maintains one isolated Atomic database per repository (`r_<digest>`, `NOLOGIN` owner `chopin:repository-store`) so Planners and builds across pool VMs resume earlier repository sessions:
+Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQL 16+) plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE` maintains one isolated Atomic database per repository (`r_<digest>`, `NOLOGIN` owner `chopin:repository-store`) so Planners and builds across pool VMs resume earlier repository sessions. Use the same repository server and administrative database for both deployment slots.
 
 - Each launch requests a temporary per-launch role (`r_<digest>_<16 hex>`, `POST /api/connector/repository-store`, `VALID UNTIL` 1 h for runs and 30 min for Planners, renewed while active) that connects only to its repository database (`ALTER ROLE … SET role`).
 - Chopin revokes `PUBLIC` `CONNECT` on other databases and verifies isolation live. List cloud-managed system databases that cannot revoke `PUBLIC` in `MACHINE_STORE_OPEN_DATABASES` (never list user-data or SQL-capture databases).
 - Keep Atomic versions aligned across pool VM images sharing a repository database. Recover damaged repository sessions from PostgreSQL backups.
-- Logins drop on `POST /api/connector/repository-store/end`, Planner end, or VM revocation; expired roles sweep every 5 minutes.
+- When Chopin withdraws a Planner or the role's deadline passes, it disables the login and closes its sessions. If the Planner returns while Chopin still has its login record, it uses the same role and password. Delayed cleanup cannot disable the role after a newer revision has reopened it.
+- A permanent end, such as `POST /api/connector/repository-store/end` or VM revocation, removes the role's access. Chopin temporarily reserves its name with a `NOLOGIN` role that has no password, memberships, or grants. This blocks delayed requests from bringing the login back. The sweep removes that reservation after the last issued deadline passes on the repository server.
 - A pool VM itself gets no login: `POST /api/connector/machine-store` names only the server's host and port, with the placeholder user and database `pool-store-bridge`, which nothing logs in as or to (chopin 0.0.67 needs them). `MACHINE_STORE_URL` can't name `pool-store-bridge` as its role or database.
+
+#### Downgrade with an independent repository database
+
+A Chopin binary that predates revisioned login markers cannot renew roles marked with a revision on the repository PostgreSQL server. Before downgrading, stop all newer Chopin processes. Review `pg_roles` and each role's comment on the repository server, not in Chopin's primary database. For a live or suspended role you intend to keep, restore its `chopin:repository-login` comment without changing its login setting or password. For retired roles, leave them disabled; remove them only after their `VALID UNTIL` deadline passes. Do not restore the live comment on an ending or retired role.
 
 ### Writer lease
 

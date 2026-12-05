@@ -48,6 +48,28 @@ function inAWhile() {
 	return new Date(Date.now() + 30 * 60_000);
 }
 
+class RepositoryFixtures extends PostgresMachineStoreServer {
+	override async ensureLogin(
+		database: string,
+		login: string,
+		password: string,
+		deadline: Date,
+		revision?: number,
+	) {
+		let next = revision
+			?? ((await this.repositoryLogins()).find(role => role.login === login)?.revision ?? 0) + 1;
+		await super.ensureLogin(database, login, password, deadline, next);
+	}
+
+	override async dropLogin(login: string, revision?: number | { lapsed: true }, deadline?: Date) {
+		if (typeof revision === "number") return await super.dropLogin(login, revision, deadline!);
+		let role = (await this.repositoryLogins()).find(role => role.login === login);
+		if (!role?.until) return;
+		if (revision?.lapsed) await this.suspendLogin(login, role.revision, role.until, true);
+		else await super.dropLogin(login, role.revision + 1, role.until);
+	}
+}
+
 /** A build run on a machine, in a repository. */
 function administrator(target: string) {
 	let url = new URL(target);
@@ -123,7 +145,7 @@ if (!database) {
 } else {
 	let admin = administrator(database);
 	let sql = new SQL({ url: database, max: 2 });
-	let server = new PostgresMachineStoreServer(admin);
+	let server = new RepositoryFixtures(admin);
 	let roles: string[] = [];
 	let newRole = () => {
 		let role = machineStoreName(crypto.randomUUID());
@@ -187,11 +209,9 @@ if (!database) {
 	// test's databases are dropped as it ends instead, all at once, so they share a checkpoint or two.
 	afterEach(async () => {
 		let made = repositories.splice(0);
-		for (let { login } of await server.repositoryLogins().catch(() => [])) {
-			if (made.some(name => login.startsWith(`${name}_`))) {
-				await server.dropLogin(login).catch(() => {});
-			}
-		}
+		let logins = (await server.repositoryLogins().catch(() => [])).map(role => role.login)
+			.filter(login => made.some(name => login.startsWith(`${name}_`)));
+		for (let login of logins) await server.dropLogin(login).catch(() => {});
 		let names = [...made, ...roles.splice(0)];
 		if (!names.length) return;
 		let cleanup = new SQL({ url: database!, max: names.length });
@@ -201,7 +221,7 @@ if (!database) {
 					cleanup.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {})
 				),
 			);
-			for (let name of names) {
+			for (let name of [...logins, ...names]) {
 				await cleanup.unsafe(`DROP ROLE IF EXISTS "${name}"`).catch(() => {});
 			}
 		} finally {
@@ -253,6 +273,31 @@ if (!database) {
 			expect(new URL(server.repositoryLoginUrl(repository, login)).username).toBe(login);
 		});
 
+		test("an older login revision cannot change a revived role or close its sessions", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			let deadline = inAWhile();
+			let successor = new PostgresMachineStoreServer(admin);
+			let client = asRole(login, password, repository);
+			try {
+				await server.ensureLogin(repository, login, password, deadline, 1);
+				await server.suspendLogin(login, 2, deadline);
+				expect(await refusedCode(connectAs(login, password, repository))).not.toBe("connected");
+				await successor.ensureLogin(repository, login, password, deadline, 4);
+				await client`SELECT 1`;
+				await server.suspendLogin(login, 2, deadline);
+				await server.dropLogin(login, 3, deadline);
+				await server.ensureLogin(repository, login, newStorePassword(), deadline, 1);
+				expect(await connectAs(login, password, repository)).toBe(repository);
+				expect(await client`SELECT current_user AS name`).toEqual([{ name: repository }]);
+			} finally {
+				await client.close();
+				await successor.close();
+			}
+		});
+
 		test("lets a later launch of the repository resume an Atomic session an earlier one kept", async () => {
 			let repository = newRepository();
 			await server.provisionRepository(repository);
@@ -289,7 +334,7 @@ if (!database) {
 				await itself.close();
 			}
 			expect(await refusedCode(connectAs(login, password, repository))).toBe("28P01");
-			await server.ensureLogin(repository, login, password, new Date(Date.now() - 60_000));
+			await server.ensureLogin(repository, login, password, new Date(Date.now() + 60_000));
 			expect(await connectAs(login, password, repository)).toBe(repository);
 			await server.dropLogin(login, { lapsed: true });
 			expect(await connectAs(login, password, repository)).toBe(repository);
@@ -302,11 +347,10 @@ if (!database) {
 			} finally {
 				await held.close().catch(() => {});
 			}
-			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(login);
-			let [gone] = await sql<{ count: number }[]>`
-				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
-			`;
-			expect(gone!.count).toBe(0);
+			expect((await server.repositoryLogins()).find(role => role.login === login)?.state).toBe(
+				"retired",
+			);
+			expect(await refusedCode(connectAs(login, password, repository))).not.toBe("connected");
 			await server.dropLogin(login);
 		});
 
@@ -328,7 +372,9 @@ if (!database) {
 			} finally {
 				await held.close().catch(() => {});
 			}
-			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(login);
+			expect((await server.repositoryLogins()).find(role => role.login === login)?.state).toBe(
+				"suspended",
+			);
 			await server.ensureLogin(repository, login, password, inAWhile());
 			expect(await connectAs(login, password, repository)).toBe(repository);
 			await server.dropLogin(login);
@@ -337,7 +383,7 @@ if (!database) {
 		test(
 			"makes a repository's database and its launches' logins while other processes do the same at once",
 			async () => {
-				let others = [new PostgresMachineStoreServer(admin), new PostgresMachineStoreServer(admin)];
+				let others = [new RepositoryFixtures(admin), new RepositoryFixtures(admin)];
 				try {
 					for (let trial = 0; trial < 3; trial++) {
 						let repository = newRepository();
@@ -364,7 +410,8 @@ if (!database) {
 						await Promise.all(
 							logins.map((each, index) => [server, ...others][index % 3]!.dropLogin(each.login)),
 						);
-						let names = (await server.repositoryLogins()).map(kept => kept.login);
+						let names = (await server.repositoryLogins()).filter(role => role.state !== "retired")
+							.map(kept => kept.login);
 						for (let each of logins) expect(names).not.toContain(each.login);
 					}
 				} finally {
@@ -404,7 +451,7 @@ if (!database) {
 			await server.dropLogin(onB.login);
 			await server.dropLogin(onA.login);
 			let [left] = await sql<{ count: number }[]>`
-				SELECT count(*)::int AS count FROM pg_roles WHERE rolname IN (${onA.login}, ${onB.login})
+				SELECT count(*)::int AS count FROM pg_roles WHERE rolname IN (${onA.login}, ${onB.login}) AND rolcanlogin
 			`;
 			expect(left!.count).toBe(0);
 		});
@@ -417,22 +464,21 @@ if (!database) {
 			await server.ensureLogin(repository, login, password, inAWhile());
 			// As a drop leaves it once it has shut it, before it drops it.
 			await sql.unsafe(`ALTER ROLE "${login}" NOLOGIN`);
-			await sql.unsafe(`COMMENT ON ROLE "${login}" IS 'chopin:repository-login:ending'`);
+			await sql.unsafe(`COMMENT ON ROLE "${login}" IS 'chopin:repository-login:ending:2'`);
 			await expect(server.ensureLogin(repository, login, password, inAWhile())).rejects.toThrow(
 				"ending",
 			);
 			expect(await refusedCode(connectAs(login, password, repository))).not.toBe("connected");
 			await server.dropLogin(login);
-			let [gone] = await sql<{ count: number }[]>`
-				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
-			`;
-			expect(gone!.count).toBe(0);
+			expect((await server.repositoryLogins()).find(role => role.login === login)?.state).toBe(
+				"retired",
+			);
 		});
 
 		test(
 			"makes a repository's database again while another process gives its launches logins, never hanging",
 			async () => {
-				let other = new PostgresMachineStoreServer(admin);
+				let other = new RepositoryFixtures(admin);
 				try {
 					for (let trial = 0; trial < 4; trial++) {
 						let repository = newRepository();
@@ -457,7 +503,7 @@ if (!database) {
 		test(
 			"makes a repository's database while the same process gives its launches logins, never hanging",
 			async () => {
-				let one = new PostgresMachineStoreServer(admin);
+				let one = new RepositoryFixtures(admin);
 				try {
 					for (let trial = 0; trial < 4; trial++) {
 						let repository = newRepository();
@@ -493,16 +539,15 @@ if (!database) {
 				await machine.close();
 			}
 			await server.dropLogin(login);
-			let [gone] = await sql<{ count: number }[]>`
-				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
-			`;
-			expect(gone!.count).toBe(0);
+			expect((await server.repositoryLogins()).find(role => role.login === login)?.state).toBe(
+				"retired",
+			);
 		});
 
 		test(
 			"drops logins at once, from two processes, that hold something in the same database",
 			async () => {
-				let other = new PostgresMachineStoreServer(admin);
+				let other = new RepositoryFixtures(admin);
 				try {
 					for (let trial = 0; trial < 5; trial++) {
 						let a = newRepository();
@@ -550,61 +595,49 @@ if (!database) {
 			await server.disable(machineRole);
 			await server.dropLogin(login);
 			let [left] = await sql<{ count: number; open: boolean }[]>`
-				SELECT (SELECT count(*)::int FROM pg_roles WHERE rolname = ${login}) AS count,
+				SELECT (SELECT count(*)::int FROM pg_roles WHERE rolname = ${login} AND rolcanlogin) AS count,
 					(SELECT datallowconn FROM pg_database WHERE datname = ${machineRole}) AS open
 			`;
 			expect(left).toEqual({ count: 0, open: false });
 		});
 
-		test(
-			"lets in a login its deadline's drop began on with its database, whatever it held elsewhere",
-			async () => {
-				let repository = newRepository();
-				await server.provisionRepository(repository);
-				let login = repositoryLoginName(repository);
-				let password = newStorePassword();
-				let deadline = new Date(Date.now() + 1_500);
-				await server.ensureLogin(repository, login, password, deadline);
-				// It holds something of its own, which keeps its role until that is dropped too.
-				let itself = asRole(login, password, repository);
-				try {
-					await itself.unsafe("SET ROLE NONE");
-					await itself`SELECT lo_create(0)`;
-				} finally {
-					await itself.close();
-				}
-				await Bun.sleep(Math.max(deadline.getTime() - Date.now(), 0) + 200);
-				// Dropping what it holds in its database waits here, as it would on another drop there.
-				let url = new URL(database!);
-				url.pathname = `/${repository}`;
-				let holding = new SQL({ url: url.href, max: 1 });
-				try {
-					await holding`SELECT pg_advisory_lock(hashtextextended('chopin:repository-login:drop-owned', 0))`;
-					let dropping = server.dropLogin(login, { lapsed: true });
-					await within(
-						(async () => {
-							for (;;) {
-								let [waiting] = await sql<{ count: number }[]>`
-								SELECT count(*)::int AS count FROM pg_stat_activity
-								WHERE datname = ${repository} AND wait_event_type = 'Lock'
-							`;
-								if (waiting!.count > 0) return;
-								await Bun.sleep(25);
-							}
-						})(),
-					);
-					// Its launch asks for it again meanwhile, and is let in.
-					await server.ensureLogin(repository, login, password, inAWhile());
-					await holding`SELECT pg_advisory_unlock(hashtextextended('chopin:repository-login:drop-owned', 0))`;
-					await within(dropping);
-				} finally {
-					await holding.close();
-				}
-				expect(await connectAs(login, password, repository)).toBe(repository);
-				await server.dropLogin(login);
-			},
-			60_000,
-		);
+		test("an unapplied first issue cannot reopen a suspended login", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			let deadline = inAWhile();
+			await server.suspendLogin(login, 3, deadline);
+			await expect(server.ensureLogin(repository, login, password, deadline, 1)).rejects.toThrow(
+				"newer",
+			);
+			await server.ensureLogin(repository, login, password, deadline, 4);
+			expect(await connectAs(login, password, repository)).toBe(repository);
+		});
+
+		test("blocks a delayed first issue after retirement or expiry", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			let deadline = inAWhile();
+			await server.dropLogin(login, 3, deadline);
+			await expect(server.ensureLogin(repository, login, password, deadline, 1)).rejects.toThrow(
+				"ending",
+			);
+			await server.collectRetiredLogin(login);
+			expect((await server.repositoryLogins()).find(role => role.login === login)).toMatchObject({
+				state: "retired",
+				until: deadline,
+			});
+			let expired = new Date(Date.now() - 60_000);
+			await sql.unsafe(`ALTER ROLE "${login}" VALID UNTIL '${expired.toISOString()}'`);
+			await server.collectRetiredLogin(login);
+			await expect(server.ensureLogin(repository, login, password, expired, 1)).rejects.toThrow(
+				"deadline passed",
+			);
+			expect((await server.repositoryLogins()).some(role => role.login === login)).toBe(false);
+		});
 
 		test("leaves no repository's role unmarked when its making is cut short", async () => {
 			let repository = newRepository();
@@ -626,7 +659,7 @@ if (!database) {
 		test(
 			"drops a login twice at once, from two processes, though it holds something elsewhere",
 			async () => {
-				let other = new PostgresMachineStoreServer(admin);
+				let other = new RepositoryFixtures(admin);
 				try {
 					for (let trial = 0; trial < 10; trial++) {
 						let a = newRepository();
@@ -753,7 +786,8 @@ if (!database) {
 			expect(await refusedCode(connectAs(loginB.login, loginB.password, b.database))).not.toBe(
 				"connected",
 			);
-			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(loginB.login);
+			expect((await server.repositoryLogins()).find(role => role.login === loginB.login)?.state)
+				.toBe("retired");
 		});
 
 		test("let a launch on a second machine resume an Atomic session a first machine's launch wrote", async () => {
@@ -840,9 +874,8 @@ if (!database) {
 				} finally {
 					await held.close().catch(() => {});
 				}
-				expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(
-					login.login,
-				);
+				expect((await server.repositoryLogins()).find(role => role.login === login.login)?.state)
+					.toBe("suspended");
 				let back = await stores.open(launch);
 				expect(back.login).toBe(login.login);
 				expect(await connectAs(back.login, back.password, a.database)).toBe(a.database);

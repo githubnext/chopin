@@ -142,14 +142,13 @@ export class RepositoryStores {
 			for (let attempt = 0; attempt < 4; attempt++) {
 				let now = await storage.get(role);
 				if (!now || now.state === "dropping") return;
-				let marked = now.state === "withdrawn"
-					|| await storage.put(
-						this.#options.lease(),
-						{ ...now, state: "withdrawn", revision: now.revision + 1 },
-						now.revision,
-					);
-				if (marked) {
-					await this.#options.server.dropLogin(role);
+				let withdrawn = now.state === "withdrawn"
+					? now
+					: { ...now, state: "withdrawn" as const, revision: now.revision + 1 };
+				if (
+					withdrawn === now || await storage.put(this.#options.lease(), withdrawn, now.revision)
+				) {
+					await this.#options.server.suspendLogin(role, withdrawn.revision, withdrawn.expiresAt);
 					return;
 				}
 			}
@@ -184,30 +183,25 @@ export class RepositoryStores {
 			return undefined;
 		});
 		let lapsing = this.#options.clock().getTime() - this.#started >= LAPSE_GRACE_MS;
-		let lapsed = new Set(
-			lapsing ? roles?.filter(role => role.lapsed).map(role => role.login) : [],
-		);
-		let present = new Set(roles?.map(role => role.login));
-		let ending = new Set(roles?.filter(role => role.ending).map(role => role.login));
+		let discovered = new Map(roles?.map(role => [role.login, role]));
 		let records = await storage.repositoryLogins.list();
-		for (let record of records) {
-			let role = record.role;
-			let swept = () =>
-				this.#swept(role, {
-					lapsed: lapsed.has(role),
-					present: present.has(role),
-					ending: ending.has(role),
-				});
-			await this.#serial(role, swept).catch(error => {
+		for (let { role } of records) {
+			let seen = discovered.get(role);
+			await this.#serial(
+				role,
+				() => this.#swept(role, lapsing && seen?.lapsed ? seen.revision : undefined),
+			).catch(error => {
 				console.error(`chopin: could not end the database login ${role} -`, reasonOf(error));
 			});
 		}
 		let kept = new Set(records.map(record => record.role));
-		for (let { login: role } of roles ?? []) {
+		for (let { login: role, revision, until, state, lapsed } of roles ?? []) {
 			if (kept.has(role)) continue;
 			await this.#serial(role, async () => {
 				if (await storage.repositoryLogins.get(role)) return;
-				await this.#options.server.dropLogin(role);
+				if (state === "retired") {
+					if (lapsed) await this.#options.server.collectRetiredLogin(role);
+				} else if (until) await this.#options.server.dropLogin(role, revision + 1, until);
 			}).catch(error => {
 				console.error(`chopin: could not drop the database login ${role} -`, reasonOf(error));
 			});
@@ -218,38 +212,18 @@ export class RepositoryStores {
 		await Promise.allSettled(this.#queues.values());
 	}
 
-	/**
-	 * One login as the sweep finds it now: forgotten, its role dropped, or left as it is. `lapsed`:
-	 * the server said its deadline had passed; `present`: the server has its role; `ending`: a drop
-	 * for good began on its role and didn't finish.
-	 */
-	async #swept(
-		role: string,
-		{ lapsed, present, ending }: { lapsed: boolean; present: boolean; ending: boolean },
-	) {
+	async #swept(role: string, lapsedRevision: number | undefined) {
 		let record = await this.#options.storage.repositoryLogins.get(role);
 		if (!record) return;
 		if (await this.#over(record, this.#options.clock().getTime())) {
 			await this.#drop(record);
 			return;
 		}
-		// Withdrawn, yet the server has its role: an ask let in before made it again and stopped. Or
-		// a drop that began on its role didn't finish, though the login lives on: no ask can let it in
-		// again, so it is finished, and the next ask makes the role anew.
-		if (ending) {
-			// Only while it is still ending: a launch's ask may have finished it and made it anew since.
-			await this.#options.server.dropLogin(record.role, { ending: true });
-			return;
+		if (record.state === "withdrawn") {
+			await this.#options.server.suspendLogin(role, record.revision, record.expiresAt);
+		} else if (lapsedRevision !== undefined) {
+			await this.#options.server.suspendLogin(role, lapsedRevision, record.expiresAt, true);
 		}
-		if (record.state === "withdrawn" && present) {
-			await this.#options.server.dropLogin(record.role);
-			return;
-		}
-		if (record.state === "withdrawn") return;
-		// Past its deadline nothing new gets in; its role goes now, closing what is still open, and a
-		// launch that asks again gets it back. The server checks its deadline again as it drops it, so
-		// a launch that asked again meanwhile, here or in another Chopin process, keeps it.
-		if (lapsed) await this.#options.server.dropLogin(record.role, { lapsed: true });
 	}
 
 	async #over(record: StoredRepositoryLogin, now: number) {
@@ -342,9 +316,6 @@ export class RepositoryStores {
 		if (!await launch.current?.()) {
 			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 		}
-		// The withdrawal's drop of its role may not have finished: it is, before the role is made anew,
-		// and only while it is still ending, never a role another ask has made anew since.
-		await this.#options.server.dropLogin(record.role, { ending: true });
 	}
 
 	/**
@@ -390,10 +361,19 @@ export class RepositoryStores {
 				await server.provisionRepository(record.database);
 				this.#provisioned.add(record.database);
 			}
-			await server.ensureLogin(record.database, record.role, password, record.expiresAt);
+			await server.ensureLogin(
+				record.database,
+				record.role,
+				password,
+				record.expiresAt,
+				record.revision,
+			);
 		} catch (error) {
-			// Made again on the next ask, in case someone removed it.
 			this.#provisioned.delete(record.database);
+			let current = await this.#options.storage.repositoryLogins.get(record.role);
+			if (!current || current.state !== "live") {
+				throw new MachineStoreRefusal("this launch's database login ended");
+			}
 			throw error;
 		}
 		let expiresAt = record.expiresAt;
@@ -402,7 +382,9 @@ export class RepositoryStores {
 			// role: either it dropped the role after this made it, or the role is dropped here.
 			let now = await this.#options.storage.repositoryLogins.get(record.role);
 			if (!now || now.state !== "live" || now.machineId !== record.machineId) {
-				await server.dropLogin(record.role);
+				if (now?.state === "withdrawn") {
+					await server.suspendLogin(now.role, now.revision, now.expiresAt);
+				}
 				throw new MachineStoreRefusal("this launch's database login ended");
 			}
 			if (now.expiresAt <= expiresAt) break;
@@ -410,7 +392,7 @@ export class RepositoryStores {
 			// A later ask, answered meanwhile, moved the deadline on, and the role this one made after a
 			// drop may have only this ask's: the server gets the later one too, checked again after.
 			expiresAt = now.expiresAt;
-			await server.ensureLogin(record.database, record.role, password, expiresAt);
+			await server.ensureLogin(record.database, record.role, password, expiresAt, now.revision);
 		}
 		return {
 			url: server.repositoryLoginUrl(record.database, record.role),
@@ -441,7 +423,7 @@ export class RepositoryStores {
 				return await this.#drop(now);
 			}
 		}
-		await this.#options.server.dropLogin(ending.role);
+		await this.#options.server.dropLogin(ending.role, ending.revision, ending.expiresAt);
 		await storage.delete(this.#options.lease(), ending.role, ending.revision);
 	}
 }
