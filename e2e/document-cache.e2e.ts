@@ -220,6 +220,53 @@ test("signing out during a writer's takeover says it is signing out and leaves o
 	expect(await (await page.request.get("/api/session")).json()).toMatchObject({ user: null });
 });
 
+test("signing out on a phone closes the documents sheet to say it is signing out, and pressing it again starts no second sign-out", async ({ join }) => {
+	let page = await join("ana", {
+		hasTouch: true,
+		isMobile: true,
+		viewport: { width: 390, height: 844 },
+	});
+	// The process answering is past its writer lease, as during a takeover, until it is let through.
+	let asked: number[] = [];
+	let through = false;
+	await page.route("**/auth/logout", async route => {
+		asked.push(Date.now());
+		if (through) await route.continue();
+		else {
+			await route.fulfill({
+				status: 503,
+				headers: { "retry-after": "1", "content-type": "application/json" },
+				body: JSON.stringify({ error: "storage is unavailable" }),
+			});
+		}
+	});
+	let signOut = async () => {
+		await page.locator(".phone-top-bar").getByRole("button", { name: "Documents", exact: true })
+			.click();
+		let sheet = page.getByRole("dialog", { name: "Documents" });
+		let account = sheet.getByRole("button", { name: "ana", exact: true });
+		let signOutButton = page.getByRole("button", { name: "Sign out" });
+		// The sheet opens on its documents, or again on the account choices it last showed.
+		await expect(account.or(signOutButton)).toBeVisible();
+		if (!await signOutButton.isVisible()) await account.click();
+		await signOutButton.click();
+		await expect(sheet).toHaveCount(0);
+	};
+	await signOut();
+	await expect(page.getByRole("status").filter({ hasText: "Signing out…" })).toBeVisible();
+	await expect.poll(() => asked.length).toBe(2);
+	// Pressed again while the first waits: no second sign-out asks the server, so it is still asked
+	// once a second, as the one sign-out waits each time.
+	await signOut();
+	await expect.poll(() => asked.length).toBeGreaterThanOrEqual(5);
+	let gaps = asked.slice(1).map((at, index) => at - asked[index]!);
+	expect(Math.min(...gaps)).toBeGreaterThan(800);
+	let left = page.waitForEvent("framenavigated", frame => frame === page.mainFrame());
+	through = true;
+	await left;
+	expect(await (await page.request.get("/api/session")).json()).toMatchObject({ user: null });
+});
+
 test("a page open before another tab signed out keeps nothing for the account when its document opens", async ({ join, page }) => {
 	await join("ana");
 	await expect.poll(async () => (await kept(page)).length).toBe(1);

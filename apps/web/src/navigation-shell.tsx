@@ -884,22 +884,30 @@ export function NavigationShell(
 		[mode, showSidebar],
 	);
 
-	// Signing out until a server has: it may wait out a writer's takeover, quietly.
+	// Signing out until a server has: it may wait out a writer's takeover, saying so where the page
+	// shows it, with the menu and the drawer closed. One sign-out at a time: pressing it again while
+	// one runs waits on that one, so no second one starts, nor fails while the first may still land.
 	let [signingOut, setSigningOut] = useState(false);
-	let signOut = async () => {
-		setSigningOut(true);
-		try {
-			// Every document kept in this browser goes before the session does: the room's connection,
-			// refused once it is, reloads the page, which can come before anything after this. The
-			// sign-in page clears again in case this one could not.
-			await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
-			await Api.logout();
-			clearRepositoryCache(user.id);
-			location.assign("/");
-		} catch (reason) {
-			setSigningOut(false);
-			setError({ reason, retry: "refresh" });
-		}
+	let signingOutRun = useRef<Promise<void> | undefined>(undefined);
+	let signOut = () => {
+		closeAccount(false);
+		setDrawerOpen(false);
+		return signingOutRun.current ??= (async () => {
+			setSigningOut(true);
+			try {
+				// Every document kept in this browser goes before the session does: the room's
+				// connection, refused once it is, reloads the page, which can come before anything after
+				// this. The sign-in page clears again in case this one could not.
+				await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
+				await Api.logout();
+				clearRepositoryCache(user.id);
+				location.assign("/");
+			} catch (reason) {
+				signingOutRun.current = undefined;
+				setSigningOut(false);
+				setError({ reason, retry: "refresh" });
+			}
+		})();
 	};
 
 	let retryError = () => {
