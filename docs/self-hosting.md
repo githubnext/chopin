@@ -134,6 +134,7 @@ Store secrets in a secret manager or a mode-`0600` env file outside Git. Generat
 | `POOL_PLANNERS_PER_USER` / `POOL_RUNS_PER_USER`                                                               | unset                                                | Optional per-user concurrent pool caps (1–100).                                                                                                           |
 | `POOL_RUNNER_RELEASE_MINUTES`                                                                                 | `30`                                                 | Minutes a pool runner stays idle with its Planner saved before it is released (5–120).                                                                    |
 | `CHOPIN_POOL_ATTESTATION_TENANT` / `_AUDIENCE` / `_RESOURCES` / `_PRINCIPALS` / `_IDENTITIES`                 | unset                                                | Azure VM managed-identity pool pairing config (set all five or none).                                                                                     |
+| `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES`                                                                   | unset                                                | Trusted Windows Flexible scale-set ARM IDs within the allowed scope. See [Pool image pairing](pool-image-pairing.md).                                     |
 | `SNAPSHOT_IMAGES` / `POOL_SIGNING_KEY`                                                                        | `off` / unset                                        | Opt-in Azure pairing for snapshot images. Set the Ed25519 PKCS#8 secret only on the server. See [Pair Azure pool machines](pool-image-pairing.md).        |
 | `MACHINE_STORE_URL` / `_PASSWORD_FILE` / `_PASSWORD` / `_RETENTION_DAYS` / `_OPEN_DATABASES`                  | unset                                                | PostgreSQL 16+ server for per-repository Atomic session databases (below).                                                                                |
 | `HANDOVER` / `HANDOVER_TURN_WAIT_MS` / `_UNREADY_MS` / `_REQUEST_WAIT_MS` / `_PLANNER_WINDOW_MS` / `_HOLD_MS` | unset / `10000` / `300` / `1000` / `10000` / `20000` | Zero-downtime overlapping restart settings ([Deploys nobody can see](zero-downtime-deploys.md)).                                                          |
@@ -187,6 +188,15 @@ After deploy: check startup admission logs, sign in, install the App on a test r
 ### Pool machines
 
 Set `CHOPIN_OPERATORS` (and `CHOPIN_POOL_ATTESTATION_*` for Azure VMs) so server-owned Linux and Windows pool VMs run remote Planners, investigations, and builds. Operators adjust runner sizes (default 8 vCPU / 32 GB RAM) on the **Runners** page (`/runners`). See [Hosted runner pool and `chopin` CLI](chopin-cli.md) for the complete `/api/pool/*` API, runner lifecycle, VM image preparation, and troubleshooting, and [Isolated agent sessions](sessions/README.md) for Linux MXC and Windows isolation setup.
+
+### Rotate Azure IMDS certificate pins
+
+Chopin verifies pool image pairing against the Microsoft issuer and root pins in `apps/server/src/experiments/pool-imds.ts`. It doesn't use the operating system's CA list for this check. If pairing returns `attestation-issuer-unpinned`, update the bundle before you retry:
+
+1. Match the issuer in the server log to [Azure Certificate Authority details](https://learn.microsoft.com/en-us/azure/security/fundamentals/azure-ca-details).
+2. Download the issuing certificate from Microsoft's certificate repository and verify its published identity and chain.
+3. Add its PEM certificate to `apps/server/src/experiments/pool-imds-chain.pem` and its SHA-256 fingerprint to the matching position in `pool-imds.ts`. If Microsoft changes the root, update `pool-imds-roots.pem` and its fingerprint list too.
+4. Run `bun test apps/server/src/experiments/pool-imds.test.ts` before you deploy the updated server.
 
 ### Repository sessions database (`MACHINE_STORE_URL`)
 

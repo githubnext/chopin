@@ -129,6 +129,7 @@ export class Machines {
 		label: string,
 		resourceId?: string,
 		verified?: { vmId: string; challenge: PoolImageChallengeUse },
+		snapshotEnrollment = false,
 	): Promise<{ machine: StoredMachine; token: string }> {
 		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
 		let now = this.#clock();
@@ -144,7 +145,7 @@ export class Machines {
 			...(resourceId === undefined ? {} : { resourceId }),
 			...(verified ? { vmId: verified.vmId } : {}),
 		};
-		await this.#storage.machines.create(machine, verified?.challenge);
+		await this.#storage.machines.create(machine, verified?.challenge, snapshotEnrollment);
 		return { machine, token };
 	}
 

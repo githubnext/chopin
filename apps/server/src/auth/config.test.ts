@@ -182,6 +182,26 @@ describe("pool machines' Azure attestation", () => {
 		});
 	});
 
+	test("the Windows pairing class accepts only allowed Flexible scale-set IDs", () => {
+		let windows = `${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/windows`;
+		base({
+			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
+			CHOPIN_POOL_ATTESTATION_RESOURCES: RG,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: OID,
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: IDENTITY,
+			CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES: windows,
+		});
+		expect(loadAuth(8787, "127.0.0.1").poolAttestation?.windowsResources).toEqual([
+			windows.toLowerCase(),
+		]);
+		let stray = windows.toLowerCase().replace("pool-rg", "other-rg");
+		process.env.CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES = stray;
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(stray);
+		process.env.CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES = RG;
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("isn't a Windows Flexible scale set");
+	});
+
 	test("refuses a partial or malformed setting rather than run without it", () => {
 		let full = {
 			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,

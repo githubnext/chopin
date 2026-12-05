@@ -90,6 +90,7 @@ import {
 	attestedMachine,
 	tenantKeys as remoteTenantKeys,
 	virtualMachine,
+	windowsPoolVm,
 } from "./pool-attestation";
 import {
 	attestPoolImageChallenge,
@@ -103,6 +104,7 @@ import {
 	readPoolImageChallenge,
 	registerPoolImageKey,
 } from "./pool-image-challenges";
+import { type ImdsVerifier, verifyImdsDocument } from "./pool-imds";
 import { publicKeyFromRaw, verifyPoolKeyProof } from "./pool-signed";
 import {
 	lacking,
@@ -187,7 +189,7 @@ import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
-import { PoolVmMappingMissing, StorageError } from "../storage/errors";
+import { PoolImageProofRequired, PoolVmMappingMissing, StorageError } from "../storage/errors";
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import { Experiments, fail } from "./service";
@@ -212,7 +214,6 @@ type Options = {
 	repositoryStores?: RepositoryStores;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
-	requestSource?: (request: Request) => string | undefined;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
 	changed: (id: string) => void;
 	canMutate?: (id: string) => Promise<boolean>;
@@ -229,6 +230,7 @@ type Options = {
 	planners?: MachinePlanners;
 	/** The Entra tenant's signing keys pool machines' attestations are checked with; read from it unless given. */
 	tenantKeys?: JWTVerifyGetKey;
+	verifyPoolImds?: ImdsVerifier;
 	/** The GitHub App acting as itself, when the server has its key: it mints machines' tokens. */
 	app?: GitHubApp;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
@@ -3220,6 +3222,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					);
 					return response;
 				}
+				if (error instanceof AttestationRefused && error.code === "attestation-issuer-unpinned") {
+					return json({
+						error: error.code,
+						message:
+							"Azure used a certificate issuer this server doesn't trust. Ask the server operator to compare the issuer in its log with Microsoft's Azure CA list.",
+					}, 403);
+				}
 				let code = error instanceof ExperimentError || error instanceof AttestationRefused
 					? error.code
 					: error instanceof z.ZodError || error instanceof SyntaxError
@@ -3237,7 +3246,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						|| code.startsWith("machine-") && code !== "machine-leased"
 						? 401
 						: code.includes("forbidden") || code === "pool-key-invalid"
-								|| code === "operator-required"
+								|| code === "operator-required" || code === "scaler-required"
 								|| code === "attestation-invalid" || code === "attestation-not-a-vm"
 								|| code === "attestation-required"
 						? 403
@@ -3305,6 +3314,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}, 400);
 				}
 				let config = auth.config.poolAttestation;
+				if (config && windowsPoolVm(config, vm)) {
+					fail(
+						"snapshot-os-unsupported",
+						"Windows pool VMs use the Windows name fence, not image mappings.",
+					);
+				}
 				if (method === "PUT" && (!config || !allowedPoolVm(config, vm))) {
 					fail("attestation-invalid");
 				}
@@ -3331,25 +3346,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		async function snapshotMachineOf(request: Request) {
 			compatible(request, auth.config.origin, recommended);
 			let machine = await machineOf(request);
-			let labels = poolLabels(machine.capabilities);
-			if (labels.ok && labels.labels.os === "windows") {
+			let config = auth.config.poolAttestation;
+			let vm = machine.resourceId ? virtualMachine(machine.resourceId) : undefined;
+			if (config && vm && windowsPoolVm(config, vm)) {
 				fail(
 					"snapshot-os-unsupported",
 					"Image snapshots are available on Linux pool machines only for now.",
 				);
 			}
 			if (machine.owner.kind !== "pool" || !machine.vmId || !machine.resourceId) {
-				fail("attestation-required");
+				fail(
+					"attestation-required",
+					"This machine didn't pair with signed Azure proof. Pair a Linux pool VM through its image helper before registering a key.",
+				);
 			}
 			await refuseLeasedRegistration(request, machine);
-			let config = auth.config.poolAttestation;
-			let vm = virtualMachine(machine.resourceId);
 			if (!config || !vm || !allowedPoolVm(config, vm)) fail("attestation-invalid");
 			return { machine, vmId: machine.vmId, subscriptionId: vm.resourceId.split("/")[2]! };
 		}
 		route("POST", "/api/connector/pair-challenges", async request => {
 			compatible(request, auth.config.origin, recommended);
-			imageAdmission.pair(options.requestSource?.(request) ?? "unattributed", auth.clock());
 			if (poolLabelsSaid(aboutMachine(request).capabilities).os !== "linux") {
 				fail(
 					"snapshot-os-unsupported",
@@ -3362,11 +3378,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let vm = asked.success && virtualMachine(asked.data.resourceId);
 			let config = auth.config.poolAttestation;
 			if (
-				!vm || !config || !allowedPoolVm(config, vm) || !await store.poolVmCanPair(vm.resourceId)
+				!vm || !config || !allowedPoolVm(config, vm) || windowsPoolVm(config, vm)
+				|| !await store.poolVmCanPair(vm.resourceId)
 			) {
 				throw new PoolVmMappingMissing();
 			}
-			return json({ challenge: issuePairChallenge(signing, vm.resourceId, auth.clock()) });
+			let now = auth.clock();
+			imageAdmission.pair(now);
+			return json({ challenge: issuePairChallenge(signing, vm.resourceId, now) });
 		});
 		route("POST", "/api/connector/register-key-challenges", async request => {
 			let { machine } = await snapshotMachineOf(request);
@@ -3411,7 +3430,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				subscriptionId,
 				auth.clock,
 				imageAdmission,
-				openssl,
+				options.verifyPoolImds ?? (response => verifyImdsDocument(response, openssl)),
 			);
 			if (verified.vmId !== vmId) fail("attestation-invalid");
 			let bound = await store.bindPoolImageKey(
@@ -3427,7 +3446,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				});
 			if (!bound) {
 				await refuseLeasedRegistration(request, await store.get(machine.id));
-				fail("key-registration-refused");
+				fail(
+					"key-registration-refused",
+					"Chopin didn't bind this image key. Use the same key with a fresh challenge before the machine takes its first lease.",
+				);
 			}
 			return new Response(null, { status: 204 });
 		});
@@ -3439,11 +3461,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// counts it before it first connects.
 		let capabilities = aboutMachine(request).capabilities;
 		if (asked && typeof asked === "object" && "attestation" in asked) {
-			if (auth.config.snapshotImages && poolLabelsSaid(capabilities).os === "linux") {
+			if (auth.config.snapshotImages) {
 				let parsed = attestedPairingSchema.extend(poolImageAnswer.partial().shape).parse(asked);
-				let proof = poolImageAnswer.safeParse(parsed);
-				if (!proof.success) fail("attestation-invalid");
-				return json(await attested(parsed.attestation, capabilities, proof.data));
+				let proof = parsed.challenge || parsed.document ? poolImageAnswer.parse(parsed) : undefined;
+				return json(await attested(parsed.attestation, capabilities, proof));
 			}
 			return json(await attested(attestedPairingSchema.parse(asked).attestation, capabilities));
 		}
@@ -3534,7 +3555,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Its row of pool attestations, written with the machine's, is the gate: storage refuses a
 		// second pairing of one VM, however close, and one of a fenced VM.
 		let verified;
-		if (auth.config.snapshotImages && os === "linux") {
+		let trustedOs = windowsPoolVm(config, vm) ? "windows" : "linux";
+		if (auth.config.snapshotImages && os !== trustedOs) {
+			console.warn(
+				`chopin: refused pool VM ${
+					JSON.stringify(vm.resourceId)
+				} with a mismatching OS label; check CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES`,
+			);
+			fail(
+				"pool-labels-invalid",
+				"This VM's OS label doesn't match its configured pool. Check CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES.",
+			);
+		}
+		if (auth.config.snapshotImages && trustedOs === "windows" && proof) {
+			fail(
+				"snapshot-os-unsupported",
+				"Image snapshots are available on Linux pool machines only for now.",
+			);
+		}
+		if (auth.config.snapshotImages && trustedOs === "linux") {
 			if (!proof) fail("attestation-invalid");
 			let { issued } = await readPoolImageChallenge(
 				auth.storage.machines,
@@ -3549,12 +3588,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				vm.resourceId.split("/")[2]!,
 				auth.clock,
 				imageAdmission,
-				auth.config.snapshotImages.openssl,
+				options.verifyPoolImds
+					?? (response => verifyImdsDocument(response, auth.config.snapshotImages!.openssl)),
 			);
 		}
-		let paired = await auth.machines.pairPool(vm.name, vm.resourceId, verified).catch(
+		let paired = await auth.machines.pairPool(
+			vm.name,
+			vm.resourceId,
+			verified,
+			!!auth.config.snapshotImages,
+		).catch(
 			(error: unknown) => {
 				if (error instanceof PoolVmMappingMissing) throw error;
+				if (error instanceof PoolImageProofRequired) {
+					fail(
+						"attestation-required",
+						"This registered Linux resource requires signed Azure proof from its image helper.",
+					);
+				}
 				if (error instanceof StorageError && error.failure === "conflict") {
 					fail("attestation-in-use");
 				}
@@ -4785,18 +4836,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let who = await scalerOrOperator(request);
 		let schema = z.strictObject({ resourceId: z.string().min(1).max(1024) });
 		let asked = await body(request);
-		if (auth.config.snapshotImages) {
-			let windows = schema.extend({ os: z.literal("windows") }).safeParse(asked);
-			if (who.kind !== "scaler" || !windows.success) {
+		let windowsMode = !!auth.config.snapshotImages;
+		let parsed =
+			(windowsMode ? schema.extend({ os: z.enum(["windows", "linux"]).optional() }) : schema).parse(
+				asked,
+			);
+		let vm = virtualMachine(parsed.resourceId);
+		if (!vm) fail("invalid-request");
+		if (windowsMode) {
+			if (who.kind !== "scaler") {
+				fail("scaler-required", "Use the scaler's bearer token to fence a Windows VM by name.");
+			}
+			let config = auth.config.poolAttestation;
+			if (!("os" in parsed) || parsed.os !== "windows" || !config || !windowsPoolVm(config, vm)) {
 				fail(
 					"snapshot-uuid-required",
-					"Fence Linux pool VMs by UUID with DELETE /api/pool/attestations/mappings.",
+					"Name fences require os:windows and a configured Windows pool resource. Fence Linux VMs by UUID with DELETE /api/pool/attestations/mappings.",
 				);
 			}
 		}
-		let { resourceId } = (auth.config.snapshotImages ? schema.strip() : schema).parse(asked);
-		let vm = virtualMachine(resourceId);
-		if (!vm) fail("invalid-request");
 		let fenced = await auth.storage.machines.fenceResource(
 			vm.resourceId,
 			auth.clock(),

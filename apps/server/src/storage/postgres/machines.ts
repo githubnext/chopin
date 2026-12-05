@@ -1,7 +1,12 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
-import { conflict, PoolVmMappingMissing } from "../errors";
-import { machineUser, POOL_IMAGE_CHALLENGE_CAP, POOL_IMAGE_NONCE_QUARANTINE_MS } from "../model";
+import { conflict, PoolImageProofRequired, PoolVmMappingMissing } from "../errors";
+import {
+	machineUser,
+	POOL_IMAGE_CHALLENGE_CAP,
+	POOL_IMAGE_MACHINE_CHALLENGE_CAP,
+	POOL_IMAGE_NONCE_QUARANTINE_MS,
+} from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -13,6 +18,7 @@ import type {
 	PoolImageChallenge,
 	PoolImageChallengeUse,
 	PoolImageReservation,
+	PoolKeyChallenge,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -146,11 +152,16 @@ export class PostgresMachineStore implements MachineStore {
 		/** Told once a revocation settles, committed or not, before its caller hears so. */
 		private revoked: () => void,
 	) {}
-	create(input: CreateMachine, challenge?: PoolImageChallengeUse) {
+	create(input: CreateMachine, challenge?: PoolImageChallengeUse, snapshotEnrollment = false) {
 		return this.run("pair machine", () =>
 			this.sql.begin(async transaction => {
 				if (!challenge && input.resourceId) {
 					await this.#lockPoolResource(transaction, input.resourceId);
+					if (snapshotEnrollment) {
+						let mapped =
+							await transaction`SELECT 1 FROM pool_vm_mappings WHERE resource_id = ${input.resourceId}`;
+						if (mapped.length) throw new PoolImageProofRequired();
+					}
 				}
 				if (challenge) {
 					if (!input.vmId || !input.resourceId) {
@@ -272,7 +283,7 @@ export class PostgresMachineStore implements MachineStore {
 		});
 	}
 	reservePoolImageChallenge(
-		challenge: PoolImageChallenge,
+		challenge: PoolKeyChallenge,
 		now: Date,
 	): Promise<PoolImageReservation> {
 		return this.run("reserve pool image challenge", () =>
@@ -285,14 +296,22 @@ export class PostgresMachineStore implements MachineStore {
 						ORDER BY expires_at LIMIT 64
 					)
 				`;
-				let [capacity] = await transaction<{ available: boolean }[]>`
-					SELECT count(*) < ${POOL_IMAGE_CHALLENGE_CAP} AS available FROM pool_image_challenges
-					WHERE expires_at > greatest(${now}::timestamptz, clock_timestamp())
+				let [capacity] = await transaction<
+					{ available: boolean; machineFull: boolean; retryAfter: number | null }[]
+				>`
+					SELECT count(*) < ${POOL_IMAGE_CHALLENGE_CAP} AS available,
+						count(*) FILTER (WHERE machine_id = ${challenge.machineId}) >= ${POOL_IMAGE_MACHINE_CHALLENGE_CAP} AS "machineFull",
+						ceil(EXTRACT(EPOCH FROM ((min(expires_at) FILTER (WHERE machine_id = ${challenge.machineId})) - statement_timestamp())))::int AS "retryAfter"
+					FROM pool_image_challenges
+					WHERE consumed_at IS NULL AND expires_at > statement_timestamp()
 				`;
+				if (capacity?.machineFull && capacity.retryAfter !== null) {
+					return { retryAfter: capacity.retryAfter };
+				}
 				if (!capacity?.available) return "full";
 				let rows = await transaction`
-					INSERT INTO pool_image_challenges (nonce, purpose, payload, issued_at, expires_at)
-					VALUES (${challenge.nonce}, ${challenge.purpose}, ${challenge.payload},
+					INSERT INTO pool_image_challenges (nonce, purpose, machine_id, payload, issued_at, expires_at)
+					VALUES (${challenge.nonce}, ${challenge.purpose}, ${challenge.machineId}, ${challenge.payload},
 						${challenge.issuedAt}, ${challenge.expiresAt})
 					ON CONFLICT (nonce) DO NOTHING
 					RETURNING nonce

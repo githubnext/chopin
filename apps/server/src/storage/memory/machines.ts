@@ -1,7 +1,12 @@
 import type { ResourcesReport } from "@chopin/protocol/connector";
-import { conflict, missing, PoolVmMappingMissing } from "../errors";
+import { conflict, missing, PoolImageProofRequired, PoolVmMappingMissing } from "../errors";
 
-import { machineUser, POOL_IMAGE_CHALLENGE_CAP, POOL_IMAGE_NONCE_QUARANTINE_MS } from "../model";
+import {
+	machineUser,
+	POOL_IMAGE_CHALLENGE_CAP,
+	POOL_IMAGE_MACHINE_CHALLENGE_CAP,
+	POOL_IMAGE_NONCE_QUARANTINE_MS,
+} from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -12,6 +17,7 @@ import type {
 	PoolImageChallenge,
 	PoolImageChallengeUse,
 	PoolImageReservation,
+	PoolKeyChallenge,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -49,7 +55,7 @@ export class MemoryMachineStore implements MachineStore {
 	>();
 	#machines = new Map<string, StoredMachine>();
 	#tokens = new Map<string, string>();
-	#poolImageChallenges = new Map<string, PoolImageChallenge & { consumed?: true }>();
+	#poolImageChallenges = new Map<string, PoolKeyChallenge & { consumed?: true }>();
 	#usedPairNonces = new Map<string, Date>();
 	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
 	#poolVmTombstones = new Set<string>();
@@ -60,7 +66,15 @@ export class MemoryMachineStore implements MachineStore {
 		/** Told once a machine is revoked, before its caller hears so. */
 		private revoked: () => void,
 	) {}
-	async create(input: CreateMachine, challenge?: PoolImageChallengeUse) {
+	async create(
+		input: CreateMachine,
+		challenge?: PoolImageChallengeUse,
+		snapshotEnrollment = false,
+	) {
+		if (
+			snapshotEnrollment && !challenge && input.resourceId
+			&& this.#poolVmMappings.has(input.resourceId)
+		) throw new PoolImageProofRequired();
 		let userId = machineUser(input);
 		if (userId !== undefined && !this.userExists(userId)) {
 			throw missing(`user ${userId} does not exist`);
@@ -131,18 +145,30 @@ export class MemoryMachineStore implements MachineStore {
 		return structuredClone(this.#availablePoolImageChallenge(nonce, now));
 	}
 	async reservePoolImageChallenge(
-		challenge: PoolImageChallenge,
+		challenge: PoolKeyChallenge,
 		now: Date,
 	): Promise<PoolImageReservation> {
 		let deleted = 0;
 		let active = 0;
+		let machineActive = 0;
+		let oldestExpiresAt: Date | undefined;
 		let reclaimBefore = now.getTime() - POOL_IMAGE_NONCE_QUARANTINE_MS;
 		for (let [nonce, issued] of this.#poolImageChallenges) {
-			if (issued.expiresAt > now) active++;
-			else if (deleted < 64 && issued.expiresAt.getTime() <= reclaimBefore) {
+			if (!issued.consumed && issued.expiresAt > now) {
+				active++;
+				if (issued.machineId === challenge.machineId) {
+					machineActive++;
+					if (!oldestExpiresAt || issued.expiresAt < oldestExpiresAt) {
+						oldestExpiresAt = issued.expiresAt;
+					}
+				}
+			} else if (deleted < 64 && issued.expiresAt.getTime() <= reclaimBefore) {
 				this.#poolImageChallenges.delete(nonce);
 				deleted++;
 			}
+		}
+		if (machineActive >= POOL_IMAGE_MACHINE_CHALLENGE_CAP && oldestExpiresAt) {
+			return { retryAfter: Math.ceil((oldestExpiresAt.getTime() - now.getTime()) / 1000) };
 		}
 		if (active >= POOL_IMAGE_CHALLENGE_CAP) return "full";
 		if (this.#poolImageChallenges.has(challenge.nonce)) return "collision";
