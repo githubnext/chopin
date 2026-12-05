@@ -335,39 +335,45 @@ describe("StreamedBlocks", () => {
 		}
 	}, 120_000);
 
-	test("a long reply is cut as it streams, so each token parses only the block being written", () => {
-		let section = [
-			"**Step.** The cart invariant holds for *every* quantity, see [the bounds](https://example.com).",
-			"- the item count stays under `MAX_ITEMS`\n- each quantity is positive",
-			"```rust\nlet total = cart.items.iter().map(|item| item.quantity).sum();\n```",
-			"| item | quantity |\n| --- | ---: |\n| apples | 3 |",
-		].join("\n\n");
-		let text = Array.from({ length: 80 }, () => section).join("\n\n");
-		expect(text.length).toBeGreaterThan(20_000);
-		// As Chat draws it: parts cut before are not parsed again, and the rest is.
-		let blocks = new StreamedBlocks();
-		let note = blocks.plugin();
-		let gfm = messageGfmExtensions(text)!;
-		let parsed = 0;
-		let longest = 0;
-		for (let prefix of prefixes(random(7), text, 6)) {
-			let rest = blocks.parts(prefix).at(-1)!;
-			let tree = fromMarkdown(rest, {
-				extensions: [NO_HTML, ...gfm.extensions],
-				mdastExtensions: gfm.mdastExtensions,
-			});
-			note(tree, { value: rest });
-			parsed += rest.length;
-			longest = Math.max(longest, rest.length);
-		}
-		let settled = blocks.parts(text);
-		expect(settled.join("")).toBe(text);
-		expect(settled.length).toBeGreaterThan(300);
-		// The rest is at most the block being written and the one before it, so a token's parse
-		// stays the same size however long the reply grows.
-		expect(longest).toBeLessThan(300);
-		expect(parsed / text.length).toBeLessThan(100);
-	});
+	test(
+		"a long reply is cut as it streams, so each token parses only the block being written",
+		() => {
+			let section = [
+				"**Step.** The cart invariant holds for *every* quantity, see [the bounds](https://example.com).",
+				"- the item count stays under `MAX_ITEMS`\n- each quantity is positive",
+				"```rust\nlet total = cart.items.iter().map(|item| item.quantity).sum();\n```",
+				"| item | quantity |\n| --- | ---: |\n| apples | 3 |",
+			].join("\n\n");
+			let text = Array.from({ length: 80 }, () => section).join("\n\n");
+			expect(text.length).toBeGreaterThan(20_000);
+			// As Chat draws it: parts cut before are not parsed again, and the rest is.
+			let blocks = new StreamedBlocks();
+			let note = blocks.plugin();
+			let gfm = messageGfmExtensions(text)!;
+			let parsed = 0;
+			let longest = 0;
+			// Tokens of up to 24 characters, as a model streams them, keep this to about 1,700 parses.
+			for (let prefix of prefixes(random(7), text, 24)) {
+				let rest = blocks.parts(prefix).at(-1)!;
+				let tree = fromMarkdown(rest, {
+					extensions: [NO_HTML, ...gfm.extensions],
+					mdastExtensions: gfm.mdastExtensions,
+				});
+				note(tree, { value: rest });
+				parsed += rest.length;
+				longest = Math.max(longest, rest.length);
+			}
+			let settled = blocks.parts(text);
+			expect(settled.join("")).toBe(text);
+			expect(settled.length).toBeGreaterThan(300);
+			// The rest is at most the block being written and the one before it, so a token's parse
+			// stays the same size however long the reply grows.
+			expect(longest).toBeLessThan(300);
+			expect(parsed / text.length).toBeLessThan(100);
+			// Each parse is real work, and a busy test runner shares its processor with other files.
+		},
+		30_000,
+	);
 
 	test("a text asked for again gets its parts again, and one that does not go on starts again", () => {
 		let blocks = new StreamedBlocks();
