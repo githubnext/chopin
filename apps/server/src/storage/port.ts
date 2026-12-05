@@ -173,13 +173,17 @@ export interface SessionStore {
 	 */
 	delete(id: string, lease?: Lease): Promise<boolean>;
 	/**
-	 * Deletes `userId`'s login `id` only where GitHub's refusal of them still stands and was recorded
-	 * no earlier than the login began, checked in the same transaction, so a sign-in that ends the
-	 * refusal meanwhile keeps every login: `deleted`, `kept`, or `absent` where storage keeps no such
-	 * login. With `lease`, only while that lease is held; past it, it deletes nothing and throws
-	 * unavailable.
+	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
+	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
+	 * sign-in that ends the refusal meanwhile keeps every login. With `notAfter`, only logins begun by
+	 * then too. Returns the ids it deleted, and those of `held` storage keeps no more. With `lease`,
+	 * only while that lease is held; past it, it deletes nothing and throws unavailable.
 	 */
-	deleteRefused(id: string, userId: string, lease?: Lease): Promise<"deleted" | "kept" | "absent">;
+	deleteRefusedOf(
+		userId: string,
+		held: readonly string[],
+		options?: { lease?: Lease; notAfter?: Date },
+	): Promise<{ deleted: string[]; absent: string[] }>;
 	deleteExpired(now: Date): Promise<number>;
 	/**
 	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials. A

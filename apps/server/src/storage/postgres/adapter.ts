@@ -866,12 +866,12 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 					return deleted.length > 0;
 				})),
-		deleteRefused: (id, userId, lease) =>
-			this.#run("delete a login GitHub refused", () =>
+		deleteRefusedOf: (userId, held, { lease, notAfter } = {}) =>
+			this.#run("delete the logins GitHub refused", () =>
 				this.#sql.begin(async transaction => {
 					if (lease) {
 						await this.#assertLease(transaction, lease).catch((err: unknown) => {
-							throw unavailable("ending a refused login needs the writer lease", err);
+							throw unavailable("ending refused logins needs the writer lease", err);
 						});
 					}
 					// Held until this commits, so a sign-in that ends the refusal waits for it.
@@ -880,23 +880,31 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE user_id = ${userId}
 						FOR SHARE
 					`;
-					// The login as stored, held too: it ends only if the refusal covers it.
-					let [stored] = await transaction<{ createdAt: Date | string }[]>`
-						SELECT created_at AS "createdAt" FROM web_sessions
-						WHERE id = ${id} AND user_id = ${userId}
-						FOR UPDATE
-					`;
-					if (!stored) return "absent";
-					if (!refusal?.refusedAt || new Date(refusal.refusedAt) < new Date(stored.createdAt)) {
-						return "kept";
+					let deleted: string[] = [];
+					if (refusal?.refusedAt) {
+						// The logins as stored, held too: those the refusal covers end.
+						let refusedAt = new Date(refusal.refusedAt);
+						let until = notAfter && notAfter < refusedAt ? notAfter : refusedAt;
+						deleted = (await transaction<{ id: string }[]>`
+							SELECT id FROM web_sessions
+							WHERE user_id = ${userId} AND created_at <= ${until}
+							FOR UPDATE
+						`).map(row => row.id);
 					}
-					await transaction`
-						UPDATE agent_state
-						SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
-						WHERE owner_session_id = ${id}
+					if (deleted.length > 0) {
+						await transaction`
+							UPDATE agent_state
+							SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
+							WHERE owner_session_id = ANY(${deleted})
+						`;
+						await transaction`DELETE FROM web_sessions WHERE id = ANY(${deleted})`;
+					}
+					let kept = held.length === 0 ? [] : await transaction<{ id: string }[]>`
+						SELECT id FROM web_sessions WHERE id = ANY(${[...held]})
 					`;
-					await transaction`DELETE FROM web_sessions WHERE id = ${id}`;
-					return "deleted";
+					let present = new Set(kept.map(row => row.id));
+					let absent = held.filter(id => !deleted.includes(id) && !present.has(id));
+					return { deleted, absent };
 				})),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>

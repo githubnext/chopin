@@ -781,8 +781,9 @@ describe("encrypted hosted sessions", () => {
 			);
 	});
 
-	it("ends here a login storage deleted for a refusal even where the lease passes just after, and one that can't be deleted holds up no other", async () => {
+	it("ends here the logins storage deleted for a refusal even where the lease passes just after, and a person whose can't be deleted holds up no other", async () => {
 		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		await storage.users.put({ id: "U_other", login: "hubot", avatarUrl: "", now: clock() });
 		let writer = true;
 		let ended: string[] = [];
 		let taking = new Sessions(storage, true, clock, {
@@ -791,24 +792,29 @@ describe("encrypted hosted sessions", () => {
 			checkToken: github.checkToken,
 			writer: () => writer,
 			onRevoked: async (id, end) => {
-				expect(end).toEqual({ userId: "U_test", because: "refused", before: clock() });
+				expect(end?.because).toBe("refused");
+				expect(end?.before).toEqual(clock());
 				ended.push(id);
 			},
 		});
 		expect(await taking.restoreSealed()).toBe(2);
-		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
-		let remove = storage.sessions.deleteRefused.bind(storage.sessions);
-		storage.sessions.deleteRefused = async (id, userId, lease) => {
-			// The phone's delete fails; the laptop's lands, and then the lease passes.
-			if (id === phone.id) throw new StorageError("unavailable", "database unavailable");
-			let deleted = await remove(id, userId, lease);
+		let other = await taking.issue("U_other", github.grant("other"));
+		for (let userId of ["U_test", "U_other"]) {
+			expect(await storage.githubRefusals.refuse(userId, clock(), clock())).toBe(true);
+		}
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		storage.sessions.deleteRefusedOf = async (userId, held, options) => {
+			// mona's can't be deleted; hubot's are, and then the lease passes.
+			if (userId === "U_test") throw new StorageError("unavailable", "database unavailable");
+			let gone = await remove(userId, held, options);
 			writer = false;
-			return deleted;
+			return gone;
 		};
 		await taking.recheckRefusals();
-		expect(ended).toEqual([laptop.id]);
-		expect(await taking.resolve(laptop.id)).toBeUndefined();
-		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+		expect(ended).toEqual([other.id]);
+		expect(await taking.resolve(other.id)).toBeUndefined();
+		expect(await storage.sessions.get(other.id, clock())).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
 	});
 
@@ -830,7 +836,11 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.delete(phone.id)).toBe(true);
 		await taking.recheckRefusals();
 		expect(told.toSorted()).toEqual([laptop.id, phone.id].toSorted());
+		// Though telling the phone's end failed, nothing here hands out its tokens any more.
 		expect(taking.signedIn("U_test")).toBe(false);
+		expect(await taking.forUser("U_test")).toBeUndefined();
+		expect(taking.token(phone.id, 2)).toBeUndefined();
+		expect(await taking.inspect(phone.id)).toBeUndefined();
 		expect(await taking.resolve(phone.id)).toBeUndefined();
 		expect(await taking.resolve(laptop.id)).toBeUndefined();
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
