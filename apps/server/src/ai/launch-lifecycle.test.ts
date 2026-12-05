@@ -245,7 +245,7 @@ test("a pool machine's launch is given AI accounts only while the machine is its
 	let { storage, credentials, channel, lease, upstream, machine: first } = await world();
 	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
 	// The document's first runner is spent, so the next can be leased.
-	expect(await storage.machines.spend(first.id, new Date())).toBe(true);
+	expect(await storage.machines.spend(lease, first.id, new Date())).toBe(true);
 	let pool = machine("U_mona", { owner: { kind: "pool" }, repositories: [], autoRun: false });
 	delete pool.credentials;
 	await storage.machines.create(pool);
@@ -273,7 +273,7 @@ test("a pool machine's launch is given AI accounts only while the machine is its
 	expect((await ask(proxy, launched, "openai")).status).toBe(200);
 	let sent = upstream.state.sent;
 	// Spent: nothing new, and what it was given no longer reaches the provider.
-	expect(await storage.machines.spend(pool.id, new Date())).toBe(true);
+	expect(await storage.machines.spend(lease, pool.id, new Date())).toBe(true);
 	expect((await launch(channel.id)).grants).toEqual([]);
 	expect((await ask(proxy, launched, "openai")).status).not.toBe(200);
 	expect(upstream.state.sent).toBe(sent);

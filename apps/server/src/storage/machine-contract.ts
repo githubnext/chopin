@@ -695,6 +695,34 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("a former writer cannot spend a runner or change its Planner record", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId, { owner: { kind: "pool" }, repositories: [], autoRun: false });
+				delete input.credentials;
+				await storage.machines.create(input);
+				let lease = await testLease(storage);
+				expect(await storage.leases.release(lease)).toBe(true);
+				let successor = (await storage.leases.acquire(lease.name, id("successor"), 60_000))!;
+				let placed = { plannerTurn: 1, plannerSaved: true };
+				expect(await storage.machines.plannerRecord(successor, input.id, placed, undefined)).toBe(
+					true,
+				);
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				await expect(storage.machines.spend(lease, input.id, at))
+					.rejects.toMatchObject({ failure: "conflict" });
+				await expect(storage.machines.plannerRecord(lease, input.id, { plannerTurn: 2 }, 1))
+					.rejects.toMatchObject({ failure: "conflict" });
+				let stored = await storage.machines.get(input.id);
+				expect(stored?.spentAt).toBeUndefined();
+				expect(stored).toMatchObject(placed);
+				expect(await storage.machines.spend(successor, input.id, at)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("leases a pool machine once, as its runner key's one live runner, until it is spent; spent is final", async () => {
 			let storage = await openedStorage(factory);
 			try {
@@ -734,11 +762,15 @@ export function machineContract(name: string, factory: StorageFactory) {
 				// decided from: saved, not saved, or not known, and the jobs whose files aren't saved.
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
 				expect(
-					await storage.machines.plannerRecord(first.id, { plannerTurn: 1, plannerSaved: true }, 2),
+					await storage.machines.plannerRecord(lease, first.id, {
+						plannerTurn: 1,
+						plannerSaved: true,
+					}, 2),
 				).toBe(false);
 				expect(await storage.machines.get(first.id)).not.toHaveProperty("plannerTurn");
 				expect(
 					await storage.machines.plannerRecord(
+						lease,
 						first.id,
 						{ plannerTurn: 1, plannerSaved: true },
 						undefined,
@@ -749,7 +781,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 					plannerSaved: true,
 				});
 				expect(
-					await storage.machines.plannerRecord(first.id, {
+					await storage.machines.plannerRecord(lease, first.id, {
 						plannerTurn: 2,
 						plannerTurnId: "turn-2",
 						plannerJobs: { "job-1": "job-turn-1" },
@@ -764,11 +796,14 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(second2?.plannerSaved).toBeUndefined();
 				// A write decided from turn 1's record, landing after turn 2 began, changes nothing.
 				expect(
-					await storage.machines.plannerRecord(first.id, { plannerTurn: 1, plannerSaved: true }, 1),
+					await storage.machines.plannerRecord(lease, first.id, {
+						plannerTurn: 1,
+						plannerSaved: true,
+					}, 1),
 				).toBe(false);
 				expect((await storage.machines.get(first.id))?.plannerSaved).toBeUndefined();
 				expect(
-					await storage.machines.plannerRecord(first.id, {
+					await storage.machines.plannerRecord(lease, first.id, {
 						plannerTurn: 2,
 						plannerTurnId: "turn-2",
 						plannerSaved: false,
@@ -783,12 +818,12 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(written?.plannerJobs).toBeUndefined();
 				// Spent once, final; then the key may have a new runner.
 				let spent = new Date("2026-01-05T04:00:00.000Z");
-				expect(await storage.machines.spend(first.id, spent)).toBe(true);
-				expect(await storage.machines.spend(first.id, spent)).toBe(false);
+				expect(await storage.machines.spend(lease, first.id, spent)).toBe(true);
+				expect(await storage.machines.spend(lease, first.id, spent)).toBe(false);
 				expect((await storage.machines.get(first.id))?.spentAt).toEqual(spent);
 				expect(await storage.machines.lease(lease, second.id, runner, spent)).toBe(true);
 				// A spent machine is leased to nothing again, even unleased.
-				expect(await storage.machines.spend(third.id, spent)).toBe(true);
+				expect(await storage.machines.spend(lease, third.id, spent)).toBe(true);
 				expect(await storage.machines.lease(lease, third.id, { ...runner, key: `${key}:3` }, spent))
 					.toBe(false);
 				// An operator's revocation leaves spending to Chopin, once what ran there is ended; but a

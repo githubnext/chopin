@@ -244,7 +244,7 @@ async function setup() {
 	 */
 	let leased = async (label: string, document = channel.id) => {
 		let before = runners.get(document);
-		if (before) await storage.machines.spend(before, now);
+		if (before) await storage.machines.spend(lease, before, now);
 		let paired = await machines.pairPool(label);
 		let runner = { key: runnerKey(document, "U_mona"), document, userId: "U_mona" };
 		expect(await storage.machines.lease(lease, paired.machine.id, runner, now)).toBe(true);

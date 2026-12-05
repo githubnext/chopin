@@ -1160,7 +1160,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				return await revokeRunner(machineId, documentId);
 			case "persist-spend":
 				try {
-					await auth.storage.machines.spend(machineId, auth.clock());
+					await auth.storage.machines.spend(options.lease(), machineId, auth.clock());
 				} catch (error) {
 					console.error("chopin: could not spend a pool machine -", error);
 					return false;
@@ -5488,7 +5488,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let to = change(from);
 			if (!to) return false;
 			if (to === from) return true;
-			let written = await auth.storage.machines.plannerRecord(machineId, {
+			let written = await auth.storage.machines.plannerRecord(options.lease(), machineId, {
 				plannerTurn: to.n,
 				...(to.turn === undefined ? {} : { plannerTurnId: to.turn }),
 				...(to.saved === undefined ? {} : { plannerSaved: to.saved }),

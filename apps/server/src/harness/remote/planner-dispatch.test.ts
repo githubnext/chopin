@@ -157,6 +157,7 @@ async function dispatchServer(
 		});
 		stores = storesServer && new RepositoryStores({
 			storage,
+			lease: () => lease,
 			server: storesServer,
 			key: new Uint8Array(32).fill(5),
 			clock: () => new Date(),
@@ -1984,7 +1985,7 @@ describe("the pool", () => {
 		expect((await planner(second)).status).toBe(409);
 		expect((await github(second)).status).toBe(409);
 		// Spent, whatever else is left of its copy there: nothing more, not even a re-attach.
-		expect(await storage.machines.spend(first.id, new Date())).toBe(true);
+		expect(await storage.machines.spend(await testLease(storage), first.id, new Date())).toBe(true);
 		let refused = await planner(first);
 		expect(refused.status).toBe(409);
 		expect((await refused.json()).error).toBe("run-unknown");
@@ -2128,7 +2129,7 @@ describe("the pool", () => {
 		};
 		expect(Object.keys(after).sort()).toEqual([...CREDENTIAL_PURPOSES].sort());
 		// Spent, with nothing ended yet: each is refused, or stops, at its next use.
-		expect(await storage.machines.spend(first.id, new Date())).toBe(true);
+		expect(await storage.machines.spend(await testLease(storage), first.id, new Date())).toBe(true);
 		for (let [purpose, ways] of Object.entries(after)) {
 			for (let [way, check] of Object.entries(ways)) {
 				try {

@@ -32,8 +32,10 @@ async function setup() {
 	server.clock = () => now;
 	let ended = new Set<string>();
 	let unknown = new Set<string>();
+	let lease = await testLease(storage);
 	let stores = new RepositoryStores({
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		server,
 		key: KEY,
@@ -45,7 +47,6 @@ async function setup() {
 		},
 	});
 	let userId = await owner(storage);
-	let lease = await testLease(storage);
 	/** A pool machine leased as `document`'s runner, for the person who asked for its work. */
 	let paired = async (document: string) => {
 		let input = machine(userId, {
@@ -139,12 +140,12 @@ describe("repository database logins", () => {
 	});
 
 	test("give a run that moves to another machine a new login, and the machine it left none", async () => {
-		let { storage, server, stores, paired, launch, now } = await setup();
+		let { storage, server, stores, paired, launch, now, lease } = await setup();
 		let laptop = await paired("doc-1");
 		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
 		let first = await stores.open(launch(laptop.id, "repo-a", slot));
 		// Its machine was lost and spent; the document's next runner takes the run.
-		expect(await storage.machines.spend(laptop.id, now())).toBe(true);
+		expect(await storage.machines.spend(lease, laptop.id, now())).toBe(true);
 		let desktop = await paired("doc-1");
 		let moved = await stores.open(launch(desktop.id, "repo-a", slot));
 		let database = repositoryStoreName("repo-a");
@@ -176,7 +177,7 @@ describe("repository database logins", () => {
 	});
 
 	test("drop no login's role for its deadline alone until Chopin has run a while, as its launches ask again once it is back", async () => {
-		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let { storage, server, stores, paired, launch, advance, now, lease } = await setup();
 		let laptop = await paired("doc-1");
 		let held = await stores.open(
 			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
@@ -185,6 +186,7 @@ describe("repository database logins", () => {
 		advance(REPOSITORY_LOGIN_MS.planner + MINUTE);
 		let restarted = new RepositoryStores({
 			storage,
+			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
@@ -310,12 +312,13 @@ describe("repository database logins", () => {
 	});
 
 	test("check again after giving the server a later deadline, and drop the role if its login ended meanwhile", async () => {
-		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let { storage, server, stores, paired, launch, advance, now, lease } = await setup();
 		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		let other = new RepositoryStores({
 			storage,
+			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
@@ -326,7 +329,7 @@ describe("repository database logins", () => {
 		server.beforeLogin = async () => {
 			advance(MINUTE);
 			let kept = (await storage.repositoryLogins.get(held.login))!;
-			await storage.repositoryLogins.put({
+			await storage.repositoryLogins.put(lease, {
 				...kept,
 				revision: kept.revision + 1,
 				expiresAt: new Date(kept.expiresAt.getTime() + MINUTE),
@@ -341,7 +344,7 @@ describe("repository database logins", () => {
 	});
 
 	test("drop what an ask let in before a withdrawal made, whenever it lands", async () => {
-		let { storage, server, stores, paired, launch, now } = await setup();
+		let { storage, server, stores, paired, launch, now, lease } = await setup();
 		let laptop = await paired("doc-1");
 		let taken = true;
 		let planner = {
@@ -353,6 +356,7 @@ describe("repository database logins", () => {
 		// role again on the server.
 		let other = new RepositoryStores({
 			storage,
+			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
@@ -377,13 +381,14 @@ describe("repository database logins", () => {
 	});
 
 	test("give the server the latest deadline when an ask made the role again after another moved it on", async () => {
-		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let { storage, server, stores, paired, launch, advance, now, lease } = await setup();
 		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		// Another Chopin process, as around a restart.
 		let other = new RepositoryStores({
 			storage,
+			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,

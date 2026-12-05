@@ -323,6 +323,7 @@ export class MemoryStorage implements StorageAdapter {
 		machineRevoked: id => this.#machines.isRevoked(id),
 	});
 	readonly repositoryLogins: RepositoryLoginStore = new MemoryRepositoryLoginStore({
+		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
 	});
 	readonly aiCredentials: AiCredentialStore = new MemoryAiCredentialStore({

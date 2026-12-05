@@ -267,13 +267,18 @@ export interface MachineStore {
 		now: Date,
 	): Promise<boolean>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
-	spend(id: string, now: Date): Promise<boolean>;
+	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/**
 	 * Writes what storage keeps of a pool machine's Planner (`record`), only while the number of the
 	 * turn begun there last is still `ifTurn` (none: no turn recorded yet), so a write decided from an
 	 * older record, however late it lands, changes nothing. True only where it was written.
 	 */
-	plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined): Promise<boolean>;
+	plannerRecord(
+		lease: Lease,
+		id: string,
+		record: PlannerRecord,
+		ifTurn: number | undefined,
+	): Promise<boolean>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
@@ -748,9 +753,9 @@ export interface RepositoryLoginStore {
 	 * Replaces the login kept at `revision` (its role kept) with `record`, a later revision; false
 	 * when it changed meanwhile or is gone. A conflict for a slot another login keeps.
 	 */
-	put(record: StoredRepositoryLogin, revision: number): Promise<boolean>;
+	put(lease: Lease, record: StoredRepositoryLogin, revision: number): Promise<boolean>;
 	/** False when it isn't kept at `revision`. */
-	delete(role: string, revision: number): Promise<boolean>;
+	delete(lease: Lease, role: string, revision: number): Promise<boolean>;
 	/** Every kept login, ordered by role. */
 	list(): Promise<StoredRepositoryLogin[]>;
 }

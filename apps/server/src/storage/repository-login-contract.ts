@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { openedStorage } from "./contract-support";
+import { openedStorage, testLease } from "./contract-support";
 import { machine, owner } from "./machine-contract";
 import { repositoryLoginName, repositoryStoreName } from "../machine-store/names";
 
@@ -58,14 +58,39 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a former writer cannot change or forget a repository login", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let machineId = await paired(storage);
+				let lease = await testLease(storage);
+				let first = await storage.repositoryLogins.claim(login(machineId));
+				expect(await storage.leases.release(lease)).toBe(true);
+				let successor = (await storage.leases.acquire(lease.name, crypto.randomUUID(), 60_000))!;
+				let renewed = { ...first, revision: 2, expiresAt: new Date(AT.getTime() + 3_600_000) };
+				expect(await storage.repositoryLogins.put(successor, renewed, 1)).toBe(true);
+				await expect(
+					storage.repositoryLogins.put(lease, { ...renewed, revision: 3, state: "withdrawn" }, 2),
+				)
+					.rejects.toMatchObject({ failure: "conflict" });
+				await expect(storage.repositoryLogins.delete(lease, renewed.role, 2))
+					.rejects.toMatchObject({ failure: "conflict" });
+				expect(await storage.repositoryLogins.get(renewed.role)).toEqual(renewed);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("changes a login only over the revision it read", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let machineId = await paired(storage);
+				let lease = await testLease(storage);
 				let first = await storage.repositoryLogins.claim(login(machineId));
 				let renewed = { ...first, revision: 2, expiresAt: new Date(AT.getTime() + 3_600_000) };
-				expect(await storage.repositoryLogins.put(renewed, 1)).toBe(true);
-				expect(await storage.repositoryLogins.put({ ...renewed, revision: 3 }, 1)).toBe(false);
+				expect(await storage.repositoryLogins.put(lease, renewed, 1)).toBe(true);
+				expect(await storage.repositoryLogins.put(lease, { ...renewed, revision: 3 }, 1)).toBe(
+					false,
+				);
 				let runId = crypto.randomUUID();
 				let bound = {
 					...renewed,
@@ -73,14 +98,14 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 					slot: { kind: "run" as const, documentId: "document-1", runId },
 					key: `run:${runId}`,
 				};
-				expect(await storage.repositoryLogins.put(bound, 2)).toBe(true);
+				expect(await storage.repositoryLogins.put(lease, bound, 2)).toBe(true);
 				expect(await storage.repositoryLogins.bySlot(first.key)).toBeUndefined();
 				expect(await storage.repositoryLogins.bySlot(bound.key)).toEqual(bound);
 				let withdrawn = { ...bound, revision: 4, state: "withdrawn" as const };
-				expect(await storage.repositoryLogins.put(withdrawn, 3)).toBe(true);
+				expect(await storage.repositoryLogins.put(lease, withdrawn, 3)).toBe(true);
 				expect(await storage.repositoryLogins.get(first.role)).toEqual(withdrawn);
-				expect(await storage.repositoryLogins.delete(first.role, 2)).toBe(false);
-				expect(await storage.repositoryLogins.delete(first.role, 4)).toBe(true);
+				expect(await storage.repositoryLogins.delete(lease, first.role, 2)).toBe(false);
+				expect(await storage.repositoryLogins.delete(lease, first.role, 4)).toBe(true);
 				expect(await storage.repositoryLogins.get(first.role)).toBeUndefined();
 			} finally {
 				await storage.close();
@@ -91,16 +116,17 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 			let storage = await openedStorage(factory);
 			try {
 				let machineId = await paired(storage);
+				let lease = await testLease(storage);
 				let key = `run:${crypto.randomUUID()}`;
 				let slot = { kind: "run" as const, documentId: "document-1", runId: key.slice(4) };
 				for (let round = 0; round < 40; round++) {
 					let kept = await storage.repositoryLogins.claim(login(machineId, { slot, key }));
 					let [, claimed] = await Promise.all([
-						storage.repositoryLogins.delete(kept.role, kept.revision),
+						storage.repositoryLogins.delete(lease, kept.role, kept.revision),
 						storage.repositoryLogins.claim(login(machineId, { slot, key })),
 					]);
 					expect(claimed.key).toBe(key);
-					await storage.repositoryLogins.delete(claimed.role, claimed.revision);
+					await storage.repositoryLogins.delete(lease, claimed.role, claimed.revision);
 				}
 			} finally {
 				await storage.close();

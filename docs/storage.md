@@ -84,6 +84,8 @@ The browser cache enforces these bounds and safety rules:
 
 Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease, which has a 30-second time to live (TTL) and renews every 10 seconds on a dedicated connection. Writes acquire `FOR KEY SHARE` plus an advisory lock so renewals don't stall behind writes, and standby `HANDOVER=wait` processes poll lock-free with `leases.peek`.
 
+The server checks the lease in the same transaction that marks a runner spent, saves its Planner's record, or changes or deletes a repository login record. An outgoing server cannot make these changes after another server takes the lease. This check protects the records in Chopin's database, not the roles on a separate repository database server.
+
 To run migrations manually from source with all required runtime environment variables set, run:
 
 ```bash

@@ -1,6 +1,6 @@
 import { conflict, missing } from "../errors";
 
-import type { StoredRepositoryLogin } from "../model";
+import type { Lease, StoredRepositoryLogin } from "../model";
 import type { RepositoryLoginStore } from "../port";
 
 function copy(value: StoredRepositoryLogin): StoredRepositoryLogin {
@@ -15,7 +15,9 @@ function copy(value: StoredRepositoryLogin): StoredRepositoryLogin {
 
 export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 	#records = new Map<string, StoredRepositoryLogin>();
-	constructor(private deps: { machineExists: (id: string) => boolean }) {}
+	constructor(
+		private deps: { machineExists: (id: string) => boolean; assertLease: (lease: Lease) => void },
+	) {}
 	#slot(key: string) {
 		return [...this.#records.values()].find(value => value.key === key);
 	}
@@ -37,7 +39,8 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		let found = this.#slot(key);
 		return found && copy(found);
 	}
-	async put(record: StoredRepositoryLogin, revision: number) {
+	async put(lease: Lease, record: StoredRepositoryLogin, revision: number) {
+		this.deps.assertLease(lease);
 		let kept = this.#records.get(record.role);
 		if (!kept || kept.revision !== revision) return false;
 		let other = this.#slot(record.key);
@@ -45,7 +48,8 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		this.#records.set(record.role, copy(record));
 		return true;
 	}
-	async delete(role: string, revision: number) {
+	async delete(lease: Lease, role: string, revision: number) {
+		this.deps.assertLease(lease);
 		let kept = this.#records.get(role);
 		if (!kept || kept.revision !== revision) return false;
 		return this.#records.delete(role);
