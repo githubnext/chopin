@@ -1,11 +1,26 @@
 import { expect, test } from "bun:test";
 import { createHeadlessEditor } from "@lexical/headless";
 import { $createHeadingNode } from "@lexical/rich-text";
-import { $createParagraphNode, $createTextNode, $getRoot } from "lexical";
+import {
+	$createParagraphNode,
+	$createTextNode,
+	$getRoot,
+	$nodesOfType,
+	KEY_DOWN_COMMAND,
+} from "lexical";
 
-import { $createCalloutNode, $createCodeBlockNode, registry } from "@chopin/dialect";
+import {
+	$createCalloutNode,
+	$createCodeBlockNode,
+	$createDetailsNode,
+	DetailsNode,
+	registry,
+} from "@chopin/dialect";
 
-import { $caretBlock, $duplicateBlock, $moveBlock } from "./block-keys";
+import { isApplePlatform } from "../toolbar/shortcut";
+import { $caretBlock, $duplicateBlock, $moveBlock, registerBlockKeys } from "./block-keys";
+
+import type { LexicalEditor } from "lexical";
 
 const REGISTRY = registry();
 
@@ -84,3 +99,79 @@ test("a copy of text or code goes after it, and nothing with an identity is copi
 		$duplicateBlock(block);
 	})).toEqual(["plan-callout:Inside.\n\nInside."]);
 });
+
+test("in a disclosure, a line moves, is copied and becomes a divider as it does anywhere", async () => {
+	let editor = createHeadlessEditor({
+		nodes: REGISTRY.nodes,
+		onError(error) {
+			throw error;
+		},
+	});
+	registerBlockKeys(editor);
+	let apple = isApplePlatform();
+	let press = (key: string, code: string, over: Partial<KeyboardEvent> = {}) =>
+		editor.dispatchCommand(KEY_DOWN_COMMAND, {
+			key,
+			code,
+			metaKey: false,
+			ctrlKey: false,
+			altKey: false,
+			shiftKey: false,
+			preventDefault() {},
+			...over,
+		} as KeyboardEvent);
+	let mod = { metaKey: apple, ctrlKey: !apple };
+	let caret = (text: string, offset = text.length) =>
+		editor.update(() => {
+			$getRoot().getAllTextNodes().find(node => node.getTextContent() === text)!.select(
+				offset,
+				offset,
+			);
+		}, { discrete: true });
+	let lines = (instance: LexicalEditor) =>
+		instance.getEditorState().read(() =>
+			$nodesOfType(DetailsNode)[0]!.getChildren().map(node =>
+				`${node.getType()}:${node.getTextContent()}`
+			)
+		);
+	editor.update(() => {
+		$getRoot().append(
+			$createHeadingNode("h1").append($createTextNode("Title")),
+			$createDetailsNode("Steps").append(
+				paragraph("First."),
+				paragraph("Second."),
+				paragraph("--"),
+			),
+		);
+	}, { discrete: true });
+
+	caret("Second.");
+	press("ArrowUp", "ArrowUp", { ...mod, shiftKey: true });
+	await settle();
+	expect(lines(editor)).toEqual(["paragraph:Second.", "paragraph:First.", "paragraph:--"]);
+
+	caret("First.");
+	press("d", "KeyD", mod);
+	await settle();
+	expect(lines(editor)).toEqual([
+		"paragraph:Second.",
+		"paragraph:First.",
+		"paragraph:First.",
+		"paragraph:--",
+	]);
+
+	caret("--");
+	press("-", "Minus");
+	await settle();
+	expect(lines(editor)).toEqual([
+		"paragraph:Second.",
+		"paragraph:First.",
+		"paragraph:First.",
+		"horizontalrule:\n",
+		"paragraph:",
+	]);
+});
+
+function settle(): Promise<void> {
+	return new Promise(resolve => setTimeout(resolve, 0));
+}

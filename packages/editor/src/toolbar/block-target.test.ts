@@ -12,6 +12,7 @@ import {
 
 import { COMPONENTS, exportPlan, importPlan, parse, registry, validate } from "@chopin/dialect";
 
+import { registerDetails } from "../widgets/details";
 import { $openBlock, CONTAINER_COMPONENTS } from "./block-target";
 import { $block, convertBlock } from "./bubble";
 import { insertChoices, styleChoices } from "./dock-panel";
@@ -193,6 +194,29 @@ describe("columns from a nested place", () => {
 			run(editor, "columns");
 			saved(editor);
 			expect(topLevelTypes(editor).at(-1)).toBe("plan-columns");
+		}
+	});
+});
+
+describe("a disclosure from the slash menu", () => {
+	it("goes after a list or a quote, which may not hold one", () => {
+		for (let source of [LIST, "> Caret\n"]) {
+			let editor = editorWith(source);
+			registerDetails(editor);
+			run(editor, "details");
+			saved(editor);
+			expect(topLevelTypes(editor)).toHaveLength(2);
+			expect(topLevelTypes(editor).at(-1)).toBe("plan-details");
+		}
+	});
+
+	it("stays in a callout, a column or a tab, which may", () => {
+		for (let source of [CALLOUT, COLUMNS, TABS]) {
+			let editor = editorWith(source);
+			registerDetails(editor);
+			run(editor, "details");
+			expect(saved(editor)).toContain("<Details>");
+			expect(topLevelTypes(editor)).toHaveLength(1);
 		}
 	});
 });

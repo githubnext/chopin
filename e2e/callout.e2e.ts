@@ -195,6 +195,19 @@ After the callout.`);
 	await content(page).getByText("After the callout.").click();
 	await expect(callout).toHaveAttribute("data-fold-state", "folded");
 	await expect(callout.getByText("Typed into the folded part.")).toBeHidden();
+
+	// Show less folds it even with the caret in the folded part, and Show more opens it again.
+	await callout.getByText("The lead stays in view.").click();
+	await page.keyboard.press("End");
+	await page.keyboard.press("Enter");
+	await page.keyboard.type("Typed again.");
+	await expect(callout).toHaveAttribute("data-fold-state", "open");
+	await callout.getByRole("button", { name: "Show less" }).click();
+	await expect(callout).toHaveAttribute("data-fold-state", "folded");
+	await expect(callout.getByText("Typed again.")).toBeHidden();
+	await callout.getByRole("button", { name: "Show more" }).click();
+	await expect(callout).toHaveAttribute("data-fold-state", "open");
+	await expect(callout.getByText("Typed again.")).toBeVisible();
 });
 
 test("a callout title is editable only where the person may write: not for a reader, not while a phone reads", async ({ baseURL, browser, join, room, seed }) => {

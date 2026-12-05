@@ -107,10 +107,8 @@ test("each reader opens a disclosure for themselves, and the document never chan
 	await written(writer, room, /<Details summary="Scenario: a customer calling[^"]*">\n/);
 });
 
-test("a caret that lands in a closed disclosure's blocks opens it", async ({ join, seed }) => {
-	await seed(FOLDED);
-	let page = await join("ana");
-	await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
+/** Put the page's caret in a disclosure's blocks, as an arrow key or a search can. */
+async function caretInBody(page: Page): Promise<void> {
 	await disclosure(page).evaluate(element => {
 		let text = element.querySelector("[data-plan-body] [data-plan-source]")!;
 		let walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
@@ -122,7 +120,30 @@ test("a caret that lands in a closed disclosure's blocks opens it", async ({ joi
 		selection.removeAllRanges();
 		selection.addRange(range);
 	});
+}
+
+test("a caret that lands in a closed disclosure's blocks opens it", async ({ join, seed }) => {
+	await seed(FOLDED);
+	let page = await join("ana");
+	await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
+	await caretInBody(page);
 	await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+});
+
+test("the chevron closes a disclosure the caret opened, and opens it again", async ({ join, seed }) => {
+	await seed(FOLDED);
+	let page = await join("ana");
+	let body = disclosure(page).locator(":scope > [data-plan-body]");
+	await caretInBody(page);
+	await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+
+	await toggle(page).click();
+	await expect(toggle(page)).toHaveAttribute("aria-expanded", "false");
+	await expect(body).toBeHidden();
+
+	await toggle(page).click();
+	await expect(toggle(page)).toHaveAttribute("aria-expanded", "true");
+	await expect(body).toBeVisible();
 });
 
 test("the summary is edited in place, saved, undone, and reaches another reader", async ({ join, room, seed }) => {

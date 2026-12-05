@@ -11,6 +11,7 @@ import { $getRoot } from "lexical";
 import { exportLexicalTreeToMdast, importMdastTreeToLexical } from "@mdxeditor/editor";
 
 import { parse } from "./parse";
+import { ejectFromDetails } from "./nodes/details";
 import { normalizeMarks } from "./nodes/underline";
 import { registry as buildRegistry } from "./registry";
 import { serialize } from "./serialize";
@@ -119,6 +120,7 @@ export function $exportPlanTree(options: ConvertOptions = {}): Root {
 		addImportStatements: false,
 	});
 
+	ejectFromDetails(tree);
 	normalizeMarks(tree);
 	dropEmptyParagraphs(tree);
 	return tree;

@@ -21,6 +21,7 @@ export {
 	leavesRepository,
 	LINK_PROTOCOLS,
 	lookup,
+	mayNest,
 	MERMAID_LANGUAGE,
 	SEECODE_LANGUAGE,
 	WIREFRAME_LANGUAGE,
@@ -61,6 +62,7 @@ export {
 	ColumnNode,
 	ColumnsNode,
 } from "./nodes/columns";
+export { $componentsAround, componentOf } from "./nodes/components";
 export {
 	$createCalloutNode,
 	$createTabNode,
@@ -113,6 +115,7 @@ export {
 } from "./nodes/investigation";
 export { $createResearchNode, $isResearchNode, ResearchNode } from "./nodes/research";
 export type { SerializedResearch } from "./nodes/research";
+export { PLAN_STATES } from "./nodes/states";
 
 export {
 	$createQuestionnaireNode,

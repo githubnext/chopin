@@ -30,6 +30,9 @@ import {
 	CalloutNode,
 	ColumnNode,
 	ColumnsNode,
+	componentOf,
+	DETAILS,
+	DETAILS_HOSTS,
 	DetailsNode,
 	FigureNode,
 	lookup,
@@ -122,14 +125,23 @@ export function $openBlock(): void {
 /**
  * Move the caret to a new paragraph after its top-level block when the block about
  * to be inserted cannot live where the caret is: anywhere in a table cell, anywhere
- * nested for a top-level-only component, or in a container the dialect forbids it
- * in, such as a callout in a callout or a column. Research goes to the same place.
+ * nested for a top-level-only component, a disclosure in a list or a quote, or in a
+ * container the dialect forbids it in, such as a callout in a callout or a column.
+ * Research goes to the same place.
  */
 export function $leaveForBlock(component?: string): void {
 	let selection = $getSelection();
 	if (!$isRangeSelection(selection)) return;
 	let anchor = selection.anchor.getNode();
 	if (lookup(component)?.topLevel && $topLevel(anchor)?.nested) {
+		$openAfterTopLevel();
+		return;
+	}
+	let holder = $host(anchor)?.getParent();
+	if (
+		component === DETAILS && !$isRootNode(holder)
+		&& !DETAILS_HOSTS.includes(componentOf(holder) ?? "")
+	) {
 		$openAfterTopLevel();
 		return;
 	}

@@ -13,7 +13,8 @@ import { parse } from "../parse";
 import { registry } from "../registry";
 import { serialize } from "../serialize";
 import { validate } from "../validate";
-import { $createCalloutNode } from "./containers";
+import { $createColumnNode, $createColumnsNode } from "./columns";
+import { $createCalloutNode, $createTabNode, $createTabsNode } from "./containers";
 import { $createDetailsNode, $isDetailsNode, DetailsNode } from "./details";
 import { SAVED_BEFORE_CAPTIONS } from "./figure.test-fixtures";
 
@@ -457,6 +458,27 @@ const EDITS: ((details: DetailsNode, r: Random) => void)[] = [
 	},
 	(details, r) => {
 		details.append(
+			$createColumnsNode(id()).append(
+				$createColumnNode(id()).append(
+					$createParagraphNode().append($createTextNode(`left ${r.int(9)}`)),
+				),
+				$createColumnNode(id()).append(
+					$createParagraphNode().append($createTextNode(`right ${r.int(9)}`)),
+				),
+			),
+		);
+	},
+	(details, r) => {
+		details.append(
+			$createTabsNode(id()).append(
+				$createTabNode(id(), "Tab").append(
+					$createParagraphNode().append($createTextNode(`tabbed ${r.int(9)}`)),
+				),
+			),
+		);
+	},
+	(details, r) => {
+		details.append(
 			$createDetailsNode(`inner ${r.int(9)}`).append(
 				$createParagraphNode().append($createTextNode(`nested ${r.int(9)}`)),
 			),
@@ -471,13 +493,7 @@ describe("a disclosure edited out of shape", () => {
 		for (let seed = 1; seed <= 150; seed++) {
 			let r = random(seed * 7919);
 			let instance = editor();
-			let tree = document(seed);
-			// Only top-level disclosures may take a callout written after them.
-			tree.children = tree.children.filter(node =>
-				node.type !== "mdxJsxFlowElement" || node.name === "Details"
-			);
-			if (tree.children.length === 0) continue;
-			importPlan(instance, serialize(tree), { registry: REGISTRY });
+			importPlan(instance, serialize(document(seed)), { registry: REGISTRY });
 			for (let step = 0; step < 3; step++) {
 				let edit = r.int(EDITS.length);
 				instance.update(() => {
@@ -518,6 +534,36 @@ describe("a disclosure edited out of shape", () => {
 		}, { discrete: true });
 		expect(exportPlan(instance, { registry: REGISTRY })).toBe(
 			'<Details summary="Outer">\n  Kept.\n</Details>\n\n<Details summary="Inner">\n  Nested.\n</Details>\n',
+		);
+	});
+
+	it("writes what a disclosure in a callout may not hold after the callout, and columns at the top", () => {
+		let instance = editor();
+		importPlan(
+			instance,
+			`<Callout id="${ID}" type="note">\n  <Details summary="Steps">\n    Kept.\n  </Details>\n\n  After.\n</Callout>\n`,
+			{ registry: REGISTRY },
+		);
+		instance.update(() => {
+			$nodesOfType(DetailsNode)[0]!.append(
+				$createCalloutNode("01K0N4W3B7P27CBAEC7A8C8WEB", "tip").append(
+					$createParagraphNode().append($createTextNode("Called out.")),
+				),
+				$createColumnsNode("01K0N4W3B7P27CBAEC7A8C8WEC").append(
+					$createColumnNode("01K0N4W3B7P27CBAEC7A8C8WED").append(
+						$createParagraphNode().append($createTextNode("Left.")),
+					),
+					$createColumnNode("01K0N4W3B7P27CBAEC7A8C8WEE").append(
+						$createParagraphNode().append($createTextNode("Right.")),
+					),
+				),
+			);
+		}, { discrete: true });
+		expect(exportPlan(instance, { registry: REGISTRY })).toBe(
+			`<Callout id="${ID}" type="note">\n  <Details summary="Steps">\n    Kept.\n  </Details>\n\n  After.\n</Callout>\n\n`
+				+ `<Callout id="01K0N4W3B7P27CBAEC7A8C8WEB" type="tip">\n  Called out.\n</Callout>\n\n`
+				+ `<Columns id="01K0N4W3B7P27CBAEC7A8C8WEC">\n  <Column id="01K0N4W3B7P27CBAEC7A8C8WED">\n    Left.\n  </Column>\n\n`
+				+ `  <Column id="01K0N4W3B7P27CBAEC7A8C8WEE">\n    Right.\n  </Column>\n</Columns>\n`,
 		);
 	});
 });

@@ -26,6 +26,7 @@ import {
 	$getSelection,
 	$getState,
 	$isRangeSelection,
+	$setSelection,
 	setDOMUnmanaged,
 } from "lexical";
 import { $isCalloutNode, CALLOUT_TYPES, calloutFoldState, limits } from "@chopin/dialect";
@@ -385,13 +386,21 @@ export function CalloutPlugin() {
 		);
 	});
 
-	let toggle = (key: string) =>
+	let toggle = (callout: Callout, open: boolean) => {
 		setOpened(previous => {
 			let next = new Set(previous);
-			if (next.has(key)) next.delete(key);
-			else next.add(key);
+			if (open) next.delete(callout.key);
+			else next.add(callout.key);
 			return next;
 		});
+		// A caret in the folded blocks holds them open, so folding them takes the caret out of them.
+		if (open) {
+			editor.update(() => {
+				let at = $carets().get(callout.key);
+				if (at !== undefined && at >= callout.fold) $setSelection(null);
+			});
+		}
+	};
 
 	useEffect(() => registerCalloutNormalization(editor), [editor]);
 
@@ -423,7 +432,7 @@ export function CalloutPlugin() {
 						<FoldToggle
 							controls={foldTarget(callout.key)}
 							open={fold === "open"}
-							onToggle={() => toggle(callout.key)}
+							onToggle={() => toggle(callout, fold === "open")}
 						/>,
 						foldHost,
 						`${callout.key}-fold`,
