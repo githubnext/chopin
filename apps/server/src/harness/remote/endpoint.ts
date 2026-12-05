@@ -3,15 +3,21 @@
  *
  * The upgrade must offer the `chopin.agent.v1` WebSocket subprotocol, which the
  * server echoes; any other request is refused with 426 before anything else is
- * checked. The bearer is a GitHub token checked as hosted MCP checks it, before
- * the socket upgrades. The `attach` that follows names a document whose
- * repository its account can push to or administer, and makes that account the
- * document's Planner owner. Nothing is posted to the document by attaching or
- * refusing.
+ * checked. The agent link is an OAuth protected resource of its own: its bearer
+ * is a token Chopin issued for `<origin>/api/v1/agent` (`chopin_at_…`), checked
+ * before the socket upgrades, and a missing or ended one is answered with a
+ * challenge naming its resource metadata (RFC 9728). The `attach` that follows
+ * names a document whose repository its account can push to or administer, and
+ * makes that account the document's Planner owner. Nothing is posted to the
+ * document by attaching or refusing. A link attached with such a token rests on
+ * its grant: every new session and turn, and a check every five minutes, reads
+ * the grant again, and an ended grant closes the link.
  *
- * The bearer may instead be a paired machine's Planner credential, which
- * attaches only the document it was issued for, with the machine's own GitHub
- * token and no browser sign-in (see `machine-planners.ts`).
+ * Until AGENT_GITHUB_BEARER=deny, the bearer may still be a person's GitHub
+ * token, checked as hosted MCP checks it and logged as deprecated. It may also be
+ * a paired machine's Planner credential, which attaches only the document it was
+ * issued for, with the machine's own GitHub token and no browser sign-in (see
+ * `machine-planners.ts`).
  */
 
 import {
@@ -22,6 +28,8 @@ import {
 } from "@chopin/agent-link";
 
 import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
+import { ATTACH } from "../../oauth/scopes";
+import { claimsAccessToken } from "../../oauth/tokens";
 import { AdmissionDenied } from "../../auth/admission";
 import { ownOrigin } from "../../auth/config";
 import { documentUrl } from "../../channels/document-url";
@@ -40,6 +48,7 @@ import { MachinePlanners } from "./machine-planners";
 import type { CapabilityCatalog } from "@chopin/agent-link";
 import type { ServerWebSocket } from "bun";
 import type { HostedAuth } from "../../auth/routes";
+import type { GitHubUser } from "../../github/client";
 import type { HostedCaller } from "../../mcp/hosted";
 import type { PlannerAttachments } from "./attachments";
 import type {
@@ -54,7 +63,10 @@ import type {
 } from "./link";
 import type { MachineGrant } from "./machine-planners";
 
-export type AgentAuth = Pick<HostedAuth, "admission" | "config" | "github" | "storage">;
+export type AgentAuth = Pick<HostedAuth, "admission" | "config" | "github" | "storage" | "oauth">;
+
+/** The grant a link attached with a Chopin-issued token rests on, and the login that approved it. */
+export type LinkGrant = { id: string; sessionId: string };
 
 function writable(repository: { permissions: { push: boolean; admin: boolean } }): boolean {
 	return repository.permissions.push || repository.permissions.admin;
@@ -66,6 +78,8 @@ export type AgentSocketData = {
 	caller: HostedCaller;
 	/** Set when the bearer was a paired machine's Planner credential rather than a GitHub token. */
 	machine?: MachineGrant & { planners: MachinePlanners };
+	/** Set when the bearer was a token Chopin issued for the agent link: the grant the link rests on. */
+	grant?: LinkGrant;
 	/** The features the upgrade asked for that this server supports; absent when it asked for none. */
 	features?: string[];
 	link?: AgentLink;
@@ -176,17 +190,95 @@ export type AgentHooks = {
 	sharedSetup?: true;
 	/** How soon a link's catalog launch is prepared again (see `LinkOptions.aiRetryMs`). */
 	aiRetryMs?: number;
+	/** Where links resting on a grant are kept, so an ending login rechecks them at once. */
+	granted?: GrantedLinks;
 };
+
+/**
+ * The links attached with a Chopin-issued token, each with the grant it rests on. A login that
+ * signs out here, or a person GitHub refused here, has those links rechecked at once instead of at
+ * their next five-minute check: each reads its grant again, and closes when it ended.
+ */
+export class GrantedLinks {
+	#links = new Map<AgentLink, { grant: LinkGrant; userId: string }>();
+
+	add(link: AgentLink, grant: LinkGrant, userId: string): void {
+		this.#links.set(link, { grant, userId });
+	}
+
+	delete(link: AgentLink): void {
+		this.#links.delete(link);
+	}
+
+	/**
+	 * The login `sessionId` ended: links on a grant it approved are rechecked now, and, when the
+	 * person's every grant ended with it (a refusal, or admission withdrawn), all of `userId`'s.
+	 */
+	ended(sessionId: string, userId?: string): void {
+		for (let [link, held] of this.#links) {
+			if (held.grant.sessionId === sessionId || held.userId === userId) void link.recheck();
+		}
+	}
+}
 
 const BEARER = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i;
 
-function refusal(status: number, text: string): Response {
+/** Only what RFC 6750 lets a challenge's quoted words hold. */
+function quotable(value: string): string {
+	return value.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "");
+}
+
+/**
+ * The `Bearer` challenge of the agent link: in the server's realm and, where Chopin is the
+ * authorization server, naming the link's own resource metadata (RFC 9728 section 5.1), its scope
+ * when no token came, and why a token that came no longer works.
+ */
+function challenge(
+	auth: Pick<AgentAuth, "config" | "oauth">,
+	why?: { error: "invalid_token" | "insufficient_scope"; description: string },
+): string {
+	if (!auth.oauth) return "Bearer";
+	let header = `Bearer realm="${quotable(auth.config.origin)}", resource_metadata="${
+		quotable(auth.oauth.agent.metadata)
+	}"`;
+	if (!why) return `${header}, scope="${ATTACH}"`;
+	let scope = why.error === "insufficient_scope" ? `, scope="${ATTACH}"` : "";
+	return `${header}, error="${why.error}"${scope}, error_description="${
+		quotable(why.description)
+	}"`;
+}
+
+function refusal(
+	status: number,
+	text: string,
+	authenticate?: string,
+): Response {
 	let headers = new Headers({
 		"cache-control": "no-store",
 		"x-content-type-options": "nosniff",
 	});
-	if (status === 401) headers.set("www-authenticate", "Bearer");
+	if (status === 401 || authenticate) headers.set("www-authenticate", authenticate ?? "Bearer");
 	return new Response(text, { status, headers });
+}
+
+/** A token that names nobody here any more: 401, with why in the challenge and the body alike. */
+function invalidToken(auth: Pick<AgentAuth, "config" | "oauth">, description: string): Response {
+	return refusal(401, description, challenge(auth, { error: "invalid_token", description }));
+}
+
+/** When each person was last logged reaching the agent link with a GitHub token, by user id. */
+const deprecationsLogged = new Map<string, number>();
+const DEPRECATION_LOG_MS = 60 * 60_000;
+
+/** Logs, at most hourly per person, that a GitHub token reached the agent link as a bearer. */
+function deprecatedBearer(user: GitHubUser): void {
+	let now = Date.now();
+	if (now - (deprecationsLogged.get(user.id) ?? 0) < DEPRECATION_LOG_MS) return;
+	deprecationsLogged.set(user.id, now);
+	console.warn(
+		`[agent] ${user.login} attached with a GitHub token, which is deprecated: their client should `
+			+ "sign in to Chopin instead (AGENT_GITHUB_BEARER=deny refuses it)",
+	);
 }
 
 function revoked(err: unknown): boolean {
@@ -253,8 +345,38 @@ export async function admitAgent(
 		return refusal(403, "origin is not allowed");
 	}
 	let token = request.headers.get("authorization")?.match(BEARER)?.[1];
-	if (!token) return refusal(401, "unauthorized");
+	if (!token) return refusal(401, "unauthorized", challenge(auth));
+	let host = new URL(auth.config.origin).host;
 	try {
+		// A token Chopin issued for the agent link names a person through their grant; one issued for
+		// `/mcp` never verifies here. Their GitHub reads use their own login's token, held here.
+		if (claimsAccessToken(token)) {
+			let person = await auth.oauth?.accept(token, auth.oauth.agent.resource);
+			if (!person) {
+				return invalidToken(
+					auth,
+					`This app's sign-in to ${host} has ended or expired, or is for another of its services. Sign in again.`,
+				);
+			}
+			if (!person.scopes.includes(ATTACH)) {
+				let description = `Attaching as a Planner needs the ${ATTACH} scope.`;
+				return refusal(
+					403,
+					description,
+					challenge(auth, { error: "insufficient_scope", description }),
+				);
+			}
+			let user = await auth.admission.user(person.githubToken);
+			if (user.id !== person.user.id) {
+				return invalidToken(auth, `This app's sign-in to ${host} has ended. Sign in again.`);
+			}
+			return {
+				agentLink: true,
+				caller: { oauthToken: person.githubToken, user, scopes: person.scopes },
+				grant: { id: person.grantId, sessionId: person.sessionId },
+				...requestedFeatures(request),
+			};
+		}
 		if (MachinePlanners.claims(token)) {
 			let grant = await planners?.redeem(token);
 			if (!grant) return refusal(401, "unauthorized");
@@ -271,9 +393,25 @@ export async function admitAgent(
 				...requestedFeatures(request),
 			};
 		}
+		// A GitHub App installation token reaches GitHub only, and a launch's other Chopin
+		// credentials reach their own doors: none names a person here.
+		if (token.startsWith("ghs_") || token.startsWith("chopin_")) {
+			return invalidToken(
+				auth,
+				`This token can't attach to ${host}. Sign in to Chopin and try again.`,
+			);
+		}
+		if (auth.config.refuseAgentGitHubBearer) {
+			return invalidToken(
+				auth,
+				`${host} no longer takes a GitHub token here. Update your client, then sign in to Chopin with it.`,
+			);
+		}
+		let user = await auth.admission.user(token);
+		deprecatedBearer(user);
 		return {
 			agentLink: true,
-			caller: { oauthToken: token, user: await auth.admission.user(token) },
+			caller: { oauthToken: token, user },
 			...requestedFeatures(request),
 		};
 	} catch (err) {
@@ -301,6 +439,7 @@ export function agentLink(
 	hooks: AgentHooks,
 	machine?: AgentSocketData["machine"],
 	features?: string[],
+	grant?: LinkGrant,
 ): AgentLink {
 	let channelId: string | undefined;
 	let link: AgentLink;
@@ -400,7 +539,16 @@ export function agentLink(
 		if (!channelId) return false;
 		try {
 			if (machine) await machine.planners.current(machine);
-			else await auth.admission.user(caller.oauthToken);
+			else if (grant) {
+				// The grant as stored now, for the same person and still with its scope: an ended grant,
+				// a login gone or refused, ends the link. The login's token may have been renewed since.
+				let person = await auth.oauth?.current(grant.id, auth.oauth.agent.resource);
+				if (!person || person.user.id !== caller.user.id || !person.scopes.includes(ATTACH)) {
+					return false;
+				}
+				caller.oauthToken = person.githubToken;
+				await auth.admission.user(caller.oauthToken);
+			} else await auth.admission.user(caller.oauthToken);
 			let located = await locate(channelId);
 			return typeof located === "object" && located.channel.id === channelId
 				&& writable(located.repository)
@@ -510,8 +658,11 @@ export function openAgentSocket(
 		hooks,
 		ws.data.machine,
 		ws.data.features,
+		ws.data.grant,
 	);
 	ws.data.link = link;
+	let grant = ws.data.grant;
+	if (grant) hooks.granted?.add(link, grant, ws.data.caller.user.id);
 	// A network that silently goes away sends no FIN or RST. Bun's server-wide
 	// idle timeout is two minutes and every send resets it, so a link the server
 	// keeps writing to would stay attached and its document's turns go nowhere.
@@ -556,6 +707,7 @@ export function openAgentSocket(
 		stop() {
 			clearInterval(pinging);
 			clearTimeout(deadline);
+			hooks.granted?.delete(link);
 		},
 	};
 }

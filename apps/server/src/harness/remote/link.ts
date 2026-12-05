@@ -2599,6 +2599,14 @@ export class AgentLink {
 		if (this.#state !== "attached") throw new Error("The agent connection closed.");
 	}
 
+	/**
+	 * Checks now, as the five-minute check does, that the caller may still be the Planner, and closes
+	 * the link when not: for a login that ended here, rather than at the next check.
+	 */
+	recheck(): Promise<void> {
+		return this.#recheckAttached();
+	}
+
 	async #recheckAttached(): Promise<void> {
 		try {
 			await this.#recheck();

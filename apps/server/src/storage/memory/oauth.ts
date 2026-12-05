@@ -3,12 +3,13 @@ import { timingSafeEqual } from "node:crypto";
 import { conflict, missing } from "../errors";
 import {
 	OAUTH_CLIENT_IDLE_MS,
+	OAUTH_DEVICE_KEPT_MS,
 	OAUTH_GRANT_IDLE_MS,
 	OAUTH_GRANT_MAX_MS,
 	OAUTH_SIGN_OUT_KEPT_MS,
 } from "../model";
 
-import type { OAuthClientRecord, OAuthGrantRecord } from "../model";
+import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "../model";
 import type { OAuthStore } from "../port";
 
 function client(value: OAuthClientRecord): OAuthClientRecord {
@@ -33,6 +34,19 @@ function grant(value: OAuthGrantRecord): OAuthGrantRecord {
 	};
 }
 
+function device(value: OAuthDeviceRecord): OAuthDeviceRecord {
+	return {
+		...value,
+		deviceHash: new Uint8Array(value.deviceHash),
+		userCode: new Uint8Array(value.userCode),
+		scopes: [...value.scopes],
+		createdAt: new Date(value.createdAt),
+		expiresAt: new Date(value.expiresAt),
+		...(value.polledAt ? { polledAt: new Date(value.polledAt) } : {}),
+		...(value.decidedAt ? { decidedAt: new Date(value.decidedAt) } : {}),
+	};
+}
+
 function same(left: Uint8Array, right: Uint8Array): boolean {
 	return left.length === right.length && timingSafeEqual(left, right);
 }
@@ -41,6 +55,7 @@ export class MemoryOAuthStore implements OAuthStore {
 	#clients = new Map<string, OAuthClientRecord>();
 	#grants = new Map<string, OAuthGrantRecord>();
 	#signOuts = new Map<string, Date>();
+	#devices: OAuthDeviceRecord[] = [];
 	constructor(
 		private deps: {
 			userExists: (id: string) => boolean;
@@ -66,6 +81,10 @@ export class MemoryOAuthStore implements OAuthStore {
 		if (found && found.usedAt < at) found.usedAt = new Date(at);
 	}
 	async approve(value: OAuthGrantRecord, registered: OAuthClientRecord) {
+		return this.#approve(value, registered);
+	}
+	/** `approve`, with nothing awaited between its checks and its writes. */
+	#approve(value: OAuthGrantRecord, registered: OAuthClientRecord): boolean {
 		if (!this.deps.userExists(value.userId)) throw missing(`user ${value.userId} does not exist`);
 		if (this.#grants.has(value.id)) throw conflict(`grant ${value.id} already exists`);
 		for (let existing of this.#grants.values()) {
@@ -155,8 +174,60 @@ export class MemoryOAuthStore implements OAuthStore {
 			.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 			.map(grant);
 	}
+	async startDevice(request: OAuthDeviceRecord, limit: number) {
+		for (let found of this.#devices) {
+			if (same(found.userCode, request.userCode)) throw conflict("user code already issued");
+			if (same(found.deviceHash, request.deviceHash)) throw conflict("device code already issued");
+		}
+		let waiting = this.#devices.filter(found => found.expiresAt > request.createdAt).length;
+		if (waiting >= limit) return false;
+		this.#devices.push(device(request));
+		return true;
+	}
+	async device(deviceHash: Uint8Array) {
+		let found = this.#devices.find(candidate => same(candidate.deviceHash, deviceHash));
+		return found && device(found);
+	}
+	async deviceByUserCode(userCode: Uint8Array) {
+		let found = this.#devices.find(candidate => same(candidate.userCode, userCode));
+		return found && device(found);
+	}
+	async approveDevice(
+		deviceHash: Uint8Array,
+		value: OAuthGrantRecord,
+		registered: OAuthClientRecord,
+	) {
+		let found = this.#devices.find(candidate => same(candidate.deviceHash, deviceHash));
+		if (!found || found.decision || found.expiresAt <= value.createdAt) return "decided" as const;
+		if (!this.#approve(value, registered)) return "refused" as const;
+		found.decision = "approved";
+		found.decidedAt = new Date(value.createdAt);
+		found.grantId = value.id;
+		return "approved" as const;
+	}
+	async denyDevice(deviceHash: Uint8Array, at: Date) {
+		let found = this.#devices.find(candidate => same(candidate.deviceHash, deviceHash));
+		if (!found || found.decision || found.expiresAt <= at) return false;
+		found.decision = "denied";
+		found.decidedAt = new Date(at);
+		return true;
+	}
+	async pollDevice(deviceHash: Uint8Array, at: Date) {
+		let found = this.#devices.find(candidate => same(candidate.deviceHash, deviceHash));
+		if (!found) return undefined;
+		let slowDown = !!found.polledAt
+			&& at.getTime() - found.polledAt.getTime() < found.intervalSeconds * 1_000;
+		if (slowDown) found.intervalSeconds += 5;
+		found.polledAt = new Date(at);
+		return { slowDown, intervalSeconds: found.intervalSeconds };
+	}
 	async sweep(now: Date) {
 		let removed = 0;
+		let devices = this.#devices.length;
+		this.#devices = this.#devices.filter(found =>
+			found.expiresAt.getTime() > now.getTime() - OAUTH_DEVICE_KEPT_MS
+		);
+		removed += devices - this.#devices.length;
 		let forgotten = (owner: OAuthClientRecord) =>
 			owner.usedAt.getTime() <= now.getTime() - OAUTH_CLIENT_IDLE_MS;
 		for (let [id, found] of this.#grants) {

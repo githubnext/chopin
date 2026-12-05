@@ -15,8 +15,11 @@ Connect to `wss://ORIGIN/api/v1/agent` (where `ORIGIN` is Chopin's hostname; `ws
 
 Every connection follows these transport rules:
 
-- **Upgrade headers:** Send `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN` (where `TOKEN` is a GitHub bearer token or a pool runner's 15-minute `chopin_p_` credential), and optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin.
-- **Pre-upgrade HTTP statuses:** `404` (`HARNESS` isn't `remote`, or `AGENT` isn't `on`), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin` or denied admission), `401` (invalid or revoked token), or `503` (transient GitHub error).
+- **Upgrade headers:** Send `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN`, and optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin. `TOKEN` is one of these:
+  - a token Chopin issued for `ORIGIN/api/v1/agent` (`chopin_at_…`), from a browser sign-in or the device grant (see [The agent link and the device grant](authentication.md#the-agent-link-and-the-device-grant));
+  - a pool runner's 15-minute `chopin_p_` credential;
+  - a person's GitHub token, until the server sets `AGENT_GITHUB_BEARER=deny`.
+- **Pre-upgrade HTTP statuses:** `404` (`HARNESS` isn't `remote`, or `AGENT` isn't `on`), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin`, denied admission, or a Chopin token without `planner:attach`), `401` (no token, or an invalid, expired, revoked or refused one; its `WWW-Authenticate` names the agent link's resource metadata), or `503` (transient GitHub error).
 - **Versions:** Wire version is `chopin.agent.v1` (`version: 1` in `attach`). Breaking changes use `chopin.agent.v2`.
 - **Pings:** The server sends a WebSocket ping every 15 seconds (`AGENT_CONNECTION_PING_MS`); any client frame proves liveness. Silence for 120 seconds (`AGENT_CONNECTION_TIMEOUT_MS`) closes with code `1001`; the absolute silence cap is 15 minutes (`AGENT_CONNECTION_MAX_SILENCE_MS`).
 

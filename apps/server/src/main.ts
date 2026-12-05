@@ -46,6 +46,7 @@ import * as Threads from "./chat/threads";
 import {
 	admitAgent,
 	AGENT_UPGRADE_HEADERS,
+	GrantedLinks,
 	isAgentSocket,
 	openAgentSocket,
 } from "./harness/remote/endpoint";
@@ -3095,6 +3096,7 @@ function listen(): Server<SocketData> {
 					if (!plannerAttachments) return ws.close(LINK_CLOSE.failed, "unavailable");
 					openAgentSocket(ws, hostedAuth, {
 						attachments: plannerAttachments,
+						granted: grantedLinks,
 						unavailable: channelId => deletingChannels.has(channelId),
 						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
 						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
@@ -4315,9 +4317,15 @@ async function commitCurrentSummary(
 	});
 }
 
+/** Agent links attached with a token Chopin issued, each resting on its grant. */
+const grantedLinks = new GrantedLinks();
+
 async function sessionRevoked(sessionId: string, ended?: SessionEnd): Promise<void> {
 	// First, so nothing the rest of the revocation announces reaches the ended login.
 	sessionSockets.revoke(sessionId);
+	// A link on a grant this login approved, or on any grant of a person whose grants all ended,
+	// reads its grant again now.
+	grantedLinks.ended(sessionId, ended?.because ? ended.userId : undefined);
 	// GitHub refused their authorization, or Chopin no longer admits them: what was minted on their
 	// word for work on machines ends with it, as signing out alone does not.
 	if (ended?.because) experiments?.userEnded(ended.userId, ended.before);

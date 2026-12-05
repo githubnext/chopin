@@ -63,6 +63,12 @@ export type AuthConfig = {
 	 * `/api/github/webhook`. None: that route doesn't exist, and Chopin learns it at their next refresh.
 	 */
 	webhookSecret?: string;
+	/**
+	 * AGENT_GITHUB_BEARER=deny: the agent link refuses a person's GitHub token as its bearer, so only
+	 * tokens Chopin issued for it, and machines' Planner credentials, attach. Unset or `allow`: still
+	 * accepted, and logged as deprecated. Independent of MCP_GITHUB_BEARER, so each retires on its own.
+	 */
+	refuseAgentGitHubBearer?: true;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -295,6 +301,10 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 				+ "as its Webhook secret",
 		);
 	}
+	let agentBearer = process.env.AGENT_GITHUB_BEARER || "allow";
+	if (agentBearer !== "allow" && agentBearer !== "deny") {
+		throw new Error("AGENT_GITHUB_BEARER must be allow or deny");
+	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
@@ -352,6 +362,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		),
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 		...(webhookSecret ? { webhookSecret } : {}),
+		...(agentBearer === "deny" ? { refuseAgentGitHubBearer: true as const } : {}),
 	};
 }
 

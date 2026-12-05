@@ -25,6 +25,11 @@ li { margin: 4px 0; }
 .muted { color: var(--muted); font-size: 13px; }
 .warn { color: var(--warn); font-size: 13px; }
 form { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; }
+form.stacked { flex-direction: column; align-items: stretch; }
+label { font-size: 13px; color: var(--muted); }
+input { font: inherit; font-size: 18px; letter-spacing: 0.12em; text-transform: uppercase; padding: 8px 12px;
+	border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
+input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button { font: inherit; padding: 8px 16px; border-radius: 6px; border: 1px solid var(--line);
 	background: transparent; color: var(--ink); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }

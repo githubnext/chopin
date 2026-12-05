@@ -5,12 +5,13 @@ import { openedStorage } from "./contract-support";
 import type { StorageFactory } from "./contract-support";
 import {
 	OAUTH_CLIENT_IDLE_MS,
+	OAUTH_DEVICE_KEPT_MS,
 	OAUTH_GRANT_IDLE_MS,
 	OAUTH_GRANT_MAX_MS,
 	OAUTH_SIGN_OUT_KEPT_MS,
 } from "./model";
 
-import type { OAuthClientRecord, OAuthGrantRecord } from "./model";
+import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "./model";
 import type { StorageAdapter } from "./port";
 
 const AT = new Date("2026-03-01T10:00:00.000Z");
@@ -81,6 +82,40 @@ async function connected(
 	expect(await storage.oauth.approve(grant, client)).toBe(true);
 	expect(await storage.oauth.redeem(grant.id, AT)).toBe(true);
 	return grant;
+}
+
+const AGENT = "https://chopin.example/api/v1/agent";
+
+/** A device authorization a device client started at `createdAt`, waiting ten minutes. */
+function deviceRequest(clientId: string, createdAt = AT): OAuthDeviceRecord {
+	return {
+		deviceHash: digest(),
+		userCode: digest(),
+		clientId,
+		clientName: "Example device app",
+		resource: AGENT,
+		scopes: ["planner:attach"],
+		createdAt,
+		expiresAt: new Date(createdAt.getTime() + 10 * MINUTE),
+		intervalSeconds: 5,
+	};
+}
+
+/** The grant an approval of `request` makes at `at`: its code is the device code. */
+function deviceGrant(
+	who: { userId: string; sessionId: string },
+	request: OAuthDeviceRecord,
+	at = AT,
+): OAuthGrantRecord {
+	return {
+		...approval(who, request.clientId, at),
+		resource: request.resource,
+		scopes: request.scopes,
+		codeHash: request.deviceHash,
+		codeChallenge: "",
+		redirectUri: "",
+		codeExpiresAt: request.expiresAt,
+	};
 }
 
 export function oauthContract(name: string, factory: StorageFactory) {
@@ -506,6 +541,196 @@ export function oauthContract(name: string, factory: StorageFactory) {
 				await storage.oauth.sweep(later(2 * DAY));
 				expect(await storage.oauth.approve(approval(bob, client.id, later(2 * MINUTE)), client))
 					.toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("approves a device authorization once, in one write that stores its grant", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = { ...app(), redirectUris: [] };
+				let request = deviceRequest(client.id);
+				expect(await storage.oauth.startDevice(request, 1_000_000)).toBe(true);
+				expect(await storage.oauth.device(request.deviceHash)).toEqual(request);
+				expect(await storage.oauth.deviceByUserCode(request.userCode)).toEqual(request);
+				expect(await storage.oauth.device(digest())).toBeUndefined();
+
+				let grant = deviceGrant(alice, request, later(MINUTE));
+				expect(await storage.oauth.approveDevice(request.deviceHash, grant, client)).toBe(
+					"approved",
+				);
+				expect(await storage.oauth.device(request.deviceHash)).toEqual({
+					...request,
+					decision: "approved",
+					decidedAt: later(MINUTE),
+					grantId: grant.id,
+				});
+				expect(await storage.oauth.byCode(request.deviceHash)).toEqual(grant);
+				expect(await storage.oauth.client(client.id)).toEqual(client);
+				// Decided once: a second approval stores no second grant, and a denial changes nothing.
+				let again = deviceGrant(alice, request, later(2 * MINUTE));
+				expect(await storage.oauth.approveDevice(request.deviceHash, again, client)).toBe(
+					"decided",
+				);
+				expect(await storage.oauth.grant(again.id)).toBeUndefined();
+				expect(await storage.oauth.denyDevice(request.deviceHash, later(2 * MINUTE))).toBe(false);
+				expect((await storage.oauth.device(request.deviceHash))?.decision).toBe("approved");
+				// The grant's code is the device code, redeemed once before the request expires.
+				expect(await storage.oauth.redeem(grant.id, later(2 * MINUTE))).toBe(true);
+				expect(await storage.oauth.redeem(grant.id, later(3 * MINUTE))).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("two decisions racing on one device authorization: exactly one is recorded, with at most one grant", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let bob = await person(storage);
+				let client = { ...app(), redirectUris: [] };
+				for (let round = 0; round < 5; round++) {
+					let request = deviceRequest(client.id);
+					expect(await storage.oauth.startDevice(request, 1_000_000)).toBe(true);
+					let first = deviceGrant(alice, request, later(MINUTE));
+					let second = deviceGrant(bob, request, later(MINUTE));
+					let outcomes = await Promise.all([
+						storage.oauth.approveDevice(request.deviceHash, first, client),
+						storage.oauth.approveDevice(request.deviceHash, second, client),
+						storage.oauth.denyDevice(request.deviceHash, later(MINUTE)),
+					]);
+					let approved = outcomes.filter(outcome => outcome === "approved").length;
+					let denied = outcomes[2] ? 1 : 0;
+					expect([round, approved + denied]).toEqual([round, 1]);
+					let stored = [await storage.oauth.grant(first.id), await storage.oauth.grant(second.id)]
+						.filter(Boolean);
+					expect([round, stored.length]).toEqual([round, approved]);
+					let decided = await storage.oauth.device(request.deviceHash);
+					expect([round, decided?.decision]).toEqual([round, denied ? "denied" : "approved"]);
+					if (approved) expect([round, decided?.grantId]).toEqual([round, stored[0]!.id]);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a device authorization's denial is final, and nothing is decided once it expires", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = { ...app(), redirectUris: [] };
+				let denied = deviceRequest(client.id);
+				expect(await storage.oauth.startDevice(denied, 1_000_000)).toBe(true);
+				expect(await storage.oauth.denyDevice(denied.deviceHash, later(MINUTE))).toBe(true);
+				expect(await storage.oauth.denyDevice(denied.deviceHash, later(MINUTE))).toBe(false);
+				let grant = deviceGrant(alice, denied, later(2 * MINUTE));
+				expect(await storage.oauth.approveDevice(denied.deviceHash, grant, client)).toBe("decided");
+				expect(await storage.oauth.grant(grant.id)).toBeUndefined();
+				expect(await storage.oauth.device(denied.deviceHash)).toEqual({
+					...denied,
+					decision: "denied",
+					decidedAt: later(MINUTE),
+				});
+
+				let expiring = deviceRequest(client.id);
+				expect(await storage.oauth.startDevice(expiring, 1_000_000)).toBe(true);
+				let late = deviceGrant(alice, expiring, expiring.expiresAt);
+				expect(await storage.oauth.approveDevice(expiring.deviceHash, late, client)).toBe(
+					"decided",
+				);
+				expect(await storage.oauth.denyDevice(expiring.deviceHash, expiring.expiresAt)).toBe(false);
+				let justInTime = deviceGrant(alice, expiring, new Date(expiring.expiresAt.getTime() - 1));
+				expect(await storage.oauth.approveDevice(expiring.deviceHash, justInTime, client))
+					.toBe("approved");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a device approval in a login that signed out is refused, and leaves it undecided", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = { ...app(), redirectUris: [] };
+				let request = deviceRequest(client.id);
+				expect(await storage.oauth.startDevice(request, 1_000_000)).toBe(true);
+				await storage.oauth.signOut(alice.sessionId, later(MINUTE));
+				let grant = deviceGrant(alice, request, later(2 * MINUTE));
+				expect(await storage.oauth.approveDevice(request.deviceHash, grant, client)).toBe(
+					"refused",
+				);
+				expect(await storage.oauth.grant(grant.id)).toBeUndefined();
+				expect(await storage.oauth.device(request.deviceHash)).toEqual(request);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a device poll sooner than its interval adds five seconds to it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let request = deviceRequest(app().id);
+				expect(await storage.oauth.startDevice(request, 1_000_000)).toBe(true);
+				expect(await storage.oauth.pollDevice(request.deviceHash, later(0)))
+					.toEqual({ slowDown: false, intervalSeconds: 5 });
+				expect(await storage.oauth.pollDevice(request.deviceHash, later(4_999)))
+					.toEqual({ slowDown: true, intervalSeconds: 10 });
+				expect(await storage.oauth.pollDevice(request.deviceHash, later(14_998)))
+					.toEqual({ slowDown: true, intervalSeconds: 15 });
+				expect(await storage.oauth.pollDevice(request.deviceHash, later(29_998)))
+					.toEqual({ slowDown: false, intervalSeconds: 15 });
+				expect((await storage.oauth.device(request.deviceHash))?.polledAt).toEqual(later(29_998));
+				expect(await storage.oauth.pollDevice(digest(), later(0))).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("keeps user codes and device codes unique, and only so many device authorizations waiting", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let client = app().id;
+				// Far in the future, and apart from any earlier run's: no other request is still waiting then.
+				let from = later(3_650 * DAY + (Date.now() % 10_000_000) * 20 * MINUTE);
+				let first = deviceRequest(client, from);
+				expect(await storage.oauth.startDevice(first, 2)).toBe(true);
+				await expect(
+					storage.oauth.startDevice(
+						{ ...deviceRequest(client, from), userCode: first.userCode },
+						2,
+					),
+				).rejects.toThrow();
+				await expect(
+					storage.oauth.startDevice({
+						...deviceRequest(client, from),
+						deviceHash: first.deviceHash,
+					}, 2),
+				).rejects.toThrow();
+				expect(await storage.oauth.startDevice(deviceRequest(client, from), 2)).toBe(true);
+				let third = deviceRequest(client, from);
+				expect(await storage.oauth.startDevice(third, 2)).toBe(false);
+				expect(await storage.oauth.device(third.deviceHash)).toBeUndefined();
+				// Once the first two expire, they no longer count.
+				expect(await storage.oauth.startDevice(deviceRequest(client, first.expiresAt), 2)).toBe(
+					true,
+				);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("forgets a device authorization an hour after it expired, and keeps it a millisecond before", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let request = deviceRequest(app().id);
+				expect(await storage.oauth.startDevice(request, 1_000_000)).toBe(true);
+				let forgotten = request.expiresAt.getTime() + OAUTH_DEVICE_KEPT_MS;
+				await storage.oauth.sweep(new Date(forgotten - 1));
+				expect(await storage.oauth.device(request.deviceHash)).toEqual(request);
+				expect(await storage.oauth.sweep(new Date(forgotten))).toBeGreaterThanOrEqual(1);
+				expect(await storage.oauth.device(request.deviceHash)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

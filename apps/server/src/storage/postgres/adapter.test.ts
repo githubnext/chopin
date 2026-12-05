@@ -1900,6 +1900,7 @@ if (url) {
 				"085_github_refusal_pending",
 				"086_planner_system_instructions",
 				"087_document_refs",
+				"088_oauth_device_requests",
 				"089_github_refusals_last",
 				"091_investigation_claim",
 			]);
