@@ -196,7 +196,9 @@ function repositories(name: string, raw: string | undefined): ReadonlySet<string
 	for (let value of values) {
 		let [owner = "", repository = "", ...rest] = value.split("/");
 		if (
-			rest.length || !GITHUB_ORGANIZATION_LOGIN.test(owner)
+			rest.length
+			// An account's login: an organization's, or a person's, whose may carry an `_suffix`.
+			|| !(GITHUB_ORGANIZATION_LOGIN.test(owner) || GITHUB_USER_LOGIN.test(owner))
 			|| !GITHUB_REPOSITORY_NAME.test(repository) || /^\.+$/.test(repository)
 		) throw new Error(`${name} must be a comma-separated list of owner/repository entries`);
 		found.add(`${owner}/${repository}`.toLowerCase());

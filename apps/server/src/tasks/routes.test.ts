@@ -2823,8 +2823,19 @@ test("a running rebuild leaves editing open and reads its sealed delta", async (
 			pullRequests: [{ url: pullRequest, title: "First" }],
 			tasks: [{ title: "First", goal: "Launch", pullRequest, summary: "Launched" }],
 			requestedBy: expect.objectContaining({ login: "test" }),
-			// A rebuild is told what a build is: its token can't change .github/workflows here.
-			workflowEdits: expect.objectContaining({ allowed: false }),
+			// A rebuild's token can't change .github/workflows here either, and a rebuild has no
+			// block_task: it says what stopped it in its report.
+			workflowEdits: {
+				allowed: false,
+				instructions: "Leave every file under .github/workflows unchanged: GitHub refuses a push "
+					+ "from this rebuild that adds or changes one. If the change needs a workflow edit, don't "
+					+ "retry the push: in report_rebuild, give each outstanding task it stops the outcome "
+					+ "blocked with workflowEdits.blocked as its blocker, and otherwise put "
+					+ "workflowEdits.blocked in the summary.",
+				blocked: "Workflow edits are off for owner/repository, so Chopin's builds can't change "
+					+ "files under .github/workflows. To allow them, a repository admin asks whoever runs "
+					+ "this Chopin to add owner/repository to GITHUB_APP_WORKFLOW_REPOSITORIES.",
+			},
 		});
 		expect(read.after).not.toContain("An edit during the rebuild.");
 	} finally {
