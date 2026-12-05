@@ -370,8 +370,8 @@ describe("Chat history in pages", () => {
 		expect(client.state.stale).toBeUndefined();
 	});
 
-	// The formal model's counterexample: the oldest entry held is taken out while a page is asked for
-	// before it, and a thread's reply stamped before it lands between it and the next.
+	// The oldest entry held is taken out while a page is asked for before it, and a thread's reply
+	// stamped before it lands between it and the next.
 	it("keeps a thread reply copied in above the first entry held once that entry is taken out", () => {
 		let state = transcriptReducer(initialTranscript, {
 			kind: "history",

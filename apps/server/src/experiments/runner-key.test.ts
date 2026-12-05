@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { runnerKey } from "./runner-key";
 
-// A LemmaScript proof of runner-key.ts as it is shows:
 // runnerKey(a, x) === runnerKey(b, y) exactly when a === b.
 describe("runnerKey", () => {
 	const documents = [
