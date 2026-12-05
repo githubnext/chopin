@@ -18,7 +18,6 @@
 		"LICENSE.md",
 		"SECURITY.md",
 		".agents/skills/gh-stack/**",
-		".agents/skills/technical-documentation/**",
 		"**/.impeccable/hook.cache.json",
 		"**/dist",
 		"**/node_modules",
