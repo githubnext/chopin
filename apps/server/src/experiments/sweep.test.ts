@@ -1,5 +1,5 @@
 import { mock } from "node:test";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { startExperimentSweeps } from "./sweep";
 
 test("a sweep skips a tick while busy and runs on the next tick after settling", async () => {
@@ -53,6 +53,33 @@ test("stopping the timer waits for the running sweep without starting another", 
 	} finally {
 		gate.resolve();
 		await stop();
+		mock.timers.reset();
+	}
+});
+
+test("reports a sweep delaying shutdown at 30 seconds and every 30 seconds until it finishes", async () => {
+	mock.timers.enable({ apis: ["setInterval"] });
+	let pending = Promise.withResolvers<void>();
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	let stop = startExperimentSweeps(() => pending.promise, 15_000);
+	try {
+		mock.timers.tick(15_000);
+		let stopped = stop();
+		mock.timers.tick(29_999);
+		expect(warn).not.toHaveBeenCalled();
+		mock.timers.tick(1);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toMatch(/experiment sweep.*experiment_sweep_drain_ms=\d+/);
+		mock.timers.tick(30_000);
+		expect(warn).toHaveBeenCalledTimes(2);
+		pending.resolve();
+		await stopped;
+		mock.timers.tick(30_000);
+		expect(warn).toHaveBeenCalledTimes(2);
+	} finally {
+		pending.resolve();
+		await stop();
+		warn.mockRestore();
 		mock.timers.reset();
 	}
 });
