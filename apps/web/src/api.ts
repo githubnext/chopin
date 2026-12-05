@@ -304,10 +304,10 @@ export async function resetAgent(id: string): Promise<void> {
 /**
  * How long signing out is asked for while the server answers it can't make it last yet: as long as
  * a writer's takeover can take, its lease's safety margin with room to spare. Never sooner than a
- * quarter second apart, nor more than 20 times.
+ * quarter second apart, nor more than 40 times: every try of a once-a-second Retry-After, with room.
  */
 const LOGOUT_WINDOW_MS = 30_000;
-const LOGOUT_TRIES = 20;
+const LOGOUT_TRIES = 40;
 
 /**
  * Signs out. A 503 is a server that can't make the sign-out last yet, as one handing over to the

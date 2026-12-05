@@ -64,11 +64,28 @@ describe("signing out", () => {
 		expect(refused).toHaveLength(1);
 	});
 
-	it("never asks again sooner than a quarter second, nor more than 20 times, whatever the server names", async () => {
+	it("asks once a second, as Chopin's own Retry-After says, through the whole 30 seconds of a takeover", async () => {
+		jest.useFakeTimers();
+		// The next writer signs out 25 seconds in: the 26th try.
+		let times = answering(asked =>
+			asked < 26 ? unavailable("1") : new Response(null, { status: 204 })
+		);
+		await settle(Api.logout());
+		expect(times).toHaveLength(26);
+		expect(times.at(-1)! - times[0]!).toBe(25_000);
+
+		// No writer ever does: it asks every second to the end of the window.
+		let refused = answering(() => unavailable("1"));
+		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 503 });
+		expect(refused).toHaveLength(31);
+		expect(refused.at(-1)! - refused[0]!).toBe(30_000);
+	});
+
+	it("never asks again sooner than a quarter second, nor more than 40 times, whatever the server names", async () => {
 		jest.useFakeTimers();
 		let times = answering(() => unavailable("0"));
 		await expect(settle(Api.logout())).rejects.toMatchObject({ status: 503 });
-		expect(times).toHaveLength(20);
+		expect(times).toHaveLength(40);
 		let gaps = times.slice(1).map((at, index) => at - times[index]!);
 		expect(Math.min(...gaps)).toBeGreaterThanOrEqual(250);
 	});
