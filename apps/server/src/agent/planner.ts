@@ -367,6 +367,12 @@ test under the rule it checks. The summary is plain text on one line. A
 \`Details\` sits in the plan or in a Callout, Column or Tab, never in another
 \`Details\`, and holds anything a Callout holds except a Callout.
 
+A Callout's \`fold\` is how many of its leading blocks stay in view while it is
+closed, the rest a click away for each reader: \`fold="0"\` shows only its
+title, such as an invariant stated in the title over the specification and model
+that check it. Without \`fold\` a Callout never folds. Keep an existing
+Callout's \`fold\` when you edit it.
+
 ${DIAGRAM_INTRO}
 quantitative — a cost model, a bound, a threshold — rather than spelling the
 arithmetic out in prose: \`$…$\` inline, and \`$$\` on its own lines around a

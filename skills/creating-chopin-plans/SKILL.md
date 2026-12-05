@@ -118,14 +118,19 @@ literal `<`. Neither `Figure` nor `Caption` takes an ID. A figure sits at the to
 callout, column, tab or disclosure, never in a list, quote or table. Chopin stores it indented two
 spaces, as it stores a callout's content.
 
-#### Disclosures
+#### Disclosures and folded callouts
 
 To keep blocks one click away, such as each test under the rule it checks, put them in a
 `<Details>` with a `summary`. Readers see the summary line and open the rest themselves; whether it
-is open is each reader's view, not the document's:
+is open is each reader's view, not the document's.
+
+A callout folds the same way. Its `fold` is how many of its leading blocks stay in view while it is
+closed: `fold="0"` shows only its title, so a card whose title states an invariant shows that
+statement and nothing else until a reader opens it; `fold="1"` to `fold="3"` keep that many blocks
+in view. Without `fold` a callout never folds. A caret moving into a closed callout opens it.
 
 ````mdx
-<Callout type="note" title="Invariant: only an admin can list promotions" fold="1">
+<Callout type="note" title="Invariant: only an admin can list promotions" fold="0">
 
 <Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">
 

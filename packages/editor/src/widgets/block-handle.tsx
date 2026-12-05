@@ -3,8 +3,8 @@
  * on a touch screen, beside blocks selected as blocks). Dragged, it moves the block, or every
  * selected block if it is one of them, to where a line shows it will land. Clicked, it selects the
  * block and opens its menu: Turn into, Add or Remove disclosure, Add or Remove caption for an image
- * or a fenced block, Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the
- * selected blocks or the block holding the caret.
+ * or a fenced block, Fold to title or Unfold for a callout, Duplicate and Delete. Mod+/ opens the
+ * same menu from the keyboard, for the selected blocks or the block holding the caret.
  *
  * The handle and the line are drawn on `body`, outside the editor's clipped and scrolled content,
  * at the block's place on screen. Nothing is written into the document until a drop.
@@ -24,6 +24,7 @@ import {
 	$createParagraphNode,
 	$createRangeSelection,
 	$getNodeByKey,
+	$getState,
 	$isElementNode,
 	$isParagraphNode,
 	$isRootNode,
@@ -32,7 +33,13 @@ import {
 	KEY_DOWN_COMMAND,
 } from "lexical";
 import { GripIcon } from "@chopin/icons";
-import { $isDetailsNode, $isFigureNode, $restate } from "@chopin/dialect";
+import {
+	$isCalloutNode,
+	$isDetailsNode,
+	$isFigureNode,
+	$restate,
+	calloutFoldState,
+} from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
 import { useTransitionPresence } from "../transition-presence";
@@ -40,6 +47,7 @@ import { $block, convertBlock } from "../toolbar/bubble";
 import { isApplePlatform, shortcut } from "../toolbar/shortcut";
 import { $plainBlock } from "./block-keys";
 import { $addCaption, $captionable, $removeCaption } from "./figure";
+import { $foldToTitle, $unfold } from "./callout-fold";
 import { $addDisclosure, $canDisclose, $removeDisclosure, OPEN_DETAILS_COMMAND } from "./details";
 import { $isBlockHost } from "./block-hosts";
 import { $liveRangeSelection } from "../live-selection";
@@ -55,6 +63,7 @@ import {
 
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { ListNode } from "@lexical/list";
+import type { CalloutNode } from "@chopin/dialect";
 import type { LexicalEditor, LexicalNode } from "lexical";
 import type { Block } from "../toolbar/bubble";
 
@@ -370,6 +379,20 @@ export function BlockHandlePlugin() {
 						},
 					}],
 				});
+			}
+			if ($isCalloutNode(only)) {
+				let fold = $getState(only, calloutFoldState);
+				let set = (change: (callout: CalloutNode) => void) => () => {
+					back();
+					editor.update(() => {
+						let [node] = blocks();
+						if ($isCalloutNode(node)) change(node);
+					});
+				};
+				let items: Item[] = [];
+				if (fold !== 0) items.push({ label: "Fold to title", run: set($foldToTitle) });
+				if (fold !== null) items.push({ label: "Unfold", run: set($unfold) });
+				groups.push({ items });
 			}
 			groups.push({
 				items: [

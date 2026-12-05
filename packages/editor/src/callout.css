@@ -168,7 +168,11 @@
 	margin-block-end: 0;
 }
 
-/* A folded callout keeps its leading blocks; each reader opens the rest for themselves. */
+/*
+ * A folded callout keeps its leading blocks, or none, its title alone; each reader opens the rest
+ * for themselves.
+ */
+.plan-content [data-fold-state="folded"][data-fold-lead="0"] > [data-plan-body],
 .plan-content [data-fold-state="folded"][data-fold-lead="1"] > [data-plan-body] > :nth-child(n+2),
 .plan-content [data-fold-state="folded"][data-fold-lead="2"] > [data-plan-body] > :nth-child(n+3),
 .plan-content [data-fold-state="folded"][data-fold-lead="3"] > [data-plan-body] > :nth-child(n+4) {
@@ -179,6 +183,7 @@
 	margin-block-end: 0;
 }
 
+.plan-content [data-fold-state="open"][data-fold-lead="0"] > [data-plan-body] > *,
 .plan-content [data-fold-state="open"][data-fold-lead="1"] > [data-plan-body] > :nth-child(n+2),
 .plan-content [data-fold-state="open"][data-fold-lead="2"] > [data-plan-body] > :nth-child(n+3),
 .plan-content [data-fold-state="open"][data-fold-lead="3"] > [data-plan-body] > :nth-child(n+4) {

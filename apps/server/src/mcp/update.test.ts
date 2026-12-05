@@ -197,6 +197,24 @@ describe("the MCP update protocol", () => {
 		expect(first.input.fingerprint).toBe(second.input.fingerprint);
 	});
 
+	it("takes a callout folded to its title, and refuses a fold past 3 with what fold takes", () => {
+		let card =
+			'<Callout type="note" title="Invariant: only an admin can list promotions" fold="0">\n'
+			+ '<Details summary="Scenario: a customer gets 403">\n\n```gherkin\nScenario: x\n```\n\n</Details>\n'
+			+ "</Callout>\n";
+		let prepared = prepareUpdate({ ...update, plan: card });
+		if (!prepared || !("input" in prepared)) throw new Error(JSON.stringify(prepared));
+		expect(prepared.input.plan).toMatch(
+			/^<Callout id="[A-Z0-9]{26}" type="note" title="Invariant: only an admin can list promotions" fold="0">\n/,
+		);
+		expect(prepareUpdate({ ...update, plan: card.replace('fold="0"', 'fold="4"') })).toEqual({
+			issues: [expect.objectContaining({
+				code: "bad-attribute-value",
+				message: "`Callout.fold` must be an integer from 0 to 3",
+			})],
+		});
+	});
+
 	/**
 	 * The newer URL rules judge what a change introduces, and only the stored
 	 * document can say that, so preparing an update must not apply them blind.

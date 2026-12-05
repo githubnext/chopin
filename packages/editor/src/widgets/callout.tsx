@@ -44,7 +44,7 @@ type Callout = {
 	key: string;
 	type: CalloutType;
 	title: string;
-	fold: number;
+	fold: number | null;
 	blocks: number;
 };
 
@@ -94,7 +94,7 @@ function $carets(): ReadonlyMap<NodeKey, number> {
 	if (!$isRangeSelection(selection)) return NO_CARETS;
 	let carets = new Map<NodeKey, number>();
 	for (let at: LexicalNode = selection.anchor.getNode(), parent = at.getParent(); parent;) {
-		if ($isCalloutNode(parent) && $getState(parent, calloutFoldState)) {
+		if ($isCalloutNode(parent) && $getState(parent, calloutFoldState) !== null) {
 			carets.set(parent.getKey(), at.getIndexWithinParent());
 		}
 		at = parent;
@@ -397,7 +397,7 @@ export function CalloutPlugin() {
 		if (open) {
 			editor.update(() => {
 				let at = $carets().get(callout.key);
-				if (at !== undefined && at >= callout.fold) $setSelection(null);
+				if (at !== undefined && callout.fold !== null && at >= callout.fold) $setSelection(null);
 			});
 		}
 	};
