@@ -291,11 +291,17 @@ export type ChatProps = {
 		os: RunnerOs;
 		fixed: boolean;
 		phase?: Session.Runner["phase"];
+		/** The person asked for the machine from this page, so the light may show for it. */
+		asked?: boolean;
 		onChooseOs: (os: RunnerOs) => void;
 		onNewDocument: (os: RunnerOs) => void;
 	};
 	/** What the transcript tells the banner: a reply running, its size, and whether it is current. */
 	onTranscript?: (facts: TranscriptFacts) => void;
+	/** Told when the person sends chopin a message: their own ask for the document's machine. */
+	onAsk?: () => void;
+	/** Told when the ask ends here: a refused send or a failed reply takes the strip's place. */
+	onAskEnded?: () => void;
 };
 
 /** How long a message the server turned down for a passing trouble is left before it is sent again. */
@@ -383,6 +389,8 @@ export function Chat(
 		plannerPlace,
 		runner,
 		onTranscript,
+		onAsk,
+		onAskEnded,
 		build,
 		onShowBuild,
 		onResearch,
@@ -559,6 +567,8 @@ export function Chat(
 	// chopin's ephemeral row: a message to it it could not take, said to this person alone.
 	let [note, setNote] = useState<{ text: string; code: string; ts: number }>();
 	let noteRefusal = (failure: SendFailure & { code?: string; reason?: string }) => {
+		// A message refused is no ask: a start someone else asks for stays dark here.
+		onAskEnded?.();
 		// No machine will start the session, whatever the room has said of it yet.
 		if (failure.reason === "no-machine") session?.onRefused();
 		if (!refusedByChopin(failure.code)) return;
@@ -1165,6 +1175,7 @@ export function Chat(
 				// says Sending until the server has it. A machine that is away, or a turn that cannot
 				// take it, refuses it and puts the draft back so nothing typed is lost.
 				setSendError(undefined);
+				onAsk?.();
 				dispatchOutbox({
 					kind: "add",
 					item: {
@@ -1205,6 +1216,7 @@ export function Chat(
 		keepDraft(room, handle, submitted);
 		setSubmitting(true);
 		setSendError(undefined);
+		if (agent && (addressesPlanner(payload) || alone)) onAsk?.();
 
 		if (!agent && addressesPlanner(payload)) {
 			setUnanswered(current => ({
@@ -1314,6 +1326,7 @@ export function Chat(
 					setSendError(failure);
 					noteRefusal(failure);
 				} else {
+					onAskEnded?.();
 					dispatchOutbox({
 						kind: "refuse",
 						id,
@@ -1561,12 +1574,18 @@ export function Chat(
 	// The light on the composer's edge: only while the strip it stands beside is drawn, so the words
 	// say what the light shows, and out the moment the strip warns, fails or goes. A refused send or
 	// a failed reply in the strip's place is a failure: the light goes out without the ready ring.
+	// A refused send or a failed reply ends the ask, so a start someone else asks for stays dark here.
+	let askFailed = !!runner?.asked && (slot.lead === "send" || slot.lead === "failure");
+	useEffect(() => {
+		if (askFailed) onAskEnded?.();
+	}, [askFailed, onAskEnded]);
 	let light = useMachineLight(
 		machineLight({
 			phase: runner?.phase,
 			tone: slotTone(slot, strip),
 			arrived: plannerPlace === "attached",
 			connected,
+			asked: !!runner?.asked,
 		}),
 	);
 	let leadNode = slot.lead === "send" && sendBanner

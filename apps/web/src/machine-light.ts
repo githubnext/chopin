@@ -6,9 +6,11 @@ import type { SessionTone } from "./session-status";
 
 /**
  * The light that travels the edge of what waits for the document's machine (Chat's composer, a
- * queued build's card) while the server says the machine is on its way: `waiting` in line, or
- * under way (`starting`, `connecting`). Only the server's runner phase (`session:runner`) moves
- * it, never a timer.
+ * comment sent to chopin, a queued build's card) while the server says the machine is on its way:
+ * `waiting` in line, or under way (`starting`, `connecting`). It starts only from the person's own
+ * ask in this page (a message or comment sent to chopin, Build, Retry), never because the page
+ * opened, reconnected or the document was edited; then only the server's runner phase
+ * (`session:runner`) moves it, never a timer.
  */
 export type MachineLight = "waiting" | "starting" | "connecting";
 
@@ -28,21 +30,26 @@ export type MachineFacts = {
 	arrived: boolean;
 	/** The room's socket is connected now, so what it last said of the machine is current. */
 	connected: boolean;
+	/** The person asked for the machine from this page, and that ask hasn't ended. */
+	asked: boolean;
 };
 
 /**
  * Whether the light is on, and whether a light going out now goes out as the machine being ready.
- * The light is on while the room is connected, the machine is on its way, the words say so in the
- * neutral tone, and nothing has arrived. It goes out as ready only while the room is connected,
+ * The light is on while the person's ask stands, the room is connected, the machine is on its way,
+ * the words say so in the neutral tone, and nothing has arrived. It goes out as ready only while
+ * the room is connected,
  * the machine or the work says so, and no word warns or says it failed, so a failure or a lost
  * connection never plays the ready ring.
  */
 export function machineLight(
-	{ phase, tone, arrived, connected }: MachineFacts,
+	{ phase, tone, arrived, connected, asked }: MachineFacts,
 ): { light?: MachineLight; ready: boolean } {
 	if (!connected) return { ready: false };
 	let ready = (phase === "ready" || arrived) && tone !== "warning" && tone !== "danger";
-	if (phase === "ready" || phase === undefined || tone !== "neutral" || arrived) return { ready };
+	if (!asked || phase === "ready" || phase === undefined || tone !== "neutral" || arrived) {
+		return { ready };
+	}
 	return { light: phase, ready };
 }
 
@@ -53,13 +60,15 @@ export function machineLight(
  * ready machine, waiting for room on it, and that is no arrival.
  */
 export function buildCardLight(
-	{ phase, build, tone, connected }: {
+	{ phase, build, tone, connected, asked }: {
 		phase: Session.Runner["phase"] | undefined;
 		/** The state of the build the card shows, if one is under way or queued. */
 		build: BuildRequest["state"] | undefined;
 		/** The tone of the card's placement line, where it has one. */
 		tone: SessionTone | undefined;
 		connected: boolean;
+		/** The person asked for this build from this page: they pressed Build, and it is theirs. */
+		asked: boolean;
 	},
 ): { light?: MachineLight; ready: boolean } {
 	let started = build === "starting" || build === "running";
@@ -68,6 +77,7 @@ export function buildCardLight(
 		tone: build === "queued" ? tone ?? "neutral" : undefined,
 		arrived: started,
 		connected,
+		asked,
 	});
 	return { ...facts, ready: started && facts.ready };
 }

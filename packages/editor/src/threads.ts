@@ -72,6 +72,11 @@ export type ThreadView = {
 	 * ended without finishing. Absent once it finished, or if it never started.
 	 */
 	planner?: "working" | "stopped" | "failed" | "off";
+	/**
+	 * The light on its reply's edge while the document's machine starts for a note this person sent
+	 * to Chopin on it (`ThreadStore.lightReply`), or `ready`, the ring that settles once it is ready.
+	 */
+	light?: "waiting" | "starting" | "connecting" | "ready";
 };
 
 /**
@@ -134,6 +139,10 @@ export class ThreadStore {
 	/** Threads whose card, or whose block's list, is open. */
 	#opened: string[] = [];
 	#error: string | undefined;
+	/** The thread whose reply draws the machine's light, and what it draws. */
+	#light: { thread: string; drawn: NonNullable<ThreadView["light"]> } | undefined;
+	/** Who hears that this person sent a note to Chopin that Chopin will take up. */
+	#asks = new Set<(thread: string) => void>();
 	/**
 	 * Which card the reader last asked to be taken to, and how far along it.
 	 *
@@ -152,6 +161,20 @@ export class ThreadStore {
 	};
 
 	snapshot = (): ThreadState => this.#state;
+
+	/** Calls `listener` with the thread each time this person sends Chopin a note it will take up. */
+	onAsk(listener: (thread: string) => void): () => void {
+		this.#asks.add(listener);
+		return () => this.#asks.delete(listener);
+	}
+
+	/** Draws the machine's light on `thread`'s reply, or on none. */
+	lightReply(thread: string | undefined, drawn: ThreadView["light"]): void {
+		let next = thread && drawn ? { thread, drawn } : undefined;
+		if (next?.thread === this.#light?.thread && next?.drawn === this.#light?.drawn) return;
+		this.#light = next;
+		this.refresh();
+	}
 
 	attach(editor: LexicalEditor | undefined): void {
 		if (this.#editor && this.#editor !== editor) unpaint(this.#editor);
@@ -259,6 +282,7 @@ export class ThreadStore {
 	#sent(id: string, planner: Comment.Planner | undefined): void {
 		if (!planner) return;
 		this.#planner.set(id, planner === "off" ? "off" : "working");
+		if (planner !== "off") { for (let ask of this.#asks) ask(id); }
 	}
 
 	/** Chopin started, finished or stopped working on a thread. */
@@ -557,6 +581,7 @@ export class ThreadStore {
 						quote: thread.quote ?? anchors?.subject.quote ?? "",
 						...(first && editor ? { at: order(editor, first.anchorKey) } : {}),
 						...(this.#planner.has(thread.id) ? { planner: this.#planner.get(thread.id) } : {}),
+						...(this.#light?.thread === thread.id ? { light: this.#light.drawn } : {}),
 					});
 
 					// Accepted threads render through their inline Decision instead.
