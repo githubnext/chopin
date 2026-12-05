@@ -140,6 +140,38 @@ describe("encrypted hosted sessions", () => {
 		expect(Math.max(...reads.values())).toBe(1);
 	});
 
+	it("takes the token the last writer stored when its own refresh token was spent across a hand-over, rather than ending the login", async () => {
+		let { storage, issued, clock, advance } = await fixture();
+		// GitHub's refresh tokens are single-use: each refresh spends the one it was given.
+		let live = new Set([grant.refreshToken]);
+		let issuedTokens = 0;
+		let refresh = async (refreshToken: string): Promise<GitHubTokenGrant> => {
+			if (!live.delete(refreshToken)) {
+				throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+			}
+			let next = `ghr_rotated_${++issuedTokens}`;
+			live.add(next);
+			return { ...grant, accessToken: `ghu_rotated_${issuedTokens}`, refreshToken: next };
+		};
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh });
+		let request = new Request(`${persistence.origin}/api/session`, {
+			headers: {
+				cookie: `${leaving.cookieName}=${issued.cookie.split(";", 1)[0]!.split("=")[1]}`,
+			},
+		});
+		expect(await leaving.authenticate(request)).toBeDefined();
+		// The next writer takes over and restores the login, as it was then.
+		let taking = new Sessions(storage, true, clock, { persistence, refresh });
+		expect(await taking.restoreSealed()).toBe(1);
+		// The leaving writer's refresh, begun before the hand-over, lands after it and is stored.
+		advance(grant.accessExpiresIn * 1_000);
+		expect((await leaving.forUser("U_test"))?.access.token).toBe("ghu_rotated_1");
+		// The taking writer's own refresh token is spent: it reads what was stored and goes on.
+		expect((await taking.forUser("U_test"))?.access.token).toBe("ghu_rotated_1");
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);
