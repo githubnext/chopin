@@ -18,7 +18,13 @@ const KEY = "https://chopin-prod.vault.azure.net/keys/github-app/0123456789abcde
 /** What a SHA-256 RSASSA-PKCS1-v1_5 signature puts before the digest (RFC 8017, 9.2). */
 const SHA256_DIGEST_INFO = Buffer.from("3031300d060960864801650304020105000420", "hex");
 
-type Asked = { url: URL; method: string; headers: Headers; body?: Record<string, unknown> };
+type Asked = {
+	url: URL;
+	method: string;
+	headers: Headers;
+	body?: Record<string, unknown>;
+	init?: RequestInit;
+};
 
 /**
  * A Key Vault that holds one RSA key and signs digests with it, answering `status` instead where a
@@ -36,6 +42,7 @@ function vault(options: { statuses?: number[]; token?: string } = {}) {
 			method: init?.method ?? "GET",
 			headers: new Headers(init?.headers),
 			...(body ? { body } : {}),
+			...(init ? { init } : {}),
 		});
 		if (url.hostname === "169.254.169.254") {
 			return Response.json({
@@ -111,6 +118,7 @@ describe("the server's managed identity", () => {
 		expect(asked[0]!.url.searchParams.get("resource")).toBe("https://vault.azure.net");
 		expect(asked[0]!.url.searchParams.get("client_id")).toBe("client-1");
 		expect(asked[0]!.headers.get("metadata")).toBe("true");
+		expect((asked[0]!.init as { proxy?: unknown }).proxy).toBe(false);
 		await token("https://vault.azure.net");
 		expect(asked).toHaveLength(1);
 	});
@@ -127,6 +135,7 @@ describe("the server's managed identity", () => {
 					url: new URL(String(input)),
 					method: "GET",
 					headers: new Headers(init?.headers),
+					...(init ? { init } : {}),
 				});
 				return Response.json({ access_token: "app-token", expires_on: "4102444800" });
 			},
@@ -135,6 +144,7 @@ describe("the server's managed identity", () => {
 		expect(asked[0]!.url.origin + asked[0]!.url.pathname).toBe("http://localhost:42356/msi/token");
 		expect(asked[0]!.url.searchParams.get("api-version")).toBe("2019-08-01");
 		expect(asked[0]!.headers.get("x-identity-header")).toBe("secret-header");
+		expect((asked[0]!.init as { proxy?: unknown }).proxy).toBe(false);
 	});
 
 	it("asks again for a token five minutes before it expires, and after a failure", async () => {
@@ -233,5 +243,55 @@ describe("a key in Key Vault", () => {
 			expect(error.message).toContain("names a key other than github-app");
 		}
 		expect(asked).toHaveLength(0);
+	});
+});
+
+/** A 200 whose body stops after `prefix`, as when the connection drops midway. */
+function cutOff(prefix: string): Response {
+	return new Response(
+		new ReadableStream({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(prefix));
+				controller.error(new Error("connection reset"));
+			},
+		}),
+		{ status: 200 },
+	);
+}
+
+describe("an answer cut off midway", () => {
+	it("from the identity endpoint is a passing failure, not a refusal", async () => {
+		let token = managedIdentityToken({ env: {}, fetch: async () => cutOff('{"access_tok') });
+		let error = await failure<KeyVaultError>(token("https://vault.azure.net"));
+		expect(error).toBeInstanceOf(KeyVaultError);
+		expect(error.transient).toBe(true);
+		expect(error.message).toBe(
+			"This host's managed identity endpoint stopped answering midway, so Chopin can't use Azure Key Vault yet.",
+		);
+	});
+
+	it("from Key Vault is a passing failure, tried again, and a whole answer that isn't one is final", async () => {
+		let answers = [cutOff('{"kid":"'), cutOff("{"), cutOff('{"value')];
+		let waits = 0;
+		let key = new KeyVaultKey(keyVaultKeyId(KEY, "SETTING"), async () => "t", {
+			fetch: async () => answers.shift()!,
+			wait: async () => void waits++,
+		});
+		let error = await failure<KeyVaultError>(key.sign("RS256", new Uint8Array(32)));
+		expect(error.transient).toBe(true);
+		expect(waits).toBe(2);
+		expect(error.message).toBe(
+			"Azure Key Vault chopin-prod.vault.azure.net stopped answering midway when asked to sign with key github-app.",
+		);
+
+		let whole = new KeyVaultKey(keyVaultKeyId(KEY, "SETTING"), async () => "t", {
+			fetch: async () => new Response("not json", { status: 200 }),
+			wait: async () => {
+				throw new Error("waited on a final answer");
+			},
+		});
+		let final = await failure<KeyVaultError>(whole.sign("RS256", new Uint8Array(32)));
+		expect(final.transient).toBe(false);
+		expect(final.message).toContain("gave an answer Chopin can't read");
 	});
 });

@@ -179,6 +179,14 @@ export class GitHubAppClient implements GitHubApp {
 		return entry.value;
 	}
 
+	/** The numeric ID of the App GitHub takes this server's JWTs for. */
+	async app(): Promise<{ id: string }> {
+		let response = await this.#request("/app", await this.jwt());
+		let item = record(await response!.json().catch(() => undefined));
+		if (!item || !isId(item.id)) throw new GitHubError("GitHub returned an invalid App");
+		return { id: String(item.id) };
+	}
+
 	/**
 	 * Remembered for `INSTALLATION_CACHE_MS` once found and not suspended; a repository without one,
 	 * or a suspended one, is asked again each time, so installing or resuming the App takes effect at

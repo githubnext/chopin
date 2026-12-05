@@ -272,7 +272,7 @@ const config = load();
 const chatAttachmentLimits = attachmentLimits(config);
 /** The one decisions boundary, checked against Atomic's registry before anything starts. */
 const decide = await openDecisions(config);
-await checkAppKey(config.auth.app?.key);
+await checkAppKey(config.auth.app);
 harnessFor(config);
 const storage = createStorage(config.storage);
 const documentHistory = new DocumentHistory(storage);

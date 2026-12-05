@@ -146,6 +146,12 @@ describe("the key check as the server starts", () => {
 				throw error;
 			},
 		});
+	let signing: AppKey = { where: "key-vault", signRs256: async () => new Uint8Array(256) };
+	/** GitHub answering `GET /app` with `status` and, for a 200, App `id`. */
+	let github = (status: number, id = 4242) => async (input: string | URL | Request) => {
+		expect(new URL(String(input)).pathname).toBe("/app");
+		return status === 200 ? Response.json({ id, slug: "chopin" }) : new Response(null, { status });
+	};
 
 	it("stops the start with the fix when Key Vault refuses the key or doesn't have it", async () => {
 		let refused = keyFailing(
@@ -155,35 +161,77 @@ describe("the key check as the server starts", () => {
 				false,
 			),
 		);
-		await expect(checkAppKey(refused)).rejects.toThrow(
+		await expect(checkAppKey({ id: "4242", key: refused })).rejects.toThrow(
 			"GITHUB_APP_KEY_VAULT_KEY can't sign: Azure Key Vault v refused to sign with key k (HTTP 403). Give it sign.",
 		);
 	});
 
-	it("starts anyway, saying so, when Key Vault is busy or unreachable", async () => {
+	it("stops the start when GitHub doesn't take the vault's key as this App's", async () => {
+		await expect(
+			checkAppKey({ id: "4242", key: signing }, {
+				fetch: github(401),
+				api: "https://api.github.test",
+			}),
+		).rejects.toThrow(
+			"GitHub doesn't take the key GITHUB_APP_KEY_VAULT_KEY names as GitHub App 4242's (HTTP 401). "
+				+ "Import one of that App's private keys into the vault, or check GITHUB_APP_ID.",
+		);
+		await expect(
+			checkAppKey({ id: "4242", key: signing }, {
+				fetch: github(200, 77),
+				api: "https://api.github.test",
+			}),
+		).rejects.toThrow(
+			"GITHUB_APP_KEY_VAULT_KEY's key signs as GitHub App 77, not GITHUB_APP_ID 4242.",
+		);
+	});
+
+	it("starts when GitHub takes the key as this App's", async () => {
+		let lines: string[] = [];
+		await checkAppKey({ id: "4242", key: signing }, {
+			fetch: github(200),
+			api: "https://api.github.test",
+			log: line => lines.push(line),
+		});
+		expect(lines).toEqual([]);
+	});
+
+	it("starts anyway, saying so, when Key Vault or GitHub is busy or unreachable", async () => {
 		let lines: string[] = [];
 		await checkAppKey(
-			keyFailing(
-				new KeyVaultError(
-					"Chopin can't reach Azure Key Vault v to sign with key k.",
-					undefined,
-					true,
+			{
+				id: "4242",
+				key: keyFailing(
+					new KeyVaultError(
+						"Chopin can't reach Azure Key Vault v to sign with key k.",
+						undefined,
+						true,
+					),
 				),
-			),
-			line => lines.push(line),
+			},
+			{ log: line => lines.push(line) },
 		);
+		await checkAppKey({ id: "4242", key: signing }, {
+			fetch: github(503),
+			api: "https://api.github.test",
+			log: line => lines.push(line),
+		});
 		expect(lines).toEqual([
 			"chopin: the GitHub App's key can't be checked now - Chopin can't reach Azure Key Vault v to sign with key k.",
+			"chopin: GitHub can't confirm the GitHub App's key now - GitHub API rejected the request",
 		]);
 	});
 
 	it("checks nothing for a key file, which was read as the server loaded its settings", async () => {
 		let signed = false;
 		await checkAppKey({
-			where: "file",
-			signRs256: async () => {
-				signed = true;
-				return new Uint8Array();
+			id: "4242",
+			key: {
+				where: "file",
+				signRs256: async () => {
+					signed = true;
+					return new Uint8Array();
+				},
 			},
 		});
 		expect(signed).toBe(false);
