@@ -1,0 +1,660 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+	ClientDocuments,
+	connectPinned,
+	FETCHES_PER_MINUTE,
+	freshFor,
+	publicAddress,
+} from "./client-document";
+
+const ORIGIN = "https://chopin.test";
+const ID = "https://editor.example/oauth/client.json";
+const PUBLIC = "93.184.216.34";
+const DOCUMENT = {
+	client_id: ID,
+	client_name: "Editor",
+	redirect_uris: ["http://127.0.0.1/callback", "https://editor.example/callback"],
+	grant_types: ["authorization_code", "refresh_token"],
+	response_types: ["code"],
+	token_endpoint_auth_method: "none",
+};
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+
+function json(value: unknown, headers: Record<string, string> = {}, status = 200): Response {
+	return new Response(JSON.stringify(value), {
+		status,
+		headers: { "content-type": "application/json", ...headers },
+	});
+}
+
+/**
+ * Client documents on a made-up network: `answers` is what DNS says for each host, one list per
+ * question with the last repeated (Chopin's resolver is never asked twice in one fetch), and `serve`
+ * answers each connection.
+ */
+function network(
+	options: {
+		answers?: Record<string, string[][]>;
+		lookup?: (host: string) => Promise<string[]>;
+		serve?: (url: URL, address: string) => Response | Promise<Response>;
+	} = {},
+) {
+	let now = new Date("2026-09-01T09:00:00.000Z");
+	let lookups: string[] = [];
+	let connections: { url: string; address: string }[] = [];
+	let documents = new ClientDocuments({
+		origin: ORIGIN,
+		clock: () => now,
+		timeoutMs: 200,
+		lookup: async host => {
+			lookups.push(host);
+			if (options.lookup) return options.lookup(host);
+			let queue = options.answers?.[host] ?? [[PUBLIC]];
+			return queue.length > 1 ? queue.shift()! : queue[0]!;
+		},
+		connect: async (url, address) => {
+			connections.push({ url: url.href, address });
+			return (options.serve ?? (() => json(DOCUMENT)))(url, address);
+		},
+	});
+	return {
+		documents,
+		lookups,
+		connections,
+		advance(ms: number) {
+			now = new Date(now.getTime() + ms);
+		},
+	};
+}
+
+function numbered(index: number): string {
+	return `https://editor.example/clients/${index}.json`;
+}
+
+/** A body that sends `first` and then nothing, ever. */
+function stalled(first: string): ReadableStream<Uint8Array> {
+	return new ReadableStream({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(first));
+		},
+	});
+}
+
+describe("the addresses Chopin fetches app descriptions from", () => {
+	test("refuses private, loopback, link-local, shared, special-use and cloud platform addresses", () => {
+		for (
+			let address of [
+				"0.0.0.0",
+				"10.0.0.1",
+				"100.64.0.1",
+				"100.100.100.200",
+				"127.0.0.1",
+				"127.255.255.254",
+				"168.63.129.16",
+				"169.254.169.254",
+				"172.16.0.1",
+				"172.31.255.255",
+				"192.0.0.192",
+				"192.0.2.1",
+				"192.88.99.1",
+				"192.168.1.1",
+				"198.18.0.1",
+				"198.51.100.1",
+				"203.0.113.1",
+				"224.0.0.1",
+				"239.255.255.250",
+				"240.0.0.1",
+				"255.255.255.255",
+			]
+		) expect([address, publicAddress(address)]).toEqual([address, false]);
+	});
+
+	test("refuses IPv6 outside global unicast, and every IPv4 address written as IPv6", () => {
+		for (
+			let address of [
+				"::",
+				"::1",
+				"::ffff:127.0.0.1",
+				"::ffff:7f00:1",
+				"::ffff:10.0.0.1",
+				"::ffff:169.254.169.254",
+				"::ffff:8.8.8.8",
+				"::127.0.0.1",
+				"64:ff9b::a00:1",
+				"64:ff9b::808:808",
+				"64:ff9b:1::1",
+				"fc00::1",
+				"fd00::1",
+				"fd00:ec2::254",
+				"fe80::1",
+				"fec0::1",
+				"ff02::1",
+				"2001::1",
+				"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+				"2001:db8::1",
+				"2002:7f00:1::1",
+				"2002:a00:1::1",
+				"3fff::1",
+				"2620:4f:8000::1",
+			]
+		) expect([address, publicAddress(address)]).toEqual([address, false]);
+	});
+
+	test("refuses an address in any form but the one a resolver answers with", () => {
+		for (
+			let address of [
+				"",
+				"0177.0.0.1",
+				"017700000001",
+				"2130706433",
+				"0x7f.0.0.1",
+				"0x7f000001",
+				"127.1",
+				"127.0.1",
+				"1.2.3.4.5",
+				"08.8.8.8",
+				"256.1.1.1",
+				"[2606:4700::1]",
+				"fe80::1%eth0",
+				"2606:4700::1%1",
+				"::ffff:1.2.3",
+				"1:2:3:4:5:6:7:8:9",
+				"1:2:3:4:5:6:7:8::",
+				"12345::1",
+				":::1",
+				"2606:4700::1::2",
+				"example.com",
+			]
+		) expect([address, publicAddress(address)]).toEqual([address, false]);
+	});
+
+	test("allows public unicast addresses", () => {
+		for (
+			let address of [
+				"1.1.1.1",
+				"8.8.8.8",
+				PUBLIC,
+				"150.171.110.148",
+				"172.15.255.255",
+				"172.32.0.1",
+				"192.169.0.1",
+				"2606:4700:4700::1111",
+				"2001:4860:4860::8888",
+				"2a00:1450:4001:80b::200e",
+				"2600::1",
+			]
+		) expect([address, publicAddress(address)]).toEqual([address, true]);
+	});
+});
+
+describe("client ID metadata documents", () => {
+	test("reads the app's name and the redirect URIs Chopin takes from its document", async () => {
+		let { documents, lookups, connections } = network({
+			serve: () =>
+				json({
+					...DOCUMENT,
+					client_name: "  Editor\u0000\u202e  ",
+					redirect_uris: [
+						"http://127.0.0.1/callback",
+						"http://editor.example/callback",
+						"editor:/callback",
+						"https://editor.example/callback",
+						"https://editor.example/callback",
+					],
+				}),
+		});
+		expect(await documents.resolve(ID)).toEqual({
+			kind: "client",
+			client: {
+				id: ID,
+				name: "Editor",
+				redirectUris: ["http://127.0.0.1/callback", "https://editor.example/callback"],
+			},
+		});
+		expect(lookups).toEqual(["editor.example"]);
+		expect(connections).toEqual([{ url: ID, address: PUBLIC }]);
+	});
+
+	test("refuses a client ID it can't fetch exactly as written, without asking DNS", async () => {
+		let { documents, lookups } = network();
+		for (
+			let clientId of [
+				"http://editor.example/client.json",
+				"https://2130706433/client.json",
+				"https://0177.0.0.1/client.json",
+				"https://0x7f000001/client.json",
+				"https://127.1/client.json",
+				"https://127.0.0.1/client.json",
+				"https://169.254.169.254/latest/meta-data",
+				"https://[::1]/client.json",
+				"https://[::ffff:7f00:1]/client.json",
+				"https://[::ffff:127.0.0.1]/client.json",
+				"https://Editor.example/client.json",
+				"https://editor.example:443/client.json",
+				"https://editor.example:8443/client.json",
+				"https://editor.example",
+				"https://editor.example/",
+				"https://editor.example/a/../client.json",
+				"https://editor.example/%2e%2e/client.json",
+				"https://editor.example/./client.json",
+				"https://user@editor.example/client.json",
+				"https://user:pass@editor.example/client.json",
+				"https://editor.example/client.json?v=1",
+				"https://editor.example/client.json?",
+				"https://editor.example/client.json#app",
+				"https://editor.example\\client.json",
+				"https://localhost/client.json",
+				"https://metadata/computeMetadata",
+				"https://editor.example./client.json",
+				"https://chopin.test/client.json",
+				"https://chopin.test/mcp",
+				`https://editor.example/${"a".repeat(1_024)}`,
+			]
+		) {
+			let resolved = await documents.resolve(clientId);
+			expect([clientId, resolved.kind]).toEqual([clientId, "refused"]);
+		}
+		expect(lookups).toEqual([]);
+	});
+
+	test("connects only to the address it checked, so a changed DNS answer can't move it", async () => {
+		let { documents, lookups, connections, advance } = network({
+			answers: { "editor.example": [[PUBLIC], ["127.0.0.1"]] },
+			serve: () => json(DOCUMENT, { "cache-control": "max-age=60" }),
+		});
+		expect((await documents.resolve(ID)).kind).toBe("client");
+		expect(connections).toEqual([{ url: ID, address: PUBLIC }]);
+		advance(61 * SECOND);
+		expect(await documents.resolve(ID)).toMatchObject({ kind: "refused" });
+		// The second answer was asked for by a second fetch, and it connected nowhere.
+		expect(lookups).toEqual(["editor.example", "editor.example"]);
+		expect(connections).toEqual([{ url: ID, address: PUBLIC }]);
+	});
+
+	test("refuses a host with any address off the public internet, before connecting", async () => {
+		for (
+			let answer of [
+				[PUBLIC, "10.0.0.1"],
+				["10.0.0.1", PUBLIC],
+				["2606:4700::1", "::ffff:169.254.169.254"],
+				["::ffff:10.0.0.1"],
+				["64:ff9b::a00:1"],
+				["fd00::1"],
+				["fe80::1"],
+				["::1"],
+				["169.254.169.254"],
+				["168.63.129.16"],
+				["0.0.0.0"],
+				["100.64.0.1"],
+				["127.0.0.1"],
+				["fe80::1%eth0"],
+			]
+		) {
+			let { documents, connections } = network({ answers: { "editor.example": [answer] } });
+			let resolved = await documents.resolve(ID);
+			expect([answer, resolved]).toEqual([answer, {
+				kind: "refused",
+				why: "editor.example has an address that isn't on the public internet.",
+			}]);
+			expect(connections).toEqual([]);
+		}
+	});
+
+	test("tries IPv4 first, and the next checked address when one doesn't connect", async () => {
+		let { documents, connections } = network({
+			answers: { "editor.example": [["2606:4700::1", PUBLIC, "93.184.216.35"]] },
+			serve: (_url, address) => {
+				if (address === PUBLIC) throw new Error("connection refused");
+				return json(DOCUMENT);
+			},
+		});
+		expect((await documents.resolve(ID)).kind).toBe("client");
+		expect(connections.map(connection => connection.address)).toEqual([
+			PUBLIC,
+			"93.184.216.35",
+		]);
+	});
+
+	test("is unavailable when DNS fails or answers nothing, or no address connects", async () => {
+		let failing = network({ lookup: () => Promise.reject(new Error("ENOTFOUND")) });
+		expect(await failing.documents.resolve(ID)).toEqual({
+			kind: "unavailable",
+			why: "Chopin couldn't look up editor.example.",
+		});
+		let empty = network({ answers: { "editor.example": [[]] } });
+		expect((await empty.documents.resolve(ID)).kind).toBe("unavailable");
+		let down = network({
+			serve: () => {
+				throw new Error("connection refused");
+			},
+		});
+		expect(await down.documents.resolve(ID)).toEqual({
+			kind: "unavailable",
+			why: "Chopin couldn't reach editor.example.",
+		});
+	});
+
+	test("gives up after its time limit on DNS, a connection or a body that stalls", async () => {
+		let silent = network({ lookup: () => new Promise(() => {}) });
+		expect((await silent.documents.resolve(ID)).kind).toBe("unavailable");
+		let hanging = network({ serve: () => new Promise(() => {}) });
+		expect((await hanging.documents.resolve(ID)).kind).toBe("unavailable");
+		let slow = network({
+			serve: () =>
+				new Response(stalled(`{"client_id":"${ID}",`), {
+					headers: { "content-type": "application/json" },
+				}),
+		});
+		let started = performance.now();
+		expect(await slow.documents.resolve(ID)).toEqual({
+			kind: "unavailable",
+			why: "editor.example didn't send the whole description in time.",
+		});
+		expect(performance.now() - started).toBeLessThan(2_000);
+	});
+
+	test("never follows a redirect, to a private address or any other", async () => {
+		for (
+			let location of [
+				"http://169.254.169.254/latest/meta-data/",
+				"https://127.0.0.1/client.json",
+				"https://editor.example/other.json",
+			]
+		) {
+			let { documents, connections } = network({
+				serve: () => new Response(null, { status: 302, headers: { location } }),
+			});
+			expect(await documents.resolve(ID)).toEqual({
+				kind: "refused",
+				why:
+					`The app's description at ${ID} redirects elsewhere, and Chopin follows no redirect for it.`,
+			});
+			expect(connections).toEqual([{ url: ID, address: PUBLIC }]);
+		}
+	});
+
+	test("reads no more than 5 KB, whether or not the length is declared", async () => {
+		let large = JSON.stringify({ ...DOCUMENT, padding: "x".repeat(6 * 1_024) });
+		let declared = network({
+			serve: () =>
+				new Response(large, {
+					headers: { "content-type": "application/json", "content-length": `${large.length}` },
+				}),
+		});
+		expect((await declared.documents.resolve(ID)).kind).toBe("refused");
+
+		let pulled = 0;
+		let streamed = network({
+			serve: () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							pulled++;
+							controller.enqueue(new TextEncoder().encode("x".repeat(1_024)));
+						},
+					}),
+					{ headers: { "content-type": "application/json" } },
+				),
+		});
+		expect(await streamed.documents.resolve(ID)).toEqual({
+			kind: "refused",
+			why: `The app's description at ${ID} is larger than 5 KB.`,
+		});
+		// It stopped reading at the limit: an endless body is never read to its end.
+		expect(pulled).toBeLessThan(10);
+	});
+
+	test("refuses what isn't the app's own JSON description", async () => {
+		let cases: [string, () => Response][] = [
+			["another client_id", () => json({ ...DOCUMENT, client_id: "https://other.example/c.json" })],
+			["no client_id", () => json({ ...DOCUMENT, client_id: undefined })],
+			["HTML", () => new Response("<html></html>", { headers: { "content-type": "text/html" } })],
+			["no content type", () => new Response(JSON.stringify(DOCUMENT))],
+			[
+				"invalid JSON",
+				() => new Response("{", { headers: { "content-type": "application/json" } }),
+			],
+			["a list", () => json([DOCUMENT])],
+			["not found", () => json(DOCUMENT, {}, 404)],
+			["compressed", () => json(DOCUMENT, { "content-encoding": "gzip" })],
+			["no name", () => json({ ...DOCUMENT, client_name: " \u0000 " })],
+			["no redirect URIs", () => json({ ...DOCUMENT, redirect_uris: [] })],
+			[
+				"only unusable redirects",
+				() =>
+					json({ ...DOCUMENT, redirect_uris: ["http://editor.example/callback", "editor:/cb"] }),
+			],
+			["a client secret", () => json({ ...DOCUMENT, client_secret: "shh" })],
+			[
+				"a secret method",
+				() => json({ ...DOCUMENT, token_endpoint_auth_method: "client_secret_basic" }),
+			],
+			["a secret among methods", () =>
+				json({
+					...DOCUMENT,
+					token_endpoint_auth_method: undefined,
+					token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+				})],
+			["no public method", () =>
+				json({
+					...DOCUMENT,
+					token_endpoint_auth_method: undefined,
+					token_endpoint_auth_methods_supported: ["private_key_jwt"],
+				})],
+			[
+				"methods that disagree",
+				() => json({ ...DOCUMENT, token_endpoint_auth_methods_supported: ["private_key_jwt"] }),
+			],
+			["no code grant", () => json({ ...DOCUMENT, grant_types: ["client_credentials"] })],
+			["no code response", () => json({ ...DOCUMENT, response_types: ["token"] })],
+		];
+		for (let [name, serve] of cases) {
+			let { documents } = network({ serve });
+			let resolved = await documents.resolve(ID);
+			expect([name, resolved.kind]).toEqual([name, "refused"]);
+		}
+	});
+
+	test("takes a document that offers no method, or none among others", async () => {
+		for (
+			let document of [
+				{ ...DOCUMENT, token_endpoint_auth_method: undefined },
+				{
+					...DOCUMENT,
+					token_endpoint_auth_method: undefined,
+					token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+				},
+				{ ...DOCUMENT, grant_types: undefined, response_types: undefined },
+			]
+		) {
+			let { documents } = network({ serve: () => json(document) });
+			expect((await documents.resolve(ID)).kind).toBe("client");
+		}
+	});
+
+	test("is unavailable while the app's server fails, and refuses nothing for it", async () => {
+		for (let status of [500, 502, 503, 429, 408]) {
+			let { documents } = network({ serve: () => json({}, {}, status) });
+			expect(await documents.resolve(ID)).toEqual({
+				kind: "unavailable",
+				why: `editor.example answered ${status}.`,
+			});
+		}
+	});
+
+	test("keeps no error or invalid document, so the next request fetches again", async () => {
+		let answers = [
+			() => json(DOCUMENT, {}, 503),
+			() => json({ ...DOCUMENT, client_id: "https://other.example/c.json" }),
+			() => json(DOCUMENT),
+		];
+		let { documents, connections } = network({ serve: () => answers.shift()!() });
+		expect((await documents.resolve(ID)).kind).toBe("unavailable");
+		expect((await documents.resolve(ID)).kind).toBe("refused");
+		expect((await documents.resolve(ID)).kind).toBe("client");
+		expect(connections).toHaveLength(3);
+	});
+});
+
+describe("keeping client documents", () => {
+	test("keeps a document as long as its cache headers allow, between a minute and a day", () => {
+		let cases: [Record<string, string>, number][] = [
+			[{ "cache-control": "max-age=600" }, 600 * SECOND],
+			[{ "cache-control": "public, max-age=300" }, 300 * SECOND],
+			[{ "cache-control": "max-age=600, s-maxage=900" }, 900 * SECOND],
+			[{ "cache-control": "max-age=600", age: "100" }, 500 * SECOND],
+			[{ "cache-control": "max-age=600", age: "590" }, MINUTE],
+			[{ "cache-control": "max-age=5" }, MINUTE],
+			[{ "cache-control": "max-age=0" }, MINUTE],
+			[{ "cache-control": "max-age=forever" }, MINUTE],
+			[{ "cache-control": "no-store,no-cache,max-age=0" }, MINUTE],
+			[{ "cache-control": "private, max-age=600" }, MINUTE],
+			[{ "cache-control": "max-age=31536000" }, 24 * 60 * MINUTE],
+			[{}, 5 * MINUTE],
+			[{ expires: "Thu, 01 Jan 2099 00:00:00 GMT" }, 5 * MINUTE],
+		];
+		for (let [headers, fresh] of cases) {
+			expect([headers, freshFor(new Headers(headers))]).toEqual([headers, fresh]);
+		}
+	});
+
+	test("fetches a document again only once it is stale", async () => {
+		let { documents, connections, advance } = network({
+			serve: () => json(DOCUMENT, { "cache-control": "max-age=600" }),
+		});
+		await documents.resolve(ID);
+		advance(599 * SECOND);
+		expect((await documents.resolve(ID)).kind).toBe("client");
+		expect(connections).toHaveLength(1);
+		advance(2 * SECOND);
+		expect((await documents.resolve(ID)).kind).toBe("client");
+		expect(connections).toHaveLength(2);
+	});
+
+	test("asks once for a document many requests want at the same time", async () => {
+		let { documents, connections } = network();
+		let resolved = await Promise.all([documents.resolve(ID), documents.resolve(ID)]);
+		expect(resolved.map(each => each.kind)).toEqual(["client", "client"]);
+		expect(connections).toHaveLength(1);
+	});
+
+	test("fetches at most 60 documents a minute, and still answers from what it keeps", async () => {
+		let { documents, advance } = network({
+			serve: url => json({ ...DOCUMENT, client_id: url.href }),
+		});
+		for (let index = 0; index < FETCHES_PER_MINUTE; index++) {
+			expect((await documents.resolve(numbered(index))).kind).toBe("client");
+		}
+		expect(await documents.resolve(numbered(FETCHES_PER_MINUTE))).toEqual({
+			kind: "unavailable",
+			why: "Chopin is reading too many app descriptions right now.",
+		});
+		expect((await documents.resolve(numbered(0))).kind).toBe("client");
+		advance(MINUTE + SECOND);
+		expect((await documents.resolve(numbered(FETCHES_PER_MINUTE))).kind).toBe("client");
+	});
+});
+
+describe("the connection a document is fetched over", () => {
+	let directory = "";
+	/** A certificate for client.test, and one for other.test that a server sends by default. */
+	let client = { key: "", cert: "" };
+	let other = { key: "", cert: "" };
+
+	function certificate(host: string): { key: string; cert: string } {
+		let made = Bun.spawnSync([
+			"openssl",
+			"req",
+			"-x509",
+			"-newkey",
+			"ec",
+			"-pkeyopt",
+			"ec_paramgen_curve:prime256v1",
+			"-nodes",
+			"-keyout",
+			join(directory, `${host}.key`),
+			"-out",
+			join(directory, `${host}.pem`),
+			"-days",
+			"2",
+			"-subj",
+			`/CN=${host}`,
+			"-addext",
+			`subjectAltName=DNS:${host}`,
+		], { stderr: "pipe" });
+		expect(made.exitCode).toBe(0);
+		return {
+			key: readFileSync(join(directory, `${host}.key`), "utf8"),
+			cert: readFileSync(join(directory, `${host}.pem`), "utf8"),
+		};
+	}
+
+	beforeAll(() => {
+		directory = mkdtempSync(join(tmpdir(), "chopin-client-document-"));
+		client = certificate("client.test");
+		other = certificate("other.test");
+	});
+
+	afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+	/**
+	 * A TLS server at `address` that sends other.test's certificate unless the client names
+	 * client.test, and the Host each request sent.
+	 */
+	function serve(address: string) {
+		let hosts: string[] = [];
+		let server = Bun.serve({
+			hostname: address,
+			port: 0,
+			tls: [other, { serverName: "client.test", ...client }],
+			fetch(request) {
+				hosts.push(request.headers.get("host") ?? "");
+				return Response.json({ client_id: "https://client.test/app.json" });
+			},
+		});
+		return { server, hosts };
+	}
+
+	test("goes to the given address, naming and checking the URL's host in TLS", async () => {
+		for (let address of ["127.0.0.1", "::1"]) {
+			let { server, hosts } = serve(address);
+			try {
+				// client.test resolves nowhere: only the address given can have been reached.
+				let url = new URL(`https://client.test:${server.port}/app.json`);
+				let response = await connectPinned(url, address, AbortSignal.timeout(5_000), client.cert);
+				expect(response.status).toBe(200);
+				expect(await response.json()).toEqual({ client_id: "https://client.test/app.json" });
+				expect(hosts).toEqual([`client.test:${server.port}`]);
+			} finally {
+				server.stop(true);
+			}
+		}
+	});
+
+	test("refuses a trusted certificate for another host, and one it doesn't trust", async () => {
+		let { server, hosts } = serve("127.0.0.1");
+		try {
+			let signal = AbortSignal.timeout(5_000);
+			let trusted = `${client.cert}${other.cert}`;
+			await expect(
+				connectPinned(
+					new URL(`https://third.test:${server.port}/app.json`),
+					"127.0.0.1",
+					signal,
+					trusted,
+				),
+			).rejects.toThrow();
+			await expect(
+				connectPinned(new URL(`https://client.test:${server.port}/app.json`), "127.0.0.1", signal),
+			).rejects.toThrow();
+			expect(hosts).toEqual([]);
+		} finally {
+			server.stop(true);
+		}
+	});
+});

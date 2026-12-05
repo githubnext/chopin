@@ -6,9 +6,11 @@ import { ownOrigin } from "../auth/config";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
+import { ClientDocuments, clientName, documentUrlProblem, namesDocument } from "./client-document";
 import { DPOP_ALGORITHMS, readProof, STALE } from "./dpop";
 import { escaped, page, problem } from "./page";
 import { ACCESS_TOKEN_TYPE, EXCHANGE_PATHS, exchangeAsked, TOKEN_EXCHANGE } from "./exchange";
+import { loopback, parsed, redirectMatches, redirectProblem } from "./redirects";
 import { AGENT_SCOPES, BASELINE, granted, SCOPES } from "./scopes";
 import {
 	claimsAccessToken,
@@ -41,6 +43,7 @@ import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "../
 import type { DPoPProof } from "./dpop";
 import type { StorageAdapter } from "../storage/port";
 import type { ExchangeAudience, ExchangeRefusal, TokenExchange } from "./exchange";
+import type { DocumentFetching } from "./client-document";
 
 /** Consent needs a GitHub sign-in this recent. */
 export const FRESH_SIGN_IN_MS = 10 * 60_000;
@@ -52,10 +55,6 @@ const MAX_REDIRECT_URIS = 4;
 const MAX_CLIENT_ID_LENGTH = 1_024;
 /** How long a request waiting on a GitHub sign-in is kept. */
 const RESUME_MS = 10 * 60_000;
-/** A redirect URI a client registers: long enough for any app, short enough to carry in its ID. */
-const MAX_REDIRECT_LENGTH = 255;
-const MAX_NAME_LENGTH = 64;
-const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
 /** Device authorizations waiting across the store: past this many, a new one is refused for now. */
 const DEVICE_WAITING_LIMIT = 10_000;
 /** Device authorizations this process starts a minute. */
@@ -77,6 +76,8 @@ type Dependencies = {
 	 * sign-in that returns another GitHub account is refused, and nobody is signed in by it.
 	 */
 	signIn: (returnPath: string, expectedUser?: string) => Promise<Response>;
+	/** How apps that name themselves by URL are fetched; over the network by default. */
+	clientDocuments?: DocumentFetching;
 };
 
 /** The person a Chopin access token names, while its grant, their login and admission stand. */
@@ -120,8 +121,8 @@ export type OAuthServer = {
 };
 
 /**
- * A client as its ID says it registered. `key` is what it is stored and compared under: a digest
- * of its ID, the same size whatever the ID's.
+ * A client as its ID says it registered, or as the metadata document its ID names describes it.
+ * `key` is what it is stored and compared under: a digest of its ID, the same size whatever the ID's.
  */
 type Client = { id: string; key: string; name: string; redirectUris: string[]; device?: true };
 
@@ -220,49 +221,6 @@ function metadata(value: unknown): Response {
 			"x-content-type-options": "nosniff",
 		},
 	});
-}
-
-function parsed(value: string): URL | undefined {
-	try {
-		return new URL(value);
-	} catch {
-		return undefined;
-	}
-}
-
-function loopback(url: URL): boolean {
-	return url.protocol === "http:" && LOOPBACK.has(url.hostname);
-}
-
-/** Why `uri` can't be a redirect URI, or undefined when it can: HTTPS, or HTTP to loopback. */
-function redirectProblem(uri: string): string | undefined {
-	if (uri.length > MAX_REDIRECT_LENGTH) return "is too long";
-	// Exactly what will be compared later: no space, control character or anything a URL parser
-	// would quietly change.
-	if (!/^[\x21-\x7e]+$/.test(uri)) return "has spaces or characters a URL can't hold as typed";
-	let url = parsed(uri);
-	if (!url) return "isn't a URL";
-	if (url.hash || uri.includes("#")) return "has a fragment";
-	if (url.username || url.password) return "has a user name or password";
-	if (url.protocol !== "https:" && !loopback(url)) return "must use HTTPS or a loopback address";
-	return undefined;
-}
-
-/**
- * Whether `presented` is the registered redirect URI: the same string, or for a loopback
- * address the same in all but its port, as native apps pick a free port each time (RFC 8252).
- */
-function redirectMatches(registered: string, presented: string): boolean {
-	if (registered === presented) return true;
-	if (!/^[\x21-\x7e]+$/.test(presented)) return false;
-	let expected = parsed(registered);
-	let actual = parsed(presented);
-	if (!expected || !actual || !loopback(expected) || actual.href !== presented) return false;
-	return actual.protocol === expected.protocol
-		&& actual.hostname === expected.hostname
-		&& actual.pathname === expected.pathname
-		&& actual.search === expected.search
-		&& !actual.hash && !actual.username && !actual.password;
 }
 
 /**
@@ -405,6 +363,7 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		target === agentResource ? [...AGENT_SCOPES] : granted(requested);
 	/** Token exchange, once the server that mints launch tokens serves it, and the resources it issues for. */
 	let exchange: { mint: TokenExchange; resources: Map<string, ExchangeAudience> } | undefined;
+	let documents = new ClientDocuments({ ...dependencies.clientDocuments, origin, clock });
 	let consentKey = Buffer.from(
 		hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-consent:v1", 32),
 	);
@@ -442,6 +401,9 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		return createHmac("sha256", consentKey).update(JSON.stringify([
 			sessionId,
 			authorization.client.id,
+			// An app named by URL gives its own name, which may change between the page and the
+			// approval: the approval holds for the name the page showed.
+			authorization.client.name,
 			authorization.redirectUri,
 			authorization.redirectSent,
 			authorization.challenge,
@@ -494,18 +456,51 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		};
 	}
 
+	/**
+	 * The key a client ID's grants are kept under, for an ID Chopin issued or one naming a metadata
+	 * document, and whether it is the latter. Nothing is read: codes and grants bind the client.
+	 */
+	function known(
+		id: string | undefined,
+	): { key: string; byDocument: boolean; device?: true } | undefined {
+		if (id !== undefined && namesDocument(id)) {
+			return documentUrlProblem(id, origin) ? undefined : { key: clientKey(id), byDocument: true };
+		}
+		let client = registered(id);
+		return client && {
+			key: client.key,
+			byDocument: false,
+			...(client.device ? { device: true as const } : {}),
+		};
+	}
+
+	/**
+	 * The app an authorization request names: one that registered with Chopin, or one that names
+	 * itself by the URL of its metadata document, read from there now. A document that can't be
+	 * used gets a page, never an answer at a redirect URI it lists.
+	 */
+	async function named(clientId: string | undefined): Promise<Client | Response> {
+		if (clientId === undefined || !namesDocument(clientId)) {
+			return registered(clientId) ?? problem(
+				"This app isn't registered with Chopin",
+				"Ask the app to connect to Chopin again, so it registers itself first.",
+			);
+		}
+		let resolved = await documents.resolve(clientId);
+		if (resolved.kind === "client") return { ...resolved.client, key: clientKey(clientId) };
+		return resolved.kind === "refused"
+			? problem("Chopin can't use this app's description", resolved.why)
+			: problem(
+				"Chopin couldn't read this app's description",
+				`${resolved.why} Try again in a minute.`,
+				503,
+			);
+	}
+
 	/** Checks an authorization request in the order RFC 6749 4.1.2.1 asks. */
 	async function check(parameters: URLSearchParams): Promise<Checked> {
-		let client = registered(single(parameters, "client_id"));
-		if (!client) {
-			return {
-				kind: "page",
-				response: problem(
-					"This app isn't registered with Chopin",
-					"Ask the app to connect to Chopin again, so it registers itself first.",
-				),
-			};
-		}
+		let client = await named(single(parameters, "client_id"));
+		if (client instanceof Response) return { kind: "page", response: client };
 		let presented = single(parameters, "redirect_uri");
 		let redirectUri = presented === undefined && client.redirectUris.length === 1
 			? client.redirectUris[0]
@@ -666,8 +661,13 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 			.map(([name, value]) => `<input type="hidden" name="${name}" value="${escaped(value)}">`)
 			.join("");
 		let name = escaped(authorization.client.name);
+		let source = namesDocument(authorization.client.id)
+			? `<p class="muted">Chopin read this app's details from <strong>${
+				escaped(new URL(authorization.client.id).host)
+			}</strong>. The name is the one the app gives itself.</p>\n`
+			: "";
 		let body = `<h1>Connect ${escaped(midSentence(authorization.client.name))} to Chopin?</h1>
-<p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
+${source}<p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
 			escaped(resourceWords(authorization.resource))
 		}. It will be able to:</p>
 <ul>${
@@ -736,6 +736,7 @@ ${
 			token_endpoint_auth_methods_supported: ["none"],
 			revocation_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
+			client_id_metadata_document_supported: true,
 			dpop_signing_alg_values_supported: [...DPOP_ALGORITHMS],
 			scopes_supported: [...SCOPES, ...AGENT_SCOPES, "offline_access"],
 		}));
@@ -822,10 +823,7 @@ ${
 					: "A client using only the device grant registers no response_types",
 			);
 		}
-		let name = typeof metadata.client_name === "string"
-			// Shown on the consent page as plain text: no control characters, and short.
-			? metadata.client_name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, MAX_NAME_LENGTH)
-			: "";
+		let name = typeof metadata.client_name === "string" ? clientName(metadata.client_name) : "";
 		let now = clock();
 		let client = {
 			name: name || UNNAMED_APP,
@@ -1609,7 +1607,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 	/** A device client's poll: pending, slow down, denied, expired, or its tokens, once. */
 	async function redeemDevice(
 		form: URLSearchParams,
-		client: Client,
+		client: Pick<Client, "key" | "device">,
 		proof: DPoPProof | undefined,
 	): Promise<Response> {
 		if (!client.device) {
@@ -1702,8 +1700,21 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		if (form instanceof Response) return form;
 		// The machine's own token authenticates an exchange (RFC 8693 section 2.1): no client is.
 		if (single(form, "grant_type") === TOKEN_EXCHANGE) return await exchanged(form, request);
-		let client = registered(single(form, "client_id"));
+		let client = known(single(form, "client_id"));
 		if (!client) return oauthError("invalid_client", "Unknown client_id", 401);
+		if (
+			client.byDocument
+			&& (form.has("client_secret") || form.has("client_assertion")
+				|| request.headers.has("authorization"))
+		) {
+			// Such an app is a public client, so a request that authenticates it is refused, as the
+			// client ID metadata document draft asks.
+			return oauthError(
+				"invalid_client",
+				"This app's token requests carry no client authentication",
+				401,
+			);
+		}
 		let dpop = await readProof(request, `${origin}/oauth/token`, clock());
 		if (dpop.kind === "invalid") return oauthError("invalid_dpop_proof", dpop.description);
 		let proof = dpop.kind === "valid" ? dpop.proof : undefined;
@@ -1857,7 +1868,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		let form = await formBody(request);
 		if (form instanceof Response) return form;
 		let token = single(form, "token");
-		let client = registered(single(form, "client_id"));
+		let client = known(single(form, "client_id"));
 		if (!token) return oauthError("invalid_request", "token is required");
 		let now = clock();
 		let dpop = await readProof(request, `${origin}/oauth/revoke`, now);
