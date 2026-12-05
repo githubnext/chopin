@@ -2277,6 +2277,7 @@ test("every connector route writes or hands back what a machine's token asks for
 				open: async () => ({ login: "r_login", url: "postgresql://r_login@db/x", password: "p" }),
 				endSlot: async () => {},
 				end: async (_machineId: string, login: string) => void ended.push(login),
+				withdrawn: async () => {},
 			} as never,
 			ai: () =>
 				({
@@ -2296,6 +2297,9 @@ test("every connector route writes or hands back what a machine's token asks for
 					},
 					async endHeld() {
 						return true;
+					},
+					async endOwnedBy() {
+						return 0;
 					},
 				}) as unknown as AiCredentials,
 			planners: new Proxy({}, {
