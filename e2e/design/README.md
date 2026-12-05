@@ -34,10 +34,7 @@ Update screenshot baselines only when a visual change is intentional and matches
 
 ### Before you begin
 
-You need the following:
-
-- Docker installed and running locally.
-- Any visual or token changes committed or staged against `apps/web/DESIGN.md` and `packages/visuals/theme.css`.
+Make sure Docker is installed and running locally, and confirm your visual or token changes match `apps/web/DESIGN.md` and `packages/visuals/theme.css`.
 
 ### Inspect and update snapshots
 

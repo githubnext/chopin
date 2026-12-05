@@ -43,7 +43,7 @@ Verify the v2 loader and manifests offline:
 bun test evals/datasets/input.test.ts evals/datasets/v2.test.ts
 ```
 
-This command reads only tracked files and makes no network requests. `loadCase` verifies file size and SHA-256 before parsing, and unknown, invalid, or reserved IDs fail before any file reads. The original [`input.ts`](input.ts) and [`import-development.py`](import-development.py) remain for historical reproduction from an archived checkout and aren't required for v2 or its tests.
+This command reads only tracked files and makes no network requests. `loadCase` verifies file size and SHA-256 before parsing, and unknown IDs and the IDs of validation and reserved episodes fail before any file is read. The original [`input.ts`](input.ts) and [`import-development.py`](import-development.py) remain for historical reproduction from an archived checkout and aren't required for v2 or its tests.
 
 ## Known boundaries
 

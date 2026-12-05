@@ -61,11 +61,11 @@ After adding cases, re-run the holdout check:
 python3 -I evals/datasets/decisions-v1/tools/holdout_check.py URLS_FILE
 ```
 
-Replace `URLS_FILE` with the path to a newline-delimited list of candidate URLs.
+Replace `URLS_FILE` with the path to a file that lists the holdout thread URLs, one GitHub URL per line. The holdout list isn't committed.
 
 ## Document records
 
-[`documents/decisions.jsonl`](documents/decisions.jsonl) holds 41 decision records written from complete files in public repositories. The following table breaks them down by source:
+[`documents/decisions.jsonl`](documents/decisions.jsonl) holds 41 decision records an earlier cloud session wrote from complete files in public repositories. The following table breaks them down by source:
 
 | Source                                                     | Records |
 | ---------------------------------------------------------- | ------: |
@@ -85,7 +85,7 @@ Because these records come from documents rather than threads, they have no case
 - Formats each gap as `cluster: detail` using this corpus's cluster names where they match, dropping v0's extra fields (`gapTags`, `personaRelevance`, `contentKind`, `kruchtenKind`, and `codingPass`).
 - Keeps counts a document can't supply (`participants.count`, `durationDays`, and `comments`) as `null` where v0 left them `null`.
 
-Two scripts fetch and validate the source documents:
+The records are paraphrases written by the cloud session. Two scripts fetch and validate the source documents:
 
 - [`documents/fetch_docs.py`](documents/fetch_docs.py): Fetches all 72 distinct source documents through `gh api` into the git-ignored `.cache/decisions/docs/` (reading PEPs from `python/peps`).
 - [`documents/validate.py`](documents/validate.py): Runs the main validator's record checks with only the preceding document-record differences allowed, and fails on any run of eight or more consecutive words copied from the source documents.
@@ -186,7 +186,7 @@ Keep these corpus limits in mind when running analyses:
 To rebuild and validate the corpus from cached sources, run:
 
 ```bash
-python3 -I evals/datasets/decisions-v1/tools/fetch.py URLS        # cached, idempotent
+python3 -I evals/datasets/decisions-v1/tools/fetch.py URL ...     # cached, idempotent
 python3 -I evals/datasets/decisions-v1/tools/normalise.py
 python3 -I evals/datasets/decisions-v1/tools/assemble.py          # requires .cache/decisions/ann/
 python3 -I evals/datasets/decisions-v1/tools/package.py
@@ -197,6 +197,6 @@ python3 -I evals/datasets/decisions-v1/analysis/analyse_corpus.py
 bun test evals/datasets                                           # structural checks, no cache required
 ```
 
-Replace `URLS` with one or more GitHub issue, PR, or discussion URLs.
+Replace `URL` with one or more GitHub issue, PR, or discussion URLs.
 
 The annotation files in `.cache/decisions/ann/` aren't committed; they contain only paraphrases already represented in `cases/` and `decisions.jsonl`.

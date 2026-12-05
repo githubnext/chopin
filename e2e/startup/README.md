@@ -19,7 +19,7 @@ bun node_modules/@playwright/test/cli.js test --config e2e/startup/playwright.co
 
 ## What the suite verifies
 
-Each test asserts one startup or lazy-loading invariant:
+The suite checks these behaviors:
 
 - Delayed or failed developer-feedback loading preserves interactive sign-in state.
 - Navigating without an open document loads no collaborative editor modules.
