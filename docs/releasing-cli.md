@@ -1,60 +1,88 @@
-# Releasing the chopin CLI
+# Release the chopin CLI
 
-The `chopin` CLI (`apps/connector`) compiles into five standalone executables (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`); pool VMs run `chopin-linux-x64` and `chopin-windows-x64.exe`. Pushing a `cli-v<version>` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds `apps/session-helper` (bundled into `chopin-windows-x64.exe`), compiles all binaries, scans Windows binaries with Microsoft Defender, generates SBOMs, waits for human approval, and publishes the GitHub release with `checksums.txt`, `install.sh`, and `install.ps1`.
+This guide shows maintainers how to configure the release environment and publish a new `chopin` CLI release. For pool VM image setup and CLI usage, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
 
-For pool VM image setup and CLI usage, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
+The `chopin` CLI (`apps/connector`) compiles into five standalone executables: `chopin-linux-x64`, `chopin-linux-arm64`, `chopin-darwin-x64`, `chopin-darwin-arm64`, and `chopin-windows-x64.exe`. Pool VMs run `chopin-linux-x64` and `chopin-windows-x64.exe`. Pushing a `cli-vVERSION` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds `apps/session-helper` (bundled into `chopin-windows-x64.exe`), compiles all five binaries, scans the Windows binaries with Microsoft Defender, generates Software Bills of Materials (SBOMs), waits for human approval, and publishes the GitHub release with `checksums.txt`, `install.sh`, and `install.ps1`.
 
-## One-time environment setup
+## Set up the release environment
 
-Publishing requires a protected GitHub Actions environment named `chopin-cli-release`. The workflow's `preflight` job blocks the release unless:
+Publishing requires a protected GitHub Actions environment named `chopin-cli-release`. The workflow's `preflight` job blocks the release unless all of these conditions hold:
 
-- `chopin-cli-release` exists;
-- at least one required reviewer is configured;
+- The `chopin-cli-release` environment exists.
+- At least one required reviewer is configured.
 - **Deployment branches and tags** allows only the tag pattern `cli-v*`.
 
-A repository administrator creates it once via **Settings > Environments** or `gh api`:
+### Before you begin
 
-```sh
-# 1. Look up reviewer IDs:
-gh api users/<login> --jq .id
-gh api orgs/githubnext/teams/<team-slug> --jq .id
+- Repository administrator access on `githubnext/chopin`
+- GitHub CLI (`gh`) signed in with admin permissions
 
-# 2. Create protected environment (use "Team" for a team):
-gh api --method PUT repos/githubnext/chopin/environments/chopin-cli-release --input - <<'EOF'
-{
-  "reviewers": [{ "type": "User", "id": <reviewer-id> }],
-  "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
-}
-EOF
+### Create the environment once
 
-# 3. Restrict deployments to cli-v* tags:
-gh api --method POST repos/githubnext/chopin/environments/chopin-cli-release/deployment-branch-policies \
-  -f name='cli-v*' -f type=tag
-```
+Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or run these commands:
 
-## Protocol compatibility
+1. Look up the numeric user or team ID of each reviewer:
 
-When a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` and update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (currently `{ min: 2, max: 8 }`, while sandbox enforcement requires protocol `>= 8` for pool work). A server rejects incompatible connectors and tells operators which `chopin` release to bake into the pool VM image.
+   ```bash
+   gh api users/GITHUB_LOGIN --jq .id
+   gh api orgs/githubnext/teams/TEAM_SLUG --jq .id
+   ```
 
-A running server advertises the version in `apps/connector/package.json` (unless `CONNECTOR_VERSION` overrides it) on `/api/connector/version`. Publish the CLI release before deploying a server whose `package.json` points to it, or pin `CONNECTOR_VERSION` to an already-published release.
+   Replace `GITHUB_LOGIN` or `TEAM_SLUG` with the reviewer's login or team slug.
+2. Create the protected environment (set `"type"` to `"Team"` for a team reviewer):
+
+   ```bash
+   gh api --method PUT repos/githubnext/chopin/environments/chopin-cli-release --input - <<'EOF'
+   {
+     "reviewers": [{ "type": "User", "id": REVIEWER_ID }],
+     "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true }
+   }
+   EOF
+   ```
+
+   Replace `REVIEWER_ID` with the numeric ID from step 1.
+3. Restrict deployments to `cli-v*` tags:
+
+   ```bash
+   gh api --method POST repos/githubnext/chopin/environments/chopin-cli-release/deployment-branch-policies \
+     -f name='cli-v*' -f type=tag
+   ```
+
+## Check protocol compatibility
+
+When a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` and update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 8 }`, while sandbox enforcement requires protocol `>= 8` for pool work). Servers reject incompatible connectors and report which `chopin` release to bake into the pool VM image.
+
+A running server advertises the version in `apps/connector/package.json` on `/api/connector/version` unless `CONNECTOR_VERSION` overrides it. Publish the CLI release before deploying a server whose `package.json` points to that version, or pin `CONNECTOR_VERSION` to an already-published release.
 
 ## Cut a release
 
-1. Update `version` in `apps/connector/package.json` and merge to `main` (tag mismatches fail immediately).
-2. Optional dry run: trigger **release-cli** manually from GitHub **Actions** with that version to build all binaries and run the Defender scan without publishing.
+### Before you begin
+
+- Write and tag-push access to `githubnext/chopin`
+- A required reviewer available to approve the `chopin-cli-release` deployment
+
+### Tag and publish
+
+1. Update `version` in `apps/connector/package.json` and merge the change to `main`. Tag mismatches fail the workflow immediately.
+2. Optional: Run a dry run by dispatching **release-cli** manually from GitHub **Actions** with that version to build all five binaries and run the Defender scan without publishing.
 3. Tag and push the merged commit:
 
-   ```sh
-   git tag cli-v0.2.0 <commit>
-   git push origin cli-v0.2.0
+   ```bash
+   git tag cli-vVERSION COMMIT_SHA
+   git push origin cli-vVERSION
    ```
 
-4. The workflow builds the five binaries, creates `checksums.txt`, scans `chopin-windows-x64.exe` and the bundled Windows helper binaries with Microsoft Defender (any detection fails the run), and uploads SPDX/CycloneDX SBOMs as `chopin-cli-sbom`.
-5. `preflight` checks `chopin-cli-release` rules; `publish` pauses for human approval.
-6. After approval, `publish` verifies checksums, attaches GitHub build provenance attestations, and publishes `cli-v0.2.0` (marked latest). Verify any downloaded binary with:
+   Replace the following:
+   - `VERSION`: the version string in `apps/connector/package.json`, for example `0.2.0`.
+   - `COMMIT_SHA`: the merged commit on `main`.
+4. Wait for the workflow to build all five binaries, generate `checksums.txt`, scan `chopin-windows-x64.exe` and its bundled helper binaries with Microsoft Defender (any detection fails the run), and upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
+5. Wait for `preflight` to pass and have a required reviewer approve the `publish` job in GitHub **Actions**.
+6. After `publish` completes, confirm the release by verifying the attestation of a downloaded binary:
 
-   ```sh
+   ```bash
    gh attestation verify chopin-linux-x64 -R githubnext/chopin
    ```
 
-If a run fails before release creation, delete the tag (`git push origin :refs/tags/cli-v0.2.0`), fix, and re-tag (or bump version). Never replace assets on an already-published release. Binaries are unsigned/unnotarized; `curl`/`irm` downloads avoid browser quarantine marks.
+   The command prints `Verification succeeded!`.
+
+If a run fails before creating the GitHub release, delete the tag (`git push origin :refs/tags/cli-vVERSION`), fix the failure, and re-tag or bump the version. Never replace assets on an already-published release. Released binaries aren't code-signed or notarized; downloading them with `curl` or `irm` avoids browser quarantine marks.
