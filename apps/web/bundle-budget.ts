@@ -59,9 +59,12 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // Starting a reopened document's first screen at once, beside the session request (its code loads
 // apart), with the early open, measures 265,228 B raw and 84,349 B gzip locally; allow about 400 B
 // raw and 200 B gzip above the container build, whose gzip runs about 870 B above the local one.
+// Signing out that waits out a writer's takeover, once at a time, saying so with the menu and the
+// drawer closed, measures 265,771 B raw and 84,559 B gzip locally; allow about 330 B raw and 200 B
+// gzip above the container build, whose gzip runs about 870 B above the local one.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 85_450,
-	raw: 265_660,
+	gzip: 85_630,
+	raw: 266_100,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own
