@@ -751,7 +751,7 @@ export interface RepositoryLoginStore {
 	 * Keeps a new login unless its slot (`key`) has one, and returns the one kept for the slot;
 	 * missing for no such machine, a conflict for a role another slot keeps.
 	 */
-	claim(record: StoredRepositoryLogin): Promise<StoredRepositoryLogin>;
+	claim(lease: Lease, record: StoredRepositoryLogin): Promise<StoredRepositoryLogin>;
 	get(role: string): Promise<StoredRepositoryLogin | undefined>;
 	bySlot(key: string): Promise<StoredRepositoryLogin | undefined>;
 	/**

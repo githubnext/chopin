@@ -21,7 +21,8 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 	#slot(key: string) {
 		return [...this.#records.values()].find(value => value.key === key);
 	}
-	async claim(record: StoredRepositoryLogin) {
+	async claim(lease: Lease, record: StoredRepositoryLogin) {
+		this.deps.assertLease(lease);
 		if (!this.deps.machineExists(record.machineId)) {
 			throw missing(`machine ${record.machineId} does not exist`);
 		}
