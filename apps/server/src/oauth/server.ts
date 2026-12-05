@@ -1,4 +1,5 @@
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { SCOPE_WORDS } from "@chopin/protocol/connected-apps";
 
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
@@ -7,7 +8,7 @@ import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
 import { escaped, page, problem } from "./page";
 import { ACCESS_TOKEN_TYPE, EXCHANGE_PATHS, exchangeAsked, TOKEN_EXCHANGE } from "./exchange";
-import { AGENT_SCOPES, ATTACH, BASELINE, granted, READ, SCOPES, START, WRITE } from "./scopes";
+import { AGENT_SCOPES, BASELINE, granted, SCOPES } from "./scopes";
 import {
 	claimsAccessToken,
 	CODE_MS,
@@ -364,14 +365,6 @@ async function formBody(request: Request): Promise<URLSearchParams | Response> {
 	return "refused" in body ? bodyRefused(body.refused) : new URLSearchParams(body.text);
 }
 
-const SCOPE_WORDS: Readonly<Record<string, string>> = {
-	[READ]: "Read your documents and their decisions",
-	[WRITE]: "Create and edit documents, answer decisions and set what a document needs",
-	[START]: "Start Planner turns and builds, which run on your AI accounts",
-	[ATTACH]:
-		"Attach as the Planner of documents in repositories you can write to, and run the Planner turns their members start",
-};
-
 /** An authorization request's parameters, as the consent page and a sign-in carry them. */
 function parameters(authorization: Authorization): Map<string, string> {
 	return new Map([
@@ -678,7 +671,9 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 <ul>${
 			authorization.scopes.map(scope => `<li>${escaped(SCOPE_WORDS[scope] ?? scope)}</li>`).join("")
 		}</ul>
-<p class="muted">After you approve, Chopin sends you back to ${escaped(host)}.</p>
+<p class="muted">${name} is the name the app gave itself. After you approve, Chopin sends you back to ${
+			escaped(host)
+		}.</p>
 ${
 			local
 				? `<p class="warn">That address is on this computer: approve only if you just started this from an app you trust here.</p>`

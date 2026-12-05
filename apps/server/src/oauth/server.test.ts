@@ -1378,7 +1378,7 @@ describe("what Chopin's OAuth server holds an app to", () => {
 		expect(html).not.toContain("<img");
 		expect(html).toContain("<li>Read your documents and their decisions</li>");
 		expect(html).toContain(
-			"<li>Create and edit documents, answer decisions and set what a document needs</li>",
+			"<li>Create and edit documents, answer decisions, and set what a document needs</li>",
 		);
 		expect(page.headers.get("content-security-policy")).toContain(
 			"form-action 'self' http://127.0.0.1:43123;",

@@ -62,12 +62,14 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // Signing out that waits out a writer's takeover, once at a time, saying so with the menu and the
 // drawer closed, measures 265,771 B raw and 84,559 B gzip locally; allow about 330 B raw and 200 B
 // gzip above the container build, whose gzip runs about 870 B above the local one.
-// Connected apps in the account menu and its address, with the page and the new-app notice loaded
-// after first paint, measure 266,979 B raw and 84,986 B gzip locally; allow about 400 B raw and
-// 200 B gzip above the container build, whose gzip runs about 870 B above the local one.
+// Connected apps in the account menu and its address, a first visit's project picker waiting for
+// the new-app notice, and a sign-out naming the apps it disconnects, with the page, the notice and
+// the sign-out's question loaded after first paint, measure 267,262 B raw and 85,076 B gzip
+// locally; allow about 400 B raw and 200 B gzip above the container build, whose gzip runs about
+// 870 B above the local one.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 86_060,
-	raw: 267_380,
+	gzip: 86_150,
+	raw: 267_660,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own

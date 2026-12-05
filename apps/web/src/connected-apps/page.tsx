@@ -12,10 +12,11 @@ import {
 	ConnectedAppsError,
 	disconnectApp,
 	listConnectedApps,
-	scopeLine,
+	scopeLines,
 	unseen,
 	usedLine,
 } from "./apps";
+import { useRecheck } from "./recheck";
 
 import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 import type { NavigationDialogMotion } from "../navigation-dialog";
@@ -39,7 +40,9 @@ function useConnectedApps() {
 	let [shown, setShown] = useState<readonly string[]>([]);
 	let [problem, setProblem] = useState<string>();
 	let request = useRef<AbortController>(undefined);
+	let asked = useRef(0);
 	let load = useCallback(async () => {
+		asked.current = Date.now();
 		request.current?.abort();
 		let controller = new AbortController();
 		request.current = controller;
@@ -56,10 +59,9 @@ function useConnectedApps() {
 			setProblem(failure(error));
 		}
 	}, []);
-	useEffect(() => {
-		void load();
-		return () => request.current?.abort();
-	}, [load]);
+	let check = useCallback(() => void load(), [load]);
+	useRecheck(check, asked, true);
+	useEffect(() => () => request.current?.abort(), []);
 	// Acknowledged once their rows are on the page, never by a page left before it drew them.
 	useEffect(() => {
 		if (shown.length > 0) void acknowledgeApps(shown).catch(() => {});
@@ -82,7 +84,8 @@ function ConnectedAppRow(
 					<span className="connected-app-title">{app.name}</span>
 					{fresh && <Badge icon={WarningIcon} label="New" size="sm" tone="warning" />}
 				</h3>
-				<p className="connected-app-line">{scopeLine(app.scopes)}</p>
+				{scopeLines(app.scopes).map(line => <p className="connected-app-line" key={line}>{line}
+				</p>)}
 				<p className="connected-app-line connected-app-meta">{approvedLine(app, now)}</p>
 				<p className="connected-app-line connected-app-meta">{usedLine(app, now)}</p>
 			</div>
@@ -196,8 +199,9 @@ export default function ConnectedAppsPage() {
 				<div className="connected-apps-heading">
 					<h1 className="text-xl font-semibold" ref={heading} tabIndex={-1}>Connected apps</h1>
 					<p className="connected-apps-description text-sm text-text-secondary">
-						These apps can use Chopin as you through its MCP server. Disconnect one you don't
-						recognize or no longer use.
+						These apps can use Chopin as you through its MCP server. Each app chose its own name, so
+						check when and where you approved it, and disconnect one you don't recognize or no
+						longer use.
 					</p>
 				</div>
 				<p className="sr-only" role="status">{announcement}</p>

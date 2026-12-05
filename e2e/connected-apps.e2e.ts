@@ -120,7 +120,8 @@ test("another browser of the person is told about a new app until they review it
 	});
 	await expect(atomic).toContainText("New");
 	await expect(atomic.getByRole("paragraph")).toHaveText([
-		"Can read and edit your documents",
+		"Read your documents and their decisions",
+		"Create and edit documents, answer decisions, and set what a document needs",
 		/^Approved .+ in another browser, for an app on that computer$/,
 		"Used in the last hour",
 	]);
@@ -157,7 +158,7 @@ test("Connected apps opens from the account menu and lists an app approved in th
 	let atomic = page.getByRole("main").getByRole("listitem");
 	await expect(atomic).toHaveCount(1);
 	await expect(atomic).not.toContainText("New");
-	await expect(atomic.getByRole("paragraph").nth(1)).toHaveText(
+	await expect(atomic.getByRole("paragraph").nth(2)).toHaveText(
 		/^Approved .+ in this browser, for an app on this computer$/,
 	);
 });
@@ -205,4 +206,52 @@ test("a dismissal that doesn't reach Chopin leaves the notice up, and one that d
 	await expect(notice(elsewhere)).toHaveCount(0);
 	await open(elsewhere, "/runners");
 	await expect(notice(elsewhere)).toHaveCount(0);
+});
+
+test("a first visit shows the notice before the project picker, which opens once it's dismissed", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	await connectAtomic(page, baseURL!);
+	let elsewhere = await browserFor(browser, handle, baseURL!);
+	await open(elsewhere, "/");
+	await expect(notice(elsewhere)).toBeVisible();
+	let picker = elsewhere.getByRole("dialog", { name: "Add project" });
+	await expect(picker).toHaveCount(0);
+	await notice(elsewhere).getByRole("button", { name: "Dismiss" }).click();
+	await expect(notice(elsewhere)).toHaveCount(0);
+	await expect(picker).toBeVisible();
+});
+
+test("signing out of the browser that approved an app says it disconnected the app", async ({ baseURL, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	let token = await connectAtomic(page, baseURL!);
+	await open(page, "/runners");
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", { name: handle })
+		.click();
+	await page.getByRole("menuitem", { name: "Sign out" }).click();
+	await expect(page.getByRole("status").filter({ hasText: "Signing out also disconnected" }))
+		.toHaveText(
+			"Signing out also disconnected Atomic, which you approved in this browser. To use it again, connect it again from the app.",
+		);
+	expect(await listDocuments(baseURL!, token)).toBe(401);
+	await page.reload();
+	await expect(page.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
+	await expect(page.getByText("Signing out also disconnected")).toHaveCount(0);
+});
+
+test("Connected apps shows an app connected while it's open, within a minute", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	let watching = await browserFor(browser, handle, baseURL!);
+	await watching.clock.install();
+	await open(watching, "/connected-apps");
+	await expect(watching.getByRole("heading", { name: "No connected apps" })).toBeVisible();
+
+	await connectAtomic(page, baseURL!);
+	await watching.clock.fastForward(60_000);
+	let atomic = watching.getByRole("main").getByRole("listitem");
+	await expect(atomic).toHaveCount(1);
+	await expect(atomic).toContainText("New");
 });

@@ -327,6 +327,11 @@ export function NavigationShell(
 	let [settledRouteKey, setSettledRouteKey] = useState<DocumentRouteIdentity>();
 	let [focusProjectId, setFocusProjectId] = useState<string>();
 	let [notice, showNotice] = useState<NoticeOptions>();
+	// Whether the new-app notice is up: a first visit's Add project waits for its first check, so
+	// the picker never covers it.
+	let [appsNotice, setAppsNotice] = useState<boolean | undefined>(
+		connectedApps ? undefined : false,
+	);
 	let [reveal, setReveal] = useState<{ id: string; nonce: number }>();
 	let [width, resize, setSidebarWidth] = useSidebarWidth();
 	let sidebarFrame = useRef<HTMLDivElement>(null);
@@ -592,11 +597,12 @@ export function NavigationShell(
 			&& route.page !== "runners"
 			&& route.page !== "ai-accounts"
 			&& route.page !== "connected-apps"
+			&& appsNotice === false
 			&& navigation?.projects.length === 0
 		) {
 			showDialog("add");
 		}
-	}, [navigation?.projects.length, route.page]);
+	}, [appsNotice, navigation?.projects.length, route.page]);
 
 	let navigateToDocument = (documentId: string, path?: string) => {
 		setError(undefined);
@@ -920,7 +926,12 @@ export function NavigationShell(
 				// connection, refused once it is, reloads the page, which can come before anything after
 				// this. The sign-in page clears again in case this one could not.
 				await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
+				// The apps this browser approved go with its sign-out; the sign-in page says which.
+				let disconnected = connectedApps
+					? await import("./connected-apps/sign-out").then(apps => apps.beforeSignOut(), () => {})
+					: undefined;
 				await Api.logout();
+				disconnected?.();
 				clearRepositoryCache(user.id);
 				location.assign("/");
 			} catch (reason) {
@@ -1133,6 +1144,7 @@ export function NavigationShell(
 				<Suspense>
 					<ConnectedAppsNotice
 						onReview={() => navigate("/connected-apps")}
+						onShown={setAppsNotice}
 						paused={route.page === "connected-apps"}
 					/>
 				</Suspense>
