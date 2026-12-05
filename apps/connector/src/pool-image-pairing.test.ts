@@ -64,6 +64,7 @@ afterEach(async () => {
 
 async function poolImage(options: {
 	reply?: (request: { op: string; challenge?: unknown }) => string | undefined;
+	version?: () => Response;
 	pair?: (call: Call) => Response;
 	register?: (call: Call) => Response;
 	lifetimeMs?: number;
@@ -121,7 +122,8 @@ async function poolImage(options: {
 			};
 			calls.push(call);
 			if (path === VERSION_PATH) {
-				return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+				return options.version?.()
+					?? Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
 			}
 			if (path === CHALLENGE_PATH) {
 				pairChallenge = envelope(
@@ -335,6 +337,20 @@ test.skipIf(process.platform !== "linux").each(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"an oversized server version reply stops pairing before any identity request",
+	async () => {
+		let image = await poolImage({
+			version: () => Response.json({ snapshotImages: true, padding: "x".repeat(32 * 1024) }),
+		});
+		let result = await image.connect();
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("Chopin returned an oversized pool pairing reply");
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH]);
+		expect(image.helperRequests).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"the connector does not pair when the provisioned resource ID is missing",
 	async () => {
 		let image = await poolImage();
@@ -422,6 +438,30 @@ test.skipIf(process.platform !== "linux")(
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
 		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
 	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a pairing response that stalls after its headers stops at the signed expiry",
+	async () => {
+		let image = await poolImage({
+			lifetimeMs: 1_200,
+			pair: () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`{"token":"${AZURE_TOKEN}`));
+						},
+					}),
+				),
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(1);
+		expect(result.stderr).toContain("Chopin didn't answer the pool pairing request in time");
+		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+	10_000,
 );
 
 test.skipIf(process.platform !== "linux")(
