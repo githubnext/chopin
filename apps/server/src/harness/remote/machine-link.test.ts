@@ -623,6 +623,54 @@ describe("a pool machine's Planner", () => {
 		}
 	});
 
+	it("a delayed machine token replacement leaves the new Planner's active login attached", async () => {
+		let { machines, storage, sessions, planners, pair, credential, channel, server } =
+			await machineServer({ persistent: true });
+		let { machine } = await pair("member", "U_member");
+		let oldLogin = (await planners.login({ machine, requester: "U_member" }))!;
+		expect(sessions.isLive(oldLogin)).toBe(true);
+		let remove = storage.plannerCredentials.deleteReplaced.bind(storage.plannerCredentials);
+		let end = sessions.end.bind(sessions);
+		let entered = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let ended = Promise.withResolvers<void>();
+		storage.plannerCredentials.deleteReplaced = async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return remove(...args);
+		};
+		sessions.end = async id => {
+			try {
+				await end(id);
+			} finally {
+				if (id === oldLogin) ended.resolve();
+			}
+		};
+		try {
+			let replacement = await machines.issueToken({ ...machine, tokenIssuedAt: new Date(0) });
+			if (!("token" in replacement)) throw new Error("the replacement token was not issued");
+			let next = await machines.authenticate(replacement.token);
+			await entered.promise;
+			let { body } = await credential(replacement.token, channel.id);
+			let link = await rawLink(server.url, body.token);
+			cleanups.push(() => link.socket.close());
+			link.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+			await link.next("attached");
+			let freshLogin = (await planners.login({ machine: next, requester: "U_member" }))!;
+			expect(freshLogin).not.toBe(oldLogin);
+			release.resolve();
+			await ended.promise;
+			await Bun.sleep(0);
+			expect(sessions.isLive(oldLogin)).toBe(false);
+			expect(sessions.isLive(freshLogin)).toBe(true);
+			expect(server.attachments.attached(channel.id)).toBe(true);
+		} finally {
+			release.resolve();
+			storage.plannerCredentials.deleteReplaced = remove;
+			sessions.end = end;
+		}
+	});
+
 	it("refuses, in a new process too, a credential that expired, was withdrawn, or whose machine ended", async () => {
 		let { pair, credential, channel, machines, sessions, storage, auth, planners, time, lease } =
 			await machineServer();
