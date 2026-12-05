@@ -1899,6 +1899,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let defaults = new Map<string, string>();
 	/**
+	 * The documents whose unused Planner is being stopped now (`plannersIdle`): from the moment the
+	 * stop is decided until it is done, no turn starts on that Planner (`runnerTurnStart`) and it
+	 * isn't placed again (`mayQueuePlanner`), so a stop never cuts a turn and never withdraws a
+	 * placement made while it ran.
+	 */
+	let idleStopping = new Set<string>();
+	/**
 	 * Why each machine's Planner backend keeps failing to start, as its connector last said, by
 	 * document id and then machine id. A document's people read it from the second launch in a
 	 * row, while the connector is still trying; the backend attaching, the connector saying it
@@ -2027,7 +2034,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
 		return !!channel && plannerRequests.has(channel.id) && wantsPoolPlanner(channel)
-			&& stalledSince(channel.id) === undefined;
+			&& stalledSince(channel.id) === undefined && !idleStopping.has(channel.id);
 	}
 	/**
 	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
@@ -2437,11 +2444,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			idleTimes.set(documentId, await plannerIdleMs(documentId));
 		}
 		let now = auth.clock().getTime();
+		let attached = () => options.attachments?.();
+		// Someone uses the document again: it is open, its Planner waits on a question, works, or starts
+		// a turn, or someone asked for it since it was judged unused.
+		let usedAgain = (documentId: string) =>
+			inUse.has(documentId) || !!options.documentOpen?.(documentId)
+			|| !!attached()?.waiting(documentId) || !!attached()?.busy(documentId)
+			|| !!attached()?.starting(documentId);
 		for (let [documentId, seen] of inUse) {
-			let attached = options.attachments?.();
 			if (
-				options.documentOpen?.(documentId) || attached?.waiting(documentId)
-				|| attached?.busy(documentId) || attached?.starting(documentId)
+				options.documentOpen?.(documentId) || attached()?.waiting(documentId)
+				|| attached()?.busy(documentId) || attached()?.starting(documentId)
 			) {
 				inUse.set(documentId, now);
 				continue;
@@ -2454,33 +2467,57 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (inUse.get(documentId) !== seen) continue;
 			}
 			inUse.delete(documentId);
-			forgetPlannerRequest(documentId);
-			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
-			// the document's deletion lifts it, so the reset still finds it and asks again for what
-			// waits in its line, and opening it while the fault lasts takes no new runner.
-			if (stalledSince(documentId) === undefined) forgetStart(documentId);
-			yielding.delete(plannerItem(documentId));
 			// Its runner is released once nothing of it is left to do there, without waiting out the
-			// release time: nobody uses it.
-			await connections.locked("pool", async () => {
+			// release time: nobody uses it. A turn begins only under the pool lock, so a document used
+			// again while the lock was awaited is seen here, and keeps its Planner and its runner.
+			let unused = await connections.locked("pool", async () => {
+				if (usedAgain(documentId)) return false;
+				forgetPlannerRequest(documentId);
+				// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
+				// the document's deletion lifts it, so the reset still finds it and asks again for what
+				// waits in its line, and opening it while the fault lasts takes no new runner.
+				if (stalledSince(documentId) === undefined) forgetStart(documentId);
+				yielding.delete(plannerItem(documentId));
 				for (let [runner, state] of Array.from(runnerStates ?? [])) {
 					if (runnerDocument(state) !== documentId) continue;
 					await runnerEvent(runner, { type: "unused" });
 					await runnerEvent(runner, { type: "tick" });
 				}
+				return true;
 			});
+			if (!unused) continue;
 			let machineId = defaults.get(documentId);
-			defaults.delete(documentId);
-			if (!machineId) continue;
-			await stopPlanners(
-				machineId,
-				label =>
-					`Nobody has used this document for ${
-						idleMs / 60_000
-					} minutes, so ${label} stopped running its Planner.`,
-				id => id !== documentId,
-				documentId,
-			);
+			if (!machineId) {
+				defaults.delete(documentId);
+				continue;
+			}
+			// The stop is decided only once nothing waits before its first change, so a turn that began
+			// meanwhile keeps its Planner; from then on no turn starts there until the stop is done.
+			try {
+				await stopPlanners(
+					machineId,
+					label =>
+						`Nobody has used this document for ${
+							idleMs / 60_000
+						} minutes, so ${label} stopped running its Planner.`,
+					id => id !== documentId,
+					documentId,
+					() => {
+						if (usedAgain(documentId)) return false;
+						defaults.delete(documentId);
+						idleStopping.add(documentId);
+						return true;
+					},
+				);
+			} finally {
+				idleStopping.delete(documentId);
+			}
+			// Someone who asked for it while it stopped gets it placed again now.
+			if (inUse.has(documentId)) {
+				let channel = await auth.storage.channels.get(documentId);
+				if (channel) connections.wake(channel.repositoryId);
+				options.plannerStatus?.(documentId);
+			}
 		}
 	}
 	/**
@@ -2505,13 +2542,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		message: (label: string) => string,
 		keep: (documentId: string, repositoryId: string) => boolean = () => false,
 		documentId?: string,
+		decide: () => boolean = () => true,
 	) {
 		let told = dispatched.get(machineId);
+		let label = told ? (await auth.storage.machines.get(machineId))?.label ?? "The machine" : "";
+		// Whether to stop at all is decided here, after the last wait before anything changes, so a
+		// caller that gives up keeps all it had.
+		if (!decide()) return;
 		// Why each stopped is recorded before storage is waited on: a connector that asks while its
 		// credentials are being forgotten must already be told.
 		let stopping: Array<[string, string]> = [];
 		if (told) {
-			let label = (await auth.storage.machines.get(machineId))?.label ?? "The machine";
 			for (let [id, repositoryId] of told) {
 				if (keep(id, repositoryId)) continue;
 				told.delete(id);
@@ -6503,6 +6544,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		documentId: string,
 		start: TurnStart,
 	): Promise<"held" | "unrecorded" | TurnReservation | undefined> {
+		// A Planner being stopped as unused takes no new turn: the turn waits for it to be placed again.
+		if (idleStopping.has(documentId)) return "held";
 		// Its OS is fixed before any turn of it starts, wherever it runs, and before its runner's step
 		// reads what the document needs (`turn-begin` observes it): a runner of an OS chosen just
 		// before closes, and the turn waits for one of the OS it keeps. One whose OS can't be fixed
