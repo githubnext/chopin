@@ -2,47 +2,57 @@
 
 <!-- impeccable:product-schema 1 -->
 
+This file records Chopin's durable product context for designers, contributors, and design-audit tooling. For visual tokens and interface copy rules, see [DESIGN.md](DESIGN.md); for system architecture, see [Architecture](../../docs/architecture.md).
+
 ## Platform
 
 web
 
 ## Users
 
-Developers, designers, and product owners who need to co-author plans in real time before handing implementation work to coding agents.
+Developers, designers, and product owners who co-author plans in real time before handing implementation work to coding agents.
 
-## Product Purpose
+## Product purpose
 
-Help a team research possible options, make decisions together, and reach clear agreement in a shared plan that can guide implementation.
+Help a team research options, make decisions together, and reach clear agreement in a shared plan that guides implementation.
 
 ## Positioning
 
-Chopin combines a live, repository-connected document with team conversation, attributed decisions, and a hosted Planner that can read the repository and co-author the document. People remain responsible for the decisions.
+Chopin combines a live, repository-connected document with team conversation, attributed decisions, and a hosted Planner that reads the repository and co-authors the document. People remain responsible for the decisions.
 
-## Operating Context
+## Operating context
+
+Chopin operates in these collaborative workflows:
 
 - A team selects a GitHub repository and works together in one channel containing a document, Chat, and Decisions.
-- The current interface labels the document view **Plan**. The underlying document model can also represent specifications, RFCs, proposals, and decision records.
-- People can ask the Planner to investigate repository context and propose document changes. A `/research` request can publish a completed child document with its own collaboration context.
-- A separate coding agent can connect through MCP for document work and the experimental implementation handoff.
+- The interface labels the document view **Plan**. The underlying document model also represents specifications, Requests for Comments (RFCs), proposals, and decision records.
+- People can ask the Planner to investigate repository context and propose document changes. A `/research` request publishes a completed child document with its own collaboration context.
+- A separate coding agent can connect through Model Context Protocol (MCP) for document work and the experimental implementation handoff.
 
-## Capabilities and Constraints
+## Capabilities and constraints
+
+Product design and interface changes must respect these boundaries:
 
 - The document is collaborative rich text stored as restricted, readable MDX. People and the Planner edit the same artifact.
-- Decisions retain attributed answers and accepted comments separately from document prose, so later edits do not silently change what the team agreed.
-- The Planner has bounded, repository-fixed read access; it cannot edit a checkout, write to GitHub, or implement code.
+- Decisions retain attributed answers and accepted comments separately from document prose, so later edits don't silently change what the team agreed.
+- The Planner has bounded, repository-fixed read access; it can't edit a checkout, write to GitHub, or implement code.
 - Browser access depends on GitHub sign-in, instance admission, a matching GitHub App installation, and repository permissions.
-- Chopin is experimental research software. The implementation handoff is not yet a complete production workflow.
+- Chopin is experimental research software; the implementation handoff is not a complete production workflow.
 - Use **document** for the authored artifact, **Planner** for the hosted agent, and **coding agent** for an external MCP client. Use **plan** for the planning workflow or a literal interface label.
 
-## Evidence on Hand
+## Evidence on hand
 
-- [Repository README](../../README.md) describes the product, current workflows, and limits.
+The following references anchor this context:
+
+- [Repository README](../../README.md) describes the product, workflows, and limits.
 - [Architecture](../../docs/architecture.md) defines document and channel boundaries and product terminology.
-- The development-only design audit at `src/design-audit/` contains live specimens of the current interface.
+- The development-only design audit at `src/design-audit/` contains live specimens of the interface.
 
-## Product Principles
+## Product principles
+
+Every interface and workflow decision follows four principles:
 
 - Keep shared decisions attributable and distinct from editable prose.
 - Let people and the Planner work in the same durable document, with people owning the decisions.
 - Ground research and proposed changes in the selected repository.
-- Make the path from collaborative agreement to agent handoff clear without implying that experimental steps are already complete.
+- Make the path from collaborative agreement to agent handoff clear without implying that experimental steps are complete.
