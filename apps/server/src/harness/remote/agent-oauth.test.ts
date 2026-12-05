@@ -74,7 +74,12 @@ afterEach(async () => {
 });
 
 async function setup(
-	options: { revalidateEveryMs?: number; deny?: boolean; checkMs?: number } = {},
+	options: {
+		revalidateEveryMs?: number;
+		deny?: boolean;
+		checkMs?: number;
+		catalogChanged?: () => void;
+	} = {},
 ) {
 	let base = await linkAuth();
 	let issued = grants(options.checkMs);
@@ -85,6 +90,7 @@ async function setup(
 	let granted = new GrantedLinks();
 	let server = linkServer(auth, 2_000, options.revalidateEveryMs, 2_000, undefined, undefined, {
 		granted,
+		...(options.catalogChanged ? { catalogChanged: options.catalogChanged } : {}),
 	});
 	stops.push(() => server.stop());
 	return { ...base, ...issued, server, granted };
@@ -292,6 +298,47 @@ describe("the agent link as a protected resource", () => {
 		});
 		expect(await turnDone).toBe("ended");
 		raw.socket.close();
+	});
+
+	it("ends a link whose frames pile up behind a slow check, taking none of them", async () => {
+		let { server, channel } = await setup({ revalidateEveryMs: 60 * 60_000, checkMs: 1_000 });
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		raw.send({
+			type: "input-request",
+			request: "ask-1",
+			session: "no-session",
+			input: { method: "confirm", title: "Trust the toolchain?", message: "Its checks pass." },
+		});
+		for (let frame = 0; frame < 300; frame++) {
+			raw.send({ type: "input-cancel", request: `cancel-${frame}` });
+		}
+		expect(await raw.next("refused")).toMatchObject({ code: "unavailable" });
+		await raw.closed;
+		expect(server.links).toEqual([]);
+	});
+
+	it("takes nothing a client sent after its detach while a check was pending", async () => {
+		let reported = 0;
+		let { server, channel } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			checkMs: 100,
+			catalogChanged: () => reported++,
+		});
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id, "capability-catalog");
+		await Bun.sleep(50);
+		let before = reported;
+		raw.send({
+			type: "input-request",
+			request: "ask-1",
+			session: "no-session",
+			input: { method: "confirm", title: "Trust the toolchain?", message: "Its checks pass." },
+		});
+		raw.send({ type: "detach" });
+		raw.send({ type: "capabilities", catalog: { commands: [] } });
+		await raw.closed;
+		await Bun.sleep(150);
+		expect(reported).toBe(before);
+		expect(server.links).toEqual([]);
 	});
 
 	it("rechecks a link at once when the login that approved its grant signs out here", async () => {

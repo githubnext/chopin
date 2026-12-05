@@ -70,6 +70,9 @@ export const REPLACED_LAUNCH_GRACE_MS = 2 * 60_000;
 const REVALIDATE_EVERY_MS = 5 * 60_000;
 /** The frames that act for the caller, which a `gate` checks before they take effect. */
 const GATED = new Set<ClientMessage["type"]>(["host-tool-call", "input-request", "ai-catalog"]);
+/** The most frames, and bytes of them, that wait behind one such check before the link ends. */
+const GATED_MAX_FRAMES = 256;
+const GATED_MAX_BYTES = 8 * 1024 * 1024;
 const MAX_OPEN_INPUTS = 16;
 /** How many settled `input-request` ids a link remembers to refuse their reuse. */
 const REMEMBERED_INPUTS = 1_024;
@@ -2020,6 +2023,8 @@ export class AgentLink {
 	#resuming: ClientMessage[] | undefined;
 	/** Frames waiting, in order, behind a `gate` check of a frame that acts for the caller. */
 	#gated: ClientMessage[] | undefined;
+	/** The size of the frames waiting behind the check, as JSON. */
+	#gatedBytes = 0;
 	/** The link that took this suspended link's sessions; what is still sent here goes there. */
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
@@ -2652,16 +2657,32 @@ export class AgentLink {
 	/** Dispatches `message`, after a `gate` check when it acts for the caller, and in the order received. */
 	#admit(message: ClientMessage): void {
 		if (this.#gated) {
+			// What waits behind a slow check stays bounded: past it, the link ends and lets nothing through.
+			this.#gatedBytes += JSON.stringify(message).length;
+			if (this.#gated.length >= GATED_MAX_FRAMES || this.#gatedBytes > GATED_MAX_BYTES) {
+				this.#gated = undefined;
+				this.#refuse(
+					"unavailable",
+					"Too many frames waited on a check of this connection's sign-in.",
+				);
+				return;
+			}
 			this.#gated.push(message);
 			return;
 		}
 		if (!this.#options.gate || !GATED.has(message.type)) return this.#dispatch(message);
 		this.#gated = [message];
+		this.#gatedBytes = 0;
 		void this.#drainGated();
 	}
 
 	async #drainGated(): Promise<void> {
 		while (this.#gated?.length) {
+			// A link that closed meanwhile, a `detach` among the frames included, takes none of the rest.
+			if (this.#state !== "attached") {
+				this.#gated = undefined;
+				return;
+			}
 			let next = this.#gated[0]!;
 			if (GATED.has(next.type)) {
 				let allowed: boolean | "unchecked";
@@ -2869,6 +2890,7 @@ export class AgentLink {
 		withdraw?: boolean;
 	} = {}): void {
 		this.#offered.resolve();
+		this.#gated = undefined;
 		for (let session of this.#sessions.values()) session.linkClosed();
 		this.#sessions.clear();
 		if (!this.#stopping) {
