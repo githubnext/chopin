@@ -101,11 +101,7 @@ export function withCodeScroll(meta: string, scroll: boolean): string {
 	for (let flag of flags) {
 		let start = flag.index;
 		let end = start + flag[0].length;
-		if (/\s/.test(meta[start - 1] ?? "")) {
-			while (start > from && /\s/.test(meta[start - 1]!)) start--;
-		} else {
-			while (/\s/.test(meta[end] ?? "")) end++;
-		}
+		while (start > from && /\s/.test(meta[start - 1]!)) start--;
 		rest += meta.slice(from, start);
 		from = end;
 	}
