@@ -3056,7 +3056,7 @@ function drain(graceful: boolean): Promise<void> {
 			let result of await Promise.allSettled([
 				cleaningSessions,
 				sweeping,
-				recheckingRefusals,
+				// After the recheck under way, and every end it starts.
 				hostedAuth.sessions.refusalEnds(),
 			])
 		) {

@@ -851,6 +851,42 @@ describe("encrypted hosted sessions", () => {
 		expect(told.toSorted()).toEqual([laptop.id, phone.id].toSorted());
 	});
 
+	it("waits, for a stopping process, for the ends a recheck still reading will start", async () => {
+		let { storage, clock, github, laptop } = await laptopAndPhone();
+		let read = Promise.withResolvers<void>();
+		let stall = Promise.withResolvers<void>();
+		let told = 0;
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			onRevoked: async () => {
+				await stall.promise;
+				told++;
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		let refusedAmong = storage.githubRefusals.refusedAmong.bind(storage.githubRefusals);
+		storage.githubRefusals.refusedAmong = async userIds => {
+			await read.promise;
+			return refusedAmong(userIds);
+		};
+		let rechecking = taking.recheckRefusals();
+		let settled = false;
+		let ends = taking.refusalEnds().then(() => {
+			settled = true;
+		});
+		read.resolve();
+		await rechecking;
+		await Bun.sleep(5);
+		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+		expect(settled).toBe(false);
+		stall.resolve();
+		await ends;
+		expect(told).toBe(2);
+	});
+
 	it("lets go of a login storage no longer keeps for a refusal, and one whose end can't be told holds up no other", async () => {
 		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
 		let told: string[] = [];
