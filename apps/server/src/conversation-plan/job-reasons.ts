@@ -113,6 +113,11 @@ export const JOB_REASONS: readonly RegExp[] = [
 			`Chopin restarted during this reply and @${handle}'s machine came back without it, so `
 			+ "it stopped here. Ask again if you still want it.",
 	),
+	// Its person isn't signed in now, and where they sign in again: the server's own origin.
+	new RegExp(
+		`^Chopin restarted during this reply and @${HANDLE} isn't signed in to Chopin now, so it `
+			+ "stopped here\\. Once they sign in again(?: at https?://[A-Za-z0-9.:\\[\\]-]+)?, ask again\\.$",
+	),
 ];
 
 /**

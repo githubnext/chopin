@@ -42,7 +42,7 @@ export type AttachmentAuth = {
 	storage: Pick<StorageAdapter, "channels"> & Partial<Pick<StorageAdapter, "machines">>;
 	github: Pick<GitHub, "repositoryAccess">;
 	admission: Pick<Admission, "allowed">;
-	sessions: Pick<Sessions, "forUser" | "resolve" | "use">;
+	sessions: Pick<Sessions, "forUser" | "resolve" | "use" | "signedIn">;
 	clock: () => Date;
 };
 
@@ -787,6 +787,8 @@ export class PlannerAttachments {
 			login: row.login,
 			adoptable,
 			until,
+			signedIn: () => this.#auth.sessions.signedIn(row.userId),
+			origin: this.#auth.config.origin,
 		});
 		// One turn per document is taken back; another, which no Planner of this release hands over,
 		// only ends.

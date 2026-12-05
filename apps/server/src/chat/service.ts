@@ -711,7 +711,7 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	chat.toolEntries = undefined;
 	chat.writing = undefined;
 	chat.tooling = undefined;
-	let notice = handedEnd(why, handed.login);
+	let notice = handedEnd(why, handed.login, handed.origin);
 	let request = half.request;
 	say(
 		chat,
@@ -1159,8 +1159,21 @@ export const RESTART_INTERRUPTED = chopinWords(
 	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.",
 );
 
-/** What Chat says of a handed-over turn nobody took back, by why, naming the machine's owner. */
-function handedEnd(why: HandedTurnEnd | undefined, login: string): ClassifiedReason {
+/**
+ * What Chat says of a handed-over turn nobody took back, by why, naming the machine's owner, and
+ * where they sign in again (`origin`) where their sign-in is what is missing.
+ */
+function handedEnd(
+	why: HandedTurnEnd | undefined,
+	login: string,
+	origin?: string,
+): ClassifiedReason {
+	if (why === "signed-out") {
+		return chopinWords(
+			`Chopin restarted during this reply and @${login} isn't signed in to Chopin now, so it `
+				+ `stopped here. Once they sign in again${origin ? ` at ${origin}` : ""}, ask again.`,
+		);
+	}
 	if (why === "deadline") {
 		return chopinWords(
 			`Chopin restarted during this reply and @${login}'s machine didn't reconnect, so it `
@@ -1303,7 +1316,7 @@ export function restore(
 		if (half!.writing) chat.writing = half!.writing;
 		if (half!.tooling) chat.tooling = half!.tooling;
 	} else if (cut) {
-		let text = handed ? handedEnd(handed.why, handed.login) : RESTART_INTERRUPTED;
+		let text = handed ? handedEnd(handed.why, handed.login, handed.origin) : RESTART_INTERRUPTED;
 		let request = half?.request;
 		appendEntries(
 			chat,
