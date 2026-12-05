@@ -100,7 +100,12 @@ export type TurnStart =
 	| { kind: "planner"; turn: PlannerTurnId }
 	| { kind: "job"; session: string; turn: string };
 
-export type TurnAdmission = string | { unsent: () => Promise<void> } | undefined;
+export type TurnReservation = {
+	transmit: (send: (committed: () => void) => boolean) => Promise<boolean>;
+	unsent: () => Promise<void>;
+};
+
+export type TurnAdmission = string | TurnReservation | undefined;
 
 /**
  * What the server recorded of what a document's Planner ran where it runs now (its pool runner's):
@@ -1779,14 +1784,27 @@ class RemoteSession {
 					? { responseFormat: options.responseFormat as ServerMessageOf<"turn">["responseFormat"] }
 					: {}),
 			};
-			unsent = undefined;
-			if (!this.#port.send(message)) {
-				throw new Error("The agent connection could not carry this turn.");
-			}
-			this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
-			this.planner.activeTools = hostNames;
-			this.#current = turn;
-			this.#listen(turn, options.abortSignal);
+			let transmit = (committed: () => void) => {
+				this.#ready();
+				let sent: boolean;
+				try {
+					sent = this.#port.send(message);
+				} catch (error) {
+					committed();
+					unsent = undefined;
+					throw error;
+				}
+				if (!sent) return false;
+				committed();
+				unsent = undefined;
+				this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
+				this.planner.activeTools = hostNames;
+				this.#current = turn;
+				this.#listen(turn, options.abortSignal);
+				return true;
+			};
+			let sent = admission ? await admission.transmit(transmit) : transmit(() => {});
+			if (!sent) throw new Error("The agent connection could not carry this turn.");
 			return this.#control(turn);
 		} catch (error) {
 			await unsent?.().catch(err =>

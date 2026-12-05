@@ -61,7 +61,7 @@ import type { AgainReason, RunnerReason, SilentStart, StartCode } from "@chopin/
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
-import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
+import type { PlannerTurnId, TurnReservation, TurnStart } from "../harness/remote/link";
 import { attachedLink } from "../harness/remote/registry";
 import {
 	PLANNER_CREDENTIAL_KEPT_MS,
@@ -115,6 +115,7 @@ import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
 	admits,
+	canTransmitTurn,
 	closingAt,
 	holds,
 	launched,
@@ -129,6 +130,7 @@ import {
 	runnerDocument,
 	runnerLease,
 	runnerOfKey,
+	savedBeforeUnsentTurn,
 	spare,
 	spareRunner,
 	spent,
@@ -5343,7 +5345,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function runnerTurnStart(
 		documentId: string,
 		start: TurnStart,
-	): Promise<"held" | "unrecorded" | { unsent: () => Promise<void> } | undefined> {
+	): Promise<"held" | "unrecorded" | TurnReservation | undefined> {
 		// Its OS is fixed before any turn of it starts, wherever it runs, and before its runner's step
 		// reads what the document needs (`turn-begin` observes it): a runner of an OS chosen just
 		// before closes, and the turn waits for one of the OS it keeps. One whose OS can't be fixed
@@ -5358,11 +5360,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let machineId = attachedRunner(documentId);
 			if (machineId === undefined) return undefined;
 			let effects = await runnerEvent(machineId, { type: "turn-begin", turn: start.turn });
-			let prior = runnerOf(machineId).unsentTurn;
 			return {
 				machineId,
 				effects,
-				savedBefore: prior?.id === start.turn && !prior.savedUnknown ? prior.saved : undefined,
+				savedBefore: savedBeforeUnsentTurn(runnerOf(machineId), start.turn),
 			};
 		});
 		if (!begun) return undefined;
@@ -5390,6 +5391,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return "unrecorded";
 		}
 		return {
+			transmit: send =>
+				connections.locked("pool", async () => {
+					if (
+						attachedRunner(documentId) !== machineId || !canTransmitTurn(runnerOf(machineId))
+					) return false;
+					let sent = false;
+					try {
+						return send(() => {
+							sent = true;
+						});
+					} finally {
+						if (sent) await runnerEvent(machineId, { type: "turn-sent" });
+					}
+				}),
 			async unsent() {
 				let restored = await plannerRecord(machineId, from => {
 					if (start.kind === "planner") {
