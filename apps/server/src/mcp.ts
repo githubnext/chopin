@@ -331,6 +331,11 @@ export type McpOptions<Caller> = {
 	/** The host owns authentication; MCP only receives its result. */
 	caller(request: Request): Promise<Caller | undefined> | Caller | undefined;
 	/**
+	 * What a request `caller` takes as nobody's is answered: the host's challenge (RFC 6750), else
+	 * a bare 401.
+	 */
+	refuse?: (request: Request) => Response;
+	/**
 	 * Whether `caller` acts for nobody whose AI accounts could pay (a Planner's call made in no live
 	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
 	 */
@@ -2338,7 +2343,9 @@ export function handler<Caller>(
 
 	return async request => {
 		let caller = await options.caller(request);
-		if (caller === undefined) return new Response("unauthorized", { status: 401 });
+		if (caller === undefined) {
+			return options.refuse?.(request) ?? new Response("unauthorized", { status: 401 });
+		}
 
 		if (request.method === "GET") {
 			if (!acceptsEvents(request)) return new Response("not acceptable", { status: 406 });

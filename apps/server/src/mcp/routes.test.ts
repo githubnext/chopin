@@ -287,6 +287,20 @@ describe("the hosted MCP route", () => {
 			header: 'Bearer realm="https://chopin.test"',
 			body: { error_description: "Sign in at https://chopin.test to use these tools." },
 		});
+		// A header that names no bearer token: a malformed request, not a token that stopped working.
+		let { router } = setup();
+		let malformed = await router.handle(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				body: initialize.body,
+				headers: { "content-type": "application/json", authorization: "Basic b2N0bzpjYXQ=" },
+			}),
+		);
+		expect(malformed?.status).toBe(400);
+		expect(malformed?.headers.get("www-authenticate")).toBe(
+			'Bearer realm="https://chopin.test", error="invalid_request", '
+				+ `error_description="This request's Authorization header isn't a bearer token."`,
+		);
 	});
 
 	it("returns repository-forbidden for direct repository denials", async () => {
@@ -311,15 +325,8 @@ describe("the hosted MCP route", () => {
 	it("maps direct repository authentication and provider failures", async () => {
 		for (
 			let [provider, expected, message] of [
-				[
-					401,
-					401,
-					JSON.stringify({
-						error: "invalid_token",
-						error_description:
-							"Your chopin.test session has expired. Sign in again at https://chopin.test.",
-					}),
-				],
+				// The caller was taken as someone: what a tool's work met is no challenge to its token.
+				[401, 401, "unauthorized"],
 				[429, 503, "GitHub access is temporarily unavailable"],
 				[502, 503, "GitHub access is temporarily unavailable"],
 			] as const
@@ -331,6 +338,7 @@ describe("the hosted MCP route", () => {
 
 			expect(response?.status).toBe(expected);
 			expectProtected(response);
+			expect(response?.headers.get("www-authenticate")).toBeNull();
 			expect(text).toBe(message);
 			expect(text).not.toContain("access-token");
 			expect(text).not.toContain("private repository");
