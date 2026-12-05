@@ -2937,6 +2937,11 @@ function listen(): Server<SocketData> {
 /** Nothing in memory is worth losing to a Ctrl-C. */
 let draining: Promise<void> | undefined;
 /**
+ * How long a stopping process waits for GitHub token refreshes under way to store GitHub's answer:
+ * GitHub's own request timeout (15 s), then a storage write.
+ */
+const REFRESHES_SETTLE_MS = 20_000;
+/**
  * The cut has begun: the process no longer announces changes, admits edits or answers a message,
  * because everything it still holds is being committed for the next process.
  */
@@ -3011,6 +3016,9 @@ function drain(graceful: boolean): Promise<void> {
 		leaseWait?.abort();
 		requests.close();
 		hostedAuth.sessions.stopRefreshing();
+		// Each refresh GitHub has already answered is stored before the lease goes, however the drain
+		// runs meanwhile.
+		let refreshesSettled = hostedAuth.sessions.settled(REFRESHES_SETTLE_MS);
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 		let expiring = experiments?.connections.stopExpiring();
@@ -3094,6 +3102,13 @@ function drain(graceful: boolean): Promise<void> {
 				await plannerAttachments?.persist(frozenHolds);
 			},
 			release: async () => {
+				if (!await refreshesSettled) {
+					console.warn(
+						`chopin: releasing the writer lease with a GitHub token refresh still unstored after ${
+							REFRESHES_SETTLE_MS / 1_000
+						} s; if it never lands, the next writer finds that sign-in's refresh token already spent`,
+					);
+				}
 				await attempt(() => writerLease.stop());
 				if (resettingLease) await attempt(() => resettingLease!);
 				let lease = writerLease.held;

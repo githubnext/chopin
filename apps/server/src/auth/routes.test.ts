@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { Router } from "../http/router";
-import { GitHubError } from "../github/client";
+import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerAuthRoutes } from "./routes";
 
@@ -65,7 +65,12 @@ class FakeGitHub implements GitHub {
 		return this.grant("ghu_route_secret", "ghr_route_secret");
 	}
 
+	refuseRefresh = false;
+
 	async refresh(_input: Parameters<GitHub["refresh"]>[0]): Promise<GitHubTokenGrant> {
+		if (this.refuseRefresh) {
+			throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+		}
 		return this.grant("ghu_route_refreshed", "ghr_route_refreshed");
 	}
 
@@ -73,6 +78,13 @@ class FakeGitHub implements GitHub {
 
 	async revokeToken(input: Parameters<NonNullable<GitHub["revokeToken"]>>[0]): Promise<void> {
 		this.revokedTokens.push(input);
+	}
+
+	checkedTokens: Array<Parameters<NonNullable<GitHub["checkToken"]>>[0]> = [];
+
+	async checkToken(input: Parameters<NonNullable<GitHub["checkToken"]>>[0]): Promise<boolean> {
+		this.checkedTokens.push(input);
+		return true;
 	}
 
 	async user(_token: string): Promise<GitHubUser> {
@@ -190,6 +202,16 @@ class FakeGitHub implements GitHub {
 			refreshExpiresIn: 15_897_600,
 		};
 	}
+}
+
+/** A GitHub user token pair named for the browser it was given to. */
+function tokens(name: string): GitHubTokenGrant {
+	return {
+		accessToken: `ghu_${name}`,
+		accessExpiresIn: 28_800,
+		refreshToken: `ghr_${name}`,
+		refreshExpiresIn: 15_897_600,
+	};
 }
 
 const CONFIG: AuthConfig = {
@@ -805,5 +827,31 @@ describe("hosted authentication routes", () => {
 		expect(denied!.status).toBe(401);
 		expect(cookies(denied!)[0]).toContain("Max-Age=0");
 		expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
+	});
+
+	it("asks GitHub, with the App's own credentials, whether a person's authorization stands before a refused refresh token ends every sign-in of theirs", async () => {
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let storage = new MemoryStorage();
+		await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "", now });
+		let github = new FakeGitHub();
+		let auth = registerAuthRoutes(new Router(), {
+			config: CONFIG,
+			storage,
+			github,
+			clock: () => now,
+		});
+		let laptop = await auth.sessions.issue("U_octocat", tokens("laptop"));
+		now = new Date(now.getTime() + 60 * 60_000);
+		let phone = await auth.sessions.issue("U_octocat", tokens("phone"));
+		github.refuseRefresh = true;
+		now = new Date(now.getTime() + 7 * 60 * 60_000 - 60_000);
+		expect(await auth.sessions.resolve(laptop.id)).toBeUndefined();
+		expect(github.checkedTokens).toEqual([{
+			clientId: CONFIG.clientId,
+			clientSecret: "client-secret",
+			accessToken: "ghu_phone",
+		}]);
+		expect(await storage.githubRefusals.refusedAt("U_octocat")).toBeUndefined();
+		expect(await auth.sessions.resolve(phone.id)).toBeDefined();
 	});
 });

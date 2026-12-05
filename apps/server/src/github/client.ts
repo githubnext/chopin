@@ -146,6 +146,14 @@ export interface GitHub {
 	revokeToken?(
 		input: { clientId: string; clientSecret: string; accessToken: string },
 	): Promise<void>;
+	/**
+	 * Whether GitHub still knows a user's token, asked with the App's own credentials ("Check a
+	 * token"): false once it doesn't, as after the token was revoked, spent or expired. Throws where
+	 * GitHub didn't say.
+	 */
+	checkToken?(
+		input: { clientId: string; clientSecret: string; accessToken: string },
+	): Promise<boolean>;
 	user(token: string): Promise<GitHubUser>;
 	organizationMembership(
 		token: string,
@@ -599,12 +607,49 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		clientSecret: string;
 		accessToken: string;
 	}): Promise<void> {
-		let response: Response;
+		let response = await this.#applicationToken(
+			"DELETE",
+			input,
+			"GitHub token revocation is unavailable",
+		);
+		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
+		if (response.ok || response.status === 404 || response.status === 422) return;
+		throw new GitHubError(
+			"GitHub didn't revoke the token",
+			response.status >= 500 ? 502 : response.status,
+		);
+	}
+
+	async checkToken(input: {
+		clientId: string;
+		clientSecret: string;
+		accessToken: string;
+	}): Promise<boolean> {
+		let response = await this.#applicationToken(
+			"POST",
+			input,
+			"GitHub's token check is unavailable",
+		);
+		if (response.ok) return true;
+		if (response.status === 404) return false;
+		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed").
+		throw new GitHubError(
+			"GitHub didn't check the token",
+			response.status >= 500 ? 502 : response.status,
+		);
+	}
+
+	/** A user's token sent to GitHub's `/applications/{client_id}/token` with the App's own credentials. */
+	async #applicationToken(
+		method: "POST" | "DELETE",
+		input: { clientId: string; clientSecret: string; accessToken: string },
+		unavailable: string,
+	): Promise<Response> {
 		try {
-			response = await this.#fetch(
+			return await this.#fetch(
 				new URL(`/applications/${encodeURIComponent(input.clientId)}/token`, this.#endpoints.api),
 				{
-					method: "DELETE",
+					method,
 					headers: {
 						accept: "application/vnd.github+json",
 						authorization: `Basic ${
@@ -618,14 +663,8 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 				},
 			);
 		} catch {
-			throw new GitHubError("GitHub token revocation is unavailable");
+			throw new GitHubError(unavailable);
 		}
-		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
-		if (response.ok || response.status === 404 || response.status === 422) return;
-		throw new GitHubError(
-			"GitHub didn't revoke the token",
-			response.status >= 500 ? 502 : response.status,
-		);
 	}
 
 	async #token(parameters: Record<string, string>, refreshing: boolean): Promise<GitHubTokenGrant> {

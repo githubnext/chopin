@@ -219,6 +219,18 @@ export function registerAuthRoutes(
 					}),
 			}
 			: {}),
+		// With them too, GitHub is asked whether a person's authorization stands where a login's
+		// refresh token is refused, before every login of theirs ends for it.
+		...(github.checkToken && config.clientSecret && !config.local
+			? {
+				checkToken: (accessToken: string) =>
+					github.checkToken!({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						accessToken,
+					}),
+			}
+			: {}),
 		// Signing out, expiring, losing admission or GitHub refusing the authorization all end a
 		// sign-in here.
 		onRevoked: async (id, ended) => {
