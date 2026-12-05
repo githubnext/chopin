@@ -240,7 +240,7 @@ Older Chopin builds look for a `chopin:repository-login` comment on live roles. 
 
 ### Planner snapshot store (`SNAPSHOT_STORE_URL`)
 
-`SNAPSHOT_STORE_URL` names an Azure Blob Storage container where a pool Planner's files are saved, so its next turn on another VM finds them where they were. Write it as `https://<account>.blob.core.windows.net/<container>`, with no credential in it.
+`SNAPSHOT_STORE_URL` names an Azure Blob Storage container where Chopin saves pool Planners' files, so a Planner's next turn on another VM finds them where they were. Write it as `https://<account>.blob.core.windows.net/<container>`, with no credential in it.
 
 Snapshots are off until you set it. A value Chopin can't use also leaves them off: Chopin logs one line saying why and starts, and Planners move with their conversation only.
 
