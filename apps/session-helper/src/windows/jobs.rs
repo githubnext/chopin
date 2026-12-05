@@ -591,7 +591,7 @@ pub fn launch(name: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-	use std::path::PathBuf;
+	use std::path::{Path, PathBuf};
 	use std::process::Command;
 	use std::time::Instant;
 
@@ -605,7 +605,10 @@ mod tests {
 		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 	};
 	use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-	use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+	use windows::Win32::System::Threading::{
+		CreateProcessW, GetActiveProcessorCount, ALL_PROCESSOR_GROUPS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW,
+		PROCESS_INFORMATION, STARTUPINFOW,
+	};
 
 	use super::*;
 	use crate::jobs::{job_name, rate_of, Share, MIB};
@@ -702,13 +705,35 @@ mod tests {
 
 	/// Runs the PowerShell script `script` as a launch's program is run: through the launcher, in `job`.
 	fn launched(job: &Job, script: &str) -> String {
+		launched_in(job, script, &std::env::current_dir().unwrap())
+	}
+
+	/// `launched`, with `folder` as the launch's working folder.
+	fn launched_in(job: &Job, script: &str, folder: &Path) -> String {
 		let file = std::env::temp_dir().join(format!("chopin-job-test-{:x}.ps1", random()));
 		std::fs::write(&file, script).unwrap();
 		let file = file.display().to_string();
 		let program = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &file];
-		let output = launcher(job, &program).output().unwrap();
+		let output = launcher(job, &program).current_dir(folder).output().unwrap();
 		let _ = std::fs::remove_file(&file);
 		format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+	}
+
+	/// A folder of the test's own in the temporary folder, removed with it however the test ends.
+	struct Scratch(PathBuf);
+
+	impl Scratch {
+		fn new() -> Scratch {
+			let folder = std::env::temp_dir().join(format!("chopin-job-test-{:x}", random()));
+			std::fs::create_dir(&folder).unwrap();
+			Scratch(folder)
+		}
+	}
+
+	impl Drop for Scratch {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
 	}
 
 	fn accounting(jobs: &Jobs, name: &str) -> JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
@@ -738,7 +763,109 @@ mod tests {
 		said[at..].split(' ').next().unwrap().parse().unwrap()
 	}
 
-	const HOG: &str = "$held = New-Object Collections.ArrayList; $mb = 0\ntry { while ($true) { [void]$held.Add([byte[]]::new(16MB)); $mb += 16 } } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; \"hog stopped at $mb MiB: $($e.GetType().Name)\" }\n$held.Clear(); 'still running'\n";
+	/// Which steps `in_a_launch` takes, when the test binary runs it as a launch's program.
+	const IN_A_LAUNCH: &str = "CHOPIN_TEST_IN_A_LAUNCH";
+
+	/// Runs this test binary as a launch's program, in `job`, to take `steps` there (`in_a_launch`):
+	/// native code, so what happens is up to the launch's limits, not to PowerShell or a compiler.
+	fn launched_steps(job: &Job, steps: &str) -> String {
+		let me = std::env::current_exe().unwrap().display().to_string();
+		let program = [me.as_str(), "--exact", "windows::jobs::tests::in_a_launch", "--nocapture", "--test-threads=1"];
+		let output = launcher(job, &program).env(IN_A_LAUNCH, steps).output().unwrap();
+		format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+	}
+
+	/// What a launch's program tries, run by `launched_steps`; nothing in an ordinary test run.
+	#[test]
+	fn in_a_launch() {
+		let Ok(steps) = std::env::var(IN_A_LAUNCH) else {
+			return;
+		};
+		for step in steps.split(',') {
+			match step {
+				"hog" => hog(),
+				"breakaway" => println!("{}", breakaway()),
+				"nest" => println!("{}", nest()),
+				_ => panic!("{step} isn't a step in_a_launch takes"),
+			}
+		}
+	}
+
+	/// Takes memory 16 MiB at a time and holds it until the launch's limit refuses more, or up to
+	/// 4 GiB, which no launch here is given; then lets it go, says how far it got, and carries on.
+	fn hog() {
+		let mut held: Vec<Vec<u8>> = Vec::new();
+		let refused = loop {
+			if held.len() * 16 >= 4096 {
+				break false;
+			}
+			let mut more = Vec::new();
+			if more.try_reserve_exact(16 * MIB as usize).is_err() {
+				break true;
+			}
+			held.push(more);
+		};
+		let mb = held.len() * 16;
+		drop(held);
+		println!("hog stopped at {mb} MiB: {}", if refused { "refused" } else { "never refused" });
+		println!("still running");
+	}
+
+	/// Starts cmd.exe outside the launch's job, as `CREATE_BREAKAWAY_FROM_JOB` asks.
+	fn breakaway() -> String {
+		let system = std::env::var("SystemRoot").unwrap();
+		let mut command: Vec<u16> = format!("{system}\\System32\\cmd.exe /c exit\0").encode_utf16().collect();
+		let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+		let mut started = PROCESS_INFORMATION::default();
+		let made = unsafe {
+			CreateProcessW(
+				PCWSTR::null(),
+				Some(PWSTR(command.as_mut_ptr())),
+				None,
+				None,
+				false,
+				CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW,
+				None,
+				PCWSTR::null(),
+				&startup,
+				&mut started,
+			)
+		};
+		match made {
+			Ok(()) => {
+				drop(Owned(started.hProcess));
+				drop(Owned(started.hThread));
+				"breakaway allowed".into()
+			}
+			Err(error) => format!("breakaway refused {}", error.code().0 & 0xFFFF),
+		}
+	}
+
+	/// Puts this process in a job of its own too, one with room for 4 GiB.
+	fn nest() -> String {
+		let Ok(own) = (unsafe { CreateJobObjectW(None, PCWSTR::null()) }) else {
+			return "nest not made".into();
+		};
+		let own = Owned(own);
+		let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+		limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+		limits.JobMemoryLimit = 4 << 30;
+		let set = unsafe {
+			SetInformationJobObject(
+				own.0,
+				JobObjectExtendedLimitInformation,
+				(&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+				size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+			)
+		};
+		if let Err(error) = set {
+			return format!("nest set refused {}", error.code().0 & 0xFFFF);
+		}
+		match unsafe { AssignProcessToJobObject(own.0, GetCurrentProcess()) } {
+			Ok(()) => "nested".into(),
+			Err(error) => format!("nest refused {}", error.code().0 & 0xFFFF),
+		}
+	}
 
 	#[test]
 	fn a_launchs_programs_are_held_to_its_memory_and_cpu_and_none_leaves_its_job() {
@@ -748,64 +875,32 @@ mod tests {
 		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me(), 512, 1);
 		// A memory hog stops at the launch's limit, and lives on.
-		let said = launched(&job, HOG);
-		assert!(said.contains("OutOfMemoryException") && said.contains("still running"), "{said}");
+		let said = launched_steps(&job, "hog");
+		assert!(said.contains(": refused") && said.contains("still running"), "{said}");
 		assert!((16..512).contains(&stopped_at(&said, "hog")), "{said}");
 		// Four busy programs use about the one processor that is its share, not one each. They're counted
 		// from when all four have started and are told to begin until the last has ended, so the seconds
 		// PowerShell can take to start them on a busy machine aren't counted as time they could have used.
-		let signals = std::env::temp_dir().join(format!("chopin-job-test-{:x}", random()));
-		std::fs::create_dir(&signals).unwrap();
-		let at = signals.display();
-		launched(
+		// The launch works in a folder of the test's, so the programs name their files there by name alone.
+		let signals = Scratch::new();
+		launched_in(
 			&job,
-			&format!(
-				"1..4 | ForEach-Object {{ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', \"New-Item '{at}\\started-$_' | Out-Null; while (-not (Test-Path '{at}\\go')) {{ Start-Sleep -Milliseconds 10 }}; `$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt `$end) {{}}\" }}\n$deadline = [DateTime]::Now.AddSeconds(60)\nwhile (@(Get-ChildItem '{at}\\started-*').Count -lt 4 -and [DateTime]::Now -lt $deadline) {{ Start-Sleep -Milliseconds 10 }}\n"
-			),
+			"1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', \"New-Item started-$_ | Out-Null; while (-not (Test-Path go)) { Start-Sleep -Milliseconds 10 }; `$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt `$end) {}\" }\n$deadline = [DateTime]::Now.AddSeconds(60)\nwhile (@(Get-ChildItem started-*).Count -lt 4 -and [DateTime]::Now -lt $deadline) { Start-Sleep -Milliseconds 10 }\n",
+			&signals.0,
 		);
-		assert_eq!(std::fs::read_dir(&signals).unwrap().count(), 4, "the four busy programs didn't all start");
+		assert_eq!(std::fs::read_dir(&signals.0).unwrap().count(), 4, "the four busy programs didn't all start");
 		let before = cpu_seconds(&jobs, &job.name);
 		let started = Instant::now();
-		std::fs::write(signals.join("go"), "").unwrap();
+		std::fs::write(signals.0.join("go"), "").unwrap();
 		while accounting(&jobs, &job.name).ActiveProcesses > 0 {
 			assert!(started.elapsed().as_secs() < 60, "the four busy programs didn't end");
 			std::thread::sleep(std::time::Duration::from_millis(10));
 		}
 		let used = (cpu_seconds(&jobs, &job.name) - before) / started.elapsed().as_secs_f64();
-		let _ = std::fs::remove_dir_all(&signals);
 		assert!((0.5..=1.3).contains(&used), "the launch used {used} of 1 processor's share");
 		// Nothing leaves it: a breakaway is refused, and a job a program makes of its own, with room
 		// for 4 GiB, is held to the launch's 512 MiB still.
-		let said = launched(
-			&job,
-			&format!(
-				"{}\n[Leave]::Breakaway()\n[Leave]::Nest()\n{}",
-				r#"Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class Leave {
-	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string r, d, t; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
-	[StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr P, T; public int Pid, Tid; }
-	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string a, System.Text.StringBuilder c, IntPtr pa, IntPtr ta, bool i, uint f, IntPtr e, string d, ref SI s, out PI p);
-	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr a, string n);
-	[DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr j, int c, byte[] b, int l);
-	[DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
-	[DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
-	public static string Breakaway() {
-		SI s = new SI(); s.cb = Marshal.SizeOf(s); PI p;
-		var c = new System.Text.StringBuilder(Environment.SystemDirectory + "\\cmd.exe /c exit");
-		return CreateProcessW(null, c, IntPtr.Zero, IntPtr.Zero, false, 0x01000000 | 0x08000000, IntPtr.Zero, null, ref s, out p) ? "breakaway allowed" : "breakaway refused " + Marshal.GetLastWin32Error();
-	}
-	public static string Nest() {
-		IntPtr j = CreateJobObjectW(IntPtr.Zero, null); byte[] b = new byte[144];
-		BitConverter.GetBytes(0x200u).CopyTo(b, 16); BitConverter.GetBytes(4UL << 30).CopyTo(b, 120);
-		if (!SetInformationJobObject(j, 9, b, 144)) return "nest set refused " + Marshal.GetLastWin32Error();
-		return AssignProcessToJobObject(j, GetCurrentProcess()) ? "nested" : "nest refused " + Marshal.GetLastWin32Error();
-	}
-}
-'@"#,
-				HOG
-			),
-		);
+		let said = launched_steps(&job, "breakaway,nest,hog");
 		assert!(said.contains("breakaway refused 5"), "{said}");
 		assert!(said.contains("nested"), "{said}");
 		assert!(stopped_at(&said, "hog") < 512, "{said}");
