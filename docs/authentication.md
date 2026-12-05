@@ -1,6 +1,8 @@
 # Authentication and authorization
 
-Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot access. Every request must pass the server's optional user, organization, and team allowlists before checking repository access:
+This guide explains how Chopin authenticates browser users and external clients, enforces instance allowlists, and protects GitHub tokens and sessions. It is for deployment operators configuring access control and contributors working on authentication or session boundaries. For full deployment steps, see [Self-hosting](self-hosting.md); for external Model Context Protocol (MCP) setup, see [Local coding-agent MCP](local-agent-mcp.md).
+
+Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot access. Every request passes the server's optional user, organization, and team allowlists before Chopin checks repository access:
 
 - **Browser and hosted Planner:** Requires both a GitHub repository role and an accessible GitHub App installation on that repository.
 - **External MCP clients (`/mcp`):** Authenticates the caller's GitHub bearer token directly against GitHub with no App installation required.
@@ -10,18 +12,22 @@ Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot 
 Create one GitHub App per deployment using these exact URLs:
 
 ```text
-Homepage URL: <APP_ORIGIN>
-Callback URL: <APP_ORIGIN>/auth/github/callback
-Setup URL:    <APP_ORIGIN>/auth/github/setup
+Homepage URL: APP_ORIGIN
+Callback URL: APP_ORIGIN/auth/github/callback
+Setup URL:    APP_ORIGIN/auth/github/setup
 ```
 
-App settings:
+Replace `APP_ORIGIN` with your deployment's exact origin, for example `https://chopin.example.com`.
 
-- Enable **Expire user authorization tokens** and **Redirect on update** (when Setup URL is set).
-- Disable **OAuth during installation**, **webhooks**, and **Device flow** (unless running [local device-flow sign-in](#local-device-flow-sign-in)).
+Configure the following settings on your GitHub App:
+
+- Turn on **Expire user authorization tokens** and **Redirect on update** (when **Setup URL** is set).
+- Turn off **OAuth during installation**, **Webhooks**, and **Device flow** (unless you run [local device-flow sign-in](#local-device-flow-sign-in)).
 - Allow installation on **Any account** and prefer **Only select repositories**.
 
 ### Repository permissions
+
+Grant these repository permissions on your GitHub App:
 
 ```text
 Contents:        Read and write
@@ -34,105 +40,128 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-| Permission                 | What Chopin uses it for                                                                                                                                                                   |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Contents                   | Reading files in Chopin; pool runners push branches.                                                                                                                                      |
-| Pull requests              | Previewing PRs and Planner PR tools; pool runners open draft PRs.                                                                                                                         |
-| Workflows                  | Letting pool runners push changes under `.github/workflows`, only in repositories listed in `GITHUB_APP_WORKFLOW_REPOSITORIES` ([Workflow edits](github-app-identity.md#workflow-edits)). |
-| Actions                    | Letting builds and Planners inspect PR workflow runs.                                                                                                                                     |
-| Checks and Commit statuses | Letting the Planner and builds inspect PR checks and statuses.                                                                                                                            |
-| Issues                     | Previewing linked GitHub issues.                                                                                                                                                          |
-| Metadata                   | Granted automatically; lets Chopin check user push access.                                                                                                                                |
+The following table lists how Chopin uses each repository permission:
+
+| Permission                 | What Chopin uses it for                                                                                                                                                                      |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Contents                   | Reading files in Chopin and letting pool runners push branches.                                                                                                                              |
+| Pull requests              | Previewing pull requests (PRs), running Planner PR tools, and letting pool runners open draft PRs.                                                                                           |
+| Workflows                  | Letting pool runners push changes under `.github/workflows` only in repositories listed in `GITHUB_APP_WORKFLOW_REPOSITORIES` (see [Workflow edits](github-app-identity.md#workflow-edits)). |
+| Actions                    | Letting builds and Planners inspect PR workflow runs.                                                                                                                                        |
+| Checks and Commit statuses | Letting Planners and builds inspect PR checks and commit statuses.                                                                                                                           |
+| Issues                     | Previewing linked GitHub issues.                                                                                                                                                             |
+| Metadata                   | Granted automatically; lets Chopin verify user push access.                                                                                                                                  |
 
 ### Organization permissions
 
-Required only when `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS` is set:
+Grant this organization permission only when `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS` is set:
 
 ```text
 Members:         Read-only
 ```
 
-Used to verify active organization and team membership at sign-in and before pool launches, and to resolve team slugs to team IDs.
+Chopin uses this permission to verify active organization and team membership at sign-in and before pool launches, and to resolve team slugs to team IDs.
 
 ### Who writes to repositories
 
-Chopin's server never pushes to a repository itself. Only pool runners push branches or open PRs, acting as `<app>[bot]` with a 1-hour single-repository installation token minted after verifying the requester's push access. See [GitHub App identity](github-app-identity.md).
+Chopin's server never pushes to a repository itself. Only pool runners push branches or open PRs, acting as `APP_SLUG[bot]` with a 1-hour, single-repository installation token minted after verifying the requester's push access. See [GitHub App identity](github-app-identity.md).
 
-Browser users act with their own GitHub App user token (also passed to GitHub's Copilot MCP endpoint for `/research` web search; see [Troubleshooting](self-hosting.md#troubleshooting) if a self-registered App is refused).
+Browser users act with their own GitHub App user token. Chopin also passes this token to GitHub's Copilot MCP endpoint for `/research` web search; if GitHub refuses a self-registered App, see [Troubleshooting](self-hosting.md#troubleshooting).
 
-Keep these config rules in mind:
+Follow these configuration rules:
 
-- `GITHUB_APP_CLIENT_ID` is the OAuth Client ID, not the numeric `GITHUB_APP_ID`.
-- Generate `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32` and keep it stable outside PostgreSQL and Git.
-- `APP_ORIGIN` must be one exact `https://` origin (no path or trailing slash; `http://` only on loopback). Callbacks never trust `Host` or proxy headers.
-- List old origins in `PREVIOUS_ORIGINS` during [domain migrations](self-hosting.md#moving-to-a-new-origin).
+- Set `GITHUB_APP_CLIENT_ID` to the OAuth Client ID, not the numeric `GITHUB_APP_ID`.
+- Generate `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32` and store it outside PostgreSQL and Git.
+- Set `APP_ORIGIN` to one exact `https://` origin with no path or trailing slash (`http://` is allowed only on loopback). Callbacks never trust `Host` or proxy headers.
+- List prior origins in `PREVIOUS_ORIGINS` during [domain migrations](self-hosting.md#moving-to-a-new-origin).
 
 ## Instance admission
 
-Three optional comma-separated, case-insensitive variables restrict sign-in (leaving all three empty admits any GitHub user):
+Three optional comma-separated, case-insensitive environment variables restrict sign-in. Leaving all three empty admits any GitHub user:
 
-- **`GITHUB_ALLOWED_USERS`:** Checked first without calling GitHub org/team endpoints.
-- **`GITHUB_ALLOWED_ORGANIZATIONS`:** Admits active members and admins (never pending invites, outside collaborators, or billing managers).
-- **`GITHUB_ALLOWED_TEAMS`:** Entries as `org/team-slug` admitting active members and maintainers (including child teams). Requires `GITHUB_APP_ID` and private key; malformed entries fail startup.
+- **`GITHUB_ALLOWED_USERS`:** Checked first without calling GitHub organization or team endpoints.
+- **`GITHUB_ALLOWED_ORGANIZATIONS`:** Admits active members and administrators (never pending invites, outside collaborators, or billing managers).
+- **`GITHUB_ALLOWED_TEAMS`:** Accepts `ORG/TEAM_SLUG` entries admitting active members and maintainers, including child teams. Requires `GITHUB_APP_ID` and a private key; malformed entries fail startup.
 
-Admission caches for 30 seconds per sign-in and rechecks on HTTP requests, WebSocket actions, MCP calls, Planner tool calls, every minute on idle sockets, and every 5 minutes on `/api/v1/agent` bearer links.
+Chopin caches admission for 30 seconds per sign-in and rechecks on HTTP requests, WebSocket actions, MCP calls, Planner tool calls, every minute on idle sockets, and every 5 minutes on `/api/v1/agent` bearer links.
 
-- Removing someone from a list, org, or team refuses HTTP/MCP requests within 30 s, closes open browser tabs within ~90 s, and detaches bearer Planner links within 5½ min.
-- Refusal ends active sessions, deletes stored tokens, releases Planner ownership, and revokes issued GitHub App tokens for their pool launches.
-- Pool launches recheck requester admission on every GitHub and MCP token mint (even if the requester is signed out, querying org/team membership through the App).
+Removing someone from a list, organization, or team has these effects:
+
+- Refuses HTTP and MCP requests within 30 seconds, closes open browser tabs within about 90 seconds, and detaches bearer Planner links within 5.5 minutes.
+- Ends active sessions, deletes stored tokens, releases Planner ownership, and revokes issued GitHub App tokens for that person's pool launches.
+- Rechecks requester admission on every pool GitHub and MCP token mint, querying organization or team membership through the App even when the requester is signed out.
 
 ### Team admission
 
-At startup (or first use), Chopin resolves each `org/team-slug` through the App installation (`GET /orgs/<org>/teams/<team-slug>`) and binds the entry to GitHub's numeric org and team IDs in `allowed_teams`. Membership checks always query by bound ID so a later team reusing a renamed or deleted slug never admits anyone. Chopin re-reads the slug at most every 10 minutes:
+At startup (or first use), Chopin resolves each `ORG/TEAM_SLUG` entry through the App installation (`GET /orgs/ORG/teams/TEAM_SLUG`) and binds it to GitHub's numeric organization and team IDs in `allowed_teams`. Membership checks always query by bound ID, so a new team reusing a renamed or deleted slug never admits anyone. Chopin re-reads the slug at most every 10 minutes:
 
-- If the slug now names a different team, the entry admits nobody and logs an error naming both teams.
-- If the slug names no team, a previously bound team keeps admitting its members (update the slug if renamed; deleted teams admit nobody); an unbound typo admits nobody until fixed.
-- To replace a bound team deliberately, remove it from `GITHUB_ALLOWED_TEAMS`, restart Chopin (forgetting the binding), re-add it, and restart again.
+- If the slug names a different team, the entry admits nobody and logs an error naming both teams.
+- If the slug names no team, a previously bound team keeps admitting its members until you update the slug (deleted teams admit nobody). An unbound typo admits nobody until fixed.
+- To replace a bound team deliberately, remove it from `GITHUB_ALLOWED_TEAMS`, restart Chopin to forget the binding, add the new entry, and restart again.
 
 In listed organizations, restrict **Member privileges > Team creation rules** to owners and list only teams whose maintainers you trust with admission.
 
 ### Organization admission
 
-Browser sign-in calls `GET /user/memberships/orgs/<org>` (orgs) and `GET /organizations/<org_id>/team/<team_id>/memberships/<login>` (bound teams) with the user's token. Both require:
+Browser sign-in calls `GET /user/memberships/orgs/ORG` for organizations and `GET /organizations/ORG_ID/team/TEAM_ID/memberships/LOGIN` for bound teams using the user's token. Both calls require the following setup:
 
-1. **Organization permissions > Members: Read-only** saved on the GitHub App.
-2. The App installed on every organization named in `GITHUB_ALLOWED_ORGANIZATIONS` or owning a team in `GITHUB_ALLOWED_TEAMS` (select **Only select repositories** when installing).
-3. An organization owner accepting the permission request under **Settings > GitHub Apps > Review request**.
+1. Save **Organization permissions > Members: Read-only** on the GitHub App.
+2. Install the App on every organization named in `GITHUB_ALLOWED_ORGANIZATIONS` or owning a team in `GITHUB_ALLOWED_TEAMS` (select **Only select repositories** when installing).
+3. Have an organization owner accept the permission request under **Settings > GitHub Apps > Review request**.
 
-Non-404 GitHub errors (such as `403` from missing or unaccepted **Members: Read-only**) return HTTP `503` ("GitHub organization membership is temporarily unavailable") unless another allowlist entry admits the user. Check startup logs (`auth: github (restricted: N users, M organizations, K teams)`) and pending org permission approvals to diagnose `503`.
+Non-404 GitHub errors—such as `403` from missing or unaccepted **Members: Read-only**—return HTTP `503` ("GitHub organization membership is temporarily unavailable") unless another allowlist entry admits the user. To diagnose a `503` response, check startup logs (`auth: github (restricted: N users, M organizations, K teams)`) and pending organization permission approvals.
 
 ## Session boundary
 
-Hosted sessions use an `HttpOnly`, `SameSite=Lax` cookie containing a session ID and 256-bit secret. PostgreSQL stores only a secret hash and AES-256-GCM encrypted GitHub tokens (keyed from `SESSION_ENCRYPTION_KEY`, bound to origin, Client ID, session ID, user ID, expiry, and credential revision). Plaintext tokens live only in server memory. A browser request restores its login only with its cookie's secret. The process that takes the writer lease also opens every unexpired login PostgreSQL keeps (`Sessions.restoreSealed`, one log line each), so a person's Planners and background work keep running on their own sign-in across a deploy, though no browser of theirs is open. It never makes such a login a browser's: every browser request still has to show its cookie's secret. Signing out, expiry, or GitHub refusing the login's refresh ends that too.
+Hosted sessions use an `HttpOnly`, `SameSite=Lax` cookie containing a session ID and a 256-bit secret. PostgreSQL stores only a secret hash and AES-256-GCM encrypted GitHub tokens keyed from `SESSION_ENCRYPTION_KEY` and bound to origin, Client ID, session ID, user ID, expiry, and credential revision. Plaintext tokens live only in server memory.
 
-- **Pool machine tokens:** Only pool VMs pair (via operator key or Azure attestation) and store only token hashes; pool VMs hold no GitHub authorization of their own (see [Guest launches](github-app-identity.md#guest-launches)).
-- **Token refresh and revocation:** GitHub user tokens expire after 8 hours and refresh 5 minutes early (saving rotated refresh tokens before use). When GitHub permanently refuses a user's token (such as after revoking the App under **Authorized GitHub Apps**), Chopin records the refusal in `github_refusals`, ends their sessions, revokes active pool App tokens, and blocks new pool launches until they sign in again.
-- **Lifetime and origin checks:** Sessions expire after 30 days and survive restarts while PostgreSQL, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and Client ID stay unchanged. State-changing browser routes and WebSockets require `Origin` matching `APP_ORIGIN` (or `PREVIOUS_ORIGINS`). Signing out deletes the session row immediately. A login that ends, signed out of, expired, no longer admitted or refused by GitHub, also has its token revoked at GitHub with the App's own credentials (`DELETE /applications/{client_id}/token`), in the background and retried, never holding up the sign-out; where its access token has run out, it is refreshed once and that token revoked. The person's authorization of the App (its grant) stays, as signing out of GitHub leaves the apps you authorized. A request to `/mcp` or `/api/v1/agent` that bears a GitHub token GitHub attributes to a person borrows that person's login for their own work, their AI accounts paying for a turn or their Planner's ownership, whether their browser or the takeover restored it: a grant stands apart from a browser sign-out, and a launch outlives one, while signing out everywhere, GitHub refusing the authorization or losing access ends it (the hosted-endpoints design's decisions D8 and D9, whose first phase retires accepting a GitHub token as `/mcp`'s bearer).
+A browser request restores its login only by presenting its cookie's secret. When a process takes the writer lease, it also opens every unexpired login stored in PostgreSQL (`Sessions.restoreSealed`, one log line per login) so Planners and background work keep running across a deploy even when no browser is open. Restored background logins never authenticate browser requests; every browser request still requires its cookie secret. Signing out, expiry, or GitHub refusing a token refresh ends both.
+
+The following rules govern token lifetime, origin checks, and revocation:
+
+- **Pool machine tokens:** Only pool VMs pair (by using an operator pairing key or Azure attestation) and store only token hashes; pool VMs hold no GitHub authorization of their own (see [Guest launches](github-app-identity.md#guest-launches)).
+- **Token refresh and revocation:** GitHub user tokens expire after 8 hours and refresh 5 minutes early, saving rotated refresh tokens before use. When GitHub permanently refuses a user's token (for example, after revoking the App under **Authorized GitHub Apps**), Chopin records the refusal in `github_refusals`, ends their sessions, revokes active pool App tokens, and blocks new pool launches until they sign in again.
+- **Session lifetime and origin checks:** Sessions expire after 30 days and survive restarts while PostgreSQL, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and `GITHUB_APP_CLIENT_ID` stay unchanged. State-changing browser routes and WebSockets require an `Origin` header matching `APP_ORIGIN` or `PREVIOUS_ORIGINS`.
+- **Sign-out cleanup:** Signing out deletes the session row immediately. Any ended login (signed out, expired, removed from admission, or refused by GitHub) also revokes its token at GitHub with the App's credentials (`DELETE /applications/CLIENT_ID/token`) in the background with retries so sign-out stays fast. If the access token already expired, Chopin refreshes it once and revokes that token. The user's authorization grant for the App remains, matching GitHub's own sign-out behavior.
+- **Bearer-token borrowing:** A request to `/mcp` or `/api/v1/agent` carrying a GitHub token borrows that user's login for their own work (AI accounts paying for turns or Planner ownership). Grants stand apart from a browser sign-out, and active launches outlive a browser sign-out; signing out everywhere, GitHub refusing the authorization, or losing access ends them (see [Hosted endpoints design](hosted-endpoints-design.md), decisions D8 and D9).
 
 ### Browser cache and other authorization rules
 
-- **Browser cache:** Opening a document caches Yjs state and a top-screen snapshot in IndexedDB ([Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Sign-out, account switches, and server refusals clear cached copies immediately.
-- **Pool runner `/mcp` tokens:** Pool launches receive short-lived `chopin_mcp_…` tokens in `CHOPIN_MCP_TOKEN_FILE` (Planner: own document, direct children, direct same-repo `createdFrom` docs; build/investigation: own document for 1 hour). Neither can create documents.
-- **Uploaded images:** `/images/<hash>.<ext>` requires browser read access to a document containing the image (`404` otherwise).
-- **Deep links & SAML SSO:** Signed-out document links redirect back after login (external/API paths fall back to `/`). SAML orgs require an active SAML session before authorizing.
+- **Browser cache:** Opening a document caches Yjs state and a top-screen snapshot in IndexedDB (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Sign-out, account switches, and server refusals clear cached copies immediately.
+- **Pool runner `/mcp` tokens:** Pool launches receive short-lived `chopin_mcp_…` tokens in `CHOPIN_MCP_TOKEN_FILE`. Planner tokens reach the document, direct children, and direct same-repository `createdFrom` documents; build and investigation tokens reach their own document for 1 hour. Neither can create documents.
+- **Uploaded images:** `/images/HASH.EXT` requires browser read access to a document containing the image (`404` otherwise).
+- **Deep links and SAML SSO:** Signed-out document links redirect back after sign-in (external and API paths fall back to `/`). Organizations using Security Assertion Markup Language (SAML) single sign-on (SSO) require an active SAML session before authorizing.
 
 ## Local device-flow sign-in
 
-Set `AUTH_MODE=local` on loopback (`SERVER_HOST=127.0.0.1`, running from source—not Docker) to evaluate Chopin using GitHub's Device Flow without `GITHUB_APP_CLIENT_SECRET`. Enable **Device flow** on your local GitHub App.
+Use local mode to evaluate Chopin on loopback without configuring `GITHUB_APP_CLIENT_SECRET`.
 
-Chopin saves the token in your OS vault (macOS Keychain, Windows Credential Manager, or Linux Secret Service, 5 s timeout). If unavailable, Chopin prompts explicitly before writing a plaintext `0600` file under `CHOPIN_LOCAL_CREDENTIALS_DIR` (defaults: `~/.config/chopin`, `~/Library/Application Support/Chopin`, `%APPDATA%\Chopin`; refuses repo/cwd paths). Local mode adds no OS sandbox for `HARNESS=atomic` (see [Full Atomic Planner](hosted-agent.md#full-atomic-planner)).
+### Before you begin
+
+- Run Chopin from source on loopback (`SERVER_HOST=127.0.0.1`), not in Docker.
+- Turn on **Device flow** on your local GitHub App.
+
+Set `AUTH_MODE=local` when starting Chopin. Chopin saves your token in your OS vault (macOS Keychain, Windows Credential Manager, or Linux Secret Service, with a 5-second timeout). If no vault is available, Chopin prompts before writing a mode-`0600` plaintext file under `CHOPIN_LOCAL_CREDENTIALS_DIR` (defaults: `~/.config/chopin`, `~/Library/Application Support/Chopin`, or `%APPDATA%\Chopin`; repository and current working directories are refused). Local mode adds no OS sandbox for `HARNESS=atomic` (see [Full Atomic Planner](hosted-agent.md#full-atomic-planner)).
 
 ### Rehearse with local collaborators
 
-Start local mode with demo collaborators **Lily** and **Felix** sharing your repository access:
+To test live cursors, attribution, Chat, and Decisions in one browser, start local mode with demo collaborators **Lily** and **Felix** sharing your repository access:
 
 ```bash
 AUTH_MODE=local DEMO_PERSONAS=on SERVER_HOST=127.0.0.1 APP_ORIGIN=http://127.0.0.1:8787 bun run dev
 ```
 
-Open a document's title menu and pick **Open as collaborator: Lily** to test live cursors, attribution, Chat, and Decisions in one browser (`bun run e2e --project auth`). See [exe.dev remote development](exe-dev.md) for hosted dev VMs.
+Confirm collaborator mode works:
+
+1. Open a document in your browser.
+2. Open the document's title menu and click **Open as collaborator: Lily**.
+3. Verify that a second window opens as **Lily** with live presence and editing.
+
+You can also run the automated auth suite with `bun run e2e --project auth`. For hosted development VMs, see [exe.dev remote development](exe-dev.md).
 
 ## Browser HTTP API
+
+The following endpoints serve authenticated browser traffic in hosted mode:
 
 ```text
 GET    /auth/github                          GET    /auth/github/callback
@@ -143,11 +172,17 @@ GET    /api/repositories/:owner/:repository/channels
 POST   /api/repositories/:owner/:repository/channels
 GET    /api/repositories/:owner/:repository/documents/:slug
 GET    /api/channels/:channelId              PATCH  /api/channels/:channelId
-POST   /api/channels/:channelId/agent/reset
+POST   /api/channels/:channelId/archive      POST   /api/channels/:channelId/restore
+DELETE /api/channels/:channelId              POST   /api/channels/:channelId/agent/reset
+GET    /api/channels/:channelId/versions     GET    /api/channels/:channelId/versions/:versionId
+POST   /api/channels/:channelId/version-summaries
+POST   /api/channels/:channelId/versions/:versionId/restore
 GET    /api/channels/:channelId/github-references?ref=owner/repository/pull/12
+GET    /api/decisions
 GET    /api/ai/credentials                   PUT    /api/ai/credentials/:provider
 POST   /api/ai/credentials/github-copilot/check
+POST   /api/ai/sign-ins/:provider            POST   /api/ai/sign-ins/:provider/finish
 DELETE /api/ai/credentials/:provider         GET    /api/ai/usage
 ```
 
-Under `AUTH_MODE=local`, `/auth/github` and `/auth/github/callback` return `404` and device-flow routes replace them: `POST`/`GET /auth/device`, `POST /auth/device/complete`, `/consent`, `/cancel`. Live rooms use `/ws` (accepting `?actor=demo:lily` when `DEMO_PERSONAS=on`), sidebar updates use `/ws/sidebar` ([Repository channels](channels.md)), AI proxy routes are in [Hosted agent](hosted-agent.md#ai-credentials), and external agents use `/mcp`.
+Under `AUTH_MODE=local`, `/auth/github` and `/auth/github/callback` return `404` and device-flow routes replace them: `POST /auth/device`, `GET /auth/device`, `POST /auth/device/complete`, `POST /auth/device/consent`, and `POST /auth/device/cancel`. Live rooms use `/ws` (accepting `?actor=demo:lily` when `DEMO_PERSONAS=on`), sidebar updates use `/ws/sidebar` (see [Repository channels](channels.md)), AI proxy routes are documented in [Hosted agent](hosted-agent.md#ai-credentials), and external agents use `/mcp`.
