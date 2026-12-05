@@ -97,7 +97,7 @@ describe("a callout folded to its title", () => {
 		}
 	});
 
-	it("is set and removed in node state, and saved as it is set", () => {
+	it("is set to each of 0 to 3 and removed in node state, and saved and loaded as it is set", () => {
 		let instance = editor(`<Callout id="${ID}" type="note" title="T">\n  Text.\n</Callout>\n`);
 		let set = (fold: number | null) => {
 			instance.update(() => {
@@ -105,12 +105,12 @@ describe("a callout folded to its title", () => {
 			}, { discrete: true });
 			return exportPlan(instance, { registry: REGISTRY });
 		};
-		expect(set(0)).toBe(
-			`<Callout id="${ID}" type="note" title="T" fold="0">\n  Text.\n</Callout>\n`,
-		);
-		expect(set(2)).toBe(
-			`<Callout id="${ID}" type="note" title="T" fold="2">\n  Text.\n</Callout>\n`,
-		);
+		for (let fold of [0, 1, 2, 3]) {
+			let saved =
+				`<Callout id="${ID}" type="note" title="T" fold="${fold}">\n  Text.\n</Callout>\n`;
+			expect(set(fold)).toBe(saved);
+			expect(through(saved)).toBe(saved);
+		}
 		expect(set(null)).toBe(`<Callout id="${ID}" type="note" title="T">\n  Text.\n</Callout>\n`);
 	});
 });

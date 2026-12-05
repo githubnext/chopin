@@ -3,8 +3,9 @@
  * on a touch screen, beside blocks selected as blocks). Dragged, it moves the block, or every
  * selected block if it is one of them, to where a line shows it will land. Clicked, it selects the
  * block and opens its menu: Turn into, Add or Remove disclosure, Add or Remove caption for an image
- * or a fenced block, Fold to title or Unfold for a callout, Duplicate and Delete. Mod+/ opens the
- * same menu from the keyboard, for the selected blocks or the block holding the caret.
+ * or a fenced block, Fold for a callout (how much stays in view when it is closed, or Unfold),
+ * Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the selected blocks or
+ * the block holding the caret.
  *
  * The handle and the line are drawn on `body`, outside the editor's clipped and scrolled content,
  * at the block's place on screen. Nothing is written into the document until a drop.
@@ -39,6 +40,7 @@ import {
 	$isFigureNode,
 	$restate,
 	calloutFoldState,
+	limits,
 } from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
@@ -47,7 +49,7 @@ import { $block, convertBlock } from "../toolbar/bubble";
 import { isApplePlatform, shortcut } from "../toolbar/shortcut";
 import { $plainBlock } from "./block-keys";
 import { $addCaption, $captionable, $removeCaption } from "./figure";
-import { $foldToTitle, $unfold } from "./callout-fold";
+import { $setFold, CLOSE_CALLOUT_COMMAND } from "./callout-fold";
 import { $addDisclosure, $canDisclose, $removeDisclosure, OPEN_DETAILS_COMMAND } from "./details";
 import { $isBlockHost } from "./block-hosts";
 import { $liveRangeSelection } from "../live-selection";
@@ -63,7 +65,6 @@ import {
 
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { ListNode } from "@lexical/list";
-import type { CalloutNode } from "@chopin/dialect";
 import type { LexicalEditor, LexicalNode } from "lexical";
 import type { Block } from "../toolbar/bubble";
 
@@ -157,6 +158,12 @@ type Hover = { key: string; top: number; left: number };
 type Drop = { top: number; left: number; width: number };
 type Item = { label: string; shortcut?: string; disabled?: boolean; run: () => void };
 type Group = { label?: string; items: Item[] };
+
+/** What a callout shows when it is closed, for each `fold` from 0 up. */
+const FOLD_LABELS = Array.from(
+	{ length: limits.MAX_CALLOUT_FOLD + 1 },
+	(_, lead) => lead === 0 ? "Title only" : `Title and ${lead} block${lead === 1 ? "" : "s"}`,
+);
 
 const HANDLE = 20;
 const GAP = 4;
@@ -382,17 +389,22 @@ export function BlockHandlePlugin() {
 			}
 			if ($isCalloutNode(only)) {
 				let fold = $getState(only, calloutFoldState);
-				let set = (change: (callout: CalloutNode) => void) => () => {
-					back();
-					editor.update(() => {
-						let [node] = blocks();
-						if ($isCalloutNode(node)) change(node);
-					});
-				};
-				let items: Item[] = [];
-				if (fold !== 0) items.push({ label: "Fold to title", run: set($foldToTitle) });
-				if (fold !== null) items.push({ label: "Unfold", run: set($unfold) });
-				groups.push({ items });
+				let choose = (to: number | null): Item => ({
+					label: to === null ? "Unfold" : FOLD_LABELS[to]!,
+					disabled: to === fold,
+					run: () => {
+						back();
+						let key: string | undefined;
+						editor.update(() => {
+							let [node] = blocks();
+							if (!$isCalloutNode(node)) return;
+							$setFold(node, to);
+							key = node.getKey();
+						}, { discrete: true });
+						if (key) editor.dispatchCommand(CLOSE_CALLOUT_COMMAND, key);
+					},
+				});
+				groups.push({ label: "Fold", items: [...FOLD_LABELS.keys(), null].map(choose) });
 			}
 			groups.push({
 				items: [

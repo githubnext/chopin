@@ -13,7 +13,7 @@ import {
 } from "@chopin/dialect";
 
 import { registerPlanHistory } from "../history";
-import { $foldToTitle, $unfold, foldOf } from "./callout-fold";
+import { $setFold, foldOf } from "./callout-fold";
 
 import type { Provider } from "@lexical/yjs";
 import type { LexicalEditor } from "lexical";
@@ -37,40 +37,43 @@ test("a callout folded to its title hides every block, however few, until opened
 	expect(foldOf({ fold: 0, blocks: 3, opened: false, caret: 0 })).toBe("open");
 });
 
-describe("folding a callout to its title, and unfolding it", () => {
+describe("choosing how much of a callout stays in view when closed", () => {
 	const CARD =
 		`<Callout id="${ID}" type="note" title="Invariant: only an admin can list promotions">\n`
 		+ `  <Details summary="Scenario: a customer gets 403">\n    \`\`\`gherkin\n    Scenario: a customer gets 403\n    \`\`\`\n  </Details>\n\n`
 		+ `  <Figure>\n    ![The model](https://example.com/model.png)\n\n    <Caption>The model.</Caption>\n  </Figure>\n`
 		+ `</Callout>\n`;
-	const FOLDED = CARD.replace('promotions">', 'promotions" fold="0">');
+	const folded = (fold: number) => CARD.replace('promotions">', `promotions" fold="${fold}">`);
 
-	it("reaches another browser, and the server, both ways", async () => {
+	it("reaches another browser, and the server, for every choice and for unfolding", async () => {
 		let { one, two } = await room(CARD);
-		change(one, () => $foldToTitle($callout()));
-		await settle();
-		expect(saved(two)).toBe(FOLDED);
-		expect(saved(one)).toBe(FOLDED);
-		change(one, () => $unfold($callout()));
+		for (let fold of [0, 1, 2, 3]) {
+			change(one, () => $setFold($callout(), fold));
+			await settle();
+			expect(saved(two)).toBe(folded(fold));
+			expect(saved(one)).toBe(folded(fold));
+		}
+		change(one, () => $setFold($callout(), null));
 		await settle();
 		expect(saved(two)).toBe(CARD);
 		expect(saved(one)).toBe(CARD);
 	});
 
-	it("folds one that keeps a block in view to its title, and is undone a step at a time", async () => {
-		let { one, two, undo } = await room(CARD.replace('promotions">', 'promotions" fold="1">'));
-		change(one, () => $foldToTitle($callout()));
-		await settle();
-		undo.stop();
-		change(one, () => $unfold($callout()));
+	it("is undone a step at a time, each choice its own step", async () => {
+		let { one, two, undo } = await room(CARD);
+		for (let fold of [1, 0, 3]) {
+			change(one, () => $setFold($callout(), fold));
+			await settle();
+			undo.stop();
+		}
+		change(one, () => $setFold($callout(), null));
 		await settle();
 		expect(saved(two)).toBe(CARD);
-		one.dispatchCommand(UNDO_COMMAND, undefined);
-		await settle();
-		expect(saved(two)).toBe(FOLDED);
-		one.dispatchCommand(UNDO_COMMAND, undefined);
-		await settle();
-		expect(saved(two)).toBe(CARD.replace('promotions">', 'promotions" fold="1">'));
+		for (let expected of [folded(3), folded(0), folded(1), CARD]) {
+			one.dispatchCommand(UNDO_COMMAND, undefined);
+			await settle();
+			expect(saved(two)).toBe(expected);
+		}
 	});
 });
 
