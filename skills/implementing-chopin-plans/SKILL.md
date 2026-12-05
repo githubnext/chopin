@@ -53,7 +53,8 @@ Follow these rules while running tasks:
   `pullRequestSection` verbatim to the end of each PR body, and add a short note after each item
   stating what you assumed.
 - **Stay strictly in scope.** Make only the changes required by the active task. Don't edit the
-  Chopin plan or graph directly, and don't launch a nested coding-agent session.
+  Chopin plan or graph directly. Use your runtime's delegation tools rather than launching a
+  separate top-level coding-agent session.
 - **Stop immediately when the lifecycle requires it.** If Chopin transitions to a blocker or asks
   to release the graph, halt code changes, explain what needs to change, and wait for the next
   valid state.
