@@ -34,12 +34,12 @@ import {
 	$isFigureCaptionNode,
 	$isFigureNode,
 	$isImageNode,
+	$restate,
 	FigureCaptionNode,
 	FigureNode,
 } from "@chopin/dialect";
 
 import { $isBlockHost } from "./block-hosts";
-import { $restate } from "./restate";
 
 import type { ElementNode, LexicalEditor, LexicalNode, PointType } from "lexical";
 

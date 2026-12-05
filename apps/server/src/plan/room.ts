@@ -39,6 +39,7 @@ import {
 	PlanValidationError,
 	questionnaireElement,
 	QuestionnaireNode,
+	registerStateReading,
 	registry as buildRegistry,
 	ResearchNode,
 	serialize,
@@ -158,6 +159,8 @@ function build(epoch: string): Document {
 
 	let doc = new Y.Doc();
 	let binding = createYjsBinding({ editor, id: DOC, doc, docMap: new Map([[DOC, doc]]) });
+	// The room moves blocks browsers sent it, as it places questionnaires.
+	registerStateReading(editor);
 
 	editor.registerUpdateListener(
 		({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
