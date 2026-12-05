@@ -205,6 +205,13 @@ describe("conversion", () => {
 		}
 		expect(withCodeScroll('wrap  title="a"\t{1}', false)).toBe('title="a"\t{1}');
 		expect(withCodeScroll("ts  wrap\t{1}", true)).toBe("ts\t{1} nowrap");
+		// A flag takes only the spaces before it: first in the string, the string is trimmed after
+		// it, and after a stray quote the spaces that follow stay as written.
+		expect(withCodeScroll("nowrap  title=x", false)).toBe("title=x");
+		expect(withCodeScroll("'nowrap  x", false)).toBe("'  x");
+		// A switch that changes nothing leaves the string exactly as written, spaces and all.
+		expect(withCodeScroll("  ts  ", false)).toBe("  ts  ");
+		expect(withCodeScroll("  ts nowrap ", true)).toBe("  ts nowrap ");
 		// A quote left open quotes nothing, so a flag after it still counts.
 		expect(codeScrolls('title="a nowrap')).toBe(true);
 		expect(codeScrolls("'nowrap")).toBe(true);

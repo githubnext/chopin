@@ -1103,7 +1103,7 @@
 				1
 			]
 		],
-		"sourceHash": "392f531d839f292b54ae6a1be243bd19ee17ca4a40ea76fb3e72ad12948c4318"
+		"sourceHash": "e55d740b59fa6a3ea1deaaa0ffc50c74a9a670eaf6ec6e19b5f1849daeb5acc1"
 	},
 	{
 		"file": "packages/dialect/src/nodes/containers.ts",
