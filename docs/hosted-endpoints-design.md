@@ -387,7 +387,7 @@ Three more checks passed:
 
 **Deploys under the current rule.** That rule holds a login only while the work running at sign-out runs. A deploy was added to that rule's model. With the held state and the work resting on each held login stored durably, as this design does, these hold across it:
 
-- a launch's end, a sign-out everywhere and a refusal ending its tokens (5, and 6's second clause for launches);
+- a launch's end, a sign-out everywhere and a refusal ending its tokens (5, and 6's second clause for launches). These hold by the definition of acceptance in that model, and acceptance is unchanged across the deploy (11);
 - a sign-out ending no running work (6's first clause);
 - invariants 11 and 12.
 
@@ -1102,10 +1102,10 @@ The check covers every interleaving within those bounds, but it is not a proof f
    - After `RevokeGrant(g)`, no token of `g` is accepted.
 
    The parts were checked as follows:
-   - a launch's end, and a sign-out everywhere or a refusal: under the current held-login rule, across a deploy;
+   - a launch's end, and a sign-out everywhere or a refusal: these hold by the definition of acceptance in the current-rule model, and acceptance is unchanged across a deploy (11). The earlier phase-1 model checked versions that could fail, with non-atomic starts and racing sign-outs, and it had failing controls;
    - machine revocation and the 30-second removal: under the earlier held-login rule, with deploys;
    - grant revocation: under the current rule, without a deploy.
-6. **A sign-out is not a revocation (checked on a small model).** The first clause, and the second for launches, were checked under the current held-login rule and across a deploy. The second for grants was checked without a deploy.
+6. **A sign-out is not a revocation (checked on a small model).** The first clause was checked under the current held-login rule and across a deploy. The second, for launches, holds by the definition of acceptance in the current-rule model, and acceptance is unchanged across a deploy (11). The earlier phase-1 model checked versions that could fail, with non-atomic starts and racing sign-outs, and it had failing controls. The second, for grants, was checked without a deploy.
    - `SignOut(s)` alone ends no running work, and a turn running at that moment completes.
    - After `SignOutEverywhere(p)` commits, or after Chopin learns of `GitHubRevokes(p)`, no launch or grant resting on `p` is live, and none of their tokens is accepted.
 7. **Held logins are bounded (checked on a small model).** A login with no cookie is kept only while work that was running at its sign-out is still running.
