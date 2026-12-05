@@ -9,6 +9,12 @@ import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 import "./notice.css";
 
 /**
+ * A check that hasn't answered by then counts as finding nothing, so a first visit's project picker,
+ * which waits for the first check, never waits longer.
+ */
+const CHECK_DEADLINE_MS = 5_000;
+
+/**
  * The apps connected to the person's account from another browser that they haven't seen yet,
  * asked for as `useRecheck` says and when the person leaves Connected apps. An app dismissed here
  * stays hidden while its acknowledgement is on its way, and shows again if that fails; once it
@@ -22,7 +28,7 @@ function useUnseenApps(paused: boolean) {
 	let ask = useCallback(async () => {
 		asked.current = Date.now();
 		try {
-			let listed = unseen(await listConnectedApps());
+			let listed = unseen(await listConnectedApps(AbortSignal.timeout(CHECK_DEADLINE_MS)));
 			setApps(listed.filter(app => !dismissed.current.has(app.id)));
 		} catch {
 			// The notice waits for the next ask; nothing else on the page depends on it.

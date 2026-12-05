@@ -64,7 +64,7 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // gzip above the container build, whose gzip runs about 870 B above the local one.
 // Connected apps in the account menu and its address, a first visit's project picker waiting for
 // the new-app notice, and a sign-out naming the apps it disconnects, with the page, the notice and
-// the sign-out's question loaded after first paint, measure 267,262 B raw and 85,076 B gzip
+// the sign-out's question loaded after first paint, measure 267,354 B raw and 85,109 B gzip
 // locally; allow about 400 B raw and 200 B gzip above the container build, whose gzip runs about
 // 870 B above the local one.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
