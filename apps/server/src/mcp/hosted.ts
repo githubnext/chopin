@@ -93,6 +93,8 @@ import type { ClaimResult, Run } from "../tasks/graphs";
 import type { SocketData } from "../wire";
 import type { PlanSource } from "../tasks/plan-source";
 import type { PlanState, PlanStateMarked } from "../tasks/plan-state";
+import type { GitHubTools } from "../github/as-app";
+import type { PullRequestCall, PullRequestOutcome, PullRequestTools } from "./pull-requests";
 
 export type HostedCaller = {
 	/** The GitHub token this caller's GitHub reads use: their own bearer, or a server-held login's. */
@@ -119,6 +121,11 @@ export type HostedCaller = {
 		/** Whether the repository on GitHub has the commit, read with the machine's own grant. */
 		hasCommit(owner: string, name: string, sha: string): Promise<boolean>;
 		allows(channel: ChannelRecord): boolean;
+		/**
+		 * The pull request tools for this launch's document and repository, acting as the GitHub App
+		 * (`githubAsApp`); none where the server offers no such tools.
+		 */
+		github?: GitHubTools;
 	};
 };
 
@@ -526,6 +533,51 @@ function deprecatedBearer(user: GitHubUser): void {
 	);
 }
 
+/**
+ * The pull request tools for a launch's calls: each acts through the launch's own `githubAsApp`,
+ * in its document's repository. A person's own token, which names no launch, is refused.
+ */
+export function launchPullRequests(): PullRequestTools<HostedCaller> {
+	return {
+		async call(caller: HostedCaller, call: PullRequestCall): Promise<PullRequestOutcome> {
+			let github = caller.launch?.github;
+			if (!caller.launch) {
+				return {
+					kind: "refused",
+					code: "launch-required",
+					message: "These tools act for a launch on one of Chopin's machines, in its document's "
+						+ "repository. Use GitHub's own tools with your own account instead.",
+				};
+			}
+			if (!github) {
+				return {
+					kind: "refused",
+					code: "tools-unavailable",
+					message: "This Chopin can't open or read pull requests for launches right now. Use gh "
+						+ "with the launch's GitHub token instead.",
+				};
+			}
+			let named = call.repository;
+			if (
+				named
+				&& (named.owner.toLowerCase() !== github.repository.owner.toLowerCase()
+					|| named.name.toLowerCase() !== github.repository.name.toLowerCase())
+			) {
+				return {
+					kind: "refused",
+					code: "repository-mismatch",
+					message: `These tools act only in this launch's repository, ${github.repository.owner}/`
+						+ `${github.repository.name}. Leave owner and repo out, or name that repository.`,
+				};
+			}
+			if (call.tool === "open_pull_request") return github.openPullRequest(call.input);
+			if (call.tool === "update_pull_request") return github.updatePullRequest(call.input);
+			if (call.tool === "read_pull_request") return github.readPullRequest(call.input);
+			return github.readBranchRules(call.input);
+		},
+	};
+}
+
 /** Bind the backend-neutral MCP surface to hosted GitHub authentication. */
 export function hosted(
 	auth: HostedAuth,
@@ -833,6 +885,7 @@ export function hosted(
 				},
 			}
 			: undefined,
+		...(auth.config.githubTools ? { pullRequests: launchPullRequests() } : {}),
 		unpaid: caller => !!caller.launch?.unpaid,
 		scopes: caller => caller.scopes,
 		async caller(request) {

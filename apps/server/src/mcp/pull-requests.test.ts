@@ -1,0 +1,149 @@
+import { describe, expect, test } from "bun:test";
+
+import { handler, TOOLS } from "../mcp";
+import { DOCUMENT, MONA, world } from "../github/as-app.test-fixtures";
+import { launchPullRequests } from "./hosted";
+import { PULL_REQUEST_TOOLS } from "./pull-requests";
+
+import type { DocumentReader } from "../mcp";
+import type { HostedCaller } from "./hosted";
+
+const reader: DocumentReader<HostedCaller> = {
+	async list() {
+		return [];
+	},
+	async read() {
+		return undefined;
+	},
+};
+
+function launchCaller(github?: ReturnType<ReturnType<typeof world>["tools"]>): HostedCaller {
+	return {
+		oauthToken: "",
+		user: { id: MONA.id, login: MONA.login, avatarUrl: "" },
+		launch: {
+			repository: async () => undefined,
+			hasCommit: async () => false,
+			allows: () => true,
+			...(github ? { github } : {}),
+		},
+	};
+}
+
+function personCaller(): HostedCaller {
+	return { oauthToken: "gho_person", user: { id: MONA.id, login: MONA.login, avatarUrl: "" } };
+}
+
+async function rpc(
+	endpoint: (request: Request) => Promise<Response>,
+	method: string,
+	params: unknown,
+): Promise<Record<string, any>> {
+	let response = await endpoint(
+		new Request("https://chopin.test/mcp", {
+			method: "POST",
+			headers: { authorization: "Bearer allowed", "content-type": "application/json" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+		}),
+	);
+	return await response.json() as Record<string, any>;
+}
+
+function endpoint(caller: HostedCaller, tools = true) {
+	return handler<HostedCaller>({
+		caller: () => caller,
+		documents: reader,
+		...(tools ? { pullRequests: launchPullRequests() } : {}),
+	});
+}
+
+function names(listed: Record<string, any>): string[] {
+	return listed.result.tools.map((tool: { name: string }) => tool.name);
+}
+
+describe("the pull request tools on /mcp", () => {
+	test("are listed only where the server offers them, with GitHub's MCP argument names", async () => {
+		let off = await rpc(endpoint(launchCaller(), false), "tools/list", {});
+		expect(names(off)).not.toContain("open_pull_request");
+		let on = await rpc(endpoint(launchCaller()), "tools/list", {});
+		expect(names(on)).toEqual(expect.arrayContaining(PULL_REQUEST_TOOLS.map(tool => tool.name)));
+		let update = TOOLS.find(tool => tool.name === "update_pull_request")!;
+		expect(Object.keys((update.inputSchema as { properties: object }).properties)).toEqual([
+			"owner",
+			"repo",
+			"pullNumber",
+			"title",
+			"body",
+		]);
+	});
+
+	test.each([
+		[
+			"update_pull_request",
+			{ pullNumber: 1, base: "main" },
+			"update_pull_request changes only title and body: base can't be changed",
+		],
+		[
+			"update_pull_request",
+			{ pullNumber: 1, state: "closed", title: "x" },
+			"update_pull_request changes only title and body: state can't be changed",
+		],
+		[
+			"update_pull_request",
+			{ pullNumber: 1 },
+			"update_pull_request requires a title, a body, or both",
+		],
+		[
+			"open_pull_request",
+			{ head: "a", base: "main", title: "x", draft: false },
+			"open_pull_request opens drafts only: leave draft out, or pass true",
+		],
+		[
+			"open_pull_request",
+			{ head: "a", base: "main", title: "x", owner: "octo-org" },
+			"open_pull_request takes owner and repo together, or neither",
+		],
+		[
+			"open_pull_request",
+			{ head: "a", base: "main", title: "x", reviewers: ["not a login"] },
+			"reviewers is a list of at most 15 GitHub logins",
+		],
+		["read_pull_request", { pullNumber: 0 }, "read_pull_request requires a pullNumber"],
+	])("%s with %j is refused as invalid: %s", async (name, args, message) => {
+		let answer = await rpc(endpoint(launchCaller()), "tools/call", { name, arguments: args });
+		expect(answer.error).toEqual({ code: -32602, message });
+	});
+
+	test("a person's own token is told the tools act for launches", async () => {
+		let answer = await rpc(endpoint(personCaller()), "tools/call", {
+			name: "read_pull_request",
+			arguments: { pullNumber: 1 },
+		});
+		expect(answer.result.isError).toBe(true);
+		expect(answer.result.structuredContent.code).toBe("launch-required");
+	});
+
+	test("another repository is refused, and the launch's own may be named in any case", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let call = (owner: string, repo: string) =>
+			rpc(endpoint(launchCaller(github.tools())), "tools/call", {
+				name: "open_pull_request",
+				arguments: { owner, repo, head: "chopin/fix", base: "main", title: "Fix" },
+			});
+		let other = await call("octo-org", "elsewhere");
+		expect(other.result.structuredContent).toMatchObject({ code: "repository-mismatch" });
+		expect(github.writes).toEqual([]);
+		let own = await call("Octo-Org", "SCORE");
+		expect(own.result.isError).toBeUndefined();
+		expect(own.result.structuredContent).toMatchObject({ number: 1, draft: true, recorded: true });
+	});
+
+	test("a launch without the tools is told so and how to go on", async () => {
+		let answer = await rpc(endpoint(launchCaller()), "tools/call", {
+			name: "read_branch_rules",
+			arguments: { branch: "main" },
+		});
+		expect(answer.result.structuredContent).toMatchObject({ code: "tools-unavailable" });
+	});
+});

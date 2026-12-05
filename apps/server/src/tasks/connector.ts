@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { requestedByNote } from "../github/attribution";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { LaunchLine } from "@chopin/protocol/launch-lines";
 import { launchLines, logLaunchLines } from "../launch-lines";
@@ -350,11 +351,7 @@ export function implementationConnector(
 						+ (known
 							? `; end every commit message with the trailer \`Co-authored-by: ${known.name} <${known.email}>\`.`
 							: "."),
-					pullRequestNote: `Requested by ${
-						login ? `@${login}` : "a teammate"
-					} in ${await documentUrl(
-						plan.id,
-					)}. Built by a coding agent with Chopin's GitHub App.`,
+					pullRequestNote: requestedByNote(login, await documentUrl(plan.id)),
 				},
 			};
 		}

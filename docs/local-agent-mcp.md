@@ -132,6 +132,8 @@ Over `/mcp`, a coding agent can:
 - mark a plan draft or ready (`set_plan_state`), set runner capability needs (`set_document_needs`), and record pushed plan-file commits (`record_plan_source`);
 - start, retry, or rebuild implementations on the runner pool (`build_plan`), coordinate linked documents (`orchestrate`), and drive an approved task graph (`read_implementation`, `start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, `request_revision`).
 
+Launches on Chopin's machines can also open and edit draft pull requests and read their checks in their own repository (`open_pull_request`, `update_pull_request`, `read_pull_request`, `read_branch_rules`), where the server sets `GITHUB_TOOLS=on` ([Pull request tools](github-app-identity.md#pull-request-tools)). A person's own token gets `launch-required` from these tools.
+
 Document writes validate strictly against Chopin's MDX dialect (no server-side visual classifier gate). To caption an image or a diagram, wrap it in `<Figure>` and end it with `<Caption>…</Caption>` on its own line; to fold blocks under a one-line summary, use `<Details summary="…">`; to close a callout to its title alone, give it `fold="0"` ([Captioned figures, disclosures and folded callouts](hosted-agent.md#layouts-build-status-and-background-jobs)). When creating a document, the agent reads `baseBranch` and `baseCommit` from its local Git checkout. See [Building from a plan](implementation-lifecycle.md) for how builds run on the hosted runner pool.
 
 ## Document URLs, updates, and large reads

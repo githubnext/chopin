@@ -209,6 +209,61 @@ In these templates:
 - `LOGIN`, `NAME`, and `USER_ID` are the requester's GitHub login, display name, and numeric GitHub user ID.
 - `DOCUMENT_URL` is the Chopin document's URL.
 
+## Pull request tools
+
+With `GITHUB_TOOLS=on`, Chopin's `/mcp` endpoint offers launches on pool machines four tools that act as the App, in the launch's own repository:
+
+| Tool                  | What it does                                                                                                            |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `open_pull_request`   | Opens a draft pull request from a branch the document pushed through Chopin, and asks the requester to review it.       |
+| `update_pull_request` | Changes the title or body of one of the document's own pull requests. It never changes the base, state, draft, or head. |
+| `read_pull_request`   | Reads a pull request's state, mergeability, check runs, commit statuses, and workflow runs (up to 100 each).            |
+| `read_branch_rules`   | Reads the rulesets and branch protection rules that apply to one branch.                                                |
+
+The tools take the same argument names as GitHub's own MCP server. `owner` and `repo` are optional; when given, they must name the launch's repository. The tools don't remove the App token a launch gets on its machine.
+
+### Before you begin
+
+- Set `GITHUB_APP_ID` and the App's private key ([Set it up](#set-it-up)). Chopin refuses to start with `GITHUB_TOOLS=on` without them.
+- Grant the App **Pull requests: Read and write** and **Contents: Read** on the repository. For `read_pull_request` to report checks, also grant **Checks**, **Commit statuses**, and **Actions** read access; without one, the tool reports that part as unavailable and names the permission.
+- Run Chopin's git proxy. A branch counts as a document's only after the proxy records the document's push to it, so without the proxy `open_pull_request` refuses every branch.
+
+### Which branches and pull requests are the document's
+
+- **Opening:** `open_pull_request` opens a pull request only from a branch the document pushed through Chopin and whose tip is still the document's last push there. A branch with a commit pushed outside Chopin, or deleted and created again, is refused with `branch-moved`.
+- **Editing:** `update_pull_request` edits a pull request the document opened while its branch still holds the document's work, or a pull request whose branch and latest commit are the document's own push. A pull request from a fork is never the document's, even when its branch has the same name.
+- **Changes outside Chopin:** When a document's branch is deleted, or its commits stop descending from the document's last push, the document's pull request stops being its own. The next edit is refused with `branch-changed`.
+- **One write at a time through Chopin:** The tools hold the branch the same way the git proxy holds it for a push, so no push through Chopin changes the branch while a tool checks it and writes. While a write holds the branch, a push to it gets a retryable refusal, and the tool answers `branch-busy` while a push holds it.
+- **Edits people make on GitHub:** GitHub's endpoints take a branch name and a pull request number, not a commit, so Chopin can't make its writes atomic with a push someone makes on GitHub. When GitHub opens a pull request at another commit than the one Chopin checked, Chopin closes it at once and answers `branch-moved`. A push on GitHub between Chopin's check and a title or body edit leaves that edit on a pull request that now has the pushed commit.
+
+### Credit and audit
+
+Chopin writes the attribution line itself, at the end of the body: `Requested by @LOGIN in DOCUMENT_URL. Built by a coding agent with Chopin's GitHub App.` An earlier attribution line in the body, including one the agent pasted, is replaced, so the body has exactly one. Each write logs one line with IDs only, for example:
+
+```text
+chopin: open_pull_request for run RUN_ID on machine MACHINE_ID in octo-org/score, document DOCUMENT_ID, for mona: #123 opened
+```
+
+In this line, `RUN_ID`, `MACHINE_ID`, and `DOCUMENT_ID` are the IDs of the run, the pool machine, and the Chopin document. A Planner's line says `planner` in place of `run RUN_ID`.
+
+### Tool refusals
+
+Each refusal returns a `code` and a `message` that says what to do.
+
+| Code                                     | Cause                                                                                                | Fix                                                                     |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `branch-not-owned`                       | The document never pushed the branch through Chopin, or another document created it since.           | Push the work to a new branch and open the pull request from it.        |
+| `branch-moved`                           | The branch has commits the document didn't push through Chopin, or it was deleted and created again. | Push the work to a new branch and open the pull request from it.        |
+| `not-this-documents` / `branch-changed`  | The pull request isn't the document's, or its branch changed outside Chopin.                         | Open a new pull request from a branch the document pushes.              |
+| `branch-busy`                            | A push or another pull request write to that branch is under way.                                    | Try again in a moment.                                                  |
+| `turn-required`                          | A Planner called a write tool outside a turn, so Chopin can't credit anyone.                         | Make the call from within a turn.                                       |
+| `read-only-run`                          | A prototype run tried to write.                                                                      | Prototype runs only read.                                               |
+| `person-cannot-push`                     | The requester lacks write access, or their GitHub login now belongs to someone else.                 | Grant the requester write access, or have them sign in to Chopin again. |
+| `app-not-installed` / `app-cannot-write` | The App isn't installed on the repository, is suspended, or lacks a permission the message names.    | Install or resume the App, or grant the named permission.               |
+| `repository-mismatch`                    | `owner` and `repo` name another repository.                                                          | Leave them out, or name the launch's repository.                        |
+| `launch-required`                        | A person's own token called a tool.                                                                  | Use GitHub's own tools with your own account.                           |
+| `github-refused` / `github-unavailable`  | GitHub refused the request (its explanation follows) or didn't answer.                               | Fix what GitHub's explanation names, or try again in a minute.          |
+
 ## What's next
 
 - Configure pool machines and runner limits in [Hosted runner pool and `chopin` CLI](chopin-cli.md).

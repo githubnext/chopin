@@ -153,6 +153,8 @@ async function setup(
 		snapshotStore?: SnapshotStore;
 		/** Posts an operator's line in a document's Chat (`POST /api/pool/notices`). */
 		operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
+		/** Whether `/mcp` offers launches the pull request tools (GITHUB_TOOLS=on). */
+		githubTools?: true;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -242,8 +244,16 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, operators, refusing: _refusing, attestation, oauth, snapshotImages, ...rest } =
-		extra;
+	let {
+		allowed,
+		operators,
+		refusing: _refusing,
+		attestation,
+		oauth,
+		snapshotImages,
+		githubTools,
+		...rest
+	} = extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -256,6 +266,7 @@ async function setup(
 		...(operators ? { operators: new Set(operators) } : {}),
 		...(attestation ? { poolAttestation: attestation } : {}),
 		...(snapshotImages ? { snapshotImages } : {}),
+		...(githubTools ? { githubTools } : {}),
 	};
 	let clock = { offset: 0 };
 	let machines = new Machines(storage, () => new Date(Date.now() + clock.offset), {
@@ -5603,6 +5614,22 @@ async function bobsRunOnPool(world: Awaited<ReturnType<typeof setup>>) {
 		request(path, body, undefined, connection.machineToken).then(response => response.json());
 	return { id, claim, machine };
 }
+
+test("a run's MCP calls get the pull request tools for its document's repository only where GITHUB_TOOLS is on", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let on = await setup(undefined, { app, githubTools: true });
+	let run = await bobsRunOnPool(on);
+	let { token } = await run.machine("/api/connector/mcp-token", { run: run.claim.runToken });
+	let caller = await on.runtime.mcpCaller(token);
+	expect(caller?.launch?.github?.repository).toEqual({ owner: "org", name: "repo" });
+
+	let off = await setup(undefined, { app });
+	let other = await bobsRunOnPool(off);
+	let minted = await other.machine("/api/connector/mcp-token", { run: other.claim.runToken });
+	let plain = await off.runtime.mcpCaller(minted.token);
+	expect(plain?.launch).toBeDefined();
+	expect(plain?.launch?.github).toBeUndefined();
+});
 
 test("a person Chopin no longer vouches for has the App tokens minted on their word revoked at once", async () => {
 	let { app, revoked } = fakeApp(new Set(["bob"]));

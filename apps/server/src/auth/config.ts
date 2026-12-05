@@ -75,6 +75,11 @@ export type AuthConfig = {
 	 * routes it asks don't exist.
 	 */
 	gitProxy?: { secret: string };
+	/**
+	 * GITHUB_TOOLS=on: `/mcp` offers launches `open_pull_request`, `update_pull_request`,
+	 * `read_pull_request` and `read_branch_rules`, acting as the GitHub App. Off by default.
+	 */
+	githubTools?: true;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -313,6 +318,16 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
+	let githubTools = process.env.GITHUB_TOOLS || "off";
+	if (githubTools !== "on" && githubTools !== "off") {
+		throw new Error("GITHUB_TOOLS must be on or off");
+	}
+	if (githubTools === "on" && !app) {
+		throw new Error(
+			"GITHUB_TOOLS=on needs GITHUB_APP_ID and the App's private key: the pull request tools act "
+				+ "as the App",
+		);
+	}
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
 	if (allowedTeams && !app) {
 		throw new Error(
@@ -370,6 +385,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		...(webhookSecret ? { webhookSecret } : {}),
 		...(agentBearer === "deny" ? { refuseAgentGitHubBearer: true as const } : {}),
 		...gitProxy(process.env),
+		...(githubTools === "on" ? { githubTools: true as const } : {}),
 	};
 }
 
