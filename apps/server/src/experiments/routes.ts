@@ -5002,6 +5002,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
+		// Reset meanwhile: the chain read before belongs to the files the reset let go.
+		let resetNow = await auth.storage.channels.plannerReset(channel.id);
+		if (resetNow?.getTime() !== reset?.getTime()) {
+			fail("credential-invalid", "This document's Planner was reset; ask again.");
+		}
 		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });
 	});
 	/**
