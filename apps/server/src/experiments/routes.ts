@@ -57,7 +57,13 @@ import {
 } from "@chopin/protocol/planner-start";
 import type { StartFailureKind } from "@chopin/protocol/planner-start";
 import { NOTICES, RUN_REASONS, START_REASONS } from "@chopin/protocol/reasons";
-import type { AgainReason, RunnerReason, SilentStart, StartCode } from "@chopin/protocol/reasons";
+import type {
+	AgainReason,
+	RunnerReason,
+	SilentStart,
+	StartCode,
+	UnsavedThing,
+} from "@chopin/protocol/reasons";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
@@ -583,6 +589,11 @@ type PlannerTurnRecord = {
 	 * Planner isn't saved, whatever its own turns say.
 	 */
 	jobs: Record<string, string>;
+	/**
+	 * What its client named as not saved when it last said the Planner's own last turn isn't: what a
+	 * notice that its files were dropped names. None once it says that turn is saved.
+	 */
+	unsaved?: UnsavedThing[];
 };
 type StartFailure = { attempts: number; reason: string; at: number; kind: StartFailureKind };
 
@@ -897,6 +908,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							: { turn: machine.plannerTurnId as PlannerTurnId }),
 						...(machine.plannerSaved === undefined ? {} : { saved: machine.plannerSaved }),
 						jobs: machine.plannerJobs ?? {},
+						...(machine.plannerUnsaved ? { unsaved: machine.plannerUnsaved } : {}),
 					});
 				}
 				read.set(
@@ -1129,8 +1141,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							effect.notice === "unconfirmed-dropped"
 								? NOTICES["restart-unconfirmed"]()
 								: effect.unsavedBound
-								? NOTICES["idle-released-unsaved"]()
-								: NOTICES["closed-unsaved"](),
+								? NOTICES["idle-released-unsaved"](plannerTurns.get(machineId)?.unsaved)
+								: NOTICES["closed-unsaved"](plannerTurns.get(machineId)?.unsaved),
 						);
 					}
 					break;
@@ -2788,7 +2800,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		yielding.delete(item.id);
-		if (dropped) options.plannerNotice?.(item.documentId, NOTICES["idle-reclaimed-unsaved"]());
+		if (dropped) {
+			options.plannerNotice?.(
+				item.documentId,
+				NOTICES["idle-reclaimed-unsaved"](plannerTurns.get(machineId)?.unsaved),
+			);
+		}
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
 		// Its connector hears it yielded, so it removes what the Planner kept there.
 		let told = yieldedOn.get(machineId) ?? new Set<string>();
@@ -6383,6 +6400,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							turn: before?.turn,
 							saved: before ? before.saved : begun.savedBefore,
 							jobs: from.jobs,
+							...(before?.unsaved ? { unsaved: before.unsaved } : {}),
 						};
 					}
 					if (from?.jobs[start.session] !== start.turn) return undefined;
@@ -6406,13 +6424,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * after every change of its record asked before, so a word of an older turn changes nothing,
 	 * whenever it comes. It is kept while a background job's files aren't known saved, though the
 	 * Planner isn't saved till they are. Its runner hears it once stored; one not stored stays not
-	 * known.
+	 * known. What it named as not saved (`omitted`) is kept with it, for a notice that its files were
+	 * dropped; a later word replaces it, and one that says the turn is saved clears it.
 	 */
-	async function runnerFlushed(documentId: string, turn: PlannerTurnId, flushed: boolean) {
-		await plannerSaid(
-			documentId,
-			from => from?.turn === turn ? { ...from, saved: flushed } : undefined,
-		);
+	async function runnerFlushed(
+		documentId: string,
+		turn: PlannerTurnId,
+		flushed: boolean,
+		omitted?: UnsavedThing[],
+	) {
+		await plannerSaid(documentId, from => {
+			if (from?.turn !== turn) return undefined;
+			let { unsaved: _said, ...kept } = from;
+			return {
+				...kept,
+				saved: flushed,
+				...(!flushed && omitted?.length ? { unsaved: omitted } : {}),
+			};
+		});
 	}
 	/**
 	 * A background job's client said whether its files, as its turn `turn` in `session` left them,
@@ -6516,6 +6545,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				...(to.turn === undefined ? {} : { plannerTurnId: to.turn }),
 				...(to.saved === undefined ? {} : { plannerSaved: to.saved }),
 				...(Object.keys(to.jobs).length ? { plannerJobs: to.jobs } : {}),
+				...(to.unsaved?.length ? { plannerUnsaved: to.unsaved } : {}),
 			}, from?.n);
 			if (!written) return false;
 			plannerTurns.set(machineId, to);

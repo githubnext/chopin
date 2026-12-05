@@ -47,6 +47,7 @@ import { AgentLink } from "./link";
 import { MachinePlanners } from "./machine-planners";
 
 import type { CapabilityCatalog } from "@chopin/agent-link";
+import type { UnsavedThing } from "@chopin/protocol/reasons";
 import type { ServerWebSocket } from "bun";
 import type { HostedAuth } from "../../auth/routes";
 import type { GitHubUser } from "../../github/client";
@@ -143,10 +144,15 @@ export type AgentHooks = {
 	 */
 	turnHeld?: (channelId: string, start: TurnStart) => Promise<TurnAdmission>;
 	/**
-	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
-	 * (`LinkOptions.flushed`).
+	 * A document's attached Planner's client said whether its last turn, `turn`, is saved, and what
+	 * it named as not saved where it isn't (`LinkOptions.flushed`).
 	 */
-	flushed?: (channelId: string, turn: PlannerTurnId, flushed: boolean) => void;
+	flushed?: (
+		channelId: string,
+		turn: PlannerTurnId,
+		flushed: boolean,
+		omitted?: UnsavedThing[],
+	) => void;
 	/**
 	 * A document's attached Planner's client said whether the files of a background job's turn are
 	 * saved (`LinkOptions.jobFlushed`).
@@ -630,8 +636,8 @@ export function agentLink(
 		...(hooks.pendingTimeoutMs === undefined ? {} : { pendingTimeoutMs: hooks.pendingTimeoutMs }),
 		turnHeld: async start =>
 			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, start),
-		flushed: (turn, flushed) => {
-			if (channelId !== undefined) hooks.flushed?.(channelId, turn, flushed);
+		flushed: (turn, flushed, omitted) => {
+			if (channelId !== undefined) hooks.flushed?.(channelId, turn, flushed, omitted);
 		},
 		jobFlushed: (session, turn, flushed) => {
 			if (channelId !== undefined) hooks.jobFlushed?.(channelId, session, turn, flushed);

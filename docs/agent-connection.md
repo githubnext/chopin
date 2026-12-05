@@ -122,6 +122,14 @@ With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, i
 - **`flushed: true`:** The worktree snapshot (`snapshot`, or `null` before any) is committed to the repository session store and the Atomic session is closed.
 - **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, relative `path`, `bytes`, or `commits`).
 
+Chopin keeps the `omitted` of the Planner's own latest `flushed: false` with its runner, in storage, until a later `flushed` replaces it or a new turn begins. If the runner closes or lets the Planner go before it saved, the Chat notice names what was dropped and why:
+
+- **Files:** Up to five repository-relative paths, shown as inline code, then how many more. A path with a control character or a backtick, a leading `/`, a drive letter, or a `..` segment isn't shown but is counted.
+- **Commits and stash:** `unpushed` with `commits` reads as "2 commits not pushed", and `stash` reads as "a stash".
+- **Why:** The first reason that names no file maps to a fixed sentence, such as `snapshots-off` to "Saving was off on this machine." A reason Chopin doesn't know reads "Chopin couldn't confirm they were saved." Chopin never shows the machine's own words.
+
+For example: "This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped: `src/a.ts`, `notes.md` and 3 more, plus 2 commits not pushed. Saving was off on this machine."
+
 A Planner that stays idle (no running turn and no open question) for 5 minutes yields its VM room when waiting work needs it and its latest Planner turn and all background job turns report `flushed: true`. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll. Clients without `portable-idle` yield only after 4 hours idle to work no other VM can take, warning Chat that unsaved files were dropped. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
 
 ### Capability catalog

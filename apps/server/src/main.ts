@@ -3108,8 +3108,8 @@ function listen(): Server<SocketData> {
 								? refusalWords("turn-unrecorded")
 								: said;
 						},
-						flushed: (channelId, turn, flushed) =>
-							void experiments?.runnerFlushed(channelId, turn, flushed),
+						flushed: (channelId, turn, flushed, omitted) =>
+							void experiments?.runnerFlushed(channelId, turn, flushed, omitted),
 						jobFlushed: (channelId, session, turn, flushed) =>
 							void experiments?.runnerJobFlushed(channelId, session, turn, flushed),
 						// What its client says of what its runner ran is heard on its next link.

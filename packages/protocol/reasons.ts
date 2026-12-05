@@ -183,20 +183,109 @@ export type AgainReason = (typeof AGAIN_REASONS)[number];
 const withWhy = (text: string, why: string | undefined) => (why ? `${text} ${why}.` : text);
 
 /**
+ * One thing a session's machine said it hadn't saved, as its Planner's last `flushed: false` names
+ * it (`omitted`): why, and the file (its repository-relative path), the commits or the stash it is.
+ */
+export type UnsavedThing = { reason: string; path?: string; bytes?: number; commits?: number };
+
+/** The most dropped files a notice names; the rest are counted. */
+export const DROPPED_FILES_SHOWN = 5;
+/** The most characters of a dropped file's path a notice shows. */
+export const DROPPED_PATH_CHARS = 200;
+
+/**
+ * Why a session's files weren't saved, in Chopin's words, by the reason its machine gave: the
+ * machine's own words are never shown. A reason not here gets the generic sentence.
+ */
+const UNSAVED_WHY: Record<string, string> = {
+	"snapshots-off": "Saving was off on this machine.",
+	"store-unavailable": "Chopin couldn't reach the store this session's files are saved to.",
+	"background-work": "Work this session started in the background was still running.",
+	uncaptured: "Its latest changes weren't in a save.",
+	"not-stored": "This session wasn't saved where another machine could pick it up.",
+	"not-closed": "This session didn't close on its machine in time to save.",
+	"save-unchanged": "Its machine's save didn't cover the last reply.",
+	"head-advanced": "Another machine had saved this session's files since.",
+	"head-missing": "This session's last save was missing from the store.",
+	"snapshot-conflict": "The files on its machine didn't match the save Chopin recorded.",
+	"credential-in-image": "A save would have held a credential, so its machine refused it.",
+	"image-too-large": "Its files were too large to save.",
+	"checkpoint-failed": "Its machine couldn't capture the files to save them.",
+	"checkpoint-not-confirmed": "Its machine couldn't confirm the files it captured.",
+	"save-failed": "Saving failed on its machine.",
+	"capture-timed-out": "Saving took too long.",
+	"save-timed-out": "Saving took too long.",
+};
+const UNSAVED_WHY_GENERIC = "Chopin couldn't confirm they were saved.";
+/** The things a machine names that are the work itself, never why it wasn't saved. */
+const UNSAVED_WORK = new Set(["changed", "untracked", "unpushed", "stash"]);
+
+/**
+ * Whether `path` is shown as a dropped file: a repository-relative path, with no control character,
+ * no backtick (which would end its code span), no leading `/`, drive or `..` segment.
+ */
+function showablePath(path: string): boolean {
+	return path.length > 0 && !/[\p{Cc}`]/u.test(path) && !path.startsWith("/")
+		&& !/^[A-Za-z]:/.test(path) && !path.split(/[\\/]/).includes("..");
+}
+
+/** `path` as inline code, cut to `DROPPED_PATH_CHARS`. */
+const pathCode = (path: string) =>
+	`\`${path.length > DROPPED_PATH_CHARS ? `${path.slice(0, DROPPED_PATH_CHARS - 1)}…` : path}\``;
+
+/** `items` as a sentence's list: `a`, `a and b`, `a, b and c`. */
+const listed = (items: string[]) =>
+	items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+
+/**
+ * The sentence that says which files a session's machine dropped, and why, from what its Planner
+ * last said it hadn't saved; the plain one when it named nothing. Paths show as inline code, at most
+ * `DROPPED_FILES_SHOWN` of them, and one Chopin won't show is counted with the rest.
+ */
+export function droppedFiles(unsaved: readonly UnsavedThing[] | undefined): string {
+	let things = unsaved ?? [];
+	let files = things.filter(thing => thing.path !== undefined);
+	let shown = files.filter(thing => showablePath(thing.path!)).slice(0, DROPPED_FILES_SHOWN);
+	let more = files.length - shown.length;
+	let fileList = shown.length
+		? `${shown.map(thing => pathCode(thing.path!)).join(", ")}${more ? ` and ${more} more` : ""}`
+		: more
+		? `${more} file${more === 1 ? "" : "s"}`
+		: undefined;
+	let commits = things.find(thing => thing.reason === "unpushed" && (thing.commits ?? 0) > 0)
+		?.commits;
+	let rest = [
+		...commits ? [`${commits} commit${commits === 1 ? "" : "s"} not pushed`] : [],
+		...things.some(thing => thing.reason === "stash") ? ["a stash"] : [],
+	];
+	let named = fileList ? `${fileList}${rest.length ? `, plus ${listed(rest)}` : ""}` : listed(rest);
+	let why = things.find(thing => thing.path === undefined && !UNSAVED_WORK.has(thing.reason))
+		?.reason;
+	if (!named && why === undefined) return "Files it hadn't saved there were dropped.";
+	let reason = why === undefined ? "" : ` ${UNSAVED_WHY[why] ?? UNSAVED_WHY_GENERIC}`;
+	return `Files it hadn't saved there were dropped${named ? `: ${named}` : ""}.${reason}`;
+}
+
+/**
  * What a document's Chat is told of its session's machine: what happened, then what it means for
  * the person or what happens next.
  */
 export const NOTICES = {
-	/** Its machine was needed for other work after hours idle, with files it hadn't saved. */
-	"idle-reclaimed-unsaved": () =>
-		"This session gave its machine to other work after 4 hours idle. Files it hadn't saved there "
-		+ "were dropped.",
-	/** Its runner was released after hours idle, with files it hadn't saved. */
-	"idle-released-unsaved": () =>
-		"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
-	/** Its runner closed (its life was up, its OS changed, it drained) before it saved. */
-	"closed-unsaved": () =>
-		"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
+	/**
+	 * Its machine was needed for other work after hours idle, with files it hadn't saved: those its
+	 * Planner last named, and why (`droppedFiles`).
+	 */
+	"idle-reclaimed-unsaved": (unsaved?: readonly UnsavedThing[]) =>
+		`This session gave its machine to other work after 4 hours idle. ${droppedFiles(unsaved)}`,
+	/** Its runner was released after hours idle, with files it hadn't saved (`droppedFiles`). */
+	"idle-released-unsaved": (unsaved?: readonly UnsavedThing[]) =>
+		`This session let its machine go after 4 hours idle. ${droppedFiles(unsaved)}`,
+	/**
+	 * Its runner closed (its life was up, its OS changed, it drained) before it saved, with the files
+	 * it hadn't saved (`droppedFiles`).
+	 */
+	"closed-unsaved": (unsaved?: readonly UnsavedThing[]) =>
+		`This session's machine closed before it saved. ${droppedFiles(unsaved)}`,
 	/**
 	 * Chopin couldn't tell whether its files were saved before its session stopped there, as after a
 	 * restart, or for a session it found running that never attached.
