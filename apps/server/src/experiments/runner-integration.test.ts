@@ -2252,6 +2252,27 @@ describe("a runner's release, against its document going unused", () => {
 	);
 });
 
+/**
+ * How long a runner stayed open, its document in use (`used`) or not, a minute at a time with the
+ * sweep and the demand poll each minute: when it closed, or undefined if it never did within
+ * `withinMs`.
+ */
+async function closedAt(
+	env: Awaited<ReturnType<typeof poolServer>>,
+	machineId: string,
+	withinMs: number,
+	used = true,
+) {
+	for (let at = 60_000; at <= withinMs; at += 60_000) {
+		if (used) await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+		env.advance(60_000);
+		await env.runtime.sweep();
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		if (env.runtime.runnerState(machineId).vm !== "open") return at;
+	}
+	return undefined;
+}
+
 describe("a runner's sleep, as a Devin session's", () => {
 	type Env = Awaited<ReturnType<typeof poolServer>>;
 	const LINUX = "os:linux,arch:x64,size:8";
@@ -2271,21 +2292,6 @@ describe("a runner's sleep, as a Devin session's", () => {
 		await link.next("attached");
 		await machine.poll([env.channel.id]);
 		return { machine, link };
-	};
-	/**
-	 * How long a runner stayed open, its document in use (`used`) or not, a minute at a time with the
-	 * sweep and the demand poll each minute: when it closed, or undefined if it never did within
-	 * `withinMs`.
-	 */
-	let closedAt = async (env: Env, machineId: string, withinMs: number, used = true) => {
-		for (let at = 60_000; at <= withinMs; at += 60_000) {
-			if (used) await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
-			env.advance(60_000);
-			await env.runtime.sweep();
-			await env.req("GET", "/api/pool/demand", { login: "member" });
-			if (env.runtime.runnerState(machineId).vm !== "open") return at;
-		}
-		return undefined;
 	};
 
 	it(
