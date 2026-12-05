@@ -371,8 +371,8 @@ export async function mintMcpToken(
 /**
  * The run a run credential names, while Chopin has it on `machine` now, and the person it acts for:
  * whoever started it, on their own machine or a teammate's. Throws otherwise. Chopin has the run on
- * `machine` only when it says so: the connection holding the credential is on it, or else the run's
- * own record names it. A document's runner lease alone never places a run there.
+ * `machine` only while the run's own record names it now: neither the connection that was handed
+ * the credential nor a document's runner lease places a run there.
  */
 export async function liveRun(
 	sources: Pick<McpTokenSources, "runCredential" | "run" | "machineMay">,
@@ -386,8 +386,7 @@ export async function liveRun(
 	}
 	let run = await sources.run(named.runId, named.documentId);
 	if (
-		!run || (named.machineId ?? run.machineId) !== machine.id
-		|| (run.machineId !== undefined && run.machineId !== machine.id)
+		!run || run.machineId !== machine.id
 		|| (run.documentId !== undefined && run.documentId !== named.documentId)
 	) fail("run-unknown", "Chopin has no such run on this machine now.");
 	if (!await sources.machineMay(machine.id, purpose, named.documentId, run.starter)) {

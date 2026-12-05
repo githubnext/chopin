@@ -47,3 +47,30 @@ test("a finished build's late check never takes the slot its document's next bui
 	expect(connections.heldBy(laptop.id)).toEqual([]);
 	expect(connections.heldBy(desktop.id)).toEqual(["doc"]);
 });
+
+test("a build is on the machine its record names, or that of the live connection it names, and on none once it waits in the line", async () => {
+	let connections = new Connections();
+	let laptop = connections.open(
+		{ id: "laptop", owner: "alice", login: "alice", autoRun: false },
+		"Laptop",
+		checkout,
+	).connection;
+	let recorded = { ...build("recorded", "desktop", laptop.id, "running"), checkout: checkout[0] };
+	let unrecorded = { ...build("unrecorded", "", laptop.id, "running"), checkout: checkout[0] };
+	delete (unrecorded as { machineId?: string }).machineId;
+	let waiting = { ...build("waiting", "", "pool", "queued"), checkout: checkout[0] };
+	delete (waiting as { machineId?: string }).machineId;
+	let plan = { id: "doc", builds: [recorded, unrecorded, waiting] } as unknown as Plan;
+	let connector = implementationConnector(
+		async (_id, action) => await action(plan),
+		connections,
+		async id => `https://chopin.test/${id}`,
+		async () => true,
+	);
+	expect((await connector.build("doc", "recorded"))?.machineId).toBe("desktop");
+	expect((await connector.build("doc", "unrecorded"))?.machineId).toBe("laptop");
+	expect(await connector.build("doc", "waiting")).toMatchObject({ starter: "alice" });
+	expect((await connector.build("doc", "waiting"))?.machineId).toBeUndefined();
+	connections.revoke(laptop.id);
+	expect((await connector.build("doc", "unrecorded"))?.machineId).toBeUndefined();
+});
