@@ -695,7 +695,7 @@ test("asking a machine to start the Planner reaches the pool machine that serves
 	await ready(page);
 	let studio = await poolMachine(browser, "studio");
 
-	// The machine is asked to run the document's Planner, and so runs it as far as it is told.
+	expect(await ask(page, room, "chat:wake")).toMatchObject({ kind: "chat:wake", asked: true });
 	expect(await studio.poll([])).toEqual({
 		kind: "planners",
 		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
