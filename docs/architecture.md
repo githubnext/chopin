@@ -50,23 +50,23 @@ Each boundary enforces a distinct authentication and writer model:
 
 Runtime packages never depend on `apps/*`. The following table lists every workspace and its internal dependencies:
 
-| Workspace             | Responsibility                                                                           | Key internal dependencies                                                          |
-| --------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `apps/server`         | Auth, channels, live rooms, PostgreSQL storage, Planner, jobs, MCP, pool scheduling      | `agent-link`, `diagrams`, `dialect`, `draft`, `experiment`, `protocol`, `question` |
-| `apps/web`            | Repository picker, sidebar, Chat, Decisions, Runners page, workspace shell               | `dialect`, `draft`, `editor`, `icons`, `protocol`, `viewport`, `visuals`           |
-| `apps/connector`      | `chopin` CLI running Linux MXC sandboxes and Windows isolation sessions on pool VMs      | `experiment`, `protocol`                                                           |
-| `apps/session-helper` | Rust Windows service (`chopin-session-helper` network/job isolation) and ProjFS provider | None (Rust workspace)                                                              |
-| `packages/dialect`    | Restricted MDX parser, serializer, allowlist rules, Lexical nodes                        | None                                                                               |
-| `packages/protocol`   | Shared WebSocket types, pool sizes, built-in agent specs, URL helpers                    | None                                                                               |
-| `packages/agent-link` | `/api/v1/agent` schemas, frame types, and zero-dependency client                         | None                                                                               |
-| `packages/question`   | Decision questionnaire models, shared drafts, answer resolution                          | `protocol`                                                                         |
-| `packages/draft`      | Bounded collaborative plain-text draft codec                                             | None                                                                               |
-| `packages/experiment` | Codebase investigation report schemas and native view types                              | `protocol`                                                                         |
-| `packages/diagrams`   | Bounded `seecode` diagram renderer and interactive viewer                                | `icons`                                                                            |
-| `packages/editor`     | Collaborative Lexical/Yjs editor, cursors, decisions, comments, widgets                  | `diagrams`, `dialect`, `protocol`, `question`, `viewport`, `visuals`               |
-| `packages/icons`      | Chopin's 18-unit line icon set                                                           | None                                                                               |
-| `packages/viewport`   | Browser viewport geometry helpers                                                        | None                                                                               |
-| `packages/visuals`    | Shared design tokens (`theme.css`) and contrast tests                                    | None                                                                               |
+| Workspace             | Responsibility                                                                           | Key internal dependencies                                                                                      |
+| --------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `apps/server`         | Auth, channels, live rooms, PostgreSQL storage, Planner, jobs, MCP, pool scheduling      | `agent-link`, `diagrams`, `dialect`, `draft`, `experiment`, `protocol`, `question`                             |
+| `apps/web`            | Repository picker, sidebar, Chat, Decisions, Runners page, workspace shell               | `diagrams`, `dialect`, `draft`, `editor`, `experiment`, `icons`, `protocol`, `question`, `viewport`, `visuals` |
+| `apps/connector`      | `chopin` CLI running Linux MXC sandboxes and Windows isolation sessions on pool VMs      | `experiment`, `protocol`                                                                                       |
+| `apps/session-helper` | Rust Windows service (`chopin-session-helper` network/job isolation) and ProjFS provider | None (Rust workspace)                                                                                          |
+| `packages/dialect`    | Restricted MDX parser, serializer, allowlist rules, Lexical nodes                        | None                                                                                                           |
+| `packages/protocol`   | Shared WebSocket types, pool sizes, built-in agent specs, URL helpers                    | None                                                                                                           |
+| `packages/agent-link` | `/api/v1/agent` schemas, frame types, and zero-dependency client                         | None                                                                                                           |
+| `packages/question`   | Decision questionnaire models, shared drafts, answer resolution                          | `icons`, `protocol`, `visuals`                                                                                 |
+| `packages/draft`      | Bounded collaborative plain-text draft codec                                             | None                                                                                                           |
+| `packages/experiment` | Codebase investigation report schemas and native view types                              | `diagrams`                                                                                                     |
+| `packages/diagrams`   | Bounded `seecode` diagram renderer and interactive viewer                                | `icons`                                                                                                        |
+| `packages/editor`     | Collaborative Lexical/Yjs editor, cursors, decisions, comments, widgets                  | `diagrams`, `dialect`, `experiment`, `icons`, `protocol`, `question`, `viewport`, `visuals`                    |
+| `packages/icons`      | Chopin's 18-unit line icon set                                                           | None                                                                                                           |
+| `packages/viewport`   | Browser viewport geometry helpers                                                        | None                                                                                                           |
+| `packages/visuals`    | Shared design tokens (`theme.css`) and contrast tests                                    | `icons`                                                                                                        |
 
 ## Trust boundaries
 
@@ -89,7 +89,7 @@ Chopin divides state across four storage tiers:
 
 ## Counters and identities
 
-Documents carry a permanent universally unique identifier (UUID) for APIs and storage alongside readable slugs (`/documents/OWNER/REPO/SLUG`, where `OWNER`, `REPO`, and `SLUG` identify the repository owner, repository name, and document slug) with persistent redirects on rename. The following table lists the independent version counters Chopin maintains per document:
+Documents carry a permanent universally unique identifier (UUID) for APIs and storage alongside readable slugs (`/documents/OWNER/REPO/SLUG`, where `OWNER`, `REPO`, and `SLUG` identify the repository owner, repository name, and document slug) with persistent redirects on rename. The following table lists the independent version counters Chopin maintains:
 
 | Counter                  | Purpose                                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------------------------- |
@@ -120,7 +120,7 @@ flowchart LR
 	SL --> CM[Canonical MDX]
 ```
 
-Three write paths keep rooms responsive and consistent:
+Edits and room opening work as follows:
 
 - **Human edits:** Batched over 5 ms on the server, validated through headless Lexical, and committed to PostgreSQL under the writer lease before emitting `plan:ack` and broadcasting `plan:update`. Invalid batches rebuild from the last valid state under a new Yjs epoch (`plan:reset`).
 - **Planner edits (`edit_plan`):** Staged structurally against the Markdown Abstract Syntax Tree (MDAST), checked against the MDX dialect, round-tripped through Lexical (preserving unchanged nodes, selections, and undo history), committed to PostgreSQL, and broadcast with change highlights.

@@ -16,7 +16,7 @@ Connect to `wss://ORIGIN/api/v1/agent` (where `ORIGIN` is Chopin's hostname; `ws
 Every connection follows these transport rules:
 
 - **Upgrade headers:** Send `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN` (where `TOKEN` is a GitHub bearer token or a pool runner's 15-minute `chopin_p_` credential), and optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin.
-- **Pre-upgrade HTTP statuses:** `404` (remote harness or `AGENT` disabled), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin` or denied admission), `401` (invalid or revoked token), or `503` (transient GitHub error).
+- **Pre-upgrade HTTP statuses:** `404` (`HARNESS` isn't `remote`, or `AGENT` isn't `on`), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin` or denied admission), `401` (invalid or revoked token), or `503` (transient GitHub error).
 - **Versions:** Wire version is `chopin.agent.v1` (`version: 1` in `attach`). Breaking changes use `chopin.agent.v2`.
 - **Pings:** The server sends a WebSocket ping every 15 seconds (`AGENT_CONNECTION_PING_MS`); any client frame proves liveness. Silence for 120 seconds (`AGENT_CONNECTION_TIMEOUT_MS`) closes with code `1001`; the absolute silence cap is 15 minutes (`AGENT_CONNECTION_MAX_SILENCE_MS`).
 
@@ -119,7 +119,7 @@ With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, i
 - **`flushed: true`:** The worktree snapshot (`snapshot`, or `null` before any) is committed to the repository session store and the Atomic session is closed.
 - **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, relative `path`, `bytes`, or `commits`).
 
-A Planner that stays idle (no running turn and no open question) for the runner idle-release timeout (`POOL_RUNNER_RELEASE_MINUTES`, default 30 minutes) yields its VM room when its latest Planner turn and all background job turns report `flushed: true`. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll. Clients without `portable-idle` (or whose latest turn stays unsaved) yield after 4 hours idle, warning Chat that unsaved files were dropped.
+A Planner that stays idle (no running turn and no open question) for 5 minutes yields its VM room when waiting work needs it and its latest Planner turn and all background job turns report `flushed: true`. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll. Clients without `portable-idle` yield only after 4 hours idle to work no other VM can take, warning Chat that unsaved files were dropped. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
 
 ### Capability catalog
 
@@ -127,7 +127,7 @@ With `capability-catalog`, send `capabilities` after `attached` or `resume` and 
 
 ```text
 { "type": "capabilities", "catalog": {
-    "models?": { "available": [{ "id": "", "name": "", "provider?": { "id": "", "name": "" }, "description?": "", "thinkingLevels?": [""], "inputTypes?": [""] }], "default?": { "id": "", "thinkingLevel?": "" } },
+    "models?": { "available": [{ "id": "", "name": "", "provider?": { "id": "", "name?": "" }, "description?": "", "thinkingLevels?": [""], "inputTypes?": [""] }], "default?": { "id": "", "thinkingLevel?": "" } },
     "commands?": [{ "name": "", "description?": "", "kind": "" }]
 }, "catalogLaunch?": "" }
 ```

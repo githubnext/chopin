@@ -34,7 +34,7 @@ Model selection and slash commands follow these rules:
 
 The first eligible writer whose message triggers title maintenance, a Planner turn, or model-backed research becomes that document's Planner owner for the server process. Under `copilot-sdk` and `atomic`, ownership holds the GitHub token for repository tools; under `remote`, only attaching a client claims ownership. Ownership clears on sign-out, expiry, restart (except remote handover holds), or reset.
 
-Every harness enforces these ownership, coaching, and authorization rules:
+The Planner follows these rules; an item that names a harness applies only to it:
 
 - **Coaching:** The Planner drafts provisional prose and opens inline cards with `open_decisions` (up to 10 per batch). A post-reply classifier check triggers one automatic continuation if the Planner asked open questions in Chat prose. Saving anchored cards queues scoped prose updates and batches nearby saves into one turn (see [What happens when you save a decision](decisions.md#what-happens-when-you-save-a-decision)).
 - **Title maintenance:** Updates blank or auto-generated titles after Chat messages without overwriting human-set titles.
@@ -142,11 +142,11 @@ Provider rate limits, manual stops, and Chat attachments behave as follows:
 
 ### Layouts, build status, and background jobs
 
-The Planner can compose structured visual blocks, manage task graphs, and inspect background workers:
+Documents support these blocks, and task graphs and background jobs work as follows:
 
 - **Visual fences and `<Columns>`:** Supports `seecode`, `mermaid`, `wireframe`, and borderless two-column `<Columns>` blocks containing two Universally Unique Lexicographically Sortable Identifier (ULID)-keyed `<Column>` blocks (standard Markdown and images only; no nested `<Columns>`, `Tabs`, `Callout`, or record-owned components).
 - **Captioned figures (`<Figure>`):** A `<Figure>` holds one image alone on its line (or a sized `<Image />`, or one fence) followed by `<Caption>…</Caption>` on its own line as its last paragraph. The caption is non-empty inline Markdown, and neither element takes an `id`. A figure sits at the top level or in a `Callout`, `Column`, or `Tab`, never in a list, quote, table, or footnote. The editor renders it as `<figure>` and `<figcaption>`; clearing the caption saves the inner element unwrapped.
-- **Folded callouts (`fold`):** A `<Callout>`'s `fold` attribute sets how many leading blocks remain visible while closed (`fold="0"` shows only the title; `fold="1"` through `fold="3"` keep that many blocks). Each reader expands the rest locally. Callouts without `fold` never fold; any other value is refused. Moving the caret into a closed callout opens it. In the editor, the block menu's **Fold** choices set it (title only, or title plus one to three blocks), and **Unfold** removes it.
+- **Folded callouts (`fold`):** A `<Callout>`'s `fold` attribute sets how many leading blocks remain visible while closed (`fold="0"` shows only the title; `fold="1"` through `fold="3"` keep that many blocks). Each reader expands the rest locally. Callouts without `fold` never fold; any other value is refused. Moving the caret into a closed callout opens it. In the editor, the block menu's **Fold** choices set it (**Title only**, or **Title and 1 block** through **Title and 3 blocks**), and **Unfold** removes it.
 - **Disclosures (`<Details>`):** A `<Details summary="…">` shows a one-line plain-text `summary` (up to 200 characters) over collapsible blocks whose open state stays a local view preference. It takes no `id`, sits at the top level or in a `Callout`, `Column`, or `Tab` (never in another `Details`), and holds anything a `Callout` holds except a `Callout` (figures included). Moving the caret into its blocks opens it.
 - **Task graphs and plan sources:** The Planner drafts task graphs and marks `set_plan_state` (see [Draft or ready to build](implementation-lifecycle.md#draft-or-ready-to-build)); remote backends commit specification or proof files and call MCP `record_plan_source` (see [Plan sources](agent-connection.md#plan-sources)).
 - **Background jobs:** Run in fresh isolated workers outside the Planner session (see [Background jobs and workers](background-jobs.md)).
