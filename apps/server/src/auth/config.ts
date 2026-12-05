@@ -69,6 +69,12 @@ export type AuthConfig = {
 	 * accepted, and logged as deprecated. Independent of MCP_GITHUB_BEARER, so each retires on its own.
 	 */
 	refuseAgentGitHubBearer?: true;
+	/**
+	 * GIT_PROXY=on with GIT_PROXY_SECRET: the git proxy's process asks this server, with that secret,
+	 * whether a git token names a live launch and for an installation token. None: the internal
+	 * routes it asks don't exist.
+	 */
+	gitProxy?: { secret: string };
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -363,6 +369,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
 		...(webhookSecret ? { webhookSecret } : {}),
 		...(agentBearer === "deny" ? { refuseAgentGitHubBearer: true as const } : {}),
+		...gitProxy(process.env),
 	};
 }
 
@@ -395,6 +402,28 @@ function snapshotImages(
 		);
 	}
 	return { snapshotImages: { signing, openssl } };
+}
+
+/** The git proxy's settings on this server's side: GIT_PROXY, and the secret the two share. */
+export function gitProxy(
+	env: Record<string, string | undefined>,
+): Pick<AuthConfig, "gitProxy"> {
+	let flag = env.GIT_PROXY || "off";
+	if (flag !== "on" && flag !== "off") throw new Error("GIT_PROXY must be on or off");
+	if (flag === "off") return {};
+	let secret = env.GIT_PROXY_SECRET ?? "";
+	if (secret.length < 32) {
+		throw new Error(
+			"GIT_PROXY=on needs GIT_PROXY_SECRET, a random value of at least 32 characters that the git "
+				+ "proxy is given too (for example `openssl rand -hex 32`)",
+		);
+	}
+	if (secret === env.SESSION_ENCRYPTION_KEY) {
+		throw new Error(
+			"GIT_PROXY_SECRET must not be SESSION_ENCRYPTION_KEY: the git proxy never holds it",
+		);
+	}
+	return { gitProxy: { secret } };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

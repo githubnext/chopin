@@ -30,10 +30,17 @@ import {
 	type KeyObject,
 	sign,
 	timingSafeEqual,
-	verify,
 } from "node:crypto";
 
-import { derivedSigningKey, type SigningKey } from "../auth/signing-keys";
+import {
+	type Audience,
+	AUDIENCES,
+	readLaunchToken,
+	signedClaims,
+	signedTag,
+	text,
+} from "../auth/launch-token-read";
+import { derivedSigningKey, rawPublicKey, type SigningKey } from "../auth/signing-keys";
 import { fail } from "./service";
 import type { MachineOwner } from "../storage/model";
 import type { CredentialPurpose, MachineMay } from "./machine-may";
@@ -46,6 +53,8 @@ const SIGNATURE_LENGTH = 43;
 export const LAUNCH_TOKEN_MS = 60 * 60_000;
 /** How long a run's MCP token lasts; the connector asks for another before it ends. */
 export const RUN_MCP_TOKEN_MS = LAUNCH_TOKEN_MS;
+
+export { type Audience, AUDIENCES } from "../auth/launch-token-read";
 
 /** The launch a token was minted for. */
 export type McpLaunch =
@@ -102,14 +111,6 @@ export function claimsMcpToken(token: string): boolean {
 	return token.startsWith(PREFIX) || token.startsWith(AUDIENCES.mcp.prefix);
 }
 
-/** The resources a v2 token can be for: the path after the origin, and its tokens' prefix. */
-export const AUDIENCES = {
-	mcp: { path: "/mcp", prefix: "chopin_mcp2_" },
-	git: { path: "/git", prefix: "chopin_git_" },
-	ai: { path: "/api/v1/ai", prefix: "chopin_ai2_" },
-} as const;
-export type Audience = keyof typeof AUDIENCES;
-
 /**
  * Which of an audience's numbered keys signs v2 tokens, and which still verify them. A key is
  * rotated in two deploys: the first adds the new number to `verify`, the next moves `sign` to it.
@@ -118,107 +119,9 @@ export type Audience = keyof typeof AUDIENCES;
 export type LaunchKeys = { sign: number; verify: readonly number[] };
 export const LAUNCH_KEYS: LaunchKeys = { sign: 1, verify: [1] };
 
-/** A v2 key's ID: 16 hex digits (see `signingKeyId`). */
-const KEY_ID_LENGTH = 16;
-/** An Ed25519 signature, 64 bytes, in unpadded base64url. */
-const ED25519_LENGTH = 86;
-/** The longest v2 token read; one is about 600 characters. */
-const MAX_V2_LENGTH = 2048;
-
 /** Each audience's v2 key, numbered `n`, derived from the deployment's own key. */
 function launchKey(key: Uint8Array, audience: Audience, n: number): SigningKey {
 	return derivedSigningKey(key, `chopin:launch-token:v2:${audience}:key-${n}`);
-}
-
-/** What a v2 signature covers before the payload, so it means nothing for another audience. */
-function signedTag(audience: Audience): Buffer {
-	return Buffer.from(`chopin-launch-token/v2/${audience}\n`, "utf8");
-}
-
-/** The bytes `text` decodes to, if `text` is their one base64url encoding without padding. */
-function canonicalBase64url(text: string): Buffer | undefined {
-	if (!/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
-	let bytes = Buffer.from(text, "base64url");
-	return bytes.toString("base64url") === text ? bytes : undefined;
-}
-
-/** Whether a claim is a string with something in it. */
-function text(value: unknown): value is string {
-	return typeof value === "string" && value.length > 0;
-}
-
-/**
- * The claims of a v2 token for `audience`, if one of `keys` (that audience's public keys, by ID)
- * signed it. It needs no signing key. The key ID is looked up among `keys` alone, and the payload
- * is parsed only after its signature verifies. Undefined otherwise.
- */
-function signedClaims(
-	token: string,
-	audience: Audience,
-	keys: ReadonlyMap<string, KeyObject>,
-): Record<string, unknown> | undefined {
-	let { prefix } = AUDIENCES[audience];
-	if (!token.startsWith(prefix) || token.length > MAX_V2_LENGTH) return undefined;
-	let body = token.slice(prefix.length);
-	let key = keys.get(body.slice(0, KEY_ID_LENGTH));
-	let signature = canonicalBase64url(
-		body.slice(KEY_ID_LENGTH, KEY_ID_LENGTH + ED25519_LENGTH),
-	);
-	let payload = canonicalBase64url(body.slice(KEY_ID_LENGTH + ED25519_LENGTH));
-	if (!key || signature?.length !== 64 || !payload?.length) return undefined;
-	if (!verify(null, Buffer.concat([signedTag(audience), payload]), key, signature)) {
-		return undefined;
-	}
-	let claims: unknown;
-	try {
-		claims = JSON.parse(payload.toString("utf8"));
-	} catch {
-		return undefined;
-	}
-	if (typeof claims !== "object" || claims === null || Array.isArray(claims)) return undefined;
-	return claims as Record<string, unknown>;
-}
-
-/**
- * The launch a v2 token for `audience` names, if one of `keys` signed it (`signedClaims`), its `aud`
- * is `aud`, and it hasn't expired at `now`. Undefined otherwise, as for an AI launch's token.
- */
-function readV2(
-	token: string,
-	audience: Audience,
-	aud: string,
-	keys: ReadonlyMap<string, KeyObject>,
-	now: number,
-): McpLaunch | undefined {
-	let claims = signedClaims(token, audience, keys);
-	if (!claims) return undefined;
-	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4), so a server rolled
-	// back reads a newer one's tokens. A claim that narrows what a token may do therefore needs a new
-	// version, with its own prefix and signed tag, which this reader refuses: a server that left the
-	// claim aside would grant more.
-	let {
-		aud: said,
-		kind,
-		machineId,
-		documentId,
-		credential,
-		runId,
-		userId,
-		expiresAt,
-		machineToken,
-	} = claims;
-	if (
-		said !== aud || !text(machineId) || !text(documentId) || !text(userId)
-		|| !text(machineToken) || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)
-		|| expiresAt <= now
-	) return undefined;
-	if (kind === "planner" && text(credential)) {
-		return { kind, machineId, documentId, credential, userId, expiresAt, machineToken };
-	}
-	if (kind === "run" && text(runId)) {
-		return { kind, machineId, documentId, runId, userId, expiresAt, machineToken };
-	}
-	return undefined;
 }
 
 export class McpTokens {
@@ -246,6 +149,17 @@ export class McpTokens {
 				})),
 			);
 		}
+	}
+
+	/**
+	 * `audience`'s public keys that verify, each by its ID with its raw 32 bytes in base64url: what a
+	 * process that only verifies that audience's tokens, such as the git proxy, is given.
+	 */
+	publicKeys(audience: Audience): { id: string; x: string }[] {
+		return [...this.#verifying.get(audience)!].map(([id, key]) => ({
+			id,
+			x: rawPublicKey(key).toString("base64url"),
+		}));
 	}
 
 	#signV1(payload: string) {
@@ -326,7 +240,7 @@ export class McpTokens {
 		if (!Number.isFinite(now)) return undefined;
 		if (audience === "mcp" && token.startsWith(PREFIX)) return this.#readV1(token, now);
 		let aud = this.#origin + AUDIENCES[audience].path;
-		return readV2(token, audience, aud, this.#verifying.get(audience)!, now);
+		return readLaunchToken(token, audience, aud, this.#verifying.get(audience)!, now);
 	}
 
 	#readV1(token: string, now: number): McpLaunch | undefined {
