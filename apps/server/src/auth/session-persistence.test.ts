@@ -172,6 +172,57 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
 	});
 
+	it("revokes an ended login's GitHub token at GitHub, retrying in the background, whether it was signed out of, expired, or its person is no longer admitted", async () => {
+		let revoked: string[] = [];
+		let failing = 2;
+		let revokeToken = async (token: string) => {
+			// GitHub fails twice before it answers.
+			if (failing-- > 0) throw new GitHubError("GitHub is unavailable", 502);
+			revoked.push(token);
+		};
+		// Signing out answers at once, whatever GitHub does meanwhile.
+		let signedOut = await fixture();
+		let sessions = new Sessions(signedOut.storage, true, signedOut.clock, {
+			persistence,
+			revokeToken,
+		});
+		expect(await sessions.authenticate(signedOut.request)).toBeDefined();
+		expect(await sessions.revoke(signedOut.request)).toBe(signedOut.issued.id);
+		expect(revoked).toEqual([]);
+		await sessions.revocations();
+		expect(revoked).toEqual([grant.accessToken]);
+
+		// It expired, with its access token run out: the refresh token is what is left to end.
+		let expired = await fixture();
+		let refreshed: string[] = [];
+		let ageing = new Sessions(expired.storage, true, expired.clock, {
+			persistence,
+			revokeToken,
+			refresh: async refreshToken => {
+				refreshed.push(refreshToken);
+				return { ...grant, accessToken: "ghu_last", refreshToken: "ghr_last" };
+			},
+		});
+		expect(await ageing.restoreSealed()).toBe(1);
+		expired.advance(expired.issued.expiresAt.getTime() - expired.clock().getTime());
+		await ageing.cleanupExpired();
+		await ageing.revocations();
+		expect(refreshed).toEqual([grant.refreshToken]);
+		expect(revoked).toEqual([grant.accessToken, "ghu_last"]);
+
+		// Its person is no longer admitted.
+		let removed = await fixture();
+		let vetting = new Sessions(removed.storage, true, removed.clock, {
+			persistence,
+			revokeToken,
+			authorize: async () => false,
+		});
+		expect(await vetting.restoreSealed()).toBe(1);
+		await vetting.vetted();
+		await vetting.revocations();
+		expect(revoked).toEqual([grant.accessToken, "ghu_last", grant.accessToken]);
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);

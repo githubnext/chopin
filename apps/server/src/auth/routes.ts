@@ -197,6 +197,18 @@ export function registerAuthRoutes(
 				refreshToken,
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
+		// An ended login's token is revoked at GitHub, with the App's own credentials, so it can't be
+		// used again wherever a copy of it went.
+		...(github.revokeToken && config.clientSecret && !config.local
+			? {
+				revokeToken: (accessToken: string) =>
+					github.revokeToken!({
+						clientId: config.clientId,
+						clientSecret: config.clientSecret!,
+						accessToken,
+					}),
+			}
+			: {}),
 		// Signing out, expiring, losing admission or GitHub refusing the authorization all end a
 		// sign-in here.
 		onRevoked: async (id, ended) => {

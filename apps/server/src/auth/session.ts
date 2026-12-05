@@ -14,6 +14,9 @@ import type {
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 /** How many stored logins a takeover opens, or checks again, at once. */
 const RESTORE_AT_ONCE = 16;
+/** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
+const REVOKE_ATTEMPTS = 5;
+const REVOKE_BACKOFF_MS = 250;
 
 /** Runs `work` over `items`, `limit` at a time, each with its index. */
 async function atMost<T>(
@@ -117,6 +120,11 @@ type SessionOptions = {
 	};
 	refresh?: (refreshToken: string) => Promise<GitHubTokenGrant>;
 	authorize?: (user: UserRecord, accessToken: string) => Promise<boolean>;
+	/**
+	 * Revokes a user's GitHub token at GitHub: what an ended login's token comes to, so nobody can
+	 * use it again (`GitHub.revokeToken`).
+	 */
+	revokeToken?: (accessToken: string) => Promise<void>;
 	beforeRefresh?: (sessionId: string, revision: number) => Promise<void>;
 	onRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
 	invalidate?: (accessToken: string) => void;
@@ -274,6 +282,8 @@ export class Sessions {
 	readonly #vetting = new Map<string, Promise<void>>();
 	/** Every check `restoreSealed` started (`vetted`). */
 	#vettingAll: Promise<void> = Promise.resolve();
+	/** Revocations at GitHub of ended logins' tokens under way (`revocations`). */
+	readonly #revoking = new Set<Promise<void>>();
 	readonly #revocations = new Map<string, Promise<boolean>>();
 	readonly #pendingDeletes = new Set<string>();
 	#refreshing = true;
@@ -1021,6 +1031,7 @@ export class Sessions {
 		if (active !== current) return active ? "changed" : "missing";
 		this.#sessions.delete(id);
 		this.#unvetted.delete(id);
+		this.#revokeAtGitHub(current, because);
 		this.#options.invalidate?.(current.accessToken);
 		let userId = current.session.userId;
 		// A browser sign-in's refusal is GitHub refusing the person's authorization of the App, which
@@ -1048,6 +1059,48 @@ export class Sessions {
 		// The login is gone either way; what asked about it fails rather than going on unrecorded.
 		if (unrecorded) throw unrecorded;
 		return "revoked";
+	}
+
+	/**
+	 * An ended login's GitHub token is revoked at GitHub, in the background, tried again as GitHub
+	 * fails, and never holding up what ended it. Where its access token has run out, its refresh token
+	 * is what is left: it is refreshed once, and the token that gives is revoked. A login GitHub
+	 * refused has no refresh token left to end. A delegated login's token is its machine's, which
+	 * isn't Chopin's to revoke.
+	 */
+	#revokeAtGitHub(current: MemorySession, because?: SessionEnd["because"]): void {
+		let revoke = this.#options.revokeToken;
+		if (!revoke || current.source) return;
+		let login = current.user.login;
+		let task = (async () => {
+			let now = this.#clock();
+			let token = current.accessToken;
+			if (current.accessExpiresAt <= now) {
+				let refresh = this.#refreshing ? this.#options.refresh : undefined;
+				if (because === "refused" || current.refreshExpiresAt <= now || !refresh) return;
+				token = (await refresh(current.refreshToken)).accessToken;
+			}
+			for (let attempt = 1;; attempt++) {
+				try {
+					await revoke(token);
+					return;
+				} catch (error) {
+					if (attempt >= REVOKE_ATTEMPTS) throw error;
+					await Bun.sleep(REVOKE_BACKOFF_MS * 4 ** (attempt - 1));
+				}
+			}
+		})().catch(error =>
+			console.warn(
+				`[sessions] could not revoke @${login}'s ended sign-in at GitHub -`,
+				error instanceof Error ? error.message : String(error),
+			)
+		).finally(() => this.#revoking.delete(task));
+		this.#revoking.add(task);
+	}
+
+	/** Resolves once every revocation at GitHub begun so far has ended, done or given up. */
+	async revocations(): Promise<void> {
+		while (this.#revoking.size) await Promise.all(this.#revoking);
 	}
 
 	#deleteRegistry(id: string, ended?: SessionEnd): Promise<boolean> {
