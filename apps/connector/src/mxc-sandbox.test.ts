@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -483,6 +484,109 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		} finally {
 			await made.close();
 		}
+	});
+
+	/** A sandbox with `tools`, its lxc-exec a fake one that records each request in `seen`. */
+	async function sandboxWith(
+		base: string,
+		tools: { path: string[]; reads: string[]; keys: string[] },
+		seen: Array<{ request: MxcRequest }>,
+	) {
+		let started = fakeStart(seen);
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+				available: () => 32 * 1024 ** 3,
+			}),
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools,
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: started.start,
+		});
+		return { made, end: started.end };
+	}
+
+	test("a program whose link leads out of every folder its sandbox reads is refused before anything starts, as it would dangle inside", async () => {
+		let base = mkdtempSync(join(scratch, "dangling-"));
+		let node = mkdtempSync(join(scratch, "node-"));
+		mkdirSync(join(node, "bin"));
+		mkdirSync(join(node, "lib"));
+		writeFileSync(join(node, "lib", "x"), "#!/bin/sh\n", { mode: 0o755 });
+		// As Node.js links bin/npm into its lib: only bin is read here, so the link's target isn't.
+		symlinkSync("../lib/x", join(node, "bin", "npm"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandboxWith(base, {
+			path: [join(node, "bin")],
+			reads: [join(node, "bin")],
+			keys: [],
+		}, seen);
+		try {
+			expect(() =>
+				made.spawn({
+					command: ["npm", "--version"],
+					cwd: "/",
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+				})
+			).toThrow(
+				`Not run: npm leads to ${
+					realpathSync(join(node, "lib", "x"))
+				}, which isn't in a folder its sandbox reads.`,
+			);
+			expect(seen).toEqual([]);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a program in the tools' folder, linked within it as npm links an install, runs", async () => {
+		let base = mkdtempSync(join(scratch, "tools-layout-"));
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		mkdirSync(join(tools, "lib", "node_modules", "agent"), { recursive: true });
+		writeFileSync(join(tools, "lib", "node_modules", "agent", "cli.js"), "#!/bin/sh\n", {
+			mode: 0o755,
+		});
+		symlinkSync("../lib/node_modules/agent/cli.js", join(tools, "bin", "agent"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made, end } = await sandboxWith(base, {
+			path: [join(tools, "bin")],
+			reads: [tools],
+			keys: ["k1"],
+		}, seen);
+		try {
+			let child = made.spawn({
+				command: ["agent"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "build",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			await new Promise(resolve => child.once("workload", resolve));
+			expect(seen).toHaveLength(1);
+			end();
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("tools whose PATH has a folder their reads don't hold are refused, as chopin was set up wrong", async () => {
+		let base = mkdtempSync(join(scratch, "disagree-"));
+		let node = mkdtempSync(join(scratch, "node-"));
+		mkdirSync(join(node, "bin"));
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		await expect(
+			sandboxWith(base, {
+				path: [join(tools, "bin"), join(node, "bin")],
+				reads: [tools],
+				keys: ["k1"],
+			}, []),
+		).rejects.toThrow(`tools.path and tools.reads disagree: ${realpathSync(join(node, "bin"))}`);
 	});
 
 	test("a program only the connector's own PATH finds is refused, for the sandbox has none of it", async () => {

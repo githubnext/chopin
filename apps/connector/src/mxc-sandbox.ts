@@ -16,6 +16,7 @@ import {
 	programAt,
 	type VmSpec,
 	vmSpec,
+	within,
 } from "./launch-spec";
 import type { Admission, ResourcePool } from "./resources";
 import {
@@ -35,6 +36,21 @@ import { type Proxy, startProxy } from "./sandbox-proxy";
  * runs programs, and `/etc`).
  */
 export const MXC_SYSTEM_READS = ["/usr/include", "/usr/local"];
+
+/**
+ * Host folders bubblewrap gives every MXC sandbox by itself, read-only: what runs programs, and
+ * `/etc` (see `docs/sessions/linux.md`). With `MXC_SYSTEM_READS` and a launch's tools, they are
+ * all of the host a launch's programs can come from.
+ */
+const BUBBLEWRAP_READS = [
+	"/usr/bin",
+	"/usr/sbin",
+	"/usr/lib",
+	"/usr/lib64",
+	"/usr/libexec",
+	"/usr/share",
+	"/etc",
+];
 
 /**
  * How long lxc-exec lets a launch run: the longest it takes (a u32 of milliseconds, about 49 days),
@@ -253,6 +269,14 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 	// Every path a launch is given is named as it really is: its sandbox sees each at that path.
 	let directory = realpathSync(options.directory);
 	let real = (path: string) => existsSync(path) ? realpathSync(path) : path;
+	let path = options.tools.path.map(real);
+	let reads = options.tools.reads.map(real);
+	// Each folder on a launch's PATH is one its sandbox must read its programs from: one the tools'
+	// reads don't hold means chopin's tools were set up wrong, which no launch should meet.
+	let unread = path.find(folder => !reads.some(read => within(folder, read)));
+	if (unread !== undefined) throw new Error(`tools.path and tools.reads disagree: ${unread}`);
+	// Every folder of the host a launch's sandbox reads its programs from.
+	let bound = [...reads, ...[...MXC_SYSTEM_READS, ...BUBBLEWRAP_READS].map(real)];
 	let launches = join(directory, "mxc", "launches");
 	// What a connector that died left of its launches' folders goes before anything runs.
 	if (prune) await rm(launches, { recursive: true, force: true });
@@ -264,20 +288,31 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 		hosts,
 		refused: (name, port, why) => options.refused?.(name, port, why),
 	});
-	let path = options.tools.path.map(real);
-	let reads = options.tools.reads.map(real);
-	// A launch finds its program in the tools first, then where its sandbox has the machine's own.
-	let found = (program: string) =>
-		[...path, ...GUEST_PATH].some(folder => existsSync(join(folder, program)));
+	// Where a launch finds its program, links followed: in the tools first, then where its sandbox has
+	// the machine's own. None where no folder on its PATH has it.
+	let located = (program: string) => {
+		for (let folder of [...path, ...GUEST_PATH]) {
+			let file = join(folder, program);
+			if (existsSync(file)) return realpathSync(file);
+		}
+		return undefined;
+	};
 	let start = options.start ?? startLxcExec;
 	let report: SandboxReport = { engine: "mxc" };
 	return {
 		report,
 		spawn(given) {
 			let program = guestProgram(given.command[programAt(given.command)] ?? "", "linux");
-			if (!found(program)) {
+			let file = located(program);
+			if (file === undefined) {
 				throw new SandboxRefused(
 					`Not run: ${program || "this command"} isn't installed on this machine.`,
+				);
+			}
+			// A link that leads out of every folder the sandbox reads is dangling inside it.
+			if (!bound.some(folder => within(file, folder))) {
+				throw new SandboxRefused(
+					`Not run: ${program} leads to ${file}, which isn't in a folder its sandbox reads.`,
 				);
 			}
 			// A Planner's folder lasts between its launches; a run's is made once it is let in, and goes
