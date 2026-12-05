@@ -255,7 +255,13 @@ Snapshots are off until you set it. A value Chopin can't use also leaves them of
 
   The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Azure refuses Chopin its key, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
 - **Health check:** `POST /api/connector/snapshot-probe`, asked with a pool machine's own token, answers a SAS for that machine's scratch prefix `_probe/<machine id>/` alone, for 15 minutes. An operator's check proves from the machine that it reaches the store with a prefix credential, and that no document's files are in its reach.
-- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. It skips a prefix written in the last 20 minutes, longer than any SAS lives, and a later sweep catches anything written after. An archived document's files stay. Nothing is deleted for age.
+- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. These rules keep it from deleting what could still be written, or what isn't a document's:
+  - A gone document's files go only once 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out before then lasts. A restart starts the wait again.
+  - A prefix written in the last 20 minutes stays; a later sweep catches anything written after.
+  - Each blob goes only with the ETag it was listed with, so one written since stays.
+  - A prefix whose listing Chopin can't fully read keeps everything.
+  - A name starting with `_`, such as a repository's bases, is never a document's.
+  - An archived document's files stay. Nothing is deleted for age.
 - **Account settings:**
   - shared-key access off and public access off;
   - network access only from the pool's and Chopin's subnets (service endpoints with VNet rules: IP rules don't apply to traffic from the same region);
