@@ -12,6 +12,24 @@ import type {
 } from "../storage/model";
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+/** How many stored logins a takeover opens, or checks again, at once. */
+const RESTORE_AT_ONCE = 16;
+
+/** Runs `work` over `items`, `limit` at a time, each with its index. */
+async function atMost<T>(
+	limit: number,
+	items: readonly T[],
+	work: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+	let next = 0;
+	let worker = async () => {
+		while (next < items.length) {
+			let index = next++;
+			await work(items[index]!, index);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 const ATTEMPT_TTL_MS = 10 * 60 * 1_000;
 const REFRESH_EARLY_MS = 5 * 60 * 1_000;
 const CIPHER_VERSION = 1;
@@ -247,6 +265,15 @@ export class Sessions {
 	readonly #sessions = new Map<string, MemorySession>();
 	readonly #restores = new Map<string, Promise<MemorySession | undefined>>();
 	readonly #refreshes = new Map<string, Promise<MemorySession | undefined>>();
+	/**
+	 * Logins restored from storage without their browser (`restoreSealed`) whose person's admission
+	 * hasn't been checked again yet: none of them counts as signed in until it has (`#resolve`).
+	 */
+	readonly #unvetted = new Set<string>();
+	/** Checks of unvetted logins under way, by login. */
+	readonly #vetting = new Map<string, Promise<void>>();
+	/** Every check `restoreSealed` started (`vetted`). */
+	#vettingAll: Promise<void> = Promise.resolve();
 	readonly #revocations = new Map<string, Promise<boolean>>();
 	readonly #pendingDeletes = new Set<string>();
 	#refreshing = true;
@@ -423,27 +450,79 @@ export class Sessions {
 	 */
 	async restoreSealed(): Promise<number> {
 		if (!this.#key) return 0;
-		let restored = 0;
 		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
-		for (let stored of (await this.#storage.sessions.sealed(this.#clock())).toReversed()) {
-			if (!stored.credentials || this.#sessions.has(stored.id)) continue;
-			let current = await this.#unseal(stored, stored.credentials.secretHash);
-			if (!current) continue;
-			restored++;
+		let sealed = (await this.#storage.sessions.sealed(this.#clock())).toReversed()
+			.filter(stored => stored.credentials && !this.#sessions.has(stored.id));
+		// Each person is read once, and at most `RESTORE_AT_ONCE` logins are opened at a time.
+		let users = new Map<string, Promise<UserRecord | undefined>>();
+		let user = (id: string) => {
+			let found = users.get(id) ?? this.#storage.users.get(id);
+			users.set(id, found);
+			return found;
+		};
+		let opened: (MemorySession | undefined)[] = [];
+		await atMost(RESTORE_AT_ONCE, sealed, async (stored, index) => {
+			opened[index] = await this.#unseal(
+				stored,
+				stored.credentials!.secretHash,
+				true,
+				await user(stored.userId),
+			);
+		});
+		let restored: string[] = [];
+		for (let current of opened) {
+			if (!current || this.#sessions.get(current.session.id) !== current) continue;
+			// In the order storage gave, oldest first, whatever order they were opened in.
+			this.#sessions.delete(current.session.id);
+			this.#sessions.set(current.session.id, current);
+			restored.push(current.session.id);
+			if (this.#options.authorize) this.#unvetted.add(current.session.id);
 			console.info(
 				`[sessions] restored @${current.user.login}'s sign-in ${
-					stored.id.slice(0, 8)
+					current.session.id.slice(0, 8)
 				}… from storage, without its browser, for their Planners and background work`,
 			);
 		}
-		return restored;
+		// Its person's admission is checked again, as their browser's next call would, before it
+		// counts as signed in.
+		let checks = [...this.#unvetted].map(id => () => this.#vet(id));
+		this.#vettingAll = atMost(RESTORE_AT_ONCE, checks, check => check());
+		return restored.length;
 	}
 
-	/** A stored login's credentials opened with `proof`, its browser secret's hash, and kept here. */
+	/** Resolves once every login `restoreSealed` restored has had its admission checked once. */
+	vetted(): Promise<void> {
+		return this.#vettingAll;
+	}
+
+	/**
+	 * Checks a restored login's person's admission again (`#resolve`), once at a time per login: one
+	 * still admitted counts as signed in from then, and one no longer is ends.
+	 */
+	#vet(id: string): Promise<void> {
+		let running = this.#vetting.get(id);
+		if (running) return running;
+		let current = this.#sessions.get(id);
+		if (!current || !this.#unvetted.has(id)) return Promise.resolve();
+		let task = this.#resolve(current).then(
+			() => {},
+			error => console.warn("[sessions] could not check a restored sign-in's admission -", error),
+		).finally(() => {
+			if (this.#vetting.get(id) === task) this.#vetting.delete(id);
+		});
+		this.#vetting.set(id, task);
+		return task;
+	}
+
+	/**
+	 * A stored login's credentials opened with `proof`, its browser secret's hash, and kept here;
+	 * `known`, its person as already read.
+	 */
 	async #unseal(
 		stored: StoredWebSession,
 		proof: Uint8Array,
 		retry = true,
+		known?: UserRecord,
 	): Promise<MemorySession | undefined> {
 		let id = stored.id;
 		if (!stored.credentials) return undefined;
@@ -474,7 +553,7 @@ export class Sessions {
 			|| !Number.isFinite(new Date(value.accessExpiresAt).getTime())
 			|| !Number.isFinite(new Date(value.refreshExpiresAt).getTime())
 		) return undefined;
-		let user = await this.#storage.users.get(session.userId);
+		let user = known ?? await this.#storage.users.get(session.userId);
 		if (!user || this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 		let current: MemorySession = {
 			session,
@@ -527,8 +606,9 @@ export class Sessions {
 	/**
 	 * Whether this process holds a live browser login of `userId` with a GitHub token it can still
 	 * use, its access token or the refresh token that renews it, without yielding or asking GitHub:
-	 * what a Planner on a machine runs on (`forUser`). A new process holds none until each person's
-	 * browser calls it again, as only the browser's cookie restores a stored login.
+	 * what a Planner on a machine runs on (`forUser`). A process holds every stored login once it has
+	 * taken the writer lease (`restoreSealed`), and one restored so counts only once its person's
+	 * admission was checked again (`#resolve`).
 	 */
 	signedIn(userId: string): boolean {
 		let now = this.#clock();
@@ -536,9 +616,12 @@ export class Sessions {
 		let usable = (at: Date) => !Number.isFinite(at.getTime()) || at > now;
 		for (let current of this.#sessions.values()) {
 			if (
-				current.session.userId === userId && !current.source && this.isLive(current.session.id)
-				&& (usable(current.accessExpiresAt) || usable(current.refreshExpiresAt))
-			) return true;
+				current.session.userId !== userId || current.source || !this.isLive(current.session.id)
+				|| !(usable(current.accessExpiresAt) || usable(current.refreshExpiresAt))
+			) continue;
+			if (!this.#unvetted.has(current.session.id)) return true;
+			// Restored and not yet checked: it counts once its check, under way or started now, says so.
+			void this.#vet(current.session.id);
 		}
 		return false;
 	}
@@ -659,9 +742,9 @@ export class Sessions {
 			}
 			fresh.validAt = this.#clock();
 		}
-		return this.#sessions.get(fresh.session.id) === fresh
-			? this.#authenticated(fresh)
-			: undefined;
+		if (this.#sessions.get(fresh.session.id) !== fresh) return undefined;
+		this.#unvetted.delete(fresh.session.id);
+		return this.#authenticated(fresh);
 	}
 
 	async #fresh(current: MemorySession): Promise<MemorySession | undefined> {
@@ -913,6 +996,7 @@ export class Sessions {
 		let active = this.#sessions.get(id);
 		if (active !== current) return active ? "changed" : "missing";
 		this.#sessions.delete(id);
+		this.#unvetted.delete(id);
 		this.#options.invalidate?.(current.accessToken);
 		let userId = current.session.userId;
 		// A browser sign-in's refusal is GitHub refusing the person's authorization of the App, which
