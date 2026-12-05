@@ -199,9 +199,14 @@ async function poolImage(options: {
 	};
 }
 
-test.skipIf(process.platform !== "win32")(
-	"a Linux-only snapshot advertisement leaves Windows managed identity pairing unchanged",
-	async () => {
+test.skipIf(process.platform !== "win32").each(
+	[
+		["Linux only", ["linux"], "Chopin refused this VM's attested identity", true],
+		["Windows included", ["linux", "windows"], "which is only available on Linux", false],
+	] as const,
+)(
+	"Windows uses legacy pairing only when snapshot pairing does not apply (%s)",
+	async (_label, os, message, legacy) => {
 		let requests: Array<[string, string]> = [];
 		let chopin = Bun.serve({
 			hostname: "127.0.0.1",
@@ -210,7 +215,7 @@ test.skipIf(process.platform !== "win32")(
 				let path = new URL(request.url).pathname;
 				requests.push([path, await request.text()]);
 				if (path === VERSION_PATH) {
-					return Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
+					return Response.json({ snapshotImages: true, snapshotImagesOs: os });
 				}
 				return Response.json({ error: "attestation-invalid" }, { status: 403 });
 			},
@@ -223,11 +228,12 @@ test.skipIf(process.platform !== "win32")(
 			output: createOutput(),
 			signal: new AbortController().signal,
 			attestation: { legacy: async () => AZURE_TOKEN },
-		})).rejects.toThrow("Chopin refused this VM's attested identity");
-		expect(requests).toEqual([[VERSION_PATH, ""], [
-			PAIR_PATH,
-			`{"pool":true,"attestation":"${AZURE_TOKEN}"}`,
-		]]);
+		})).rejects.toThrow(message);
+		expect(requests).toEqual(
+			legacy
+				? [[VERSION_PATH, ""], [PAIR_PATH, `{"pool":true,"attestation":"${AZURE_TOKEN}"}`]]
+				: [[VERSION_PATH, ""]],
+		);
 	},
 );
 

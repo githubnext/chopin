@@ -55,6 +55,7 @@ import {
 } from "./windows-acl";
 import { writeWholeLater } from "./whole-file";
 import { configFile } from "./config";
+import { connectorOs } from "./capabilities";
 import { every, later } from "./background";
 import { errorLine, shownText } from "./terminal-text";
 import {
@@ -698,7 +699,8 @@ async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
 	if (!Array.isArray(os) || os.some(value => typeof value !== "string")) {
 		throw new Error(`Can't check pairing support at ${url}: invalid snapshot OS list.`);
 	}
-	return os.includes(process.platform);
+	let platform = connectorOs();
+	return platform !== undefined && os.includes(platform);
 }
 
 async function imagePost(

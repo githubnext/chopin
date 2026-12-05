@@ -7,12 +7,16 @@
 
 import { CAPABILITY_LABEL, MACHINE_CAPABILITIES_MAX } from "@chopin/protocol/connector";
 
+export function connectorOs(platform: NodeJS.Platform = process.platform) {
+	return platform === "linux" ? "linux" : platform === "win32" ? "windows" : undefined;
+}
+
 /** The labels the connector adds itself: its OS and architecture, where it runs agents. */
 export function ownCapabilities(
 	platform: NodeJS.Platform = process.platform,
 	arch: string = process.arch,
 ): string[] {
-	let os = platform === "linux" ? "linux" : platform === "win32" ? "windows" : undefined;
+	let os = connectorOs(platform);
 	return [...os ? [`os:${os}`] : [], `arch:${arch}`];
 }
 
