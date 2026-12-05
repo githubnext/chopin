@@ -781,6 +781,37 @@ describe("encrypted hosted sessions", () => {
 			);
 	});
 
+	it("ends here a login storage deleted for a refusal even where the lease passes just after, and one that can't be deleted holds up no other", async () => {
+		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		let writer = true;
+		let ended: string[] = [];
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			writer: () => writer,
+			onRevoked: async (id, end) => {
+				expect(end).toEqual({ userId: "U_test", because: "refused", before: clock() });
+				ended.push(id);
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		let remove = storage.sessions.deleteRefused.bind(storage.sessions);
+		storage.sessions.deleteRefused = async (id, userId, lease) => {
+			// The phone's delete fails; the laptop's lands, and then the lease passes.
+			if (id === phone.id) throw new StorageError("unavailable", "database unavailable");
+			let deleted = await remove(id, userId, lease);
+			writer = false;
+			return deleted;
+		};
+		await taking.recheckRefusals();
+		expect(ended).toEqual([laptop.id]);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+	});
+
 	it("ends nothing where the person signs in again between reading their refusal and ending their logins", async () => {
 		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
 		let taking: Sessions = new Sessions(storage, true, clock, {

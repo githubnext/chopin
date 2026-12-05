@@ -285,22 +285,22 @@ export function storageContract(name: string, factory: Factory): void {
 					expiresAt: later(60_000),
 				});
 				let kept = async () => !!await storage.sessions.get(sessionId, now);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(false);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe(false);
 				// A refusal recorded before the login began doesn't cover it.
 				expect(await storage.githubRefusals.refuse(userId, later(-1), later(-1))).toBe(true);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(false);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe(false);
 				expect(await kept()).toBe(true);
 				expect(await storage.githubRefusals.refuse(userId, later(1), later(-1))).toBe(true);
 				// Not another person's, nor past the lease.
-				expect(await storage.sessions.deleteRefused(sessionId, "U_other", now, lease)).toBe(false);
+				expect(await storage.sessions.deleteRefused(sessionId, "U_other", lease)).toBe(false);
 				await expect(
-					storage.sessions.deleteRefused(sessionId, userId, now, {
+					storage.sessions.deleteRefused(sessionId, userId, {
 						...lease,
 						fencing: lease.fencing + 1,
 					}),
 				).rejects.toMatchObject({ failure: "unavailable" });
 				expect(await kept()).toBe(true);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, now, lease)).toBe(true);
+				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe(true);
 				expect(await kept()).toBe(false);
 			} finally {
 				await storage.close();
