@@ -576,7 +576,8 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				storeRefused = error instanceof Error ? error : new Error(String(error));
 				return undefined;
 			});
-			let files = credentialFiles(options, document, tokenDirectory, credential, sessions);
+			// By the document's id, as its launch asked: a rename changes its address.
+			let files = credentialFiles(options, id, tokenDirectory, credential, sessions);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});

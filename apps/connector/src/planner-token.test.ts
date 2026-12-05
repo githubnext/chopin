@@ -285,6 +285,10 @@ test("an owner's Planner's credential renewed as a guest's stops it too, and a g
 	cleanups.push(() => refused?.stop());
 	await until(() => refused!.ended.aborted);
 	expect(await Bun.file(refusing.file).exists()).toBe(false);
+	// It says what Chopin refused it with, so a refusal that isn't the Planner leaving is seen.
+	expect((refused!.ended.reason as Error).message).toBe(
+		"Chopin refused this Planner's new credential (run-unknown), so it stopped.",
+	);
 });
 
 test("a Planner's credential file that can't be removed as Chopin refuses it, or hands it to another, is said and left, and its backend still stops", async () => {

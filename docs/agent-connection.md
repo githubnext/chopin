@@ -178,6 +178,8 @@ With `turn-handover` + `resumable-sessions`: the old server finishes in-flight w
 
 Pool VMs start `--planner-command "<cmd>"` (split by POSIX quoting without shell expansion) per document and supply a 15-minute `chopin_p_` credential minted via `POST /api/connector/planner` (requiring requester live sign-in plus `ai-credentials` and `turn-launches`; see [Guest launches](github-app-identity.md#guest-launches)).
 
+The connector renews the credential 5 minutes before it expires, naming the document by its id, as the launch did. chopin 0.0.68 and earlier name it by its address instead; Chopin takes an address only for a document whose Planner it told that machine to run, so one Chopin took from the machine, or runs elsewhere, isn't found. A refused renewal stops the Planner, and the connector's log says what Chopin refused it with.
+
 Each Planner launch receives operator `--env` values plus:
 
 | Variable                                             | Value                                                                                                   |
