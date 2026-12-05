@@ -39,10 +39,6 @@
 	--build-gutter: var(--document-gutter-compact);
 }
 
-.workspace-root[data-workspace-phone] .plan-comment-orphans {
-	top: calc(var(--phone-top-chrome) + var(--phone-notice-height, 0px) + var(--spacing) * 2);
-}
-
 .workspace-root[data-workspace-phone] .workspace-frame {
 	margin: 0;
 	padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);

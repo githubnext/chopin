@@ -15,7 +15,6 @@ function view(notes = [note("note-1", "ana", "Keep the rollout reversible.")]): 
 	return {
 		thread: { id: "thread-1", status: "open", notes },
 		places: [{ anchorKey: "block", anchorOffset: 0, focusKey: "block", focusOffset: 1 }],
-		orphaned: false,
 		drifted: false,
 		applied: false,
 		quote: "the rollout",
@@ -32,7 +31,6 @@ function render(value: ThreadView, canEdit: boolean): string {
 			onReply={() => {}}
 			onResolve={() => {}}
 			onTyping={() => {}}
-			quote={value.quote}
 			view={value}
 			writing={["cy"]}
 		/>,

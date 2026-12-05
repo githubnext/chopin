@@ -62,6 +62,11 @@ export type Record = {
 	result?: Wired.AnchorSet;
 	/** The marked text as it read when this resolved. Frozen; the passage is not. */
 	quote?: string;
+	/**
+	 * Resolved because an edit took every word it marks. Its passage is the one from before that
+	 * edit, so the edit that brings those words back, such as an undo, reopens it.
+	 */
+	removed?: true;
 	resolver?: string;
 	/** Unix seconds. */
 	at?: number;
@@ -182,6 +187,114 @@ export function rebase(plan: Plan): void {
 		}
 
 		plan.threads.set(id, next);
+	}
+}
+
+/** What one edit did to threads: those it took every word of, and those whose words it brought back. */
+export type Settled = { removed: string[]; returned: string[] };
+
+/**
+ * Whether an open thread has nothing left in the document.
+ *
+ * Its subject covers no text, or none of its blocks is left, and nothing its turns wrote is still
+ * there. A thread with part of its text, or a block of it, keeps that.
+ */
+function gone(record: Record): boolean {
+	let { passage, result } = record;
+	let subject = passage.length === 0
+		|| (!!passage.drifted && passage.blocks.every(block => block.orphaned));
+	return subject && !result?.anchors.some(anchor => !anchor.orphaned);
+}
+
+/** A passage that still covers text, as one taken before an edit is. */
+function covers(passage: Wired.Passage | undefined): passage is Wired.Passage {
+	return !!passage && passage.length > 0 && !passage.drifted;
+}
+
+/**
+ * Resolve every open thread an edit left without text, and reopen every thread an edit removed
+ * whose words are back. Call after `rebase`, with the threads as they were before the edit, and
+ * persist with the edit before `announceSettled`.
+ *
+ * A thread whose one block the edit replaced, as turning a paragraph into a heading does, follows
+ * its words into the block the edit wrote, found among blocks whose digests are not in
+ * `blocksBefore`. A removed thread keeps the passage it had before the edit and the words it
+ * marked, as a thread somebody resolved keeps its quote. `editor` is who made the edit.
+ */
+export function settle(
+	plan: Plan,
+	before: ReadonlyMap<string, Record>,
+	editor: string,
+	blocksBefore: ReadonlySet<string> = new Set(),
+): Settled {
+	let removed: string[] = [];
+	let returned: string[] = [];
+
+	for (let [id, record] of plan.threads) {
+		if (record.status === "open" && gone(record)) {
+			let earlier = before.get(id)?.passage;
+			let passage = covers(earlier) ? earlier : record.passage;
+			let moved = record.passage.drifted
+				? room.relocatePassage(plan.document, passage, blocksBefore)
+				: undefined;
+			if (moved) {
+				plan.threads.set(id, { ...record, passage: moved });
+				continue;
+			}
+			plan.threads.set(id, {
+				...record,
+				passage,
+				status: "resolved",
+				resolver: editor,
+				at: Math.floor(Date.now() / 1000),
+				quote: passage.quote,
+				removed: true,
+			});
+			removed.push(id);
+			continue;
+		}
+
+		if (record.status !== "resolved" || !record.removed || Store.room(plan.threads)) continue;
+		let passage = room.recoverPassage(plan.document, record.passage);
+		if (!passage) continue;
+		let next: Record = { ...record, status: "open", passage };
+		delete next.at;
+		delete next.quote;
+		delete next.removed;
+		delete next.resolver;
+		plan.threads.set(id, next);
+		returned.push(id);
+	}
+
+	return { removed, returned };
+}
+
+/** Tell the room what `settle` did, once it is durable. */
+export function announceSettled(
+	plan: Plan,
+	server: Server<SocketData>,
+	roomId: string,
+	settled: Settled,
+): void {
+	for (let id of settled.removed) {
+		let record = plan.threads.get(id);
+		if (record?.status !== "resolved") continue;
+		Store.closed(plan.comments, record);
+		broadcast(server, roomId, {
+			kind: "comment:resolved",
+			ts: 0,
+			id,
+			status: "resolved",
+			resolver: record.resolver ?? "system",
+			at: record.at ?? 0,
+			quote: record.quote ?? "",
+		});
+	}
+	for (let id of settled.returned) {
+		let record = plan.threads.get(id);
+		if (record?.status !== "open") continue;
+		plan.comments.closed.delete(id);
+		broadcast(server, roomId, { kind: "comment:reopened", ts: 0, thread: wire(record, plan) });
 	}
 }
 

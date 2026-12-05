@@ -1859,9 +1859,7 @@ export function RoomWorkspace(
 		threadState.threads.filter(item => item.thread.status === "accepted" && !item.applied).length;
 	// The threads a phone's list of comments can show: open, with a passage left to stand on.
 	let openComments =
-		threadState.threads.filter(item =>
-			item.thread.status === "open" && !item.orphaned && !item.drifted
-		).length;
+		threadState.threads.filter(item => item.thread.status === "open" && !item.drifted).length;
 
 	// A connection that outlasts a blip is said once, at the top of the document's content, where
 	// Chat is not on screen to say it at its composer.

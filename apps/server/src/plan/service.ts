@@ -2110,6 +2110,8 @@ async function commit(plan: Plan): Promise<void> {
 	if (batch.length === 0) return;
 	plan.queue = [];
 
+	// The blocks as they were, so a thread whose block the batch rewrites can follow its words.
+	let blocksBefore = new Set(room.digests(plan.document));
 	let outcome = await room.apply(
 		plan.document,
 		batch.map(item => item.update),
@@ -2148,9 +2150,16 @@ async function commit(plan: Plan): Promise<void> {
 	let before = signature(plan);
 	let previousRecords = new Map(plan.records);
 	let previousThreads = new Map(plan.threads);
+	let settled: Comments.Settled = { removed: [], returned: [] };
 	try {
 		Questions.rebase(plan);
 		Comments.rebase(plan);
+		settled = Comments.settle(
+			plan,
+			previousThreads,
+			batch.at(-1)?.ws.data.handle ?? "system",
+			blocksBefore,
+		);
 		relationshipsChanged = signature(plan) !== before;
 	} catch (err) {
 		console.error("[plan] could not carry anchors forward:", err);
@@ -2220,6 +2229,7 @@ async function commit(plan: Plan): Promise<void> {
 		});
 	}
 	announceTitle(plan);
+	Comments.announceSettled(plan, plan.server, plan.id, settled);
 	if (relationshipsChanged) anchors(plan, plan.server, plan.id);
 }
 

@@ -509,7 +509,6 @@ function Composer({
 
 export type ThreadCardProps = {
 	view: ThreadView;
-	quote: string;
 	writing?: string[];
 	/** Whether durable thread actions are available to this viewer. */
 	canEdit?: boolean;
@@ -537,7 +536,6 @@ export function ThreadCard({
 	onReply,
 	onResolve,
 	onTyping,
-	quote,
 	sheet,
 	view,
 	writing,
@@ -600,13 +598,8 @@ export function ThreadCard({
 					{rest.map(note => <Note key={note.id} note={note} />)}
 				</ol>
 
-				{(view.orphaned || view.drifted) && (
+				{view.drifted && (
 					<div className="plan-comment-context" data-plan-comment-context>
-						{view.orphaned && (
-							<blockquote className="plan-comment-context-copy m-0 text-sm text-text-secondary">
-								{quote}
-							</blockquote>
-						)}
 						<p className="m-0 text-sm text-warning-ink">
 							This passage has changed since the comment was added.
 						</p>

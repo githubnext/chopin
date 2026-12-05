@@ -1493,6 +1493,75 @@ export function rebasePassage(target: Document, passage: Passage): Passage {
 	}
 }
 
+/**
+ * A passage again, once its whole text is back in the blocks it named.
+ *
+ * For a thread an edit took every word of: positions into deleted text resolve to the place it was
+ * cut from, so this finds the blocks (by digest if they were deleted and restored) and the quote
+ * near its offset, and answers only when all of it reads as it did.
+ */
+export function recoverPassage(target: Document, passage: Passage): Passage | undefined {
+	let blocks = rebase(target, passage.blocks);
+	let nodes = blocks.some(block => block.orphaned) ? undefined : runNodes(target, blocks);
+	if (!nodes) return undefined;
+
+	let run = { text: "", spans: [] as Span[] };
+	target.editor.getEditorState().read(() => {
+		run = runOf(nodes);
+	});
+
+	let found = seek(run.text, passage.quote, passage.offset);
+	if (found === undefined || found + passage.length > run.text.length) return undefined;
+
+	try {
+		return cut(target, blocks, run, found, found + passage.length);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A one-block passage whose block an edit replaced, found in the block that edit wrote instead.
+ *
+ * Turning a paragraph into a heading or a list item gives its words a new block, and the old one
+ * is gone with its digest. The words are looked for only in blocks whose digest was not in
+ * `before`, the document's digests before the edit, and taken only where they occur once: a block
+ * that already held the phrase is not where these words went.
+ */
+export function relocatePassage(
+	target: Document,
+	passage: Passage,
+	before: ReadonlySet<string>,
+): Passage | undefined {
+	if (passage.blocks.length !== 1 || !passage.quote) return undefined;
+
+	let hashes = digests(target);
+	let found: Array<{ index: number; at: number; run: { text: string; spans: Span[] } }> = [];
+	target.editor.getEditorState().read(() => {
+		for (let [index, node] of addressable().entries()) {
+			let hash = hashes[index];
+			if (!hash || before.has(hash)) continue;
+			let run = runOf([node]);
+			for (
+				let at = run.text.indexOf(passage.quote);
+				at !== -1;
+				at = run.text.indexOf(passage.quote, at + 1)
+			) {
+				found.push({ index, at, run });
+			}
+		}
+	});
+
+	let only = found.length === 1 ? found[0] : undefined;
+	if (!only || only.at + passage.length > only.run.text.length) return undefined;
+	try {
+		let block = anchorAt(target, only.index, hashes[only.index]!);
+		return cut(target, [block], only.run, only.at, only.at + passage.length);
+	} catch {
+		return undefined;
+	}
+}
+
 export function insertResearch(target: Document, id: string): Mutation | undefined {
 	return mutate(target, () => {
 		if ($nodesOfType(ResearchNode).some(node => node.getId() === id)) return false;

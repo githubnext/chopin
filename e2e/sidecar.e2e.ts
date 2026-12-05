@@ -1285,26 +1285,71 @@ test("clicking a comment button pins its document card and preserves the related
 test("a live text edit preserves its document comment", async ({ join, seed }) => {
 	await seed(TWO_BLOCKS);
 	let page = await join("ana");
+	await expect(commentButton(page)).toBeVisible();
 
-	await rewriteFirstBlock(page, "The room has a new persistence rule.");
-	await expect(content(page)).toContainText("The room has a new persistence rule.");
+	let first = content(page).locator("p").first();
+	await selectWithin(first, "disk");
+	await page.keyboard.type("drive");
+	await expect(first).toHaveText(/^Room state lives on drive as MDX/);
 	await expect.poll(() => washed(page)).toBeGreaterThan(0);
 	await expect(commentButton(page)).toBeVisible();
 });
 
-test("a removed subject block moves its comment to document orphan chrome", async ({ join, seed }) => {
+test("typing over every word of a commented passage removes the comment", async ({ join, seed }) => {
 	await seed(TWO_BLOCKS);
 	let page = await join("ana");
+	await expect(commentButton(page)).toBeVisible();
+
+	await rewriteFirstBlock(page, "The room has a new persistence rule.");
+	await expect(content(page)).toContainText("The room has a new persistence rule.");
+	await expect(commentButton(page)).toHaveCount(0);
+	await expect.poll(() => washed(page)).toBe(0);
+});
+
+test("removing every word of a commented passage removes the comment, and undo brings it back", async ({ join, seed }) => {
+	await seed(TWO_BLOCKS);
+	let page = await join("ana");
+	let watcher = await join("bo");
+	await expect(commentButton(page)).toBeVisible();
+	await expect(commentButton(watcher)).toBeVisible();
 
 	let first = content(page).locator("p").first();
 	await first.selectText();
 	await page.keyboard.press("Backspace");
 	await page.keyboard.press("Backspace");
 
-	let orphaned = page.getByRole("button", { name: "1 orphaned comments" });
-	await expect(orphaned).toBeVisible();
-	await orphaned.click();
-	await expect(page.getByRole("dialog", { name: "Orphaned comments" })).toContainText(QUOTED);
+	await expect(content(page)).not.toContainText(QUOTED);
+	for (let each of [page, watcher]) {
+		await expect(commentButton(each)).toHaveCount(0);
+		await expect.poll(() => washed(each)).toBe(0);
+		await expect(each.getByText(/without prose|orphaned comment/i)).toHaveCount(0);
+	}
+
+	await expect(async () => {
+		if (!(await content(page).textContent())?.includes(QUOTED)) {
+			await page.keyboard.press("ControlOrMeta+z");
+		}
+		await expect(content(page)).toContainText(QUOTED, { timeout: 1_000 });
+	}).toPass();
+	for (let each of [page, watcher]) {
+		await expect(commentButton(each)).toBeVisible();
+		await expect.poll(() => washed(each)).toBeGreaterThan(0);
+	}
+});
+
+test("removing part of a commented passage keeps the comment on what is left", async ({ join, seed }) => {
+	await seed(TWO_BLOCKS);
+	let page = await join("ana");
+	await expect(commentButton(page)).toBeVisible();
+
+	let first = content(page).locator("p").first();
+	await first.selectText();
+	await page.keyboard.press("ArrowLeft");
+	for (let i = 0; i < "Room ".length; i++) await page.keyboard.press("Delete");
+
+	await expect(first).toHaveText(/^state lives on disk/);
+	await expect(commentButton(page)).toBeVisible();
+	await expect.poll(() => washed(page)).toBeGreaterThan(0);
 });
 
 test("an open comment card hides the formatting toolbar of a lingering selection", async ({ join, seed }) => {
@@ -1320,71 +1365,7 @@ test("an open comment card hides the formatting toolbar of a lingering selection
 	await expect(toolbar).toBeHidden();
 });
 
-test("the orphaned comments popover shows its whole card beneath the pill", async ({ join, seed }) => {
-	await seed(TWO_BLOCKS);
-	let page = await join("ana");
-	await page.setViewportSize({ width: 1_280, height: 800 });
-	let first = content(page).locator("p").first();
-	await first.selectText();
-	await page.keyboard.press("Backspace");
-	await page.keyboard.press("Backspace");
-
-	// A selection's formatting toolbar would sit over the card it opens.
-	await content(page).getByText("A second block remains after the marked passage.", { exact: true })
-		.selectText();
-	let toolbar = page.getByRole("toolbar", { name: "Text formatting" });
-	await expect(toolbar).toBeVisible();
-
-	let opener = page.getByRole("button", { name: "1 orphaned comments" });
-	await opener.click();
-	let popover = page.getByRole("dialog", { name: "Orphaned comments" });
-	await expect(popover).toBeVisible();
-	await expect(toolbar).toBeHidden();
-	// The card sizes against the document, not the pill that holds it.
-	let reply = popover.getByRole("textbox", { name: "Reply", exact: true });
-	await expect(reply).toBeInViewport({ ratio: 1 });
-	await expect(popover.getByText(QUOTED, { exact: true })).toBeInViewport({ ratio: 1 });
-	await expect.poll(() => popover.evaluate(element => element.scrollHeight - element.clientHeight))
-		.toBeLessThanOrEqual(1);
-	let card = await popover.boundingBox();
-	let pill = await opener.boundingBox();
-	expect(card!.width).toBeGreaterThanOrEqual(280);
-	expect(card!.y).toBeGreaterThanOrEqual(pill!.y + pill!.height);
-	expect(Math.abs(card!.x + card!.width - (pill!.x + pill!.width))).toBeLessThanOrEqual(1);
-
-	await page.keyboard.press("Escape");
-	await expect(popover).toHaveCount(0);
-	await expect(opener).toBeFocused();
-});
-
-test("a compact orphan sheet owns focus and restores its opener", async ({ join, seed }) => {
-	await seed(TWO_BLOCKS);
-	let page = await join("ana", {
-		hasTouch: true,
-		isMobile: true,
-		viewport: { width: 390, height: 844 },
-	});
-	await edit(page);
-	let first = content(page).locator("p").first();
-	await first.selectText();
-	await page.keyboard.press("Backspace");
-	await page.keyboard.press("Backspace");
-
-	let opener = page.getByRole("button", { name: "1 orphaned comments" });
-	await opener.tap();
-	let sheet = page.getByRole("dialog", { name: "Orphaned comments" });
-	await expect(sheet).toHaveAttribute("aria-modal", "true");
-	await expect(sheet.getByRole("button", { name: "Close comment" })).toBeFocused();
-	await expect.poll(() => editorIsModalBackground(page)).toBe(true);
-	await page.keyboard.press("Shift+Tab");
-	await expect(sheet.getByRole("textbox", { name: "Reply", exact: true })).toBeFocused();
-	await page.keyboard.press("Escape");
-	await expect(sheet).toHaveCount(0);
-	await expect(opener).toBeFocused();
-	await expect.poll(() => editorIsModalBackground(page)).toBe(false);
-});
-
-test("a remotely orphaned compact comment closes its sheet and restores editor focus", async ({ join, seed }) => {
+test("a collaborator removing the passage of an open comment closes its sheet and restores editor focus", async ({ join, seed }) => {
 	await seed(TWO_BLOCKS);
 	let page = await join("ana", {
 		hasTouch: true,
@@ -1405,8 +1386,28 @@ test("a remotely orphaned compact comment closes its sheet and restores editor f
 	await expect(sheet).toHaveCount(0);
 	await expect(editor).toBeFocused();
 	await expect(editor).not.toHaveAttribute("inert", "");
-	await expect(page.getByRole("button", { name: "1 orphaned comments" })).toBeVisible();
+	await expect(commentButton(page)).toHaveCount(0);
+	await expect(page.getByText(/without prose|orphaned comment/i)).toHaveCount(0);
 });
+
+/** Select `word` inside a block's text, the way a double click or a drag does. */
+async function selectWithin(block: Locator, word: string): Promise<void> {
+	await block.evaluate((element, word) => {
+		let walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+			let at = node.textContent?.indexOf(word) ?? -1;
+			if (at === -1) continue;
+			let range = document.createRange();
+			range.setStart(node, at);
+			range.setEnd(node, at + word.length);
+			let selection = getSelection();
+			selection?.removeAllRanges();
+			selection?.addRange(range);
+			return;
+		}
+		throw new Error(`no "${word}" in the block`);
+	}, word);
+}
 
 /** Commented passages washed in any tone, or only in the named ones. */
 function washed(
