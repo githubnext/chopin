@@ -3,7 +3,7 @@ import { GitHubRefusal } from "./pull-requests";
 import { AppTokens, githubAsApp } from "./as-app";
 
 import type { GitHubApp } from "./app";
-import type { AppActor, PullRequestRefs } from "./as-app";
+import type { AppActor, GitHubAsAppDeps, PullRequestRefs } from "./as-app";
 import type { PullRequestApi, PullRequestView } from "./pull-requests";
 
 export const REPOSITORY = { id: "R_score", owner: "octo-org", name: "score" };
@@ -36,7 +36,11 @@ export function world(options: { permissions?: Record<string, string>; installed
 		{ holder: string; until: number; documentId?: string; epoch?: number }
 	>();
 	let epochs = new Map<string, number>();
-	let minted: Array<{ token: string; permissions: Record<string, string> }> = [];
+	let minted: Array<{ token: string; permissions: Record<string, string>; by: "name" | "id" }> = [];
+	let revoked: string[] = [];
+	/** GitHub's number for the repository and the node ID its name leads to now. */
+	let named = { id: 4242, nodeId: REPOSITORY.id };
+	let clock = { now: NOW };
 	let writes: Array<{ op: string; token: string; body?: Record<string, unknown> }> = [];
 	let pushers = new Set([MONA.login]);
 	let nodeIds = new Map([[MONA.login, MONA.id]]);
@@ -66,7 +70,7 @@ export function world(options: { permissions?: Record<string, string>; installed
 	};
 	let free = (ref: string, holder?: string) => {
 		let lock = locks.get(ref);
-		return !lock || lock.until <= NOW || lock.holder === holder;
+		return !lock || lock.until <= clock.now || lock.holder === holder;
 	};
 
 	let app: GitHubApp = {
@@ -77,10 +81,17 @@ export function world(options: { permissions?: Record<string, string>; installed
 		},
 		async token(installation, name, wanted) {
 			let token = `ghs_${installation}_${name}_${minted.length + 1}`;
-			minted.push({ token, permissions: wanted });
+			minted.push({ token, permissions: wanted, by: "name" });
 			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
 		},
-		async revoke() {},
+		async repositoryToken(installation, id, wanted) {
+			let token = `ghs_${installation}_${id}_${minted.length + 1}`;
+			minted.push({ token, permissions: wanted, by: "id" });
+			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
+		},
+		async revoke(token) {
+			revoked.push(token);
+		},
 		async account(_token, login) {
 			let nodeId = nodeIds.get(login);
 			return nodeId ? { login, id: 1, nodeId } : undefined;
@@ -102,7 +113,8 @@ export function world(options: { permissions?: Record<string, string>; installed
 			...rest,
 			head: {
 				...rest.head,
-				sha: pull.head.repositoryId === FORK_ID
+				// GitHub moves an open pull request's head with its branch; a closed one keeps its last.
+				sha: pull.head.repositoryId === FORK_ID || pull.state === "closed"
 					? pull.head.sha
 					: branches.get(pull.head.ref) ?? pull.head.sha,
 			},
@@ -110,6 +122,9 @@ export function world(options: { permissions?: Record<string, string>; installed
 	};
 
 	let api: PullRequestApi = {
+		async repository() {
+			return named.nodeId ? { id: named.id, nodeId: named.nodeId } : undefined;
+		},
 		async open(token, _repository, input) {
 			hooks.beforeOpen?.();
 			writes.push({ op: "open", token, body: { ...input, draft: true } });
@@ -255,7 +270,9 @@ export function world(options: { permissions?: Record<string, string>; installed
 			branches.set(branch, sha);
 		},
 		reopen(number: number) {
-			pulls.get(number)!.state = "open";
+			let pull = pulls.get(number)!;
+			pull.state = "open";
+			pull.head.sha = branches.get(pull.head.ref) ?? pull.head.sha;
 		},
 		open(branch: string, repositoryId = REPOSITORY.id, sha = branches.get(branch)!) {
 			let number = next++;
@@ -283,7 +300,7 @@ export function world(options: { permissions?: Record<string, string>; installed
 
 	let tokens = new AppTokens(() => NOW);
 	let logs: string[] = [];
-	let tools = (actor: Partial<AppActor> = {}) =>
+	let tools = (actor: Partial<AppActor> = {}, extra: Partial<GitHubAsAppDeps> = {}) =>
 		githubAsApp(
 			{
 				app,
@@ -291,9 +308,10 @@ export function world(options: { permissions?: Record<string, string>; installed
 				refs,
 				bot: "chopin-test[bot]",
 				tokens,
-				clock: () => NOW,
+				clock: () => clock.now,
 				holder: () => "holder-1",
 				log: line => logs.push(line),
+				...extra,
 			},
 			{
 				repository: REPOSITORY,
@@ -323,6 +341,9 @@ export function world(options: { permissions?: Record<string, string>; installed
 		nodeIds,
 		hooks,
 		logs,
+		named,
+		clock,
+		revoked,
 		unavailable: () => new GitHubError("GitHub API is unavailable"),
 	};
 }

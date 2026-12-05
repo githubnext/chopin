@@ -52,6 +52,16 @@ export interface GitHubApp {
 		repository: number,
 		permissions: AppPermissions,
 	): Promise<InstallationToken>;
+	/**
+	 * A token of `installation` for exactly the repository GitHub numbers `repositoryId`, with
+	 * exactly `permissions`: a repository renamed, or another made under the old name, is never
+	 * reached by it. Optional for Apps that never act for the pull request tools.
+	 */
+	repositoryToken?(
+		installation: string,
+		repositoryId: number,
+		permissions: AppPermissions,
+	): Promise<InstallationToken>;
 	/** GitHub's number for `owner/name` while its node ID is still `nodeId`. */
 	repositoryNumber(
 		installation: string,
@@ -307,6 +317,17 @@ export class GitHubAppClient implements GitHubApp {
 	): Promise<InstallationToken> {
 		return await this.#mint(installation, { repository_ids: [repository], permissions }, {
 			repository: found => found.id === repository,
+			permissions,
+		});
+	}
+
+	async repositoryToken(
+		installation: string,
+		repositoryId: number,
+		permissions: AppPermissions,
+	): Promise<InstallationToken> {
+		return await this.#mint(installation, { repository_ids: [repositoryId], permissions }, {
+			repository: found => found.id === repositoryId,
 			permissions,
 		});
 	}

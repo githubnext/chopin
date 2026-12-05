@@ -125,8 +125,10 @@ export type AppActor = {
 export type GitHubAsAppDeps = {
 	app: GitHubApp;
 	clock?: () => number;
-	/** A fresh holder ID for a branch's lock. */
+	/** A fresh holder ID for a branch's hold. */
 	holder?: () => string;
+	/** Whether the launch the tools act for is still live, asked before each GitHub write. */
+	live?: () => Promise<boolean>;
 	api: PullRequestApi;
 	refs: PullRequestRefs;
 	/** The App's bot login, `<slug>[bot]`, never asked to review its own pull request. */
@@ -141,6 +143,7 @@ export type RefusalCode =
 	| "turn-required"
 	| "read-only-run"
 	| "repository-mismatch"
+	| "repository-moved"
 	| "invalid-branch"
 	| "same-branch"
 	| "branch-not-owned"
@@ -153,7 +156,9 @@ export type RefusalCode =
 	| "person-cannot-push"
 	| "github-refused"
 	| "github-unavailable"
-	| "branch-busy";
+	| "branch-busy"
+	| "hold-lapsed"
+	| "tools-unavailable";
 
 export type Outcome<T> = { kind: "done"; value: T } | ToolRefusal;
 
@@ -223,40 +228,41 @@ const CI_READS = ["checks", "statuses", "actions"] as const;
 /** The most reviewers one call asks for; GitHub's own cap per request is larger. */
 export const REVIEWERS_LIMIT = 15;
 /**
- * How long a pull request write holds its branch's lock at most: longer than GitHub's answer can
- * take, so a lost answer keeps the branch from other writes until GitHub has surely acted.
+ * How long one hold on a branch lasts: renewed right before each GitHub write, and longer than
+ * GitHub's answer can take (15 seconds), so a write never runs past its hold, and a lost answer
+ * keeps the branch from other writes until GitHub has surely acted.
  */
-export const BRANCH_LOCK_MS = 60_000;
+export const BRANCH_HOLD_MS = 60_000;
 /** A token is used until this long before it expires, then a fresh one is minted. */
 const TOKEN_MARGIN_MS = 5 * 60_000;
 
 /**
- * Installation tokens the server keeps and reuses, one per installation, repository and set of
- * permissions, until shortly before each expires. None of them leaves the server.
+ * Installation tokens the server keeps and reuses, one per installation, repository (by GitHub's
+ * number for it) and set of permissions, until shortly before each expires. None of them leaves
+ * the server.
  */
 export class AppTokens {
 	readonly #clock: () => number;
-	readonly #held = new Map<string, { name: string; token: Promise<InstallationToken> }>();
+	readonly #held = new Map<string, { repository: number; token: Promise<InstallationToken> }>();
 
 	constructor(clock: () => number = Date.now) {
 		this.#clock = clock;
 	}
 
 	async token(
-		app: GitHubApp,
+		mint: (permissions: AppPermissions) => Promise<InstallationToken>,
 		installation: string,
-		name: string,
+		repository: number,
 		permissions: AppPermissions,
 	): Promise<string> {
-		let lower = name.toLowerCase();
-		let key = JSON.stringify([installation, lower, Object.entries(permissions).sort()]);
+		let key = JSON.stringify([installation, repository, Object.entries(permissions).sort()]);
 		let held = this.#held.get(key);
 		if (held) {
 			let known = await held.token.catch(() => undefined);
 			if (known && known.expiresAt - TOKEN_MARGIN_MS > this.#clock()) return known.token;
 			if (this.#held.get(key) === held) this.#held.delete(key);
 		}
-		let entry = { name: lower, token: app.token(installation, name, permissions) };
+		let entry = { repository, token: mint(permissions) };
 		this.#held.set(key, entry);
 		entry.token.catch(() => {
 			if (this.#held.get(key) === entry) this.#held.delete(key);
@@ -264,11 +270,10 @@ export class AppTokens {
 		return (await entry.token).token;
 	}
 
-	/** Forgets every token kept for repository `name`, as when GitHub stopped accepting one. */
-	forget(name: string): void {
-		let lower = name.toLowerCase();
+	/** Forgets every token kept for repository `repository`, as when GitHub stopped accepting one. */
+	forget(repository: number): void {
 		for (let [key, held] of this.#held) {
-			if (held.name === lower) this.#held.delete(key);
+			if (held.repository === repository) this.#held.delete(key);
 		}
 	}
 }
@@ -291,6 +296,9 @@ function refused(code: RefusalCode, message: string): ToolRefusal {
 	return { kind: "refused", code, message };
 }
 
+/** A hold that lapsed, or was taken over, before a write: nothing was sent. */
+class HoldLapsed extends Error {}
+
 function summary(pull: PullRequestView): PullRequestSummary {
 	return {
 		number: pull.number,
@@ -308,19 +316,35 @@ function summary(pull: PullRequestView): PullRequestSummary {
 export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools {
 	let repository: RepositoryName = { owner: actor.repository.owner, name: actor.repository.name };
 	let full = `${repository.owner}/${repository.name}`;
+	let clock = deps.clock ?? Date.now;
 	let who = actor.launch.kind === "run" ? `run ${actor.launch.runId}` : "planner";
 	let audit = (tool: string, what: string) =>
 		(deps.log ?? console.info)(
 			`chopin: ${tool} for ${who} on machine ${actor.machineId} in ${full}, document `
 				+ `${actor.documentId}, for ${actor.person?.login ?? "nobody"}: ${what}`,
 		);
+	/** GitHub's number for the launch's repository, once its node ID was matched; per call. */
+	let numbered: number | undefined;
 
-	/** The token for `permissions`, with what the installation grants of `extra`, read-only. */
+	/**
+	 * The token for `permissions`, with what the installation grants of `extra`, read-only. It reaches
+	 * only the repository whose node ID is the document's: GitHub's number for it is read first, so a
+	 * repository renamed, or another made under its old name, is refused rather than reached.
+	 */
 	async function token(
 		permissions: AppPermissions,
 		extra: readonly string[] = [],
-	): Promise<{ token: string; granted: Record<string, string> } | ToolRefusal> {
-		let installation = await deps.app.installation(repository.owner, repository.name);
+	): Promise<{ token: string; granted: Record<string, string>; id: number } | ToolRefusal> {
+		let app = deps.app;
+		let mintFor = app.repositoryToken?.bind(app);
+		if (!mintFor) {
+			return refused(
+				"tools-unavailable",
+				"This Chopin can't mint a token for one repository by its number, so its pull request "
+					+ "tools are off.",
+			);
+		}
+		let installation = await app.installation(repository.owner, repository.name);
 		if (!installation || installation.suspended) {
 			return refused(
 				"app-not-installed",
@@ -340,13 +364,37 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				}. A repository admin grants it in the App's installation settings.`,
 			);
 		}
+		if (numbered === undefined) {
+			let lookup = await app.token(installation.id, repository.name, RULES);
+			let found;
+			try {
+				found = await deps.api.repository(lookup.token, repository);
+			} finally {
+				await app.revoke(lookup.token).catch(() => {});
+			}
+			if (found?.nodeId !== actor.repository.id) {
+				return refused(
+					"repository-moved",
+					`${full} on GitHub is no longer this document's repository: it was renamed, moved or `
+						+ "replaced. Chopin acts only in the repository the document was made for.",
+				);
+			}
+			numbered = found.id;
+		}
 		let wanted: AppPermissions = { ...permissions };
 		for (let name of extra) {
 			if (granted[name] === "read" || granted[name] === "write") wanted[name] = "read";
 		}
+		let id = numbered;
 		return {
-			token: await deps.tokens.token(deps.app, installation.id, repository.name, wanted),
+			token: await deps.tokens.token(
+				asked => mintFor(installation.id, id, asked),
+				installation.id,
+				id,
+				wanted,
+			),
 			granted,
+			id,
 		};
 	}
 
@@ -402,7 +450,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				);
 			}
 			if (error instanceof GitHubError) {
-				if (error.status === 401) deps.tokens.forget(repository.name);
+				if (error.status === 401 && numbered !== undefined) deps.tokens.forget(numbered);
 				return refused(
 					"github-unavailable",
 					error.status === 429 || error.status >= 500
@@ -432,9 +480,6 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				+ "this document's own branch instead.",
 		);
 
-	type Send = <R>(call: () => Promise<R>) => Promise<R>;
-	type Hold = { send: Send; record(pullRequest: number): Promise<boolean> };
-
 	let notOwned = (name: string) =>
 		refused(
 			"branch-not-owned",
@@ -443,9 +488,17 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				+ "branch.",
 		);
 
+	let ours = (pull: PullRequestView) =>
+		pull.head.repositoryId === actor.repository.id
+		&& pull.base.repositoryId === actor.repository.id;
+
+	type Send = <R>(call: () => Promise<R>) => Promise<R>;
+	type Hold = { send: Send; record(pullRequest: number): Promise<boolean> };
+
 	async function open(
 		input: OpenPullRequestInput,
 		checked: { documentId: string; sha: string; epoch?: number },
+		write: { token: string; person: { id: string; login: string } },
 		hold: Hold,
 	): Promise<Outcome<OpenedPullRequest>> {
 		// Read again while held: a push through Chopin may have moved the branch before the hold.
@@ -460,8 +513,6 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				`${input.head} moved while Chopin checked it, so nothing was opened. Try again.`,
 			);
 		}
-		let write = await writer();
-		if ("kind" in write) return write;
 		// GitHub opens a pull request from a branch by name, so its tip is checked first: a commit
 		// pushed there outside Chopin isn't this document's work.
 		let tip = await deps.api.branchTip(write.token, repository, input.head);
@@ -482,30 +533,39 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				body: withNote(input.body ?? "", note),
 			})
 		);
-		// GitHub opened it from the branch by name: when its head isn't the commit just checked, the
-		// branch changed in between, and the pull request isn't the document's work. It is closed at
-		// once and nothing is recorded.
-		if (pull.head.sha !== owner.sha) {
-			await hold.send(() => deps.api.close(write.token, repository, pull.number));
-			audit("open_pull_request", `#${pull.number} opened and closed: its branch changed meanwhile`);
+		// GitHub opened it from the branch by name: when its head isn't the commit just checked, or
+		// it isn't in the document's repository, the branch changed in between and the pull request
+		// isn't the document's work. It is closed and nothing is recorded.
+		if (pull.head.sha !== owner.sha || !ours(pull)) {
+			let closed = await hold.send(() => deps.api.close(write.token, repository, pull.number))
+				.then(() => true, () => false);
+			audit(
+				"open_pull_request",
+				`#${pull.number} opened at another commit, ${closed ? "closed" : "not closed"}`,
+			);
 			return refused(
 				"branch-moved",
-				`${input.head} changed while the pull request was being opened, so Chopin closed pull `
-					+ `request #${pull.number} at once. Try again; if it keeps happening, push the work to a `
-					+ "new branch and open the pull request from that branch.",
+				`${input.head} changed while the pull request was being opened, so it isn't this `
+					+ `document's work. ${
+						closed
+							? `Chopin closed pull request #${pull.number}.`
+							: `Chopin couldn't close pull request #${pull.number}; close it on GitHub.`
+					} Try again; if it keeps happening, push the work to a new branch and open the pull `
+					+ "request from that branch.",
 			);
 		}
-		let recorded = await hold.record(pull.number);
-		audit("open_pull_request", `#${pull.number} opened${recorded ? "" : ", not recorded"}`);
+		audit("open_pull_request", `#${pull.number} opened`);
 		let wanted = [...new Set([...(input.reviewers ?? []), write.person.login])]
 			.filter(login => login.toLowerCase() !== deps.bot.toLowerCase());
 		let reviewers: OpenedPullRequest["reviewers"] = { requested: [] };
 		if (wanted.length) {
 			try {
-				await deps.api.requestReviewers(write.token, repository, pull.number, wanted);
+				await hold.send(() =>
+					deps.api.requestReviewers(write.token, repository, pull.number, wanted)
+				);
 				reviewers = { requested: wanted };
 			} catch (error) {
-				if (!(error instanceof GitHubError)) throw error;
+				if (!(error instanceof GitHubError) && !(error instanceof HoldLapsed)) throw error;
 				reviewers = {
 					requested: [],
 					message: `The pull request is open, but GitHub didn't add the reviewers ${
@@ -516,6 +576,8 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 				};
 			}
 		}
+		let recorded = await hold.record(pull.number);
+		if (!recorded) audit("open_pull_request", `#${pull.number} not recorded`);
 		return {
 			kind: "done",
 			value: {
@@ -539,9 +601,15 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 	async function update(
 		input: UpdatePullRequestInput,
 		write: { token: string; person: { id: string; login: string } },
-		pull: PullRequestView,
+		before: PullRequestView,
 		hold: Hold,
 	): Promise<Outcome<PullRequestSummary>> {
+		// Read again while held: the pull request and its branch as they are now.
+		let pull = await deps.api.get(write.token, repository, before.number);
+		if (!pull) {
+			return refused("pull-request-not-found", `${full} has no pull request #${before.number}.`);
+		}
+		if (!ours(pull) || pull.head.ref !== before.head.ref) return notOurs(pull.number);
 		let ref = `refs/heads/${pull.head.ref}`;
 		let key = {
 			documentId: actor.documentId,
@@ -550,16 +618,15 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 		};
 		let recorded = await deps.refs.pullRequestBranch(key);
 		let owner = await deps.refs.owner({ repositoryId: actor.repository.id, ref });
+		let tip = await deps.api.branchTip(write.token, repository, pull.head.ref);
 		if (recorded?.ref === ref) {
 			// The document keeps a pull request it opened only while the branch still holds its work:
-			// the branch exists and the head descends from the document's last push there.
-			let tip = owner?.documentId === actor.documentId
-				? await deps.api.branchTip(write.token, repository, pull.head.ref)
-				: undefined;
-			if (
-				!owner || !tip || owner.documentId !== actor.documentId
-				|| !await deps.api.descends(write.token, repository, owner.sha, pull.head.sha)
-			) {
+			// the branch exists, and both its tip and the pull request's head descend from the
+			// document's last push there.
+			let holds = owner?.documentId === actor.documentId && tip !== undefined
+				&& await deps.api.descends(write.token, repository, owner.sha, tip)
+				&& await deps.api.descends(write.token, repository, owner.sha, pull.head.sha);
+			if (!holds) {
 				await deps.refs.dropPullRequestBranch(key);
 				return refused(
 					"branch-changed",
@@ -569,9 +636,11 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 						+ "this document pushes.",
 				);
 			}
-		} else if (owner?.documentId !== actor.documentId || owner.sha !== pull.head.sha) {
-			// Without its own record, a pull request is the document's only while its head is the
-			// document's branch and its head commit is still the document's own last push.
+		} else if (
+			owner?.documentId !== actor.documentId || tip !== owner.sha || pull.head.sha !== owner.sha
+		) {
+			// Without its own record, a pull request is the document's only while its branch and head
+			// commit are exactly the document's own last push.
 			return notOurs(pull.number);
 		}
 		let body = input.body === undefined
@@ -590,9 +659,11 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 	/**
 	 * Runs `write` holding branch `name` for one pull request write of the document, as the git proxy
 	 * holds a branch for each push, so no write through Chopin to that branch happens between this
-	 * call's checks and its record. `write` makes its GitHub write through `send`, and records the
-	 * pull request through `record`, which ends the hold. Otherwise the hold ends once GitHub
-	 * answered, and stays until it lapses after a lost answer, when GitHub may still act on it.
+	 * call's checks and its record. Every GitHub write goes through `send`, which first checks the
+	 * hold never lapsed, renews it for another `BRANCH_HOLD_MS` and checks the launch is still live,
+	 * and sends nothing otherwise. `record` records the pull request and ends the hold. Otherwise
+	 * the hold ends once GitHub answered, and stays until it lapses after a lost answer, when GitHub
+	 * may still act on it.
 	 */
 	async function held<T>(
 		name: string,
@@ -604,15 +675,21 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 			?? `${actor.documentId}/${
 				actor.launch.kind === "run" ? actor.launch.runId : "planner"
 			}/${randomUUID()}`;
-		let until = (deps.clock ?? Date.now)() + BRANCH_LOCK_MS;
-		let taken = await deps.refs.take({
-			...key,
-			holder,
-			documentId: actor.documentId,
-			...(epoch === undefined ? {} : { epoch }),
-			until,
-		});
-		if (!taken) {
+		/** Until when the hold is surely this call's, unbroken since it was taken. */
+		let heldUntil = 0;
+		let take = async () => {
+			let until = clock() + BRANCH_HOLD_MS;
+			let taken = await deps.refs.take({
+				...key,
+				holder,
+				documentId: actor.documentId,
+				...(epoch === undefined ? {} : { epoch }),
+				until,
+			});
+			if (taken) heldUntil = until;
+			return taken;
+		};
+		if (!await take()) {
 			return refused(
 				"branch-busy",
 				`Another push or pull request write to ${name} is under way. Try again in a moment.`,
@@ -621,6 +698,10 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 		let lost = false;
 		let settled = false;
 		let send = async <R>(call: () => Promise<R>): Promise<R> => {
+			// A hold that lapsed even for a moment may have let another write through: nothing is sent.
+			if (clock() >= heldUntil || !await take() || (deps.live && !await deps.live())) {
+				throw new HoldLapsed();
+			}
 			lost = true;
 			try {
 				let result = await call();
@@ -637,6 +718,13 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 		};
 		try {
 			return await write({ send, record });
+		} catch (error) {
+			if (!(error instanceof HoldLapsed)) throw error;
+			return refused(
+				"hold-lapsed",
+				`Chopin's hold on ${name} lapsed, or the launch ended, before GitHub was asked, so nothing `
+					+ "was sent. Try again.",
+			);
 		} finally {
 			if (!settled) {
 				await (lost ? deps.refs.unknown({ ...key, holder }) : deps.refs.release({ ...key, holder }))
@@ -665,7 +753,9 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 					ref: `refs/heads/${input.head}`,
 				});
 				if (owner?.documentId !== actor.documentId) return notOwned(input.head);
-				return held(input.head, owner.epoch, hold => open(input, owner, hold));
+				let write = await writer();
+				if ("kind" in write) return write;
+				return held(input.head, owner.epoch, hold => open(input, owner, write, hold));
 			}),
 
 		updatePullRequest: input =>
@@ -679,10 +769,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 						`${full} has no pull request #${input.pullNumber}.`,
 					);
 				}
-				if (
-					pull.head.repositoryId !== actor.repository.id
-					|| pull.base.repositoryId !== actor.repository.id
-				) return notOurs(pull.number);
+				if (!ours(pull)) return notOurs(pull.number);
 				let owner = await deps.refs.owner({
 					repositoryId: actor.repository.id,
 					ref: `refs/heads/${pull.head.ref}`,
@@ -700,6 +787,12 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 					return refused(
 						"pull-request-not-found",
 						`${full} has no pull request #${input.pullNumber}.`,
+					);
+				}
+				if (pull.base.repositoryId !== actor.repository.id) {
+					return refused(
+						"repository-moved",
+						`${full} on GitHub is no longer this document's repository.`,
 					);
 				}
 				let sha = pull.head.sha;

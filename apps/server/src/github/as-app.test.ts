@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { NOTE_MARKER } from "./attribution";
+import { GitHubRefusal } from "./pull-requests";
 import { DOCUMENT, DOCUMENT_URL, FORK_ID, MONA, OTHER, world } from "./as-app.test-fixtures";
 
 const note =
@@ -304,11 +305,80 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		});
 		expect(outcome).toMatchObject({ code: "branch-moved" });
 		expect(outcome.kind === "refused" && outcome.message).toContain(
-			"Chopin closed pull request #1 at once",
+			"Chopin closed pull request #1.",
 		);
 		expect(github.writes.map(write => write.op)).toEqual(["open", "close"]);
 		expect(github.pulls.get(1)!.state).toBe("closed");
 		expect(github.rows.size).toBe(0);
+		expect(github.locks.size).toBe(0);
+	});
+
+	test("a close that fails is said plainly, and the pull request is still not recorded", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.hooks.openedAt = "p7";
+		github.api.close = async () => {
+			throw new GitHubRefusal(422, "Validation Failed");
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "branch-moved" });
+		expect(outcome.kind === "refused" && outcome.message).toContain(
+			"couldn't close pull request #1; close it on GitHub",
+		);
+		expect(github.rows.size).toBe(0);
+	});
+
+	test("a hold that lapsed while the call prepared sends nothing to GitHub", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let lapse = () => {
+			github.clock.now += 61_000;
+			expect(github.push(DOCUMENT, "chopin/fix", "c2")).toBe(true);
+		};
+		let api = github.api;
+		let branchTip = api.branchTip.bind(api);
+		api.branchTip = async (...args) => {
+			let tip = await branchTip(...args);
+			lapse();
+			return tip;
+		};
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.writes).toEqual([]);
+	});
+
+	test("a launch that ended while the call prepared sends nothing to GitHub", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let outcome = await github.tools({}, { live: async () => false }).openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "hold-lapsed" });
+		expect(github.writes).toEqual([]);
+	});
+
+	test("reviewers are asked while the branch is still held, before the record ends the hold", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		let heldWhileAsked: boolean | undefined;
+		let api = github.api;
+		let ask = api.requestReviewers.bind(api);
+		api.requestReviewers = async (...args) => {
+			heldWhileAsked = github.locks.has("refs/heads/chopin/fix");
+			return ask(...args);
+		};
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		expect(heldWhileAsked).toBe(true);
 		expect(github.locks.size).toBe(0);
 	});
 
@@ -321,7 +391,10 @@ describe("the branch's lock fences open_pull_request against pushes through Chop
 		);
 		expect(opened.recorded).toBe(false);
 		expect(opened.note).toContain("can't edit this pull request");
-		expect(github.logs[0]).toEndWith("#1 opened, not recorded");
+		expect(github.logs).toEqual([
+			expect.stringMatching(/: #1 opened$/),
+			expect.stringMatching(/: #1 not recorded$/),
+		]);
 	});
 });
 
@@ -389,6 +462,7 @@ describe("update_pull_request edits only the document's own pull requests, title
 		let github = await opened();
 		github.outside.delete("chopin/fix");
 		github.push(OTHER, "chopin/fix", "c9");
+		github.outside.reopen(1);
 		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, title: "x" }))).toBe(
 			"not-this-documents",
 		);
@@ -440,6 +514,48 @@ describe("update_pull_request edits only the document's own pull requests, title
 			.toBe(outcome);
 	});
 
+	test("a branch changed outside Chopin between the first read and the hold is caught on the reread", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		github.hooks.beforeTake = () => {
+			github.hooks.beforeTake = undefined;
+			github.outside.delete("chopin/fix");
+			github.outside.recreate("chopin/fix", "p9");
+			github.outside.reopen(1);
+		};
+		let outcome = await github.tools().updatePullRequest({ pullNumber: 1, title: "Mine?" });
+		expect(outcome).toMatchObject({ code: "branch-changed" });
+		expect(github.writes.filter(write => write.op === "update")).toEqual([]);
+	});
+
+	test("a closed pull request whose branch was recreated outside Chopin is no longer the document's", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		github.outside.delete("chopin/fix");
+		github.outside.recreate("chopin/fix", "p9");
+		expect(github.pulls.get(1)!.state).toBe("closed");
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, title: "Mine?" }))).toBe(
+			"branch-changed",
+		);
+	});
+
+	test("a pull request whose head GitHub names differently on the reread is refused under the old hold", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		github.push(DOCUMENT, "chopin/other", "c5");
+		github.hooks.beforeTake = () => {
+			github.hooks.beforeTake = undefined;
+			github.pulls.get(1)!.head.ref = "chopin/other";
+		};
+		expect(code(await github.tools().updatePullRequest({ pullNumber: 1, title: "Moved" }))).toBe(
+			"not-this-documents",
+		);
+		expect(github.writes.filter(write => write.op === "update")).toEqual([]);
+	});
+
 	test("a pull request that doesn't exist is said to be missing", async () => {
 		let github = world();
 		expect(code(await github.tools().updatePullRequest({ pullNumber: 99, title: "x" }))).toBe(
@@ -489,6 +605,34 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 		});
 	});
 
+	test("a repository renamed or replaced under the same name is refused, never reached", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		github.named.nodeId = "R_someone_elses";
+		let outcome = await github.tools().openPullRequest({
+			head: "chopin/fix",
+			base: "main",
+			title: "Fix",
+		});
+		expect(outcome).toMatchObject({ code: "repository-moved" });
+		expect(code(await github.tools().readBranchRules({ branch: "main" }))).toBe("repository-moved");
+		expect(github.writes).toEqual([]);
+		expect(github.minted.filter(token => token.by === "id")).toEqual([]);
+	});
+
+	test("every token that acts is scoped to the repository's number; the name is only used to find it", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		for (let token of github.minted.filter(minted => minted.by === "name")) {
+			expect(token.permissions).toEqual({ metadata: "read" });
+			expect(github.revoked).toContain(token.token);
+		}
+		for (let write of github.writes) {
+			expect(github.minted.find(token => token.token === write.token)?.by).toBe("id");
+		}
+	});
+
 	test("a branch's rules", async () => {
 		let github = world();
 		let rules = done(await github.tools().readBranchRules({ branch: "main" }));
@@ -496,7 +640,7 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 			branch: "main",
 			rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1 } }],
 		});
-		expect(github.minted.at(-1)!.permissions).toEqual({ metadata: "read" });
+		expect(github.minted.at(-1)).toMatchObject({ permissions: { metadata: "read" }, by: "id" });
 	});
 });
 

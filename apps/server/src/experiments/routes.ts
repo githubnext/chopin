@@ -4551,12 +4551,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * The pull request tools of a launch's `/mcp` calls, acting through `githubAsApp` in its
 	 * document's repository and crediting `person`: none unless GITHUB_TOOLS is on and the server
-	 * has the App's key. A prototype run's only read.
+	 * has the App's key. A prototype run's only read. Before each GitHub write the launch is checked
+	 * again, as at the call, so a launch that ended meanwhile writes nothing.
 	 */
 	async function launchGitHubTools(
 		launch: McpLaunch,
 		channel: ChannelRecord,
 		person: { id: string; login: string } | undefined,
+		live: () => Promise<boolean>,
 	): Promise<GitHubTools | undefined> {
 		let app = options.app;
 		if (!auth.config.githubTools || !app) return undefined;
@@ -4572,6 +4574,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				bot: `${auth.config.appSlug}[bot]`,
 				tokens: appToolTokens,
 				clock: () => auth.clock().getTime(),
+				live,
 			},
 			{
 				repository: {
@@ -4646,7 +4649,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		let documentId = launch.documentId;
-		let github = await launchGitHubTools(launch, channel, paying ? user : undefined);
+		let github = await launchGitHubTools(
+			launch,
+			channel,
+			paying ? user : undefined,
+			async () => !!await liveMcpLaunch(mcpSources, token),
+		);
 		return {
 			oauthToken: "",
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
