@@ -32,6 +32,7 @@ import type {
 } from "../storage/model";
 import type { ChannelStore, McpInvocationStore } from "../storage/port";
 import type { PlannerInvocation } from "./hosted";
+import type { PendingSystemInstructions } from "./system-instructions";
 
 export type InvocationRoute = {
 	channels: Pick<ChannelStore, "get">;
@@ -46,6 +47,7 @@ export type InvocationRoute = {
 	/** The account whose client holds the document's Planner, if one does. */
 	plannerAccount: (rootId: string) => string | undefined;
 	systemTurns: SystemTurns;
+	systemInstructions?: Pick<PendingSystemInstructions, "seen" | "keep">;
 };
 
 export const MAX_SYSTEM_TURNS_PER_HOUR = 10;
@@ -108,13 +110,22 @@ export async function invokeRouted(
 		}
 		let { context, release } = await route.open(rootId, input);
 		let posted = (entryId: string) => context.chat.entries.some(entry => entry.id === entryId);
+		let pending = async (entryId: string) =>
+			!!input.system && !!await route.systemInstructions?.seen(rootId, entryId);
 		let delivery: Chat.InvokedEntry = { entryId: ulid() };
 		let charged = false;
 		let code: InvokePlannerError | undefined;
 		try {
-			let reconciled = await input.keyed?.reconcile(posted);
+			let reconciled = await input.keyed?.reconcile(async entryId =>
+				posted(entryId) || await pending(entryId)
+			);
 			if (reconciled === "idempotency-conflict") code = reconciled;
 			else if (reconciled) delivery = reconciled;
+			if (!code && await pending(delivery.entryId)) {
+				delivery.delivered?.("reached");
+				release();
+				return undefined;
+			}
 			if (!code && input.system && !posted(delivery.entryId)) {
 				charged = route.systemTurns.take(rootId);
 				if (!charged) {
@@ -133,6 +144,24 @@ export async function invokeRouted(
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
 				input.orchestrated ? { ...delivery, orchestrated: input.orchestrated } : delivery,
 			);
+			if (code === "planner-not-attached" && input.system && route.systemInstructions) {
+				let kept = await route.systemInstructions.keep({
+					channelId: rootId,
+					id: delivery.entryId,
+					instruction: {
+						userId: input.user.id,
+						handle: input.user.login,
+						text: input.instruction,
+						...(focus ? { focus } : {}),
+					},
+				}, !!input.keyed);
+				if (kept === "kept") {
+					delivery.delivered?.("reached");
+					release();
+					return undefined;
+				}
+				code = kept === "full" ? "system-turn-limited" : "document-unavailable";
+			}
 		} catch (err) {
 			release();
 			if (charged && !posted(delivery.entryId)) route.systemTurns.refund(rootId);
@@ -180,7 +209,7 @@ export type KeyedInvocation = {
 	 * this call makes, or a conflict when the key holds a different request whose entry is posted.
 	 */
 	reconcile(
-		posted: (entryId: string) => boolean,
+		posted: (entryId: string) => boolean | Promise<boolean>,
 	): Promise<Chat.InvokedEntry | "idempotency-conflict">;
 	/** Frees the key: this call was refused, and Chat holds nothing it posted. */
 	unused(): Promise<void>;
@@ -279,7 +308,7 @@ export class IdempotentInvocations {
 		let outcome = await deliver({
 			reconcile: async posted => {
 				if (record.fingerprint !== fingerprint) {
-					if (posted(record.entryId)) return "idempotency-conflict";
+					if (await posted(record.entryId)) return "idempotency-conflict";
 					await this.store.release(lease, record);
 					record = await claim();
 					if (record.invokedAt || record.fingerprint !== fingerprint) {

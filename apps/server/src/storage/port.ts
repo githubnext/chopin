@@ -74,6 +74,7 @@ import type {
 	OAuthGrantRecord,
 	PauseBackgroundJob,
 	PendingMachineToken,
+	PendingSystemInstruction,
 	PlannerCatalog,
 	PlannerCredential,
 	PlannerLinkHold,
@@ -1386,6 +1387,30 @@ export interface OAuthStore {
 	sweep(now: Date): Promise<number>;
 }
 
+export interface SystemInstructionStore {
+	keep(
+		lease: Lease,
+		input: PendingSystemInstruction,
+		limit: number,
+	): Promise<"kept" | "full" | "closed">;
+	seen(channelId: string, id: string, now: Date): Promise<boolean>;
+	claim(lease: Lease, input: {
+		channelId: string;
+		before: Date;
+		now: Date;
+		token: string;
+		until: Date;
+	}): Promise<PendingSystemInstruction | undefined>;
+	settle(
+		lease: Lease,
+		channelId: string,
+		id: string,
+		token: string,
+		delivered: boolean,
+	): Promise<void>;
+	expire(lease: Lease, now: Date): Promise<void>;
+}
+
 /** The complete durable boundary. No provider-specific primitive crosses it. */
 export interface StorageAdapter {
 	readonly experiments: ExperimentStore;
@@ -1423,6 +1448,7 @@ export interface StorageAdapter {
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;
 	readonly oauth: OAuthStore;
+	readonly systemInstructions: SystemInstructionStore;
 	readonly deferredTurns: DeferredTurnStore;
 
 	migrate(): Promise<void>;
