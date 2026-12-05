@@ -205,7 +205,6 @@ export async function issuePoolKeyChallenge(
 		};
 		let reserved = await store.reservePoolImageChallenge(issued, now);
 		if (reserved === "reserved") return envelope;
-		if (reserved === "full") throw new PoolImageBusy(429, 5);
 		if (typeof reserved === "object") {
 			throw new PoolImageBusy(429, Math.min(LIFETIME_MS / 1000, Math.max(1, reserved.retryAfter)));
 		}

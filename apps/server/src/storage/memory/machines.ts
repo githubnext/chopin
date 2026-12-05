@@ -151,26 +151,29 @@ export class MemoryMachineStore implements MachineStore {
 		let deleted = 0;
 		let active = 0;
 		let machineActive = 0;
-		let oldestExpiresAt: Date | undefined;
+		let oldestGlobal = Infinity;
+		let oldestMachine = Infinity;
 		let reclaimBefore = now.getTime() - POOL_IMAGE_NONCE_QUARANTINE_MS;
 		for (let [nonce, issued] of this.#poolImageChallenges) {
-			if (!issued.consumed && issued.expiresAt > now) {
+			if (issued.expiresAt > now) {
 				active++;
-				if (issued.machineId === challenge.machineId) {
+				oldestGlobal = Math.min(oldestGlobal, issued.expiresAt.getTime());
+				if (!issued.consumed && issued.machineId === challenge.machineId) {
 					machineActive++;
-					if (!oldestExpiresAt || issued.expiresAt < oldestExpiresAt) {
-						oldestExpiresAt = issued.expiresAt;
-					}
+					oldestMachine = Math.min(oldestMachine, issued.expiresAt.getTime());
 				}
 			} else if (deleted < 64 && issued.expiresAt.getTime() <= reclaimBefore) {
 				this.#poolImageChallenges.delete(nonce);
 				deleted++;
 			}
 		}
-		if (machineActive >= POOL_IMAGE_MACHINE_CHALLENGE_CAP && oldestExpiresAt) {
-			return { retryAfter: Math.ceil((oldestExpiresAt.getTime() - now.getTime()) / 1000) };
+		let availableAt = Math.max(
+			active >= POOL_IMAGE_CHALLENGE_CAP ? oldestGlobal : 0,
+			machineActive >= POOL_IMAGE_MACHINE_CHALLENGE_CAP ? oldestMachine : 0,
+		);
+		if (availableAt > now.getTime()) {
+			return { retryAfter: Math.ceil((availableAt - now.getTime()) / 1000) };
 		}
-		if (active >= POOL_IMAGE_CHALLENGE_CAP) return "full";
 		if (this.#poolImageChallenges.has(challenge.nonce)) return "collision";
 		this.#poolImageChallenges.set(challenge.nonce, structuredClone(challenge));
 		return "reserved";
