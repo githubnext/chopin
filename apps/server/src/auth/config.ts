@@ -3,7 +3,7 @@ import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
-import { allowedResource } from "../experiments/pool-attestation";
+import { allowedResource, allowedWindowsPoolSet } from "../experiments/pool-attestation";
 import { fileAppKey, keyVaultAppKey } from "../github/app-key";
 import { type Signer, signer } from "../experiments/pool-signed";
 import { userHome } from "../home";
@@ -380,6 +380,16 @@ function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 	let tenant = process.env.CHOPIN_POOL_ATTESTATION_TENANT?.trim().toLowerCase();
 	let audience = process.env.CHOPIN_POOL_ATTESTATION_AUDIENCE?.trim();
 	let resources = attestationList("CHOPIN_POOL_ATTESTATION_RESOURCES");
+	let windowsResources = attestationList("CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES");
+	for (let id of windowsResources) {
+		if (!allowedWindowsPoolSet(id, resources)) {
+			throw new Error(
+				`CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES contains ${
+					JSON.stringify(id)
+				}, which isn't a Windows Flexible scale set under CHOPIN_POOL_ATTESTATION_RESOURCES`,
+			);
+		}
+	}
 	let principals = attestationList("CHOPIN_POOL_ATTESTATION_PRINCIPALS");
 	let identities = attestationList("CHOPIN_POOL_ATTESTATION_IDENTITIES");
 	let set = [tenant, audience, resources.length, principals.length, identities.length];
@@ -410,6 +420,7 @@ function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 			tenant: tenant!,
 			audience: audience!,
 			resources,
+			...(windowsResources.length ? { windowsResources } : {}),
 			principals: new Set(principals),
 			identities: new Set(identities),
 		},

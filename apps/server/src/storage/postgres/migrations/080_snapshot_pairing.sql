@@ -9,6 +9,7 @@ ALTER TABLE pool_attestations ADD COLUMN windows_fenced boolean NOT NULL DEFAULT
 CREATE TABLE pool_image_challenges (
 	nonce text PRIMARY KEY CHECK (nonce ~ '^[5-9][0-9]{9}$'),
 	purpose text NOT NULL CHECK (purpose = 'register-key'),
+	machine_id text NOT NULL,
 	payload text NOT NULL,
 	issued_at timestamptz NOT NULL,
 	expires_at timestamptz NOT NULL,

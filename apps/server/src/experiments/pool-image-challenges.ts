@@ -1,9 +1,9 @@
 import { randomInt } from "node:crypto";
-import type { PoolImageChallenge, PoolImageChallengeUse } from "../storage/model";
+import type { PoolImageChallenge, PoolImageChallengeUse, PoolKeyChallenge } from "../storage/model";
 import type { MachineStore } from "../storage/port";
 import { z } from "zod";
 import { AttestationRefused } from "./pool-attestation";
-import { imdsResponse, verifyImdsDocument } from "./pool-imds";
+import { imdsResponse, type ImdsVerifier } from "./pool-imds";
 import {
 	publicKeyFromRaw,
 	type SignedEnvelope,
@@ -19,8 +19,7 @@ const ISSUE_BURST = 2_000;
 const ISSUE_PER_SECOND = 20;
 const VERIFY_CONCURRENCY = 16;
 const NONCES_PER_PURPOSE = 5_000_000_000;
-const PAIR_SOURCE_BURST = 1_000;
-const MAX_PAIR_SOURCES = 1_024;
+const PAIR_ISSUE_BURST = 1_000;
 
 export class PoolImageBusy extends Error {
 	constructor(readonly status: 429 | 503, readonly retryAfter: number) {
@@ -34,42 +33,32 @@ export class PoolImageTimingRefused extends Error {
 	}
 }
 
-export class PoolImageAdmission {
-	#tokens = ISSUE_BURST;
-	#last?: number;
-	#verifying = 0;
-	#pairSources = new Map<string, { tokens: number; at: number }>();
+type IssuanceBudget = { tokens: number; cap: number; at?: number };
 
-	pair(source: string, now: Date) {
-		let at = now.getTime();
-		let previous = this.#pairSources.get(source);
-		if (!previous && this.#pairSources.size >= MAX_PAIR_SOURCES) {
-			let oldest = this.#pairSources.entries().next().value;
-			if (!oldest || oldest[1].at > at - LIFETIME_MS) throw new PoolImageBusy(429, 5);
-			this.#pairSources.delete(oldest[0]);
-		}
-		let tokens = previous
-			? Math.min(
-				PAIR_SOURCE_BURST,
-				previous.tokens + Math.max(0, at - previous.at) * ISSUE_PER_SECOND / 1000,
-			)
-			: PAIR_SOURCE_BURST;
-		if (tokens < 1) throw new PoolImageBusy(429, 1);
-		this.#pairSources.delete(source);
-		this.#pairSources.set(source, { tokens: tokens - 1, at: Math.max(at, previous?.at ?? at) });
+export class PoolImageAdmission {
+	#pairBudget: IssuanceBudget = { tokens: PAIR_ISSUE_BURST, cap: PAIR_ISSUE_BURST };
+	#keyBudget: IssuanceBudget = { tokens: ISSUE_BURST, cap: ISSUE_BURST };
+	#verifying = 0;
+
+	pair(now: Date) {
+		this.#take(this.#pairBudget, now);
 	}
 
 	issue(now: Date) {
+		this.#take(this.#keyBudget, now);
+	}
+
+	#take(budget: IssuanceBudget, now: Date) {
 		let at = now.getTime();
-		if (this.#last === undefined || at > this.#last) {
-			this.#tokens = Math.min(
-				ISSUE_BURST,
-				this.#tokens + (at - (this.#last ?? at)) * ISSUE_PER_SECOND / 1000,
+		if (budget.at === undefined || at > budget.at) {
+			budget.tokens = Math.min(
+				budget.cap,
+				budget.tokens + (at - (budget.at ?? at)) * ISSUE_PER_SECOND / 1000,
 			);
-			this.#last = at;
+			budget.at = at;
 		}
-		if (this.#tokens < 1) throw new PoolImageBusy(429, 1);
-		this.#tokens--;
+		if (budget.tokens < 1) throw new PoolImageBusy(429, 1);
+		budget.tokens--;
 	}
 
 	async verify<T>(work: () => Promise<T>): Promise<T> {
@@ -158,9 +147,9 @@ export async function attestPoolImageChallenge(
 	subscriptionId: string,
 	clock: () => Date,
 	admission: PoolImageAdmission,
-	openssl: string,
+	verify: ImdsVerifier,
 ): Promise<{ vmId: string; challenge: PoolImageChallengeUse }> {
-	let vm = await admission.verify(() => verifyImdsDocument(document, openssl));
+	let vm = await admission.verify(() => verify(document));
 	let now = clock();
 	if (
 		vm.nonce !== issued.nonce || vm.subscriptionId !== subscriptionId || issued.expiresAt <= now
@@ -206,9 +195,10 @@ export async function issuePoolKeyChallenge(
 		let expiresAt = new Date(issuedAt.getTime() + LIFETIME_MS);
 		let nonce = (NONCES_PER_PURPOSE + randomInt(NONCES_PER_PURPOSE)).toString();
 		let envelope = signer.sign(purpose, expiresAt.getTime(), { ...fields, nonce });
-		let issued: PoolImageChallenge = {
+		let issued: PoolKeyChallenge = {
 			nonce,
 			purpose,
+			machineId: fields.machineId,
 			payload: envelope.payload,
 			issuedAt,
 			expiresAt,
@@ -216,6 +206,9 @@ export async function issuePoolKeyChallenge(
 		let reserved = await store.reservePoolImageChallenge(issued, now);
 		if (reserved === "reserved") return envelope;
 		if (reserved === "full") throw new PoolImageBusy(429, 5);
+		if (typeof reserved === "object") {
+			throw new PoolImageBusy(429, Math.min(LIFETIME_MS / 1000, Math.max(1, reserved.retryAfter)));
+		}
 	}
 	throw new Error("Could not reserve a pool image challenge");
 }

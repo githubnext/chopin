@@ -369,8 +369,9 @@ export type PlannerRecord =
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
+export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;
-export type PoolImageReservation = "reserved" | "collision" | "full";
+export type PoolImageReservation = "reserved" | "collision" | "full" | { retryAfter: number };
 
 export type PoolImageChallenge = {
 	nonce: string;
@@ -379,6 +380,8 @@ export type PoolImageChallenge = {
 	issuedAt: Date;
 	expiresAt: Date;
 };
+
+export type PoolKeyChallenge = PoolImageChallenge & { purpose: "register-key"; machineId: string };
 
 export type PoolImageChallengeUse =
 	& Pick<PoolImageChallenge, "nonce" | "purpose" | "payload" | "expiresAt">

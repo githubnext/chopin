@@ -23,6 +23,12 @@ export class PoolVmMappingMissing extends StorageError {
 	}
 }
 
+export class PoolImageProofRequired extends StorageError {
+	constructor() {
+		super("conflict", "The registered Linux resource requires image pairing");
+	}
+}
+
 export function conflict(message: string): StorageError {
 	return new StorageError("conflict", message);
 }

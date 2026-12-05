@@ -83,6 +83,7 @@ import type {
 	PoolImageChallenge,
 	PoolImageChallengeUse,
 	PoolImageReservation,
+	PoolKeyChallenge,
 	PoolOs,
 	PoolPairingKey,
 	PoolScalerToken,
@@ -205,9 +206,13 @@ export interface MachineStore {
 	 * Throws a conflict for a machine of a `resourceId` that paired before, even as a machine since
 	 * revoked, or that was fenced: an Azure VM pairs by its attestation once.
 	 */
-	create(machine: CreateMachine, challenge?: PoolImageChallengeUse): Promise<void>;
+	create(
+		machine: CreateMachine,
+		challenge?: PoolImageChallengeUse,
+		snapshotEnrollment?: boolean,
+	): Promise<void>;
 	reservePoolImageChallenge(
-		challenge: PoolImageChallenge,
+		challenge: PoolKeyChallenge,
 		now: Date,
 	): Promise<PoolImageReservation>;
 	poolVmCanPair(resourceId: string): Promise<boolean>;

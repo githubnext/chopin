@@ -24,6 +24,7 @@ export type PoolAttestationConfig = {
 	audience: string;
 	/** Lower-cased resource-group or Flexible scale set IDs a pool machine must lie in. */
 	resources: readonly string[];
+	windowsResources?: readonly string[];
 	/** The user-assigned identities' object IDs, one of which a token's `oid` must be. */
 	principals: ReadonlySet<string>;
 	/** The same identities' resource IDs, lower-cased, one of which a token's `xms_mirid` must be. */
@@ -36,7 +37,7 @@ export type PoolAttestationConfig = {
  */
 export class AttestationRefused extends Error {
 	constructor(
-		readonly code: "attestation-invalid" | "attestation-not-a-vm",
+		readonly code: "attestation-invalid" | "attestation-not-a-vm" | "attestation-issuer-unpinned",
 		readonly check: string,
 	) {
 		super(check);
@@ -82,6 +83,25 @@ export function allowedPoolVm(
 			&& resourceId.startsWith(`${scaleSet[1]}/providers/microsoft.compute/virtualmachines/`)
 			&& name.startsWith(`${scaleSet[2]}_`) && name.length > scaleSet[2]!.length + 1;
 	});
+}
+
+export function allowedWindowsPoolSet(id: string, resources: readonly string[]): boolean {
+	let set = SCALE_SET.exec(id);
+	return !!set && (resources.includes(id) || resources.includes(set[1]!));
+}
+
+export function windowsPoolVm(
+	config: PoolAttestationConfig,
+	vm: { resourceId: string; name: string },
+): boolean {
+	return config.windowsResources?.some(id => {
+		let set = SCALE_SET.exec(id);
+		if (
+			!set || !vm.resourceId.startsWith(`${set[1]}/providers/microsoft.compute/virtualmachines/`)
+		) return false;
+		let prefix = `${set[2]}_`;
+		return vm.name.startsWith(prefix) && /^[0-9a-f]{8}$/.test(vm.name.slice(prefix.length));
+	}) ?? false;
 }
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
