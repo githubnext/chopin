@@ -14,6 +14,7 @@ import { MemoryMachineStore } from "./machines";
 import { MemoryPoolStore } from "./pool";
 import { MemoryDeferredTurnStore } from "./deferred-turns";
 import { MemoryMcpInvocationStore } from "./mcp-invocations";
+import { MemorySystemInstructionStore } from "./system-instructions";
 import { MemoryMcpSessionStore } from "./mcp-sessions";
 import { MemoryPlannerCredentialStore } from "./planner-credentials";
 import { MemoryMachineDatabaseStore } from "./machine-databases";
@@ -405,6 +406,13 @@ export class MemoryStorage implements StorageAdapter {
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly mcpInvocations: McpInvocationStore = this.#mcpInvocations;
+	readonly systemInstructions = new MemorySystemInstructionStore({
+		live: id => {
+			let channel = this.#channels.get(id);
+			return !!channel && !channel.archivedAt;
+		},
+		assertLease: held => this.#assertLease(held),
+	});
 	readonly deferredTurns: DeferredTurnStore = new MemoryDeferredTurnStore({
 		assertLease: held => this.#assertLease(held),
 	});
@@ -1033,6 +1041,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#aiPlaceholders.deleteChannel(id);
 			this.#mcpInvocations.deleteChannel(id);
 			this.#documentRefs.deleteChannel(id);
+			this.systemInstructions.forget(id);
 			this.#archiveGenerations.delete(id);
 			this.#snapshots.delete(id);
 			this.#sequences.delete(id);

@@ -1720,6 +1720,20 @@ export type McpSession = {
 	lastSeenAt: Date;
 };
 
+export type PendingSystemInstruction = {
+	channelId: string;
+	id: string;
+	key: string;
+	queuedAt: Date;
+	expiresAt: Date;
+	instruction: {
+		userId: string;
+		handle: string;
+		text: string;
+		focus?: { channelId: string; title: string };
+	};
+};
+
 /** One caller's idempotency key for one document's `invoke_planner` calls. */
 export type McpInvocationScope = {
 	userId: string;

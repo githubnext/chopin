@@ -1,0 +1,115 @@
+import type { SQL, TransactionSQL } from "bun";
+import type { Lease, PendingSystemInstruction } from "../model";
+import type { SystemInstructionStore } from "../port";
+
+type Body = PendingSystemInstruction["instruction"];
+
+export class PostgresSystemInstructionStore implements SystemInstructionStore {
+	constructor(
+		private sql: SQL,
+		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
+		private fence: (transaction: TransactionSQL, lease: Lease) => Promise<void>,
+	) {}
+
+	keep(lease: Lease, input: PendingSystemInstruction, limit: number) {
+		return this.run("keep a system instruction for the Planner", () =>
+			this.sql.begin(async db => {
+				await this.fence(db, lease);
+				let [channel] = await db`
+				SELECT id FROM channels WHERE id = ${input.channelId} AND archived_at IS NULL FOR UPDATE
+			`;
+				if (!channel) return "closed" as const;
+				await db`
+				DELETE FROM planner_system_instructions WHERE channel_id = ${input.channelId}
+					AND expires_at <= ${input.queuedAt}
+			`;
+				let [already] = await db`
+				SELECT 1 FROM planner_system_instructions WHERE channel_id = ${input.channelId}
+					AND request_key = ${input.key}
+			`;
+				if (already) return "kept" as const;
+				let [pending] = await db<{ count: number }[]>`
+				SELECT count(*)::int AS count FROM planner_system_instructions
+				WHERE channel_id = ${input.channelId} AND NOT delivered
+			`;
+				if (pending!.count >= limit) return "full" as const;
+				await db`
+				INSERT INTO planner_system_instructions (channel_id, entry_id, request_key, instruction, queued_at, expires_at)
+				VALUES (${input.channelId}, ${input.id}, ${input.key}, ${
+					JSON.stringify(input.instruction)
+				}::jsonb,
+					${input.queuedAt}, ${input.expiresAt})
+			`;
+				return "kept" as const;
+			}));
+	}
+
+	seen(channelId: string, id: string, now: Date) {
+		return this.run("find a stored system instruction", async () => {
+			let [row] = await this.sql`
+				SELECT 1 FROM planner_system_instructions
+				WHERE channel_id = ${channelId} AND entry_id = ${id} AND expires_at > ${now}
+			`;
+			return !!row;
+		});
+	}
+
+	claim(lease: Lease, input: Parameters<SystemInstructionStore["claim"]>[1]) {
+		return this.run("claim a system instruction for the Planner", () =>
+			this.sql.begin(async db => {
+				await this.fence(db, lease);
+				let [row] = await db<{
+					id: string;
+					key: string;
+					queuedAt: Date;
+					expiresAt: Date;
+					instruction: Body | string;
+				}[]>`
+				UPDATE planner_system_instructions AS instruction
+				SET claim_token = ${input.token}, claim_fence = ${lease.fencing}, claimed_until = ${input.until}
+				WHERE channel_id = ${input.channelId}
+					AND entry_id = (
+						SELECT p.entry_id FROM planner_system_instructions p JOIN channels c ON c.id = p.channel_id
+						WHERE p.channel_id = ${input.channelId} AND c.archived_at IS NULL
+							AND NOT p.delivered AND p.queued_at < ${input.before} AND p.expires_at > ${input.now}
+						ORDER BY p.queued_at, p.entry_id LIMIT 1
+					)
+					AND NOT delivered AND (claimed_until IS NULL OR claimed_until <= ${input.now}
+						OR claim_fence <> ${lease.fencing})
+				RETURNING entry_id AS id, request_key AS key, queued_at AS "queuedAt", expires_at AS "expiresAt", instruction.instruction
+			`;
+				return row && {
+					...row,
+					channelId: input.channelId,
+					queuedAt: new Date(row.queuedAt),
+					expiresAt: new Date(row.expiresAt),
+					instruction: typeof row.instruction === "string"
+						? JSON.parse(row.instruction) as Body
+						: row.instruction,
+				};
+			}));
+	}
+
+	settle(lease: Lease, channelId: string, id: string, token: string, delivered: boolean) {
+		return this.run(
+			"settle a system instruction for the Planner",
+			() =>
+				this.sql.begin(async db => {
+					await this.fence(db, lease);
+					await db`
+				UPDATE planner_system_instructions
+				SET delivered = ${delivered}, claim_token = NULL, claim_fence = NULL, claimed_until = NULL
+				WHERE channel_id = ${channelId} AND entry_id = ${id} AND claim_token = ${token}
+			`;
+				}),
+		);
+	}
+
+	expire(lease: Lease, now: Date) {
+		return this.run("expire old system instructions", () =>
+			this.sql.begin(async db => {
+				await this.fence(db, lease);
+				await db`DELETE FROM planner_system_instructions WHERE expires_at <= ${now}`;
+			}));
+	}
+}

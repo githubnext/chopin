@@ -28,6 +28,7 @@ import { PostgresPoolStore } from "./pool";
 import { PostgresMachineStore } from "./machines";
 import { PostgresDeferredTurnStore } from "./deferred-turns";
 import { PostgresMcpInvocationStore } from "./mcp-invocations";
+import { PostgresSystemInstructionStore } from "./system-instructions";
 import { PostgresMcpSessionStore } from "./mcp-sessions";
 import { PostgresOAuthStore } from "./oauth";
 import { PostgresPlannerCredentialStore } from "./planner-credentials";
@@ -723,6 +724,11 @@ export class PostgresStorage implements StorageAdapter {
 			(action, execute) => this.#run(action, execute),
 			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
+		this.systemInstructions = new PostgresSystemInstructionStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
+		);
 		this.deferredTurns = new PostgresDeferredTurnStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -998,6 +1004,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly mcpSessions: PostgresMcpSessionStore;
 	readonly oauth: PostgresOAuthStore;
 	readonly mcpInvocations: PostgresMcpInvocationStore;
+	readonly systemInstructions: PostgresSystemInstructionStore;
 	readonly deferredTurns: PostgresDeferredTurnStore;
 
 	readonly channels: ChannelStore = {
