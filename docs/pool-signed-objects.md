@@ -16,7 +16,9 @@ The implementation is `apps/server/src/experiments/pool-signed.ts`, and the test
   Strings are written as ECMAScript's `JSON.stringify` writes them: only `"`, `\` and control characters are
   escaped, so `"n"` is never written `"\u006e"`. Strings and keys are well-formed Unicode: one with a lone
   surrogate can't be signed and is refused.
-- **Key ID:** the first 16 hex digits of the SHA-256 of an Ed25519 public key's 32 raw bytes.
+- **Key ID:** the first 16 hex digits of the SHA-256 of an Ed25519 public key's 32 raw bytes, in lowercase.
+- **Depth:** how deep a payload nests. The payload object is depth 1, and each object or array inside it adds 1. A
+  payload is at most 32 deep.
 
 ## Envelope
 
@@ -60,8 +62,8 @@ To sign an object, follow these steps:
 
 1. Make the payload object: the operation's fields, plus `purpose` and `expiresAt`. The fields must not include
    `purpose` or `expiresAt` themselves.
-2. Serialize the payload as canonical JSON, in UTF-8. Refuse floats, integers outside ±(2^53 − 1), and undefined
-   values.
+2. Serialize the payload as canonical JSON, in UTF-8. Refuse floats, integers outside ±(2^53 − 1), undefined values,
+   lone surrogates, and a payload more than 32 deep.
 3. Sign the domain string followed by those bytes with the Ed25519 private key.
 4. Write the envelope: `v` is `1`, `keyId` is the key's ID, and `payload` and `signature` are base64url without
    padding.
@@ -72,9 +74,9 @@ To verify an envelope against a set of trusted public keys, for one purpose, at 
 Stop at the first step that fails, and refuse the object for the reason in brackets:
 
 1. If the envelope arrives as text, check that it's at most 16 KiB in UTF-8 (`too-large`), and parse it (`malformed`).
-2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, that `v` is `1`, and that the other
-   three are strings (`malformed`). Then check that its JSON, with those four fields, is at most 16 KiB in UTF-8
-   (`too-large`).
+2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, that `v` is `1`, that `keyId` is
+   16 lowercase hex digits, and that `payload` and `signature` are strings (`malformed`). Then check that its JSON,
+   with those four fields, is at most 16 KiB in UTF-8 (`too-large`).
 3. Decode `payload` and `signature` from base64url, and check that each is the one base64url encoding of its bytes,
    without padding, and that the signature is 64 bytes (`malformed`). Re-encode the decoded bytes and compare: a
    lenient decoder accepts other strings for the same bytes, such as one with an extra character.
@@ -82,9 +84,10 @@ Stop at the first step that fails, and refuse the object for the reason in brack
    from configuration.
 5. Verify the signature over the domain string followed by the payload's decoded bytes (`bad-signature`). Don't parse
    the payload before this step succeeds.
-6. Parse the payload as a JSON object, and check that its bytes are its own canonical JSON (`malformed`). This
-   refuses a payload with whitespace, keys out of order, a key twice, or a number that isn't an integer as written,
-   such as `2e3`.
+6. Parse the payload as a JSON object, and check that it's at most 32 deep and that its bytes are its own canonical
+   JSON (`malformed`). This refuses a payload with whitespace, keys out of order, a key twice, or a number that isn't
+   an integer as written, such as `2e3`. The depth limit keeps implementations whose parsers stop at different depths
+   in agreement.
 7. Check that `purpose` is the one the operation accepts (`wrong-purpose`).
 8. Check that `expiresAt` is an integer (`malformed`), and that the current time is before it (`expired`).
 
