@@ -274,13 +274,26 @@ export class GitHubAppClient implements GitHubApp {
 		repository: number,
 		permissions: AppPermissions,
 	): Promise<InstallationToken> {
-		let { minted, repositories } = await this.#mint(installation, {
+		let { minted, answer } = await this.#mint(installation, {
 			repository_ids: [repository],
 			permissions,
 		});
-		if (repositories.length !== 1 || repositories[0] !== repository) {
+		// Only an answer that names exactly this repository, and grants exactly what was asked, is
+		// evidence of the token asked for: anything else, malformed included, is given back.
+		let named = Array.isArray(answer.repositories) ? answer.repositories : undefined;
+		if (named?.length !== 1 || record(named[0])?.id !== repository) {
 			await this.revoke(minted.token).catch(() => {});
 			throw new GitHubError("GitHub returned a token for another repository");
+		}
+		// GitHub adds `metadata: read` to every installation token, asked for or not.
+		let granted = record(answer.permissions);
+		let expected: Record<string, unknown> = { metadata: "read", ...permissions };
+		if (
+			!granted || Object.keys(granted).length !== Object.keys(expected).length
+			|| Object.entries(expected).some(([name, level]) => granted[name] !== level)
+		) {
+			await this.revoke(minted.token).catch(() => {});
+			throw new GitHubError("GitHub returned a token with other permissions than asked");
 		}
 		return minted;
 	}
@@ -317,7 +330,7 @@ export class GitHubAppClient implements GitHubApp {
 	async #mint(
 		installation: string,
 		body: Record<string, unknown>,
-	): Promise<{ minted: InstallationToken; repositories: number[] }> {
+	): Promise<{ minted: InstallationToken; answer: Record<string, unknown> }> {
 		let response;
 		try {
 			response = await this.#request(
@@ -343,12 +356,9 @@ export class GitHubAppClient implements GitHubApp {
 		if (!item || typeof item.token !== "string" || !item.token || Number.isNaN(expiresAt)) {
 			throw new GitHubError("GitHub returned an invalid installation token");
 		}
-		let repositories = Array.isArray(item.repositories)
-			? item.repositories.map(entry => record(entry)?.id).filter(isId)
-			: [];
 		return {
 			minted: { token: item.token, expiresAt, permissions: levels(item.permissions) },
-			repositories,
+			answer: item,
 		};
 	}
 
