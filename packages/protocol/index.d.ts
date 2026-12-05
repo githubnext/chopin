@@ -244,10 +244,11 @@ export declare namespace Session {
 	export type Planner = KIND<"session:planner"> & { planner: PlannerAttachment };
 
 	/**
-	 * Where a server runs a pool, the OS the document's runner runs (`os`), and how far the runner its
-	 * next launch will use has come (`phase`): `waiting` for a VM, at `position` (from 1) among the
-	 * documents waiting for one of its OS, with `reason: "no-machine-for-os"` while the pool has no VM
-	 * of that OS at all, `reason: "no-machine-of-size"` while it has some but none made at the pool's
+	 * Where a server runs a pool, the OS the document's runner runs (`os`), whether it is fixed
+	 * (`fixed`), and how far the runner its next launch will use has come (`phase`): `waiting` for a
+	 * VM, at `position` (from 1) among the documents waiting for one of its OS, with
+	 * `reason: "no-machine-for-os"` while the pool has no VM of that OS at all,
+	 * `reason: "no-machine-of-size"` while it has some but none made at the pool's
 	 * current size for it, or with no position and `reason: "pool-start-paused"` while the pool's start
 	 * breaker holds its Planner back (sessions haven't been starting on the pool's machines, so it
 	 * asks for none until the pool tries one again); `starting`, a VM coming for it; `connecting`, its
@@ -257,6 +258,11 @@ export declare namespace Session {
 	 */
 	export type Runner = KIND<"session:runner"> & {
 		os: "linux" | "windows";
+		/**
+		 * Its OS is fixed: its Planner has started (its first message or turn), or an agent made it.
+		 * Only a new document runs on the other.
+		 */
+		fixed?: true;
 		phase?: "waiting" | "starting" | "connecting" | "ready";
 		position?: number;
 		reason?: RunnerReason;

@@ -21,7 +21,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { checkedNeeds } from "../experiments/needs";
+import { setDocumentNeeds } from "../experiments/needs";
 import { imagePath, imageSize } from "../images/format";
 import { fitImage, headerRefusal, inspectImages, STORE_REFUSAL, toolRowOutput } from "./images";
 import type { ToolImage } from "./images";
@@ -89,6 +89,7 @@ import {
 	rowOf,
 } from "./message-queue";
 import type { ChannelRecord, ChatQueueRow, Lease } from "../storage/model";
+import type { NeedsOutcome } from "../experiments/needs";
 import type { ChatQueueStore } from "../storage/port";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import {
@@ -1655,10 +1656,10 @@ export type Room = {
 	 */
 	plannerStarting?: (by?: string) => Promise<void>;
 	/**
-	 * The Planner changed what its document needs of a machine (`set_document_needs`): resolves
-	 * once its runner has heard it.
+	 * The Planner sets what its document needs of a machine (`set_document_needs`), its OS kept once
+	 * fixed: resolves once its runner has heard it. Absent, storage is written alone.
 	 */
-	needsChanged?: (channel: ChannelRecord) => Promise<void>;
+	setNeeds?: (channel: ChannelRecord, needs: readonly string[]) => Promise<NeedsOutcome>;
 	/**
 	 * Whether a message sent while a turn runs can reach it: the document's harness takes input
 	 * mid-run. Absent, or false, a message sent while a turn runs waits in line for a turn of its own.
@@ -4055,12 +4056,16 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 				) {
 					throw new Error("a document's needs can be set only during a Planner turn");
 				}
-				let saved = await context.auth.storage.channels.setNeeds({
-					id: room,
-					needs: checkedNeeds(needs),
-				});
-				if (saved.changed) await context.needsChanged?.(saved.channel);
-				return saved.channel.needs ?? [];
+				let channel = await context.auth.storage.channels.get(room);
+				if (!channel) throw new Error("this document is unavailable");
+				let set = await (context.setNeeds
+					?? ((channel, needs) => setDocumentNeeds(context.auth.storage.channels, channel, needs)))(
+						channel,
+						needs,
+					);
+				return set.kind === "os-fixed"
+					? { refused: set.kind, message: set.message }
+					: { needs: set.channel.needs ?? [] };
 			},
 			uploadImage: async ({ alt, bytes, mimeType }) => {
 				if (

@@ -821,4 +821,28 @@ describe("MCP set_document_needs", () => {
 		});
 		expect((await set("os:linux")).error?.code).toBe(-32602);
 	});
+
+	it("keeps the OS of a document whose Planner has started, refusing another with os-fixed while its other needs change", async () => {
+		let { tool, channel, storage } = await setupBuildFixture();
+		let set = (needs: unknown) => tool("set_document_needs", { id: channel.id, needs });
+		await storage.channels.setNeeds({ id: channel.id, needs: ["os:windows"] });
+		await storage.channels.fixOs({ id: channel.id, fallback: ["os:linux"] });
+		for (let needs of [["os:linux"], ["os:linux", "tool:verus"], ["os:windows", "os:linux"]]) {
+			expect((await set(needs)).result, needs.join(",")).toMatchObject({
+				isError: true,
+				structuredContent: {
+					code: "os-fixed",
+					message: "This Planner runs on Windows. To use Linux, start a new Planner.",
+				},
+			});
+		}
+		expect((await storage.channels.get(channel.id))?.needs).toEqual(["os:windows"]);
+		// A list naming no OS keeps it; naming its own OS changes nothing of it.
+		expect((await set(["tool:verus"])).result?.structuredContent).toEqual({
+			needs: ["tool:verus", "os:windows"],
+		});
+		expect((await set(["os:windows"])).result?.structuredContent).toEqual({
+			needs: ["os:windows"],
+		});
+	});
 });

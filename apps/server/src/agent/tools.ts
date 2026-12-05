@@ -48,6 +48,7 @@ import {
 	MEMBER_REQUEST_REQUIRED,
 	NEW_DOCUMENT_SCHEMA,
 	newDocumentArguments,
+	OS_PER_PLANNER,
 } from "./new-documents";
 import type { NewDocumentArguments, NewDocumentResult } from "./new-documents";
 import { ORCHESTRATE_SCHEMA, orchestrateArguments } from "./orchestrate";
@@ -254,9 +255,12 @@ export type DocumentRoom = {
 	) => Promise<{ path: string }>;
 	/**
 	 * Replace the capability labels this document needs of a teammate's or pool machine; what it
-	 * needs now. Only during a Planner turn of this document.
+	 * needs now, or why not: its OS is fixed once its Planner has started, and another is refused
+	 * (`os-fixed`). Only during a Planner turn of this document.
 	 */
-	setNeeds?: (needs: string[]) => Promise<string[]>;
+	setNeeds?: (
+		needs: string[],
+	) => Promise<{ needs: string[] } | { refused: "os-fixed"; message: string }>;
 };
 const roomContext = z.object({
 	room: z.custom<DocumentRoom>(value =>
@@ -388,7 +392,8 @@ export const documentTools = {
 			+ "complete first draft and brief; `instruction`, when given, starts its own Planner on "
 			+ "it as the person's message, so the documents run in parallel. Only a turn a person "
 			+ "asked for, in Chat or by answering a Decision, can create documents. The result gives "
-			+ "each document's id and url; mention its link when you tell the person.",
+			+ "each document's id and url; mention its link when you tell the person. "
+			+ OS_PER_PLANNER,
 		inputSchema: jsonSchema(NEW_DOCUMENT_SCHEMA),
 		execute: (raw, { context: { room: context }, abortSignal }) =>
 			answer("create_document", async () => {
@@ -426,7 +431,7 @@ export const documentTools = {
 			+ "tasks first when needed) across created documents. `index` writes a table of them, "
 			+ "kept current by later calls, under its own heading in this document. Only a turn a "
 			+ "person asked for, in Chat or by answering a Decision, can use it, and it reaches only "
-			+ "the documents this one created.",
+			+ "the documents this one created. " + OS_PER_PLANNER + " `list` gives each one's `os`.",
 		inputSchema: jsonSchema(ORCHESTRATE_SCHEMA),
 		execute: (raw, { context: { room: context }, abortSignal }) =>
 			answer("orchestrate", async () => {
@@ -784,9 +789,9 @@ export const documentTools = {
 	set_document_needs: tool({
 		contextSchema: roomContext,
 		description: "Say what a machine must have to run this document's work: capability labels "
-			+ "such as os:windows or "
-			+ "tool:verus, at most 16. The list replaces what it needed; an empty one needs nothing. A "
-			+ "pool launch needs os:linux unless this names another os: label.",
+			+ "such as tool:verus, at most 16. The list replaces what it needed; an empty one needs "
+			+ "nothing. " + OS_PER_PLANNER + " A list naming no os: label keeps it; naming another OS "
+			+ "is refused (`os-fixed`).",
 		inputSchema: jsonSchema({
 			type: "object",
 			properties: {
@@ -806,7 +811,10 @@ export const documentTools = {
 					return { ok: false, reason: "invalid-needs" };
 				}
 				if (!context.setNeeds) return { ok: false, reason: "unavailable" };
-				return { ok: true, needs: await context.setNeeds(asked as string[]) };
+				let set = await context.setNeeds(asked as string[]);
+				return "refused" in set
+					? { ok: false, reason: set.refused, message: set.message }
+					: { ok: true, needs: set.needs };
 			}),
 	}),
 

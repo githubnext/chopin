@@ -28,13 +28,11 @@ export const POOL_RUNNER_RELEASE_MS = 30 * 60_000;
  * its document's next turn or run wakes on another runner, from what it saved.
  */
 export const POOL_RUNNER_MAX_LIFE_MS = 12 * 60 * 60_000;
-/** How long a closing runner's Planner has to save its last turn after an OS switch. */
-export const POOL_RUNNER_SWITCH_SAVE_MS = 10 * 60_000;
 /**
- * How long a closing runner's Planner has to save its last turn after its life or a drain, counted
- * from that turn's end.
+ * How long a closing runner's Planner has to save its last turn, counted from that turn's end,
+ * whatever closed the runner: its life, a drain, or needs it no longer has.
  */
-export const POOL_RUNNER_MAXLIFE_SAVE_MS = 60 * 60_000;
+export const POOL_RUNNER_CLOSING_SAVE_MS = 60 * 60_000;
 /** How long an open runner's idle Planner may leave its last turn unsaved before it is released. */
 export const POOL_RUNNER_UNSAVED_MS = 4 * 60 * 60_000;
 /**
@@ -53,7 +51,7 @@ export const POOL_RUNNER_RECOVERY_MS = 2 * 60_000;
 export const POOL_RUNNER_START_DEADLINE_MS = 10 * 60_000;
 
 export type RunnerVm = "spare" | "open" | "closing" | "spent";
-export type CloseWhy = "idle" | "max-life" | "os-switch" | "drain" | "gone" | "start-deadline";
+export type CloseWhy = "idle" | "max-life" | "needs-change" | "drain" | "gone" | "start-deadline";
 export type Gone = "lost" | "revoked" | "away";
 export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 
@@ -169,7 +167,11 @@ export type RunnerEvent =
 	| { type: "turn-ended" }
 	| { type: "saved"; flushed: boolean }
 	| { type: "queue"; queued: boolean }
-	| { type: "os-changed"; covered: boolean }
+	/**
+	 * What its document needs changed: one it no longer has (`covered` false) closes it. Never its OS
+	 * once the document's Planner has started, which only a new Planner runs on another.
+	 */
+	| { type: "needs-changed"; covered: boolean }
 	| { type: "drained" }
 	| { type: "tick" }
 	/**
@@ -547,11 +549,6 @@ function endsCopy(effect: PendingEffect): boolean {
 	return effect.type === "end-planner-copy" || effect.type === "end-run-copy";
 }
 
-/** How long a closing runner's Planner has to save its last turn, by why it closes. */
-function saveBound(why: CloseWhy | undefined): number {
-	return why === "os-switch" ? POOL_RUNNER_SWITCH_SAVE_MS : POOL_RUNNER_MAXLIFE_SAVE_MS;
-}
-
 /**
  * Whether an open runner has nothing of its document to do: what its idle wait counts. A Planner
  * starting while its person is signed out does nothing until they are back.
@@ -639,7 +636,7 @@ function observe(
 	if (facts.claimed && state.vm === "open" && !state.claimed) state = { ...state, claimed: true };
 	if (!state.gone && facts.revoked) hear({ type: "gone", why: "revoked" });
 	if (facts.drained) hear({ type: "drained" });
-	if (!facts.covered) hear({ type: "os-changed", covered: false });
+	if (!facts.covered) hear({ type: "needs-changed", covered: false });
 	return { state, effects };
 }
 
@@ -849,9 +846,9 @@ export function step(
 		case "queue":
 			state.queued = state.vm === "open" && event.queued;
 			break;
-		case "os-changed":
+		case "needs-changed":
 			if (event.covered || state.vm !== "open") break;
-			close("os-switch");
+			close("needs-change");
 			break;
 		case "drained":
 			if (state.vm !== "open") break;
@@ -922,7 +919,7 @@ export function step(
 			// The save bound on a closing runner: what it hadn't saved goes.
 			if (
 				state.vm === "closing" && state.planner === "idle" && !state.saved
-				&& now - (state.turnEndedAt ?? state.idleSince ?? now) >= saveBound(state.closeWhy)
+				&& now - (state.turnEndedAt ?? state.idleSince ?? now) >= POOL_RUNNER_CLOSING_SAVE_MS
 			) {
 				stop(true);
 			}

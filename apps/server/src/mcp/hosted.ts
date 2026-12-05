@@ -13,10 +13,12 @@ import { documentUrl } from "../channels/document-url";
 import { CANNOT_STEER, QUEUE_FULL } from "../chat/steering";
 import { notAttachedRefusal } from "../harness/remote/attachments";
 import type { Refusal } from "@chopin/protocol/reasons";
+import type { RunnerOs } from "@chopin/protocol/pool-size";
+import type { NeedsOutcome } from "../experiments/needs";
 import { deterministicChannelId, isChannelId } from "../channels/id";
 import { documentSlug } from "../channels/slug";
 import { claimsMcpToken } from "../experiments/mcp-token";
-import { checkedNeeds } from "../experiments/needs";
+import { checkedNeeds, osOf, setDocumentNeeds, withOs } from "../experiments/needs";
 import { ExperimentError } from "@chopin/experiment";
 import { GitHubError } from "../github/client";
 import * as Plan from "../plan/service";
@@ -132,8 +134,11 @@ export type HostedCallbacks = {
 	isChannelDeleting?: (channelId: string) => boolean;
 	serializeDocument?: <T>(channelId: string, action: () => Promise<T>) => Promise<T>;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
-	/** `set_document_needs` changed what a document needs of a machine: resolves once its runner heard it. */
-	onNeedsChanged?: (channel: ChannelRecord) => Promise<void>;
+	/**
+	 * `set_document_needs` sets what a document needs of a machine, its OS kept once fixed: resolves
+	 * once its runner heard it. Absent, storage is written alone (`setDocumentNeeds`).
+	 */
+	setNeeds?: (channel: ChannelRecord, needs: readonly string[]) => Promise<NeedsOutcome>;
 	/** `create_document` created a document. */
 	onChannelCreated?: (channel: ChannelRecord) => void;
 	onDocumentPersisted?: (target: Plan.DocumentTarget) => void;
@@ -356,6 +361,11 @@ export type DocumentCreator = {
 	modelChoice?: () => Promise<CreateChannel["modelChoice"]>;
 	/** The document whose Planner creates this one, stored as its `createdFrom`. */
 	createdFrom?: string;
+	/**
+	 * The OS its Planner runs on, named in its needs and fixed from its creation, as an agent's
+	 * document's is: only a new document runs on another.
+	 */
+	os: RunnerOs;
 	signal?: AbortSignal;
 };
 
@@ -388,6 +398,8 @@ export async function createDocument(
 	if (callbacks.isChannelDeleting?.(id)) return { kind: "unavailable" };
 	let replay = async (stored: StoredChannel): Promise<CreatedDocument> => {
 		if (stored.channel.repositoryId !== repository.id) return { kind: "conflict" };
+		// The same call made it on the OS asked, and an earlier one asked for none, which was Linux.
+		if (osOf(stored.channel.needs) !== creator.os) return { kind: "conflict" };
 		let restored = await Plan.readStored(stored);
 		if (
 			!restored.creation
@@ -441,6 +453,8 @@ export async function createDocument(
 			initial,
 			...(modelChoice ? { modelChoice } : {}),
 			...(creator.createdFrom ? { createdFrom: creator.createdFrom } : {}),
+			needs: withOs([], creator.os),
+			osFixed: true,
 		});
 	} catch (err) {
 		if (!(err instanceof StorageError) || err.failure !== "conflict") throw err;
@@ -1002,7 +1016,7 @@ export function hosted(
 			},
 		},
 		create: {
-			async create(caller, input) {
+			async create(caller, input, os) {
 				let parts = input.repository.split("/");
 				if (parts.length !== 2 || !parts[0] || !parts[1]) return { kind: "forbidden" };
 				// A launch reaches only the documents it was started for, never a new one.
@@ -1014,6 +1028,7 @@ export function hosted(
 				let outcome = await createDocument(auth, callbacks, {
 					user: caller.user,
 					repository,
+					os,
 					...(caller.signal ? { signal: caller.signal } : {}),
 				}, input);
 				if (outcome.kind !== "created" && outcome.kind !== "replayed") return outcome;
@@ -1363,6 +1378,7 @@ export function hosted(
 									? { modelChoice: () => callbacks.modelChoice!(source.id, caller.user.id) }
 									: {}),
 								createdFrom: source.id,
+								os: req.arguments.os ?? "linux",
 								...(caller.signal ? { signal: caller.signal } : {}),
 							}, prepared.input);
 							if (created.kind === "conflict") {
@@ -1557,9 +1573,8 @@ export function hosted(
 				documentNeeds: {
 					// A Planner's launch token reaches only its own document (`locateDocument`).
 					async set(caller: HostedCaller, input: SetDocumentNeedsInput) {
-						let needs;
 						try {
-							needs = checkedNeeds(input.needs);
+							checkedNeeds(input.needs);
 						} catch (error) {
 							if (!(error instanceof ExperimentError)) throw error;
 							return { kind: "invalid-needs" as const, message: error.message };
@@ -1567,9 +1582,13 @@ export function hosted(
 						let access = await writableChannel(caller, input.id);
 						if (access.kind !== "allowed") return access;
 						if (access.channel.archivedAt) return { kind: "archived" as const };
-						let saved = await auth.storage.channels.setNeeds({ id: access.channel.id, needs });
-						if (saved.changed) await callbacks.onNeedsChanged?.(saved.channel);
-						return { kind: "set" as const, needs: saved.channel.needs ?? [] };
+						let set = await (callbacks.setNeeds
+							?? ((channel, needs) => setDocumentNeeds(auth.storage.channels, channel, needs)))(
+								access.channel,
+								input.needs,
+							);
+						if (set.kind === "os-fixed") return set;
+						return { kind: "set" as const, needs: set.channel.needs ?? [] };
 					},
 				},
 				planStates: {

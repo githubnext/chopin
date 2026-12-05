@@ -26,6 +26,7 @@ import type {
 	ChannelDecisionCount,
 	ChannelDelete,
 	ChannelNeedsInput,
+	ChannelNeedsResult,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -55,6 +56,7 @@ import type {
 	DocumentVersion,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
+	FixChannelOsInput,
 	JsonValue,
 	Lease,
 	LeasePeek,
@@ -473,8 +475,16 @@ export interface ChannelStore {
 	rename(channel: RenameChannel): Promise<RenameResult>;
 	/** Sets Full width. Refused for an archived document, as a rename is. */
 	setFullWidth(input: ChannelWidthInput): Promise<RenameResult>;
-	/** Replace the capability labels a document needs; an archived one is refused. */
-	setNeeds(input: ChannelNeedsInput): Promise<RenameResult>;
+	/**
+	 * Replace the capability labels a document needs; an archived one is refused. Left as they were,
+	 * `refused`, where they would change the `os:` labels of a document whose OS is fixed.
+	 */
+	setNeeds(input: ChannelNeedsInput): Promise<ChannelNeedsResult>;
+	/**
+	 * Fixes a document's OS from now on (`ChannelRecord.osFixed`), on the one it runs on now; nothing
+	 * changes where it is fixed already. An archived one is fixed too.
+	 */
+	fixOs(input: FixChannelOsInput): Promise<RenameResult>;
 	/**
 	 * Records that a writer reset the document's Planner at `now`, or a moment after the last reset,
 	 * so each reset reads as a new one. A machine removes its Planner's disk made before it.

@@ -400,6 +400,28 @@ describe("channel routes", () => {
 		);
 	});
 
+	it("creates a document on the OS asked, the pool's default unless it names one, still open to change", async () => {
+		let { router, storage, cookie } = await setup();
+		let create = (body: Record<string, unknown>) =>
+			router.handle(request("/api/repositories/octo-org/score/channels", cookie, {
+				method: "POST",
+				headers: { "content-type": "application/json", origin: "https://chopin.test" },
+				body: JSON.stringify(body),
+			}));
+		let windows = await create({ title: "Desktop app", os: "windows" });
+		expect(windows!.status).toBe(201);
+		let id = (await windows!.json()).channel.id;
+		let stored = await storage.channels.get(id);
+		expect(stored?.needs).toEqual(["os:windows"]);
+		// Its Planner hasn't started: its OS may change until it does.
+		expect(stored?.osFixed).toBeUndefined();
+		let plain = await create({ title: "Server app" });
+		expect((await storage.channels.get((await plain!.json()).channel.id))?.needs).toBeUndefined();
+		let refused = await create({ title: "Mac app", os: "macos" });
+		expect(refused!.status).toBe(400);
+		expect(await refused!.json()).toEqual({ error: "os must be linux or windows" });
+	});
+
 	it("exposes child parents without accepting them on top-level creation", async () => {
 		let { router, storage, cookie, now } = await setup();
 		let parent = await createChannel(storage, now, "Research parent");

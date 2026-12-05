@@ -6,12 +6,11 @@ import {
 	live,
 	nothingStarted,
 	plannerUnsaved,
+	POOL_RUNNER_CLOSING_SAVE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
-	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
-	POOL_RUNNER_SWITCH_SAVE_MS,
 	POOL_RUNNER_UNSAVED_MS,
 	restore,
 	spareRunner,
@@ -162,7 +161,7 @@ describe("a pool runner", () => {
 				{ type: "tick" },
 			]],
 			"max-life": [...build, [POOL_RUNNER_MAX_LIFE_MS, { type: "tick" }]],
-			"os-switch": [...planner, [120_000, { type: "os-changed", covered: false }]],
+			"needs-change": [...planner, [120_000, { type: "needs-changed", covered: false }]],
 			drain: [...planner, [120_000, { type: "drained" }]],
 			gone: [...planner, [120_000, { type: "gone", why: "lost" }]],
 			"start-deadline": [[0, { ...LEASE, kind: "planner" }], [
@@ -174,7 +173,7 @@ describe("a pool runner", () => {
 		let after: Array<[number, RunnerEvent]> = [
 			[POOL_RUNNER_MAX_LIFE_MS + 1, { type: "tick" }],
 			[POOL_RUNNER_MAX_LIFE_MS + 2, { type: "drained" }],
-			[POOL_RUNNER_MAX_LIFE_MS + 3, { type: "os-changed", covered: false }],
+			[POOL_RUNNER_MAX_LIFE_MS + 3, { type: "needs-changed", covered: false }],
 			[POOL_RUNNER_MAX_LIFE_MS + 4, { type: "gone", why: "revoked" }],
 			[POOL_RUNNER_MAX_LIFE_MS + 5, { type: "tick" }],
 		];
@@ -248,7 +247,7 @@ describe("a pool runner", () => {
 	test("is spent only once storage says so: a spend that fails leaves it its document's, still owed (H3)", () => {
 		let closing = run([
 			[0, { ...LEASE, kind: "run" }],
-			[1, { type: "os-changed", covered: false }],
+			[1, { type: "needs-changed", covered: false }],
 			[2, { type: "run-ended" }],
 		]).state;
 		expect(owed(closing)).toEqual(["revoke-credentials", "persist-spend"]);
@@ -269,23 +268,23 @@ describe("a pool runner", () => {
 		expect(live(spent)).toBe(false);
 	});
 
-	test("counts a Planner that has run no turn as saved: an OS switch stops it at once (C2)", () => {
+	test("counts a Planner that has run no turn as saved: a needs change stops it at once (C2)", () => {
 		let { state, effects } = run([
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],
-			[1, { type: "os-changed", covered: false }],
+			[1, { type: "needs-changed", covered: false }],
 			[1, { type: "effect-done", effect: "end-planner-copy", ok: true }],
 		]);
 		expect(effects).toContain("end-planner-copy");
 		expect(spendDone(state).state.vm).toBe("spent");
 	});
 
-	test("stops a closing runner's Planner that never saves after the bound for why it closes, saying what was dropped", () => {
+	test("stops a closing runner's Planner that never saves after the save bound, whatever closed it, saying what was dropped", () => {
 		for (
 			let [why, event, bound] of [
-				["os-switch", { type: "os-changed", covered: false }, POOL_RUNNER_SWITCH_SAVE_MS],
-				["max-life", { type: "tick" }, POOL_RUNNER_MAXLIFE_SAVE_MS],
-				["drain", { type: "drained" }, POOL_RUNNER_MAXLIFE_SAVE_MS],
+				["needs-change", { type: "needs-changed", covered: false }, POOL_RUNNER_CLOSING_SAVE_MS],
+				["max-life", { type: "tick" }, POOL_RUNNER_CLOSING_SAVE_MS],
+				["drain", { type: "drained" }, POOL_RUNNER_CLOSING_SAVE_MS],
 			] as const
 		) {
 			let at = why === "max-life" ? POOL_RUNNER_MAX_LIFE_MS : 20;
@@ -316,7 +315,7 @@ describe("a pool runner", () => {
 	});
 
 	test("starts no turn while it closes, and holds one asked: its Planner stops once saved (g, C1)", () => {
-		let closing = run([...turned(), [20, { type: "os-changed", covered: false }]]).state;
+		let closing = run([...turned(), [20, { type: "needs-changed", covered: false }]]).state;
 		let asked = step(closing, { type: "turn-asked" }, 21);
 		expect(asked.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
 		expect(step(asked.state, { type: "turn-started" }, 22).state.planner).toBe("idle");
@@ -332,7 +331,7 @@ describe("a pool runner", () => {
 		expect(begun.effects).toEqual([]);
 		expect(begun.state).toMatchObject({ vm: "open", planner: "running-turn", saved: false });
 		// A close before it is sent keeps it, to its end.
-		let closed = step(begun.state, { type: "os-changed", covered: false }, 2).state;
+		let closed = step(begun.state, { type: "needs-changed", covered: false }, 2).state;
 		expect(closed).toMatchObject({ vm: "closing", planner: "running-turn", stopping: false });
 		// Its life up by the clock, with no tick yet: it closes in the same step, and holds the turn.
 		let late = step(attached, { type: "turn-begin" }, POOL_RUNNER_MAX_LIFE_MS);
@@ -340,7 +339,7 @@ describe("a pool runner", () => {
 		expect(late.effects.map(effect => effect.type)).toContain("hold-turn");
 		expect(late.effects.map(effect => effect.type)).toContain("end-planner-copy");
 		// Closing already: held.
-		let closing = run([...turned(), [20, { type: "os-changed", covered: false }]]).state;
+		let closing = run([...turned(), [20, { type: "needs-changed", covered: false }]]).state;
 		let held = step(closing, { type: "turn-begin" }, 21);
 		expect(held.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
 		expect(held.state.planner).toBe("idle");
@@ -388,7 +387,7 @@ describe("a pool runner", () => {
 		let closing = run([
 			[0, { ...LEASE, kind: "run" }],
 			[1, { type: "run-started" }],
-			[2, { type: "os-changed", covered: false }],
+			[2, { type: "needs-changed", covered: false }],
 		]);
 		expect(closing.state.vm).toBe("closing");
 		expect(closing.effects).not.toContain("persist-spend");
@@ -440,7 +439,7 @@ describe("a pool runner", () => {
 		let closing = run([
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],
-			[1, { type: "os-changed", covered: false }],
+			[1, { type: "needs-changed", covered: false }],
 			[2, { type: "effect-done", effect: "end-planner-copy", ok: false }],
 		]).state;
 		expect(closing).toMatchObject({ vm: "closing", stopping: true, copies: 1 });
@@ -463,7 +462,7 @@ describe("a pool runner", () => {
 		let closing = run([
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: false }],
-			[1, { type: "os-changed", covered: false }],
+			[1, { type: "needs-changed", covered: false }],
 		]).state;
 		let left = step(closing, { type: "planner-left" }, 2).state;
 		expect(left).toMatchObject({ planner: "none", stopping: false, copies: 0 });
@@ -484,7 +483,7 @@ describe("a pool runner", () => {
 				POOL_RUNNER_RELEASE_MS,
 				POOL_RUNNER_UNSAVED_MS,
 				POOL_RUNNER_MAX_LIFE_MS,
-				POOL_RUNNER_MAX_LIFE_MS + POOL_RUNNER_MAXLIFE_SAVE_MS,
+				POOL_RUNNER_MAX_LIFE_MS + POOL_RUNNER_CLOSING_SAVE_MS,
 				hours13,
 			].map(at => [at + 10, { type: "tick" }] as [number, RunnerEvent]),
 			running,
@@ -504,10 +503,10 @@ describe("a pool runner", () => {
 		// The turn ends unsaved at 13 hours: its save window counts from then.
 		let end = hours13 + 20;
 		let ended = run([[end, { type: "turn-ended" }]], late.state).state;
-		expect(step(ended, { type: "tick" }, end + POOL_RUNNER_MAXLIFE_SAVE_MS - 1).state.stopping)
+		expect(step(ended, { type: "tick" }, end + POOL_RUNNER_CLOSING_SAVE_MS - 1).state.stopping)
 			.toBe(false);
 		expect(
-			step(ended, { type: "tick" }, end + POOL_RUNNER_MAXLIFE_SAVE_MS).effects.map(e => e.type),
+			step(ended, { type: "tick" }, end + POOL_RUNNER_CLOSING_SAVE_MS).effects.map(e => e.type),
 		).toEqual(["end-planner-copy", "notice"]);
 		// Saved, its Planner stops at once; the runner is spent only once the build ends too.
 		let saved = run([
@@ -618,7 +617,7 @@ describe("a pool runner", () => {
 			connected: true,
 		}, 0);
 		// Its document's OS changed meanwhile: it closes before what runs there is known.
-		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		let closing = step(restored, { type: "needs-changed", covered: false }, 1).state;
 		expect(closing.vm).toBe("closing");
 		let adopted = step(closing, { type: "adopt", kind: "run" }, 2).state;
 		expect(adopted.runs).toBe(1);
@@ -642,9 +641,9 @@ describe("a pool runner", () => {
 		}, 0);
 		let back = step(restored, { type: "planner-attached", saved: false }, 1).state;
 		expect(back).toMatchObject({ planner: "idle", saved: false });
-		let closing = step(back, { type: "os-changed", covered: false }, 2);
+		let closing = step(back, { type: "needs-changed", covered: false }, 2);
 		expect(closing.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
-		let bound = step(closing.state, { type: "tick" }, 2 + POOL_RUNNER_SWITCH_SAVE_MS);
+		let bound = step(closing.state, { type: "tick" }, 2 + POOL_RUNNER_CLOSING_SAVE_MS);
 		expect(bound.effects.map(effect => effect.type)).toEqual(["end-planner-copy", "notice"]);
 	});
 
@@ -655,7 +654,7 @@ describe("a pool runner", () => {
 			draining: false,
 			connected: true,
 		}, 0);
-		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		let closing = step(restored, { type: "needs-changed", covered: false }, 1).state;
 		let back = step(closing, { type: "planner-attached", saved: true, turn: "running" }, 2);
 		expect(back.state).toMatchObject({ vm: "closing", planner: "running-turn" });
 		expect(back.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
@@ -671,7 +670,7 @@ describe("a pool runner", () => {
 			draining: false,
 			connected: true,
 		}, 0);
-		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		let closing = step(restored, { type: "needs-changed", covered: false }, 1).state;
 		let back = step(closing, { type: "planner-attached", saved: true, turn: "idle" }, 2).state;
 		let ended = step(back, { type: "effect-done", effect: "end-planner-copy", ok: true }, 2);
 		expect(ended.state.vm).toBe("closing");
@@ -689,7 +688,7 @@ describe("a pool runner", () => {
 			draining: false,
 			connected: true,
 		}, 0);
-		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		let closing = step(restored, { type: "needs-changed", covered: false }, 1).state;
 		let back = step(closing, { type: "planner-attached", saved: true, turn: "idle" }, 2);
 		expect(back.effects.map(effect => effect.type)).toContain("end-planner-copy");
 		let ended = step(back.state, { type: "effect-done", effect: "end-planner-copy", ok: true }, 3);
@@ -785,7 +784,7 @@ describe("a pool runner", () => {
 			connected: true,
 		}, 0);
 		expect(adoptable(restored)).toBe(true);
-		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
+		let closing = step(restored, { type: "needs-changed", covered: false }, 1).state;
 		expect(step(closing, { type: "planner-reported" }, 2).effects).toEqual([
 			{ type: "adopt-reported", lease: { key: "document:d", document: "d", userId: "u" } },
 		]);
@@ -794,11 +793,11 @@ describe("a pool runner", () => {
 	});
 
 	test("says honestly what was dropped: files known unsaved, or, after a restart, files it couldn't tell were saved", () => {
-		let known = run([...turned(), [20, { type: "os-changed", covered: false }]]).state;
-		expect(step(known, { type: "tick" }, 10 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual({
+		let known = run([...turned(), [20, { type: "needs-changed", covered: false }]]).state;
+		expect(step(known, { type: "tick" }, 10 + POOL_RUNNER_CLOSING_SAVE_MS).effects).toContainEqual({
 			type: "notice",
 			notice: "unsaved-dropped",
-			why: "os-switch",
+			why: "needs-change",
 			document: "d",
 		});
 		let restored = restore({
@@ -808,17 +807,19 @@ describe("a pool runner", () => {
 			connected: true,
 		}, 0);
 		let back = step(restored, { type: "planner-attached", saved: false }, 1).state;
-		let closing = step(back, { type: "os-changed", covered: false }, 2).state;
-		expect(step(closing, { type: "tick" }, 1 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual({
-			type: "notice",
-			notice: "unconfirmed-dropped",
-			why: "os-switch",
-			document: "d",
-		});
+		let closing = step(back, { type: "needs-changed", covered: false }, 2).state;
+		expect(step(closing, { type: "tick" }, 1 + POOL_RUNNER_CLOSING_SAVE_MS).effects).toContainEqual(
+			{
+				type: "notice",
+				notice: "unconfirmed-dropped",
+				why: "needs-change",
+				document: "d",
+			},
+		);
 		// A turn of it that ends since is known unsaved; one flushed is saved.
 		let ran = step(step(back, { type: "turn-started" }, 3).state, { type: "turn-ended" }, 4).state;
-		let closed = step(ran, { type: "os-changed", covered: false }, 5).state;
-		expect(step(closed, { type: "tick" }, 4 + POOL_RUNNER_SWITCH_SAVE_MS).effects).toContainEqual(
+		let closed = step(ran, { type: "needs-changed", covered: false }, 5).state;
+		expect(step(closed, { type: "tick" }, 4 + POOL_RUNNER_CLOSING_SAVE_MS).effects).toContainEqual(
 			expect.objectContaining({ notice: "unsaved-dropped" }),
 		);
 		expect(step(back, { type: "saved", flushed: true }, 3).state.savedUnknown).toBeUndefined();

@@ -1072,8 +1072,7 @@ test("the composer's OS menu sets only a document's OS, keeping its other needs,
 	expect(await set({ needs: ["tool:verus"] })).toEqual({ needs: ["tool:verus"] });
 	expect(await set({ os: "windows" })).toEqual({ needs: ["tool:verus", "os:windows"] });
 	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "windows" });
-	// Linux, the pool's default, asks for no OS, so a person's own machine of any OS still takes it.
-	expect(await set({ os: "linux" })).toEqual({ needs: ["tool:verus"] });
+	expect(await set({ os: "linux" })).toEqual({ needs: ["tool:verus", "os:linux"] });
 	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "linux" });
 	expect(told).toEqual(Array(3).fill(context.documentId));
 	// Unchanged, nothing is said.
@@ -1083,6 +1082,46 @@ test("the composer's OS menu sets only a document's OS, keeping its other needs,
 	// A server without a pool says nothing of runners.
 	let solo = await setup();
 	expect(await solo.runtime.runnerStatus(solo.documentId)).toBeUndefined();
+});
+
+test("a document's OS is fixed once its Planner starts: another is refused with 409 os-fixed, and its other needs stay editable", async () => {
+	let told: string[] = [];
+	let context = await setup(undefined, {
+		operators: ["alice"],
+		runnerChanged: id => told.push(id),
+	});
+	let id = context.documentId;
+	let put = (body: unknown) =>
+		send(context, "PUT", `/api/documents/${id}/needs`, { body, cookie: context.alice.cookie });
+	// Until its Planner starts, either OS may be chosen.
+	expect(await (await put({ os: "windows" })).json()).toEqual({ needs: ["os:windows"] });
+	expect(await (await put({ needs: [] })).json()).toEqual({ needs: [] });
+	told.length = 0;
+	// Its Planner starts: its OS, the pool's default, is fixed and named, and its people hear it.
+	await context.runtime.fixOs(id);
+	expect((await context.storage.channels.get(id))?.needs).toEqual(["os:linux"]);
+	expect(await context.runtime.runnerStatus(id)).toEqual({ os: "linux", fixed: true });
+	expect(told).toEqual([id]);
+	await context.runtime.fixOs(id);
+	expect(told).toEqual([id]);
+	let message = "This Planner runs on Linux. To use Windows, start a new Planner.";
+	for (
+		let body of [{ os: "windows" }, { needs: ["os:windows"] }, {
+			needs: ["os:linux", "os:windows"],
+		}]
+	) {
+		let refused = await put(body);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({ error: message, code: "os-fixed" });
+	}
+	expect((await context.storage.channels.get(id))?.needs).toEqual(["os:linux"]);
+	// Other needs change; a list naming no OS keeps it, and naming its own changes nothing.
+	expect(await (await put({ needs: ["tool:verus"] })).json()).toEqual({
+		needs: ["tool:verus", "os:linux"],
+	});
+	expect(await (await put({ needs: [] })).json()).toEqual({ needs: ["os:linux"] });
+	expect(await (await put({ os: "linux" })).json()).toEqual({ needs: ["os:linux"] });
+	expect(await context.runtime.runnerStatus(id)).toEqual({ os: "linux", fixed: true });
 });
 
 test("an investigation runs on a pool machine for whoever asked for it; scoped claims publish", async () => {
@@ -3975,6 +4014,7 @@ test("a launch's MCP token reaches Chopin's tools only for its own documents, wh
 		await adapter.create!.create(
 			(await caller(planner.token))!,
 			{ repository: "org/repo" } as never,
+			"linux",
 		),
 	).toEqual({ kind: "forbidden" });
 	// The Planner stopped on the machine: its credential is gone, and so is the token's reach.

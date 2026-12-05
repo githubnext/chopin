@@ -347,6 +347,43 @@ describe("orchestrate", () => {
 		expect(context.indexed.map(item => item.create)).toEqual([false, false]);
 	});
 
+	test("open makes each document on the OS it names, Linux by default, fixed from creation, and list says which", async () => {
+		let context = await fixture();
+		let [linux, windows] = await context.open(
+			piece("server-side", "Server"),
+			{ ...piece("desktop-app", "Desktop"), os: "windows" },
+		);
+		expect(await context.storage.channels.get(linux!.id)).toMatchObject({
+			needs: ["os:linux"],
+			osFixed: true,
+		});
+		expect(await context.storage.channels.get(windows!.id)).toMatchObject({
+			needs: ["os:windows"],
+			osFixed: true,
+		});
+		let listed = await context.call({ operation: "list" });
+		if (!listed.ok || listed.operation !== "list") throw new Error("list failed");
+		expect(byTitle(listed.documents).map(({ title, os }) => ({ title, os }))).toEqual([
+			{ title: "Desktop", os: "windows" },
+			{ title: "Server", os: "linux" },
+		]);
+		// A retry naming another OS is another request: the document made stays as it is.
+		let again = await context.call({
+			operation: "open",
+			documents: [{ ...piece("server-side", "Server"), os: "windows" }],
+		});
+		expect(again).toMatchObject({
+			ok: true,
+			documents: [{ ok: false, reason: "idempotency-conflict" }],
+		});
+		expect(() =>
+			orchestrateArguments({
+				operation: "open",
+				documents: [{ ...piece("mac-desktop", "Mac"), os: "macos" }],
+			})
+		).toThrow("os must be");
+	});
+
 	test("list reports what this document created, with each Planner, open Decisions and build", async () => {
 		let context = await fixture();
 		let [login, checkout] = await context.open(
@@ -367,6 +404,7 @@ describe("orchestrate", () => {
 				id: checkout!.id,
 				title: "Checkout",
 				url: checkout!.url,
+				os: "linux",
 				planner: "stopped",
 				openDecisions: 0,
 				build: "built",
@@ -375,6 +413,7 @@ describe("orchestrate", () => {
 				id: login!.id,
 				title: "Login",
 				url: login!.url,
+				os: "linux",
 				planner: "working",
 				openDecisions: 0,
 				build: "not built",
@@ -1002,6 +1041,7 @@ function documents(planner: PlannerState): CreatedDocumentState[] {
 		id: "D1",
 		title: "Login | sign in",
 		url: "https://chopin.test/documents/octo/app/login",
+		os: "linux",
 		planner,
 		openDecisions: 2,
 		build: "not built",

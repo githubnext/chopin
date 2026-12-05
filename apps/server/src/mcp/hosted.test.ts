@@ -248,10 +248,14 @@ describe("the hosted MCP adapter", () => {
 			onChannelCreated: channel => created.push(`${channel.repositoryId} ${channel.id}`),
 		});
 		let caller = (await adapter.caller(request("Bearer allowed")))!;
-		expect(await adapter.create!.create(caller, creation)).toMatchObject({ kind: "created" });
+		expect(await adapter.create!.create(caller, creation, "linux")).toMatchObject({
+			kind: "created",
+		});
 		let id = deterministicChannelId("R_score", creation.idempotencyKey);
 		expect(created).toEqual([`R_score ${id}`]);
-		expect(await adapter.create!.create(caller, creation)).toMatchObject({ kind: "replayed" });
+		expect(await adapter.create!.create(caller, creation, "linux")).toMatchObject({
+			kind: "replayed",
+		});
 		expect(created).toEqual([`R_score ${id}`]);
 	});
 
@@ -260,7 +264,7 @@ describe("the hosted MCP adapter", () => {
 		context.github.repositoryValue.permissions.push = true;
 		let initial = hosted(context.auth);
 		let caller = (await initial.caller(request("Bearer allowed")))!;
-		let created = await initial.create!.create(caller, creation);
+		let created = await initial.create!.create(caller, creation, "linux");
 		expect(created.kind).toBe("created");
 		let id = deterministicChannelId("R_score", creation.idempotencyKey);
 		let load = context.storage.collaboration.load;
@@ -274,7 +278,7 @@ describe("the hosted MCP adapter", () => {
 			return snapshot;
 		};
 		let api = hosted(context.auth);
-		expect(await api.create!.create(caller, creation)).toMatchObject({ kind: "replayed" });
+		expect(await api.create!.create(caller, creation, "linux")).toMatchObject({ kind: "replayed" });
 		expect(await context.storage.channels.get(id)).toBeUndefined();
 	});
 
@@ -647,7 +651,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		let result = await adapter.create.create(caller, creation);
+		let result = await adapter.create.create(caller, creation, "linux");
 		expect(result.kind).toBe("created");
 		if (result.kind !== "created") return;
 		expect(result.document.id[14]).toBe("5");
@@ -882,7 +886,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		expect(await adapter.create.create(caller, creation)).toEqual({ kind: "forbidden" });
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({ kind: "forbidden" });
 		expect((await context.storage.channels.scan("R_score", 10)).channels).toEqual([]);
 	});
 
@@ -897,7 +901,7 @@ describe("the hosted MCP adapter", () => {
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
 
-		let first = await adapter.create.create(caller, creation);
+		let first = await adapter.create.create(caller, creation, "linux");
 		expect(first.kind).toBe("created");
 		if (first.kind !== "created") return;
 		let archived = await context.storage.channels.archive({
@@ -905,7 +909,7 @@ describe("the hosted MCP adapter", () => {
 			now: context.now,
 			lease: await testLease(context.storage),
 		});
-		expect(await adapter.create.create(caller, creation)).toEqual({
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({
 			kind: "replayed",
 			document: {
 				...createdDocument(first.document.id),
@@ -915,6 +919,28 @@ describe("the hosted MCP adapter", () => {
 		});
 		expect((await context.storage.channels.get(first.document.id))?.archivedAt)
 			.toEqual(archived.channel.archivedAt);
+	});
+
+	it("creates the document's Planner on the OS asked, fixed from creation, and refuses a retry naming another", async () => {
+		let context = setup();
+		context.github.repositoryValue = {
+			...context.github.repositoryValue,
+			permissions: { pull: true, push: true, admin: false },
+		};
+		let adapter = hosted(context.auth);
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller) throw new Error("test caller was not authenticated");
+		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
+		let made = await adapter.create.create(caller, creation, "windows");
+		if (made.kind !== "created") throw new Error(`creation was ${made.kind}`);
+		expect(await context.storage.channels.get(made.document.id)).toMatchObject({
+			needs: ["os:windows"],
+			osFixed: true,
+		});
+		expect(await adapter.create.create(caller, creation, "windows")).toMatchObject({
+			kind: "replayed",
+		});
+		expect(await adapter.create.create(caller, creation, "linux")).toEqual({ kind: "conflict" });
 	});
 
 	it("rejects changed content under an accepted idempotency key", async () => {
@@ -927,14 +953,14 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		await adapter.create.create(caller, creation);
+		await adapter.create.create(caller, creation, "linux");
 
 		expect(
 			await adapter.create.create(caller, {
 				...creation,
 				fingerprint: "changed-request",
 				title: "Changed title",
-			}),
+			}, "linux"),
 		).toEqual({ kind: "conflict" });
 	});
 
@@ -948,7 +974,7 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		await adapter.create.create(caller, creation);
+		await adapter.create.create(caller, creation, "linux");
 
 		expect(
 			await adapter.create.create(caller, {
@@ -956,7 +982,7 @@ describe("the hosted MCP adapter", () => {
 				idempotencyKey: "another-request",
 				fingerprint: "another-request",
 				title: creation.title.toUpperCase(),
-			}),
+			}, "linux"),
 		).toMatchObject({ kind: "created" });
 	});
 
@@ -1125,7 +1151,7 @@ describe("the hosted MCP adapter", () => {
 		let caller = await adapter.caller(request("Bearer allowed"));
 		if (!caller) throw new Error("test caller was not authenticated");
 		if (!adapter.create) throw new Error("hosted creation adapter is unavailable");
-		let result = await adapter.create.create(caller, creation);
+		let result = await adapter.create.create(caller, creation, "linux");
 		if (result.kind !== "created") throw new Error("test plan was not created");
 		let lease = await context.storage.leases.acquire("writer", "mcp-test", 60_000);
 		if (!lease) throw new Error("could not acquire test lease");

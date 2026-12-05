@@ -90,7 +90,14 @@ import {
 	tenantKeys as remoteTenantKeys,
 	virtualMachine,
 } from "./pool-attestation";
-import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
+import {
+	lacking,
+	osOf as documentOs,
+	POOL_DEFAULT_NEEDS,
+	poolNeeds,
+	setDocumentNeeds,
+	withOs,
+} from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
 import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
 import {
@@ -1229,7 +1236,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let poolCores: Record<RunnerOs, number> = { linux: 8, windows: 8 };
 	/** The OS a pool launch of a document with `needs` runs: Windows where they ask, else Linux. */
 	function osOf(needs: readonly string[] | undefined): RunnerOs {
-		return needsOnPool(needs).includes("os:windows") ? "windows" : "linux";
+		return documentOs(needs, options.poolDefaultNeeds);
 	}
 	/**
 	 * Documents whose runner was released, idle: their Planner waits for no machine until a turn asks
@@ -1388,8 +1395,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether a runner takes nothing new of its document now: it closes, its machine is gone, or its
-	 * life is up, whether or not a settle has told it yet (`closingAt`). An OS switch it hears from
-	 * the settle that saving the document's needs waits for (`needsChanged`).
+	 * life is up, whether or not a settle has told it yet (`closingAt`). A change of what its
+	 * document needs it hears from the settle that saving them waits for (`needsChanged`).
 	 */
 	function closing(machineId: string) {
 		let state = runners().get(machineId);
@@ -5128,7 +5135,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
 	 * pool launch of it, such as os:windows or tool:verus; an empty list needs none. With `{ os }`
-	 * instead, as the composer's OS menu sends, only its OS changes and the rest are kept.
+	 * instead, as the composer's OS menu sends, only its OS changes and the rest are kept. Once its
+	 * Planner has started its OS is fixed: another is refused, `409 os-fixed` (`setNeeds`).
 	 */
 	route("PUT", "/api/documents/:id/needs", async (request, params) => {
 		let { channel } = await access(await auth.sessions.authenticate(request), params.id, true);
@@ -5136,13 +5144,45 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ needs: z.array(z.string().max(100)).max(64) }).strict(),
 			z.object({ os: z.enum(["linux", "windows"]) }).strict(),
 		]).parse(await body(request));
-		let saved = await auth.storage.channels.setNeeds({
-			id: channel.id,
-			needs: checkedNeeds("needs" in asked ? asked.needs : withOs(channel.needs ?? [], asked.os)),
-		});
-		if (saved.changed) await needsChanged(saved.channel);
-		return json({ needs: saved.channel.needs ?? [] });
+		let set = await setNeeds(
+			channel,
+			"needs" in asked ? asked.needs : withOs(channel.needs ?? [], asked.os),
+		);
+		if (set.kind === "os-fixed") return json({ error: set.message, code: "os-fixed" }, 409);
+		return json({ needs: set.channel.needs ?? [] });
 	});
+	/**
+	 * A document's needs replaced by what was `asked`, as every way of setting them does: its OS kept
+	 * once it is fixed, and another refused (`os-fixed`). What of it the pool holds hears the change.
+	 */
+	async function setNeeds(channel: ChannelRecord, asked: readonly string[]) {
+		let set = await setDocumentNeeds(
+			auth.storage.channels,
+			channel,
+			asked,
+			options.poolDefaultNeeds,
+		);
+		if (set.kind === "set" && set.changed) await needsChanged(set.channel);
+		return set;
+	}
+	/**
+	 * A document's Planner starts (its first message to it, or its first turn, `runnerTurnStart`):
+	 * its OS is fixed on the one it runs on now, named in its needs, so a change of the pool's default
+	 * moves it nowhere either. Only a new Planner runs on another. Its people hear it
+	 * (`session:runner`). A child's Planner is its root's.
+	 */
+	async function fixOs(documentId: string): Promise<void> {
+		let channel = await auth.storage.channels.get(documentId);
+		if (channel?.parentChannelId) {
+			channel = await auth.storage.channels.get(channel.parentChannelId);
+		}
+		if (!channel || channel.osFixed) return;
+		let fixed = await auth.storage.channels.fixOs({
+			id: channel.id,
+			fallback: options.poolDefaultNeeds ?? POOL_DEFAULT_NEEDS,
+		});
+		if (fixed.changed) options.runnerChanged?.(channel.id);
+	}
 	/**
 	 * A document's needs changed: what of it waits in the pool's line needs them, its machines poll
 	 * again, so a Planner on one that no longer has them moves, and what its people are told of its
@@ -5161,7 +5201,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Where this server runs a pool (it has operators), a document's runner as its people see it: the
-	 * OS it runs (Windows when the document's needs ask for it, else the pool's default), and how far
+	 * OS it runs (Windows when the document's needs ask for it, else the pool's default), whether that
+	 * OS is fixed (`fixed`: its Planner has started, or an agent made it), and how far
 	 * the runner its next launch will use has come (`phase`), none while the document has no work on
 	 * the pool and no runner:
 	 * - `ready`: its open runner, where a launch of it has started;
@@ -5175,6 +5216,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function runnerStatus(documentId: string): Promise<
 		| {
 			os: "linux" | "windows";
+			fixed?: true;
 			phase?: "waiting" | "starting" | "connecting" | "ready";
 			position?: number;
 			reason?: RunnerReason;
@@ -5185,6 +5227,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel) return undefined;
 		let os = osOf(channel.needs);
+		let said = { os, ...(channel.osFixed ? { fixed: true as const } : {}) };
 		await readPoolRunners();
 		let open = [...runners()].find(([machineId, state]) =>
 			runnerDocument(state) === documentId && !closing(machineId)
@@ -5231,10 +5274,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		// Its Planner waits, held back by the pool's start breaker: it asks for no VM, so has no place.
 		if (phase === "none" && breakerHolds(documentId)) {
-			return { os, phase: "waiting", reason: "pool-start-paused" };
+			return { ...said, phase: "waiting", reason: "pool-start-paused" };
 		}
-		if (phase === "none") return { os };
-		if (phase !== "waiting") return { os, phase };
+		if (phase === "none") return said;
+		if (phase !== "waiting") return { ...said, phase };
 		// Unschedulable, not silent: the pool has no VM of its OS at all, not even one being made; or
 		// none made at the size its OS's runners are made at now, as until the next pool deploy after
 		// an operator changes it.
@@ -5247,7 +5290,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			? "no-machine-of-size"
 			: undefined;
 		return {
-			os,
+			...said,
 			phase,
 			position: runnerPosition(phase, place),
 			...(reason ? { reason } : {}),
@@ -5287,18 +5330,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return runnerDocument(runnerOf(machineId)) === documentId ? machineId : undefined;
 	}
 	/**
-	 * Before a turn starts on a document's attached Planner, on its runner: one step of the runner,
-	 * under the line's lock, decides it (`turn-begin`). `held` where the runner starts nothing new now;
-	 * else the runner counts it as running from then, so a close that comes before it is sent keeps
-	 * it to its end. Its start is then stored, after every change of the record asked before, so a
-	 * restart in the middle of it, or before its client says it saved, never reads a saved state from
-	 * before it: `unrecorded`, and the turn doesn't start, where storage can't. A turn of the
-	 * Planner's own begins its next turn; a background job's only makes its files unsaved.
+	 * Before a turn starts on a document's attached Planner, its OS is fixed (`fixOs`); then, on its
+	 * runner, one step of the runner, under the line's lock, decides it (`turn-begin`). `held` where
+	 * the runner starts nothing new now; else the runner counts it as running from then, so a close
+	 * that comes before it is sent keeps it to its end. Its start is then stored, after every change
+	 * of the record asked before, so a restart in the middle of it, or before its client says it
+	 * saved, never reads a saved state from before it: `unrecorded`, and the turn doesn't start,
+	 * where storage (or fixing its OS) can't. A turn of the Planner's own begins its next turn; a
+	 * background job's only makes its files unsaved.
 	 */
 	async function runnerTurnStart(
 		documentId: string,
 		start: TurnStart,
 	): Promise<"held" | "unrecorded" | undefined> {
+		// Its OS is fixed before any turn of it starts, wherever it runs, and before its runner's step
+		// reads what the document needs (`turn-begin` observes it): a runner of an OS chosen just
+		// before closes, and the turn waits for one of the OS it keeps. One whose OS can't be fixed
+		// now doesn't start.
+		let fixed = await fixOs(documentId).then(() => true, error => {
+			console.error("chopin: could not fix a document's OS as its turn starts -", error);
+			return false;
+		});
+		if (!fixed) return "unrecorded";
 		await readPoolRunners();
 		let begun = await connections.locked("pool", async () => {
 			let machineId = attachedRunner(documentId);
@@ -6522,7 +6575,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		plannerChanged,
 		plannerUsed,
 		plannerStarting,
-		needsChanged,
+		setNeeds,
+		fixOs,
 		documentsDeleted: (deleted: ChannelRecord[], login: string) =>
 			void documentsDeleted(deleted, login).catch(err =>
 				console.error("chopin: could not stop a deleted document's Planner on its machine -", err)
