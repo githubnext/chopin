@@ -8,6 +8,7 @@ import {
 
 import { sameToken } from "../auth/machines";
 import { decrypted, encrypted, imported } from "../auth/session";
+import { WriterLeaseLost } from "../storage/errors";
 import {
 	COPILOT_ANSWER_MS,
 	COPILOT_RAW_TOKEN_HEADERS,
@@ -1296,7 +1297,7 @@ export class AiCredentials {
 		try {
 			await this.#storage.aiPlaceholders.deleteLaunch(this.#lease(), launchId);
 		} catch (err) {
-			this.#endLater(launchId);
+			this.#endLater(launchId, err);
 			throw err;
 		}
 		this.#ended(launchId);
@@ -1319,7 +1320,7 @@ export class AiCredentials {
 				machineId,
 			);
 		} catch (err) {
-			this.#endLater(found.launchId);
+			this.#endLater(found.launchId, err);
 			throw err;
 		}
 		this.#ended(found.launchId);
@@ -1333,7 +1334,11 @@ export class AiCredentials {
 	}
 
 	/** Storage refused a launch's end: it stays ended here, and is ended again soon. */
-	#endLater(launchId: string): void {
+	#endLater(launchId: string, error: unknown): void {
+		if (error instanceof WriterLeaseLost) {
+			this.#unended.delete(launchId);
+			return;
+		}
 		let delay = Math.min((this.#unended.get(launchId) ?? END_RETRY_MS / 2) * 2, END_RETRY_MAX_MS);
 		this.#unended.set(launchId, delay);
 		if (this.#retrying) return;
@@ -1348,9 +1353,11 @@ export class AiCredentials {
 	async #endAgain(): Promise<void> {
 		await Promise.all(
 			[...this.#unended.keys()].map(launchId =>
-				this.end(launchId).catch(err =>
-					console.error("chopin: could not end an AI launch, and will try again -", err)
-				)
+				this.end(launchId).catch(err => {
+					if (!(err instanceof WriterLeaseLost)) {
+						console.error("chopin: could not end an AI launch, and will try again -", err);
+					}
+				})
 			),
 		);
 	}

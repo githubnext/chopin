@@ -5,7 +5,7 @@ import { documentSlug, documentSlugCandidate } from "../../channels/slug";
 import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
-import { conflict, corrupt, missing, StorageError, unavailable } from "../errors";
+import { conflict, corrupt, missing, StorageError, unavailable, WriterLeaseLost } from "../errors";
 import { migrate, verifyMigrations } from "./migrations";
 import { PostgresNavigationStore } from "./navigation";
 import { PostgresBackgroundJobStore } from "./jobs";
@@ -2535,7 +2535,7 @@ export class PostgresStorage implements StorageAdapter {
 			WHERE name = ${held.name}
 			FOR KEY SHARE
 		`;
-		if (!locked) throw conflict(`storage lease ${held.name} is no longer held`);
+		if (!locked) throw new WriterLeaseLost(held.name);
 		let [active] = await transaction<{ name: string }[]>`
 			SELECT name
 			FROM storage_leases
@@ -2544,6 +2544,6 @@ export class PostgresStorage implements StorageAdapter {
 				AND fencing = ${held.fencing}
 				AND expires_at > clock_timestamp()
 		`;
-		if (!active) throw conflict(`storage lease ${held.name} is no longer held`);
+		if (!active) throw new WriterLeaseLost(held.name);
 	}
 }

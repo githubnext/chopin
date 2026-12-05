@@ -11,6 +11,12 @@ export class StorageError extends Error {
 	}
 }
 
+export class WriterLeaseLost extends StorageError {
+	constructor(lease: string) {
+		super("conflict", `storage lease ${lease} is no longer held`);
+	}
+}
+
 export function conflict(message: string): StorageError {
 	return new StorageError("conflict", message);
 }
