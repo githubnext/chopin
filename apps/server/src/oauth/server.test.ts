@@ -2896,6 +2896,32 @@ describe("Connected apps", () => {
 			.toBe(404);
 	});
 
+	it("lists an app whose authorization named no redirect, with its one registered redirect's host", async () => {
+		let { register, handle, authorizePath, signIn, consent } = setup();
+		let clientId = await register("http://127.0.0.1:43123/callback");
+		let url = new URL(authorizePath(clientId, {}, await challengeOf(VERIFIER)), ORIGIN);
+		url.searchParams.delete("redirect_uri");
+		let bare = url.pathname + url.search;
+		let { cookie } = await signIn(bare);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...await consent(bare, cookie), decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let redeemed = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code: new URL(approved.headers.get("location")!).searchParams.get("code")!,
+				code_verifier: VERIFIER,
+			}),
+		);
+		expect(redeemed.status).toBe(200);
+		expect(await grants(handle, cookie)).toMatchObject([
+			{ name: "Atomic", redirectHost: "127.0.0.1:43123", loopback: true, thisSession: true },
+		]);
+	});
+
 	it("has no connected apps under local sign-in", async () => {
 		let { handle } = setup({
 			...CONFIG,

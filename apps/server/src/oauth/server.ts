@@ -1704,12 +1704,16 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		client: OAuthClientRecord | undefined,
 		sessionId: string,
 	) {
-		let target = new URL(grant.redirectUri);
+		// An authorization that named no redirect went to the client's one registered redirect. A
+		// redirect that can't be read still lists the grant, so the person can disconnect it.
+		let target = parsed(
+			grant.redirectUri || (client?.redirectUris.length === 1 ? client.redirectUris[0]! : ""),
+		);
 		return {
 			id: grant.id,
 			name: client?.name ?? "An unnamed app",
-			redirectHost: target.host,
-			loopback: loopback(target),
+			redirectHost: target?.host ?? "",
+			loopback: !!target && loopback(target),
 			scopes: [...grant.scopes],
 			approvedAt: grant.createdAt.toISOString(),
 			lastUsedAt: grant.usedAt.toISOString(),

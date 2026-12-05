@@ -63,6 +63,9 @@ describe("a connected app's lines", () => {
 				"en-US",
 			),
 		).toBe("Approved Dec 30, 2025 in another browser, for vscode.dev");
+		expect(approvedLine({ ...ATOMIC, loopback: false, redirectHost: "" }, NOW, "en-US")).toBe(
+			"Approved Sep 1 in another browser",
+		);
 	});
 
 	test("say when it was last used, to the hour", () => {
