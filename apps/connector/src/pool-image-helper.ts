@@ -6,12 +6,15 @@ const MAX_REPLY_BYTES = 64 * 1024;
 const HELPER_TIMEOUT_MS = 65_000;
 
 export class PoolImageReplacement extends ConnectorError {
-	constructor(reason: "paired" | "key") {
+	constructor(reason: "paired" | "pairing-conflict" | "key") {
 		super(
 			"pool-image-replacement",
-			reason === "paired"
-				? "this VM's pairing token was already used; the scaler replaces this VM"
-				: "this VM can't register its helper key any more; the scaler replaces it",
+			{
+				paired: "this VM's pairing token was already used; the scaler replaces this VM",
+				"pairing-conflict":
+					"Chopin refused to pair this VM again, and the connector did not receive a machine token. The scaler replaces this VM.",
+				key: "this VM can't register its helper key any more; the scaler replaces it",
+			}[reason],
 		);
 	}
 }

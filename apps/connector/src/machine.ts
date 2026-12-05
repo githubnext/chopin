@@ -720,9 +720,17 @@ async function imageRequest(
 			? await postResponse(address, options.body, options.token, requestSignal, undefined, "manual")
 			: await fetch(address, {
 				headers: CONNECTOR_HEADERS,
-				redirect: "error",
+				redirect: "manual",
 				signal: requestSignal,
 			});
+		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel().catch(() => {});
+			throw new ConnectorError(
+				"pool-image-redirect",
+				"Chopin answered with a redirect. Set CHOPIN_URL to the server's final https:// address.",
+				response.status,
+			);
+		}
 		let size = 0;
 		let chunks: Uint8Array[] = [];
 		if (response.body) {
@@ -762,8 +770,8 @@ async function imageRequest(
 		};
 	} catch (error) {
 		signal.throwIfAborted();
-		if (deadline.aborted) throw timedOut();
 		if (error instanceof ConnectorError) throw error;
+		if (deadline.aborted) throw timedOut();
 		throw new ConnectorError(
 			"pool-image-request-failed",
 			"Can't reach Chopin to finish setting up this pool VM. Check CHOPIN_URL and network settings.",
@@ -788,6 +796,13 @@ function retryImageReply(endpoint: ImageRetryEndpoint, status: number, error: un
 	return status === 503 && (error === "attestation-clock" || error === "attestation-busy");
 }
 
+function imageRetryAfter(value: string | null) {
+	if (value === null) return 0;
+	if (/^\d+$/.test(value)) return Number(value) * 1000;
+	let at = Date.parse(value);
+	return Number.isFinite(at) ? Math.max(0, at - Date.now()) : Infinity;
+}
+
 async function retryImagePost(
 	url: string,
 	endpoint: ImageRetryEndpoint,
@@ -796,15 +811,18 @@ async function retryImagePost(
 ) {
 	let { liveFor, ...request } = options;
 	let failure: ConnectorError | undefined;
+	let lostAnswer = false;
 	for (let backoff = 1000; liveFor() >= 1; backoff = Math.min(backoff * 2, 60_000)) {
 		signal.throwIfAborted();
 		let retryAfter = 0;
 		try {
 			let response = await imageRequest(url, endpoint, signal, { ...request, liveFor: liveFor() });
+			if (lostAnswer && response.status === 409 && response.value?.error === "attestation-in-use") {
+				throw new PoolImageReplacement("pairing-conflict");
+			}
 			if (!retryImageReply(endpoint, response.status, response.value?.error)) return response;
 			failure = undefined;
-			let retry = response.retryAfter;
-			if (retry && /^\d+$/.test(retry)) retryAfter = Number(retry) * 1000;
+			retryAfter = imageRetryAfter(response.retryAfter);
 		} catch (error) {
 			if (
 				endpoint !== "pairings" || !(error instanceof ConnectorError)
@@ -814,6 +832,7 @@ async function retryImagePost(
 				throw error;
 			}
 			failure = error;
+			lostAnswer = true;
 		}
 		let wait = Math.max(retryAfter, Math.floor(backoff * (0.5 + Math.random() / 2)));
 		if (wait >= liveFor()) break;
