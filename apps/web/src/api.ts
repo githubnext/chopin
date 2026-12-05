@@ -303,27 +303,33 @@ export async function resetAgent(id: string): Promise<void> {
 
 /**
  * How long signing out is asked for while the server answers it can't make it last yet: as long as
- * a writer's takeover can take, its lease's safety margin with room to spare.
+ * a writer's takeover can take, its lease's safety margin with room to spare. Never sooner than a
+ * quarter second apart, nor more than 20 times.
  */
 const LOGOUT_WINDOW_MS = 30_000;
+const LOGOUT_TRIES = 20;
 
 /**
  * Signs out. A 503 is a server that can't make the sign-out last yet, as one handing over to the
- * next: it is asked again, after the wait it names (Retry-After) or a growing one, for up to
- * `LOGOUT_WINDOW_MS`, and this resolves only once a server signed out, so nothing says signed out
- * before one did.
+ * next: it is asked again, after the wait it names (Retry-After) or a growing one, until
+ * `LOGOUT_WINDOW_MS` is up, the last wait cut to what is left of it, and this resolves only once a
+ * server signed out, so nothing says signed out before one did. Woken past the window, as by a
+ * computer that slept, it asks no more: a sign-in made since in another tab stays.
  */
 export async function logout(): Promise<void> {
-	let started = Date.now();
+	let deadline = Date.now() + LOGOUT_WINDOW_MS;
 	for (let attempt = 1;; attempt++) {
 		let result = await fetch("/auth/logout", { method: "POST" });
 		if (result.ok) return;
-		// The wait the server names, else a growing one; never more than 8 seconds.
 		let named = Number(result.headers.get("retry-after") || Number.NaN);
-		let wait = Math.min(8_000, named >= 0 ? named * 1_000 : 500 * 2 ** (attempt - 1));
-		if (result.status !== 503 || Date.now() + wait - started > LOGOUT_WINDOW_MS) {
-			throw new ApiError(`logout failed (${result.status})`, result.status);
-		}
-		await new Promise(resolve => setTimeout(resolve, wait));
+		let wait = Math.max(
+			250,
+			Math.min(8_000, named >= 0 ? named * 1_000 : 500 * 2 ** (attempt - 1)),
+		);
+		let failed = new ApiError(`logout failed (${result.status})`, result.status);
+		let left = deadline - Date.now();
+		if (result.status !== 503 || attempt >= LOGOUT_TRIES || left <= 0) throw failed;
+		await new Promise(resolve => setTimeout(resolve, Math.min(wait, left)));
+		if (Date.now() > deadline + 1_000) throw failed;
 	}
 }
