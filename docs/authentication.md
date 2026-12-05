@@ -136,13 +136,13 @@ The following rules govern token lifetime, origin checks, and revocation:
 
 ### Rotate launch token keys
 
-Each audience's launch tokens are signed with a numbered key. `LAUNCH_KEYS` in `apps/server/src/experiments/mcp-token.ts` says which number signs and which numbers still verify. Every key is derived from `SESSION_ENCRYPTION_KEY`, one per audience and number, so a new number needs no new secret. For the same reason, a new number doesn't protect you if `SESSION_ENCRYPTION_KEY` leaks.
+Each audience's launch tokens are signed with a numbered key. `LAUNCH_KEYS` in `apps/server/src/experiments/mcp-token.ts` says which number signs and which numbers verify. Every key is derived from `SESSION_ENCRYPTION_KEY`, one per audience and number, so a new number needs no new secret. For the same reason, a new number doesn't protect you if `SESSION_ENCRYPTION_KEY` leaks.
 
 To move signing from key 1 to key 2 without refusing any token in use, follow these steps:
 
-1. Deploy with `LAUNCH_KEYS = { sign: 1, verify: [1, 2] }`. Every server reads tokens signed with either key, so a rollback from step 2 refuses none.
-2. Deploy with `{ sign: 2, verify: [1, 2] }`. Tokens minted after this deploy are signed with key 2.
-3. Wait an hour, until every token key 1 signed has expired, then deploy with `{ sign: 2, verify: [2] }`.
+1. Deploy with `LAUNCH_KEYS = { sign: 1, verify: [1, 2] }`. After this deploy, every server reads tokens signed with either key, so a rollback from step 2 refuses none.
+2. Deploy with `{ sign: 2, verify: [1, 2] }`. After this deploy, servers sign every new token with key 2.
+3. After 1 hour, when every token signed with key 1 has expired, deploy with `{ sign: 2, verify: [2] }`.
 
 ## Local device-flow sign-in
 
