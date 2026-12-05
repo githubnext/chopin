@@ -1004,6 +1004,21 @@ describe("fanning a frame out", () => {
 
 		expect(reached).toEqual(["second"]);
 	});
+
+	it("tells each request's kind as it goes out, and nothing once unsubscribed or unsent", async () => {
+		let seen: Status[] = [];
+		let wire = connect(echo(), seen);
+		let asked: string[] = [];
+		let stop = wire.onAsk(kind => asked.push(kind));
+		// Not connected yet: nothing goes out, so nothing is told.
+		await wire.ask("question:submit", {}).catch(() => {});
+		await until(() => seen.includes("connected"), "connected");
+		void wire.ask("question:submit", { id: "q" }).catch(() => {});
+		void wire.ask("chat:wake").catch(() => {});
+		stop();
+		void wire.ask("question:submit", { id: "r" }).catch(() => {});
+		expect(asked).toEqual(["question:submit", "chat:wake"]);
+	});
 });
 
 describe("the server's clock", () => {

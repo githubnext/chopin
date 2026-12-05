@@ -145,8 +145,8 @@ export type ChatComposerProps = {
 	model?: ComposerModel;
 	/**
 	 * Present where the server runs a pool: the OS the document's runner runs, beside the model
-	 * pill, and the choice of the other until it is `fixed` (from the document's first message on),
-	 * then a new document on the other.
+	 * pill, and the choice of the other until it is `fixed` (once chopin starts working on the
+	 * document), then a new document on the other.
 	 */
 	os?: {
 		os: RunnerOs;

@@ -208,7 +208,7 @@ type ManagedChannel = Session.Channel & { archivedAt?: string; canManage: boolea
 type ManagedAccess = Session.Access & { canManage: boolean };
 type WorkspaceMetadata = DocumentMetadata;
 /** What asked for the document's machine from this page: a message, a comment, Build, or Retry. */
-type MachineAsk = "chat" | "comment" | "build" | "retry";
+type MachineAsk = "chat" | "comment" | "build" | "retry" | "decision" | "investigation";
 const NO_ASKS: ReadonlySet<MachineAsk> = new Set();
 
 // Lives here rather than in `title-edit.ts` to keep it out of the initial bundle.
@@ -912,6 +912,14 @@ export function RoomWorkspace(
 		if (sessionFailing) setAsks(NO_ASKS);
 	}, [sessionFailing]);
 	useEffect(() => threads.onAsk(thread => askMachine("comment", thread)), [threads, askMachine]);
+	// Answering a Decision card asks for the machine too: its answer is the Planner's next turn.
+	useEffect(
+		() =>
+			wire?.onAsk(kind => {
+				if (kind === "question:submit") askMachine("decision");
+			}),
+		[wire, askMachine],
+	);
 	// A comment sent to chopin lights its reply's edge too, with the same words in the strip.
 	let commentLight = useMachineLight(
 		machineLight({
@@ -1810,7 +1818,13 @@ export function RoomWorkspace(
 		};
 	}, [experiments, profile.research, research, workspaceCanEdit]);
 	let investigations = useMemo<InvestigationResources>(() => ({
-		create: (brief, requestId) => experiments.action("", "", { id: requestId, brief }),
+		create: (brief, requestId) => {
+			askMachine("investigation");
+			return experiments.action("", "", { id: requestId, brief }).catch(error => {
+				endAsk("investigation");
+				throw error;
+			});
+		},
 		cancel: id => experiments.action(id, "cancel", {}),
 		removable: id => removableInvestigation(experiments, id),
 		render: (id, remove) => (
@@ -1843,6 +1857,8 @@ export function RoomWorkspace(
 		onResearchChildOpen,
 		room,
 		placement,
+		askMachine,
+		endAsk,
 	]);
 	let experimentResources = useMemo<ExperimentResources>(() => ({
 		subscribe: experiments.subscribe,
