@@ -1065,9 +1065,30 @@ export class Sessions {
 	}
 
 	/**
+	 * Whether `current` is still the login as storage keeps it, made so for good: its stored revision
+	 * moves past the one read here, so a write from that revision, as the writer before this one's
+	 * late answer from GitHub, no longer lands. Where a later revision landed first, that is kept here
+	 * in its place, and it is false; also where the login changed here meanwhile. Throws where storage
+	 * can't say.
+	 */
+	async #fence(current: MemorySession): Promise<boolean> {
+		let id = current.session.id;
+		if (this.#key && !current.source) {
+			let moved = await this.#storage.sessions.rotate(
+				id,
+				current.revision,
+				await this.#encrypt({ ...current, revision: current.revision + 1 }),
+			);
+			// Rotated since it was read: what storage keeps now is the login.
+			if (!moved && await this.#storedSince(current)) return false;
+		}
+		return this.#sessions.get(id) === current;
+	}
+
+	/**
 	 * Ends a login whose refresh token GitHub refused, as GitHub refusing its person where it is
 	 * (`#refusesPerson`), unless the writer before this one stored a newer revision of it meanwhile,
-	 * which is the login now. A person's are decided one at a time, each once the one before has left
+	 * which is the login now (`#fence`). A person's are decided one at a time, each once the one before has left
 	 * memory: two refused together would otherwise each find the other being refreshed, and both end
 	 * alone with the refusal never recorded. Throws, changing nothing, where storage can't say.
 	 */
@@ -1083,10 +1104,7 @@ export class Sessions {
 		try {
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			let refusedSince = await this.#refusesPerson(current);
-			// Read again just before it ends: GitHub may have been asked for seconds.
-			if (await this.#storedSince(current) || this.#sessions.get(id) !== current) {
-				return this.#sessions.get(id);
-			}
+			if (!await this.#fence(current)) return this.#sessions.get(id);
 			// GitHub ended its refresh token: nothing is left to refresh, or to revoke with.
 			current.refreshExpiresAt = this.#clock();
 			let earlier = this.#refusedAlone.get(userId);

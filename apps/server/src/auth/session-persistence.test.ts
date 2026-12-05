@@ -464,6 +464,46 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
 	});
 
+	it("a refresh the leaving writer stores after the next writer decided to end the login doesn't land, rather than being stored and then deleted", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		let laptop = await leaving.issue("U_test", github.grant("laptop"));
+		let write = Promise.withResolvers<void>();
+		let leavingUse: Promise<unknown> = Promise.resolve();
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			// The leaving writer's late write is tried as the login ends here, before it is deleted.
+			onRevoked: async () => {
+				write.resolve();
+				await leavingUse;
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(1);
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let leavingWrote: boolean[] = [];
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		storage.sessions.rotate = async (...args) => {
+			await write.promise;
+			let landed = await rotate(...args);
+			leavingWrote.push(landed);
+			return landed;
+		};
+		// GitHub spends the laptop's refresh token for the leaving writer, whose write waits.
+		leavingUse = leaving.resolve(laptop.id);
+		await Bun.sleep(1);
+		storage.sessions.rotate = rotate;
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await leavingUse).toBeUndefined();
+		expect(leavingWrote).toEqual([false]);
+		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+	});
+
 	it("asks GitHub about at most three other logins of a person, newest first, and with one left unasked ends the refused login alone", async () => {
 		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
 		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
@@ -1182,6 +1222,7 @@ describe("encrypted hosted sessions", () => {
 		for (let failure of ["refresh", "storage"]) {
 			let { storage, issued, request, clock, advance } = await fixture();
 			advance(8 * 60 * 60 * 1_000);
+			let rotate = storage.sessions.rotate.bind(storage.sessions);
 			storage.sessions.rotate = async () => {
 				throw new Error("database unavailable");
 			};
@@ -1192,6 +1233,12 @@ describe("encrypted hosted sessions", () => {
 					return grant;
 				},
 			});
+			if (failure === "refresh") {
+				// A refused login ends only once storage keeps that nothing later can be stored for it.
+				await expect(restarted.authenticate(request)).rejects.toThrow("database unavailable");
+				expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+				storage.sessions.rotate = rotate;
+			}
 			expect(await restarted.authenticate(request)).toBeUndefined();
 			expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 		}
