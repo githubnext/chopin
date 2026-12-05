@@ -3204,7 +3204,12 @@ function cleanSessions(): void {
 	if (cleaningSessions) return;
 	cleaningSessions = hostedAuth.sessions.cleanupExpired().then(() => {}, err => {
 		console.error("chopin: could not delete expired login sessions -", err);
-	}).then(async () => {
+	}).then(() =>
+		// GitHub is asked again about the people whose refusal is pending, as the writer.
+		hostedAuth.sessions.settlePending().catch(err => {
+			console.error("chopin: could not ask GitHub again about pending refusals -", err);
+		})
+	).then(async () => {
 		let now = hostedAuth.clock();
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);

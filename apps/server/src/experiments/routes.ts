@@ -4047,7 +4047,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		async vouch(userId: string) {
 			let user = await auth.storage.users.get(userId);
 			if (!user) fail("starter-cannot-push", "Chopin doesn't know whom this launch is for.");
-			refuseUnadmitted(await stillAdmitted(user), user.login, "a token for Chopin's tools");
+			refuseUnadmitted(await admittedToMint(user), user.login, "a token for Chopin's tools");
 		},
 	};
 	/**
@@ -4335,6 +4335,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return (await standing(user)).admitted;
 	}
 	/**
+	 * `stillAdmitted`, for minting a token on a person's word: not while GitHub's answer about their
+	 * authorization is pending (`GitHubRefusalStore.pend`). What was minted before goes on working
+	 * until it is renewed.
+	 */
+	async function admittedToMint(user: { id: string; login: string }): Promise<Admitted> {
+		let admitted = await stillAdmitted(user);
+		if (admitted !== "admitted") return admitted;
+		// One read for both: a pending refusal becomes a recorded one in one write.
+		let status = await auth.storage.githubRefusals.status(user.id);
+		if (status.refusedAt) {
+			userEnded(user.id);
+			return "refused";
+		}
+		return status.pending ? "pending" : "admitted";
+	}
+	/**
 	 * `stillAdmitted`, and whether only the App said yes: a sign-in's answer is rechecked by the
 	 * sign-in's own 30 seconds, and a list's needs no GitHub. A person it finds removed or refused
 	 * has what was minted on their word ended at once, signed in or not.
@@ -4429,7 +4445,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					remember: (userId, identity) => identities.set(userId, identity),
 					...(appTokens ? { issued: appTokens } : {}),
 					planner: plannerHolder,
-					admitted: stillAdmitted,
+					admitted: admittedToMint,
 					machineMay,
 					workflowEdits: repository =>
 						!!auth.config.workflowRepositories?.has(repository.toLowerCase()),

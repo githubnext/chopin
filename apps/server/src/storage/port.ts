@@ -923,11 +923,11 @@ export interface AiCredentialStore {
 export interface GitHubRefusalStore {
 	/**
 	 * GitHub refused the sign-in of theirs that began at `signedInAt`: recorded, and true, unless
-	 * they signed in after it began, which a refusal of an older sign-in says nothing about. With
-	 * `lease`, only while that lease is held, checked in the same transaction; past it, nothing is
-	 * recorded and it throws unavailable. A refusal recorded ends every OAuth grant of theirs, and
-	 * refuses app approvals in every login they have, in the same write, so signing in again later
-	 * never brings one back.
+	 * they signed in after it began, which a refusal of an older sign-in says nothing about. A
+	 * recorded refusal ends a pending one. With `lease`, only while that lease is held, checked in the
+	 * same transaction; past it, nothing is recorded and it throws unavailable. A refusal recorded
+	 * ends every OAuth grant of theirs, and refuses app approvals in every login they have, in the
+	 * same write, so signing in again later never brings one back.
 	 */
 	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
@@ -941,8 +941,34 @@ export interface GitHubRefusalStore {
 	refusal(userId: string): Promise<{ refusedAt?: Date; lastRefusedAt?: Date }>;
 	/** `refusedAt` for many people at once: those of `userIds` GitHub refused, and when. */
 	refusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
-	/** They signed in at `at`: GitHub authorized them anew. */
+	/**
+	 * They signed in at `at`: GitHub authorized them anew. Ends their refusal, and a pending one begun
+	 * no later than `at`.
+	 */
 	signedIn(userId: string, at: Date): Promise<void>;
+	/**
+	 * Chopin couldn't tell whether GitHub refused them, for `cause`, from what it asked at `at`:
+	 * recorded as pending, unless they are refused, one is pending already, which stands, or they
+	 * signed in after `at`.
+	 */
+	pend(userId: string, at: Date, cause: string): Promise<void>;
+	/** Their pending refusal: since when, and why. */
+	pending(userId: string): Promise<PendingGitHubRefusal | undefined>;
+	/**
+	 * `refusedAt` and `pending` in one read, so a pending refusal recorded as a refusal in one write is
+	 * seen as one or the other.
+	 */
+	status(userId: string): Promise<{ refusedAt?: Date; pending?: PendingGitHubRefusal }>;
+	/** GitHub took their authorization at `authorizedAt`: ends a pending refusal begun no later. */
+	settle(userId: string, authorizedAt: Date): Promise<void>;
+	/** Every pending refusal, oldest first. */
+	pendingPeople(): Promise<Array<PendingGitHubRefusal & { userId: string }>>;
+	/**
+	 * Records GitHub refusing them at `at` in place of their pending refusal begun at `since`, if that
+	 * one is still pending: true where it was. With `lease`, only while that lease is held, checked in
+	 * the same transaction; past it, nothing changes and it throws unavailable.
+	 */
+	refusePending(userId: string, since: Date, at: Date, lease?: Lease): Promise<boolean>;
 }
 
 /** A branch, or a staging ref, by GitHub's repository ID and the full ref name. */
@@ -1054,6 +1080,9 @@ export interface DocumentRefStore {
 	/** Up to `limit` staging refs recorded before `before`, oldest first. */
 	stagedBefore(before: Date, limit: number): Promise<GitStagingRef[]>;
 }
+
+/** A refusal Chopin couldn't confirm or rule out with GitHub (`GitHubRefusalStore.pend`). */
+export type PendingGitHubRefusal = { since: Date; cause: string };
 
 /** The team each GITHUB_ALLOWED_TEAMS entry is bound to. Writes are fenced by the writer lease. */
 export interface AllowedTeamStore {

@@ -87,10 +87,11 @@ export type PlannerHolder = { kind: "guest"; requester: string } | { kind: "none
 
 /**
  * Whether Chopin still admits a person: yes, no (they were removed), it can't confirm it now
- * without their sign-in, or GitHub refused their authorization of the App, which nothing of theirs
- * is vouched for through until they sign in again.
+ * without their sign-in, GitHub refused their authorization of the App, which nothing of theirs
+ * is vouched for through until they sign in again, or GitHub couldn't say whether it did, which
+ * nothing new is minted through until GitHub answers (`GitHubRefusalStore.pend`).
  */
-export type Admitted = "admitted" | "removed" | "unconfirmed" | "refused";
+export type Admitted = "admitted" | "removed" | "unconfirmed" | "refused" | "pending";
 
 /** Refuses what would be `what` for `login` unless Chopin still admits them. */
 export function refuseUnadmitted(admitted: Admitted, login: string, what: string): void {
@@ -112,6 +113,14 @@ export function refuseUnadmitted(admitted: Admitted, login: string, what: string
 			"starter-cannot-push",
 			`GitHub refused ${login}'s authorization of Chopin, so nothing of theirs gets ${what} until `
 				+ "they sign in to Chopin again.",
+		);
+	}
+	if (admitted === "pending") {
+		fail(
+			"unavailable",
+			`GitHub couldn't confirm ${login}'s authorization of Chopin just now, so nothing of theirs `
+				+ `gets ${what} until it does. Chopin asks GitHub again within minutes: try again then, or `
+				+ "sign in to Chopin again.",
 		);
 	}
 }
@@ -309,6 +318,11 @@ export async function launchGitHubToken(
 		// Nor does one whose machine's token was replaced meanwhile: the token it asked with is gone.
 		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
 			throw new MachineError("machine-revoked");
+		}
+		// Nor does one whose person Chopin stopped vouching for meanwhile, as a refusal recorded or
+		// pending while it was minted.
+		if (deps.admitted) {
+			refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 		}
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
