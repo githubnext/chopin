@@ -158,7 +158,9 @@ function readV2(
 		return undefined;
 	}
 	if (typeof claims !== "object" || claims === null || Array.isArray(claims)) return undefined;
-	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4).
+	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4), so a server rolled
+	// back reads a newer one's tokens. A claim that narrows what a token may do therefore needs a new
+	// version: a server that left it aside would grant more.
 	let {
 		aud: said,
 		kind,
@@ -267,6 +269,8 @@ export class McpTokens {
 	 * audience, or for `/mcp`, a v1 token too. Anything else is refused.
 	 */
 	read(token: string, now: number, audience: Audience): McpLaunch | undefined {
+		// A clock that reads no time would let every expiry pass.
+		if (!Number.isFinite(now)) return undefined;
 		if (audience === "mcp" && token.startsWith(PREFIX)) return this.#readV1(token, now);
 		let aud = this.#origin + AUDIENCES[audience].path;
 		return readV2(token, audience, aud, this.#verifying.get(audience)!, now);
