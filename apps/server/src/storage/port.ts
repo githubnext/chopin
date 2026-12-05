@@ -775,10 +775,10 @@ export interface PlannerCredentialStore {
 	/** Removes one machine's credentials under the writer lease, for one or every document. */
 	deleteForMachine(lease: Lease, machineId: string, channelId?: string): Promise<number>;
 	/**
-	 * One machine's credentials handed out under a token other than `tokenHash`, as replacing its
-	 * token ends them; returns how many.
+	 * Removes credentials from older machine tokens while the writer lease and `tokenHash` hold.
+	 * Returns the number removed, or zero if `tokenHash` was replaced again.
 	 */
-	deleteReplaced(machineId: string, tokenHash: Uint8Array): Promise<number>;
+	deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array): Promise<number>;
 	deleteExpired(now: Date): Promise<number>;
 }
 

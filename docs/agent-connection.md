@@ -183,7 +183,7 @@ With `resumable-sessions`, reconnect with the same account, send `attach`, and s
 
 #### When the server is restarting
 
-With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) before closing with `1012`. Reconnect immediately and retry `resume` every 250 ms on `retry: true` until `reconnectWithinMs` elapses. Active holds survive graceful restarts in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (10 seconds); pool `chopin_p_` credentials re-authenticate immediately.
+With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) before closing with `1012`. Reconnect immediately and retry `resume` every 250 ms on `retry: true` until `reconnectWithinMs` elapses. Active holds survive graceful restarts in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (10 seconds); pool `chopin_p_` credentials re-authenticate immediately. If the paired machine rotates its token twice, delayed cleanup from the first rotation leaves credentials from the second rotation in place.
 
 ### A turn across a restart
 

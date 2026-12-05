@@ -86,7 +86,12 @@ export class MachinePlanners {
 			replaced: machine =>
 				this.#withdraw(
 					machine.id,
-					() => this.#auth.storage.plannerCredentials.deleteReplaced(machine.id, machine.tokenHash),
+					() =>
+						auth.storage.plannerCredentials.deleteReplaced(
+							auth.lease(),
+							machine.id,
+							machine.tokenHash,
+						),
 				),
 		});
 	}
