@@ -163,13 +163,15 @@ export class MemoryMachineStore implements MachineStore {
 		found.lease = { ...runner, at: new Date(now) };
 		return true;
 	}
-	async spend(id: string, now: Date) {
+	async spend(lease: Lease, id: string, now: Date) {
+		this.assertLease(lease);
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool" || found.spentAt) return false;
 		found.spentAt = new Date(now);
 		return true;
 	}
-	async plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined) {
+	async plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
+		this.assertLease(lease);
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool" || found.plannerTurn !== ifTurn) return false;
 		delete found.plannerTurnId;

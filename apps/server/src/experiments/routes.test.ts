@@ -4593,6 +4593,7 @@ async function repositoryStoreSetup() {
 	let server = new FakeMachineStoreServer();
 	let repositoryStores = new RepositoryStores({
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		server,
 		key: new Uint8Array(32).fill(6),
@@ -4680,7 +4681,7 @@ test("a pool machine's Planner gets an MCP token and a repository login only whi
 	expect(await runtime.mcpCaller(mcpToken)).toBeDefined();
 	expect((await ask(other.token, { planner: ownCredential })).status).toBe(200);
 	// Spent: what it was given stops, and nothing more comes.
-	expect(await storage.machines.spend(other.machine.id, new Date())).toBe(true);
+	expect(await storage.machines.spend(lease, other.machine.id, new Date())).toBe(true);
 	expect(await runtime.mcpCaller(mcpToken)).toBeUndefined();
 	await refused(
 		await request("/api/connector/mcp-token", { planner: ownCredential }, undefined, other.token),

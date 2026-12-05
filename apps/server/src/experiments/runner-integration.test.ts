@@ -738,12 +738,13 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			// another connection lands.
 			let late: Array<() => Promise<boolean>> = [];
 			let write = env.storage.machines.plannerRecord.bind(env.storage.machines);
-			env.storage.machines.plannerRecord = async (id, record, ifTurn) => {
+			env.storage.machines.plannerRecord = async (...args) => {
+				let [, , record] = args;
 				// A word that a turn saved; anything else is written as it comes.
 				if (record.plannerTurnId === undefined || record.plannerSaved !== true) {
-					return write(id, record, ifTurn);
+					return write(...args);
 				}
-				late.push(() => write(id, record, ifTurn));
+				late.push(() => write(...args));
 				return true;
 			};
 			let { m1, link, session } = await unsavedTurn(env);
@@ -1100,7 +1101,8 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 		let reached = Promise.withResolvers<void>();
 		let write = env.storage.machines.plannerRecord.bind(env.storage.machines);
 		let armed = false;
-		env.storage.machines.plannerRecord = async (id, record, ifTurn) => {
+		env.storage.machines.plannerRecord = async (...args) => {
+			let [, , record] = args;
 			// A turn's start: its id, its saved state not known.
 			let begins = record.plannerTurnId !== undefined && record.plannerSaved === undefined;
 			if (armed && begins && !gate) {
@@ -1108,7 +1110,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 				reached.resolve();
 				await gate.promise;
 			}
-			return write(id, record, ifTurn);
+			return write(...args);
 		};
 		await env.connectPool("pool-2");
 		let { m1, link, session } = await unsavedTurn(env);

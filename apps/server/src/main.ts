@@ -369,6 +369,7 @@ let machineStores = config.machineStore && machineStoreServer
 let repositoryStores = machineStoreServer
 	? new RepositoryStores({
 		storage,
+		lease: heldLease,
 		server: machineStoreServer,
 		key: config.auth.encryptionKey,
 		clock: () => new Date(),

@@ -298,31 +298,37 @@ export class PostgresMachineStore implements MachineStore {
 			}
 		});
 	}
-	spend(id: string, now: Date) {
-		return this.run("spend pool machine", async () => {
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines SET spent_at = ${now}
-				WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
-				RETURNING id
-			`;
-			return updated.length > 0;
-		});
+	spend(lease: Lease, id: string, now: Date) {
+		return this.run("spend pool machine", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let updated = await transaction<{ id: string }[]>`
+					UPDATE machines SET spent_at = ${now}
+					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
+					RETURNING id
+				`;
+				return updated.length > 0;
+			}));
 	}
-	plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined) {
+	plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		let jobs = record.plannerJobs && Object.keys(record.plannerJobs).length
 			? JSON.stringify(record.plannerJobs)
 			: null;
-		return this.run("record a pool machine's Planner", async () => {
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines
-				SET planner_turn = ${record.plannerTurn}, planner_turn_id = ${record.plannerTurnId ?? null},
-					planner_saved = ${record.plannerSaved ?? null}, planner_jobs = ${jobs}::text::jsonb
-				WHERE id = ${id} AND kind = 'pool'
-					AND planner_turn IS NOT DISTINCT FROM ${ifTurn ?? null}::integer
-				RETURNING id
-			`;
-			return updated.length > 0;
-		});
+		return this.run("record a pool machine's Planner", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let updated = await transaction<{ id: string }[]>`
+					UPDATE machines
+					SET planner_turn = ${record.plannerTurn}, planner_turn_id = ${
+					record.plannerTurnId ?? null
+				},
+						planner_saved = ${record.plannerSaved ?? null}, planner_jobs = ${jobs}::text::jsonb
+					WHERE id = ${id} AND kind = 'pool'
+						AND planner_turn IS NOT DISTINCT FROM ${ifTurn ?? null}::integer
+					RETURNING id
+				`;
+				return updated.length > 0;
+			}));
 	}
 	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		return this.run("record machine capabilities", async () => {

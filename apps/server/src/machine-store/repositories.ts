@@ -6,7 +6,7 @@ import { MachineStoreRefusal } from "./server";
 
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { MachineMay } from "../experiments/machine-may";
-import type { RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
+import type { Lease, RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { MachineStoreServer } from "./server";
 
@@ -50,6 +50,7 @@ export type RepositoryLaunch = {
 
 type Options = {
 	storage: StorageAdapter;
+	lease: () => Lease;
 	server: MachineStoreServer;
 	key: Uint8Array;
 	clock: () => Date;
@@ -143,6 +144,7 @@ export class RepositoryStores {
 				if (!now || now.state === "dropping") return;
 				let marked = now.state === "withdrawn"
 					|| await storage.put(
+						this.#options.lease(),
 						{ ...now, state: "withdrawn", revision: now.revision + 1 },
 						now.revision,
 					);
@@ -368,7 +370,11 @@ export class RepositoryStores {
 				Math.max(record.expiresAt.getTime(), now + REPOSITORY_LOGIN_MS[slot.kind]),
 			),
 		};
-		return await this.#options.storage.repositoryLogins.put(next, record.revision)
+		return await this.#options.storage.repositoryLogins.put(
+				this.#options.lease(),
+				next,
+				record.revision,
+			)
 			? next
 			: undefined;
 	}
@@ -429,14 +435,14 @@ export class RepositoryStores {
 		let ending = record;
 		if (record.state !== "dropping") {
 			ending = { ...record, state: "dropping", revision: record.revision + 1 };
-			if (!await storage.put(ending, record.revision)) {
+			if (!await storage.put(this.#options.lease(), ending, record.revision)) {
 				let now = await storage.get(record.role);
 				if (!now) return;
 				return await this.#drop(now);
 			}
 		}
 		await this.#options.server.dropLogin(ending.role);
-		await storage.delete(ending.role, ending.revision);
+		await storage.delete(this.#options.lease(), ending.role, ending.revision);
 	}
 }
 

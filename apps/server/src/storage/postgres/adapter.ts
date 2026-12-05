@@ -669,6 +669,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.repositoryLogins = new PostgresRepositoryLoginStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
 		this.aiCredentials = new PostgresAiCredentialStore(
 			this.#sql,

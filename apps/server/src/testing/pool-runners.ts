@@ -92,9 +92,9 @@ export async function poolServer(opts: {
 	});
 	let { auth, storage, sessions, cookies, channel } = linked;
 	let origSpend = storage.machines.spend.bind(storage.machines);
-	storage.machines.spend = async (id, at) => {
+	storage.machines.spend = async (...args) => {
 		if (opts.failSpend?.()) throw new Error("DB spend timeout");
-		return origSpend(id, at);
+		return origSpend(...args);
 	};
 	let origDrain = storage.machines.drain.bind(storage.machines);
 	storage.machines.drain = (async (...args: unknown[]) => {

@@ -675,9 +675,11 @@ if (!database) {
 			let storage = new MemoryStorage();
 			await storage.migrate();
 			let userId = await owner(storage);
+			let lease = await testLease(storage);
 			let ended = new Set<string>();
 			let stores = new RepositoryStores({
 				storage,
+				lease: () => lease,
 				machineMay: storedMachineMay(storage.machines),
 				server,
 				key: new Uint8Array(32).fill(9),
@@ -685,7 +687,6 @@ if (!database) {
 				live: async record =>
 					record.slot.kind === "run" ? !ended.has(record.slot.runId) : undefined,
 			});
-			let lease = await testLease(storage);
 			/** The document each pool machine is leased as the runner of, which its launches are of. */
 			let documents = new Map<string, string>();
 			/** A pool machine leased as a document's runner, as the line leases one. */
