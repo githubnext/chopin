@@ -1406,6 +1406,11 @@ export interface OAuthStore {
 	 * in it that hasn't been stored yet never is. Returns how many grants ended.
 	 */
 	signOut(sessionId: string, at: Date): Promise<number>;
+	/**
+	 * Records at `at` that the person saw the redeemed grant, once: false when it was seen already,
+	 * has ended, isn't redeemed yet or doesn't exist.
+	 */
+	acknowledge(id: string, at: Date): Promise<boolean>;
 	/** `userId`'s grants that are redeemed and haven't ended, newest first. */
 	list(userId: string): Promise<OAuthGrantRecord[]>;
 	/**

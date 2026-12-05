@@ -11,7 +11,7 @@
 
 /** A page of the app, as the path after the origin. Every other path belongs to the server. */
 const APP_PATH =
-	/^\/(?:ai-accounts|channels|connect|documents|machines|repositories|runners)(?:\/|$)/;
+	/^\/(?:ai-accounts|channels|connect|connected-apps|documents|machines|repositories|runners)(?:\/|$)/;
 
 /** The event the document on show listens for to note where its reader is before a jump. */
 export const LEAVING_PLACE = "chopin:leaving-place";

@@ -1,0 +1,83 @@
+import { describe, expect, test } from "bun:test";
+
+import { approvedLine, noticeTitle, scopeLine, unseen, usedLine } from "./apps";
+
+import type { ConnectedApp } from "@chopin/protocol/connected-apps";
+
+const NOW = new Date("2026-09-03T12:00:00.000Z");
+
+const ATOMIC: ConnectedApp = {
+	id: "grant-1",
+	name: "Atomic",
+	redirectHost: "127.0.0.1:43123",
+	loopback: true,
+	scopes: ["documents:read", "documents:write"],
+	approvedAt: "2026-09-01T12:00:00.000Z",
+	lastUsedAt: "2026-09-03T11:20:00.000Z",
+	thisSession: false,
+	acknowledged: false,
+};
+
+describe("the new-app notice", () => {
+	test("is about apps not seen yet that another browser approved", () => {
+		let seen = { ...ATOMIC, id: "grant-2", acknowledged: true };
+		let approvedHere = { ...ATOMIC, id: "grant-3", thisSession: true };
+		expect(unseen([ATOMIC, seen, approvedHere]).map(app => app.id)).toEqual(["grant-1"]);
+	});
+
+	test("names one app, and counts several", () => {
+		expect(noticeTitle([ATOMIC])).toBe("Atomic was connected to your Chopin account");
+		expect(noticeTitle([ATOMIC, { ...ATOMIC, id: "grant-2", name: "VS Code" }])).toBe(
+			"2 apps were connected to your Chopin account",
+		);
+	});
+});
+
+describe("a connected app's lines", () => {
+	test("say what it may do", () => {
+		expect(scopeLine(["documents:read"])).toBe("Can read your documents");
+		expect(scopeLine(["documents:read", "documents:write"])).toBe(
+			"Can read and edit your documents",
+		);
+		expect(scopeLine(["documents:read", "documents:write", "work:start"])).toBe(
+			"Can read and edit your documents, and ask chopin to work and start builds on your AI accounts",
+		);
+	});
+
+	test("say where it was approved and where its answer went", () => {
+		expect(approvedLine(ATOMIC, NOW, "en-US")).toBe(
+			"Approved Sep 1 in another browser, for an app on that computer",
+		);
+		expect(approvedLine({ ...ATOMIC, thisSession: true }, NOW, "en-US")).toBe(
+			"Approved Sep 1 in this browser, for an app on this computer",
+		);
+		expect(
+			approvedLine(
+				{
+					...ATOMIC,
+					loopback: false,
+					redirectHost: "vscode.dev",
+					approvedAt: "2025-12-30T12:00:00.000Z",
+				},
+				NOW,
+				"en-US",
+			),
+		).toBe("Approved Dec 30, 2025 in another browser, for vscode.dev");
+	});
+
+	test("say when it was last used, to the hour", () => {
+		expect(usedLine(ATOMIC, NOW)).toBe("Used in the last hour");
+		expect(usedLine({ ...ATOMIC, lastUsedAt: "2026-09-03T10:59:00.000Z" }, NOW)).toBe(
+			"Last used an hour ago",
+		);
+		expect(usedLine({ ...ATOMIC, lastUsedAt: "2026-09-03T02:00:00.000Z" }, NOW)).toBe(
+			"Last used 10 hours ago",
+		);
+		expect(usedLine({ ...ATOMIC, lastUsedAt: "2026-09-01T11:00:00.000Z" }, NOW)).toBe(
+			"Last used 2 days ago",
+		);
+		expect(usedLine({ ...ATOMIC, lastUsedAt: "2026-08-20T12:00:00.000Z" }, NOW, "en-US")).toBe(
+			"Last used Aug 20",
+		);
+	});
+});

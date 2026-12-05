@@ -108,6 +108,8 @@ class LazyDialogBoundary extends Component<
 }
 
 let NavigationNotice = lazy(() => import("./navigation-notice-view"));
+// Asks which apps were connected from another browser after first paint, and says so only then.
+let ConnectedAppsNotice = lazy(() => import("./connected-apps/notice"));
 // Once prefetched, the sheet renders directly: lazy() would still suspend its first render.
 let documentsSheet: typeof import("./documents-sheet") | undefined;
 export let loadDocumentsSheet = () =>
@@ -246,12 +248,15 @@ function useSidebarWidth() {
 export function NavigationShell(
 	{
 		children,
+		connectedApps = false,
 		navigate,
 		navigationRevision,
 		route,
 		user,
 	}: {
 		children?: ReactNode;
+		/** People connect apps to this Chopin with OAuth: Connected apps, and the new-app notice. */
+		connectedApps?: boolean;
 		navigate: Navigate;
 		navigationRevision: number;
 		route: NavigationRoute;
@@ -586,6 +591,7 @@ export function NavigationShell(
 			route.page !== "channel" && route.page !== "document" && route.page !== "child"
 			&& route.page !== "runners"
 			&& route.page !== "ai-accounts"
+			&& route.page !== "connected-apps"
 			&& navigation?.projects.length === 0
 		) {
 			showDialog("add");
@@ -1018,7 +1024,7 @@ export function NavigationShell(
 		) return;
 		if (
 			destination.pathname !== "/"
-			&& !/^\/(?:ai-accounts|channels|connect|decisions|documents|machines|repositories|runners)(?:\/|$)/
+			&& !/^\/(?:ai-accounts|channels|connect|connected-apps|decisions|documents|machines|repositories|runners)(?:\/|$)/
 				.test(
 					destination.pathname,
 				)
@@ -1081,6 +1087,7 @@ export function NavigationShell(
 					className: accountPresence.className,
 					closing: accountPresence.phase === "closing",
 					onDismiss: () => closeAccount(false),
+					...(connectedApps ? { onConnectedApps: () => closeAccount(false) } : {}),
 					onShortcuts: () => showDialog("shortcuts"),
 					onSignOut: () => void signOut(),
 				}}
@@ -1121,6 +1128,14 @@ export function NavigationShell(
 					onRetry={() => location.reload()}
 					retryLabel="Reload"
 				/>
+			)}
+			{connectedApps && (
+				<Suspense>
+					<ConnectedAppsNotice
+						onReview={() => navigate("/connected-apps")}
+						paused={route.page === "connected-apps"}
+					/>
+				</Suspense>
 			)}
 			{notice && (
 				<Suspense>
@@ -1272,6 +1287,14 @@ export function NavigationShell(
 											activeRepositoryId={active?.repositoryId}
 											onNavigate={navigateToDocument}
 											onOpenChange={setDrawerOpen}
+											{...(connectedApps
+												? {
+													onConnectedApps: () => {
+														setDrawerOpen(false);
+														navigate("/connected-apps");
+													},
+												}
+												: {})}
 											onSignOut={signOut}
 											open={drawerOpen}
 											opener={drawerOpener}

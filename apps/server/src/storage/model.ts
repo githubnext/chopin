@@ -1812,6 +1812,11 @@ export type OAuthGrantRecord = {
 	usedAt: Date;
 	/** When it ended: revoked, signed out of, refused at GitHub or past its lifetimes. */
 	endedAt?: Date;
+	/**
+	 * When the person first saw it, in the new-app notice or on Connected apps; until then every
+	 * browser session of theirs shows the notice. Nothing that decides what the app can do reads it.
+	 */
+	acknowledgedAt?: Date;
 };
 
 /** A grant ends this long after its code was redeemed or a token refreshed. */

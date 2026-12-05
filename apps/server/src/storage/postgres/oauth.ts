@@ -35,6 +35,7 @@ type GrantRow = {
 	rotatedAt: Date | string | null;
 	usedAt: Date | string;
 	endedAt: Date | string | null;
+	acknowledgedAt: Date | string | null;
 };
 
 /** The advisory lock device sign-ins start under, so the waiting cap holds across processes. */
@@ -101,6 +102,7 @@ function grant(row: GrantRow): OAuthGrantRecord {
 		...(row.rotatedAt ? { rotatedAt: new Date(row.rotatedAt) } : {}),
 		usedAt: new Date(row.usedAt),
 		...(row.endedAt ? { endedAt: new Date(row.endedAt) } : {}),
+		...(row.acknowledgedAt ? { acknowledgedAt: new Date(row.acknowledgedAt) } : {}),
 	};
 }
 
@@ -116,7 +118,7 @@ export class PostgresOAuthStore implements OAuthStore {
 				session_id AS "sessionId", created_at AS "createdAt", code_hash AS "codeHash",
 				code_challenge AS "codeChallenge", redirect_uri AS "redirectUri",
 				code_expires_at AS "codeExpiresAt", generation, rotated_at AS "rotatedAt",
-				used_at AS "usedAt", ended_at AS "endedAt"
+				used_at AS "usedAt", ended_at AS "endedAt", acknowledged_at AS "acknowledgedAt"
 			FROM oauth_grants
 		`;
 	}
@@ -299,6 +301,17 @@ export class PostgresOAuthStore implements OAuthStore {
 			let rows = await this.sql<{ id: string }[]>`
 				UPDATE oauth_grants SET ended_at = ${at}
 				WHERE id = ${id} AND ended_at IS NULL
+				RETURNING id
+			`;
+			return rows.length > 0;
+		});
+	}
+
+	acknowledge(id: string, at: Date) {
+		return this.run("acknowledge an OAuth grant", async () => {
+			let rows = await this.sql<{ id: string }[]>`
+				UPDATE oauth_grants SET acknowledged_at = ${at}
+				WHERE id = ${id} AND generation > 0 AND ended_at IS NULL AND acknowledged_at IS NULL
 				RETURNING id
 			`;
 			return rows.length > 0;

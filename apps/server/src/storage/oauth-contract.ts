@@ -210,6 +210,39 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("records once when the person saw a redeemed grant, and nothing else", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let client = app();
+				let pending = approval(alice, client.id);
+				expect(await storage.oauth.approve(pending, client)).toBe(true);
+				expect(await storage.oauth.acknowledge(pending.id, AT)).toBe(false);
+				await storage.oauth.redeem(pending.id, later(1_000));
+				let redeemed = await storage.oauth.grant(pending.id);
+				expect(redeemed).not.toHaveProperty("acknowledgedAt");
+
+				expect(await storage.oauth.acknowledge(pending.id, later(MINUTE))).toBe(true);
+				expect(await storage.oauth.acknowledge(pending.id, later(DAY))).toBe(false);
+				expect(await storage.oauth.grant(pending.id)).toEqual({
+					...redeemed!,
+					acknowledgedAt: later(MINUTE),
+				});
+				expect((await storage.oauth.list(alice.userId))[0]?.acknowledgedAt).toEqual(later(MINUTE));
+				expect(await storage.oauth.rotate(pending.id, 1, later(DAY))).toBe(true);
+				expect((await storage.oauth.grant(pending.id))?.acknowledgedAt).toEqual(later(MINUTE));
+
+				let ended = await connected(storage, alice, client);
+				await storage.oauth.revoke(ended.id, later(MINUTE));
+				expect(await storage.oauth.acknowledge(ended.id, later(DAY))).toBe(false);
+				expect(await storage.oauth.grant(ended.id)).not.toHaveProperty("acknowledgedAt");
+				expect(await storage.oauth.grant(ended.id)).toMatchObject({ endedAt: later(MINUTE) });
+				expect(await storage.oauth.acknowledge(crypto.randomUUID(), AT)).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a sign-out ends the grants its login approved, and refuses one it approves later", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -60,7 +60,7 @@
 				1
 			]
 		],
-		"sourceHash": "7c1bc6736a6364f08a0f40bd9c3405f9e0ae9b8981577163e0e58fcbeb9b9459"
+		"sourceHash": "2d8f1626fcf3269b3999e0e41c5a86a709a23063bf2b8dd4ded59a38696cd89d"
 	},
 	{
 		"file": "apps/web/src/design-audit/icons.tsx",
@@ -186,7 +186,7 @@
 				1
 			]
 		],
-		"sourceHash": "a5cfb2b59b0663c12f0e11356a5bb576f4bcebcb5ef4707e091950ac2950631b"
+		"sourceHash": "46b9178ee849a8010262b77b857e5d597eed453e2072340bb33e900d102bf536"
 	},
 	{
 		"file": "apps/web/src/navigation-drawer.tsx",

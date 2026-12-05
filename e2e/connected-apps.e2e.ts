@@ -1,0 +1,163 @@
+import { expect, test } from "@playwright/test";
+
+import { authenticate } from "./room";
+
+import type { Browser, Page } from "@playwright/test";
+
+const VERIFIER = "connected-apps-verifier-0123456789-abcdefghijklmnop";
+const CALLBACK = "http://127.0.0.1:43123/callback";
+
+function person() {
+	return `apps-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+async function challenge(verifier: string): Promise<string> {
+	let digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+	return Buffer.from(digest).toString("base64url");
+}
+
+/** A browser of its own, signed in as `handle`: a second session of the same person. */
+async function browserFor(browser: Browser, handle: string, baseURL: string): Promise<Page> {
+	let page = await (await browser.newContext()).newPage();
+	await authenticate(page, handle, baseURL);
+	return page;
+}
+
+/**
+ * Atomic registers, the person approves it on Chopin's consent page in `page`, and Atomic redeems
+ * the code: its access token.
+ */
+async function connectAtomic(page: Page, baseURL: string): Promise<string> {
+	let registered = await fetch(new URL("/oauth/register", baseURL), {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ client_name: "Atomic", redirect_uris: [CALLBACK] }),
+	});
+	expect(registered.status).toBe(201);
+	let { client_id: clientId } = (await registered.json()) as { client_id: string };
+	let authorize = new URL("/oauth/authorize", baseURL);
+	for (
+		let [name, value] of Object.entries({
+			response_type: "code",
+			client_id: clientId,
+			redirect_uri: CALLBACK,
+			code_challenge: await challenge(VERIFIER),
+			code_challenge_method: "S256",
+			resource: new URL("/mcp", baseURL).href,
+			state: "atomic-state",
+		})
+	) authorize.searchParams.set(name, value);
+	// The approval's answer goes to Atomic's loopback listener, which isn't running here: the
+	// request is enough to read the code from.
+	let answered = page.waitForRequest(request => request.url().startsWith(`${CALLBACK}?`));
+	await page.goto(authorize.href);
+	await expect(page.getByRole("heading", { name: "Connect Atomic to Chopin?" })).toBeVisible();
+	await page.getByRole("button", { name: "Approve" }).click();
+	let code = new URL((await answered).url()).searchParams.get("code")!;
+	let token = await fetch(new URL("/oauth/token", baseURL), {
+		method: "POST",
+		headers: { "content-type": "application/x-www-form-urlencoded" },
+		body: new URLSearchParams({
+			grant_type: "authorization_code",
+			client_id: clientId,
+			code,
+			code_verifier: VERIFIER,
+			redirect_uri: CALLBACK,
+			resource: new URL("/mcp", baseURL).href,
+		}),
+	});
+	expect(token.status).toBe(200);
+	return ((await token.json()) as { access_token: string }).access_token;
+}
+
+async function listDocuments(baseURL: string, token: string): Promise<number> {
+	let response = await fetch(new URL("/mcp", baseURL), {
+		method: "POST",
+		headers: {
+			authorization: `Bearer ${token}`,
+			accept: "application/json, text/event-stream",
+			"content-type": "application/json",
+		},
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+	});
+	return response.status;
+}
+
+function notice(page: Page) {
+	return page.getByRole("alert").filter({ hasText: "was connected to your Chopin account" });
+}
+
+/** Opens a page of the app and waits for it to have asked which apps are connected. */
+async function open(page: Page, path: string) {
+	let listed = page.waitForResponse(response =>
+		new URL(response.url()).pathname === "/api/oauth/grants"
+	);
+	await page.goto(path);
+	expect((await listed).status()).toBe(200);
+}
+
+test("another browser of the person is told about a new app until they review it, and can disconnect it", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	let token = await connectAtomic(page, baseURL!);
+	expect(await listDocuments(baseURL!, token)).not.toBe(401);
+
+	let elsewhere = await browserFor(browser, handle, baseURL!);
+	await open(elsewhere, "/runners");
+	await expect(notice(elsewhere)).toContainText("Atomic was connected to your Chopin account");
+	await expect(notice(elsewhere)).toContainText(
+		"in another browser, for an app on that computer. If that wasn't you, review and disconnect it.",
+	);
+	// The browser that approved it showed its consent page, so it shows no notice.
+	await open(page, "/runners");
+	await expect(notice(page)).toHaveCount(0);
+
+	await notice(elsewhere).getByRole("button", { name: "Review" }).click();
+	await expect(elsewhere).toHaveURL(/\/connected-apps$/);
+	await expect(elsewhere.getByRole("heading", { name: "Connected apps", level: 1 })).toBeFocused();
+	let atomic = elsewhere.getByRole("main").getByRole("listitem").filter({
+		has: elsewhere.getByRole("heading", { name: /^Atomic/ }),
+	});
+	await expect(atomic).toContainText("New");
+	await expect(atomic.getByRole("paragraph")).toHaveText([
+		"Can read and edit your documents",
+		/^Approved .+ in another browser, for an app on that computer$/,
+		"Used in the last hour",
+	]);
+	await expect(notice(elsewhere)).toHaveCount(0);
+
+	// Seen once, in any browser of hers, it is seen in all of them.
+	let third = await browserFor(browser, handle, baseURL!);
+	await open(third, "/runners");
+	await expect(notice(third)).toHaveCount(0);
+
+	await atomic.getByRole("button", { name: "Disconnect Atomic" }).click();
+	let dialog = elsewhere.getByRole("dialog", { name: "Disconnect Atomic?" });
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await dialog.getByRole("button", { name: "Disconnect" }).click();
+	await expect(dialog).toHaveCount(0);
+	await expect(elsewhere.getByRole("heading", { name: "No connected apps" })).toBeVisible();
+	await expect(elsewhere.getByRole("status").filter({ hasText: "Atomic disconnected" }))
+		.toHaveCount(1);
+	expect(await listDocuments(baseURL!, token)).toBe(401);
+});
+
+test("Connected apps opens from the account menu and lists an app approved in this browser", async ({ baseURL, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	await connectAtomic(page, baseURL!);
+	await open(page, "/runners");
+	// The page takes the focus as it arrives, which would close a menu opened before it.
+	await expect(page.getByRole("heading", { name: "Runners", level: 1 })).toBeFocused();
+	await page.getByRole("complementary", { name: "Projects" }).getByRole("button", {
+		name: handle,
+	}).click();
+	await page.getByRole("menuitem", { name: "Connected apps" }).click();
+	await expect(page).toHaveURL(/\/connected-apps$/);
+	let atomic = page.getByRole("main").getByRole("listitem");
+	await expect(atomic).toHaveCount(1);
+	await expect(atomic).not.toContainText("New");
+	await expect(atomic.getByRole("paragraph").nth(1)).toHaveText(
+		/^Approved .+ in this browser, for an app on this computer$/,
+	);
+});

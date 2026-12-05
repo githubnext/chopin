@@ -200,7 +200,7 @@ The live metadata is in [References](#references). GitHub's authorization server
   - The page cannot be framed (`frame-ancestors 'none'`).
   - The grant records the browser session that approved it.
 - **Response:** every response carries `iss` (RFC 9207), on success and on error. Atomic rejects a response without it once the metadata says it is supported. An unknown `resource` is answered with `invalid_target` (RFC 8707 §2).
-- **Notice:** a "new connected app" notice is shown in every session of the person until they acknowledge it, and the grant appears under "Connected apps".
+- **Notice:** a "new connected app" notice is shown in every other browser session of the person until they acknowledge it in one of them, and the grant appears under "Connected apps". The approving session showed the consent page, so it shows no notice and can't acknowledge it for the others: whoever approved an app can't also silence the notice where the person would see it.
 
 **Token.**
 
@@ -242,7 +242,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 - **Migration:** one migration adds `oauth_clients` (DCR clients and cached CIMD documents) and `oauth_grants` (grant, approving session, scopes, refresh-token hashes, timestamps).
 - **Hashes only:** codes and tokens are stored only as hashes. The one exception is a successor refresh token during its 60-second grace, which is kept envelope-encrypted until its first use or the grace ends.
 
-**Settings.** "Connected apps" lists each grant (client, scopes, approving session, last use) with **Revoke**.
+**Settings.** "Connected apps", a page reached from the account menu, lists each grant (client, scopes, when and from which session it was approved, last use) with **Disconnect**.
 
 ### `/mcp` is a protected resource
 
@@ -737,11 +737,11 @@ Devin comes first because it is the reference for hosted machines. The others fi
 
 ### A stolen browser cookie (`__Host-chopin_session`)
 
-| What the attacker tries                                      | Today                                  | After                                                                                                                                                                                                            |
-| ------------------------------------------------------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Approve an MCP client of their own                           | n/a                                    | Refused without a GitHub authorization from the last 10 minutes, which needs the victim's GitHub session (D12). A grant that does get approved shows a "new connected app" notice in every session of the victim |
-| Keep a grant after the victim signs out                      | n/a                                    | Grants approved in the signed-out session are revoked with it (D8). Every grant ends 90 days after consent at most                                                                                               |
-| Start a Planner or build that outlives the victim's sign-out | n/a; today a sign-out ends the Planner | Work running at the sign-out finishes and then idles out (D9). Only **sign out everywhere** cuts it at once, and the settings page puts that next to the list of running work                                    |
+| What the attacker tries                                      | Today                                  | After                                                                                                                                                                                                                  |
+| ------------------------------------------------------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Approve an MCP client of their own                           | n/a                                    | Refused without a GitHub authorization from the last 10 minutes, which needs the victim's GitHub session (D12). A grant that does get approved shows a "new connected app" notice in every other session of the victim |
+| Keep a grant after the victim signs out                      | n/a                                    | Grants approved in the signed-out session are revoked with it (D8). Every grant ends 90 days after consent at most                                                                                                     |
+| Start a Planner or build that outlives the victim's sign-out | n/a; today a sign-out ends the Planner | Work running at the sign-out finishes and then idles out (D9). Only **sign out everywhere** cuts it at once, and the settings page puts that next to the list of running work                                          |
 
 ### Against the new authorization server
 

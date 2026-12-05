@@ -31,10 +31,11 @@ import type { Admission } from "../auth/admission";
 import type { AuthConfig } from "../auth/config";
 import { decrypted, encrypted, imported } from "../auth/session";
 
+import type { ConnectedApp, ConnectedAppList } from "@chopin/protocol/connected-apps";
 import type { AuthenticatedSession, Sessions } from "../auth/session";
 import type { GitHubUser } from "../github/client";
 import type { Router } from "../http/router";
-import type { OAuthDeviceRecord, OAuthGrantRecord } from "../storage/model";
+import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { ExchangeAudience, ExchangeRefusal, TokenExchange } from "./exchange";
 
@@ -683,7 +684,7 @@ ${
 				? `<p class="warn">That address is on this computer: approve only if you just started this from an app you trust here.</p>`
 				: ""
 		}
-<p class="muted">You can disconnect it at any time by signing out of this browser session.</p>
+<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. Signing out of this browser session disconnects it too.</p>
 <form method="post" action="/oauth/authorize">${hidden}
 <button type="submit" name="decision" value="deny">Cancel</button>
 <button type="submit" name="decision" value="approve" class="primary">Approve</button>
@@ -1668,6 +1669,124 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			}
 			throw err;
 		}
+	});
+
+	/** The signed-in person asking, or the answer to give instead: 401 or a retry. */
+	async function askingPerson(request: Request): Promise<AuthenticatedSession | Response> {
+		try {
+			return await sessions.authenticate(request)
+				?? json({ error: "authentication required" }, 401);
+		} catch (err) {
+			return unavailable(err);
+		}
+	}
+
+	function unavailable(err: unknown): Response {
+		if (err instanceof GitHubError && err.status === 401) {
+			return json({ error: "authentication required" }, 401);
+		}
+		if (
+			(err instanceof StorageError && err.failure === "unavailable")
+			|| (err instanceof GitHubError && (err.status === 429 || err.status >= 500))
+		) {
+			return json({ error: "try again" }, 503, { "retry-after": "1" });
+		}
+		throw err;
+	}
+
+	/** Whether `grant` can still act at this Chopin's `/mcp`, as accepting and refreshing decide. */
+	function acting(grant: OAuthGrantRecord, now: Date): boolean {
+		return standing(grant, now) && grant.resource === resource;
+	}
+
+	function connectedApp(
+		grant: OAuthGrantRecord,
+		client: OAuthClientRecord | undefined,
+		sessionId: string,
+	) {
+		let target = new URL(grant.redirectUri);
+		return {
+			id: grant.id,
+			name: client?.name ?? "An unnamed app",
+			redirectHost: target.host,
+			loopback: loopback(target),
+			scopes: [...grant.scopes],
+			approvedAt: grant.createdAt.toISOString(),
+			lastUsedAt: grant.usedAt.toISOString(),
+			thisSession: grant.sessionId === sessionId,
+			acknowledged: !!grant.acknowledgedAt,
+		} satisfies ConnectedApp;
+	}
+
+	/** One of the asking person's grants that can still act, or the answer to give instead. */
+	async function own(
+		request: Request,
+		id: string,
+	): Promise<{ asking: AuthenticatedSession; grant: OAuthGrantRecord } | Response> {
+		if (!ownOrigin(config, request.headers.get("origin"))) {
+			return json({ error: "origin is not allowed" }, 403);
+		}
+		let asking = await askingPerson(request);
+		if (asking instanceof Response) return asking;
+		let grant = await storage.oauth.grant(id).catch(unavailable);
+		if (grant instanceof Response) return grant;
+		if (!grant || grant.userId !== asking.user.id) {
+			return json({ error: "no such connected app" }, 404);
+		}
+		return { asking, grant };
+	}
+
+	router.on("GET", "/api/oauth/grants", async request => {
+		let asking = await askingPerson(request);
+		if (asking instanceof Response) return asking;
+		try {
+			let now = clock();
+			let grants = (await storage.oauth.list(asking.user.id)).filter(grant => acting(grant, now));
+			let clients = new Map<string, OAuthClientRecord | undefined>();
+			for (let grant of grants) {
+				if (!clients.has(grant.clientId)) {
+					clients.set(grant.clientId, await storage.oauth.client(grant.clientId));
+				}
+			}
+			return json(
+				{
+					grants: grants.map(grant =>
+						connectedApp(grant, clients.get(grant.clientId), asking.session.id)
+					),
+				} satisfies ConnectedAppList,
+			);
+		} catch (err) {
+			return unavailable(err);
+		}
+	});
+
+	router.on("DELETE", "/api/oauth/grants/:id", async (request, _url, params) => {
+		let found = await own(request, params.id!);
+		if (found instanceof Response) return found;
+		try {
+			await storage.oauth.revoke(found.grant.id, clock());
+		} catch (err) {
+			return unavailable(err);
+		}
+		return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+	});
+
+	router.on("POST", "/api/oauth/grants/:id/acknowledge", async (request, _url, params) => {
+		let found = await own(request, params.id!);
+		if (found instanceof Response) return found;
+		let { asking, grant } = found;
+		let now = clock();
+		if (!acting(grant, now)) return json({ error: "no such connected app" }, 404);
+		if (grant.sessionId === asking.session.id) {
+			// The browser that approved it saw the consent page; the notice is for the others.
+			return json({ error: "acknowledge it from another browser session" }, 409);
+		}
+		try {
+			await storage.oauth.acknowledge(grant.id, now);
+		} catch (err) {
+			return unavailable(err);
+		}
+		return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 	});
 
 	router.on("POST", "/oauth/revoke", async request => {

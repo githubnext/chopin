@@ -83,9 +83,23 @@ The following rules apply to every app you connect:
 - **Approving needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first, and the GitHub account must be the one you're signed in to Chopin with. A stolen Chopin cookie alone can't connect an app.
 - **What an app holds.** An app gets a Chopin token for `/mcp` alone, never your GitHub token. It lasts an hour and the app renews it. Chopin's own reads of GitHub for you use your Chopin sign-in.
 - **How long a connection lasts.** It ends after 30 days unused, or 90 days after you approved it, and then you approve again.
-- **Disconnecting an app.** Signing out of the browser session you approved it from disconnects every app approved there. An app can also revoke its own connection. A connection works only while you have a Chopin sign-in; if your sign-ins have all ended, the app's calls are refused with the address to sign in again, and work again after you do.
+- **Disconnecting an app.** You can disconnect an app at any time under **Connected apps** (see [Disconnect an app](#disconnect-an-app)). Signing out of the browser session you approved it from also disconnects every app approved there, and an app can revoke its own connection. A connection works only while you have a Chopin sign-in; if your sign-ins have all ended, the app's calls are refused with the address to sign in again, and work again after you do.
+- **A notice in your other browsers.** After you approve an app, every other browser you're signed in to Chopin with shows a notice naming it, such as **Atomic was connected to your Chopin account**, until you click **Review** or **Dismiss** in one of them. The browser you approved it from shows no notice, because it showed you the consent page. If you don't recognize the app, click **Review** and disconnect it.
 - **Access rules.** Your GitHub account must pass the server's allowlist. Chopin asks GitHub for your repository permissions with your own sign-in.
 - **`Origin` header.** CLI clients normally omit `Origin`, which Chopin allows. Any sent `Origin` must match the server's configured origin.
+
+### Disconnect an app
+
+**Connected apps** lists every app that can use Chopin as you: what it can do, when and from which browser you approved it, and when it last renewed its access. An app at work renews its access at least once an hour.
+
+To disconnect an app:
+
+1. In Chopin, click your GitHub handle at the bottom of the sidebar. On a phone, tap **Documents**, then tap your handle.
+2. Click **Connected apps**.
+3. Next to the app, click **Disconnect**.
+4. In the dialog, click **Disconnect** to confirm.
+
+The app disappears from the list. Its next call to `/mcp` is refused, and so is its next attempt to renew its access. To use the app again, connect it again from the app.
 
 ### Use a GitHub token instead (deprecated)
 
