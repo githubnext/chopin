@@ -9,7 +9,7 @@
  * the `Bearer ` before one, which a mask keeps.
  */
 export const SECRET_TOKEN =
-	/\b(?:gh[opsur]_|github_pat_|chopin_(?:[kmpr]|pk|ps|sc|mcp|launch|ai)_|sk-)[A-Za-z0-9_-]{8,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+	/\b(?:gh[opsur]_|github_pat_|chopin_(?:[kmpr]|pk|ps|sc|mcp2?|git|launch|ai2?)_|sk-)[A-Za-z0-9_-]{8,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
 /** The userinfo of a URL, `scheme://user:password@`, which can hold a password or a token. */
 export const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;

@@ -3699,7 +3699,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let mcpTokens: McpTokens | undefined;
 	let mcpSources = {
 		get tokens() {
-			return mcpTokens ??= new McpTokens(auth.config.encryptionKey);
+			return mcpTokens ??= new McpTokens(auth.config.encryptionKey, auth.config.origin);
 		},
 		now: () => auth.clock().getTime(),
 		plannerCredential: (digest: Uint8Array) =>
