@@ -14,6 +14,9 @@ import type {
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 /** How many stored logins a takeover opens, or checks again, at once. */
 const RESTORE_AT_ONCE = 16;
+/** How long a restored login whose admission GitHub couldn't check waits first, then at most. */
+const VET_FIRST_WAIT_MS = 30_000;
+const VET_MAX_WAIT_MS = 10 * 60_000;
 /** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
 const REVOKE_ATTEMPTS = 5;
 const REVOKE_BACKOFF_MS = 250;
@@ -125,6 +128,11 @@ type SessionOptions = {
 	 * use it again (`GitHub.revokeToken`).
 	 */
 	revokeToken?: (accessToken: string) => Promise<void>;
+	/**
+	 * Whether this process holds the writer lease now. One that doesn't records no refusal, deletes
+	 * no login and revokes nothing at GitHub as a login ends here: that is the next writer's to do.
+	 */
+	writer?: () => boolean;
 	beforeRefresh?: (sessionId: string, revision: number) => Promise<void>;
 	onRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
 	invalidate?: (accessToken: string) => void;
@@ -280,6 +288,8 @@ export class Sessions {
 	readonly #unvetted = new Set<string>();
 	/** Checks of unvetted logins under way, by login. */
 	readonly #vetting = new Map<string, Promise<void>>();
+	/** Where a check couldn't be made (GitHub failed): how often in a row, and not before when again. */
+	readonly #vetWaits = new Map<string, { failures: number; retryAt: number }>();
 	/** Every check `restoreSealed` started (`vetted`). */
 	#vettingAll: Promise<void> = Promise.resolve();
 	/** Revocations at GitHub of ended logins' tokens under way (`revocations`). */
@@ -471,17 +481,32 @@ export class Sessions {
 			return found;
 		};
 		let opened: (MemorySession | undefined)[] = [];
+		// Each login is opened whole or not at all: one that can't be opened is left to its browser,
+		// and every other is still restored, checked again and told.
 		await atMost(RESTORE_AT_ONCE, sealed, async (stored, index) => {
-			opened[index] = await this.#unseal(
-				stored,
-				stored.credentials!.secretHash,
-				true,
-				await user(stored.userId),
-			);
+			try {
+				opened[index] = await this.#unseal(
+					stored,
+					stored.credentials!.secretHash,
+					true,
+					await user(stored.userId),
+					false,
+				);
+			} catch (error) {
+				console.warn(
+					`[sessions] could not restore sign-in ${stored.id.slice(0, 8)}… from storage -`,
+					error instanceof Error ? error.message : String(error),
+				);
+			}
 		});
 		let restored: string[] = [];
 		for (let current of opened) {
-			if (!current || this.#sessions.get(current.session.id) !== current) continue;
+			if (!current) continue;
+			let id = current.session.id;
+			// A browser's own restore, or a sign-out, came first: that stands.
+			let present = this.#sessions.get(id);
+			if (present && present !== current) continue;
+			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) continue;
 			// In the order storage gave, oldest first, whatever order they were opened in.
 			this.#sessions.delete(current.session.id);
 			this.#sessions.set(current.session.id, current);
@@ -514,9 +539,26 @@ export class Sessions {
 		if (running) return running;
 		let current = this.#sessions.get(id);
 		if (!current || !this.#unvetted.has(id)) return Promise.resolve();
+		// One GitHub couldn't answer for is asked again only after its wait, which grows with each
+		// failure, jittered, up to `VET_MAX_WAIT_MS`: an outage or a rate limit isn't asked into.
+		let waited = this.#vetWaits.get(id);
+		if (waited && waited.retryAt > this.#clock().getTime()) return Promise.resolve();
 		let task = this.#resolve(current).then(
-			() => {},
-			error => console.warn("[sessions] could not check a restored sign-in's admission -", error),
+			() => {
+				this.#vetWaits.delete(id);
+			},
+			error => {
+				let failures = (this.#vetWaits.get(id)?.failures ?? 0) + 1;
+				let wait = Math.min(VET_MAX_WAIT_MS, VET_FIRST_WAIT_MS * 2 ** (failures - 1));
+				this.#vetWaits.set(id, {
+					failures,
+					retryAt: this.#clock().getTime() + wait * (0.5 + Math.random() / 2),
+				});
+				console.warn(
+					"[sessions] could not check a restored sign-in's admission -",
+					error instanceof Error ? error.message : String(error),
+				);
+			},
 		).finally(() => {
 			if (this.#vetting.get(id) === task) this.#vetting.delete(id);
 		});
@@ -533,6 +575,7 @@ export class Sessions {
 		proof: Uint8Array,
 		retry = true,
 		known?: UserRecord,
+		keep = true,
 	): Promise<MemorySession | undefined> {
 		let id = stored.id;
 		if (!stored.credentials) return undefined;
@@ -591,7 +634,7 @@ export class Sessions {
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 			current = next;
 		}
-		this.#sessions.set(id, current);
+		if (keep) this.#sessions.set(id, current);
 		return current;
 	}
 
@@ -1031,6 +1074,13 @@ export class Sessions {
 		if (active !== current) return active ? "changed" : "missing";
 		this.#sessions.delete(id);
 		this.#unvetted.delete(id);
+		this.#vetWaits.delete(id);
+		// Past its lease, a process only lets go of what it held: whether the login ended, and what
+		// ending it means at GitHub and in storage, is the next writer's to say.
+		if (this.#options.writer?.() === false) {
+			this.#options.invalidate?.(current.accessToken);
+			return "revoked";
+		}
 		this.#revokeAtGitHub(current, because);
 		this.#options.invalidate?.(current.accessToken);
 		let userId = current.session.userId;

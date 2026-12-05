@@ -4107,6 +4107,7 @@ let hostedAuth = registerAuthRoutes(router, {
 	onSessionRevoked: sessionRevoked,
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
+	writer: () => writerLease.holds(),
 	onMachineRevoked: async id => {
 		try {
 			await machineStores?.disable(id);
