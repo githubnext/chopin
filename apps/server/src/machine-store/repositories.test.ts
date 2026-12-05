@@ -177,6 +177,25 @@ describe("repository database logins", () => {
 		expect((await storage.repositoryLogins.get(moved.login))?.machineId).toBe(desktop.id);
 	});
 
+	test("end nothing of another machine's login for a run that leaves the asking machine as it asks", async () => {
+		let { storage, server, stores, paired, launch, now, lease } = await setup();
+		let laptop = await paired("doc-1");
+		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
+		await stores.open(launch(laptop.id, "repo-a", slot));
+		expect(await storage.machines.spend(lease, laptop.id, now())).toBe(true);
+		let desktop = await paired("doc-1");
+		let moved = await stores.open(launch(desktop.id, "repo-a", slot));
+		// The laptop's ask finds the run there as it starts, and gone by the time it would end the
+		// desktop's login.
+		let checks = 0;
+		let late = { ...launch(laptop.id, "repo-a", slot), current: async () => checks++ === 0 };
+		expect(stores.open(late)).rejects.toThrow("Chopin no longer runs this launch on this machine");
+		await stores.open(late).catch(() => {});
+		expect(server.admits(moved.login, moved.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+	});
+
 	test("neither renew nor make a run's login for an ask from a machine the run is no longer on", async () => {
 		let { storage, server, stores, paired, launch, now, advance } = await setup();
 		let laptop = await paired("doc-1");
