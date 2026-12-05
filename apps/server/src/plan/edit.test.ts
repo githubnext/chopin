@@ -310,6 +310,8 @@ describe("refusing a batch", () => {
 		expect(outcome.message).toContain("Invalid wireframe");
 		expect(outcome.message).toContain('line 2: Unknown kind "slider".');
 		expect(outcome.message.length).toBeLessThan(600);
+		// The Planner's tools pass the refusal on as it is, so it holds nothing more.
+		expect(outcome).toEqual({ ok: false, reason: "invalid", message: outcome.message });
 		expect(room.project(subject.document)).toBe(SOURCE);
 	});
 
