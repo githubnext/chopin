@@ -73,11 +73,11 @@ Pool VMs run a pinned `chopin` binary baked into their OS image—`chopin` never
 Install a specific version with the verified installer scripts (`install.sh` on Linux, `install.ps1` on Windows; both verify `checksums.txt` and `gh attestation verify` when `gh` is present, skippable with `CHOPIN_VERIFY_ATTESTATION=0`):
 
 ```sh
-curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh -s -- 0.0.70
+curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh -s -- 0.0.71
 ```
 
 ```powershell
-$env:CHOPIN_VERSION = '0.0.70'
+$env:CHOPIN_VERSION = '0.0.71'
 irm https://github.com/githubnext/chopin/releases/latest/download/install.ps1 | iex
 ```
 
