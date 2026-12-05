@@ -563,6 +563,7 @@ describe("a pool runner", () => {
 			spent: false,
 			draining: false,
 			connected: true,
+			plannerSaved: true,
 		}, 100);
 		expect(restored).toMatchObject({ vm: "open", planner: "starting", restoredAt: 100 });
 		// Nothing of it is spent, released or admitted before the copy is ended again.
@@ -584,12 +585,33 @@ describe("a pool runner", () => {
 		expect(step(back.state, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS).effects).toEqual([]);
 	});
 
+	test("read back after a restart with its last turn not known saved, a Planner that doesn't attach again in time has its people told before its copy ends and its runner is released", () => {
+		for (
+			let [plannerSaved, notice] of [
+				[false, "unsaved-dropped"],
+				[undefined, "unconfirmed-dropped"],
+			] as const
+		) {
+			let restored = restore({
+				lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+				spent: false,
+				draining: false,
+				connected: true,
+				...(plannerSaved === undefined ? {} : { plannerSaved }),
+			}, 100);
+			let late = step(restored, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS);
+			expect(late.effects.map(effect => effect.type)).toEqual(["end-planner-copy", "notice"]);
+			expect(late.effects[1]).toMatchObject({ notice });
+		}
+	});
+
 	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {
 		let restored = restore({
 			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
 			spent: false,
 			draining: false,
 			connected: true,
+			plannerSaved: true,
 		}, 100);
 		let reported = step(restored, { type: "planner-reported" }, 101);
 		expect(reported.effects.map(effect => effect.type)).toEqual(["adopt-reported"]);
