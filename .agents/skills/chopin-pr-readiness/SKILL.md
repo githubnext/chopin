@@ -24,11 +24,12 @@ commands, CI shards, and merge rules.
    against the intended base to spot shared files or cross-PR dependencies. Chopin merges through
    a merge queue that rebases, so keep commits clean and linear; use `gh-stack` when managing a
    stack of dependent PRs.
-3. **Audit changed documentation.** If the branch changes docs pages, READMEs, CLI help text, or PR
-   documentation, audit each changed page against [Local style](../../../AGENTS.md#local-style) and
-   the [technical-documentation skill](../technical-documentation/SKILL.md)
+3. **Audit changed documentation.** If the branch changes docs pages, READMEs, or CLI help text—and
+   always for the PR description—audit each changed page against
+   [Local style](../../../AGENTS.md#local-style) and the
+   [technical-documentation skill's](../technical-documentation/SKILL.md)
    `references/audit-checklist.md`. Fix every Blocking and High finding before handoff, and include
-   the report's `Shippable` and score lines in the PR body.
+   the report's `Shippable` and score lines in the PR description.
 4. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
    `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
    the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
