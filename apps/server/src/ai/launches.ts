@@ -1,5 +1,7 @@
 import { ChopinTurnError } from "../harness/turn-errors";
 
+import { WriterLeaseLost } from "../storage/errors";
+
 import type { AiGrants } from "@chopin/agent-link";
 import type { AiCredentials, AiLaunch, LaunchSteps } from "./credentials";
 
@@ -116,11 +118,15 @@ export async function handOut(
 }
 
 /**
- * Ends a launch: nothing more is admitted for it from now on. An end storage refuses is said in the
- * log and tried again (see `AiCredentials.end`).
+ * Ends a launch: nothing more is admitted for it from now on. Storage failures are logged.
+ * Cleanup refused because the writer lease is gone is not retried.
  */
 export function endLaunch(credentials: AiCredentials, launchId: string): void {
-	void credentials.end(launchId).catch(err =>
-		console.error("chopin: could not end an AI launch -", err)
-	);
+	void credentials.end(launchId).catch(err => {
+		if (err instanceof WriterLeaseLost) {
+			console.info(
+				"chopin: skipped ending an AI launch because this server no longer holds the writer lease",
+			);
+		} else console.error("chopin: could not end an AI launch -", err);
+	});
 }

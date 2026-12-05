@@ -1,5 +1,5 @@
 import { finalizeTitleReceipt } from "../title";
-import { conflict, missing, unavailable } from "../errors";
+import { conflict, missing, unavailable, WriterLeaseLost } from "../errors";
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
@@ -1526,6 +1526,6 @@ export class MemoryStorage implements StorageAdapter {
 			|| existing.owner !== held.owner
 			|| existing.fencing !== held.fencing
 			|| existing.expiresAt <= now
-		) throw conflict(`storage lease ${held.name} is no longer held`);
+		) throw new WriterLeaseLost(held.name);
 	}
 }
