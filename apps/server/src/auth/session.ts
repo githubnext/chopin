@@ -26,8 +26,9 @@ const SIGN_OUT_READS = 3;
 const REVOKE_ATTEMPTS = 5;
 const REVOKE_BACKOFF_MS = 250;
 /**
- * How many of a person's other logins GitHub is asked about, newest first, when it refuses one
- * login's refresh token, and how long that may take in all (`#refusesPerson`).
+ * How many of a person's other logins GitHub is asked about at most, newest first, when it refuses
+ * one login's refresh token, and how long that may take in all (`#refusesPerson`). With more left
+ * unasked, the refused login ends alone.
  */
 const REFUSAL_CHECKS = 3;
 const REFUSAL_CHECK_MS = 20_000;
@@ -1114,11 +1115,11 @@ export class Sessions {
 	 * token and never stored what GitHub gave for it. Spending a refresh token ends the access token
 	 * that came with it too, so only the person's other logins here can tell, each as storage last
 	 * keeps it: GitHub still taking the access token of one means their authorization stands. GitHub
-	 * taking none of the `REFUSAL_CHECKS` newest, or there being no other, is their refusal: then it
-	 * resolves to the latest that GitHub took any of those logins, which the refusal covers. Where
-	 * GitHub or storage can't say within `REFUSAL_CHECK_MS`, or a token is too near its end or being
-	 * refreshed to ask about, the login ends alone, and it resolves to undefined: their other logins
-	 * meet the refusal, if it was one, as they refresh.
+	 * taking none of them, or there being no other, is their refusal: then it resolves to the latest
+	 * that GitHub took any of those logins, which the refusal covers. Where GitHub or storage can't
+	 * say within `REFUSAL_CHECK_MS`, a token is too near its end or being refreshed to ask about, or
+	 * more are left once GitHub was asked about `REFUSAL_CHECKS` of them, the login ends alone, and it
+	 * resolves to undefined: their other logins meet the refusal, if it was one, as they refresh.
 	 */
 	async #refusesPerson(current: MemorySession): Promise<Date | undefined> {
 		let others = Array.from(this.#sessions.values()).filter(other =>
@@ -1140,7 +1141,10 @@ export class Sessions {
 		let deadline = Date.now() + REFUSAL_CHECK_MS;
 		let refused = 0;
 		for (let other of others.toReversed()) {
-			if (refused === REFUSAL_CHECKS) break;
+			// One left unasked may be a sign-in GitHub still takes.
+			if (refused === REFUSAL_CHECKS) {
+				return alone(`GitHub was asked about ${REFUSAL_CHECKS} other sign-ins of theirs, not all`);
+			}
 			let id = other.session.id;
 			if (this.#refreshes.has(id)) return alone("another sign-in of theirs is being refreshed");
 			// The writer before this one may have refreshed it, and stored that, after this process
