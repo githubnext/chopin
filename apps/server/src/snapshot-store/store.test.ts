@@ -99,14 +99,23 @@ describe("a document's snapshot credential", () => {
  * A container as Azure lists it, by name and last change, and answers a delete of one of them;
  * every other request is a managed identity's token.
  */
-function container(blobs: Record<string, number>) {
+function container(blobs: Record<string, number>, options: { badListing?: string } = {}) {
 	let left = new Map(Object.entries(blobs));
+	let versions = new Map([...left.keys()].map(name => [name, 1]));
 	let deleted: string[] = [];
+	let etag = (name: string) => `"0x${versions.get(name)}"`;
+	/** Writes `name` again, as a SAS still live would: its ETag and time change. */
+	let write = (name: string, at: number) => {
+		left.set(name, at);
+		versions.set(name, (versions.get(name) ?? 0) + 1);
+	};
 	let fetch = async (url: string, init?: RequestInit) => {
 		if (url.startsWith("http://169.254.169.254/")) return Response.json({ access_token: "token" });
 		let parsed = new URL(url);
 		if (init?.method === "DELETE") {
 			let name = decodeURIComponent(parsed.pathname.split("/").slice(2).join("/"));
+			let match = new Headers(init.headers).get("if-match");
+			if (!match || match !== etag(name)) return new Response(null, { status: 412 });
 			deleted.push(name);
 			left.delete(name);
 			return new Response(null, { status: 202 });
@@ -122,9 +131,11 @@ function container(blobs: Record<string, number>) {
 		let items = delimiter
 			? []
 			: names.map(name =>
-				`<Blob><Name>${name}</Name><Properties><Last-Modified>${
-					new Date(left.get(name)!).toUTCString()
-				}</Last-Modified></Properties></Blob>`
+				options.badListing === name
+					? `<Blob><Name>${name}</Name><Properties></Properties></Blob>`
+					: `<Blob><Name>${name}</Name><Properties><Last-Modified>${
+						new Date(left.get(name)!).toUTCString()
+					}</Last-Modified><Etag>${etag(name)}</Etag></Properties></Blob>`
 			);
 		return new Response(
 			`<?xml version="1.0"?><EnumerationResults><Blobs>${prefixes.join("")}${
@@ -132,7 +143,12 @@ function container(blobs: Record<string, number>) {
 			}</Blobs><NextMarker/></EnumerationResults>`,
 		);
 	};
-	return { fetch, deleted };
+	return { fetch, deleted, write };
+}
+
+/** Every document is gone, as far as a sweep asks. */
+async function everythingGone() {
+	return true;
 }
 
 describe("the snapshot store's sweep", () => {
@@ -145,15 +161,22 @@ describe("the snapshot store's sweep", () => {
 			"repo/gone-quiet/data/sha256/ab/abcd": now - 3 * hour,
 			"repo/gone-recent/manifests/b.json": now - 5 * 60_000,
 			"repo/kept/manifests/c.json": now - 48 * hour,
+			"repo/_bases/base-1/image.bdiff": now - 48 * hour,
 			"_probe/old-machine/.atomic-probe": now - 25 * hour,
 			"_probe/new-machine/.atomic-probe": now - hour,
 		});
-		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
 		let gone = new Set(["repo/gone-quiet", "repo/gone-recent"]);
-		let deleted = await store.sweep(async (repository, document) =>
-			gone.has(`${repository}/${document}`)
-		);
-		expect(deleted).toBe(3);
+		let isGone = async (repository: string, document: string) =>
+			gone.has(`${repository}/${document}`);
+		// The first sweep to find a document gone waits out any SAS handed out before it went.
+		expect(await store.sweep(isGone)).toBe(1);
+		// A SAS still live writes to one of them shortly before the next sweep.
+		azure.write("repo/gone-recent/manifests/b.json", now + hour - 5 * 60_000);
+		clock = now + hour;
+		let deleted = await store.sweep(isGone);
+		expect(deleted).toBe(2);
 		expect(azure.deleted.sort()).toEqual([
 			"_probe/old-machine/.atomic-probe",
 			"repo/gone-quiet/data/sha256/ab/abcd",
@@ -161,5 +184,37 @@ describe("the snapshot store's sweep", () => {
 		]);
 		// Within the hour, it doesn't look again.
 		expect(await store.sweep(async () => true)).toBe(0);
+	});
+
+	test("keeps a blob written after it was listed, everything under a prefix it can't fully read, and a repository's bases", async () => {
+		let azure = container({
+			"repo/gone/manifests/a.json": now - 3 * hour,
+			"repo/gone/manifests/b.json": now - 3 * hour,
+			"repo/odd/manifests/c.json": now - 3 * hour,
+			// A repository's bases are the store's own, not a document's, whoever asks.
+			"repo/_bases/base-1/image.bdiff": now - 3 * hour,
+		}, { badListing: "repo/odd/manifests/c.json" });
+		let clock = now;
+		let racing = false;
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				// A SAS still live writes b.json again after the sweep listed it, before its delete.
+				if (racing && init?.method === "DELETE" && url.endsWith("b.json")) {
+					racing = false;
+					azure.write("repo/gone/manifests/b.json", clock);
+				}
+				return azure.fetch(url, init);
+			},
+			now: () => clock,
+		});
+		let gone = everythingGone;
+		expect(await store.sweep(gone)).toBe(0);
+		clock = now + hour;
+		racing = true;
+		expect(await store.sweep(gone)).toBe(1);
+		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json"]);
+		clock = now + 2 * hour;
+		expect(await store.sweep(gone)).toBe(1);
+		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json", "repo/gone/manifests/b.json"]);
 	});
 });

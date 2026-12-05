@@ -4957,20 +4957,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { planner } = z.object({ planner: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
-		let issued = await mcpSources.plannerCredential(credentialDigest(planner));
-		if (!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()) {
-			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
-		}
-		let channel = await auth.storage.channels.get(issued.channelId);
-		if (!channel || channel.archivedAt) {
-			fail("credential-invalid", "That Planner's document is archived or gone.");
-		}
-		if (
-			issued.requester === undefined
-			|| !await machineMay(machine.id, "snapshot-store", channel.id, issued.requester)
-		) {
-			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-		}
+		// The Planner credential, its document and Chopin's word that this machine runs it, as they are
+		// now: checked before the store is asked, and again once it has answered.
+		let held = async () => {
+			let issued = await mcpSources.plannerCredential(credentialDigest(planner));
+			if (
+				!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= Date.now()
+				|| !sameToken(machine, issued.machineTokenHash)
+			) {
+				fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+			}
+			let channel = await auth.storage.channels.get(issued.channelId);
+			if (!channel || channel.archivedAt) {
+				fail("credential-invalid", "That Planner's document is archived or gone.");
+			}
+			if (
+				issued.requester === undefined
+				|| !await machineMay(machine.id, "snapshot-store", channel.id, issued.requester)
+			) {
+				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+			}
+			return { issued, channel };
+		};
+		let { issued, channel } = await held();
 		await auth.machines.seen(machine);
 		let reset = await auth.storage.channels.plannerReset(channel.id);
 		let grant = await snapshots.grant(
@@ -4987,6 +4996,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				error: "snapshot-store-unavailable",
 				message: "Chopin can't reach its snapshot store just now",
 			}, 503);
+		}
+		// Withdrawn, archived or moved while Azure answered: nothing is handed out.
+		let now = await held();
+		if (now.channel.id !== channel.id) {
+			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
 		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });
 	});

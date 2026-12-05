@@ -39,8 +39,8 @@ import { hostInputRoom } from "../../testing/decisions";
 import { notAttachedRefusal, startingRefusal } from "./attachments";
 import { MachinePlanners } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
-import { fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
-import type { SnapshotStore } from "../../snapshot-store/store";
+import { fakeAzure, fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
+import { SnapshotStore } from "../../snapshot-store/store";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
 import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
@@ -2010,6 +2010,48 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("run-unknown");
 		expect((await github(first)).status).toBe(409);
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+	});
+
+	it("hands out no snapshot store credential for a Planner withdrawn while Azure was asked for its key", async () => {
+		let release!: () => void;
+		let gate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let reached!: () => void;
+		let asked = new Promise<void>(resolve => {
+			reached = resolve;
+		});
+		let azure = fakeAzure();
+		let store = new SnapshotStore({
+			url: "https://chopinsnap.blob.core.windows.net/snapshots",
+			account: "chopinsnap",
+			container: "snapshots",
+		}, {
+			fetch: async (url, init) => {
+				if (url.includes("comp=userdelegationkey")) {
+					reached();
+					await gate;
+				}
+				return azure.fetch(url, init);
+			},
+		});
+		let world = await pooled(undefined, { snapshotStore: store });
+		let { first, visit, channel, storage, send } = world;
+		await visit();
+		await first.poll([]);
+		let credential = await first.credential();
+		let answer = send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: credential },
+		});
+		await asked;
+		// Chopin stops running the Planner there while Azure answers.
+		await storage.plannerCredentials.deleteForMachine(first.id, channel.id);
+		release();
+		let refused = await answer;
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("credential-invalid");
 	});
 
 	it("refuses or stops every credential of a spent runner's launch, of each kind machineMay is asked for", async () => {
