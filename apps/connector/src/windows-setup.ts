@@ -229,7 +229,7 @@ export type WindowsCommand = {
 	forUser: string;
 };
 
-export const WINDOWS_USAGE = "Usage, as an administrator: chopin windows setup --for <local user>";
+export const WINDOWS_USAGE = "Usage (run as administrator): chopin windows setup --for LOCAL_USER";
 
 /** The options `chopin windows setup` takes. */
 const WINDOWS_OPTIONS = ["--for", "--dev-programs", "--block-ntlm"];
