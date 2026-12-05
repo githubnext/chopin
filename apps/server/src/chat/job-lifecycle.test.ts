@@ -1,5 +1,5 @@
 import { installJobCleanup } from "./job.test-fixtures";
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import * as Chat from "./service";
 import { runJobTool } from "../agent/job-scope";
 import { harness, JOB, until } from "./job.test-fixtures";
@@ -92,4 +92,20 @@ test("a background job's turn is quiet, so Chat draws nothing for it and offers 
 		| undefined;
 	expect(ended).toMatchObject({ busy: false });
 	expect(ended?.turn).toBeUndefined();
+});
+
+test("five seconds after a turn ends, its cursor's linger finds no cursor the agent placed, and says nothing", async () => {
+	let h = harness();
+	let running = Chat.job(h.context, JOB, "prompt", "session");
+	await until(() => h.prompts.length === 1);
+	jest.useFakeTimers();
+	try {
+		await runJobTool(h.chat, "refine_decision", async () => ({ output: {} }));
+		h.emit("session.idle");
+		expect(await running).toEqual({ status: "done", output: "{}" });
+		jest.advanceTimersByTime(5_000);
+	} finally {
+		jest.useRealTimers();
+	}
+	expect(h.frames.filter(frame => frame.kind === "plan:awareness")).toEqual([]);
 });
