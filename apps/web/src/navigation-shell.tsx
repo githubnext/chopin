@@ -926,15 +926,21 @@ export function NavigationShell(
 				// connection, refused once it is, reloads the page, which can come before anything after
 				// this. The sign-in page clears again in case this one could not.
 				await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
-				// The apps this browser approved go with its sign-out; the sign-in page says which.
-				let disconnected = connectedApps
-					? await import("./connected-apps/sign-out").then(apps => apps.beforeSignOut(), () => {})
-					: undefined;
+				// The apps this browser approved go with its sign-out, and the sign-in page says which:
+				// kept before the sign-out for the same reason, and forgotten if it fails.
+				if (connectedApps) {
+					await import("./connected-apps/sign-out").then(apps => apps.beforeSignOut(), () => {});
+				}
 				await Api.logout();
-				disconnected?.();
 				clearRepositoryCache(user.id);
 				location.assign("/");
 			} catch (reason) {
+				if (connectedApps) {
+					void import("./connected-apps/sign-out").then(
+						apps => apps.forgetSignedOutApps(),
+						() => {},
+					);
+				}
 				signingOutRun.current = undefined;
 				setSigningOut(false);
 				setError({ reason, retry: "refresh" });

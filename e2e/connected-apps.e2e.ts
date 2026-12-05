@@ -255,3 +255,11 @@ test("Connected apps shows an app connected while it's open, within a minute", a
 	await expect(atomic).toHaveCount(1);
 	await expect(atomic).toContainText("New");
 });
+
+test("a first visit opens the project picker even when the check for new apps never answers", async ({ baseURL, page }) => {
+	await authenticate(page, person(), baseURL!);
+	await page.route("**/api/oauth/grants", () => {});
+	await page.goto("/");
+	await expect(page.getByRole("dialog", { name: "Add project" })).toBeVisible();
+	await expect(notice(page)).toHaveCount(0);
+});

@@ -4,38 +4,42 @@ import { listConnectedApps } from "./apps";
 
 /** Where a sign-out leaves the names of the apps it disconnected, for the sign-in page to say. */
 const SIGNED_OUT_APPS = "chopin:apps-disconnected-at-sign-out";
+/** The sign-in page says so only this soon after the sign-out kept them. */
+const SIGNED_OUT_FRESH_MS = 2 * 60_000;
 
 /**
- * Asks, before a sign-out, which apps this browser approved, since its sign-out disconnects them and
- * nobody can ask once it's done. The function it returns keeps their names for the sign-in page;
- * call it only once the sign-out succeeded. Asking gives up after two seconds and never stops the
- * sign-out.
+ * Keeps, before a sign-out, the names of the apps this browser approved, since its sign-out
+ * disconnects them and nobody can ask once it's done; a reload the sign-out causes can come before
+ * any code after it. Asking gives up after two seconds and never stops the sign-out. If the sign-out
+ * fails, `forgetSignedOutApps` takes them back.
  */
-export async function beforeSignOut(): Promise<() => void> {
-	let names: string[] = [];
+export async function beforeSignOut(): Promise<void> {
 	try {
-		names = (await listConnectedApps(AbortSignal.timeout(2_000)))
+		let names = (await listConnectedApps(AbortSignal.timeout(2_000)))
 			.filter(app => app.thisSession)
 			.map(app => app.name);
+		if (names.length > 0) {
+			safeSessionStorage.setItem(SIGNED_OUT_APPS, JSON.stringify({ names, at: Date.now() }));
+		}
 	} catch {
 		// Not knowing which apps it disconnected never keeps anyone signed in.
 	}
-	return () => {
-		if (names.length > 0) safeSessionStorage.setItem(SIGNED_OUT_APPS, JSON.stringify(names));
-	};
 }
 
-/** The apps a sign-out in this tab disconnected, as it kept them. */
-export function signedOutApps(): string[] {
+/** The apps a sign-out in this tab disconnected in the last two minutes, as it kept them. */
+export function signedOutApps(now = Date.now()): string[] {
 	try {
-		let names: unknown = JSON.parse(safeSessionStorage.getItem(SIGNED_OUT_APPS) ?? "[]");
+		let kept: unknown = JSON.parse(safeSessionStorage.getItem(SIGNED_OUT_APPS) ?? "null");
+		if (!kept || typeof kept !== "object") return [];
+		let { at, names } = kept as { at?: unknown; names?: unknown };
+		if (typeof at !== "number" || now - at > SIGNED_OUT_FRESH_MS || now < at) return [];
 		return Array.isArray(names) ? names.filter(name => typeof name === "string") : [];
 	} catch {
 		return [];
 	}
 }
 
-/** Forgets them once the sign-in page has said so, so a reload doesn't say it again. */
+/** Forgets them, once the sign-in page has said so or the sign-out failed. */
 export function forgetSignedOutApps(): void {
 	safeSessionStorage.removeItem(SIGNED_OUT_APPS);
 }

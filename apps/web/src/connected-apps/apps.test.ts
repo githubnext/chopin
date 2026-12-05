@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { approvedLine, noticeTitle, scopeLines, unseen, usedLine } from "./apps";
-import { signedOutLine } from "./sign-out";
+import { safeSessionStorage } from "@chopin/editor/browser-storage";
+
+import { forgetSignedOutApps, signedOutApps, signedOutLine } from "./sign-out";
 
 import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 
@@ -94,5 +96,27 @@ describe("the sign-in page after a sign-out", () => {
 		expect(signedOutLine(["atomic", "VS Code", "Claude Code"])).toBe(
 			"Signing out also disconnected 3 apps you approved in this browser: atomic, VS Code, and Claude Code. To use one again, connect it again from the app.",
 		);
+	});
+});
+
+describe("what a sign-out kept for the sign-in page", () => {
+	const KEY = "chopin:apps-disconnected-at-sign-out";
+	const AT = Date.parse("2026-09-03T12:00:00.000Z");
+
+	test("is read for two minutes after the sign-out kept it, and forgotten on request", () => {
+		safeSessionStorage.setItem(KEY, JSON.stringify({ names: ["atomic"], at: AT }));
+		expect(signedOutApps(AT + 60_000)).toEqual(["atomic"]);
+		expect(signedOutApps(AT + 3 * 60_000)).toEqual([]);
+		expect(signedOutApps(AT - 1)).toEqual([]);
+		forgetSignedOutApps();
+		expect(signedOutApps(AT)).toEqual([]);
+	});
+
+	test("is nothing when what was kept can't be read", () => {
+		for (let kept of ["not json", '["atomic"]', JSON.stringify({ names: ["atomic"] })]) {
+			safeSessionStorage.setItem(KEY, kept);
+			expect(signedOutApps(AT)).toEqual([]);
+		}
+		forgetSignedOutApps();
 	});
 });
