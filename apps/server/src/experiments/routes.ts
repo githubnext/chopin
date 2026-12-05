@@ -2506,7 +2506,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		})();
 		if (last && pooled) leaving.set(machineId, ended);
-		void ended.finally(() => {
+		return ended.finally(() => {
 			if (leaving.get(machineId) === ended) leaving.delete(machineId);
 		});
 	};
@@ -6452,7 +6452,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	async function sweep() {
-		connections.sweep();
+		await connections.sweep();
 		// A run that ended without a word here, as one its machine never came back for, has its
 		// GitHub tokens revoked too, whatever the rest of the sweep meets.
 		await appTokens?.check();

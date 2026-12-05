@@ -226,7 +226,9 @@ export async function handOver(
 		await Bun.sleep(timing.settleMs);
 		let samples = await probe.stop();
 		let cut = (await slots.log(from)).split("\n").filter(line =>
-			/readiness check|cut finished|closing .* without an answer/.test(line)
+			/readiness check|cut finished|closing .* without an answer|experiment_sweep_drain_ms=/.test(
+				line,
+			)
 		);
 		return { from, to, exit, report: measureHandover(samples, releasedAt), cut };
 	} finally {

@@ -14,7 +14,7 @@ Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:w
 
 Sending `SIGTERM` to the active slot drains it in four phases:
 
-1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`). Stops the periodic experiment sweep timer and waits for the running sweep, if any. A slow sweep delays the cut.
+1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`). Stops the periodic experiment sweep timer and waits for the running sweep, including any cleanup it started for expired machine connections. A slow sweep delays the cut. While it waits, the server logs `experiment_sweep_drain_ms` every 30 seconds and logs the final wait when the sweep finishes.
 2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
 3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
 4. **Runs the cut in strict order:**
