@@ -121,6 +121,7 @@ import * as Comments from "./comments/service";
 import { clientBuild, proxy, serve } from "./client";
 import { describe, load } from "./config";
 import { GitHubAppClient } from "./github/app";
+import { checkAppKey } from "./github/app-key";
 import { GitHubClient, GitHubError } from "./github/client";
 import { plannerWorkspace } from "./harness/atomic/workspace";
 import { GitHubReferences } from "./github/references";
@@ -271,6 +272,7 @@ const config = load();
 const chatAttachmentLimits = attachmentLimits(config);
 /** The one decisions boundary, checked against Atomic's registry before anything starts. */
 const decide = await openDecisions(config);
+await checkAppKey(config.auth.app?.key);
 harnessFor(config);
 const storage = createStorage(config.storage);
 const documentHistory = new DocumentHistory(storage);

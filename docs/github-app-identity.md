@@ -1,6 +1,6 @@
 # GitHub App identity
 
-This guide explains how to configure Chopin's GitHub App identity (`GITHUB_APP_ID` and private key) so pool runners authenticate to GitHub as Chopin's bot instead of personal accounts. It is for deployment operators who have already registered a GitHub App. To create the App first, see [Register the GitHub App](self-hosting.md#register-the-github-app); for browser user sign-in, see [Authentication and authorization](authentication.md).
+This guide explains how to configure Chopin's GitHub App identity (`GITHUB_APP_ID` and its key) so pool runners authenticate to GitHub as Chopin's bot instead of personal accounts. It is for deployment operators who have already registered a GitHub App. To create the App first, see [Register the GitHub App](self-hosting.md#register-the-github-app); for browser user sign-in, see [Authentication and authorization](authentication.md).
 
 Builds, investigations, and remote Planners on pool runners connect to GitHub as `APP_SLUG[bot]`. Before each launch, Chopin verifies that the requester is admitted and can push to the repository, mints a 1-hour GitHub App installation token scoped to that single repository, and revokes it at GitHub when the run ends, its Planner leaves, or its runner is retired. Pull requests (PRs) and commits credit the requester.
 
@@ -36,7 +36,7 @@ GitHub checks the **Workflows** permission only on commits new to the repository
 
 ## Set it up
 
-Install a private key for your registered GitHub App and point Chopin's server environment at its numeric App ID and key file.
+Give Chopin's server the App's numeric ID and a way to sign as the App. On Azure, keep the key in Key Vault, where the server can sign with it but never read it ([Keep the key in Azure Key Vault](#keep-the-key-in-azure-key-vault)). Elsewhere, install the key file on the server ([Configure the App ID and private key](#configure-the-app-id-and-private-key)).
 
 ### Before you begin
 
@@ -78,7 +78,49 @@ You need the following:
    ```
 
    Replace `APP_ID` with the numeric App ID from step 3. In Docker, mount `--volume /etc/chopin/github-app.pem:/run/secrets/github-app.pem:ro` and set `GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem`.
-7. Restart Chopin. Both the server and `bun run migrate` validate key format at startup, failing fast on non-numeric `GITHUB_APP_ID`, missing or unreadable keys, both key variables set at once, or non-RSA PEM data.
+7. Restart Chopin. Both the server and `bun run migrate` validate key format at startup, failing fast on non-numeric `GITHUB_APP_ID`, missing or unreadable keys, more than one key variable set at once, or non-RSA PEM data.
+
+### Keep the key in Azure Key Vault
+
+GitHub recommends storing the App's private key in a key vault and making it sign-only ([best practices for creating a GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app)). With `GITHUB_APP_KEY_VAULT_KEY` set, Chopin sends Key Vault the SHA-256 of each App token it signs, and Key Vault signs it. The key never leaves the vault, so someone who takes over the server can act as the App only while they hold the server, and can't carry the key away.
+
+You need a Key Vault that uses Azure role-based access control, and a managed identity on the host that runs Chopin (an Azure VM, App Service or Container Apps).
+
+1. Generate and check the private key (steps 1 to 4 above).
+2. Import it into the vault as a key that can only sign, then delete every local copy:
+
+   ```bash
+   az keyvault key import --vault-name VAULT --name github-app --pem-file DOWNLOADED_KEY.pem --ops sign
+   shred -u DOWNLOADED_KEY.pem
+   ```
+
+   Replace `VAULT` with your vault's name. The command prints the key's `kid`, such as `https://VAULT.vault.azure.net/keys/github-app/VERSION`.
+3. Let the server's managed identity sign with that key, and nothing more. Create a role with only the sign action, and assign it on the key itself:
+
+   ```bash
+   az role definition create --role-definition '{
+     "Name": "GitHub App key signer",
+     "Description": "Sign with a Key Vault key. Nothing else.",
+     "Actions": [],
+     "DataActions": ["Microsoft.KeyVault/vaults/keys/sign/action"],
+     "AssignableScopes": ["/subscriptions/SUBSCRIPTION_ID"]
+   }'
+   az role assignment create --assignee PRINCIPAL_ID --role "GitHub App key signer" \
+     --scope "$(az keyvault show --name VAULT --query id -o tsv)/keys/github-app"
+   ```
+
+   Replace `SUBSCRIPTION_ID` with your subscription's ID and `PRINCIPAL_ID` with the managed identity's principal (object) ID.
+4. Set the key identifier from step 2 in Chopin's environment, with no `GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_FILE`:
+
+   ```dotenv
+   GITHUB_APP_ID=APP_ID
+   GITHUB_APP_KEY_VAULT_KEY=https://VAULT.vault.azure.net/keys/github-app/VERSION
+   ```
+
+   If the host has more than one managed identity, also set `AZURE_CLIENT_ID` to the client ID of the one you gave the role.
+5. Restart Chopin. It signs once as it starts: if Key Vault refuses the key or doesn't have it, the start stops with the reason and the fix. If Key Vault is busy or unreachable, Chopin starts, logs `chopin: the GitHub App's key can't be checked now`, and signs once Key Vault answers.
+
+While Key Vault can't sign, every request that acts as the App (a pool launch's token, organization and team admission) answers as if GitHub were unavailable, and the server logs `chopin: could not sign the GitHub App's token` with Key Vault's reason, at most once a minute.
 
 Confirm that token minting works by starting a pool launch and checking the server logs for one redacted line per minted token:
 
@@ -109,7 +151,7 @@ If Chopin can't mint an App token, the launch never starts and never falls back 
 
 | Code                   | Cause                                                                                         | Fix                                                                                                                           |
 | ---------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `no-grant`             | `GITHUB_APP_ID` or the private key is missing on the server.                                  | Complete [Set it up](#set-it-up).                                                                                             |
+| `no-grant`             | `GITHUB_APP_ID` or the App's key is missing on the server.                                    | Complete [Set it up](#set-it-up).                                                                                             |
 | `app-cannot-push`      | The App isn't installed on the repo, is suspended, lacks permissions, or has a wrong slug.    | Install the App, approve permission updates, or fix `GITHUB_APP_SLUG`.                                                        |
 | `starter-cannot-push`  | The requester lacks write access, changed GitHub accounts, or failed admission.               | Grant repository write access and retry.                                                                                      |
 | `repository-forbidden` | A legacy non-pool machine requested a repository check (`purpose: "check"`).                  | Use a server-owned pool VM instead.                                                                                           |
@@ -125,6 +167,8 @@ A GitHub App holds up to 25 private keys at once. Always install the replacement
 2. Restart Chopin (recreate the Docker container to pick up the updated bind mount).
 3. Start a pool launch and confirm the token mint log line succeeds.
 4. Delete the old key under **Credentials > Key pairs** on GitHub.
+
+With Key Vault, generate the replacement on GitHub, import it as a new version of the same key (step 2 of [Keep the key in Azure Key Vault](#keep-the-key-in-azure-key-vault)), set `GITHUB_APP_KEY_VAULT_KEY` to the new version's identifier, restart Chopin, then delete the old key on GitHub and disable the old version in the vault.
 
 If a key leaks, follow the same steps immediately. Deleting the leaked key blocks new tokens, and existing tokens expire within 1 hour.
 

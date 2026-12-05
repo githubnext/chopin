@@ -2,14 +2,20 @@ import { GITHUB_LOGIN } from "@chopin/protocol/github-login";
 import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
+import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
 import { allowedResource } from "../experiments/pool-attestation";
+import { fileAppKey, keyVaultAppKey } from "../github/app-key";
 import { userHome } from "../home";
 
 import type { KeyObject } from "node:crypto";
 import type { PoolAttestationConfig } from "../experiments/pool-attestation";
+import type { AppKey } from "../github/app-key";
 
-/** The GitHub App's own identity, with which it mints installation tokens for paired machines. */
-export type AppCredentials = { id: string; privateKey: KeyObject };
+/**
+ * The GitHub App's own identity, with which it mints installation tokens for paired machines: its
+ * numeric ID and what signs its JWTs. With a key vault, the server never holds the private key.
+ */
+export type AppCredentials = { id: string; key: AppKey };
 
 /** A team GITHUB_ALLOWED_TEAMS names as `org/team-slug`, both in lowercase. */
 export type AllowedTeam = { organization: string; slug: string };
@@ -112,24 +118,49 @@ function encryptionKey(raw: string | undefined): Uint8Array {
 }
 
 /**
- * The App's numeric ID and private key (PEM), from GITHUB_APP_PRIVATE_KEY or the file named by
- * GITHUB_APP_PRIVATE_KEY_FILE. Neither the key nor its path is ever part of an error.
+ * The App's numeric ID and what signs its JWTs: the Key Vault key GITHUB_APP_KEY_VAULT_KEY names,
+ * used through Key Vault's sign operation with the server's managed identity (AZURE_CLIENT_ID picks
+ * a user-assigned one), or the private key (PEM) from GITHUB_APP_PRIVATE_KEY or the file named by
+ * GITHUB_APP_PRIVATE_KEY_FILE. Exactly one of the three. Neither the key nor its path is ever part
+ * of an error. With Key Vault, no private key is read into the process at all.
  */
 export function appCredentials(
 	env: Record<string, string | undefined>,
+	options: { fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response> } =
+		{},
 ): AppCredentials | undefined {
 	let id = env.GITHUB_APP_ID?.trim();
+	let vault = env.GITHUB_APP_KEY_VAULT_KEY?.trim();
 	let inline = env.GITHUB_APP_PRIVATE_KEY;
 	let file = env.GITHUB_APP_PRIVATE_KEY_FILE?.trim();
-	if (!id && !inline && !file) return undefined;
+	if (!id && !vault && !inline && !file) return undefined;
 	if (!id || !/^[1-9][0-9]{0,19}$/.test(id)) {
 		throw new Error("GITHUB_APP_ID must be the GitHub App's numeric ID");
 	}
-	if (inline && file) {
-		throw new Error("Set GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE, not both");
+	if ([vault, inline, file].filter(Boolean).length > 1) {
+		throw new Error(
+			"Set only one of GITHUB_APP_KEY_VAULT_KEY, GITHUB_APP_PRIVATE_KEY and GITHUB_APP_PRIVATE_KEY_FILE",
+		);
+	}
+	if (vault) {
+		let keyId = keyVaultKeyId(vault, "GITHUB_APP_KEY_VAULT_KEY");
+		let clientId = env.AZURE_CLIENT_ID?.trim();
+		let token = managedIdentityToken({
+			...(clientId ? { clientId } : {}),
+			env,
+			...(options.fetch ? { fetch: options.fetch } : {}),
+		});
+		return {
+			id,
+			key: keyVaultAppKey(
+				new KeyVaultKey(keyId, token, options.fetch ? { fetch: options.fetch } : {}),
+			),
+		};
 	}
 	if (!inline && !file) {
-		throw new Error("GITHUB_APP_ID needs GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE");
+		throw new Error(
+			"GITHUB_APP_ID needs GITHUB_APP_KEY_VAULT_KEY, GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_FILE",
+		);
 	}
 	let pem: string;
 	if (file) {
@@ -148,7 +179,7 @@ export function appCredentials(
 	if (privateKey.asymmetricKeyType !== "rsa") {
 		throw new Error("The GitHub App private key must be an RSA key");
 	}
-	return { id, privateKey };
+	return { id, key: fileAppKey(privateKey) };
 }
 
 /**
@@ -247,8 +278,8 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
 	if (allowedTeams && !app) {
 		throw new Error(
-			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's private key: the App reads which "
-				+ "team each entry names",
+			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's key: the App reads which team each "
+				+ "entry names",
 		);
 	}
 	return {

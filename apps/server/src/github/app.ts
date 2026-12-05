@@ -1,10 +1,8 @@
 /**
- * The GitHub App acting as itself: it signs a short JWT with its private key, finds its
+ * The GitHub App acting as itself: it signs a short JWT with its key (see `AppKey`), finds its
  * installation on a repository, and mints installation tokens limited to that one repository and
  * the permissions asked for. Those tokens push and open pull requests as the App's bot.
  */
-
-import { sign } from "node:crypto";
 
 import { GitHubError } from "./client";
 
@@ -82,6 +80,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 /** GitHub accepts an App JWT for at most ten minutes; this one is made for nine and reused for eight. */
 const JWT_LIFETIME_S = 9 * 60;
 const JWT_REUSE_MS = 8 * 60_000;
+/** A key that can't sign is reported at most this often, however many requests fail on it. */
+const SIGNING_LOG_MS = 60_000;
 /**
  * How long the App's installation on a repository is remembered: every launch on a paired machine
  * asks for it, and it changes only when someone installs, suspends or removes the App.
@@ -115,7 +115,9 @@ export class GitHubAppClient implements GitHubApp {
 	readonly #fetch: Fetch;
 	readonly #api: string;
 	readonly #clock: () => number;
-	#jwt: { value: string; until: number } | undefined;
+	readonly #log: (line: string) => void;
+	#jwt: { value: Promise<string>; until: number } | undefined;
+	#signingLogged = Number.NEGATIVE_INFINITY;
 	/** Installations found, by `owner/name` in lowercase: asked once however many ask at once. */
 	#installations = new Map<
 		string,
@@ -124,16 +126,25 @@ export class GitHubAppClient implements GitHubApp {
 
 	constructor(
 		credentials: AppCredentials,
-		options: { fetch?: Fetch; api?: string; clock?: () => number } = {},
+		options: {
+			fetch?: Fetch;
+			api?: string;
+			clock?: () => number;
+			log?: (line: string) => void;
+		} = {},
 	) {
 		this.#credentials = credentials;
+		this.#log = options.log ?? (line => console.error(line));
 		this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
 		this.#api = options.api ?? "https://api.github.com";
 		this.#clock = options.clock ?? Date.now;
 	}
 
-	/** The App's JWT (RS256), issued a minute early so a slightly fast GitHub clock accepts it. */
-	jwt(): string {
+	/**
+	 * The App's JWT (RS256), issued a minute early so a slightly fast GitHub clock accepts it. One is
+	 * signed at a time however many ask at once, and a failed signing is asked again next time.
+	 */
+	jwt(): Promise<string> {
 		let now = this.#clock();
 		if (this.#jwt && this.#jwt.until > now) return this.#jwt.value;
 		let seconds = Math.floor(now / 1000);
@@ -145,14 +156,27 @@ export class GitHubAppClient implements GitHubApp {
 				iss: this.#credentials.id,
 			}),
 		);
-		let signature = sign(
-			"RSA-SHA256",
-			Buffer.from(`${header}.${payload}`),
-			this.#credentials.privateKey,
-		);
-		let value = `${header}.${payload}.${base64url(signature)}`;
-		this.#jwt = { value, until: now + JWT_REUSE_MS };
-		return value;
+		let input = `${header}.${payload}`;
+		let entry = {
+			until: now + JWT_REUSE_MS,
+			value: this.#credentials.key.signRs256(Buffer.from(input)).then(
+				signature => `${input}.${base64url(signature)}`,
+				error => {
+					if (now - this.#signingLogged >= SIGNING_LOG_MS) {
+						this.#signingLogged = now;
+						this.#log(
+							`chopin: could not sign the GitHub App's token - ${(error as Error).message}`,
+						);
+					}
+					throw new GitHubError("Chopin can't act as its GitHub App right now");
+				},
+			),
+		};
+		this.#jwt = entry;
+		entry.value.catch(() => {
+			if (this.#jwt === entry) this.#jwt = undefined;
+		});
+		return entry.value;
 	}
 
 	/**
@@ -182,7 +206,7 @@ export class GitHubAppClient implements GitHubApp {
 	async #installation(owner: string, name: string): Promise<AppInstallation | undefined> {
 		let response = await this.#request(
 			`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`,
-			this.jwt(),
+			await this.jwt(),
 			{ missing: true },
 		);
 		if (!response) return undefined;
@@ -206,7 +230,7 @@ export class GitHubAppClient implements GitHubApp {
 		try {
 			response = await this.#request(
 				`/app/installations/${encodeURIComponent(installation)}/access_tokens`,
-				this.jwt(),
+				await this.jwt(),
 				{ body: { repositories: [name], permissions } },
 			);
 		} catch (error) {
@@ -369,7 +393,9 @@ export class GitHubAppClient implements GitHubApp {
 		ask: (token: string) => Promise<T>,
 	): Promise<T | undefined> {
 		let org = encodeURIComponent(organization);
-		let found = await this.#request(`/orgs/${org}/installation`, this.jwt(), { missing: true });
+		let found = await this.#request(`/orgs/${org}/installation`, await this.jwt(), {
+			missing: true,
+		});
 		let installation = found ? record(await found.json().catch(() => undefined)) : undefined;
 		let members = levels(installation?.permissions).members;
 		if (
@@ -379,7 +405,7 @@ export class GitHubAppClient implements GitHubApp {
 		) return undefined;
 		let minted = await this.#request(
 			`/app/installations/${installation.id as number}/access_tokens`,
-			this.jwt(),
+			await this.jwt(),
 			{ body: { permissions: { members: "read" } } },
 		);
 		let token = record(await minted!.json().catch(() => undefined))?.token;
