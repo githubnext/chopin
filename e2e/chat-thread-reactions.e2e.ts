@@ -69,10 +69,22 @@ async function names(bar: Locator): Promise<string[]> {
 	);
 }
 
+/**
+ * Press a button on a message's toolbar as a pointer does: over the message, then on the button.
+ * A row can still move under a resting pointer while the page settles after it opens, leaving the
+ * pointer over the row before, whose text then lies over the bar; so the pointer goes back over
+ * the message until the press lands on the button.
+ */
+async function press(message: Locator, button: Locator): Promise<void> {
+	await expect(async () => {
+		await message.hover();
+		await button.click({ timeout: 2_000 });
+	}).toPass({ timeout: 15_000 });
+}
+
 async function openThread(page: Page): Promise<Locator> {
 	let root = rootIn(main(page));
-	await root.hover();
-	await toolbar(root).getByRole("button", { name: "Reply in thread" }).click();
+	await press(root, toolbar(root).getByRole("button", { name: "Reply in thread" }));
 	let panel = panelOf(page);
 	await expect(panel).toBeVisible();
 	await expect(rootIn(panel)).toBeVisible();
@@ -85,13 +97,11 @@ async function send(scope: Locator, text: string): Promise<void> {
 }
 
 async function quick(message: Locator, label: string): Promise<void> {
-	await message.hover();
-	await toolbar(message).getByRole("button", { name: label, exact: true }).click();
+	await press(message, toolbar(message).getByRole("button", { name: label, exact: true }));
 }
 
 async function pick(page: Page, message: Locator, search: string, emoji: string): Promise<void> {
-	await message.hover();
-	await toolbar(message).getByRole("button", { name: "Add reaction" }).click();
+	await press(message, toolbar(message).getByRole("button", { name: "Add reaction" }));
 	let picker = page.getByRole("dialog", { name: "Add reaction" });
 	await picker.getByRole("textbox", { name: "Search emoji, or paste one" }).fill(search);
 	await picker.getByRole("button", { name: emoji }).first().click();
