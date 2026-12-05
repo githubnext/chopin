@@ -1,38 +1,40 @@
 # Agent connection
 
-Wire reference for engineers building or maintaining a remote Planner backend connecting to Chopin under `HARNESS=remote` (`/api/v1/agent`, subprotocol `chopin.agent.v1`). The remote client runs the AI model while Chopin owns the document, Decisions, permissions, and host tools.
+This wire reference is for engineers building or maintaining a remote Planner backend that connects to Chopin under `HARNESS=remote` (`/api/v1/agent`, subprotocol `chopin.agent.v1`). The remote client runs the AI model while Chopin owns the document, Decisions, permissions, and host tools. For server-side Planner behavior, see [Remote Planner](hosted-agent.md#remote-planner); for operator settings, see [The remote Planner](self-hosting.md#the-remote-planner). `@chopin/agent-link` (`packages/agent-link`) provides authoritative schemas and a zero-dependency client (`@chopin/agent-link/client`).
 
-1. **Connect & handshake:** Open WebSocket to `/api/v1/agent` with `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer <token>`, and optional `Chopin-Agent-Features`. Send `attach` and wait for `attached`.
+To connect a remote Planner backend, implement these four lifecycle stages:
+
+1. **Connect and complete the handshake:** Open a WebSocket to `/api/v1/agent` with `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN`, and optional `Chopin-Agent-Features`. Send `attach` and wait for `attached`.
 2. **Advertise capabilities:** Send `capabilities` (optionally after `ai-catalog` when using Chopin AI accounts).
-3. **Run sessions and turns:** Handle `start`/`fork`, `turn`, `steer`, `abort`, streaming `part` frames, `host-tool-call`, `input-request`, and `turn-end`.
+3. **Run sessions and turns:** Handle `start` and `fork`, `turn`, `steer`, `abort`, streaming `part` frames, `host-tool-call`, `input-request`, and `turn-end`.
 4. **Survive drops and deploys:** Use `resumable-sessions`, `restart-notice`, and `turn-handover` with `resume`.
-
-For server behavior see [Hosted agent](hosted-agent.md#remote-planner); for operator settings see [Self-hosting](self-hosting.md#the-remote-planner). `@chopin/agent-link` (`packages/agent-link`) provides authoritative schemas and a zero-dependency client (`@chopin/agent-link/client`).
 
 ## Endpoint, auth, features, and pings
 
-Connect to `wss://<origin>/api/v1/agent` (`ws:` on loopback dev only; returns `404` unless `AGENT=on` and `HARNESS=remote`).
+Connect to `wss://ORIGIN/api/v1/agent` (where `ORIGIN` is Chopin's hostname; `ws:` is allowed on loopback development only, and the endpoint returns `404` unless `AGENT=on` and `HARNESS=remote`).
 
-- **Upgrade headers:** `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer <token>` (GitHub bearer token or pool runner's 15-min `chopin_p_` credential), optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin.
-- **Pre-upgrade HTTP statuses:** `404` (not remote/agent off), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin` or denied admission), `401` (invalid/revoked token), `503` (transient GitHub error).
-- **Versions:** Wire version is `chopin.agent.v1` (`version: 1` in `attach`). Breaking changes will use `chopin.agent.v2`.
-- **Pings:** Server sends WebSocket ping every 15 s (`AGENT_CONNECTION_PING_MS`); any client frame proves liveness. No frame for 120 s (`AGENT_CONNECTION_TIMEOUT_MS`) closes `1001`; absolute silence cap 15 min (`AGENT_CONNECTION_MAX_SILENCE_MS`).
+Every connection follows these transport rules:
+
+- **Upgrade headers:** Send `Sec-WebSocket-Protocol: chopin.agent.v1`, `Authorization: Bearer TOKEN` (where `TOKEN` is a GitHub bearer token or a pool runner's 15-minute `chopin_p_` credential), and optional `Chopin-Agent-Features`. Omit `Origin` or match the server's exact origin.
+- **Pre-upgrade HTTP statuses:** `404` (remote harness or `AGENT` disabled), `426` (missing `chopin.agent.v1`), `403` (foreign `Origin` or denied admission), `401` (invalid or revoked token), or `503` (transient GitHub error).
+- **Versions:** Wire version is `chopin.agent.v1` (`version: 1` in `attach`). Breaking changes use `chopin.agent.v2`.
+- **Pings:** The server sends a WebSocket ping every 15 seconds (`AGENT_CONNECTION_PING_MS`); any client frame proves liveness. Silence for 120 seconds (`AGENT_CONNECTION_TIMEOUT_MS`) closes with code `1001`; the absolute silence cap is 15 minutes (`AGENT_CONNECTION_MAX_SILENCE_MS`).
 
 ### Features (`Chopin-Agent-Features`)
 
-Unknown names are ignored; `attached.features` lists negotiated ones (omitted if header absent):
+The server ignores unknown feature names and lists negotiated features in `attached.features` (omitted if the header isn't sent). The following table lists every supported feature name:
 
 | Feature                    | Enables                                                                                                 |
 | -------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `decision-option-previews` | Option `preview` Markdown and `upload_plan_image` host tool.                                            |
+| `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                        |
 | `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.          |
 | `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                       |
 | `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.           |
 | `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                      |
-| `session-forks`            | `fork` frame branching Chat threads from an existing session/turn.                                      |
+| `session-forks`            | `fork` frame branching Chat threads from an existing session or turn.                                   |
 | `steer-turn`               | `steer` frame for mid-turn messages from the turn's payer.                                              |
 | `retry-turn`               | `message` and `retry: true` on `turn` for clean retries.                                                |
-| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start`/`fork`.                               |
+| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start` and `fork`.                           |
 | `ai-credentials`           | Per-session [AI launches](#models-through-chopin) on `start`, `fork`, and `ai`.                         |
 | `ai-catalog`               | With `ai-credentials`: read-only `ai-catalog` launch on attach.                                         |
 | `catalog-launches`         | With `ai-catalog`: `catalogLaunch` IDs correlating catalog grants and `capabilities`.                   |
@@ -43,21 +45,26 @@ Unknown names are ignored; `attached.features` lists negotiated ones (omitted if
 
 ## Frames and handshake
 
-Every frame is single UTF-8 JSON ≤ **2 MiB** (`1008`/`1009` on binary, unknown fields, or oversize; extra keys inside `capabilities.catalog` are ignored). Limits: IDs/names 1–128 chars; short fields ≤128; notes/messages/labels ≤4,000; prompt/delta/input ≤2 MiB.
+Every frame is a single UTF-8 JSON text message of at most **2 MiB** (binary frames, unknown fields, or oversize frames close with `1008` or `1009`; extra keys inside `capabilities.catalog` are ignored). Field limits: IDs and names 1–128 characters, short fields at most 128 characters, notes, messages, and labels at most 4,000 characters, and prompts, deltas, and inputs at most 2 MiB.
 
-First client frame must be `attach`; wait for `attached` or `refused`:
+Send `attach` as the first client frame and wait for `attached` or `refused`:
 
 ```text
-→ { "type": "attach", "version": 1, "document": "<id or URL>", "checkout?": { "origin?": "", "branch?": "", "head?": "" } }
+→ { "type": "attach", "version": 1, "document": "DOCUMENT_ID_OR_URL", "checkout?": { "origin?": "", "branch?": "", "head?": "" } }
 ← { "type": "attached", "version": 1, "document": { "id": "", "title": "", "repository": "owner/name", "url?": "" }, "features?": [], "payer?": "" }
-← { "type": "refused", "code": "<code>", "message": "", "retry?": true }
+← { "type": "refused", "code": "REFUSAL_CODE", "message": "", "retry?": true }
 ```
 
-Attaching requires write access and live Chopin sign-in (permissions recheck before each `start`/`turn` and every 5 min). One client holds a document at a time (`planner-attached` `4409` otherwise, except same-account `resumable-sessions` takeover via `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 min); unexpected drops with open questions hold indefinitely. While unattached, `@chopin` and `invoke_planner` wait up to 30 s if a pool runner is starting, then fail `planner-not-attached` without queueing (inside a deploy handover window, requests wait for `resume`).
+In this handshake:
 
-## Server to client & client to server
+- `DOCUMENT_ID_OR_URL` is the document UUID or Chopin document URL.
+- `REFUSAL_CODE` is Chopin's machine-readable refusal reason.
 
-**Server frames:**
+Attaching requires write access and live Chopin sign-in; permissions recheck before each `start` or `turn` and every 5 minutes. One client holds a document at a time (`planner-attached`, close code `4409` otherwise, except same-account `resumable-sessions` takeover through `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely. While unattached, `@chopin` and `invoke_planner` wait up to 30 seconds if a pool runner is starting, then fail with `planner-not-attached` without queueing (inside a deploy handover window, requests wait for `resume`).
+
+## Server and client frames
+
+The server sends the following JSON frames (`?` denotes an optional field):
 
 ```text
 { "type": "start", "session": "", "mode": "planner" | "isolated", "model?": "", "thinkingLevel?": "", "ai?": {} }
@@ -75,7 +82,7 @@ Attaching requires write access and live Chopin sign-in (permissions recheck bef
 { "type": "error", "code": "malformed-message" | "protocol" | "message-too-large", "message": "" }
 ```
 
-**Client frames:**
+The client sends the following JSON frames:
 
 ```text
 { "type": "started", "session": "" }
@@ -84,7 +91,7 @@ Attaching requires write access and live Chopin sign-in (permissions recheck bef
 { "type": "part", "session": "", "turn": "", "part": {}, "seq?": 2 }
 { "type": "host-tool-call", "session": "", "turn": "", "toolCallId": "", "toolName": "", "input": "{}", "seq?": 3 }
 { "type": "turn-end", "session": "", "turn": "", "status": "finished" | "failed" | "aborted", "message?": "", "seq?": 4 }
-{ "type": "input-request", "request": "", "session": "", "block?": { "index": 0, "digest": "sha256:<64 hex>" }, "input": {} }
+{ "type": "input-request", "request": "", "session": "", "block?": { "index": 0, "digest": "sha256:HEX64" }, "input": {} }
 { "type": "input-cancel", "request": "" }
 { "type": "input-received", "request": "" }
 { "type": "control-result", "request": "", "ok": true, "message?": "" }
@@ -96,108 +103,121 @@ Attaching requires write access and live Chopin sign-in (permissions recheck bef
 { "type": "flushed", "session": "", "turn": "", "flushed": false, "omitted?": [{ "reason": "", "path?": "", "bytes?": 0, "commits?": 0 }] }
 ```
 
-- **`start` / `fork`:** Answer `started` or `start-failed` within 10 s (30 s with `portable-idle`, which restores saved snapshots first). `code: "session-held"` (with `portable-idle`) retries up to 3× every 30 s while another VM releases its Atomic session lock. `isolated` sessions allow zero client tools and zero questions.
-- **`turn`, `abort`, `steer`:** Chopin counts a turn received once the client sends any frame of it. Answer `abort` with `turn-end` within 10 s and fail pending host calls locally. Answer `steer` with `control-result` within 10 s (at-most-once delivery; only the turn's payer can steer).
+In `input-request`, `HEX64` is a 64-character lowercase hexadecimal SHA-256 block digest.
+
+Each frame group enforces these timing and protocol constraints:
+
+- **`start` and `fork`:** Answer `started` or `start-failed` within 10 seconds (30 seconds with `portable-idle`, which restores saved snapshots first). `code: "session-held"` (with `portable-idle`) retries up to three times every 30 seconds while another VM releases its Atomic session lock. `isolated` sessions allow zero client tools and zero questions.
+- **`turn`, `abort`, and `steer`:** Chopin counts a turn received when the client sends any frame for it. Answer `abort` with `turn-end` within 10 seconds and fail pending host calls locally. Answer `steer` with `control-result` within 10 seconds (at-most-once delivery; only the turn's payer can steer).
 - **`seq` (`turn-handover`):** Strictly increasing integers starting at `1` per turn on `tools`, `part`, `host-tool-call`, and `turn-end`.
-- **Legacy workflow fields:** `runs`, `run-stage-deltas`, and `workflowRunId`/`workflowStageId`/`rootRunId` are rejected as `malformed-message`.
+- **Legacy workflow fields:** `runs`, `run-stage-deltas`, `workflowRunId`, `workflowStageId`, and `rootRunId` are rejected as `malformed-message`.
 
 ### Moving an idle Planner
 
-With `portable-idle`, the client sends `flushed` after each turn's `turn-end` (including `isolated` background job turns; a later `flushed` for the same turn replaces an earlier one):
+With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, including `isolated` background job turns (a later `flushed` for the same turn replaces an earlier one):
 
-- **`flushed: true`:** Worktree snapshot (`snapshot`, or `null` before any) is committed to the repository session store and the Atomic session is closed.
-- **`flushed: false`:** Latest capture omitted items (`omitted`, max 32 entries with short reason, relative `path`, `bytes`, or `commits`).
+- **`flushed: true`:** The worktree snapshot (`snapshot`, or `null` before any) is committed to the repository session store and the Atomic session is closed.
+- **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, relative `path`, `bytes`, or `commits`).
 
-A Planner idle (no running turn, no open question) for 5 minutes yields its VM room when its latest Planner turn and all background job turns are `flushed: true` (Chopin closes the link with `access-revoked`, ends credentials/tokens, and sends `yielded` on the connector poll). Clients without `portable-idle` yield only after 4 hours idle to work no other VM can take, warning Chat that unsaved files were dropped.
+A Planner that stays idle (no running turn and no open question) for the runner idle-release timeout (`POOL_RUNNER_RELEASE_MINUTES`, default 30 minutes) yields its VM room when its latest Planner turn and all background job turns report `flushed: true`. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll. Clients without `portable-idle` (or whose latest turn stays unsaved) yield after 4 hours idle, warning Chat that unsaved files were dropped.
 
 ### Capability catalog
 
-With `capability-catalog`, send `capabilities` after `attached`/`resume` and on changes (`{ "catalog": {} }` clears it):
+With `capability-catalog`, send `capabilities` after `attached` or `resume` and whenever the catalog changes (`{ "catalog": {} }` clears it):
 
 ```text
 { "type": "capabilities", "catalog": {
-    "models?": { "available": [{ "id": "", "name": "", "provider?": { "id": "", "name?": "" }, "description?": "", "thinkingLevels?": [""], "inputTypes?": [""] }], "default?": { "id": "", "thinkingLevel?": "" } },
+    "models?": { "available": [{ "id": "", "name": "", "provider?": { "id": "", "name": "" }, "description?": "", "thinkingLevels?": [""], "inputTypes?": [""] }], "default?": { "id": "", "thinkingLevel?": "" } },
     "commands?": [{ "name": "", "description?": "", "kind": "" }]
 }, "catalogLaunch?": "" }
 ```
 
-Strings pass verbatim. Include `"image"` in `inputTypes` for vision models. Initial turns wait up to 10 s for the first report.
+Strings pass verbatim. Include `"image"` in `inputTypes` for vision models. Initial turns wait up to 10 seconds for the first report.
 
 ### Images and files in a turn
 
-With `attachments`, turns carry `PNG`/`JPEG`/`WebP`/`GIF` images (only for models listing `"image"`) and UTF-8 text files (`mediaType: "text/plain"`), up to 20 files / **1 MiB** total raw bytes (`name` is an untrusted display label, ≤255 chars). Clients without `attachments` get text inline and a note for omitted images.
+With `attachments`, turns carry `PNG`, `JPEG`, `WebP`, and `GIF` images (only for models listing `"image"`) and UTF-8 text files (`mediaType: "text/plain"`), up to 20 files and **1 MiB** total raw bytes (`name` is an untrusted display label of at most 255 characters). Clients without `attachments` receive text inline and a note for omitted images.
 
-With `retry-turn`, failed turns carry `"message": "<entryId>"` and Retries add `"retry": true`; discard failed-turn memory for that `message` ID before running the retry.
+With `retry-turn`, failed turns carry `"message": "ENTRY_ID"` (where `ENTRY_ID` is the Chat message entry ID) and retries add `"retry": true`. Discard failed-turn memory for that `message` ID before running the retry.
 
 ### Models through Chopin
 
-With `ai-credentials` + `turn-launches` (required on pool runners), Chopin sends 12-hour per-payer grants on `start`/`fork`/`ai` (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)):
+With `ai-credentials` and `turn-launches` (required on pool runners), Chopin sends 12-hour per-payer grants on `start`, `fork`, and `ai` (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)):
 
-- Call each provider's `baseUrl` with `placeholder` in its auth header and `launch` in `x-chopin-launch` (never exposed to sandboxed tools).
-- Per session, apply every earlier `start`/`fork`/`ai` before running `turn`; stop any lingering work if `payer` changes or `providers` empties. Same-payer renewals keep a 2-minute grace window.
-- Honor explicit `turn.model` verbatim; attach `x-chopin-launch` to every `/mcp` call during a session (`turn-required` otherwise).
-- Probe `GET /api/v1/ai/launch` (`live` | `ended`) to distinguish ended launches from upstream 401s ([Credential proxy and usage](hosted-agent.md#credential-proxy-and-usage)).
+- Call each provider's `baseUrl` with `placeholder` in its authentication header and `launch` in `x-chopin-launch` (never exposed to sandboxed tools).
+- Per session, apply every earlier `start`, `fork`, or `ai` grant before running `turn`; stop any lingering work if `payer` changes or `providers` empties. Same-payer renewals keep a 2-minute grace window.
+- Honor explicit `turn.model` verbatim, and attach `x-chopin-launch` to every `/mcp` call during a session (`turn-required` otherwise).
+- Probe `GET /api/v1/ai/launch` (`live` or `ended`) to distinguish ended launches from upstream `401` responses (see [Credential proxy and usage](hosted-agent.md#credential-proxy-and-usage)).
 
 #### When the person's accounts change
 
-With `ai-catalog`, send `{ "type": "ai-catalog" }` after `attached`/`resumed` for a read-only 12-hour catalog launch (`403 catalog-only` on inference, `410 account-changed` after provider swap). Any account change invalidates prior catalogs until the client echoes the new `catalogLaunch` (`catalog-launches`) in `capabilities`. With `account-ids`, matching `(provider, account)` sets may publish a cached list immediately under the new `catalogLaunch` while refreshing.
+With `ai-catalog`, send `{ "type": "ai-catalog" }` after `attached` or `resumed` to request a read-only 12-hour catalog launch (`403 catalog-only` on inference; `410 account-changed` after a provider swap). Any account change invalidates prior catalogs until the client echoes the new `catalogLaunch` (`catalog-launches`) in `capabilities`. With `account-ids`, matching `(provider, account)` sets may publish a cached list immediately under the new `catalogLaunch` while refreshing.
 
 ### Stream parts, errors, tool images, and large reads
 
-- **`part.part`:** Standard AI SDK `HarnessV1StreamPart` (`stream-start`, `text-*`, `reasoning-*`, `tool-input-*`, `tool-call`, `tool-result`, `finish-step`, `finish`, `error`). Client `tool-call`/`tool-result` require declared client tools (`"providerExecuted": true`).
-- **Structured errors:** Failed client `tool-result` (`isError: true`) may use `{ "error": { "code", "kind?", "message" } }` (tokens/URLs are masked by Chopin; never include raw secrets).
-- **Tool images:** Successful client `tool-result` may return `content` image blocks (`PNG`/`JPEG`/`WebP`/`GIF`/`AVIF`/`BMP`/`ICO`, never SVG/HTML); `@chopin/agent-link/client` downscales images to stay under the 2 MiB frame cap.
-- **Large document reads:** `read_plan`, `read_child`, and `orchestrate read` return paginated Markdown capped at 16,000 bytes ([Reading a large document](hosted-agent.md#reading-a-large-document)).
+Streaming turn output and tool payloads follow these formats:
+
+- **`part.part`:** Standard AI SDK `HarnessV1StreamPart` (`stream-start`, `text-*`, `reasoning-*`, `tool-input-*`, `tool-call`, `tool-result`, `finish-step`, `finish`, `error`). Client `tool-call` and `tool-result` frames require declared client tools (`"providerExecuted": true`).
+- **Structured errors:** Failed client `tool-result` frames (`isError: true`) may return `{ "error": { "code", "kind?", "message" } }`. Chopin masks tokens and URLs; never include raw secrets.
+- **Tool images:** Successful client `tool-result` frames may return `content` image blocks (`PNG`, `JPEG`, `WebP`, `GIF`, `AVIF`, `BMP`, or `ICO`; never SVG or HTML). `@chopin/agent-link/client` downscales images to stay under the 2 MiB frame cap.
+- **Large document reads:** `read_plan`, `read_child`, and `orchestrate read` return paginated Markdown capped at 16,000 UTF-8 bytes (see [Reading a large document](hosted-agent.md#reading-a-large-document)).
 
 ## Questions
 
-`input-request` (`questionnaire`, `confirm`, `select`, `input`, `editor`; max 16 open per link, 1–16 questions, ≤32 options, `preview` ≤16,000 chars, optional `block: { index, digest }`) opens shared Decision cards with no timeout. With `decision-option-previews`, options render Markdown `preview` blocks (including document images `![alt](/images/<sha256>.<ext>)` uploaded via `upload_plan_image`, ≤16 MiB resized under 1 MiB, alt ≤200 chars). With `resumable-sessions`, acknowledge every `input-result` (`answered`/`cancelled`/`expired`/`failed`) with `input-received`.
+`input-request` (`questionnaire`, `confirm`, `select`, `input`, or `editor`; up to 16 open per link, 1–16 questions, up to 32 options, `preview` up to 16,000 characters, optional `block: { index, digest }`) opens shared Decision cards with no timeout. With `decision-option-previews`, options render Markdown `preview` blocks—including document images uploaded through `upload_plan_image` at `/images/SHA256.EXT` (where `SHA256` is the image digest and `EXT` is its file extension; uploads up to 16 MiB resize under 1 MiB, alt text up to 200 characters). With `resumable-sessions`, acknowledge every `input-result` (`answered`, `cancelled`, `expired`, or `failed`) with `input-received`.
 
 ## Closing, resumes, and handover
 
-| Close                                      | Preceded by                              | Meaning                                                                                 |
+The following table lists the WebSocket close codes Chopin sends:
+
+| Close code                                 | Preceded by                              | Meaning                                                                                 |
 | ------------------------------------------ | ---------------------------------------- | --------------------------------------------------------------------------------------- |
-| `1000` / `1001`                            | `detach` / —                             | Clean detach / ping timeout                                                             |
-| `1008` / `1009`                            | `error`                                  | Malformed/protocol violation / >2 MiB frame                                             |
+| `1000` / `1001`                            | `detach` / none                          | Clean detach / ping timeout                                                             |
+| `1008` / `1009`                            | `error`                                  | Malformed or protocol violation / frame larger than 2 MiB                               |
 | `1011` / `1012`                            | `refused` (`unavailable`) / `restarting` | Transient error / server restarting                                                     |
 | `4401` / `4403` / `4404` / `4409` / `4426` | `refused`                                | Auth / forbidden or revoked / missing or archived / already attached / version mismatch |
 
 ### Resuming after a dropped link
 
-With `resumable-sessions`, reconnect with the same account, send `attach`, then send `resume` as the **first message** after `attached` listing held `sessions` and pending `requests`. The server replies `resumed` and replays unacknowledged `input-result`s (destroy sessions absent from `resumed`).
+With `resumable-sessions`, reconnect with the same account, send `attach`, and send `resume` as the **first message** after `attached`, listing held `sessions` and pending `requests`. The server replies `resumed` and replays unacknowledged `input-result` frames; destroy any local sessions absent from `resumed`.
 
 #### When the server is restarting
 
-With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) before `1012`. Reconnect immediately and retry `resume` every 250 ms on `retry: true` until `reconnectWithinMs` elapses. Active holds survive graceful restarts in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (10 s); pool `chopin_p_` credentials re-authenticate immediately.
+With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) before closing with `1012`. Reconnect immediately and retry `resume` every 250 ms on `retry: true` until `reconnectWithinMs` elapses. Active holds survive graceful restarts in `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (10 seconds); pool `chopin_p_` credentials re-authenticate immediately.
 
 ### A turn across a restart
 
-With `turn-handover` + `resumable-sessions`: the old server finishes in-flight write tools, sends `turn-handover` (`after`, `withinMs`), and saves state; the client keeps the turn running across `1012`, queues frames with `seq > after`, and lists the turn in `resume.turns`; the new server replies `resumed` with `{ session, turn, after }`, replays write results, and resumes streaming.
+With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), and saves state. The client keeps the turn running across `1012`, queues frames with `seq > after`, and lists the turn in `resume.turns`. The new server replies `resumed` with `{ session, turn, after }`, replays write results, and resumes streaming.
 
 ## Planner backend commands
 
-Pool VMs start `--planner-command "<cmd>"` (split by POSIX quoting without shell expansion) per document and supply a 15-minute `chopin_p_` credential minted via `POST /api/connector/planner` (requiring requester live sign-in plus `ai-credentials` and `turn-launches`; see [Guest launches](github-app-identity.md#guest-launches)).
+Pool VMs start `--planner-command "CMD"` (where `CMD` is the Planner command line, split by POSIX quoting without shell expansion) per document and supply a 15-minute `chopin_p_` credential minted through `POST /api/connector/planner` (requiring the requester's live sign-in plus `ai-credentials` and `turn-launches`; see [Guest launches](github-app-identity.md#guest-launches)).
 
-The connector renews the credential 5 minutes before it expires, naming the document by its id, as the launch did. chopin 0.0.68 and earlier name it by its address instead; Chopin takes an address only for a document whose Planner it told that machine to run, so one Chopin took from the machine, or runs elsewhere, isn't found. A refused renewal stops the Planner, and the connector's log says what Chopin refused it with.
+The connector renews the credential 5 minutes before it expires, naming the document by its ID as the launch did. `chopin` `0.0.68` and earlier name it by its address instead; Chopin accepts an address only for a document whose Planner it told that machine to run, so a document Chopin took from the machine or runs elsewhere isn't found. A refused renewal stops the Planner, and the connector log records Chopin's refusal reason.
 
-Each Planner launch receives operator `--env` values plus:
+Each Planner launch receives operator `--env` values plus the following environment variables:
 
-| Variable                                             | Value                                                                                                   |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `CHOPIN_URL` / `CHOPIN_DOCUMENT`                     | Server origin and assigned document locator.                                                            |
-| `CHOPIN_PLANNER_TOKEN` / `CHOPIN_PLANNER_TOKEN_FILE` | Initial 15-min `chopin_p_` token and mode-`0600` file refreshed 5 min early (re-read before reconnect). |
-| `CHOPIN_CHECKOUT` / `CHOPIN_WORKTREE`                | Read-only clone source and writable persistent clone inside the sandbox.                                |
-| `CHOPIN_GITHUB_TOKEN` / `_EXPIRES_AT` / `_FILE`      | 1-hour GitHub App token and mode-`0600` file refreshed 25 min early.                                    |
-| `CHOPIN_MCP_TOKEN_FILE`                              | Mode-`0600` scoped `/mcp` token renewed with the Planner credential.                                    |
+| Variable                                             | Value                                                                                                          |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `CHOPIN_URL` / `CHOPIN_DOCUMENT`                     | Server origin and assigned document locator.                                                                   |
+| `CHOPIN_PLANNER_TOKEN` / `CHOPIN_PLANNER_TOKEN_FILE` | Initial 15-minute `chopin_p_` token and mode-`0600` file refreshed 5 minutes early (re-read before reconnect). |
+| `CHOPIN_CHECKOUT` / `CHOPIN_WORKTREE`                | Read-only clone source and writable persistent clone inside the sandbox.                                       |
+| `CHOPIN_GITHUB_TOKEN` / `_EXPIRES_AT` / `_FILE`      | 1-hour GitHub App token and mode-`0600` file refreshed 25 minutes early.                                       |
+| `CHOPIN_MCP_TOKEN_FILE`                              | Mode-`0600` scoped `/mcp` token renewed with the Planner credential.                                           |
 
-The backend connects to `/api/v1/agent` (`CHOPIN_AI=chopin` → advertise `ai-credentials` + `turn-launches`), works inside `CHOPIN_WORKTREE`, closes sessions cleanly on final `refused`, and keeps nothing critical solely in memory (stopping gives no signal on Linux and 5 s on Windows). On archive or delete, `chopin` runs `--planner-command` once for up to 2 min with `CHOPIN_FORGOTTEN_DOCUMENT=<id>` and no credentials so external state can clean up.
+The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-launches` when `CHOPIN_AI=chopin`), works inside `CHOPIN_WORKTREE`, closes sessions cleanly on a final `refused`, and keeps nothing critical solely in memory (stopping sends no grace signal on Linux and gives 5 seconds on Windows). On archive or delete, `chopin` runs `--planner-command` once for up to 2 minutes with `CHOPIN_FORGOTTEN_DOCUMENT=DOCUMENT_ID` (where `DOCUMENT_ID` is the document UUID) and no credentials so external state can clean up.
 
 ### When a Planner moves to another machine
 
-When an idle Planner yields ([Moving an idle Planner](#moving-an-idle-planner)), Chopin closes its link (`access-revoked`), gives the backend up to 30 s to close sessions, removes its workspace/tokens/state (marking `leaving` until gone), and starts the next turn on another pool VM from its Atomic sessions and [worktree snapshots](https://docs.bastani.ai/worktree-snapshots) in the repository database.
+When an idle Planner yields (see [Moving an idle Planner](#moving-an-idle-planner)), Chopin closes its link (`access-revoked`), gives the backend up to 30 seconds to close sessions, removes its workspace, tokens, and state (marking `leaving` until gone), and starts the next turn on another pool VM from its Atomic sessions and [worktree snapshots](https://docs.bastani.ai/worktree-snapshots) in the repository database.
 
-**What a move does not carry:** Git stashes, reflog, staged-vs-unstaged distinctions, other local branches, git-ignored files/build outputs, files >5 MiB, Atomic-denied secret files (`.env*`, keys), untracked nested repos, submodule changes (commit and push submodules before going idle), `/tmp`, non-Atomic agent sessions, and in-memory thread fork history.
+A move doesn't carry the following local state:
+
+- Git stashes, reflog, staged-versus-unstaged distinctions, and other local branches.
+- Git-ignored files, build outputs, files larger than 5 MiB, and Atomic-denied secret files (`.env*` and keys).
+- Untracked nested repositories and submodule changes (commit and push submodules before going idle).
+- `/tmp`, non-Atomic agent sessions, and in-memory thread fork history.
 
 ### Plan sources
 
-Backends committing spec or proof files in `CHOPIN_WORKTREE` push the branch and call MCP `record_plan_source` (`id`, `revision`, `branch`, 40-char `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` ([Marking the plan draft or ready](local-agent-mcp.md#marking-the-plan-draft-or-ready-with-set_plan_state)).
+Backends that commit specification or proof files in `CHOPIN_WORKTREE` push the branch and call Model Context Protocol (MCP) `record_plan_source` (`id`, `revision`, `branch`, and 40-character `commit` SHA) using `CHOPIN_MCP_TOKEN_FILE`. Chopin verifies the commit on GitHub, keeps the newest 20 revisions, and starts builds at or after `revision` from that commit. Mark readiness with `set_plan_state` (see [Marking the plan draft or ready](local-agent-mcp.md#marking-the-plan-draft-or-ready-with-set_plan_state)).

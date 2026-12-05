@@ -1,71 +1,112 @@
 # Windows pool sessions (MXC)
 
-On a Windows pool VM (Windows 11 26H2 build 26300.9550+ on x64), `chopin` runs every Planner, build, investigation, startup check, and tools build inside its own **Windows isolation session**: a separate Windows sign-in with a temporary local account (`BUILTIN\Agent Users`), private desktop, and isolated network compartment created via Microsoft eXecution Container (**MXC**, `wxc-exec.exe`, pinned `@microsoft/mxc-sdk` `1.1.0`). When a launch ends, its account, desktop, and network are deleted.
+This guide explains how `chopin` isolates every launch on a Windows x64 pool VM using Microsoft eXecution Container (MXC) Windows isolation sessions and how to prepare a Windows pool VM image. It is for operators building Windows pool images and contributors working on `apps/connector` or `apps/session-helper`. For a side-by-side comparison with Linux, see [Isolated agent sessions](README.md); for pool operations and command-line interface (CLI) commands, see [Hosted runner pool and `chopin` CLI](../chopin-cli.md).
 
-For Linux vs. Windows comparison, see [Isolated agent sessions](README.md). For pool operations and CLI commands, see [Hosted runner pool and `chopin` CLI](../chopin-cli.md).
+On a Windows pool VM (Windows 11 26H2 build `26300.9550` or later on x64), `chopin` runs every Planner, build, investigation, startup check, and tools build inside its own **Windows isolation session**: a separate Windows sign-in with a temporary local account (`BUILTIN\Agent Users`), private desktop, and isolated network compartment created through MXC (`wxc-exec.exe`, pinned `@microsoft/mxc-sdk` `1.1.0`). When a launch ends, its account, desktop, and network are deleted.
 
 ## What a launch gets
 
-### Its files
+Every Windows isolation session enforces strict filesystem, network, tool, and resource boundaries (where `APP_ID` is the `chopin-HEX8` instance identifier, `SESSION` is the launch session ID, `PLANNER_ID` is the Planner identifier, `BASE_DIR` is the connector state directory, `LAUNCH_ID` is the launch ID, `KEY` is the recipe hash, and `PORT` is a host service port).
 
-- **Temporary agent account and private desktop:** Each launch gets a fresh local account in `BUILTIN\Agent Users` with its own desktop session, deleted at exit. Host profile variables (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERNAME`) are stripped.
-- **Sealed folders under `C:\ProgramData\chopin-<id>`:** `chopin` takes ownership of `C:\ProgramData\chopin-<id>` and restricts `launches` and `planners` to the pool user, `SYSTEM`, and Administrators (refusing symlinks or foreign owners). Each launch receives access only to its own subfolders inside `launches\<session>` one by one, and clones its repository inside the session using its 1-hour GitHub App token (`<base>\guests\<launch>` holds clone source/tokens/state and deletes at exit).
-- **A folder to run in that its account opens:** A launch's program starts in its own `work` folder (where it names `C:\chopin-work`), a folder it reads, or one of its own lent paths. An agent's start check runs in its launch's `work` folder; no folder of `chopin`'s own state is lent to it. A launch whose folder is none of these is refused before its session is made, since Windows can't start a program in a folder its account can't open (`0x8007065f`, Win32 error 1631).
-- **Persistent Planner folder:** A Planner keeps `C:\ProgramData\chopin-<id>\planners\<id>` across turns via a per-Planner local Windows group; when the Planner leaves or is reset, `chopin` revokes every grant to that group, deletes the group, and deletes the folder.
-- **Hardened `CHOPIN_HOME` state folder:** Before reading or writing `machine.json` or `config.json`, every command locks `CHOPIN_HOME` to the pool user, `SYSTEM`, and Administrators, refusing symlinks or folders inside locations other accounts can rename (keep `CHOPIN_HOME` under the pool user's `%USERPROFILE%`, not under `C:\tools`).
+### Filesystem isolation
+
+Each launch receives private, access-controlled directories and no host user profile:
+
+- **Temporary agent account and private desktop:** Each launch gets a fresh local account in `BUILTIN\Agent Users` with its own desktop session, deleted at exit. Host profile environment variables (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERNAME`) are stripped.
+- **Sealed folders under `C:\ProgramData\chopin-APP_ID`:** `chopin` takes ownership of `C:\ProgramData\chopin-APP_ID` and restricts `launches` and `planners` to the pool user, `SYSTEM`, and `Administrators`, refusing symlinks or foreign owners. Each launch receives access only to its own subfolders inside `launches\SESSION` one by one, and clones its repository inside the session using its 1-hour GitHub App token (`BASE_DIR\guests\LAUNCH_ID` holds clone source, tokens, and state and deletes at exit).
+- **Accessible working directory:** A launch's program starts in its own `work` folder (where it names `C:\chopin-work`), a folder it reads, or one of its own lent paths. An agent's start check runs in its launch's `work` folder; no folder of `chopin`'s own state is lent to it. A launch whose working directory is none of these is refused before its session is created, because Windows can't start a program in a folder its account can't open (`0x8007065f`, Win32 error `1631`).
+- **Persistent Planner folder:** A Planner keeps `C:\ProgramData\chopin-APP_ID\planners\PLANNER_ID` across turns through a per-Planner local Windows group. When the Planner leaves or is reset, `chopin` revokes every grant to that group, deletes the group, and deletes the folder.
+- **Hardened `CHOPIN_HOME` state folder:** Before reading or writing `machine.json` or `config.json`, every command locks `CHOPIN_HOME` to the pool user, `SYSTEM`, and `Administrators`, refusing symlinks or folders inside locations other accounts can rename. Keep `CHOPIN_HOME` under the pool user's `%USERPROFILE%`, never under `C:\tools`:
   - If another account could modify `CHOPIN_HOME`, `machine.json`, or `config.json`, `chopin` trusts nothing in it, moves the folder aside into `%LOCALAPPDATA%\chopin\state-verdicts` (or a sibling folder on another drive), creates a fresh private folder, and stops so the VM can be replaced.
-  - If another account could only read `machine.json`, `chopin` rotates its machine token immediately via `/api/connector/machine/token` before connecting (old token and everything it opened stop on first use of the new token).
+  - If another account could only read `machine.json`, `chopin` rotates its machine token immediately through `/api/connector/machine/token` before connecting; the old token and everything it opened stop on first use of the new token.
 
 ### Network and blocked services
 
-The **session helper** (`apps/session-helper`), installed by `chopin windows setup --for <user>`, assigns each launch an isolated HNS **network compartment** with its own `127.0.0.1` and no adapters. Before connecting, `chopin` verifies Windows can create and delete a compartment; if not, it takes no work.
+The **session helper** (`apps/session-helper`), installed by `chopin windows setup --for LOCAL_USER`, assigns each launch an isolated Host Networking Service (HNS) **network compartment** with its own `127.0.0.1` and no network adapters. Before connecting, `chopin` verifies that Windows can create and delete a compartment; if not, it takes no work.
 
-- **Proxy relay:** The only exit is a relay on the session's `127.0.0.1` forwarding to `chopin`'s allow-list proxy with a per-launch secret header (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`, `NODE_USE_ENV_PROXY=1`). Host loopback services resolve only via `host.chopin.internal:<port>`; cloud metadata (`169.254.0.0/16`, `168.63.129.16`) is blocked.
+Network access and host services follow these rules:
+
+- **Proxy relay:** The only exit is a relay on the session's `127.0.0.1` forwarding to `chopin`'s allow-list proxy with a per-launch secret header (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`, `NODE_USE_ENV_PROXY=1`). Host loopback services resolve only through `host.chopin.internal:PORT`; cloud metadata (`169.254.0.0/16`, `168.63.129.16`) is blocked.
 - **Verified named pipe:** `chopin` talks to `\\.\pipe\chopin-session-helper` only after verifying it is owned by `LocalSystem` and served from `C:\Program Files\Chopin`.
-- **Blocked host services and persistence:** The helper blocks **DNS Client**, **WinHTTP auto-proxy**, **print spooler**, and other desktops for the launch account, refuses `BUILTIN\Agent Users` batch and service logons, and sweeps any scheduled tasks, WMI subscriptions, services, or firewall rules owned by the launch account after exit.
-- **NTLM file shares blocked by default:** `chopin windows setup --for <user>` disables NTLM SMB sign-ins machine-wide (`Set-SmbClientConfiguration -BlockNTLM`, requires Windows 11 24H2+).
+- **Blocked host services and persistence:** The helper blocks **DNS Client**, **WinHTTP auto-proxy**, **print spooler**, and other desktops for the launch account, refuses `BUILTIN\Agent Users` batch and service logons, and sweeps any scheduled tasks, Windows Management Instrumentation (WMI) subscriptions, services, or firewall rules owned by the launch account after exit.
+- **NTLM file shares blocked by default:** `chopin windows setup --for LOCAL_USER` disables NTLM SMB sign-ins machine-wide (`Set-SmbClientConfiguration -BlockNTLM`, requires Windows 11 24H2 or later).
 
 ### Tools
 
-`chopin` never runs host Node.js or Git. During `--prepare`, it builds a read-only tools folder (`C:\ProgramData\chopin-<id>\tools\ready\<key>`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js 24 (`NODE_WINDOWS_RELEASE`), x64 Git for Windows (`2.56.1.2`, `GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` + `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\<key>`. Large multi-toolchain recipes (~80,000 files) take ~9 minutes on first publish under Windows Defender; if opting into a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
+`chopin` never runs host Node.js or Git. During `--prepare`, it builds a read-only tools folder (`C:\ProgramData\chopin-APP_ID\tools\ready\KEY`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js `24.22.3` (`NODE_WINDOWS_RELEASE`), x64 Git for Windows `2.56.1.2` (`GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` with `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\KEY`. Large multi-toolchain recipes (about 80,000 files) take about 9 minutes on first publish under Windows Defender; if you add a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
 
-### Its CPU and memory share
+### CPU and memory share
 
-- **Per-launch job object:** The session helper creates a `SYSTEM`-owned Windows job object per launch capping memory, hard CPU share, and process count (default 1,024 processes; override via DWORD `JobProcessLimit` `16`–`65,536` under `HKLM\SOFTWARE\Chopin\SessionHelper`).
-- **Process containment:** Programs start through `chopin-session-helper launch` (resolving on the tools `Path` only, never `cwd`; passing args via env var) so processes join the job from instruction one with no breakaway. A 250 ms sweep adds any COM/WMI child of the launch account or terminates processes that cannot join.
-- **Shared pool limits:** Because one job wraps one session, the helper adjusts active launch jobs together every second to hold the pool's combined CPU and memory caps. Jobs outlive helper restarts and reattach by name.
+Resource limits combine per-launch Windows job objects with a machine-wide pool coordinator:
+
+- **Per-launch job object:** The session helper creates a `SYSTEM`-owned Windows job object per launch capping memory, hard CPU share, and process count (default `1,024` processes; override with DWORD `JobProcessLimit` from `16` to `65,536` under `HKLM\SOFTWARE\Chopin\SessionHelper`).
+- **Process containment:** Programs start through `chopin-session-helper launch` (resolving on the tools `Path` only, never the current directory, and passing arguments through an environment variable) so processes join the job from instruction one with no breakaway. A 250 ms sweep adds any COM or WMI child of the launch account or stops processes that can't join.
+- **Shared pool limits:** Because one job wraps one session, the helper adjusts active launch jobs together every second to enforce the pool's combined CPU and memory caps. Jobs outlive helper restarts and reattach by name.
 
 ## Pool machines
 
-Windows creates isolation sessions only inside an interactive sign-in (never Windows session 0). Set up a Windows pool VM image in three steps:
+Windows creates isolation sessions only inside an interactive sign-in, never in Windows session 0. Configure a Windows pool VM image before taking pool work.
 
-1. **Create a dedicated non-admin local user and LSA auto-logon.** Configure Windows to sign that local user in automatically at boot storing its password as an **LSA secret** (`LsaStorePrivateData`, as Sysinternals Autologon does)—**never** in Winlogon's plaintext `DefaultPassword` registry value, which every launch account can read.
-2. **Run one-time elevated setup:** From an elevated shell or as `SYSTEM`:
+### Before you begin
+
+You need the following:
+
+- A Windows 11 26H2 (build `26300.9550` or later) x64 VM image.
+- Administrator access on the VM to run elevated setup.
+- The released `chopin-windows-x64.exe` binary installed on the VM.
+
+### Set up the Windows pool VM image
+
+1. Create a dedicated non-administrator local user and configure Local Security Authority (LSA) auto-logon. Store the user's password as an **LSA secret** (`LsaStorePrivateData`, as Sysinternals Autologon does)—never in Winlogon's plaintext `DefaultPassword` registry value, which every launch account can read.
+2. From an elevated shell (or as `SYSTEM`), run one-time Windows setup:
 
    ```powershell
-   chopin windows setup --for <local-user>
+   chopin windows setup --for LOCAL_USER
    ```
 
-   `<local-user>` must be a local non-admin account (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares by default (`--block-ntlm` is accepted as a no-op), and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010` (restart Windows, then run the same command again).
-3. **Stage the image and configure boot:** As the pool user in its interactive sign-in, run `chopin connect --prepare` with `CHOPIN_URL` and the agent/Planner/tool flags to install MXC (`<base>\mxc`), build tools directories, and save settings. At VM boot, run `chopin connect --attest <audience> --name <name> --capability size:<cores> --install-service` as that user (a prepared boot installs nothing and refuses mismatched binaries or missing tools).
+   Replace `LOCAL_USER` with the dedicated non-administrator local username (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares by default (`--block-ntlm` is accepted as a no-op), and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010`; restart Windows, then run the same command again.
+3. Signed in interactively as `LOCAL_USER`, stage the image by running `chopin connect --prepare` with `CHOPIN_URL` and your agent, Planner, and tool flags. The command installs MXC (`BASE_DIR\mxc`), builds tools directories, and saves settings without pairing.
+4. At VM boot, run the connector as `LOCAL_USER` with attestation, name, size capability, and service installation flags:
 
-`chopin status` (and `windows.signIn` in `--json`) checks interactive sign-in, refuses session 0, and warns if the user is non-local, auto-logon is unset/mismatched, or plaintext `DefaultPassword` exists.
+   ```powershell
+   chopin connect --attest AUDIENCE --name VM_NAME --capability size:CORES --install-service
+   ```
+
+   Replace the following:
+   - `AUDIENCE`: the Azure managed-identity token audience configured on Chopin.
+   - `VM_NAME`: the unique name for this pool runner VM.
+   - `CORES`: the VM's vCPU core count.
+
+   A prepared boot installs nothing and refuses mismatched binaries or missing tools.
+5. Verify interactive sign-in and isolation readiness:
+
+   ```powershell
+   chopin status
+   ```
+
+   `chopin status` (and `windows.signIn` in `--json`) verifies interactive sign-in, refuses session 0, and warns if the user isn't local, auto-logon is unset or mismatched, or plaintext `DefaultPassword` exists.
 
 ## Teardown and crash recovery
 
-1. Stop the isolation session.
-2. Session helper removes the network compartment and group memberships, terminates any remaining launch-account processes every 250 ms, deletes tasks/WMI/services/firewall rules, and releases the job.
-3. Delete the temporary agent account (Windows never reuses its SID) and launch folder.
+When a Windows launch ends, `chopin` cleans up resources in three steps:
 
-If Windows refuses to end a session, `chopin` keeps its folder, holds its pool room (`chopin-connector-held`), and retries every minute until it ends. On startup after a crash, `chopin` sweeps orphaned sessions, accounts, networks, groups, and `<base>\guests` before accepting work.
+1. Stops the isolation session.
+2. Asks the session helper to remove the network compartment and group memberships, stop any remaining launch-account processes every 250 ms, delete scheduled tasks, WMI subscriptions, services, and firewall rules, and release the job object.
+3. Deletes the temporary agent account (Windows never reuses its Security Identifier (SID)) and launch folder.
+
+If Windows refuses to end a session, `chopin` keeps its folder, holds its pool room (`chopin-connector-held`), and retries every minute until it ends. At startup after a crash, `chopin` sweeps orphaned sessions, accounts, networks, groups, and `BASE_DIR\guests` before accepting work.
 
 ## Known limits
 
-- **Windows 11 26H2+ x64 only:** Older builds lack isolation sessions; bundled Node.js, Git for Windows, and released `chopin-windows-x64.exe` are x64 only.
-- **Shared host folders follow standard Windows ACLs:** `chopin` seals `C:\ProgramData\chopin-<id>`, and Windows' default ACL protects `%USERPROFILE%` (including `CHOPIN_HOME` inside it). Folders Windows opens to all signed-in accounts (such as directories at `C:\` root, which inherit `Authenticated Users: Modify`) remain writable unless closed in the pool image. A pool VM serves only one document at a time and is deleted once spent.
-- **250 ms job sweep window:** Out-of-band COM/WMI spawns run outside the job for up to 250 ms; Windows-protected processes cannot join; nothing sweeps while the helper is stopped.
+Windows isolation sessions have these platform boundaries:
 
-## Where the code is
+- **Windows 11 26H2 or later on x64 only:** Older builds lack isolation sessions; bundled Node.js, Git for Windows, and released `chopin-windows-x64.exe` are x64 only.
+- **Shared host folders follow standard Windows ACLs:** `chopin` seals `C:\ProgramData\chopin-APP_ID`, and Windows' default Access Control List (ACL) protects `%USERPROFILE%` (including `CHOPIN_HOME` inside it). Folders Windows opens to all signed-in accounts (such as directories at `C:\` root, which inherit `Authenticated Users: Modify`) remain writable unless closed in the pool image. A pool VM serves only one document at a time and is deleted after it is spent.
+- **250 ms job sweep window:** Out-of-band COM and WMI spawns run outside the job for up to 250 ms; Windows-protected processes can't join; nothing sweeps while the helper is stopped.
+
+## Implementation files
+
+The following table lists the Windows isolation session implementation and verification files:
 
 | File                                                                                    | Responsibility                                                                                                                           |
 | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
