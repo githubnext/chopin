@@ -3,7 +3,13 @@ import { unavailable } from "../errors";
 import type { Lease } from "../model";
 import type { GitHubRefusalStore, PendingGitHubRefusal } from "../port";
 
-type Person = { refusedAt?: Date; signedInAt?: Date; pending?: PendingGitHubRefusal };
+type Person = {
+	refusedAt?: Date;
+	signedInAt?: Date;
+	pending?: PendingGitHubRefusal;
+	/** The latest GitHub was found taking their authorization, which no pending refusal precedes. */
+	confirmedAt?: Date;
+};
 
 export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	#people = new Map<string, Person>();
@@ -17,18 +23,20 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 			endGrants: (userId: string, at: Date) => unknown;
 		},
 	) {}
-	async refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease) {
-		if (lease) {
-			try {
-				this.deps.assertLease(lease);
-			} catch (err) {
-				throw unavailable("recording a refusal needs the writer lease", err);
-			}
+	#fenced(lease: Lease | undefined, what: string): void {
+		if (!lease) return;
+		try {
+			this.deps.assertLease(lease);
+		} catch (err) {
+			throw unavailable(`${what} needs the writer lease`, err);
 		}
+	}
+	async refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease) {
+		this.#fenced(lease, "recording a refusal");
 		if (!this.deps.userExists(userId)) return false;
-		let person = this.#people.get(userId) ?? {};
+		let { pending: _ended, ...person } = this.#people.get(userId) ?? {};
 		if (person.signedInAt && person.signedInAt > signedInAt) return false;
-		this.#people.set(userId, { signedInAt: person.signedInAt, refusedAt: new Date(at) });
+		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
 		let last = this.#lastRefused.get(userId);
 		if (!last || last < at) this.#lastRefused.set(userId, new Date(at));
 		this.deps.endGrants(userId, at);
@@ -69,16 +77,23 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	}
 	async signedIn(userId: string, at: Date) {
 		if (!this.deps.userExists(userId)) return;
-		let { signedInAt: before, pending } = this.#people.get(userId) ?? {};
+		let { signedInAt: before, pending, confirmedAt } = this.#people.get(userId) ?? {};
 		this.#people.set(userId, {
 			signedInAt: new Date(before && before > at ? before : at),
-			...(pending && pending.since > at ? { pending } : {}),
+			// Only one begun before it: at the same moment, which came first can't be told.
+			...(pending && pending.since >= at ? { pending } : {}),
+			...(confirmedAt ? { confirmedAt } : {}),
 		});
 	}
-	async pend(userId: string, at: Date, cause: string) {
+	async pend(userId: string, at: Date, cause: string, lease?: Lease) {
+		this.#fenced(lease, "recording a refusal Chopin couldn't confirm");
 		if (!this.deps.userExists(userId)) return;
 		let person = this.#people.get(userId) ?? {};
-		if (person.refusedAt || person.pending || (person.signedInAt && person.signedInAt > at)) return;
+		if (
+			person.refusedAt || person.pending
+			|| (person.signedInAt && person.signedInAt > at)
+			|| (person.confirmedAt && person.confirmedAt > at)
+		) return;
 		this.#people.set(userId, { ...person, pending: { since: new Date(at), cause } });
 	}
 	async pending(userId: string) {
@@ -94,23 +109,22 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 				: {}),
 		};
 	}
-	async settle(userId: string, authorizedAt: Date) {
-		let person = this.#people.get(userId);
-		if (!person?.pending || person.pending.since > authorizedAt) return;
-		let { pending: _ended, ...rest } = person;
-		this.#people.set(userId, rest);
+	async settle(userId: string, authorizedAt: Date, lease?: Lease) {
+		this.#fenced(lease, "ending a refusal Chopin couldn't confirm");
+		if (!this.deps.userExists(userId)) return;
+		let { pending, confirmedAt, ...person } = this.#people.get(userId) ?? {};
+		this.#people.set(userId, {
+			...person,
+			confirmedAt: new Date(confirmedAt && confirmedAt > authorizedAt ? confirmedAt : authorizedAt),
+			// Only one begun before it: at the same moment, which came first can't be told.
+			...(pending && pending.since >= authorizedAt ? { pending } : {}),
+		});
 	}
 	async refusePending(userId: string, since: Date, at: Date, lease?: Lease) {
-		if (lease) {
-			try {
-				this.deps.assertLease(lease);
-			} catch (err) {
-				throw unavailable("recording a refusal needs the writer lease", err);
-			}
-		}
-		let person = this.#people.get(userId);
-		if (!person?.pending || person.pending.since.getTime() !== since.getTime()) return false;
-		this.#people.set(userId, { signedInAt: person.signedInAt, refusedAt: new Date(at) });
+		this.#fenced(lease, "recording a refusal");
+		let { pending, ...person } = this.#people.get(userId) ?? {};
+		if (!pending || pending.since.getTime() !== since.getTime()) return false;
+		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
 		return true;
 	}
 	async pendingPeople() {

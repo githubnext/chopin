@@ -1147,6 +1147,32 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 	});
 
+	it("a refresh whose answer arrives after a refusal became pending ends it only where GitHub was asked after it began", async () => {
+		let { storage, clock, advance, github, phone } = await laptopAndPhone();
+		let answer = Promise.withResolvers<void>();
+		let asked = Promise.withResolvers<void>();
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async token => {
+				asked.resolve();
+				await answer.promise;
+				return github.refresh(token);
+			},
+			checkToken: github.checkToken,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		advance(8 * 60 * 60 * 1_000 - 60_000);
+		let using = taking.resolve(phone.id);
+		await asked.promise;
+		// The refusal becomes pending after GitHub was asked; its answer arrives later still.
+		advance(1_000);
+		await storage.githubRefusals.pend("U_test", clock(), "GitHub didn't answer");
+		advance(1_000);
+		answer.resolve();
+		expect(await using).toBeDefined();
+		expect(await storage.githubRefusals.pending("U_test")).toBeDefined();
+	});
+
 	it("leaves pending refusals to the writer: a process past its lease asks GitHub nothing", async () => {
 		let { storage, clock, advance, github } = await laptopAndPhone();
 		let past = new Sessions(storage, true, clock, {

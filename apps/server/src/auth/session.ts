@@ -1012,6 +1012,8 @@ export class Sessions {
 		try {
 			await this.#options.beforeRefresh?.(id, current.revision);
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
+			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
+			let askedAt = this.#clock();
 			let grant = await refresh(current.refreshToken);
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			let refreshedAt = this.#clock();
@@ -1057,7 +1059,7 @@ export class Sessions {
 			this.#sessions.set(id, replacement);
 			this.#options.invalidate?.(current.accessToken);
 			// GitHub took their authorization: a refusal pending since before is none.
-			await this.#settle(current.session.userId, refreshedAt);
+			await this.#settle(current.session.userId, askedAt);
 			return replacement;
 		} catch (err) {
 			if (err instanceof GitHubTokenError && err.terminal) {
@@ -1442,13 +1444,13 @@ export class Sessions {
 	 */
 	async #pend(userId: string, askedAt: Date, cause: string): Promise<void> {
 		if (this.#options.writer?.() === false) return;
-		await this.#storage.githubRefusals.pend(userId, askedAt, cause);
+		await this.#storage.githubRefusals.pend(userId, askedAt, cause, this.#fence());
 	}
 
 	/** `GitHubRefusalStore.settle`, as the writer; said in the log where it can't be recorded. */
 	async #settle(userId: string, authorizedAt: Date): Promise<void> {
 		if (this.#options.writer?.() === false) return;
-		await this.#storage.githubRefusals.settle(userId, authorizedAt).catch(error =>
+		await this.#storage.githubRefusals.settle(userId, authorizedAt, this.#fence()).catch(error =>
 			console.warn(
 				"[sessions] could not end a GitHub refusal Chopin couldn't confirm -",
 				error instanceof Error ? error.message : String(error),
