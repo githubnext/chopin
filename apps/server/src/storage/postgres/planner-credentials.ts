@@ -1,6 +1,8 @@
-import type { SQL } from "bun";
-import type { PlannerCredential } from "../model";
+import type { SQL, TransactionSQL } from "bun";
+import type { Lease, PlannerCredential } from "../model";
 import type { PlannerCredentialStore } from "../port";
+
+type Fence = (transaction: TransactionSQL, lease: Lease) => Promise<void>;
 
 type CredentialRow = {
 	digest: Uint8Array;
@@ -29,6 +31,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	constructor(
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
+		private fence: Fence,
 	) {}
 	put(credential: PlannerCredential) {
 		return this.run("save a Planner credential", () =>
@@ -91,16 +94,21 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 			return removed.length > 0;
 		});
 	}
-	deleteForMachine(machineId: string, channelId?: string) {
-		return this.run("remove a machine's Planner credentials", async () => {
-			let removed = await this.sql<{ machineId: string }[]>`
-				DELETE FROM planner_credentials
-				WHERE machine_id = ${machineId}
-					${channelId === undefined ? this.sql`` : this.sql`AND channel_id = ${channelId}`}
-				RETURNING machine_id AS "machineId"
-			`;
-			return removed.length;
-		});
+	deleteForMachine(lease: Lease, machineId: string, channelId?: string) {
+		return this.run(
+			"remove a machine's Planner credentials",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let removed = await transaction<{ machineId: string }[]>`
+					DELETE FROM planner_credentials
+					WHERE machine_id = ${machineId}
+						${channelId === undefined ? transaction`` : transaction`AND channel_id = ${channelId}`}
+					RETURNING machine_id AS "machineId"
+				`;
+					return removed.length;
+				}),
+		);
 	}
 	deleteReplaced(machineId: string, tokenHash: Uint8Array) {
 		return this.run("remove a machine's Planner credentials of a replaced token", async () => {

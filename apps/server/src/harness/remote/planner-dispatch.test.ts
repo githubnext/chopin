@@ -149,6 +149,7 @@ async function dispatchServer(
 			machines,
 			sessions,
 			storage,
+			lease: () => lease,
 			github: auth.github,
 			config: auth.config,
 			// As main.ts wires it: every credential a machine is handed passes the routes' one gate.

@@ -56,6 +56,7 @@ async function machineServer(
 		machines,
 		sessions,
 		storage,
+		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config: auth.config,
@@ -117,7 +118,7 @@ async function machineServer(
 	async function owner(channelId: string) {
 		return (await storage.channels.readAgent(channelId, new Date()))?.agent;
 	}
-	return { ...linked, machines, planners, server, pair, credential, asked, owner, time };
+	return { ...linked, machines, lease, planners, server, pair, credential, asked, owner, time };
 }
 
 describe("a pool machine's Planner", () => {
@@ -422,13 +423,15 @@ describe("a pool machine's Planner", () => {
 	});
 
 	it("accepts a credential in a process that starts after it was issued, with no wait for a renewal", async () => {
-		let { pair, credential, channel, machines, sessions, storage, auth } = await machineServer();
+		let { pair, credential, channel, machines, sessions, storage, auth, lease } =
+			await machineServer();
 		let member = await pair("member", "U_member");
 		let { body } = await credential(member.token, channel.id);
 		let restarted = new MachinePlanners({
 			machines,
 			sessions,
 			storage,
+			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
 			github: auth.github,
 			config: auth.config,
@@ -447,8 +450,17 @@ describe("a pool machine's Planner", () => {
 	});
 
 	it("is shown as attached through its window by the process that takes over a cut, and its backend takes it back with its credential once its requester's sign-in is back", async () => {
-		let { pair, credential, channel, machines, storage, auth, cookies, sessions: browserSessions } =
-			await machineServer({ persistent: true });
+		let {
+			pair,
+			credential,
+			channel,
+			machines,
+			storage,
+			auth,
+			cookies,
+			lease,
+			sessions: browserSessions,
+		} = await machineServer({ persistent: true });
 		let member = await pair("member", "U_member");
 		let { body } = await credential(member.token, channel.id);
 		let planners = (sessions: Sessions) =>
@@ -456,6 +468,7 @@ describe("a pool machine's Planner", () => {
 				machines,
 				sessions,
 				storage,
+				lease: () => lease,
 				machineMay: storedMachineMay(storage.machines),
 				github: auth.github,
 				config: auth.config,
@@ -611,7 +624,7 @@ describe("a pool machine's Planner", () => {
 	});
 
 	it("refuses, in a new process too, a credential that expired, was withdrawn, or whose machine ended", async () => {
-		let { pair, credential, channel, machines, sessions, storage, auth, planners, time } =
+		let { pair, credential, channel, machines, sessions, storage, auth, planners, time, lease } =
 			await machineServer();
 		let member = await pair("member", "U_member");
 		let otherDocument = await storage.channels.create({
@@ -629,6 +642,7 @@ describe("a pool machine's Planner", () => {
 				machines,
 				sessions,
 				storage,
+				lease: () => lease,
 				machineMay: storedMachineMay(storage.machines),
 				github: auth.github,
 				config: auth.config,

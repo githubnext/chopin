@@ -772,8 +772,8 @@ export interface PlannerCredentialStore {
 	/** Every credential that has not expired at `now`, as a starting server finds them. */
 	live(now: Date): Promise<PlannerCredential[]>;
 	delete(digest: Uint8Array): Promise<boolean>;
-	/** One machine's credentials, for one document or for every document; returns how many. */
-	deleteForMachine(machineId: string, channelId?: string): Promise<number>;
+	/** Removes one machine's credentials under the writer lease, for one or every document. */
+	deleteForMachine(lease: Lease, machineId: string, channelId?: string): Promise<number>;
 	/**
 	 * One machine's credentials handed out under a token other than `tokenHash`, as replacing its
 	 * token ends them; returns how many.

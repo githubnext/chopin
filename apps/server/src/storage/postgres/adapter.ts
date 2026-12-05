@@ -660,6 +660,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.plannerCredentials = new PostgresPlannerCredentialStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
 		this.machineDatabases = new PostgresMachineDatabaseStore(
 			this.#sql,

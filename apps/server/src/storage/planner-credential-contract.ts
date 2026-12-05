@@ -92,6 +92,7 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 			let storage = await openedStorage(factory);
 			try {
 				let { channelId, machineId, credential, tokenHash, replace } = await paired(storage);
+				let lease = await testLease(storage);
 				let other = (await userAndChannel(storage)).channelId;
 				let a = credential(later(900));
 				let b = credential(later(900));
@@ -102,7 +103,9 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.delete(a.digest)).toBe(false);
 				expect(await storage.plannerCredentials.find(a.digest, AT)).toBeUndefined();
 
-				expect(await storage.plannerCredentials.deleteForMachine(machineId, channelId)).toBe(1);
+				expect(await storage.plannerCredentials.deleteForMachine(lease, machineId, channelId)).toBe(
+					1,
+				);
 				expect(await storage.plannerCredentials.find(b.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.find(c.digest, AT)).toEqual(c);
 
@@ -120,9 +123,33 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.find(replaced.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
 
-				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(1);
+				expect(await storage.plannerCredentials.deleteForMachine(lease, machineId)).toBe(1);
 				expect(await storage.plannerCredentials.find(current.digest, AT)).toBeUndefined();
-				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(0);
+				expect(await storage.plannerCredentials.deleteForMachine(lease, machineId)).toBe(0);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("only the current writer can withdraw a Planner credential", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, machineId, credential } = await paired(storage);
+				let lease = await testLease(storage);
+				expect(await storage.leases.release(lease)).toBe(true);
+				let successor = (await storage.leases.acquire(lease.name, id("successor"), 60_000))!;
+				let fresh = credential(later(900));
+				expect(await storage.plannerCredentials.put(fresh)).toBe(true);
+
+				await expect(storage.plannerCredentials.deleteForMachine(lease, machineId, channelId))
+					.rejects.toMatchObject({ failure: "conflict" });
+				await expect(storage.plannerCredentials.deleteForMachine(lease, machineId))
+					.rejects.toMatchObject({ failure: "conflict" });
+				expect(await storage.plannerCredentials.find(fresh.digest, AT)).toEqual(fresh);
+
+				expect(await storage.plannerCredentials.deleteForMachine(successor, machineId, channelId))
+					.toBe(1);
+				expect(await storage.plannerCredentials.find(fresh.digest, AT)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

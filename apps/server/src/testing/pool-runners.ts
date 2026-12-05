@@ -128,14 +128,16 @@ export async function poolServer(opts: {
 	let cleanups: Array<() => unknown> = [];
 
 	let start = () => {
+		let ownLease = lease;
 		machines = new Machines(storage, clock, {
 			key: new Uint8Array(32).fill(7),
-			lease: () => lease,
+			lease: () => ownLease,
 		});
 		planners = new MachinePlanners({
 			machines,
 			sessions,
 			storage,
+			lease: () => ownLease,
 			machineMay: storedMachineMay(storage.machines),
 			github: auth.github,
 			config: auth.config,
@@ -152,14 +154,15 @@ export async function poolServer(opts: {
 			// As the server's own: a hold is written at a hand-over and rebuilt by the next process.
 			options: {
 				store: {
-					put: (hold: never) => storage.plannerHolds.put(lease, hold),
+					put: (hold: never) => storage.plannerHolds.put(ownLease, hold),
 					delete: async (channelId: string) => {
-						await storage.plannerHolds.delete(lease, channelId);
+						await storage.plannerHolds.delete(ownLease, channelId);
 					},
 				},
 			},
 		} as never);
 		cleanups.push(server.stop);
+		let own = server;
 		router = new Router();
 		runtime = registerExperimentRoutes(
 			router,
@@ -170,12 +173,12 @@ export async function poolServer(opts: {
 				config: { ...auth.config, operators: new Set(["member"]) },
 			} as never,
 			{
-				lease: () => lease,
+				lease: () => ownLease,
 				context: async () => ({ source: "# Context", revision: 0 }),
 				changed: () => {},
 				app,
 				planners,
-				attachments: () => server.attachments,
+				attachments: () => own.attachments,
 				plannerNotice: (id, text) => notices.push([id, text]),
 				runnerChanged: id => runnerEvents.push(id),
 				...(opts.poolRunnerReleaseMs ? { poolRunnerReleaseMs: opts.poolRunnerReleaseMs } : {}),
@@ -399,7 +402,9 @@ export async function poolServer(opts: {
 	return {
 		auth,
 		storage,
-		lease,
+		get lease() {
+			return lease;
+		},
 		channel,
 		builds,
 		notices,
@@ -457,6 +462,8 @@ export async function poolServer(opts: {
 				auth.sessions = sessions;
 				await sessions.restoreSealed();
 			}
+			expect(await storage.leases.release(lease)).toBe(true);
+			lease = (await storage.leases.acquire(lease.name, crypto.randomUUID(), 60_000))!;
 			start();
 			let rows = await storage.plannerHolds.list();
 			await server.attachments.restore(rows);

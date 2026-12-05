@@ -22,7 +22,7 @@ import { locateDocument } from "../../mcp/hosted";
 import type { HostedAuth } from "../../auth/routes";
 import type { MachineMay } from "../../experiments/machine-may";
 import type { Repository } from "../../github/client";
-import type { ChannelRecord, StoredMachine } from "../../storage/model";
+import type { ChannelRecord, Lease, StoredMachine } from "../../storage/model";
 
 /** How long a Planner credential can open a link; an open link no longer depends on it. */
 export const PLANNER_CREDENTIAL_MS = 15 * 60_000;
@@ -39,6 +39,7 @@ export type MachinePlannerAuth =
 	& Pick<HostedAuth, "config" | "machines" | "sessions" | "storage" | "github">
 	& {
 		clock?: () => Date;
+		lease: () => Lease;
 		/**
 		 * The one gate every credential a machine is handed, and every use of a live one, passes
 		 * (`MachineMay`): a pool machine holds a Planner only while it is that document's runner, and
@@ -80,7 +81,7 @@ export class MachinePlanners {
 			ended: machineId =>
 				this.#withdraw(
 					machineId,
-					() => this.#auth.storage.plannerCredentials.deleteForMachine(machineId),
+					() => auth.storage.plannerCredentials.deleteForMachine(auth.lease(), machineId),
 				),
 			replaced: machine =>
 				this.#withdraw(
@@ -131,7 +132,8 @@ export class MachinePlanners {
 	 * cannot attach again with one; the machine's next credential request is answered as usual.
 	 */
 	async withdraw(machineId: string, channelId: string): Promise<void> {
-		await this.#auth.storage.plannerCredentials.deleteForMachine(machineId, channelId);
+		let { storage, lease } = this.#auth;
+		await storage.plannerCredentials.deleteForMachine(lease(), machineId, channelId);
 	}
 
 	/** Whether a bearer is shaped as a Planner credential rather than a GitHub token. */

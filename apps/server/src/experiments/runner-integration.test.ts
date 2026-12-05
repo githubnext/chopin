@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { AGENT_FEATURES } from "@chopin/agent-link";
+import { AGENT_FEATURES, AGENT_VERSION } from "@chopin/agent-link";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_DRAINING_HEADER,
@@ -11,6 +11,7 @@ import { maskedTokens } from "@chopin/protocol/secret-text";
 import { GitHubTokenError } from "../github/client";
 import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
+import { rawLink } from "../testing/agent-link";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import {
@@ -1965,6 +1966,96 @@ describe("a Planner that stalled for missing its start twice", () => {
 			await env.cleanup();
 		}
 	});
+});
+
+describe("a deploy during Planner credential withdrawal", () => {
+	for (let finish of [false, true]) {
+		it(`the successor's fresh credential opens a link ${finish ? "after" : "before"} the old stop finishes`, async () => {
+			let env = await poolServer();
+			let store = env.storage.plannerCredentials;
+			let remove = store.deleteForMachine.bind(store);
+			let reached = Promise.withResolvers<void>();
+			let release = Promise.withResolvers<void>();
+			let sweep: Promise<void> | undefined;
+			let next: Awaited<ReturnType<typeof rawLink>> | undefined;
+			try {
+				let doc = env.channel.id;
+				let machine = await env.connectPool("pool-1");
+				await env.runtime.plannerUsed(doc, false, "U_member");
+				expect((await machine.poll([])).planners).toHaveLength(1);
+				let old = await machine.backend(AGENT_FEATURES.portableIdle);
+				await old.next("attached");
+				await machine.poll([doc]);
+
+				let at = new Date(env.now()).toISOString();
+				env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+				await env.runtime.pool.asked({
+					id: "b1",
+					user: "U_member",
+					repositoryId: env.channel.repositoryId,
+					createdAt: at,
+				} as never, doc);
+				await machine.pollWork();
+				env.builds.get("b1")!.state = "running";
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				env.advance(PLANNER_IDLE_MS + 1_000);
+
+				store.deleteForMachine = async (...args) => {
+					store.deleteForMachine = remove;
+					reached.resolve();
+					await release.promise;
+					return remove(...args);
+				};
+				sweep = env.runtime.sweep();
+				await Promise.race([
+					reached.promise,
+					sweep.then(() => {
+						throw new Error("the sweep did not withdraw the Planner");
+					}),
+				]);
+				await env.restart("handover");
+				old.socket.close();
+				await machine.reconnect();
+				await env.runtime.plannerUsed(doc, true, "U_member", true);
+				await machine.poll([doc]);
+				let response = await env.req("POST", "/api/connector/planner", {
+					token: machine.token,
+					body: { document: doc },
+				});
+				expect(response.status).toBe(200);
+				let { token } = await response.json();
+				if (finish) {
+					release.resolve();
+					await sweep;
+				}
+				next = await rawLink(env.server.url, token, AGENT_FEATURES.portableIdle);
+				next.send({ type: "attach", version: AGENT_VERSION, document: doc });
+				await next.next("attached");
+
+				let starting = env.server.links.at(-1)!.startSession("s2", {
+					channelId: doc,
+					isolated: false,
+				});
+				let start = await next.next("start");
+				next.send({ type: "started", session: start.session });
+				let session = await starting;
+				let turn = session.doPromptTurn({ prompt: "work", skills: [], tools: [], emit: () => {} });
+				let frame = await next.next("turn");
+				next.send({
+					type: "turn-end",
+					session: frame.session,
+					turn: frame.turn,
+					status: "finished",
+				});
+				await (await turn).done;
+			} finally {
+				release.resolve();
+				await sweep?.catch(() => {});
+				next?.socket.close();
+				await env.cleanup();
+			}
+		});
+	}
 });
 
 describe("a Planner whose runner was released idle", () => {
