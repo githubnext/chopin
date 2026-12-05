@@ -7,7 +7,7 @@ description: >
   branch layers, dependent PRs, or gh stack; or when a stack is checked out.
 metadata:
   author: github
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # gh-stack
@@ -28,6 +28,8 @@ Foundational work belongs at the bottom, code that depends on it above. For how 
 layers, read `references/stack-design.md`.
 
 ## Setup
+
+Requires Git 2.36+ and an authenticated GitHub CLI.
 
 ```bash
 gh extension install github/gh-stack
@@ -59,6 +61,10 @@ Agent harnesses differ, so always pass the flags below instead of relying on tha
 - `view --short` is safe in both modes, but it is formatted for humans. Use `--json` to parse.
 - **`checkout <pr>` when a different local stack already covers those branches** cannot be forced.
   Run `gh stack unstack --local` first (this keeps the stack on GitHub), then retry.
+- **Worktrees:** local stacks share one common-directory catalog. Use `--print-path` with
+  navigation or explicit-target `checkout` to locate a foreign-owned branch without stealing its
+  checkout. Unoccupied targets are checked out here first. Check the exit status before changing
+  directories; parse only successful path-mode stdout, never status messages.
 
 ## Branch placement
 
@@ -104,17 +110,17 @@ diverged, `sync` prints both chains, makes no changes, and exits 0 with `Sync ab
 
 ## Merging
 
-Scope the merge with an argument:
+A number passed to `gh stack merge` resolves as a stack number first. Only if that stack doesn't
+exist does it resolve as a pull request number. Check which number you have before using `--yes`:
 
 ```bash
-gh stack merge 42 --yes          # PR #42 plus every unmerged PR below it
-gh stack merge 7 --yes           # every unmerged PR in stack #7
-gh stack merge 42 --yes --squash # or --merge, --rebase, --merge-method <method>
+gh stack merge 7 --yes           # every unmerged PR in stack #7 (check the number first)
+gh stack merge 42 --yes          # through PR #42, if no stack is numbered 42
+gh stack merge 42 --yes --squash # same scope; ask to squash-merge
 ```
 
-Pass a PR number to merge that PR and every unmerged PR below it, or a stack number to merge every
-unmerged PR in that stack. The operation is all-or-nothing: if any PR in that set cannot merge,
-none do.
+A stack number includes every unmerged PR in that stack. A PR number includes that PR and every
+unmerged PR below it. A direct merge is all-or-nothing: if any PR in the set can't merge, none do.
 
 Without a method flag the last-used method is reused. If the base branch uses a merge queue, the
 stack is queued instead and the queue picks the method, ignoring any flag you passed with a
@@ -162,6 +168,13 @@ an ancestor of the branch.
 ## Constraints
 
 - Stacks are strictly linear: one parent, at most one child. Use separate stacks for parallel work.
+- `rebase` and `sync` automatically update affected clean worktrees; they never auto-stash or
+  create/remove worktrees. Mutations serialize across the clone, and paused operations require
+  recovery in their recorded owners.
+- `modify` supports distributed stack branches, but its editor remains TUI-only. Actions run in
+  affected clean owners; unoccupied branches use the origin. Drop/fold source branches and
+  worktrees are preserved. Recovery flags may run from any worktree and use recorded native
+  operation owners; never resolve/stage in the caller's tree unless the diagnostic names it.
 - There is no non-interactive reorder or removal. Errors may suggest `gh stack modify`, but it is
   TUI-only — restructure with `unstack` then `init` instead.
 - PR titles and bodies are auto-generated. Use `gh pr edit` afterwards to change them.
