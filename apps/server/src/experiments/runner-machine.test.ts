@@ -317,7 +317,7 @@ describe("a pool runner", () => {
 			let closed = step(previous, { type: "needs-changed", covered: false }, 5);
 			expect(closed.effects.some(effect => effect.type === "end-planner-copy")).toBe(true);
 			expect(closed.effects.flatMap(effect => effect.type === "notice" ? [effect.notice] : []))
-				.toEqual(expected);
+				.toEqual([...expected]);
 		});
 	}
 
