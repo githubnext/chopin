@@ -396,6 +396,20 @@ export async function poolConnection({ origin, operator }: Pool, planner = false
 		body: JSON.stringify({ label, checkouts: [] }),
 	})).json() as { token: string };
 	return {
+		async plannerCredential(document: string): Promise<string> {
+			let response = await fetch(`${origin}/api/connector/planner`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${machine.token}`,
+					...headers,
+				},
+				body: JSON.stringify({ document }),
+			});
+			let body = await response.json() as { token: string };
+			expect(response.ok, JSON.stringify(body)).toBe(true);
+			return body.token;
+		},
 		async tool(name: string, args: unknown, token = paired.token) {
 			let response = await fetch(`${origin}/connector/mcp`, {
 				method: "POST",

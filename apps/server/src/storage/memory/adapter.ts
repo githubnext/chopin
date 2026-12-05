@@ -655,7 +655,9 @@ export class MemoryStorage implements StorageAdapter {
 		},
 		archive: async input => {
 			this.#assertLease(input.lease);
-			return this.#setChannelArchived(input, true);
+			let outcome = this.#setChannelArchived(input, true);
+			this.systemInstructions.forget(input.id);
+			return outcome;
 		},
 		restore: input => this.#setChannelArchived(input, false),
 		delete: input => this.#deleteChannel(input),

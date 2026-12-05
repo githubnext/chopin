@@ -151,7 +151,9 @@ The instruction appears under your GitHub handle and runs under normal Planner o
 - Otherwise, if you have an active browser sign-in on this server, Chopin claims ownership for you.
 - Without either, it returns `planner-owner-unavailable` and posts nothing.
 
-Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. An automatic follow-up (`"as": "system"`) uses an already attached Planner and doesn't request a runner. If Chopin can't deliver the instruction to a Planner, it returns `planner-not-attached`.
+Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. If no Planner can take it, Chopin returns `planner-not-attached`.
+
+An automatic follow-up (`"as": "system"`) doesn't request a runner. If the remote Planner is asleep, Chopin keeps up to ten follow-ups per document for one hour each. A successful reply confirms acceptance, not delivery. After a later work request makes the Planner available, Chopin delivers the follow-ups that were already waiting when you made that request. The next work request can make any later arrivals eligible. Each follow-up runs as its own turn and never interrupts the work you requested. Archiving or deleting the document removes its pending follow-ups.
 
 ```json
 {

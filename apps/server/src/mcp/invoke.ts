@@ -121,7 +121,7 @@ export async function invokeRouted(
 			);
 			if (reconciled === "idempotency-conflict") code = reconciled;
 			else if (reconciled) delivery = reconciled;
-			if (!code && await pending(delivery.entryId)) {
+			if (!code && input.keyed && await pending(delivery.entryId)) {
 				delivery.delivered?.("reached");
 				release();
 				return undefined;

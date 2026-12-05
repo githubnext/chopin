@@ -15,6 +15,7 @@ The storage adapter enforces these invariants:
 - **Atomic fenced commits:** Every write checks the expected revision and the active server's writer lease fence. `collaboration.commit` saves Yjs updates, sidecars, and events in one transaction.
 - **Monotonic Chat sequence numbers:** `transcriptSeq` (in the sidecar) and `chat_threads.last_seq` (migration `043_chat_thread_seq`) prevent reusing sequence numbers after retries or restarts.
 - **Queued Planner messages:** `chat_queue` (migration `059_chat_queue`) stores server-only turn context for waiting messages. At startup, the lease holder opens unarchived documents with queued rows and starts them.
+- **Queued automatic instructions:** `planner_system_instructions` (migration `086_planner_system_instructions`) keeps automatic follow-ups separate from member messages. Each expires after one hour and cannot request a runner. The writer lease protects acceptance and delivery records.
 - **Plan state:** `planState` in the sidecar tracks `draft` and `ready` marks plus the last 256 idempotency keys.
 - **Conversation analysis (v2):** Separate durable queues in the sidecar track decision cards and [research offers](chat.md#research-offers-from-chat).
 - **Non-blocking lease checks:** `leases.peek` reads `chopin:writer` without locks so standby handover servers never stall active traffic.

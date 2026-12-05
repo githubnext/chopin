@@ -10,6 +10,7 @@ const CLAIM_MS = 60_000;
 export class PendingSystemInstructions {
 	#after = new Map<string, Date>();
 	#working = new Map<string, Promise<void>>();
+	#again = new Set<string>();
 
 	constructor(
 		private deps: {
@@ -47,10 +48,23 @@ export class PendingSystemInstructions {
 	resume(channelId: string): Promise<void> {
 		if (!this.#after.has(channelId)) return Promise.resolve();
 		let previous = this.#working.get(channelId);
-		if (previous) return previous;
-		let work = this.#deliver(channelId).finally(() => this.#working.delete(channelId));
+		if (previous) {
+			this.#again.add(channelId);
+			return previous;
+		}
+		let work = this.#drain(channelId).finally(() => {
+			this.#working.delete(channelId);
+			this.#again.delete(channelId);
+		});
 		this.#working.set(channelId, work);
 		return work;
+	}
+
+	async #drain(channelId: string) {
+		do {
+			this.#again.delete(channelId);
+			await this.#deliver(channelId);
+		} while (this.#again.has(channelId));
 	}
 
 	async #deliver(channelId: string) {

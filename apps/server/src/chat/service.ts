@@ -2602,6 +2602,7 @@ export type InvokedEntry = {
 	 * call whose turn never started: it is not posted again, and only its turn is started.
 	 */
 	entryId: string;
+	expiresAt?: number;
 	/**
 	 * Told once, after `invoke` answers nothing, whether the instruction reached a turn, or waits in
 	 * line for one, saved there. One given to a turn whose session is still opening can be left
@@ -2719,6 +2720,10 @@ export async function invoke(
 			chat.turn = undefined;
 		};
 		if (notice !== undefined) {
+			let expired = () =>
+				invoked.expiresAt !== undefined
+				&& context.auth.clock().getTime() >= invoked.expiresAt;
+			if (expired()) return "planner-unavailable" as const;
 			// An automatic follow-up needs a turn of its own, which a running one cannot give it.
 			if (occupied(chat)) return "planner-busy" as const;
 			reserve();
@@ -2730,7 +2735,10 @@ export async function invoke(
 					throw error;
 				}
 			}
-			if (chat.closed) return "planner-unavailable" as const;
+			if (chat.closed || expired()) {
+				unreserve();
+				return "planner-unavailable" as const;
+			}
 			if (verified) rememberCheckout(room, verified);
 			let waiter = awaiting(chat, invoked.delivered);
 			startRun(
@@ -2928,9 +2936,9 @@ export async function invoke(
 		chat.sending = completed.then(() => {}, () => {});
 		return completed;
 	};
-	// It waits, a bounded time, for a Planner that is starting before it is checked for one, as
-	// `@chopin` does.
-	if (!context.plannerStarting) return enqueue();
+	// A member's instruction waits for a starting Planner as a Chat message does; a system notice
+	// doesn't ask for a machine.
+	if (notice !== undefined || !context.plannerStarting) return enqueue();
 	return context.plannerStarting(user.id).catch(() => {}).then(enqueue);
 }
 

@@ -163,7 +163,12 @@ import { StaleReadyWake } from "./tasks/plan-state-wake";
 import { announceImplementation } from "./tasks/notifications";
 import { createdPlanState, planStateNotice, storedPlanState } from "./tasks/plan-state";
 import type { PlanState, PlanStateMarked } from "./tasks/plan-state";
-import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./mcp/hosted";
+import {
+	createDocument as createHostedDocument,
+	MCP_SESSION_IDLE_MS,
+	type PlannerInvocation,
+} from "./mcp/hosted";
+import { PendingSystemInstructions } from "./mcp/system-instructions";
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
@@ -256,7 +261,13 @@ import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
 import { type LeaseCause, mayLease } from "./experiments/lease-cause";
-import type { ChannelRecord, JsonValue, Lease, PlannerLinkHold } from "./storage/model";
+import type {
+	ChannelRecord,
+	JsonValue,
+	Lease,
+	PendingSystemInstruction,
+	PlannerLinkHold,
+} from "./storage/model";
 import type { Deleter } from "./channels/deletion";
 import type {
 	AuthorizationResult,
@@ -417,6 +428,13 @@ let plannerAttachments: PlannerAttachments | undefined;
 let machinePlanners: MachinePlanners | undefined;
 /** Each document's recent automatic follow-ups through `invoke_planner`, for their hourly limit. */
 let systemTurns = new SystemTurns();
+let pendingSystemInstructions = new PendingSystemInstructions({
+	store: storage.systemInstructions,
+	lease: heldLease,
+	now: () => hostedAuth.clock(),
+	available: plannerReady,
+	deliver: deliverSystemInstruction,
+});
 /** Browser sockets by login, so a login that ends closes them before another broadcast. */
 let sessionSockets = new SessionSockets(sessionId => hostedAuth.sessions.isLive(sessionId));
 const openSockets = new OpenSockets();
@@ -651,7 +669,11 @@ function handOffAnswer(
 	by = saver?.userId,
 ): void {
 	void decisionAnswers.answered(channelId, id, generation, saver).then(async () => {
-		if (by !== undefined) await plannerStarting(channelId, "decision-answer", by);
+		if (by === undefined) return;
+		await afterPlannerRequest(async requested => {
+			await plannerStarting(channelId, "decision-answer", by, requested);
+			if (await plannerReady(channelId)) await decisionAnswers.pending(channelId);
+		});
 	}).catch(err => console.error("chopin: could not keep a saved decision for the Planner -", err));
 }
 
@@ -691,9 +713,8 @@ function plannerQuestions(plan: Service.Plan, server: Server<SocketData>): Rejoi
 function ownerAvailable(channelId: string): Promise<void> {
 	let opened = Rooms.get(channelId)?.plan;
 	if (opened) conversationRuntime.wake(opened);
-	void decisionAnswers.pending(channelId).catch(err =>
-		console.error("chopin: could not hand saved decisions to the Planner -", err)
-	);
+	void decisionAnswers.pending(channelId).then(() => pendingSystemInstructions.resume(channelId))
+		.catch(err => console.error("chopin: could not hand waiting work to the Planner -", err));
 	void reviewCompletedInvestigations(channelId);
 	planStateWake?.check(channelId);
 	return jobRunner?.ownerAvailable(channelId) ?? Promise.resolve();
@@ -916,7 +937,12 @@ function announceAlone(room: Rooms.Room): void {
 	Initiative.announceAlone(opened.chat, server, room.id, conversationPeople(room, opened));
 }
 
-function chat(room: Rooms.Room, ws: Socket, cause?: LeaseCause): Chat.Room {
+function chat(
+	room: Rooms.Room,
+	ws: Socket,
+	cause?: LeaseCause,
+	requested?: RequestStarted,
+): Chat.Room {
 	return conversation(
 		room,
 		ws.data.sessionId,
@@ -928,6 +954,7 @@ function chat(room: Rooms.Room, ws: Socket, cause?: LeaseCause): Chat.Room {
 		},
 		{ userId: ws.data.principalId, handle: ws.data.handle },
 		cause,
+		requested,
 	);
 }
 
@@ -938,6 +965,7 @@ function conversation(
 	repository: Chat.Room["repository"],
 	person?: Payer,
 	cause?: LeaseCause,
+	requested?: RequestStarted,
 ): Chat.Room {
 	let opened = room.plan!;
 	let context: Chat.Room = conversationRuntime.bind({
@@ -1006,7 +1034,7 @@ function conversation(
 			}
 			: undefined,
 		plannerStarting: plannerAttachments && cause
-			? by => plannerStarting(room.parentChannelId ?? room.id, cause, by)
+			? by => plannerStarting(room.parentChannelId ?? room.id, cause, by, requested)
 			: undefined,
 		...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 		aiAccount: plannerAttachments
@@ -1473,6 +1501,7 @@ async function openRootChat(
 	person: Payer | undefined,
 	alsoHold?: string,
 	cause?: LeaseCause,
+	requested?: RequestStarted,
 ): Promise<{ context: Chat.Room; release: () => void }> {
 	if (deletingChannels.has(rootId) || archivingChannels.has(rootId)) {
 		throw new Error("the root document is unavailable");
@@ -1489,13 +1518,92 @@ async function openRootChat(
 		await plan(holds[0]!.room, server);
 		// The person whose action this is: work it sets off runs on their AI accounts.
 		return {
-			context: conversation(holds[0]!.room, claimantSessionId, repository, person, cause),
+			context: conversation(
+				holds[0]!.room,
+				claimantSessionId,
+				repository,
+				person,
+				cause,
+				requested,
+			),
 			release,
 		};
 	} catch (err) {
 		release();
 		throw err;
 	}
+}
+
+function invokeDocumentPlanner(input: PlannerInvocation) {
+	return afterPlannerRequest(requested =>
+		invokeRouted({
+			channels: storage.channels,
+			deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
+			transition: withDocumentTransition,
+			open: (rootId, request) =>
+				openRootChat(
+					rootId,
+					request.session?.session.id,
+					request.repository,
+					{ userId: request.user.id, handle: request.user.login },
+					undefined,
+					request.system ? "system" : "chat-send",
+					requested,
+				),
+			plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
+			systemTurns,
+			systemInstructions: pendingSystemInstructions,
+		}, input)
+	);
+}
+
+async function deliverSystemInstruction(row: PendingSystemInstruction): Promise<boolean> {
+	let { channelId, id, instruction } = row;
+	return withDocumentTransition(channelId, async () => {
+		let channel = await storage.channels.get(channelId);
+		if (
+			!channel || channel.archivedAt || channel.parentChannelId || deletingChannels.has(channelId)
+		) return true;
+		if (instruction.focus) {
+			let child = await storage.channels.get(instruction.focus.channelId);
+			if (!child || child.archivedAt || child.parentChannelId !== channelId) return true;
+		}
+		if (!await plannerReady(channelId) || plannerAttachments?.busy(channelId)) return false;
+		if (
+			instruction.userId !== channel.createdBy
+			&& instruction.userId !== plannerAttachments?.holding(channelId)?.userId
+		) return true;
+		let owner = await ownerBindings?.resolve(channelId);
+		if (!owner) return false;
+		let repository = owner.repository;
+		owner.release();
+		let writes = await memberWrites(repository, instruction.userId, undefined, instruction.handle);
+		if (writes !== true) return writes === false;
+		if (row.expiresAt <= hostedAuth.clock()) return true;
+		let { context, release } = await openRootChat(channelId, undefined, repository, undefined);
+		let started = false;
+		try {
+			if (context.chat.entries.some(entry => entry.id === id)) return true;
+			if (
+				context.chat.pendingSends || context.chat.queue.length
+				|| row.expiresAt <= hostedAuth.clock()
+			) return false;
+			let refusal = await Chat.invoke(
+				context,
+				{ id: instruction.userId, login: instruction.handle },
+				instruction.text,
+				undefined,
+				instruction.focus,
+				release,
+				`Automatic follow-up requested by @${instruction.handle}.`,
+				{ entryId: id, expiresAt: row.expiresAt.getTime() },
+			);
+			started = !refusal;
+			return started;
+		} finally {
+			if (!started) release();
+		}
+	});
 }
 
 /**
@@ -1567,8 +1675,30 @@ async function plannerReady(channelId: string): Promise<boolean> {
 		&& !await experiments?.runnerTurnHeld(channelId);
 }
 
-async function plannerStarting(channelId: string, cause: LeaseCause, by?: string): Promise<void> {
+type RequestStarted = (channelId: string, at: Date) => void;
+
+async function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
+	let action: { request?: { channelId: string; at: Date } } = {};
+	let result = await run((channelId, at) => {
+		action.request = { channelId, at };
+	});
+	if (action.request) {
+		let { channelId, at } = action.request;
+		void pendingSystemInstructions.requested(channelId, at).catch(err =>
+			console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+		);
+	}
+	return result;
+}
+
+async function plannerStarting(
+	channelId: string,
+	cause: LeaseCause,
+	by?: string,
+	requested?: RequestStarted,
+): Promise<void> {
 	if (!plannerAttachments || !mayLease(cause)) return;
+	requested?.(channelId, hostedAuth.clock());
 	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
 	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
 	await experiments?.fixOs(channelId).catch(err =>
@@ -2131,7 +2261,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 			room.plan?.chat.typists?.sent(ws.data.client, frame.thread);
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.sendMessage(chat(room, ws, "chat-send"), ws, frame);
+				await afterPlannerRequest(requested =>
+					Threads.sendMessage(chat(room, ws, "chat-send", requested), ws, frame)
+				);
 			} catch (error) {
 				// Nothing it threw says the message is at fault: it is sent again.
 				fail(
@@ -2161,7 +2293,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "chat:retry":
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.retryMessage(chat(room, ws, "chat-retry"), ws, frame);
+				await afterPlannerRequest(requested =>
+					Threads.retryMessage(chat(room, ws, "chat-retry", requested), ws, frame)
+				);
 			} catch (error) {
 				fail(
 					ws,
@@ -2173,13 +2307,24 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 			return;
 
 		case "chat:wake":
-			await answerWake(
-				ws,
-				frame.rid,
-				room.plan!,
-				() => plannerWritable(room, ws, frame.rid),
-				{ attachments: plannerAttachments, experiments },
-				ws.data.principalId,
+			await afterPlannerRequest(requested =>
+				answerWake(
+					ws,
+					frame.rid,
+					room.plan!,
+					() => plannerWritable(room, ws, frame.rid),
+					{
+						attachments: plannerAttachments,
+						experiments: experiments && {
+							...experiments,
+							plannerAsked: (id, cause, by) => {
+								requested(id, hostedAuth.clock());
+								return experiments!.plannerAsked(id, cause, by);
+							},
+						},
+					},
+					ws.data.principalId,
+				)
 			);
 			return;
 
@@ -2216,17 +2361,19 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					fail(ws, frame.rid, readiness.draft);
 					return;
 				}
-				if (frame.build) await plannerStarting(room.id, "build", ws.data.principalId);
-				let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
-				let result = await Chat.draftTasks(
-					chat(room, ws),
-					ws.data.handle,
-					opened.revision,
-					text,
-					said,
-					undefined,
-					ws.data.principalId,
-				);
+				let result = await afterPlannerRequest(async requested => {
+					if (frame.build) await plannerStarting(room.id, "build", ws.data.principalId, requested);
+					let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
+					return Chat.draftTasks(
+						chat(room, ws),
+						ws.data.handle,
+						opened.revision,
+						text,
+						said,
+						undefined,
+						ws.data.principalId,
+					);
+				});
 				if (!result.ok) {
 					fail(ws, frame.rid, result.reason, result.code, result.refusal);
 					return;
@@ -2392,24 +2539,28 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "comment:start":
 			if (!room.plan) return;
 			if (frame.to === "planner" && !await plannerWritable(room, ws, frame.rid)) return;
-			await Comments.start(
-				room.plan,
-				server,
-				room.id,
-				ws,
-				frame,
-				frame.to === "planner" ? chat(room, ws, "comment-send") : undefined,
+			await afterPlannerRequest(requested =>
+				Comments.start(
+					room.plan!,
+					server,
+					room.id,
+					ws,
+					frame,
+					frame.to === "planner" ? chat(room, ws, "comment-send", requested) : undefined,
+				)
 			);
 			return;
 
 		case "comment:reply":
 			if (!room.plan) return;
 			if (frame.to === "planner" && !await plannerWritable(room, ws, frame.rid)) return;
-			await Comments.respond(
-				room.plan,
-				ws,
-				frame,
-				frame.to === "planner" ? chat(room, ws, "comment-send") : undefined,
+			await afterPlannerRequest(requested =>
+				Comments.respond(
+					room.plan!,
+					ws,
+					frame,
+					frame.to === "planner" ? chat(room, ws, "comment-send", requested) : undefined,
+				)
 			);
 			return;
 
@@ -3219,6 +3370,7 @@ function cleanSessions(): void {
 		await storage.githubRefusals.forgetRevocations(
 			new Date(now.getTime() - WEBHOOK_DELIVERY_KEPT_MS),
 		);
+		if (writerLease.held) await pendingSystemInstructions.expire(now);
 		await storage.plannerCredentials.deleteExpired(
 			new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
 		);
@@ -3318,26 +3470,7 @@ function plannerDocuments(): NewDocumentDeps {
 				},
 			};
 		},
-		invoke: input =>
-			invokeRouted({
-				channels: storage.channels,
-				deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
-				transition: withDocumentTransition,
-				open: (rootId, request) =>
-					openRootChat(
-						rootId,
-						request.session?.session.id,
-						request.repository,
-						{
-							userId: request.user.id,
-							handle: request.user.login,
-						},
-						undefined,
-						request.system ? "system" : "chat-send",
-					),
-				plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
-				systemTurns,
-			}, input),
+		invoke: invokeDocumentPlanner,
 		refusal: async (code, channel, url) => {
 			if (code === "planner-busy") return CANNOT_STEER;
 			if (code === "queue-full") return Chat.QUEUE_FULL;
@@ -4572,18 +4705,20 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			release();
 			return { kind: "planner-unavailable", message: refusal };
 		}
-		await plannerStarting(channel.id, "build", user.id);
-		let { text, said } = draftInstruction(opened, user.login, true);
 		let done = Promise.withResolvers<void>();
-		let result = await Chat.draftTasks(
-			context,
-			user.login,
-			planRevision,
-			text,
-			said,
-			() => done.resolve(),
-			user.id,
-		);
+		let result = await afterPlannerRequest(async requested => {
+			await plannerStarting(channel.id, "build", user.id, requested);
+			let { text, said } = draftInstruction(opened, user.login, true);
+			return Chat.draftTasks(
+				context,
+				user.login,
+				planRevision,
+				text,
+				said,
+				() => done.resolve(),
+				user.id,
+			);
+		});
 		if (!result.ok) {
 			release();
 			if (result.code === "planner-not-attached") {
@@ -4611,26 +4746,7 @@ registerMcpRoutes(router, hostedAuth, {
 	},
 }, {
 	// A child's instruction runs on its root's Chat with the child as focus.
-	invokePlanner: input =>
-		invokeRouted({
-			channels: storage.channels,
-			deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
-			transition: withDocumentTransition,
-			open: (rootId, request) =>
-				openRootChat(
-					rootId,
-					request.session?.session.id,
-					request.repository,
-					{
-						userId: request.user.id,
-						handle: request.user.login,
-					},
-					undefined,
-					request.system ? "system" : "chat-send",
-				),
-			plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
-			systemTurns,
-		}, input),
+	invokePlanner: invokeDocumentPlanner,
 	plannerNotAttached,
 	...(experiments ? { launchCaller: experiments.mcpCaller } : {}),
 	archiveChannel,
