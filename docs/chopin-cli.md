@@ -174,6 +174,18 @@ The following table summarizes the `chopin` CLI commands and options:
 | `chopin windows setup --for LOCAL_USER`                                                                                         | Windows: install the session helper and checkout projection for `LOCAL_USER`, turn on HNS and ProjFS, and refuse NTLM sign-ins to file shares. |
 | `chopin version` / `chopin help`                                                                                                | Print version or CLI help.                                                                                                                     |
 
+### Exit codes
+
+`chopin` exits with one of these codes, as `chopin help` lists them:
+
+| Code   | Meaning                                                                                                                                                                                       |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`    | The command succeeded.                                                                                                                                                                        |
+| `1`    | A runtime failure, an unknown command, a missing agent command, or an invalid option value, including extra arguments with `--service`, or `--install-from` without `--install` or `--planner-install`. |
+| `2`    | The parser refused the arguments: an unknown option, a missing value, an option `--prepare` or a prepared boot doesn't take, `--attest` with `CHOPIN_POOL_KEY`, or invalid `windows setup` arguments. |
+| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                |
+| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                       |
+
 ### Server URL and state folder
 
 These environment variables configure the `chopin` CLI:
@@ -203,9 +215,9 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 | `log`, `baseDir`             | Service log file path and active state directory.                                                                                                                                                                                                                                                                       |
 | `serviceRuns`, `lastConnect` | Saved `ConnectSettings` for the service and most recent `connect`, or `null`.                                                                                                                                                                                                                                           |
 
-## Can't connect to a machine
+## Troubleshoot a Planner that can't start
 
-When a document's Planner fails to start repeatedly, Chat displays **Can't start on the pool** (or **Can't connect to the pool**) with the classified failure kind and exit code. `chopin status` on the VM shows up to five recent `stderr` lines—sandbox launcher errors (`bwrap:`, `lxc-exec`) first, scrubbed of launch secrets—and the connector reports them to Chopin when accepted (`takesLines`). Launch output never goes to the connector terminal or `chopin.log`. Check `chopin status` and the VM's `chopin.log`.
+When a document's Planner fails to start repeatedly, Chat shows **This session can't start**, then Chopin's reason: the kind of failure and how the launch ended. The last line says **Waiting since TIME.** when no machine has answered yet, or **Last tried at TIME.** after a launch ended. Beside the Planner's name, its presence reads **Can't start**. `chopin status` on the VM shows up to five recent `stderr` lines—sandbox launcher errors (`bwrap:`, `lxc-exec`) first, scrubbed of launch secrets—and the connector reports them to Chopin when accepted (`takesLines`). Launch output never goes to the connector terminal or `chopin.log`. Check `chopin status` and the VM's `chopin.log`.
 
 ## Troubleshooting
 
