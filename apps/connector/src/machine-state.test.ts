@@ -612,7 +612,7 @@ test("an adapter left in agent-store/ of a state folder others could change is n
 		"atomic-storage-postgres",
 	);
 	await mkdir(adapter, { recursive: true });
-	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.10.30" }));
+	await writeFile(join(adapter, "package.json"), JSON.stringify({ version: "0.10.31" }));
 	await writeFile(join(adapter, "index.js"), "planted");
 	await expect(secureState(home, access([], "write"))).rejects.toThrow("trusts nothing in it");
 	let installs: string[] = [];
@@ -620,7 +620,7 @@ test("an adapter left in agent-store/ of a state folder others could change is n
 		installs.push(staging);
 		let fresh = join(staging, "node_modules", "@bastani", "atomic-storage-postgres");
 		await mkdir(fresh, { recursive: true });
-		await writeFile(join(fresh, "package.json"), JSON.stringify({ version: "0.10.30" }));
+		await writeFile(join(fresh, "package.json"), JSON.stringify({ version: "0.10.31" }));
 	});
 	expect(installs).toHaveLength(1);
 	expect(

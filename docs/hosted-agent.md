@@ -8,7 +8,7 @@ The **Planner** is Chopin's AI collaborator: it reads the repository, edits docu
 | ------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)           | Read-only GitHub/repo tools + Chopin doc tools; no shell or host files                                                    |
 | `remote`      | On the hosted runner pool (or an external client over `/api/v1/agent`) | Runs in isolated pool VMs; Chopin keeps docs, Decisions, and AI proxy keys                                                |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK             | **Server-user host access:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.31` headless SDK             | **Server-user host access:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 > [!WARNING]
 > **`HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox.** Direct write tools stay blocked on Planner turns, while local file reads, operator extensions, MCP servers, and verified checkout packages use the server user's authority. See [Self-hosting](self-hosting.md#choose-and-trust-a-harness).
@@ -38,7 +38,7 @@ The first eligible writer whose message triggers title maintenance, a Planner tu
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, Planner sessions run Atomic `0.10.30` in-process as the server user (`HARNESS_AUTH=auto` on loopback only, or `ai-gateway` anywhere; see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)):
+Under `HARNESS=atomic`, Planner sessions run Atomic `0.10.31` in-process as the server user (`HARNESS_AUTH=auto` on loopback only, or `ai-gateway` anywhere; see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)):
 
 - **Tools:** Chopin host tools + `read`, `find`, `search`, Atomic web tools, `ask_user_question`, `codemode`, `tell_chat_planner` (threads only; passes concise decision summaries to the main Chat Planner, max 20 unread), and read-only `chopin.plannerTools`. Blocks `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`.
 - **Working dir & extensions:** Uses a verified `checkout` from `invoke_planner` or private `$XDG_STATE_HOME/chopin/planner/<doc-id>` (`0700`), loading `ATOMIC_CODING_AGENT_DIR`, `HARNESS_EXTENSIONS`, and checkout `.atomic/settings.json` (`projectTrusted: true`). Background workers stay isolated and load none of these.
