@@ -33,18 +33,26 @@ export interface MachineStoreServer {
 	 * its password kept. Every session it opens acts as the repository's role, so what one launch's
 	 * Atomic makes there the next one can use.
 	 */
-	ensureLogin(database: string, login: string, password: string, validUntil: Date): Promise<void>;
-	/**
-	 * Ends a launch's login: no new session, every open one closed, and the role gone. With `lapsed`,
-	 * only once its deadline has passed on the server's clock, and never one let in again meanwhile;
-	 * with `ending`, only a role a drop for good began on, finishing that drop.
-	 */
-	dropLogin(login: string, options?: { lapsed?: boolean; ending?: boolean }): Promise<void>;
+	ensureLogin(
+		database: string,
+		login: string,
+		password: string,
+		validUntil: Date,
+		revision: number,
+	): Promise<void>;
+	suspendLogin(
+		login: string,
+		revision: number,
+		validUntil: Date,
+		onlyIfLapsed?: boolean,
+	): Promise<void>;
+	dropLogin(login: string, revision: number, validUntil: Date): Promise<void>;
+	collectRetiredLogin(login: string): Promise<void>;
 	/**
 	 * Every launch's login Chopin made that the server still has, whether its deadline has passed
 	 * on the server's clock, and whether a drop for good began on it and didn't finish.
 	 */
-	repositoryLogins(): Promise<{ login: string; lapsed: boolean; ending: boolean }[]>;
+	repositoryLogins(): Promise<RepositoryLoginRole[]>;
 	repositoryLoginUrl(database: string, login: string): string;
 	close(): Promise<void>;
 }
@@ -67,7 +75,23 @@ export const REPOSITORY_LOGIN_MARK = "chopin:repository-login";
  * marked is still one of Chopin's.
  */
 const LOGIN_ENDING_MARK = `${REPOSITORY_LOGIN_MARK}:ending`;
-const LOGIN_MARKS = [REPOSITORY_LOGIN_MARK, LOGIN_ENDING_MARK];
+type LoginState = "live" | "suspended" | "ending" | "retired";
+type LoginMark = { state: LoginState; revision: number };
+type RepositoryLoginRole = LoginMark & { login: string; lapsed: boolean; until: Date | null };
+
+function loginMark(state: LoginState, revision: number): string {
+	return `${REPOSITORY_LOGIN_MARK}:${state}:${revision}`;
+}
+
+function readLoginMark(comment: string | null): LoginMark | undefined {
+	if (comment === REPOSITORY_LOGIN_MARK) return { state: "live", revision: 0 };
+	if (comment === LOGIN_ENDING_MARK) return { state: "ending", revision: 0 };
+	let match = /^chopin:repository-login:(live|suspended|ending|retired):([0-9]+)$/.exec(
+		comment ?? "",
+	);
+	if (match) return { state: match[1] as LoginState, revision: Number(match[2]) };
+}
+
 /** Names the advisory lock each change to a launch's login holds. */
 const LOGIN_LOCK = `${REPOSITORY_LOGIN_MARK}:`;
 /**
@@ -373,12 +397,13 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		login: string,
 		password: string,
 		validUntil: Date,
+		revision: number,
 	): Promise<void> {
 		if (databaseOfLogin(login) !== database) {
 			throw new MachineStoreRefusal(`${login} is no login of the database ${database}`);
 		}
 		await this.#refusing(() =>
-			this.#raced(() => this.#ensureLogin(database, login, password, validUntil))
+			this.#raced(() => this.#ensureLogin(database, login, password, validUntil, revision))
 		);
 	}
 
@@ -387,46 +412,45 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		login: string,
 		password: string,
 		validUntil: Date,
+		revision: number,
 	): Promise<void> {
-		// Under its database's lock and then its own, as every change to a login is, all in one
-		// transaction on one session.
-		let made = await this.#admin.begin(async transaction => {
-			let kept = await this.#locked(transaction, database, login);
-			if (kept) {
-				if (!kept.marked) {
+		let made = await this.#roleWork(login, () =>
+			this.#admin.begin(async transaction => {
+				let kept = await this.#locked(transaction, database, login);
+				if (kept && !kept.mark) {
 					throw new MachineStoreRefusal(
 						`the existing role ${login} wasn't made by Chopin for a launch, so Chopin won't use it`,
 					);
 				}
-				if (kept.ending) throw new MachineStoreRefusal("this launch's database login is ending");
-				let until = kept.until && kept.until > validUntil ? kept.until : validUntil;
-				// Its password too, which the launch could have changed acting as itself, and its database,
-				// which a drop for its deadline alone may have taken before this let it in again.
-				await transaction.unsafe(
-					`ALTER ROLE ${id(login)} LOGIN PASSWORD ${quotedLiteral(scramVerifier(password))} `
-						+ `VALID UNTIL ${quotedLiteral(until.toISOString())}`,
-				);
+				let mark = kept?.mark;
+				if ((mark?.state === "ending" && mark.revision !== 0) || mark?.state === "retired") {
+					throw new MachineStoreRefusal("this launch's database login is ending");
+				}
+				if (mark && mark.revision >= revision) {
+					if (mark.state === "live") return false;
+					throw new MachineStoreRefusal("a newer change already reached this database login");
+				}
+				if (!await this.#beforeDeadline(transaction, validUntil)) {
+					throw new MachineStoreRefusal("this launch's database login deadline passed");
+				}
+				let until = kept?.until && kept.until > validUntil ? kept.until : validUntil;
+				let secret = `LOGIN PASSWORD ${quotedLiteral(scramVerifier(password))} `
+					+ `VALID UNTIL ${quotedLiteral(until.toISOString())}`;
+				if (kept) await transaction.unsafe(`ALTER ROLE ${id(login)} ${secret}`);
+				else await this.#makeLoginRole(transaction, login, secret);
+				await this.#markLogin(transaction, login, "live", revision);
+				if (!kept || mark?.state !== "live") {
+					await transaction.unsafe(`GRANT ${id(database)} TO ${id(login)}`);
+					await transaction.unsafe(`ALTER ROLE ${id(login)} SET role = ${quotedLiteral(database)}`);
+				}
 				let [reaches] = await transaction<{ connect: boolean }[]>`
 					SELECT has_database_privilege(${login}, ${database}, 'CONNECT') AS connect
 				`;
 				if (!reaches?.connect) {
 					await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
 				}
-				return false;
-			}
-			await transaction.unsafe(
-				`CREATE ROLE ${id(login)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION `
-					+ `NOBYPASSRLS NOINHERIT PASSWORD ${quotedLiteral(scramVerifier(password))} `
-					+ `VALID UNTIL ${quotedLiteral(validUntil.toISOString())}`,
-			);
-			await transaction.unsafe(
-				`COMMENT ON ROLE ${id(login)} IS ${quotedLiteral(REPOSITORY_LOGIN_MARK)}`,
-			);
-			await transaction.unsafe(`GRANT ${id(database)} TO ${id(login)}`);
-			await transaction.unsafe(`ALTER ROLE ${id(login)} SET role = ${quotedLiteral(database)}`);
-			await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
-			return true;
-		});
+				return !kept || mark?.state !== "live";
+			}));
 		if (!made) return;
 		try {
 			let [who] = await this.#connectAs(login, password, database);
@@ -445,7 +469,7 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				);
 			}
 		} catch (error) {
-			await this.dropLogin(login).catch(() => {});
+			await this.suspendLogin(login, revision, validUntil).catch(() => {});
 			if (error instanceof MachineStoreRefusal) throw error;
 			throw new MachineStoreRefusal(
 				`a launch couldn't connect to its repository's database: ${this.#reason(error)}`,
@@ -453,83 +477,162 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		}
 	}
 
-	async dropLogin(
+	async #roleWork<T>(login: string, action: () => Promise<T>): Promise<T> {
+		let session = this.#session(this.#base.href);
+		try {
+			await session`SELECT pg_advisory_lock(hashtextextended(${`${LOGIN_LOCK}change:${login}`}, 0))`;
+			return await action();
+		} finally {
+			await session.close().catch(() => {});
+		}
+	}
+
+	async #beforeDeadline(transaction: SQL, deadline: Date): Promise<boolean> {
+		let [row] = await transaction<
+			{ live: boolean }[]
+		>`SELECT ${deadline}::timestamptz > clock_timestamp() AS live`;
+		return row!.live;
+	}
+
+	#makeLoginRole(transaction: SQL, login: string, options: string) {
+		return transaction.unsafe(
+			`CREATE ROLE ${
+				id(login)
+			} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT ${options}`,
+		);
+	}
+
+	#markLogin(transaction: SQL, login: string, state: LoginState, revision: number) {
+		return transaction.unsafe(
+			`COMMENT ON ROLE ${id(login)} IS ${quotedLiteral(loginMark(state, revision))}`,
+		);
+	}
+
+	async suspendLogin(
 		login: string,
-		options: { lapsed?: boolean; ending?: boolean } = {},
+		revision: number,
+		validUntil: Date,
+		onlyIfLapsed = false,
 	): Promise<void> {
 		let database = databaseOfLogin(login);
 		if (!database) return;
-		await this.#refusing(async () => {
-			let lapsed = options.lapsed === true;
-			// Shut first, so no session starts while the open ones are closed. A drop for good marks it
-			// ending, so no ask lets it in again; one for its deadline alone leaves it to an ask; one
-			// that only finishes a drop for good leaves a role no longer ending alone.
-			let shut = await this.#admin.begin(async transaction => {
-				let kept = await this.#locked(transaction, database, login);
-				if (!kept?.marked) return false;
-				if (lapsed && (!kept.lapsed || kept.ending)) return false;
-				if (options.ending && !kept.ending) return false;
-				await transaction.unsafe(`ALTER ROLE ${id(login)} NOLOGIN`);
-				if (!lapsed) {
-					await transaction.unsafe(
-						`COMMENT ON ROLE ${id(login)} IS ${quotedLiteral(LOGIN_ENDING_MARK)}`,
-					);
-				}
-				return true;
-			});
-			if (!shut) return;
-			// Each step under the database's lock and then the login's, on one session: its database's
-			// privileges first, as dropping what it holds elsewhere would otherwise revoke them outside
-			// that lock, where they are another drop's to change; then what it holds anywhere; then itself.
-			let step = (last: boolean) =>
-				this.#admin.begin(async transaction => {
+		await this.#refusing(() =>
+			this.#roleWork(login, async () => {
+				let suspended = await this.#admin.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
-					if (!kept?.marked) return false;
-					// Let in again meanwhile by a launch asking for it: it stays, with its database, which
-					// what was dropped elsewhere since may have taken.
-					if (lapsed && kept.login && !kept.ending) {
-						let [reaches] = await transaction<{ connect: boolean }[]>`
-							SELECT has_database_privilege(${login}, ${database}, 'CONNECT') AS connect
-						`;
-						if (!reaches?.connect) {
-							await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
+					if (onlyIfLapsed && !kept?.lapsed) return false;
+					if (kept) {
+						let mark = kept.mark;
+						if (
+							!mark || mark.state === "ending" || mark.state === "retired"
+							|| mark.revision > revision
+						) {
+							return false;
 						}
-						return false;
+						await transaction.unsafe(`ALTER ROLE ${id(login)} NOLOGIN`);
+					} else {
+						if (!await this.#beforeDeadline(transaction, validUntil)) return false;
+						await this.#makeLoginRole(
+							transaction,
+							login,
+							`NOLOGIN VALID UNTIL ${quotedLiteral(validUntil.toISOString())}`,
+						);
 					}
-					if (last) {
-						await transaction.unsafe(`DROP ROLE ${id(login)}`);
-						return false;
-					}
-					let [ours] = await transaction`
-						SELECT 1 FROM pg_database d
-						WHERE d.datname = ${database}
-							AND coalesce(shobj_description(d.oid, 'pg_database') = ${REPOSITORY_MARK}, false)
-					`;
-					if (ours) {
-						await transaction.unsafe(`REVOKE ALL ON DATABASE ${id(database)} FROM ${id(login)}`);
-					}
+					await this.#markLogin(transaction, login, "suspended", revision);
 					return true;
 				});
-			// What it owns, or was granted, anywhere: a launch acting as itself, or a role of another
-			// database it shares nothing with, can leave either, and either keeps a role. A drop for good
-			// cleans it first; one for its deadline alone only once the role can't go without, as a
-			// launch may be let in again meanwhile.
-			let owned = !lapsed;
-			for (let attempt = 0;; attempt++) {
-				try {
-					await this.#terminate(login);
-					if (!await step(false)) return;
-					if (owned) await this.#dropOwned(login);
-					await step(true);
-					return;
-				} catch (error) {
-					// Something it owns came between, or another drop changed the same catalog: once more.
-					if (serverCode(error) === "2BP01") owned = true;
-					let again = ["2BP01", "XX000", "40P01"].includes(serverCode(error) ?? "");
-					if (!again || attempt >= 4) throw error;
+				if (suspended) await this.#closeLoginSessions(login);
+			})
+		);
+	}
+
+	async #closeLoginSessions(login: string) {
+		let results = await this.#admin<{ closed: boolean }[]>`
+			SELECT pg_terminate_backend(pid, 5000) AS closed FROM pg_stat_activity WHERE usename = ${login}
+		`;
+		if (results.some(result => !result.closed)) {
+			throw new MachineStoreRefusal(
+				"Chopin could not close all sessions for this repository login",
+			);
+		}
+	}
+
+	async #keepRetired(transaction: SQL, login: string, revision: number, validUntil: Date) {
+		if (!await this.#beforeDeadline(transaction, validUntil)) return;
+		await this.#makeLoginRole(
+			transaction,
+			login,
+			`NOLOGIN VALID UNTIL ${quotedLiteral(validUntil.toISOString())}`,
+		);
+		await this.#markLogin(transaction, login, "retired", revision);
+	}
+
+	async dropLogin(login: string, revision: number, validUntil: Date): Promise<void> {
+		let database = databaseOfLogin(login);
+		if (!database) return;
+		await this.#refusing(() =>
+			this.#roleWork(login, async () => {
+				let until = await this.#admin.begin(async transaction => {
+					let kept = await this.#locked(transaction, database, login);
+					if (!kept) {
+						await this.#keepRetired(transaction, login, revision, validUntil);
+						return undefined;
+					}
+					let mark = kept.mark;
+					if (!mark || mark.state === "retired" || mark.revision > revision) return undefined;
+					if (mark.revision === revision && mark.state !== "ending") return undefined;
+					let until = kept.until && kept.until > validUntil ? kept.until : validUntil;
+					await transaction.unsafe(
+						`ALTER ROLE ${id(login)} NOLOGIN VALID UNTIL ${quotedLiteral(until.toISOString())}`,
+					);
+					await this.#markLogin(transaction, login, "ending", revision);
+					return until;
+				});
+				if (!until) return;
+				for (let attempt = 0;; attempt++) {
+					try {
+						await this.#closeLoginSessions(login);
+						await this.#admin.begin(async transaction => {
+							await this.#locked(transaction, database, login);
+							let [ours] = await transaction`
+							SELECT 1 FROM pg_database d
+							WHERE d.datname = ${database}
+								AND coalesce(shobj_description(d.oid, 'pg_database') = ${REPOSITORY_MARK}, false)
+						`;
+							if (ours) {
+								await transaction.unsafe(
+									`REVOKE ALL ON DATABASE ${id(database)} FROM ${id(login)}`,
+								);
+							}
+						});
+						await this.#dropOwned(login);
+						await this.#admin.begin(async transaction => {
+							await this.#locked(transaction, database, login);
+							await transaction.unsafe(`DROP ROLE ${id(login)}`);
+							await this.#keepRetired(transaction, login, revision, until);
+						});
+						return;
+					} catch (error) {
+						let again = ["2BP01", "XX000", "40P01"].includes(serverCode(error) ?? "");
+						if (!again || attempt >= 4) throw error;
+					}
 				}
-			}
-		});
+			})
+		);
+	}
+
+	async collectRetiredLogin(login: string): Promise<void> {
+		let database = databaseOfLogin(login);
+		if (!database) return;
+		await this.#refusing(() =>
+			this.#roleWork(login, () =>
+				this.#admin.begin(async transaction => {
+					let kept = await this.#locked(transaction, database, login);
+					if (kept?.mark?.state === "retired" && kept.lapsed) {
+						await transaction.unsafe(`DROP ROLE ${id(login)}`);
+					}
+				}))
+		);
 	}
 
 	/**
@@ -627,28 +730,36 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${`${DATABASE_LOCK}${database}`}, 0))`;
 		await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${`${LOGIN_LOCK}${login}`}, 0))`;
 		let [kept] = await transaction<
-			{ marked: boolean; ending: boolean; login: boolean; until: Date | null; lapsed: boolean }[]
+			{ comment: string | null; until: Date | null; lapsed: boolean }[]
 		>`
-			SELECT coalesce(shobj_description(oid, 'pg_authid') IN ${transaction(LOGIN_MARKS)}, false)
-					AS marked,
-				coalesce(shobj_description(oid, 'pg_authid') = ${LOGIN_ENDING_MARK}, false) AS ending,
-				rolcanlogin AS login, rolvaliduntil AS until,
-				coalesce(rolvaliduntil <= now(), false) AS lapsed
+			SELECT shobj_description(oid, 'pg_authid') AS comment, rolvaliduntil AS until,
+				coalesce(rolvaliduntil <= clock_timestamp(), false) AS lapsed
 			FROM pg_roles WHERE rolname = ${login}
 		`;
-		return kept && { ...kept, until: kept.until && new Date(kept.until) };
+		if (!kept) return undefined;
+		return {
+			mark: readLoginMark(kept.comment),
+			lapsed: kept.lapsed,
+			until: kept.until && new Date(kept.until),
+		};
 	}
 
-	repositoryLogins(): Promise<{ login: string; lapsed: boolean; ending: boolean }[]> {
-		return this.#refusing(async () =>
-			await this.#admin<{ login: string; lapsed: boolean; ending: boolean }[]>`
-				SELECT rolname AS login, coalesce(rolvaliduntil <= now(), false) AS lapsed,
-					coalesce(shobj_description(oid, 'pg_authid') = ${LOGIN_ENDING_MARK}, false) AS ending
+	repositoryLogins(): Promise<RepositoryLoginRole[]> {
+		return this.#refusing(async () => {
+			let roles = await this.#admin<
+				{ login: string; lapsed: boolean; until: Date | null; comment: string }[]
+			>`
+				SELECT rolname AS login, coalesce(rolvaliduntil <= clock_timestamp(), false) AS lapsed,
+					rolvaliduntil AS until, shobj_description(oid, 'pg_authid') AS comment
 				FROM pg_roles
-				WHERE coalesce(shobj_description(oid, 'pg_authid') IN ${this.#admin(LOGIN_MARKS)}, false)
+				WHERE shobj_description(oid, 'pg_authid') LIKE ${`${REPOSITORY_LOGIN_MARK}%`}
 				ORDER BY rolname
-			`
-		);
+			`;
+			return roles.flatMap(({ login, lapsed, until, comment }) => {
+				let mark = readLoginMark(comment);
+				return mark ? [{ ...mark, login, lapsed, until: until && new Date(until) }] : [];
+			});
+		});
 	}
 
 	/** The databases but its own a launch's login could connect to, as `#reachable` reads them. */
