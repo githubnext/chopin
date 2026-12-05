@@ -143,7 +143,16 @@ function container(blobs: Record<string, number>, options: { badListing?: string
 			}</Blobs><NextMarker/></EnumerationResults>`,
 		);
 	};
-	return { fetch, deleted, write };
+	/** Takes `name` away, as an empty prefix is no longer listed. */
+	let remove = (name: string) => {
+		left.delete(name);
+	};
+	return { fetch, deleted, write, remove };
+}
+
+/** Only `repo/gone` is gone, as far as a sweep asks. */
+async function onlyRepoGone(repository: string, document: string) {
+	return `${repository}/${document}` === "repo/gone";
 }
 
 /** Every document is gone, as far as a sweep asks. */
@@ -184,6 +193,173 @@ describe("the snapshot store's sweep", () => {
 		]);
 		// Within the hour, it doesn't look again.
 		expect(await store.sweep(async () => true)).toBe(0);
+	});
+
+	test("never deletes a top-level name of the store's own, whatever a sweep is told is gone", async () => {
+		let azure = container({ "_staging/doc/manifests/a.json": now - 48 * hour });
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		expect(await store.sweep(everythingGone)).toBe(0);
+		clock = now + hour;
+		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(azure.deleted).toEqual([]);
+	});
+
+	test("keeps every blob of a gone document while any of them was written within the last 20 minutes", async () => {
+		let azure = container({
+			"repo/gone/manifests/old.json": now - 3 * hour,
+			"repo/gone/data/sha256/ab/abcd": now - 3 * hour,
+		});
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		expect(await store.sweep(everythingGone)).toBe(0);
+		clock = now + hour;
+		// Exactly 20 minutes ago still counts as recent.
+		azure.write("repo/gone/manifests/old.json", clock - SNAPSHOT_SAS_MS - 5 * 60_000);
+		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(azure.deleted).toEqual([]);
+	});
+
+	test("keeps everything under a prefix whose listing names a blob outside it, or with an empty, . or .. part", async () => {
+		for (
+			let odd of [
+				"repo/gone//manifests/a.json",
+				"repo/gone/./manifests/a.json",
+				"repo/gone/manifests/../../kept/manifests/k.json",
+				"other/doc/manifests/x.json",
+			]
+		) {
+			let azure = container({
+				"repo/gone/manifests/a.json": now - 3 * hour,
+				"repo/kept/manifests/k.json": now - 3 * hour,
+				"other/doc/manifests/x.json": now - 3 * hour,
+			});
+			let fetch = async (url: string, init?: RequestInit) => {
+				let response = await azure.fetch(url, init);
+				let parsed = new URL(url);
+				if (init?.method === "DELETE" || parsed.searchParams.get("prefix") !== "repo/gone/") {
+					return response;
+				}
+				if (parsed.searchParams.get("delimiter")) return response;
+				let listed = (await response.text()).replace(
+					"</Blobs>",
+					`<Blob><Name>${odd}</Name><Properties><Last-Modified>${
+						new Date(now - 3 * hour).toUTCString()
+					}</Last-Modified><Etag>"0x1"</Etag></Properties></Blob></Blobs>`,
+				);
+				return new Response(listed);
+			};
+			let clock = now;
+			let store = new SnapshotStore(config, { fetch, now: () => clock });
+			await store.sweep(onlyRepoGone);
+			clock = now + hour;
+			expect([odd, await store.sweep(onlyRepoGone), azure.deleted]).toEqual([odd, 0, []]);
+		}
+	});
+
+	test("never deletes a prefix whose names aren't plain ids, whatever a sweep is told is gone", async () => {
+		let azure = container({
+			"repo/doc.v2/manifests/a.json": now - 48 * hour,
+			"repo.v2/doc/manifests/b.json": now - 48 * hour,
+		});
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		await store.sweep(everythingGone);
+		clock = now + hour;
+		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(azure.deleted).toEqual([]);
+	});
+
+	test("deletes nothing, and fails, when Azure refuses a listing", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
+		let refusing = false;
+		let fetch = async (url: string, init?: RequestInit) =>
+			refusing && init?.method !== "DELETE" && !url.startsWith("http://169.254.169.254/")
+				? new Response("<Error><Code>AuthorizationFailure</Code></Error>", { status: 403 })
+				: azure.fetch(url, init);
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch, now: () => clock });
+		await store.sweep(everythingGone);
+		clock = now + hour;
+		refusing = true;
+		await expect(store.sweep(everythingGone)).rejects.toThrow("AuthorizationFailure");
+		expect(azure.deleted).toEqual([]);
+	});
+
+	test("keeps every probe when the probes' listing can't be fully read", async () => {
+		let azure = container({
+			"_probe/a/.atomic-probe": now - 25 * hour,
+			"_probe/b/.atomic-probe": now - 25 * hour,
+		}, { badListing: "_probe/b/.atomic-probe" });
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(azure.deleted).toEqual([]);
+	});
+
+	test("reads every page of a listing", async () => {
+		let azure = container({
+			"repo/gone/manifests/a.json": now - 3 * hour,
+			"repo/gone/manifests/b.json": now - 3 * hour,
+		});
+		let fetch = async (url: string, init?: RequestInit) => {
+			let parsed = new URL(url);
+			if (
+				init?.method === "DELETE" || parsed.searchParams.get("prefix") !== "repo/gone/"
+				|| parsed.searchParams.get("delimiter")
+			) {
+				return azure.fetch(url, init);
+			}
+			// Azure answers one blob a page, the next page named by its marker.
+			let text = await (await azure.fetch(url, init)).text();
+			let blobs = [...text.matchAll(/<Blob>[\s\S]*?<\/Blob>/g)].map(([blob]) => blob);
+			let page = parsed.searchParams.get("marker") === "next" ? 1 : 0;
+			return new Response(
+				`<?xml version="1.0"?><EnumerationResults><Blobs>${blobs[page] ?? ""}</Blobs>`
+					+ `<NextMarker>${page === 0 ? "next" : ""}</NextMarker></EnumerationResults>`,
+			);
+		};
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch, now: () => clock });
+		await store.sweep(everythingGone);
+		clock = now + hour;
+		expect(await store.sweep(everythingGone)).toBe(2);
+		expect(azure.deleted.sort()).toEqual([
+			"repo/gone/manifests/a.json",
+			"repo/gone/manifests/b.json",
+		]);
+	});
+
+	test("asks Azure nothing within an hour of its last sweep", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
+		let asked = 0;
+		let fetch = async (url: string, init?: RequestInit) => {
+			asked++;
+			return azure.fetch(url, init);
+		};
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch, now: () => clock });
+		await store.sweep(everythingGone);
+		let after = asked;
+		clock = now + hour - 1;
+		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(asked).toBe(after);
+	});
+
+	test("starts a document's wait again when its prefix went and came back", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		expect(await store.sweep(everythingGone)).toBe(0);
+		// The prefix empties, so the next sweep no longer lists it.
+		azure.remove("repo/gone/manifests/a.json");
+		clock = now + hour;
+		expect(await store.sweep(everythingGone)).toBe(0);
+		// Written again by an old SAS's last write, then the document is gone again: its wait starts over.
+		azure.write("repo/gone/manifests/a.json", now - 3 * hour);
+		clock = now + 2 * hour;
+		expect(await store.sweep(everythingGone)).toBe(0);
+		clock = now + 3 * hour;
+		expect(await store.sweep(everythingGone)).toBe(1);
 	});
 
 	test("keeps a blob written after it was listed, everything under a prefix it can't fully read, and a repository's bases", async () => {
