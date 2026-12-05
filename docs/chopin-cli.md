@@ -217,6 +217,8 @@ Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `confi
 
 ## Troubleshoot
 
+Use these sections when a document's Planner doesn't start on the pool, or a `chopin` command stops with an error.
+
 ### A Planner can't start
 
 When a document's Planner fails to start repeatedly, Chat shows **This session can't start**, then Chopin's reason: the kind of failure and how the launch ended. The last line says **Waiting since TIME.** when no machine has answered yet, or **Last tried at TIME.** after a launch ended, where `TIME` is the local time, such as 6:29 PM. Beside the Planner's name, its presence reads **Can't start**. `chopin status` on the VM shows up to five recent `stderr` lines—sandbox launcher errors (`bwrap:`, `lxc-exec`) first, scrubbed of launch secrets—and the connector reports them to Chopin when Chopin accepts them. Launch output never goes to the connector terminal or `chopin.log`. Check `chopin status` and the VM's `chopin.log`.
