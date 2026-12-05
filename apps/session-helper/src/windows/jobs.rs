@@ -711,7 +711,7 @@ mod tests {
 		format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
 	}
 
-	fn cpu_seconds(jobs: &Jobs, name: &str) -> f64 {
+	fn accounting(jobs: &Jobs, name: &str) -> JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
 		let held = jobs.held();
 		let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
 		unsafe {
@@ -724,6 +724,11 @@ mod tests {
 			)
 			.unwrap();
 		}
+		accounting
+	}
+
+	fn cpu_seconds(jobs: &Jobs, name: &str) -> f64 {
+		let accounting = accounting(jobs, name);
 		(accounting.TotalUserTime + accounting.TotalKernelTime) as f64 / 1e7
 	}
 
@@ -746,15 +751,28 @@ mod tests {
 		let said = launched(&job, HOG);
 		assert!(said.contains("OutOfMemoryException") && said.contains("still running"), "{said}");
 		assert!((16..512).contains(&stopped_at(&said, "hog")), "{said}");
-		// Four busy programs use about the one processor that is its share, not one each: counted until
-		// the last of them ends, however long each took to start.
-		let before = cpu_seconds(&jobs, &job.name);
-		let started = Instant::now();
+		// Four busy programs use about the one processor that is its share, not one each. They're counted
+		// from when all four have started and are told to begin until the last has ended, so the seconds
+		// PowerShell can take to start them on a busy machine aren't counted as time they could have used.
+		let signals = std::env::temp_dir().join(format!("chopin-job-test-{:x}", random()));
+		std::fs::create_dir(&signals).unwrap();
+		let at = signals.display();
 		launched(
 			&job,
-			"$busy = 1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', '$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt $end) {}' }\n$busy | Wait-Process\n",
+			&format!(
+				"1..4 | ForEach-Object {{ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', \"New-Item '{at}\\started-$_' | Out-Null; while (-not (Test-Path '{at}\\go')) {{ Start-Sleep -Milliseconds 10 }}; `$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt `$end) {{}}\" }}\n$deadline = [DateTime]::Now.AddSeconds(60)\nwhile (@(Get-ChildItem '{at}\\started-*').Count -lt 4 -and [DateTime]::Now -lt $deadline) {{ Start-Sleep -Milliseconds 10 }}\n"
+			),
 		);
+		assert_eq!(std::fs::read_dir(&signals).unwrap().count(), 4, "the four busy programs didn't all start");
+		let before = cpu_seconds(&jobs, &job.name);
+		let started = Instant::now();
+		std::fs::write(signals.join("go"), "").unwrap();
+		while accounting(&jobs, &job.name).ActiveProcesses > 0 {
+			assert!(started.elapsed().as_secs() < 60, "the four busy programs didn't end");
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
 		let used = (cpu_seconds(&jobs, &job.name) - before) / started.elapsed().as_secs_f64();
+		let _ = std::fs::remove_dir_all(&signals);
 		assert!((0.5..=1.3).contains(&used), "the launch used {used} of 1 processor's share");
 		// Nothing leaves it: a breakaway is refused, and a job a program makes of its own, with room
 		// for 4 GiB, is held to the launch's 512 MiB still.
