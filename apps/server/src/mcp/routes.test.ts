@@ -287,19 +287,24 @@ describe("the hosted MCP route", () => {
 			header: 'Bearer realm="https://chopin.test"',
 			body: { error_description: "Sign in at https://chopin.test to use these tools." },
 		});
-		// A header that names no bearer token: a malformed request, not a token that stopped working.
+		// Another scheme altogether: the challenge alone, as for no token (RFC 6750, section 3).
+		expect(await challenged({ authorization: "Basic b2N0bzpjYXQ=" })).toEqual({
+			header: 'Bearer realm="https://chopin.test"',
+			body: { error_description: "Sign in at https://chopin.test to use these tools." },
+		});
+		// A bearer token that isn't one: a malformed request, not a token that stopped working.
 		let { router } = setup();
 		let malformed = await router.handle(
 			new Request("https://chopin.test/mcp", {
 				method: "POST",
 				body: initialize.body,
-				headers: { "content-type": "application/json", authorization: "Basic b2N0bzpjYXQ=" },
+				headers: { "content-type": "application/json", authorization: "Bearer two words" },
 			}),
 		);
 		expect(malformed?.status).toBe(400);
 		expect(malformed?.headers.get("www-authenticate")).toBe(
 			'Bearer realm="https://chopin.test", error="invalid_request", '
-				+ `error_description="This request's Authorization header isn't a bearer token."`,
+				+ `error_description="This request's bearer token isn't one."`,
 		);
 	});
 
