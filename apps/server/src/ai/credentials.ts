@@ -7,6 +7,7 @@ import {
 } from "@chopin/protocol/ai-credentials";
 
 import { sameToken } from "../auth/machines";
+import { McpTokens } from "../experiments/mcp-token";
 import { decrypted, encrypted, imported } from "../auth/session";
 import { WriterLeaseLost } from "../storage/errors";
 import {
@@ -41,9 +42,11 @@ import type {
 	AiPlaceholder,
 	CopilotAnswerRecord,
 	Lease,
+	StoredMachine,
 } from "../storage/model";
 import type { CopilotModelList, CopilotToken, CopilotTokenCheck } from "./copilot";
 import type { MachineMay } from "../experiments/machine-may";
+import type { AiLaunchClaims } from "../experiments/mcp-token";
 import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subscriptions";
 import type { StorageAdapter } from "../storage/port";
 
@@ -418,6 +421,18 @@ function digest(value: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(value).digest());
 }
 
+/**
+ * Whether a model relay token's claims name the launch `placeholder` belongs to where it was handed
+ * out: its machine, under the same machine token, its document and its person. Its credential
+ * itself has no claims to check.
+ */
+function bound(placeholder: AiPlaceholder, claims: AiLaunchClaims | undefined): boolean {
+	if (!claims) return true;
+	return placeholder.machineId === claims.machineId && placeholder.channelId === claims.documentId
+		&& placeholder.userId === claims.userId && placeholder.machineTokenHash !== undefined
+		&& Buffer.from(placeholder.machineTokenHash).toString("base64url") === claims.machineToken;
+}
+
 function aad(userId: string, provider: AiProvider) {
 	return `${CREDENTIAL_CONTEXT}:${userId}:${provider}`;
 }
@@ -605,6 +620,8 @@ export class AiCredentials {
 	readonly #ownerLive: NonNullable<AiCredentialsOptions["ownerLive"]>;
 	/** The one gate a launch's machine passes as it is given AI accounts and on each call. */
 	readonly #machineMay: MachineMay;
+	/** Reads the model relay tokens a launch's credential is exchanged for (`chopin_ai2_…`). */
+	readonly #launchTokens: McpTokens;
 	/**
 	 * The launches this process ended, or is ending: none is admitted from the moment its end is
 	 * asked, before storage has it, and one whose end storage refused stays here and is ended again.
@@ -658,6 +675,7 @@ export class AiCredentials {
 		this.#lease = options.lease;
 		this.#ownerLive = options.ownerLive ?? (() => true);
 		this.#machineMay = options.machineMay;
+		this.#launchTokens = new McpTokens(options.key, options.origin);
 	}
 
 	/** The time by the clock deadlines are kept on, which the proxy's transport reads by default. */
@@ -1367,16 +1385,45 @@ export class AiCredentials {
 	 * ended, however that was (an end, an archive, a revocation, its deadline, its run or session
 	 * ending), which a launch's runner reads, with its own credential, when the proxy refuses its
 	 * agent, to tell an ended launch from a stand-in its agent got wrong. A credential no launch has
-	 * reads as ended: only a launch's runner holds one. `restarting` from a process that no longer
-	 * holds the writer lease, which can't tell.
+	 * reads as ended: only a launch's runner holds one. A model relay token minted for the launch
+	 * (`#launchNamed`) reads as its credential does. `restarting` from a process that no longer holds
+	 * the writer lease, which can't tell.
 	 */
 	async launchStatus(launchToken: string): Promise<"live" | "ended" | "restarting"> {
-		if (!launchToken.startsWith(LAUNCH_PREFIX)) return "ended";
-		let found = await this.#storage.aiPlaceholders.findLaunch(digest(launchToken), this.#clock());
-		if (!found || this.#ending.has(found.launchId)) return "ended";
+		let named = this.#launchNamed(launchToken);
+		if (!named) return "ended";
+		let found = await this.#storage.aiPlaceholders.findLaunch(named.digest, this.#clock());
+		if (!found || !bound(found, named.claims) || this.#ending.has(found.launchId)) return "ended";
 		let live = await this.#launchLive(found);
 		if (!this.#writer()) return "restarting";
 		return live && !this.#ending.has(found.launchId) ? "live" : "ended";
+	}
+
+	/**
+	 * The launch whose own credential is `launchToken`, while it is live on `machine`, under the
+	 * machine token that machine holds now and for a document: what a model relay token minted for
+	 * it names, its expiry the launch's own. Undefined otherwise, and from a process that no longer
+	 * holds the writer lease, which can't tell.
+	 */
+	async heldLaunch(
+		launchToken: string,
+		machine: StoredMachine,
+	): Promise<Omit<AiLaunchClaims, "machineToken"> | undefined> {
+		if (!launchToken.startsWith(LAUNCH_PREFIX)) return undefined;
+		let found = await this.#storage.aiPlaceholders.findLaunch(digest(launchToken), this.#clock());
+		if (
+			!found || found.machineId !== machine.id || !found.channelId || !found.machineTokenHash
+			|| !sameToken(machine, found.machineTokenHash) || this.#ending.has(found.launchId)
+		) return undefined;
+		let live = await this.#launchLive(found);
+		if (!live || !this.#writer() || this.#ending.has(found.launchId)) return undefined;
+		return {
+			machineId: machine.id,
+			documentId: found.channelId,
+			launch: Buffer.from(found.launchDigest).toString("base64url"),
+			userId: found.userId,
+			expiresAt: found.expiresAt.getTime(),
+		};
 	}
 
 	/** The id a launch's grants name `userId` by, to a client that tells people apart (`personId`). */
@@ -1542,9 +1589,7 @@ export class AiCredentials {
 			let cutoffs = this.#storage.aiPlaceholders.cutoffs();
 			let found = await this.#storage.aiPlaceholders.find(digest(placeholder), this.#clock());
 			if (!found) return { refused: "unknown-placeholder" };
-			if (!timingSafeEqual(found.launchDigest, digest(launchToken))) {
-				return { refused: "other-launch" };
-			}
+			if (!this.#proves(launchToken, found)) return { refused: "other-launch" };
 			if (!await this.#launchLive(found)) return { refused: "launch-ended" };
 			if (this.#storage.aiPlaceholders.cutoffs() !== cutoffs) continue;
 			if (!this.#writer()) return { refused: "restarting" };
@@ -1580,9 +1625,7 @@ export class AiCredentials {
 		let found = await this.#storage.aiPlaceholders.find(digest(placeholder), this.#clock());
 		if (!found) return { refused: "unknown-placeholder" };
 		if (found.provider !== provider) return { refused: "other-provider" };
-		if (!timingSafeEqual(found.launchDigest, digest(launchToken))) {
-			return { refused: "other-launch" };
-		}
+		if (!this.#proves(launchToken, found)) return { refused: "other-launch" };
 		if (this.#ending.has(found.launchId) || !await this.#launchLive(found)) {
 			return { refused: "launch-ended" };
 		}
@@ -1804,6 +1847,25 @@ export class AiCredentials {
 	 * machine still its document's runner) under the token it was asked with, its document not
 	 * archived, and what it is for (its run or session) not ended.
 	 */
+	/**
+	 * The digest of the launch credential `launchToken` stands for: the credential itself
+	 * (`chopin_launch_…`), or a model relay token this deployment minted for it (`chopin_ai2_…`),
+	 * with that token's claims. Undefined for anything else.
+	 */
+	#launchNamed(launchToken: string): { digest: Uint8Array; claims?: AiLaunchClaims } | undefined {
+		if (launchToken.startsWith(LAUNCH_PREFIX)) return { digest: digest(launchToken) };
+		let claims = this.#launchTokens.readAiLaunch(launchToken, this.#clock().getTime());
+		return claims && { digest: new Uint8Array(Buffer.from(claims.launch, "base64url")), claims };
+	}
+
+	/** Whether `launchToken` proves the launch `placeholder` was handed to (`#launchNamed`). */
+	#proves(launchToken: string, placeholder: AiPlaceholder): boolean {
+		let named = this.#launchNamed(launchToken);
+		return !!named && named.digest.length === placeholder.launchDigest.length
+			&& timingSafeEqual(placeholder.launchDigest, named.digest)
+			&& bound(placeholder, named.claims);
+	}
+
 	async #launchLive(placeholder: AiPlaceholder): Promise<boolean> {
 		let [machine, channel, owned] = await Promise.all([
 			placeholder.machineId ? this.#storage.machines.get(placeholder.machineId) : undefined,

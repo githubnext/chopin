@@ -12,6 +12,7 @@ import { machine } from "../storage/machine-contract";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { runnerKey } from "../experiments/runner-key";
 import { AiCredentials } from "./credentials";
+import { McpTokens } from "../experiments/mcp-token";
 import { endLaunch } from "./launches";
 import { aiProxy } from "./proxy";
 import { storedMachineMay } from "../testing/machine-may";
@@ -562,3 +563,59 @@ test("a launch asked for with a machine token replaced since is given nothing mo
 function digest(placeholder: string) {
 	return new Uint8Array(new Bun.CryptoHasher("sha256").update(placeholder).digest());
 }
+
+test("a model relay token minted for a launch stands in for its credential on its machine, and nowhere else", async () => {
+	let { storage, credentials, launch, machine: paired } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash, owner: "run:run-1" });
+	let placeholder = launched.grants[0]!.placeholder;
+	let held = (await credentials.heldLaunch(launched.launchToken, paired))!;
+	expect(held).toMatchObject({ machineId: paired.id, userId: "U_mona" });
+	let tokens = new McpTokens(new Uint8Array(32).fill(7), ORIGIN);
+	let bound = Buffer.from(paired.tokenHash).toString("base64url");
+	let token = tokens.mintAiLaunch({ ...held, machineToken: bound });
+	expect(await credentials.launchStatus(token)).toBe("live");
+	expect(await credentials.forLaunch(placeholder, token, () => "served")).toBe("served");
+	expect(await credentials.authorize(placeholder, "openai", token)).not.toHaveProperty("refused");
+	// It reaches the model relay alone: a Planner's /mcp calls take only the credential itself.
+	expect(await credentials.sessionLaunch(token)).toBeUndefined();
+	// One naming another machine token, document or person, or another launch, proves nothing.
+	for (
+		let other of [
+			{ ...held, machineToken: Buffer.alloc(32, 9).toString("base64url") },
+			{ ...held, documentId: "another-document" },
+			{ ...held, userId: "U_other" },
+			{ ...held, launch: Buffer.alloc(32, 1).toString("base64url") },
+		]
+	) {
+		let forged = tokens.mintAiLaunch({ machineToken: bound, ...other });
+		expect(await credentials.launchStatus(forged)).toBe("ended");
+		expect(await credentials.forLaunch(placeholder, forged, () => "served"))
+			.toEqual({ refused: "other-launch" });
+		expect(await credentials.authorize(placeholder, "openai", forged))
+			.toEqual({ refused: "other-launch" });
+	}
+	// Another deployment's, or another origin's, is no token at all.
+	let elsewhere = new McpTokens(new Uint8Array(32).fill(8), ORIGIN)
+		.mintAiLaunch({ ...held, machineToken: bound });
+	expect(await credentials.forLaunch(placeholder, elsewhere, () => "served"))
+		.toEqual({ refused: "other-launch" });
+	// The launch's own machine alone, and only under the token it holds now, is handed one.
+	let other = { ...paired, id: "another-machine" };
+	expect(await credentials.heldLaunch(launched.launchToken, other)).toBeUndefined();
+	expect(await credentials.heldLaunch(token, paired)).toBeUndefined();
+	let replacement = new Uint8Array(32).fill(9);
+	await storage.machines.issueToken(paired.id, { tokenHash: paired.tokenHash }, {
+		hash: replacement,
+		issuedAt: new Date(),
+	});
+	await storage.machines.replaceToken(paired.id, {
+		tokenHash: paired.tokenHash,
+		pendingHash: replacement,
+		issuedAfter: new Date(0),
+	});
+	let replaced = { ...paired, tokenHash: replacement };
+	expect(await credentials.heldLaunch(launched.launchToken, replaced)).toBeUndefined();
+	// And what it was handed stops with the launch's credential.
+	expect(await credentials.launchStatus(token)).toBe("ended");
+});

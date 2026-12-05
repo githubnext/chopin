@@ -6,6 +6,7 @@ import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
 import { escaped, page, problem } from "./page";
+import { ACCESS_TOKEN_TYPE, EXCHANGE_PATHS, exchangeAsked, TOKEN_EXCHANGE } from "./exchange";
 import { BASELINE, granted, READ, SCOPES, START, WRITE } from "./scopes";
 import {
 	claimsAccessToken,
@@ -28,6 +29,7 @@ import type { GitHubUser } from "../github/client";
 import type { Router } from "../http/router";
 import type { OAuthGrantRecord } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
+import type { ExchangeAudience, ExchangeRefusal, TokenExchange } from "./exchange";
 
 /** Consent needs a GitHub sign-in this recent. */
 export const FRESH_SIGN_IN_MS = 10 * 60_000;
@@ -78,6 +80,11 @@ export type OAuthServer = {
 	signingOut(sessionId: string): Promise<void>;
 	/** Forgets ended grants and unused clients. */
 	sweep(): Promise<number>;
+	/**
+	 * Serves token exchange (RFC 8693) at `/oauth/token` with `exchange`, for each of `audiences`'
+	 * resources: a launch's credential, with its machine's token, for a token for one resource.
+	 */
+	serveExchange(exchange: TokenExchange, audiences: readonly ExchangeAudience[]): void;
 };
 
 /**
@@ -121,6 +128,23 @@ function json(value: unknown, status = 200, headers: Record<string, string> = {}
 
 function oauthError(error: string, description: string, status = 400): Response {
 	return json({ error, error_description: description }, status);
+}
+
+/**
+ * A refused exchange's answer, with Chopin's own `reason` beside RFC 6749's error, so a connector
+ * tells a run that is over from one to ask about again. A refusal to try again says when.
+ */
+function exchangeRefused(refused: ExchangeRefusal): Response {
+	let status = refused.status ?? 400;
+	return json(
+		{
+			error: refused.error,
+			error_description: refused.description,
+			...(refused.reason ? { chopin_error: refused.reason } : {}),
+		},
+		status,
+		status === 503 ? { "retry-after": "5" } : {},
+	);
 }
 
 /** Metadata anyone may read, from any page. */
@@ -308,6 +332,8 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	let resource = `${origin}/mcp`;
 	let resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
 	let tokens = new OAuthTokens(config.encryptionKey);
+	/** Token exchange, once the server that mints launch tokens serves it, and the resources it issues for. */
+	let exchange: { mint: TokenExchange; resources: Map<string, ExchangeAudience> } | undefined;
 	let consentKey = Buffer.from(
 		hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-consent:v1", 32),
 	);
@@ -599,7 +625,11 @@ ${
 			revocation_endpoint: `${origin}/oauth/revoke`,
 			response_types_supported: ["code"],
 			response_modes_supported: ["query"],
-			grant_types_supported: ["authorization_code", "refresh_token"],
+			grant_types_supported: [
+				"authorization_code",
+				"refresh_token",
+				...(exchange ? [TOKEN_EXCHANGE] : []),
+			],
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none"],
 			revocation_endpoint_auth_methods_supported: ["none"],
@@ -941,9 +971,29 @@ ${
 		return oauthError("temporarily_unavailable", "The grant is changing; try again", 503);
 	}
 
+	/** A launch's token for one resource, for its credential and its machine's token (RFC 8693). */
+	async function exchanged(form: URLSearchParams, request: Request): Promise<Response> {
+		if (!exchange) {
+			return oauthError("unsupported_grant_type", "This Chopin doesn't exchange launch tokens");
+		}
+		let asked = exchangeAsked(form, exchange.resources, request);
+		if ("refused" in asked) return exchangeRefused(asked.refused);
+		let answer = await exchange.mint(asked);
+		if ("refused" in answer) return exchangeRefused(answer.refused);
+		let left = Math.floor((answer.expiresAt - clock().getTime()) / 1_000);
+		return json({
+			access_token: answer.token,
+			issued_token_type: ACCESS_TOKEN_TYPE,
+			token_type: "Bearer",
+			expires_in: Math.max(left, 0),
+		});
+	}
+
 	router.on("POST", "/oauth/token", async request => {
 		let form = await formBody(request);
 		if (form instanceof Response) return form;
+		// The machine's own token authenticates an exchange (RFC 8693 section 2.1): no client is.
+		if (single(form, "grant_type") === TOKEN_EXCHANGE) return await exchanged(form, request);
 		let client = registered(single(form, "client_id"));
 		if (!client) return oauthError("invalid_client", "Unknown client_id", 401);
 		try {
@@ -952,7 +1002,12 @@ ${
 				return await redeemCode(form, client.key);
 			}
 			if (grantType === "refresh_token") return await refresh(form, client.key);
-			return oauthError("unsupported_grant_type", "Only authorization_code and refresh_token");
+			return oauthError(
+				"unsupported_grant_type",
+				exchange
+					? "Only authorization_code, refresh_token and token exchange"
+					: "Only authorization_code and refresh_token",
+			);
 		} catch (err) {
 			if (err instanceof StorageError) {
 				return oauthError("temporarily_unavailable", "Try again", 503);
@@ -997,5 +1052,13 @@ ${
 			await storage.oauth.signOut(sessionId, clock());
 		},
 		sweep: () => storage.oauth.sweep(clock()),
+		serveExchange(mint, audiences) {
+			exchange = {
+				mint,
+				resources: new Map(
+					audiences.map(audience => [origin + EXCHANGE_PATHS[audience], audience]),
+				),
+			};
+		},
 	};
 }
