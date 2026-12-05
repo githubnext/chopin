@@ -69,6 +69,11 @@ export class GitHubRefusal extends GitHubError {
 }
 
 export interface PullRequestApi {
+	/** The repository `repository` names now: GitHub's number for it and its node ID; none if gone. */
+	repository(
+		token: string,
+		repository: RepositoryName,
+	): Promise<{ id: number; nodeId: string } | undefined>;
 	/** Opens a draft pull request from `head` into `base`, both branches of `repository`. */
 	open(
 		token: string,
@@ -183,6 +188,19 @@ export class GitHubPullRequestApi implements PullRequestApi {
 	constructor(options: { fetch?: Fetch; api?: string } = {}) {
 		this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
 		this.#api = options.api ?? "https://api.github.com";
+	}
+
+	async repository(
+		token: string,
+		repository: RepositoryName,
+	): Promise<{ id: number; nodeId: string } | undefined> {
+		let found = await this.#request(path(repository), token, { missing: true });
+		if (!found) return undefined;
+		let item = record(await found.json().catch(() => undefined));
+		if (!item || !Number.isSafeInteger(item.id) || typeof item.node_id !== "string") {
+			invalid("repository");
+		}
+		return { id: item.id as number, nodeId: item.node_id };
 	}
 
 	async open(
