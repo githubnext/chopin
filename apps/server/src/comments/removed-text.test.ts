@@ -8,15 +8,23 @@
 
 import { createUndoManager } from "@lexical/yjs";
 import { afterEach, describe, expect, it } from "bun:test";
-import { $createParagraphNode, $createTextNode, $getRoot, $isElementNode } from "lexical";
+import {
+	$createParagraphNode,
+	$createRangeSelection,
+	$createTextNode,
+	$getRoot,
+	$isElementNode,
+	$setSelection,
+} from "lexical";
 import * as Y from "yjs";
-import { $createHeadingNode } from "@chopin/dialect";
+import { $createHeadingNode, registry } from "@chopin/dialect";
 
 import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Comments from "./service";
 import { openPlan } from "../testing/plan";
 
+import type { ElementNode, Klass, LexicalNode, RangeSelection, TextFormatType } from "lexical";
 import type { UndoManager } from "yjs";
 import type { Document } from "../plan/room";
 import type { Plan } from "../plan/service";
@@ -58,9 +66,9 @@ function ask<T extends object>(payload: T) {
 	return { ts: 0, rid: `r${++rid}`, ...payload } as T & { ts: number; rid: string };
 }
 
-/** A room with a thread on the sentence, and a browser editing it with undo, as a person does. */
-async function commented() {
-	let fixture = await openPlan(SOURCE);
+/** A room with a thread on `quote`, and a browser editing it with undo, as a person does. */
+async function commented(source = SOURCE, quote = QUOTE) {
+	let fixture = await openPlan(source);
 	opens.push(fixture.plan);
 	let { plan, server } = fixture;
 	let ana = member("ana");
@@ -72,9 +80,9 @@ async function commented() {
 		ask({
 			kind: "comment:start" as const,
 			blocks: [1],
-			quote: QUOTE,
+			quote,
 			offset: 0,
-			length: QUOTE.length,
+			length: quote.length,
 			text: "60s is too long.",
 		}),
 	);
@@ -152,6 +160,55 @@ function retag(browser: Document, find: string): void {
 		let heading = $createHeadingNode("h2");
 		heading.append(...block.getChildren());
 		block.replace(heading);
+	}, { discrete: true });
+}
+
+/** Select the first `find` in the document's text, across text nodes, as a drag does. */
+function $select(find: string): RangeSelection {
+	for (let block of $getRoot().getChildren()) {
+		if (!$isElementNode(block)) continue;
+		let leaves = block.getAllTextNodes();
+		let text = leaves.map(leaf => leaf.getTextContent()).join("");
+		let from = text.indexOf(find);
+		if (from === -1) continue;
+		let point = (at: number) => {
+			let start = 0;
+			for (let leaf of leaves) {
+				let size = leaf.getTextContentSize();
+				if (at <= start + size) return { key: leaf.getKey(), offset: at - start };
+				start += size;
+			}
+			throw new Error(`no text at ${at}`);
+		};
+		let anchor = point(from);
+		let focus = point(from + find.length);
+		let selection = $createRangeSelection();
+		selection.anchor.set(anchor.key, anchor.offset, "text");
+		selection.focus.set(focus.key, focus.offset, "text");
+		$setSelection(selection);
+		return selection;
+	}
+	throw new Error(`no "${find}" in the document`);
+}
+
+/** Toggle a format on `find`, as Cmd+B or the toolbar does. */
+function format(browser: Document, find: string, kind: TextFormatType): void {
+	browser.editor.update(() => {
+		$select(find).formatText(kind);
+	}, { discrete: true });
+}
+
+/** Turn `find` into a link, as the link control does: its text moves into a link element. */
+function link(browser: Document, find: string): void {
+	let Link = (registry().nodes ?? []).find(
+		(node): node is Klass<LexicalNode> => typeof node === "function" && node.getType() === "link",
+	) as unknown as (new(url: string) => ElementNode) | undefined;
+	if (!Link) throw new Error("the dialect has no link node");
+	browser.editor.update(() => {
+		let nodes = $select(find).extract();
+		let wrapper = new Link("https://example.com/tiles");
+		nodes[0]!.insertBefore(wrapper);
+		wrapper.append(...nodes);
 	}, { discrete: true });
 }
 
@@ -323,6 +380,84 @@ describe("a thread whose block an edit rewrote", () => {
 
 		await send(plan, bo, browser, () => drop(browser, `The renderer ${QUOTE}`));
 
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+	});
+});
+
+describe("a thread whose words stay put while their spans change", () => {
+	for (let kind of ["bold", "italic", "code", "strikethrough"] as const) {
+		it(`stays open, on all its words, when they are made ${kind}`, async () => {
+			let { plan, broadcasts, id, browser, bo } = await commented();
+
+			await send(plan, bo, browser, () => format(browser, QUOTE, kind));
+
+			expect(plan.threads.get(id)!.status).toBe("open");
+			expect(subjectOf(plan, id)).toEqual(
+				expect.objectContaining({ quote: QUOTE, length: QUOTE.length }),
+			);
+			expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
+		});
+	}
+
+	it("stays open, on all its words, when they become a link", async () => {
+		let { plan, broadcasts, id, browser, bo } = await commented();
+
+		await send(plan, bo, browser, () => link(browser, QUOTE));
+
+		expect(Service.source(plan)).toContain(`[${QUOTE}](https://example.com/tiles)`);
+		expect(plan.threads.get(id)!.status).toBe("open");
+		expect(subjectOf(plan, id)).toEqual(
+			expect.objectContaining({ quote: QUOTE, length: QUOTE.length }),
+		);
+		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
+	});
+
+	it("keeps all its words when only some of them are made bold", async () => {
+		let { plan, id, browser, bo } = await commented();
+
+		await send(plan, bo, browser, () => format(browser, "tiles", "bold"));
+
+		expect(plan.threads.get(id)!.status).toBe("open");
+		expect(subjectOf(plan, id)).toEqual(
+			expect.objectContaining({ quote: QUOTE, length: QUOTE.length }),
+		);
+	});
+
+	it("stays open when a format across its runs merges them into one", async () => {
+		let source = "# Title\n\nThe renderer caches **tiles** for 60 seconds.\n";
+		let { plan, broadcasts, id, browser, bo } = await commented(source, "caches tiles for");
+
+		await send(plan, bo, browser, () => format(browser, "caches tiles for", "bold"));
+
+		expect(Service.source(plan)).toContain("**caches tiles for**");
+		expect(plan.threads.get(id)!.status).toBe("open");
+		expect(subjectOf(plan, id)).toEqual(
+			expect.objectContaining({ quote: "caches tiles for", length: "caches tiles for".length }),
+		);
+		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
+	});
+
+	it("stays open, never resolved and reopened, through a format and a later edit beside it", async () => {
+		let { plan, broadcasts, id, browser, bo } = await commented();
+		await send(plan, bo, browser, () => format(browser, QUOTE, "bold"));
+
+		await send(plan, bo, browser, () => cut(browser, "The renderer ", "The tile renderer "));
+
+		expect(plan.threads.get(id)!.status).toBe("open");
+		expect(subjectOf(plan, id)).toEqual(
+			expect.objectContaining({ quote: QUOTE, length: QUOTE.length }),
+		);
+		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
+		expect(broadcasts.filter(frame => frame.kind === "comment:reopened")).toEqual([]);
+	});
+
+	it("is still removed when the words it marks go and the same words follow", async () => {
+		let { plan, id, browser, bo } = await commented("# Title\n\nfoo and foo\n", "foo");
+
+		await send(plan, bo, browser, () => cut(browser, "foo"));
+
+		expect(Service.source(plan)).toContain("and foo");
+		expect(Service.source(plan)).not.toContain("foo and");
 		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 });

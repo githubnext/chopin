@@ -1447,6 +1447,31 @@ export function passageText(target: Document, passage: Passage): string | undefi
 }
 
 /**
+ * Where a passage's words still sit whole beside a range its positions came back short of.
+ *
+ * Formatting a phrase, linking it, or merging runs of one format replaces the text nodes it
+ * is in, and a position inside replaced text resolves to where that text was cut from: the range
+ * comes back short, or empty, though no word went. When the passage's text still starts where the
+ * range starts, or ends where it ends, every word is there. A quote cut short at its bound proves
+ * only its first words, so then only a range that came back empty is trusted to it.
+ */
+function whole(text: string, passage: Passage, start: number, end: number): number | undefined {
+	let exact = passage.quote.length === passage.length;
+	if (!passage.quote || (!exact && start !== end)) return undefined;
+	for (let at of [start, end - passage.length]) {
+		if (at < 0 || at + passage.length > text.length) continue;
+		if (
+			exact
+				? text.slice(at, at + passage.length) === passage.quote
+				: text.startsWith(passage.quote, at)
+		) {
+			return at;
+		}
+	}
+	return undefined;
+}
+
+/**
  * Bring a passage forward onto the document as it is now.
  *
  * Same ladder as an anchor, one level finer. The blocks are rebased first,
@@ -1474,8 +1499,13 @@ export function rebasePassage(target: Document, passage: Passage): Passage {
 		let to = points && indexOfPoint(run.spans, points.focusKey, points.focusOffset);
 
 		if (from !== undefined && to !== undefined) {
+			let start = Math.min(from, to);
+			let end = Math.max(from, to);
+			let kept = end - start < passage.length ? whole(run.text, passage, start, end) : undefined;
 			try {
-				return cut(target, blocks, run, Math.min(from, to), Math.max(from, to));
+				return kept === undefined
+					? cut(target, blocks, run, start, end)
+					: cut(target, blocks, run, kept, kept + passage.length);
 			} catch {
 				// The points resolved but no longer sit in text we can address.
 				// Fall through to the quote.

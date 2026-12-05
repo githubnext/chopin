@@ -18,7 +18,7 @@ import { useEffect } from "react";
 
 import { resolve } from "./anchors";
 import { clear as unpaint, holds, paintComments, pin, unpin } from "./marks";
-import { $blockPoints, $recover, locate } from "./passage";
+import { $blockPoints, $recover, $whole, locate } from "./passage";
 import { blockElement, scrollToKey } from "./scroll";
 
 import type { Binding } from "@lexical/yjs";
@@ -636,7 +636,8 @@ export class ThreadStore {
 			if (places.length > 0) return { places };
 		}
 
-		let found = locate(binding, subject) ?? this.#recover(binding, subject);
+		let located = locate(binding, subject) ?? this.#recover(binding, subject);
+		let found = located && (this.#whole(binding, subject, located) ?? located);
 		// Positions into deleted text all resolve to where it was cut from: no words are left.
 		if (found && empty(found)) {
 			let places = open ? written() : [];
@@ -657,12 +658,22 @@ export class ThreadStore {
 
 	/** The phrase, read out of the prose, when its positions cannot be resolved. */
 	#recover(binding: Binding, subject: Plan.Passage): Points | undefined {
+		let keys = this.#keys(binding, subject);
+		return keys && $recover(subject, keys);
+	}
+
+	/** The phrase whole, when a format or a link left its positions short of it. */
+	#whole(binding: Binding, subject: Plan.Passage, points: Points): Points | undefined {
+		let keys = this.#keys(binding, subject);
+		return keys && $whole(subject, keys, points);
+	}
+
+	/** The keys of a passage's blocks here, if every one of them resolves. */
+	#keys(binding: Binding, subject: Plan.Passage): string[] | undefined {
 		let keys = subject.blocks
 			.map(block => resolve(binding, block))
 			.filter((key): key is string => !!key);
-		if (keys.length !== subject.blocks.length) return undefined;
-
-		return $recover(subject, keys);
+		return keys.length === subject.blocks.length ? keys : undefined;
 	}
 }
 

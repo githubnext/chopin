@@ -1295,6 +1295,35 @@ test("a live text edit preserves its document comment", async ({ join, seed }) =
 	await expect(commentButton(page)).toBeVisible();
 });
 
+test("making a commented passage bold keeps its comment for everyone", async ({ join, seed }) => {
+	await seed(TWO_BLOCKS);
+	let page = await join("ana");
+	let watcher = await join("bo");
+	let phrase = "second block remains";
+	let second = content(page).locator("p").nth(1);
+	await content(page).focus();
+	await selectWithin(second, phrase);
+	await page.getByRole("button", { name: "Comment on this passage", exact: true }).click();
+	let draft = page.getByRole("dialog", { name: "New comment" });
+	await draft.getByPlaceholder("Add a comment").fill("Say which block.");
+	await draft.getByRole("button", { name: /^(Comment|Post comment)$/ }).click();
+	for (let each of [page, watcher]) await expect.poll(() => commentButton(each).count()).toBe(2);
+	await page.keyboard.press("Escape");
+
+	await content(page).focus();
+	await selectWithin(second, phrase);
+	await page.keyboard.press("ControlOrMeta+b");
+
+	await expect(second.locator("strong")).toHaveText(phrase);
+	await expect(content(watcher).locator("p").nth(1).locator("strong")).toHaveText(phrase);
+	for (let each of [page, watcher]) {
+		await expect.poll(() => commentButton(each).count()).toBe(2);
+		await each.reload();
+		await ready(each);
+		await expect.poll(() => commentButton(each).count()).toBe(2);
+	}
+});
+
 test("typing over every word of a commented passage removes the comment", async ({ join, seed }) => {
 	await seed(TWO_BLOCKS);
 	let page = await join("ana");

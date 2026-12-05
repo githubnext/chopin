@@ -15,7 +15,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { createHeadlessEditor } from "@lexical/headless";
 import { createYjsBinding, syncLexicalUpdateToYjs } from "@lexical/yjs";
-import { $getRoot, $isElementNode, $isParagraphNode, $isTextNode } from "lexical";
+import { $getNodeByKey, $getRoot, $isElementNode, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
 
 import { importPlan, registry } from "@chopin/dialect";
@@ -26,6 +26,7 @@ import { ThreadStore } from "./threads";
 import type { Binding, Provider } from "@lexical/yjs";
 import type { LexicalEditor, LexicalNode } from "lexical";
 import type { Comment, Plan } from "@chopin/protocol";
+import type { Points } from "./passage";
 
 const REGISTRY = registry();
 
@@ -179,6 +180,27 @@ function phrase(
 		offset: from,
 		length: quote.length,
 	};
+}
+
+/** The text between two points in one block, as a reader sees it highlighted. */
+function covered(editor: LexicalEditor, points: Points): string {
+	let text = "";
+	editor.getEditorState().read(() => {
+		let anchor = $getNodeByKey(points.anchorKey);
+		let block = anchor?.getTopLevelElement();
+		if (!$isElementNode(block)) return;
+		let reading = false;
+		for (let leaf of block.getAllTextNodes()) {
+			let value = leaf.getTextContent();
+			if (leaf.getKey() === points.anchorKey) reading = true;
+			if (!reading) continue;
+			let from = leaf.getKey() === points.anchorKey ? points.anchorOffset : 0;
+			let to = leaf.getKey() === points.focusKey ? points.focusOffset : value.length;
+			text += value.slice(from, to);
+			if (leaf.getKey() === points.focusKey) break;
+		}
+	});
+	return text;
 }
 
 /** A subject that cannot be resolved, which is what the agent leaves behind. */
@@ -455,6 +477,33 @@ describe("an open thread whose phrase has drifted", () => {
 
 		expect(subject.snapshot().threads).toEqual([]);
 	});
+
+	for (let kind of ["bold", "italic", "code", "strikethrough"] as const) {
+		it(`stays on all its words when they are made ${kind}`, () => {
+			let { binding, editor } = room();
+			let subject = store(editor, binding);
+			let value = thread({ status: "open", quote: undefined });
+			subject.sync([value]);
+			subject.anchors([{
+				thread: value.id,
+				subject: phrase(editor, binding, 1, QUOTE),
+				result: { anchors: [], pending: false },
+			}]);
+
+			editor.update(() => {
+				let block = $getRoot().getChildren()[1];
+				if (!$isElementNode(block)) throw new Error("subject block is not an element");
+				let text = block.getAllTextNodes()[0]!;
+				let at = text.getTextContent().indexOf(QUOTE);
+				text.select(at, at + QUOTE.length).formatText(kind);
+			}, { discrete: true });
+			subject.refresh();
+
+			let view = subject.snapshot().threads[0]!;
+			expect(view.drifted).toBe(false);
+			expect(covered(editor, view.places[0]!)).toBe(QUOTE);
+		});
+	}
 
 	it("stays on what is left when only some of its words are deleted", () => {
 		let { binding, editor } = room();
