@@ -300,6 +300,27 @@ describe("a pool runner", () => {
 		}
 	});
 
+	for (
+		let [saved, next, expected] of [
+			[true, "adopt", ["unconfirmed-dropped"]],
+			[false, "admit", []],
+		] as const
+	) {
+		test(`a reserved turn leaves no save status behind when the runner ${next === "adopt" ? "adopts" : "admits"} another Planner`, () => {
+			let previous = run([
+				[0, { ...LEASE, kind: "planner" }],
+				[1, { type: "planner-attached", saved }],
+				[2, { type: "turn-begin", turn: "not-sent" }],
+				[3, { type: "planner-left" }],
+				[4, { type: next, kind: "planner" }],
+			]).state;
+			let closed = step(previous, { type: "needs-changed", covered: false }, 5);
+			expect(closed.effects.some(effect => effect.type === "end-planner-copy")).toBe(true);
+			expect(closed.effects.flatMap(effect => effect.type === "notice" ? [effect.notice] : []))
+				.toEqual(expected);
+		});
+	}
+
 	test("leaves an open runner's idle Planner whose turn isn't saved for 4 hours, then releases it, saying what was dropped", () => {
 		let held = run([...turned(), [10 + POOL_RUNNER_UNSAVED_MS - 1, { type: "tick" }]]);
 		expect(held.state.vm).toBe("open");

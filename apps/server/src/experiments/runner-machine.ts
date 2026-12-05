@@ -1111,6 +1111,7 @@ export function step(
 	if (state.signedOutSince !== undefined && (working(state) || working(from))) {
 		state.signedOutSince = now;
 	}
+	if (state.planner !== "running-turn") delete state.unsentTurn;
 	if (quiet(state)) state.quietSince ??= now;
 	else delete state.quietSince;
 	state.stopping = stopping();
