@@ -9,7 +9,10 @@ import { createHash, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
 import { KeyVaultError } from "../azure/key-vault";
+import { GitHubAppClient } from "./app";
+import { GitHubError } from "./client";
 
+import type { AppCredentials } from "../auth/config";
 import type { KeyVaultKey } from "../azure/key-vault";
 
 export type AppKey = {
@@ -42,17 +45,24 @@ export function keyVaultAppKey(key: Pick<KeyVaultKey, "sign">): AppKey {
 }
 
 /**
- * Signs once as the server starts, so a key that Key Vault refuses or doesn't have stops the start
- * with its fix, rather than every request that acts as the App failing later. A vault that is busy
- * or unreachable is logged and the server starts: its JWTs are signed when it answers.
+ * Checks a Key Vault key as the server starts, so a mistake stops the start with its fix rather than
+ * every request that acts as the App failing later: Key Vault must sign with it, and GitHub must take
+ * the JWT it signs as App `credentials.id`'s, read back with `GET /app`. Key Vault or GitHub being
+ * busy, unreachable or cut off midway is logged, and the server starts; the key is used once they
+ * answer. A key file was read and checked as the settings loaded, and isn't checked again here.
  */
 export async function checkAppKey(
-	key: AppKey | undefined,
-	log: (line: string) => void = line => console.error(line),
+	credentials: AppCredentials | undefined,
+	options: {
+		log?: (line: string) => void;
+		fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+		api?: string;
+	} = {},
 ): Promise<void> {
-	if (key?.where !== "key-vault") return;
+	if (credentials?.key.where !== "key-vault") return;
+	let log = options.log ?? (line => console.error(line));
 	try {
-		await key.signRs256(Buffer.from("chopin: GitHub App key check"));
+		await credentials.key.signRs256(Buffer.from("chopin: GitHub App key check"));
 	} catch (error) {
 		if (error instanceof KeyVaultError && error.transient) {
 			log(`chopin: the GitHub App's key can't be checked now - ${error.message}`);
@@ -61,5 +71,29 @@ export async function checkAppKey(
 		throw new Error(`GITHUB_APP_KEY_VAULT_KEY can't sign: ${(error as Error).message}`, {
 			cause: error,
 		});
+	}
+	let app: { id: string };
+	try {
+		app = await new GitHubAppClient(credentials, {
+			...(options.fetch ? { fetch: options.fetch } : {}),
+			...(options.api ? { api: options.api } : {}),
+			log,
+		}).app();
+	} catch (error) {
+		if (error instanceof GitHubError && (error.status === 401 || error.status === 403)) {
+			throw new Error(
+				`GitHub doesn't take the key GITHUB_APP_KEY_VAULT_KEY names as GitHub App ${credentials.id}'s `
+					+ `(HTTP ${error.status}). Import one of that App's private keys into the vault, or check `
+					+ "GITHUB_APP_ID.",
+				{ cause: error },
+			);
+		}
+		log(`chopin: GitHub can't confirm the GitHub App's key now - ${(error as Error).message}`);
+		return;
+	}
+	if (app.id !== credentials.id) {
+		throw new Error(
+			`GITHUB_APP_KEY_VAULT_KEY's key signs as GitHub App ${app.id}, not GITHUB_APP_ID ${credentials.id}.`,
+		);
 	}
 }

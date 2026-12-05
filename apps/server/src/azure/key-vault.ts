@@ -22,6 +22,36 @@ const VAULT_CLOUDS: readonly { suffix: string; resource: string }[] = [
 	{ suffix: ".managedhsm.azure.net", resource: "https://managedhsm.azure.net" },
 ];
 
+/**
+ * A response's JSON object: `interrupted` where the body stopped arriving (a dropped connection or
+ * the request's deadline), which may succeed if asked again; undefined where the whole body came
+ * and isn't a JSON object.
+ */
+async function bodyOf(
+	response: Response,
+): Promise<Record<string, unknown> | undefined | "interrupted"> {
+	let text: string;
+	try {
+		text = await response.text();
+	} catch {
+		return "interrupted";
+	}
+	try {
+		let value: unknown = JSON.parse(text);
+		return value && typeof value === "object" && !Array.isArray(value)
+			? value as Record<string, unknown>
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * How the identity endpoint is reached: never through a proxy, as Azure requires of it, whatever
+ * HTTP_PROXY says (Bun's fetch otherwise follows it).
+ */
+const DIRECT = { proxy: false } as unknown as RequestInit;
+
 /** A Key Vault key's identifier, `https://<vault>.vault.azure.net/keys/<name>[/<version>]`, read. */
 export type KeyVaultKeyId = {
 	/** The identifier as given, without a trailing slash. */
@@ -116,6 +146,7 @@ export function managedIdentityToken(
 		let response: Response;
 		try {
 			response = await fetch(url, {
+				...DIRECT,
 				headers: endpoint && header ? { "x-identity-header": header } : { metadata: "true" },
 				redirect: "error",
 				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -128,7 +159,14 @@ export function managedIdentityToken(
 				true,
 			);
 		}
-		let body = await response.json().catch(() => undefined) as Record<string, unknown> | undefined;
+		let body = await bodyOf(response);
+		if (body === "interrupted") {
+			throw new KeyVaultError(
+				"This host's managed identity endpoint stopped answering midway, so Chopin can't use Azure Key Vault yet.",
+				response.status,
+				true,
+			);
+		}
 		let token = body?.access_token;
 		let expiresOn = Number(body?.expires_on);
 		if (!response.ok || typeof token !== "string" || !token || !Number.isFinite(expiresOn)) {
@@ -269,7 +307,14 @@ export class KeyVaultKey {
 				true,
 			);
 		}
-		let body = await response.json().catch(() => undefined) as Record<string, unknown> | undefined;
+		let body = await bodyOf(response);
+		if (body === "interrupted") {
+			throw new KeyVaultError(
+				`Azure Key Vault ${this.id.host} stopped answering midway when asked to ${what} key ${this.id.name}.`,
+				response.status,
+				true,
+			);
+		}
 		if (!response.ok) {
 			let code = (body?.error as Record<string, unknown> | undefined)?.code;
 			throw new KeyVaultError(
@@ -294,9 +339,13 @@ export class KeyVaultKey {
 }
 
 function fix(status: number, operation: string): string {
-	let action = operation === "sign" ? "sign" : operation === "wrapkey" ? "wrapKey" : "unwrapKey";
+	let [action, permission] = operation === "sign"
+		? ["sign", "sign"]
+		: operation === "wrapkey"
+		? ["wrap", "wrapKey"]
+		: ["unwrap", "unwrapKey"];
 	if (status === 401 || status === 403) {
-		return `Give the server's managed identity the ${action} permission on that key, and nothing more: a custom role with Microsoft.KeyVault/vaults/keys/${action}/action, or an access policy granting only ${action}.`;
+		return `Give the server's managed identity the ${permission} permission on that key, and nothing more: a custom role with Microsoft.KeyVault/vaults/keys/${action}/action, or an access policy granting only ${permission}.`;
 	}
 	if (status === 404) {
 		return "Check the key identifier: no such key or version exists in that vault.";
