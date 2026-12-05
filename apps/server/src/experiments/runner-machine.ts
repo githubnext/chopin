@@ -679,7 +679,11 @@ export function step(
 		if (dropped || !state.saved || state.savedUnknown) {
 			effects.push({
 				type: "notice",
-				notice: state.savedUnknown ? "unconfirmed-dropped" : "unsaved-dropped",
+				// One its caller didn't say was dropped, that never attached here, is one Chopin couldn't
+				// confirm, whatever closed its runner.
+				notice: state.savedUnknown || !dropped && state.planner === "starting"
+					? "unconfirmed-dropped"
+					: "unsaved-dropped",
 				...(state.closeWhy ? { why: state.closeWhy } : {}),
 			});
 		}

@@ -712,7 +712,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
+				"Chopin couldn't confirm this session's files were saved before it stopped. Anything unsaved there was dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -787,7 +787,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
+				"Chopin couldn't confirm this session's files were saved before it stopped. Anything unsaved there was dropped.",
 			]);
 		} finally {
 			await env.cleanup();
