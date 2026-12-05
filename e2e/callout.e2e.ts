@@ -2,7 +2,7 @@
 
 import { authenticate, content, edit, expect, ready, roomPath, test, written } from "./room";
 
-import type { WebSocketRoute } from "@playwright/test";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 
 let CALLOUT = `<Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="Note">
 
@@ -106,7 +106,7 @@ test("a callout title preserves the browser's edit and composition state", async
 	await expect(title).toHaveText("One Two");
 	await written(page, room, /title="One Two"/);
 
-	let maximum = "x".repeat(100);
+	let maximum = "x".repeat(200);
 	await title.fill(maximum + "extra");
 	await expect(title).toHaveText(maximum);
 	await written(page, room, new RegExp(`title="${maximum}"`));
@@ -285,4 +285,113 @@ test("a callout title renamed by someone else while one was offline shows their 
 	await page.keyboard.type(" too");
 	await written(page, room, /title="Renamed while away too"/);
 	await expect(peer).toHaveText("Renamed while away too");
+});
+
+/** One sentence, as a plan titles the folded card that proves an invariant. */
+const SENTENCE = "Deleting removes only the named promotion with 204, or returns 404 and changes "
+	+ "nothing when it is absent, whatever the caller's role, and leaves every other row as it was";
+
+const LONG_TITLE =
+	`<Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="${SENTENCE}" fold="1">
+
+The lead stays in view.
+
+Only a reader who opens it sees this.
+
+</Callout>
+
+After the callout.`;
+
+/** Where a callout's title and type icon sit, against the title's first line. */
+function heading(title: Locator) {
+	return title.evaluate(element => {
+		let box = element.getBoundingClientRect();
+		let style = getComputedStyle(element);
+		let line = Number.parseFloat(style.lineHeight);
+		let icon = element.closest("aside")!.querySelector(".plan-callout-type")!
+			.getBoundingClientRect();
+		let callout = element.closest("aside")!.getBoundingClientRect();
+		return {
+			lines: (box.height - Number.parseFloat(style.paddingTop) * 2) / line,
+			firstLine: box.top + Number.parseFloat(style.paddingTop) + line / 2,
+			icon: icon.top + icon.height / 2,
+			right: box.right,
+			edge: callout.right,
+		};
+	});
+}
+
+/**
+ * The title wraps inside its callout's heading, over several lines, beside an icon that stays
+ * with its first line, and nothing runs past the page.
+ */
+async function wraps(page: Page, title: Locator): Promise<void> {
+	await expect(title).toHaveText(SENTENCE);
+	let geometry = await heading(title);
+	expect(geometry.lines).toBeGreaterThan(1.5);
+	expect(Math.abs(geometry.icon - geometry.firstLine)).toBeLessThan(2);
+	expect(geometry.right).toBeLessThanOrEqual(geometry.edge);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+}
+
+for (let scheme of ["light", "dark"] as const) {
+	test(
+		`a callout title of one long sentence wraps in its heading, folded and open, in ${scheme}`,
+		async ({ join, page, seed }, testInfo) => {
+			await page.emulateMedia({ colorScheme: scheme });
+			await page.setViewportSize({ width: 1280, height: 900 });
+			await seed(LONG_TITLE);
+			await join("ana");
+			let callout = content(page).locator("aside[data-plan-type]");
+			let title = callout.getByRole("textbox", { name: "Callout title" });
+			await expect(callout).toHaveAttribute("data-fold-state", "folded");
+			await wraps(page, title);
+			await page.screenshot({ path: testInfo.outputPath(`long-title-folded-${scheme}.png`) });
+
+			await callout.getByRole("button", { name: "Show more" }).click();
+			await expect(callout).toHaveAttribute("data-fold-state", "open");
+			await wraps(page, title);
+			await page.screenshot({ path: testInfo.outputPath(`long-title-open-${scheme}.png`) });
+		},
+	);
+}
+
+test("a one-line callout title sits level with its type icon", async ({ join, seed }) => {
+	await seed(CALLOUT);
+	let page = await join("ana");
+	let geometry = await heading(
+		content(page).locator("aside[data-plan-type]").getByRole("textbox", { name: "Callout title" }),
+	);
+	expect(geometry.lines).toBeCloseTo(1, 1);
+	expect(Math.abs(geometry.icon - geometry.firstLine)).toBeLessThan(1);
+});
+
+test("a phone reading the document wraps a long callout title", async ({ join, seed }) => {
+	await seed(LONG_TITLE);
+	let phone = await join("ana", {
+		hasTouch: true,
+		isMobile: true,
+		viewport: { width: 390, height: 844 },
+	});
+	let title = phone.locator(".plan-callout-title");
+	await expect(title).toHaveAttribute("contenteditable", "false");
+	await wraps(phone, title);
+});
+
+test("a callout title keeps 200 characters, and a paste past them is cut there", async ({ context, join, room, seed }) => {
+	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+	await seed(CALLOUT);
+	let page = await join("ana");
+	let title = content(page).locator("aside[data-plan-type]").getByRole("textbox", {
+		name: "Callout title",
+	});
+	let longest = "y".repeat(200);
+	await title.fill(longest);
+	await written(page, room, new RegExp(`title="${longest}"`));
+
+	await title.fill("");
+	await page.evaluate(text => navigator.clipboard.writeText(text), "z".repeat(250));
+	await page.keyboard.press("ControlOrMeta+v");
+	await expect(title).toHaveText("z".repeat(200));
+	await written(page, room, new RegExp(`title="${"z".repeat(200)}"`));
 });

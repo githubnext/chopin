@@ -144,6 +144,15 @@ describe("structural components", () => {
 		expect(validate(parse(folded.replace(`fold="1"`, `fold="0"`))).ok).toBe(false);
 	});
 
+	it("keeps a callout title of 200 characters through Lexical", () => {
+		let long = "An invariant stated whole, ".repeat(8).slice(0, 199) + ".";
+		expect(long).toHaveLength(200);
+		let out = canonical(
+			`<Callout id="${ID}" type="note" title="${long}" fold="1">\n\nx\n\n</Callout>\n`,
+		);
+		expect(out).toContain(`title="${long}"`);
+	});
+
 	it("omits optional attributes that are unset", () => {
 		let out = canonical(`<Callout id="${ID}" type="note">\n\nx\n\n</Callout>\n`);
 		expect(out).not.toContain("title=");
