@@ -193,13 +193,8 @@ export function locate(binding: Binding, passage: Plan.Passage): Points | undefi
 export function $recover(passage: Plan.Passage, keys: string[]): Points | undefined {
 	if (passage.drifted || keys.length === 0) return undefined;
 
-	let nodes: LexicalNode[] = [];
-	let all = $addressable();
-	for (let key of keys) {
-		let node = all.find(candidate => candidate.getKey() === key);
-		if (!node) return undefined;
-		nodes.push(node);
-	}
+	let nodes = $blocks(keys);
+	if (!nodes) return undefined;
 
 	let run = $runOf(nodes);
 	let at = run.text.indexOf(passage.quote);
@@ -217,6 +212,61 @@ export function $recover(passage: Plan.Passage, keys: string[]): Points | undefi
 		focusKey: to.key,
 		focusOffset: to.offset,
 	};
+}
+
+/**
+ * The passage's words, whole, when the points its positions found came back short of them.
+ *
+ * The client half of the server's rule. Formatting a phrase, linking it, or merging runs of one
+ * format replaces the text nodes it is in, and a position inside replaced text resolves to where
+ * that text was cut from: the points come back short, or empty, though no word went. When the
+ * words still start where the points start, or end where they end, they are all there. A quote cut
+ * short at its bound proves only its first words, so then only empty points are trusted to it.
+ * Call inside a read.
+ */
+export function $whole(passage: Plan.Passage, keys: string[], points: Points): Points | undefined {
+	if (!passage.quote || keys.length === 0) return undefined;
+	let nodes = $blocks(keys);
+	if (!nodes) return undefined;
+
+	let run = $runOf(nodes);
+	let from = indexOfPoint(run.spans, points.anchorKey, points.anchorOffset);
+	let to = indexOfPoint(run.spans, points.focusKey, points.focusOffset);
+	if (from === undefined || to === undefined) return undefined;
+	let start = Math.min(from, to);
+	let end = Math.max(from, to);
+	let exact = passage.quote.length === passage.length;
+	if (end - start >= passage.length || (!exact && start !== end)) return undefined;
+
+	for (let at of [start, end - passage.length]) {
+		if (at < 0 || at + passage.length > run.text.length) continue;
+		let reads = exact
+			? run.text.slice(at, at + passage.length) === passage.quote
+			: run.text.startsWith(passage.quote, at);
+		if (!reads) continue;
+		let first = place(run.spans, at);
+		let last = place(run.spans, at + passage.length);
+		if (!first || !last) return undefined;
+		return {
+			anchorKey: first.key,
+			anchorOffset: first.offset,
+			focusKey: last.key,
+			focusOffset: last.offset,
+		};
+	}
+	return undefined;
+}
+
+/** The addressable blocks with these keys, in order, if every one is still here. Call inside a read. */
+function $blocks(keys: string[]): LexicalNode[] | undefined {
+	let nodes: LexicalNode[] = [];
+	let all = $addressable();
+	for (let key of keys) {
+		let node = all.find(candidate => candidate.getKey() === key);
+		if (!node) return undefined;
+		nodes.push(node);
+	}
+	return nodes;
 }
 
 function place(spans: Span[], index: number): { key: string; offset: number } | undefined {
