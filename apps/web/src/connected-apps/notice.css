@@ -1,0 +1,4 @@
+/* Clear of the floating Show sidebar trigger, as the room header is (navigation.css). */
+.navigation-content[data-project-sidebar-trigger] .connected-apps-notice {
+	margin-left: 44px;
+}

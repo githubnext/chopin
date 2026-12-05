@@ -14,6 +14,7 @@ export type NavigationRoute =
 	| { page: "repository"; owner: string; repository: string }
 	| { page: "runners"; moved?: true }
 	| { page: "ai-accounts" }
+	| { page: "connected-apps" }
 	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };
 

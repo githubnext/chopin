@@ -31,6 +31,7 @@ function grant(value: OAuthGrantRecord): OAuthGrantRecord {
 		usedAt: new Date(value.usedAt),
 		...(value.rotatedAt ? { rotatedAt: new Date(value.rotatedAt) } : {}),
 		...(value.endedAt ? { endedAt: new Date(value.endedAt) } : {}),
+		...(value.acknowledgedAt ? { acknowledgedAt: new Date(value.acknowledgedAt) } : {}),
 	};
 }
 
@@ -140,6 +141,12 @@ export class MemoryOAuthStore implements OAuthStore {
 		let found = this.#grants.get(id);
 		if (!found || found.endedAt) return false;
 		found.endedAt = new Date(at);
+		return true;
+	}
+	async acknowledge(id: string, at: Date) {
+		let found = this.#grants.get(id);
+		if (!found || found.generation === 0 || found.endedAt || found.acknowledgedAt) return false;
+		found.acknowledgedAt = new Date(at);
 		return true;
 	}
 	async signOut(sessionId: string, at: Date) {

@@ -98,5 +98,11 @@ export function App() {
 		);
 	}
 	// Signed in, /runners is a page inside the navigation like any other (hosted.tsx).
-	return <HostedApp agent={session.agent} user={session.user} />;
+	return (
+		<HostedApp
+			agent={session.agent}
+			connectedApps={session.auth !== "local"}
+			user={session.user}
+		/>
+	);
 }

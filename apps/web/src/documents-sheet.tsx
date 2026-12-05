@@ -11,6 +11,7 @@ import {
 	CloseIcon,
 	DocumentIcon,
 	EllipsisIcon,
+	LinkIcon,
 	LockIcon,
 	PlusIcon,
 	SearchIcon,
@@ -96,6 +97,7 @@ export function DocumentsSheet(
 		onNavigate,
 		onOpenChange,
 		onSidebarModeChange,
+		onConnectedApps,
 		onSignOut,
 		open,
 		opener,
@@ -120,6 +122,8 @@ export function DocumentsSheet(
 		onNavigate: (documentId: string, path: string) => void;
 		onOpenChange: (open: boolean) => void;
 		onSidebarModeChange?: (mode: SidebarMode) => void;
+		/** Set where people connect apps with OAuth: opens Connected apps. */
+		onConnectedApps?: () => void;
 		onSignOut: () => void;
 		open: boolean;
 		opener: RefObject<HTMLButtonElement | null>;
@@ -565,6 +569,9 @@ export function DocumentsSheet(
 								immediate={["access", "sign-out"]}
 								items={[
 									{ action: "access", icon: LockIcon, label: "Manage repository access" },
+									...(onConnectedApps
+										? [{ action: "apps" as const, icon: LinkIcon, label: "Connected apps" }]
+										: []),
 									{ action: "sign-out", icon: SignInIcon, label: "Sign out" },
 								]}
 								label={`Account: ${user.login}`}
@@ -572,7 +579,8 @@ export function DocumentsSheet(
 								onSelect={action => {
 									if (action === "access") {
 										window.open("/auth/github/install", "_blank", "noopener");
-									} else onSignOut();
+									} else if (action === "apps") onConnectedApps?.();
+									else onSignOut();
 								}}
 								title={user.login}
 							/>

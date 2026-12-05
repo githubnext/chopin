@@ -37,6 +37,10 @@
 			"types": "./ai-usage.ts",
 			"default": "./ai-usage.ts"
 		},
+		"./connected-apps": {
+			"types": "./connected-apps.ts",
+			"default": "./connected-apps.ts"
+		},
 		"./decision-inbox": {
 			"types": "./decision-inbox.ts",
 			"default": "./decision-inbox.ts"

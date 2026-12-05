@@ -1895,6 +1895,7 @@ if (url) {
 				"076_person_machines_revoked",
 				"077_document_os_fixed",
 				"078_oauth",
+				"079_oauth_grant_acknowledged",
 				"080_snapshot_pairing",
 				"082_github_revocations",
 				"085_github_refusal_pending",

@@ -2715,3 +2715,192 @@ describe("the device authorization grant and the agent link resource", () => {
 		expect(await harness.auth.oauth!.accept(next.access_token, AGENT)).toBeDefined();
 	});
 });
+
+describe("Connected apps", () => {
+	async function grants(handle: ReturnType<typeof setup>["handle"], cookie: string) {
+		let response = await handle("/api/oauth/grants", { headers: { cookie } });
+		expect(response.status).toBe(200);
+		expect(response.headers.get("cache-control")).toBe("no-store");
+		return ((await response.json()) as { grants: Record<string, unknown>[] }).grants;
+	}
+
+	it("lists the apps that can act for the signed-in person, and nothing secret", async () => {
+		let { register, connect, handle, storage, github, clock } = setup();
+		let clientId = await register();
+		let first = await connect(clientId);
+		clock.advance(60_000);
+		let second = await connect(clientId, "documents:read");
+		let ended = await connect(clientId);
+		await handle("/oauth/revoke", form({ client_id: clientId, token: ended.refresh_token }));
+		// A code nobody redeemed yet, and a grant past its 90 days, can't act for her.
+		let pending = (await storage.oauth.list("U_alice"))[0]!;
+		let client = (await storage.oauth.client(pending.clientId))!;
+		await storage.oauth.approve({
+			...pending,
+			id: crypto.randomUUID(),
+			codeHash: crypto.getRandomValues(new Uint8Array(32)),
+			generation: 0,
+			codeExpiresAt: new Date(clock.now.getTime() + 60_000),
+		}, client);
+		let old = crypto.randomUUID();
+		await storage.oauth.approve({
+			...pending,
+			id: old,
+			codeHash: crypto.getRandomValues(new Uint8Array(32)),
+			generation: 0,
+			createdAt: new Date(clock.now.getTime() - 91 * 24 * 60 * 60_000),
+			codeExpiresAt: new Date(clock.now.getTime() + 60_000),
+		}, client);
+		expect(await storage.oauth.redeem(old, clock.now)).toBe(true);
+		github.account = { id: "U_bob", login: "bob", avatarUrl: "" };
+		await connect(clientId);
+
+		let listed = await grants(handle, first.cookie);
+		let approvedFirst = "2026-09-01T09:00:00.000Z";
+		let approvedSecond = "2026-09-01T09:01:00.000Z";
+		expect(listed).toEqual([
+			{
+				id: expect.any(String),
+				name: "Atomic",
+				redirectHost: "127.0.0.1:43123",
+				loopback: true,
+				scopes: ["documents:read"],
+				approvedAt: approvedSecond,
+				lastUsedAt: approvedSecond,
+				thisSession: false,
+				acknowledged: false,
+			},
+			{
+				id: expect.any(String),
+				name: "Atomic",
+				redirectHost: "127.0.0.1:43123",
+				loopback: true,
+				scopes: ["documents:read", "documents:write"],
+				approvedAt: approvedFirst,
+				lastUsedAt: approvedFirst,
+				thisSession: true,
+				acknowledged: false,
+			},
+		]);
+		expect((await grants(handle, second.cookie)).map(grant => grant.thisSession)).toEqual([
+			true,
+			false,
+		]);
+		expect((await handle("/api/oauth/grants")).status).toBe(401);
+	});
+
+	it("disconnects one of the person's apps at once, asked from Chopin's own page", async () => {
+		let { register, connect, handle, mcp, refresh, github } = setup();
+		let clientId = await register();
+		let alice = await connect(clientId);
+		let renewed = (await (await refresh(clientId, alice.refresh_token)).json()) as {
+			refresh_token: string;
+			access_token: string;
+		};
+		github.account = { id: "U_bob", login: "bob", avatarUrl: "" };
+		let bob = await connect(clientId);
+		let [aliceGrant] = await grants(handle, alice.cookie);
+		let [bobGrant] = await grants(handle, bob.cookie);
+		let disconnect = (id: string, headers: Record<string, string>) =>
+			handle(`/api/oauth/grants/${id}`, { method: "DELETE", headers });
+
+		let foreignPage: Record<string, string>[] = [
+			{ cookie: alice.cookie },
+			{ cookie: alice.cookie, origin: "https://evil.test" },
+		];
+		for (let headers of foreignPage) {
+			let refused = await disconnect(aliceGrant!.id as string, headers);
+			expect(refused.status).toBe(403);
+		}
+		expect((await disconnect(aliceGrant!.id as string, { origin: ORIGIN })).status).toBe(401);
+		// Another person's app, and one that never existed, look the same and stay as they were.
+		let foreign = await disconnect(bobGrant!.id as string, {
+			cookie: alice.cookie,
+			origin: ORIGIN,
+		});
+		let unknown = await disconnect(crypto.randomUUID(), { cookie: alice.cookie, origin: ORIGIN });
+		expect(foreign.status).toBe(404);
+		expect(unknown.status).toBe(404);
+		expect(await foreign.json()).toEqual(await unknown.json());
+		expect((await mcp(bob.access_token, LIST)).status).toBe(200);
+		expect((await mcp(renewed.access_token, LIST)).status).toBe(200);
+
+		let ended = await disconnect(aliceGrant!.id as string, {
+			cookie: alice.cookie,
+			origin: ORIGIN,
+		});
+		expect(ended.status).toBe(204);
+		expect((await mcp(renewed.access_token, LIST)).status).toBe(401);
+		// Every refresh token of it is refused, the predecessor still inside its minute of grace too.
+		expect(await (await refresh(clientId, alice.refresh_token)).json()).toMatchObject({
+			error: "invalid_grant",
+		});
+		expect(await (await refresh(clientId, renewed.refresh_token)).json()).toMatchObject({
+			error: "invalid_grant",
+		});
+		expect(await grants(handle, alice.cookie)).toEqual([]);
+		// A retry after a lost answer is answered the same.
+		expect(
+			(await disconnect(aliceGrant!.id as string, { cookie: alice.cookie, origin: ORIGIN })).status,
+		).toBe(204);
+		expect((await mcp(bob.access_token, LIST)).status).toBe(200);
+		// Connecting the app again is a new grant: nothing of the one disconnected comes back.
+		github.account = { id: "U_alice", login: "alice", avatarUrl: "" };
+		let again = await connect(clientId);
+		let [reconnected] = await grants(handle, again.cookie);
+		expect(reconnected!.id).not.toBe(aliceGrant!.id);
+		expect((await refresh(clientId, renewed.refresh_token)).status).toBe(400);
+		expect((await mcp(renewed.access_token, LIST)).status).toBe(401);
+	});
+
+	it("tells every session of the person about a new app until one of them acknowledges it", async () => {
+		let { register, connect, handle, mcp, signIn, github } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let { cookie: elsewhere } = await signIn("/auth/github");
+		let [seen] = await grants(handle, elsewhere);
+		expect(seen).toMatchObject({ thisSession: false, acknowledged: false });
+		let acknowledge = (id: string, headers: Record<string, string>) =>
+			handle(`/api/oauth/grants/${id}/acknowledge`, { method: "POST", headers });
+
+		expect((await acknowledge(seen!.id as string, { cookie: elsewhere })).status).toBe(403);
+		expect((await acknowledge(seen!.id as string, { origin: ORIGIN })).status).toBe(401);
+		github.account = { id: "U_bob", login: "bob", avatarUrl: "" };
+		let { cookie: bob } = await signIn("/auth/github");
+		expect((await acknowledge(seen!.id as string, { cookie: bob, origin: ORIGIN })).status).toBe(
+			404,
+		);
+		// The browser that approved it saw the consent page: the notice is for her other sessions.
+		let approving = await acknowledge(seen!.id as string, {
+			cookie: tokens.cookie,
+			origin: ORIGIN,
+		});
+		expect(approving.status).toBe(409);
+		expect((await grants(handle, tokens.cookie))[0]).toMatchObject({
+			thisSession: true,
+			acknowledged: false,
+		});
+
+		let acknowledged = await acknowledge(seen!.id as string, { cookie: elsewhere, origin: ORIGIN });
+		expect(acknowledged.status).toBe(204);
+		expect((await grants(handle, tokens.cookie))[0]).toMatchObject({ acknowledged: true });
+		expect((await grants(handle, elsewhere))[0]).toMatchObject({ acknowledged: true });
+		// Seeing an app changes nothing it can do.
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(200);
+
+		await handle(`/api/oauth/grants/${seen!.id}`, {
+			method: "DELETE",
+			headers: { cookie: elsewhere, origin: ORIGIN },
+		});
+		expect((await acknowledge(seen!.id as string, { cookie: elsewhere, origin: ORIGIN })).status)
+			.toBe(404);
+	});
+
+	it("has no connected apps under local sign-in", async () => {
+		let { handle } = setup({
+			...CONFIG,
+			local: { installation: "test", credentialsDir: "/nonexistent", port: 8787 },
+		});
+		expect((await handle("/api/oauth/grants")).status).toBe(404);
+	});
+});
