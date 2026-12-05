@@ -16,7 +16,6 @@ import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import {
 	PLANNER_FAILURE_SHOWN_AT,
-	PLANNER_IDLE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RELEASE_MS,
 } from "./routes";
@@ -113,7 +112,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
 			await l1.next("attached");
 			await m1.poll([env.channel.id]);
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await m1.poll([env.channel.id]).catch(() => {});
 			// Storage didn't take the spend: memory mustn't say spent while storage still holds the lease.
 			let memVm = env.runtime.runnerState(m1.id).vm;
@@ -152,7 +151,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			expect(await may()).toEqual(CREDENTIAL_PURPOSES.map(() => true));
 			// Released: its credentials are revoked, and its spend's write fails, so the spend stays
 			// owed. It is still closing, yet nothing is handed to it, nor honoured, meanwhile.
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await m1.poll([env.channel.id]).catch(() => {});
 			let state = env.runtime.runnerState(m1.id);
 			expect(state.vm).toBe("closing");
@@ -871,7 +870,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				planner: "idle",
 				saved: true,
 			});
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id).vm).not.toBe("open");
 			expect(env.notices).toEqual([]);
@@ -1511,7 +1510,7 @@ describe("a background job's files on a runner", () => {
 				planner: "idle",
 				saved: true,
 			});
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id).vm).not.toBe("open");
 			expect(env.notices).toEqual([]);
@@ -1582,7 +1581,7 @@ describe("what the server's log says of a runner", () => {
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
 			await m1.poll([doc]);
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await m1.poll([doc]).catch(() => {});
 			for (let i = 0; i < 3; i++) {
 				env.advance(15_000);
@@ -1591,8 +1590,8 @@ describe("what the server's log says of a runner", () => {
 			let lines = runnerLines(said);
 			expect(lines).toEqual([
 				`chopin: pool runner closed machine=${m1.id} document=${doc} reason=idle leased=${
-					Math.round((60_000 + POOL_RUNNER_RELEASE_MS + 1_000) / 1_000)
-				}s attached=${Math.round((POOL_RUNNER_RELEASE_MS + 1_000) / 1_000)}s`,
+					Math.round((60_000 + POOL_RUNNER_RELEASE_MS.linux + 1_000) / 1_000)
+				}s attached=${Math.round((POOL_RUNNER_RELEASE_MS.linux + 1_000) / 1_000)}s`,
 			]);
 			plain(lines);
 		} finally {
@@ -1626,7 +1625,7 @@ describe("what the server's log says of a runner", () => {
 			await released.poll([doc]);
 			expect(await view(released.id)).toMatchObject({ leased: true, spent: false });
 			expect((await view(released.id)).closeWhy).toBeUndefined();
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await released.poll([doc]).catch(() => {});
 			for (let i = 0; i < 3; i++) {
 				env.advance(15_000);
@@ -2152,7 +2151,7 @@ describe("a Planner whose runner was released idle", () => {
 			await m1.poll([doc]);
 			// Idle past its release, its runner closes; ending its copy there fails for now.
 			failWithdrawn = true;
-			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 			await m1.poll([doc]).catch(() => {});
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "idle" });
 			// That runner goes before its copy ends; once the copy does, the Planner isn't put back in
@@ -2198,12 +2197,13 @@ describe("a runner's release, against its document going unused", () => {
 		it(
 			`reopening after the runner slept leases nothing (${order})`,
 			async () => {
-				expect(POOL_RUNNER_RELEASE_MS).toBe(PLANNER_IDLE_MS);
 				let env = await poolServer();
 				try {
 					let m1 = await attached(env);
 					let spare = await env.connectPool("pool-2");
-					for (let i = 0; i < PLANNER_IDLE_MS / 15_000 + 4; i++) await quarter(env, order);
+					for (let i = 0; i < POOL_RUNNER_RELEASE_MS.linux / 15_000 + 4; i++) {
+						await quarter(env, order);
+					}
 					expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
 					await env.runtime.plannerSeen(env.channel.id);
 					expect(await spare.poll([])).toEqual({ waiting: true });
@@ -2217,12 +2217,12 @@ describe("a runner's release, against its document going unused", () => {
 	}
 
 	it(
-		"an operator's release time holds while its document is used, and a document nobody uses has its runner released as it goes unused",
+		"an operator's release time holds while its document is used, and is the time a document nobody uses lets its Planner and runner go",
 		async () => {
 			let releaseMs = 45 * 60_000;
 			let env = await poolServer({ poolRunnerReleaseMs: releaseMs });
 			try {
-				// In use: the Planner idles past the half hour, and its runner is released at 45 minutes.
+				// In use: the Planner idles past a Linux runner's 5 minutes, and its runner is released at 45.
 				let m1 = await attached(env);
 				let closedAt = async (use: boolean) => {
 					for (let at = 15_000; at <= releaseMs + 60_000; at += 15_000) {
@@ -2233,7 +2233,7 @@ describe("a runner's release, against its document going unused", () => {
 					return undefined;
 				};
 				expect(await closedAt(true)).toBe(releaseMs);
-				// Nobody uses it: its runner is released as it goes unused, at the half hour.
+				// Nobody uses it: its Planner stops after the same 45 minutes, and its runner goes with it.
 				env.advance(60_000);
 				await env.req("GET", "/api/pool/demand", { login: "member" });
 				m1 = await env.connectPool("pool-2");
@@ -2242,10 +2242,152 @@ describe("a runner's release, against its document going unused", () => {
 				let link = await m1.backend(AGENT_FEATURES.portableIdle);
 				await link.next("attached");
 				await m1.poll([env.channel.id]);
-				expect(await closedAt(false)).toBe(PLANNER_IDLE_MS);
+				expect(await closedAt(false)).toBe(releaseMs);
 				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
 			} finally {
 				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+});
+
+describe("a runner's sleep, as a Devin session's", () => {
+	type Env = Awaited<ReturnType<typeof poolServer>>;
+	const LINUX = "os:linux,arch:x64,size:8";
+	const WINDOWS = "os:windows,arch:x64,size:8";
+	/** A Planner attached and idle with nothing unsaved on a runner of `labels`, its document needing that OS. */
+	let attachedOn = async (env: Env, labels: string) => {
+		if (labels === WINDOWS) {
+			await env.req("PUT", `/api/documents/${env.channel.id}/needs`, {
+				login: "member",
+				body: { needs: ["os:windows"] },
+			});
+		}
+		let machine = await env.connectPool("pool-1", labels);
+		await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+		expect((await machine.poll([])).planners).toHaveLength(1);
+		let link = await machine.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await machine.poll([env.channel.id]);
+		return { machine, link };
+	};
+	/**
+	 * How long a runner stayed open, its document in use (`used`) or not, a minute at a time with the
+	 * sweep and the demand poll each minute: when it closed, or undefined if it never did within
+	 * `withinMs`.
+	 */
+	let closedAt = async (env: Env, machineId: string, withinMs: number, used = true) => {
+		for (let at = 60_000; at <= withinMs; at += 60_000) {
+			if (used) await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			env.advance(60_000);
+			await env.runtime.sweep();
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			if (env.runtime.runnerState(machineId).vm !== "open") return at;
+		}
+		return undefined;
+	};
+
+	it(
+		"sleeps a runner its document still uses after its OS's idle time: 5 minutes on Linux, 30 on Windows",
+		async () => {
+			for (let [labels, minutes] of [[LINUX, 5], [WINDOWS, 30]] as const) {
+				let env = await poolServer();
+				try {
+					let { machine } = await attachedOn(env, labels);
+					expect(await closedAt(env, machine.id, 2 * 60 * 60_000)).toBe(minutes * 60_000);
+					expect(env.runtime.runnerState(machine.id).closeWhy).toBe("idle");
+				} finally {
+					await env.cleanup();
+				}
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"takes an operator's release time, 5 to 120 minutes, on every OS, whether its document is used or not",
+		async () => {
+			for (let labels of [LINUX, WINDOWS]) {
+				for (let minutes of [5, 120]) {
+					for (let used of [true, false]) {
+						let env = await poolServer({ poolRunnerReleaseMs: minutes * 60_000 });
+						try {
+							let { machine } = await attachedOn(env, labels);
+							expect(
+								await closedAt(env, machine.id, 3 * 60 * 60_000, used),
+								`${labels} ${minutes} ${used}`,
+							)
+								.toBe(minutes * 60_000);
+							expect(env.runtime.runnerState(machine.id).closeWhy).toBe("idle");
+						} finally {
+							await env.cleanup();
+						}
+					}
+				}
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"never cuts a turn that runs past a Linux runner's 5 minutes, and counts them from its end",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { machine, link } = await attachedOn(env, LINUX);
+				let started = link.next("start").then(start =>
+					link.send({ type: "started", session: start.session })
+				);
+				let session = await env.server.links.at(-1)!.startSession("s1", {
+					channelId: env.channel.id,
+					isolated: false,
+				});
+				await started;
+				let turn = session.doPromptTurn({
+					prompt: "long work",
+					skills: [],
+					tools: [],
+					emit: () => {},
+				});
+				let { turn: id } = await link.next("turn");
+				expect(await closedAt(env, machine.id, 20 * 60_000)).toBeUndefined();
+				expect(env.runtime.runnerState(machine.id)).toMatchObject({
+					vm: "open",
+					planner: "running-turn",
+				});
+				link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+				await turn;
+				link.send({
+					type: "flushed",
+					session: "s1",
+					turn: id,
+					flushed: true,
+					snapshot: null,
+					omitted: [],
+				});
+				await Bun.sleep(20);
+				expect(await closedAt(env, machine.id, 2 * 60 * 60_000)).toBe(5 * 60_000);
+				expect(env.runtime.runnerState(machine.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"lets a document nobody uses go after its runner's OS idle time: 5 minutes on Linux, 30 on Windows",
+		async () => {
+			for (let [labels, minutes] of [[LINUX, 5], [WINDOWS, 30]] as const) {
+				let env = await poolServer();
+				try {
+					let { machine } = await attachedOn(env, labels);
+					expect(await closedAt(env, machine.id, 2 * 60 * 60_000, false)).toBe(minutes * 60_000);
+					expect(env.runtime.runnerState(machine.id).closeWhy).toBe("idle");
+				} finally {
+					await env.cleanup();
+				}
 			}
 		},
 		60_000,
@@ -2310,7 +2452,7 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 			let env = await poolServer();
 			try {
 				let { m1, flushed } = await unsaved(env);
-				await pass(env, PLANNER_IDLE_MS + 60_000);
+				await pass(env, POOL_RUNNER_RELEASE_MS.linux + 60_000);
 				expect(env.runtime.runnerState(m1.id)).toMatchObject({
 					vm: "open",
 					planner: "idle",
@@ -2667,7 +2809,7 @@ describe("a document's Planner's start, as one record", () => {
 						await Bun.sleep(50);
 					}
 				} else if (ending === "nobody uses it for a while") {
-					env.advance(PLANNER_IDLE_MS);
+					env.advance(POOL_RUNNER_RELEASE_MS.linux);
 					await env.runtime.sweep();
 				} else {
 					expect(
@@ -3020,7 +3162,7 @@ describe("the pool's start breaker", () => {
 			await link.next("attached");
 			await stalled(env, waiting, 4);
 			// Nobody has either open since: idling ends no stall.
-			env.advance(PLANNER_IDLE_MS);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux);
 			await env.runtime.sweep();
 			// A message waits in Waiting's line for its Planner.
 			await env.storage.chatQueue.put(env.lease as never, {
@@ -3065,7 +3207,7 @@ describe("the pool's start breaker", () => {
 				let doc = env.channel.id;
 				await stalled(env, doc, 1);
 				// Nobody has it open for a while; then someone opens it, which isn't asking.
-				env.advance(PLANNER_IDLE_MS);
+				env.advance(POOL_RUNNER_RELEASE_MS.linux);
 				await env.runtime.sweep();
 				await env.runtime.plannerSeen(doc);
 				expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
@@ -3105,7 +3247,8 @@ describe("the pool's start breaker", () => {
 	});
 
 	it("hands its try on, staying half-open, when the Planner trying waits for its person to sign in again", async () => {
-		let env = await poolServer();
+		// A release time past the start deadline, so what holds past that deadline is what is seen.
+		let env = await poolServer({ poolRunnerReleaseMs: POOL_RUNNER_RELEASE_MS.windows });
 		try {
 			// rival's three Planners fail to start, each on a runner of its own: the breaker opens.
 			let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
@@ -3179,7 +3322,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		}
 	});
 
-	it("waits on its runner when its person signs out as it starts, never missing its start for that, and lets the runner go 30 minutes on, saying why, though someone keeps the document open", async () => {
+	it("waits on its runner when its person signs out as it starts, never missing its start for that, and lets the runner go its release time on, saying why, though someone keeps the document open", async () => {
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
@@ -3193,8 +3336,10 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			await tick(env);
 			// member keeps the document open all the while, and asks nothing of its Planner: it waits
 			// out the release time, from when rival signed out.
-			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
-				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS.linux; waited += 5 * 60_000) {
+				env.advance(
+					waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS.linux ? 5 * 60_000 : 5 * 60_000 - 1_000,
+				);
 				await env.runtime.plannerSeen(doc);
 				await env.runtime.sweep();
 				let demand = await tick(env);
@@ -3220,7 +3365,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		}
 	});
 
-	it("waits as a signed-out one does when GitHub refuses its person's sign-in as it starts: no missed start, and its runner goes 30 minutes on, saying why", async () => {
+	it("waits as a signed-out one does when GitHub refuses its person's sign-in as it starts: no missed start, and its runner goes its release time on, saying why", async () => {
 		// GitHub refuses every refresh: the person revoked Chopin's authorization, or it expired.
 		let env = await poolServer({
 			refresh: async () => {
@@ -3243,8 +3388,10 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			env.logins.skewMs = 0;
 			// The refusal ended their sign-in here, which the runner sees as the pool settles.
 			await tick(env);
-			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
-				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS.linux; waited += 5 * 60_000) {
+				env.advance(
+					waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS.linux ? 5 * 60_000 : 5 * 60_000 - 1_000,
+				);
 				let demand = await tick(env);
 				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
 				expect(demand.startBreaker).toEqual({ state: "closed" });
@@ -3285,13 +3432,13 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			// rival signs out while their build runs, and it runs past the release time.
 			await env.signOut("rival");
 			await tick(env);
-			env.advance(POOL_RUNNER_RELEASE_MS + 60_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux + 60_000);
 			await tick(env);
 			env.builds.get("b1")!.state = "succeeded";
 			await tick(env);
 			// Its release time runs from when it went quiet, as any runner's.
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", runs: 0 });
-			env.advance(POOL_RUNNER_RELEASE_MS);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux);
 			await tick(env);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "idle" });
 			expect(env.notices).toEqual([]);
@@ -3351,7 +3498,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			await tick(env);
 			// The turn finished: its runner's wait for rival starts now, not when they signed out.
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "idle" });
-			env.advance(POOL_RUNNER_RELEASE_MS - 60_000);
+			env.advance(POOL_RUNNER_RELEASE_MS.linux - 60_000);
 			await tick(env);
 			expect(env.runtime.runnerState(m1.id).vm).toBe("open");
 			env.advance(60_000);
@@ -3363,7 +3510,8 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 	});
 
 	it("still misses its start where its machine says it failed to start it while its person is signed out", async () => {
-		let env = await poolServer();
+		// A release time past the start deadline, so what holds past that deadline is what is seen.
+		let env = await poolServer({ poolRunnerReleaseMs: POOL_RUNNER_RELEASE_MS.windows });
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
@@ -3388,7 +3536,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		}
 	});
 
-	it("after a crash, waits on its runner when asked for again for someone who signed out, missing nothing, and lets the runner go 30 minutes on", async () => {
+	it("after a crash, waits on its runner when asked for again for someone who signed out, missing nothing, and lets the runner go its release time on", async () => {
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
@@ -3402,8 +3550,10 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			// A message rival sent before the crash asks for their Planner again.
 			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			await m1.poll([doc]);
-			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
-				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS.linux; waited += 5 * 60_000) {
+				env.advance(
+					waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS.linux ? 5 * 60_000 : 5 * 60_000 - 1_000,
+				);
 				await m1.poll([doc]);
 				let demand = await tick(env);
 				expect(demand.startBreaker).toEqual({ state: "closed" });
@@ -3424,7 +3574,8 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 	});
 
 	it("after a deploy, re-attaches on its runner with no browser open while its person is still signed in", async () => {
-		let env = await poolServer();
+		// A release time past the start deadline, so what holds past that deadline is what is seen.
+		let env = await poolServer({ poolRunnerReleaseMs: POOL_RUNNER_RELEASE_MS.windows });
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");

@@ -148,7 +148,7 @@ import {
 	owes,
 	plannerUnsaved,
 	POOL_RUNNER_RECOVERY_MS,
-	POOL_RUNNER_RELEASE_MS,
+	releaseMsFor,
 	restore,
 	runnerCloseWhy,
 	runnerDocument,
@@ -283,10 +283,10 @@ type Options = {
 	/** POOL_DEFAULT_NEEDS: what a pool launch needs of its OS when its document names none. */
 	poolDefaultNeeds?: string[];
 	/**
-	 * POOL_RUNNER_RELEASE_MINUTES: how long a runner stays with nothing of its document to do before
-	 * it is released (`POOL_RUNNER_RELEASE_MS` unless set).
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a runner of any OS stays with nothing of its document to
+	 * do before it is released; unset, each OS keeps its own (`releaseMsFor`).
 	 */
-	poolRunnerReleaseMs?: number;
+	poolRunnerReleaseMs?: number | undefined;
 };
 
 /**
@@ -492,12 +492,6 @@ const MAX_BODY_BYTES = limits.resultBytes + 64 * 1024;
 export const SPIKE_DEADLINE_MS = 20 * 60_000;
 /** Screenshots an investigation may upload; distinct images, so a repeated upload is free. */
 export const MAX_INVESTIGATION_IMAGES = 3;
-/**
- * A document has its Planner run on a machine the line places it on while someone uses it: it is
- * open in Chopin, its Planner waits on a question, or either was so within this long: a runner's
- * default release, so a Planner and its runner sleep after the same idle time.
- */
-export const PLANNER_IDLE_MS = POOL_RUNNER_RELEASE_MS;
 /**
  * How long a Planner the pool placed must have been idle (no turn running, no question it waits
  * on) before it gives its room to work waiting for a pool machine.
@@ -1068,6 +1062,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
 	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
 	/**
+	 * How long a pool machine's runner stays with nothing of its document to do before it is released
+	 * (`releaseMsFor`), by the OS its labels say, as its connector last said (or storage, while it is
+	 * away). One whose labels say no OS, which nothing is ever placed on, waits as a Windows runner.
+	 */
+	async function runnerReleaseMs(machineId: string): Promise<number> {
+		let found = poolLabels(
+			connections.newest(machineId)?.about?.capabilities
+				?? (await auth.storage.machines.get(machineId))?.capabilities,
+		);
+		return releaseMsFor(found.ok ? found.labels.os : "windows", options.poolRunnerReleaseMs);
+	}
+	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
 	 * first, before anything is offered (false where it can't be, and nothing changes); the launches
 	 * lost with it kept until their copy there ends (`lostWith`); what its document's people are told.
@@ -1077,9 +1083,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		event: RunnerEvent,
 	): Promise<RunnerEffect[] | false> {
+		let releaseMs = await runnerReleaseMs(machineId);
 		let from = runnerOf(machineId);
 		let now = auth.clock();
-		let { state, effects } = step(from, event, now.getTime(), options.poolRunnerReleaseMs);
+		let { state, effects } = step(from, event, now.getTime(), releaseMs);
 		// What storage must hold first: the step is committed only once it does.
 		for (let effect of effects) {
 			if (effect.type === "persist-lease") {
@@ -1874,7 +1881,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Documents someone uses, by id, with when they last were seen in use: open in Chopin, their
 	 * Planner asked for, or their Planner waiting on a question. A machine the line placed it on
-	 * runs their Planner until one goes PLANNER_IDLE_MS unused. Forgotten with a restart.
+	 * runs their Planner until one goes unused for its runner's release time (`plannerIdleMs`).
+	 * Forgotten with a restart.
 	 */
 	let inUse = new Map<string, number>();
 	/**
@@ -2398,8 +2406,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return undefined;
 	}
 	/**
+	 * How long a document's Planner may go unused before it stops: the release time of a runner of the
+	 * OS its document needs, so a Planner and its runner sleep after the same idle time.
+	 */
+	async function plannerIdleMs(documentId: string): Promise<number> {
+		let channel = await auth.storage.channels.get(documentId);
+		return releaseMsFor(osOf(channel?.needs), options.poolRunnerReleaseMs);
+	}
+	/**
 	 * A document stops being used once nobody has had it open, and its Planner has been replying
-	 * to nobody and waiting on no question, for PLANNER_IDLE_MS: the machine the line gave its
+	 * to nobody and waiting on no question, for `plannerIdleMs`: the machine the line gave its
 	 * Planner stops running it. Work under way and a question never time out by this route, however
 	 * long they take. Nor does a Planner on its runner with files it hasn't saved: it stays until it
 	 * saves, or its runner's bound on an unsaved Planner releases it and tells its people what went
@@ -2416,7 +2432,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				inUse.set(documentId, now);
 				continue;
 			}
-			if (now - seen < PLANNER_IDLE_MS || unsavedOnRunner(documentId)) continue;
+			let idleMs = await plannerIdleMs(documentId);
+			if (now - seen < idleMs || unsavedOnRunner(documentId)) continue;
 			if (plannerRequests.has(documentId)) {
 				if ((await auth.storage.chatQueue.list(documentId)).length > 0) continue;
 				if (inUse.get(documentId) !== seen) continue;
@@ -2444,7 +2461,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				machineId,
 				label =>
 					`Nobody has used this document for ${
-						PLANNER_IDLE_MS / 60_000
+						idleMs / 60_000
 					} minutes, so ${label} stopped running its Planner.`,
 				id => id !== documentId,
 				documentId,

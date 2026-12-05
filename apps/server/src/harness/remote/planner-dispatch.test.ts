@@ -24,7 +24,6 @@ import { Machines } from "../../auth/machines";
 import {
 	CONNECTOR_PROTOCOLS,
 	NONPORTABLE_YIELD_MS,
-	PLANNER_IDLE_MS,
 	PLANNER_PATIENCE_MS,
 	POOL_PLANNER_YIELD_MS,
 	POOL_RECOVERY_MS,
@@ -101,6 +100,7 @@ async function dispatchServer(
 		revalidateMs,
 		encryptionKey,
 		snapshotStore,
+		releaseMs,
 	}: {
 		planners?: boolean;
 		ai?: boolean;
@@ -124,6 +124,8 @@ async function dispatchServer(
 		encryptionKey?: Uint8Array;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
+		/** POOL_RUNNER_RELEASE_MINUTES, in milliseconds. */
+		releaseMs?: number;
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -209,6 +211,7 @@ async function dispatchServer(
 				...ai ? { ai: () => ({}) as never } : {},
 				...app ? { app } : {},
 				...caps ? { caps } : {},
+				...releaseMs ? { poolRunnerReleaseMs: releaseMs } : {},
 				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
 				...stores ? { repositoryStores: stores } : {},
 				...snapshotStore ? { snapshotStore } : {},
@@ -1182,7 +1185,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		// document any more.
 		let credential = await laptop.credential();
 		open.delete(channel.id);
-		skew.ms += PLANNER_IDLE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		await runtime.sweep();
 		expect(await laptop.poll([channel.id])).toMatchObject({ kind: "planners", planners: [] });
 		expect(await upgrade(server.url, credential)).toBe(401);
@@ -1482,13 +1485,13 @@ describe("a document's Planner, placed by the line", () => {
 			input: { method: "confirm", title: "Ship?", message: "Now." },
 		});
 		let [card] = await room.cards(1);
-		expect(await idle(PLANNER_IDLE_MS + 60_000)).toBe(true);
-		expect(await idle(PLANNER_IDLE_MS * 4)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux + 60_000)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux * 4)).toBe(true);
 		expect(room.plan.records.get(card!.id)?.status).toBe("open");
 
 		await room.answer(card!.id, [0]);
 		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });
-		expect(await idle(PLANNER_IDLE_MS - 1_000)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux - 1_000)).toBe(true);
 		expect(await idle(2_000)).toBe(false);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 	});
@@ -1503,12 +1506,12 @@ describe("a document's Planner, placed by the line", () => {
 		});
 		let { turn: id } = await link.next("turn");
 		await turn;
-		expect(await idle(PLANNER_IDLE_MS + 60_000)).toBe(true);
-		expect(await idle(PLANNER_IDLE_MS * 4)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux + 60_000)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux * 4)).toBe(true);
 
 		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
 		await Bun.sleep(50);
-		expect(await idle(PLANNER_IDLE_MS - 1_000)).toBe(true);
+		expect(await idle(POOL_RUNNER_RELEASE_MS.linux - 1_000)).toBe(true);
 		expect(await idle(2_000)).toBe(false);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 	});
@@ -2399,7 +2402,7 @@ describe("the pool", () => {
 		// is spent, in the same step.
 		await ranOneTurn(server, first, channel.id, true);
 		await first.poll([channel.id], 50);
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		// Before the document has another runner, its old copy gets nothing, and can't attach again.
 		expect(await runtime.leasedRunner(second.id)).toBeUndefined();
@@ -2438,7 +2441,7 @@ describe("the pool", () => {
 		await first.poll([channel.id], 50);
 		expect(ended).toEqual([]);
 		// Idle and saved long enough: released, and spent in the same step, which revokes them outright.
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		expect(world.runtime.runnerState(first.id).vm).toBe("spent");
 		expect(ended).toEqual([`AI launches of ${first.id}`, `database logins of ${first.id}`]);
@@ -2619,7 +2622,7 @@ describe("the pool", () => {
 		await pool.poll([channel.id], 50);
 		// Idle long enough, but its copy can't be ended: the runner stays its document's, its machine
 		// isn't asked to run the Planner again, and no other machine starts it.
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		expect(await pool.poll([channel.id], 50)).toMatchObject({ kind: "planners", planners: [] });
 		await runtime.plannerSeen(channel.id);
 		expect(await other.poll([], 50)).toEqual({ waiting: true });
@@ -2656,6 +2659,8 @@ describe("the pool", () => {
 				},
 				endSlot: async () => {},
 			},
+			// A release time past the yield's, so what is seen is the yield.
+			releaseMs: POOL_RUNNER_RELEASE_MS.windows,
 		});
 		// Each with room for one Planner.
 		let sized = {
@@ -2703,7 +2708,12 @@ describe("the pool", () => {
 
 	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, whose next turn was cut short, or whose client can't say, to make room", async () => {
 		for (let how of ["unsaved", "unsaved since", "cut short", "unsaid"] as const) {
-			let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+			// A release time past the yield's, so what is seen is the yield.
+			let dispatch = await dispatchServer({
+				app: teamApp().app,
+				operators: ["member"],
+				releaseMs: POOL_RUNNER_RELEASE_MS.windows,
+			});
 			let { machine, visit, channel, storage, url, skew, runtime, server } = dispatch;
 			let pool = await machine("pool-1", {
 				headers: {
@@ -2861,7 +2871,7 @@ describe("the pool", () => {
 		// 10 minutes, the runner is spent, then drained and retired.
 		await (await first.backend(undefined, channel.id)).next("attached");
 		await first.poll([channel.id], 50);
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		await first.poll([channel.id], 300);
 		await first.poll([], 50);
 		expect((await manage(first, "drain")).status).toBe(204);
@@ -2981,7 +2991,7 @@ describe("the pool", () => {
 		// Released after 10 minutes idle with its turn saved: open as it is, its Planner waits for no
 		// runner until its next turn, so there is nothing to say.
 		await fresh.poll([channel.id], 50);
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		expect(await fresh.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		await runtime.plannerSeen(channel.id);
 		await busy.poll([], 50);
@@ -3109,7 +3119,7 @@ describe("the pool", () => {
 		await first.poll([]);
 		await ranOneTurn(server, first, channel.id, true);
 		await first.poll([channel.id], 50);
-		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		skew.ms += POOL_RUNNER_RELEASE_MS.linux + 1_000;
 		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		await visit();
 		announced.length = 0;

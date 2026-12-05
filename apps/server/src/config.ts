@@ -15,7 +15,7 @@ import { snapshotStoreConfig } from "./snapshot-store/store";
 import type { SnapshotStoreConfig } from "./snapshot-store/store";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
-import { POOL_RUNNER_RELEASE_MINUTES, POOL_RUNNER_RELEASE_MS } from "./experiments/runner-machine";
+import { POOL_RUNNER_RELEASE_MINUTES } from "./experiments/runner-machine";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
@@ -121,11 +121,12 @@ export type Config = {
 	 */
 	poolDefaultNeeds: string[];
 	/**
-	 * POOL_RUNNER_RELEASE_MINUTES: how long a pool runner stays with nothing of its document to do
-	 * before it is released, in whole minutes from 5 to 120, the range of a Devin session's sleep
-	 * timeout. 30 by default.
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a pool runner of any OS stays with nothing of its document
+	 * to do before it is released, in whole minutes from 5 to 120, the range of a Devin session's
+	 * sleep timeout. Unset, each OS keeps its own (`POOL_RUNNER_RELEASE_MS`: 5 minutes for Linux, 30
+	 * for Windows).
 	 */
-	poolRunnerReleaseMs: number;
+	poolRunnerReleaseMs: number | undefined;
 	/**
 	 * Origin of a running Vite, when developing.
 	 *
@@ -327,11 +328,11 @@ function milliseconds(name: string, fallback: number, max = 600_000): number {
 
 /**
  * POOL_RUNNER_RELEASE_MINUTES, in milliseconds: whole minutes in `POOL_RUNNER_RELEASE_MINUTES`'s
- * range (runner-machine.ts), `POOL_RUNNER_RELEASE_MS` by default.
+ * range (runner-machine.ts), or none, so each OS keeps its own.
  */
-function poolRunnerReleaseMs(): number {
+function poolRunnerReleaseMs(): number | undefined {
 	let raw = process.env.POOL_RUNNER_RELEASE_MINUTES;
-	if (raw === undefined) return POOL_RUNNER_RELEASE_MS;
+	if (raw === undefined) return undefined;
 	let minutes = Number(raw);
 	let { least, most } = POOL_RUNNER_RELEASE_MINUTES;
 	if (!/^\d+$/.test(raw) || minutes < least || minutes > most) {
