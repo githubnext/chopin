@@ -360,6 +360,7 @@ export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
 	if (guide === undefined) return [];
 	let problems: Problem[] = [];
 	let tools = new Set(facts.mcpTools);
+	let verbs = new Set(facts.mcpTools.map(tool => tool.split("_")[0]!));
 	for (let tool of tools) {
 		if (new RegExp(`\\b${tool}\\b`).test(guide)) continue;
 		problems.push({
@@ -371,7 +372,10 @@ export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
 	}
 	for (let line of linesOf(guide)) {
 		for (let span of line.spans) {
+			// A snake_case name that starts as a tool does, such as `read_documents`, is meant as one;
+			// others, such as the OAuth error `insufficient_scope`, aren't.
 			if (!/^[a-z]+(?:_[a-z]+)+$/.test(span) || tools.has(span)) continue;
+			if (!verbs.has(span.split("_")[0]!)) continue;
 			if (allowed("mcpNames", span)) continue;
 			problems.push({
 				file,
@@ -422,6 +426,15 @@ export function checkEnvironment(docs: Map<string, string>, facts: Facts): Probl
 		["docs/chopin-cli.md", facts.connectorEnv, "connectorEnvUndocumented", "the connector"],
 	];
 	let read = new Set([...facts.serverEnv.keys(), ...facts.connectorEnv.keys()]);
+	// A process with a page of its own, such as the git proxy, may list its settings there.
+	let tabled = new Set<string>();
+	for (let [file, text] of docs) {
+		if (!file.startsWith("docs/")) continue;
+		for (let line of linesOf(text)) {
+			if (!line.text.startsWith("| `")) continue;
+			for (let { name } of expandNames(line.text.split("|")[1]!, read)) tabled.add(name);
+		}
+	}
 	for (let [file, reads, group, who] of pages) {
 		let page = docs.get(file);
 		if (page === undefined) continue;
@@ -431,7 +444,7 @@ export function checkEnvironment(docs: Map<string, string>, facts: Facts): Probl
 		}
 		for (let [name, where] of reads) {
 			let named = new RegExp(`(?<![A-Z0-9_])${name}(?![A-Z0-9_])`).test(page);
-			if (documented.has(name) || named || allowed(group, name)) continue;
+			if (documented.has(name) || named || tabled.has(name) || allowed(group, name)) continue;
 			problems.push({
 				file,
 				line: 1,
