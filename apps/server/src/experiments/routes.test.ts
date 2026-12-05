@@ -3328,8 +3328,14 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 		starter: "bob",
 		machineId: connection.machine,
 	});
-	builds.set("D alice-build", { repository: "org/repo", starter: "alice" });
+	builds.set("D alice-build", {
+		repository: "org/repo",
+		starter: "alice",
+		machineId: connection.machine,
+	});
 	builds.set("D other-build", { repository: "org/repo", starter: "bob", machineId: "M_other" });
+	// Waiting in the line, on no machine: being its document's runner isn't enough.
+	builds.set("D queued-build", { repository: "org/repo", starter: "bob" });
 	let token = (run: string, document?: string) =>
 		request(
 			"/api/connector/github-token",
@@ -3340,6 +3346,7 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 	expect(await token("bob-build", "D")).toMatchObject({ starter: { login: "bob" } });
 	expect(await token("bob-build")).toMatchObject({ error: "run-unknown" });
 	expect(await token("other-build", "D")).toMatchObject({ error: "run-unknown" });
+	expect(await token("queued-build", "D")).toMatchObject({ error: "run-unknown" });
 	expect(await token("alice-build", "D")).toMatchObject({
 		error: "starter-cannot-push",
 		message: "alice can't push to org/repo, so their run there gets no token.",

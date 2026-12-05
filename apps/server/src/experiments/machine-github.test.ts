@@ -74,7 +74,11 @@ describe("an App installation token for a launch on a machine", () => {
 	function deps(
 		github: ReturnType<typeof app> | undefined,
 		options: {
-			run?: { kind: "build" | "investigation" | "spike"; starter: string; machineId?: string };
+			run?: {
+				kind: "build" | "investigation" | "spike";
+				starter: string;
+				machineId?: string | undefined;
+			};
 		} = {},
 	) {
 		let logged: string[] = [];
@@ -84,9 +88,10 @@ describe("an App installation token for a launch on a machine", () => {
 				machines: { current: async () => MACHINE },
 				...(github ? { app: github } : {}),
 				slug: "chopin-test",
+				// A run's record names the machine it is on: this one, unless the test says.
 				run: async (id: string) =>
 					id === "run-1" && options.run
-						? { repository: "octo-org/score", ...options.run }
+						? { repository: "octo-org/score", machineId: MACHINE.id, ...options.run }
 						: undefined,
 				user: async (id: string) =>
 					PEOPLE[id] ? { id: PEOPLE[id].nodeId, login: PEOPLE[id].login } : undefined,
@@ -500,6 +505,8 @@ describe("an App installation token for a launch on a machine", () => {
 			let [run, request] of [
 				[undefined, { run: "run-1" }],
 				[{ kind: "build", starter: "alice", machineId: "M_other" }, { run: "run-1" }],
+				// Back in the line, on no machine: this machine being its document's runner isn't enough.
+				[{ kind: "build", starter: "alice", machineId: undefined }, { run: "run-1" }],
 				[{ kind: "build", starter: "alice" }, { run: "run-2" }],
 			] as const
 		) {
@@ -576,6 +583,29 @@ describe("an App installation token for a launch on a machine", () => {
 			document: "D_1",
 			user: "alice",
 		}]);
+		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("is revoked at once when its run was taken back from the machine while it was minted", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let placed = true;
+		let revoked: string[] = [];
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				// The build goes back in the line while GitHub mints its token: Chopin still has it.
+				app: { ...github, token: (...args) => github.token(...args).finally(() => placed = false) },
+				run: async id => {
+					let run = await value.run(id);
+					return run && (placed ? run : { ...run, machineId: undefined });
+				},
+				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
 		expect(revoked).toEqual(["ghs_1"]);
 	});
 
