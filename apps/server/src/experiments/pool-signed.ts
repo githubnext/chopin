@@ -43,6 +43,20 @@ export type SignedPurpose =
 export const SIGNED_OBJECT_DOMAIN = "chopin-pool-signed-object/v1\n";
 /** The largest envelope a verifier reads, in bytes of its JSON in UTF-8. */
 export const MAX_SIGNED_OBJECT_BYTES = 16 * 1024;
+/**
+ * The deepest a payload may nest: the payload object is depth 1, and each object or array inside it
+ * adds 1. Implementations whose parsers stop at different depths then agree on every payload.
+ */
+export const MAX_SIGNED_OBJECT_DEPTH = 32;
+/** A key ID as `signingKeyId` writes it. */
+const KEY_ID = /^[0-9a-f]{16}$/;
+
+/** How deep `value` nests, an object or array counting 1 and its contents more. */
+function depthOf(value: unknown): number {
+	if (typeof value !== "object" || value === null) return 0;
+	let inner = Array.isArray(value) ? value : Object.values(value);
+	return 1 + inner.reduce<number>((deepest, item) => Math.max(deepest, depthOf(item)), 0);
+}
 
 /** A signed object as it travels. */
 export type SignedEnvelope = { v: 1; keyId: string; payload: string; signature: string };
@@ -191,7 +205,11 @@ export function signer(pem: string): Signer {
 			if ("purpose" in fields || "expiresAt" in fields) {
 				throw new TypeError("purpose and expiresAt are the envelope's, not a field");
 			}
-			let payload = Buffer.from(canonicalJson({ ...fields, purpose, expiresAt }), "utf8");
+			let object = { ...fields, purpose, expiresAt };
+			if (depthOf(object) > MAX_SIGNED_OBJECT_DEPTH) {
+				throw new TypeError(`A signed object nests at most ${MAX_SIGNED_OBJECT_DEPTH} deep`);
+			}
+			let payload = Buffer.from(canonicalJson(object), "utf8");
 			let signature = sign(
 				null,
 				Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), payload]),
@@ -267,7 +285,7 @@ export function verifySigned(
 	}
 	let { v, keyId, payload, signature } = envelope as Record<string, unknown>;
 	if (
-		v !== 1 || typeof keyId !== "string" || typeof payload !== "string"
+		v !== 1 || typeof keyId !== "string" || !KEY_ID.test(keyId) || typeof payload !== "string"
 		|| typeof signature !== "string" || Object.keys(envelope).length !== 4
 	) {
 		return refuse("malformed", "The signed object isn't an envelope");
@@ -300,6 +318,9 @@ export function verifySigned(
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		return refuse("malformed", "The signed object's payload isn't an object");
+	}
+	if (depthOf(parsed) > MAX_SIGNED_OBJECT_DEPTH) {
+		return refuse("malformed", "The signed object's payload nests too deep");
 	}
 	let canonical: string | undefined;
 	try {

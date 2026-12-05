@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import {
 	canonicalJson,
+	type CanonicalValue,
 	MAX_SIGNED_OBJECT_BYTES,
 	SIGNED_OBJECT_DOMAIN,
 	type SignedEnvelope,
@@ -85,6 +86,11 @@ describe("canonical JSON", () => {
 		expect(() => canonicalJson({ a: undefined } as never)).toThrow(TypeError);
 	});
 });
+
+/** A value `depth` arrays deep around the number 1. */
+function nested(depth: number): CanonicalValue {
+	return depth === 0 ? 1 : [nested(depth - 1)];
+}
 
 describe("signed objects", () => {
 	test("a trusted key's object verifies for its purpose until it expires, and yields its fields", () => {
@@ -245,17 +251,17 @@ describe("signed objects", () => {
 		let trusted = trustedKeys([key.publicKey]);
 		let envelope = key.sign("record", 2_000, {});
 		let large = "A".repeat(MAX_SIGNED_OBJECT_BYTES);
-		for (let field of ["keyId", "payload", "signature"] as const) {
+		for (let field of ["payload", "signature"] as const) {
 			expect(refusal({ ...envelope, [field]: large }, trusted, "record", 1_000)).toBe("too-large");
 		}
+		// A key ID is always 16 hex digits, so it can't make an envelope too large.
+		expect(refusal({ ...envelope, keyId: large }, trusted, "record", 1_000)).toBe("malformed");
 		let room = MAX_SIGNED_OBJECT_BYTES
-			- Buffer.byteLength(JSON.stringify({ ...envelope, keyId: "" }));
-		expect(refusal({ ...envelope, keyId: "k".repeat(room) }, trusted, "record", 1_000)).toBe(
-			"unknown-key",
-		);
-		expect(refusal({ ...envelope, keyId: "k".repeat(room + 1) }, trusted, "record", 1_000)).toBe(
-			"too-large",
-		);
+			- Buffer.byteLength(JSON.stringify({ ...envelope, payload: "" }));
+		expect(refusal({ ...envelope, payload: "A".repeat(room) }, trusted, "record", 1_000)).not
+			.toBe("too-large");
+		expect(refusal({ ...envelope, payload: "A".repeat(room + 1) }, trusted, "record", 1_000))
+			.toBe("too-large");
 		expect(refusal("x".repeat(MAX_SIGNED_OBJECT_BYTES), trusted, "record", 1_000)).toBe(
 			"malformed",
 		);
@@ -268,7 +274,7 @@ describe("signed objects", () => {
 		);
 		expect(
 			refusal(
-				{ ...envelope, keyId: "é".repeat(Math.ceil(room / 2) + 1) },
+				{ ...envelope, payload: "é".repeat(Math.ceil(room / 2) + 1) },
 				trusted,
 				"record",
 				1_000,
@@ -321,6 +327,57 @@ describe("signed objects", () => {
 		for (let now of [Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
 			expect(refusal(envelope, trustedKeys([key.publicKey]), "record", now)).toBe("expired");
 		}
+	});
+
+	test("a key ID is 16 lowercase hex digits, as signingKeyId writes it; any other text is malformed", () => {
+		let key = signer(freshPem());
+		let trusted = trustedKeys([key.publicKey]);
+		let envelope = key.sign("record", 2_000, {});
+		for (
+			let keyId of [
+				key.keyId.toUpperCase(),
+				key.keyId.slice(1),
+				`${key.keyId}0`,
+				"\ud800",
+				"",
+				`${key.keyId.slice(0, 15)}g`,
+			]
+		) {
+			expect(refusal({ ...envelope, keyId }, trusted, "record", 1_000), keyId).toBe("malformed");
+		}
+		expect(refusal({ ...envelope, keyId: "0000000000000000" }, trusted, "record", 1_000)).toBe(
+			"unknown-key",
+		);
+	});
+
+	test("a payload nests at most 32 deep, counting the payload object as 1", () => {
+		let pem = freshPem();
+		let key = signer(pem);
+		let trusted = trustedKeys([key.publicKey]);
+		// The payload object is depth 1, so a field nesting 31 arrays makes 32.
+		let deepest = key.sign("record", 2_000, { n: nested(31) });
+		expect(refusal(deepest, trusted, "record", 1_000)).toBeUndefined();
+		expect(() => key.sign("record", 2_000, { n: nested(32) })).toThrow(TypeError);
+		let tooDeep = `{"expiresAt":2000,"n":${"[".repeat(32)}1${"]".repeat(32)},"purpose":"record"}`;
+		let payload = Buffer.from(tooDeep, "utf8");
+		let signature = sign(
+			null,
+			Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), payload]),
+			createPrivateKey(pem),
+		);
+		expect(
+			refusal(
+				{
+					v: 1,
+					keyId: key.keyId,
+					payload: payload.toString("base64url"),
+					signature: signature.toString("base64url"),
+				},
+				trusted,
+				"record",
+				1_000,
+			),
+		).toBe("malformed");
 	});
 
 	test("purpose and expiry belong to the envelope, so a field can't set them", () => {

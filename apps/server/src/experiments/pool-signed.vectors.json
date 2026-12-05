@@ -63,6 +63,83 @@
 				"payload": "eyJjb250cm9sIjoiYVx1MDAwMWJcblwiXFwvw6kiLCJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsInB1cnBvc2UiOiJyZWNvcmQiLCLwn5iAIjoiYmVmb3JlIiwi7oCAIjoiYWZ0ZXIifQ",
 				"signature": "iKhe5RQZU2kHAgcJXB0f0i1ZVzHAlmTb-yRz1aMPia4j-gH3my5iwg0aIXCHz2jKTzvXTMD0dv3t1QlP2qY2CA"
 			}
+		},
+		{
+			"note": "a payload nesting exactly 32 deep: the payload object is 1, and the field holds 31 arrays",
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"n": [
+					[
+						[
+							[
+								[
+									[
+										[
+											[
+												[
+													[
+														[
+															[
+																[
+																	[
+																		[
+																			[
+																				[
+																					[
+																						[
+																							[
+																								[
+																									[
+																										[
+																											[
+																												[
+																													[
+																														[
+																															[
+																																[
+																																	[
+																																		[
+																																			1
+																																		]
+																																	]
+																																]
+																															]
+																														]
+																													]
+																												]
+																											]
+																										]
+																									]
+																								]
+																							]
+																						]
+																					]
+																				]
+																			]
+																		]
+																	]
+																]
+															]
+														]
+													]
+												]
+											]
+										]
+									]
+								]
+							]
+						]
+					]
+				]
+			},
+			"canonicalPayload": "{\"expiresAt\":1798761600000,\"n\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsIm4iOltbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1sxXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXSwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "IUx4bNZQnXjYfD606Q3U1Nx8Fx37zdaREt4RK3zxGT7HxwfsUk4zhsCkr-nuTvXZ_lLs_5jySxf6R7rZy2mCBw"
+			}
 		}
 	],
 	"refused": [
@@ -214,6 +291,28 @@
 				"keyId": "b184520a24c21584",
 				"payload": "eyJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsInB1cnBvc2UiOiJyZWNvcmQiLCJzIjoiXHVkODAwIn0",
 				"signature": "xjgpS6BZo2VuK63gCshiCLJHumm7-U_t2VeD1eHxTfUKop4TGDQqekYcCO4V-Rfxk4QsGShuzv7GbVDKLRRfDg"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload nesting 33 deep, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsIm4iOltbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbMV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dLCJwdXJwb3NlIjoicmVjb3JkIn0",
+				"signature": "o0kiWuTvEWAtQlspER-vtNbfU-u5ZalJZmsMTrT0ak4J94iwZJiDLergZMyS8H_QofjqiwyRRlEyaKe-s6dZBg"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a key ID in uppercase",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "B184520A24C21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
 			}
 		}
 	]
