@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { limitsInForce } from "@chopin/protocol/connector";
 
-import { madeAt, poolLabels, poolLimits } from "./pool-labels";
+import { madeAt, poolImage, poolLabels, poolLimits } from "./pool-labels";
 
 describe("what a pool machine is, by its labels", () => {
 	it("is its one OS and its one size on that OS's ladder", () => {
@@ -75,5 +75,14 @@ describe("what a pool machine is, by its labels", () => {
 		});
 		// None where its labels don't say its size.
 		expect(poolLimits(["os:linux"])).toBeUndefined();
+	});
+});
+
+describe("the pool image a pool machine was made from", () => {
+	it("is its one image label, and none where it says none or more than one", () => {
+		expect(poolImage(["os:linux", "size:8", "image:2026.1205.1345"])).toBe("2026.1205.1345");
+		expect(poolImage(["os:linux", "size:8"])).toBeUndefined();
+		expect(poolImage(undefined)).toBeUndefined();
+		expect(poolImage(["image:2026.1205.1345", "image:2026.1206.0900"])).toBeUndefined();
 	});
 });

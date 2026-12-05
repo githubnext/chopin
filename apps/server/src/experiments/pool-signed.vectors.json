@@ -54,6 +54,44 @@
 			}
 		},
 		{
+			"purpose": "builder-lease",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"helperKeyId": "1a2b3c4d5e6f7a8b",
+				"leaseId": "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d",
+				"baseId": "0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d",
+				"repository": "R_kgDOabc123",
+				"os": "linux",
+				"environment": "2026.1205.1345"
+			},
+			"canonicalPayload": "{\"baseId\":\"0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d\",\"environment\":\"2026.1205.1345\",\"expiresAt\":1798761600000,\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"leaseId\":\"6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d\",\"os\":\"linux\",\"purpose\":\"builder-lease\",\"repository\":\"R_kgDOabc123\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiIwYjZjOGYxZS0yZjZkLTRhM2UtOWMxZC03ZTVmNGEzYjJjMWQiLCJlbnZpcm9ubWVudCI6IjIwMjYuMTIwNS4xMzQ1IiwiZXhwaXJlc0F0IjoxNzk4NzYxNjAwMDAwLCJoZWxwZXJLZXlJZCI6IjFhMmIzYzRkNWU2ZjdhOGIiLCJsZWFzZUlkIjoiNmYxYzJiOWUtM2Q0YS00ZjViLThjN2QtMGUxZjJhM2I0YzVkIiwib3MiOiJsaW51eCIsInB1cnBvc2UiOiJidWlsZGVyLWxlYXNlIiwicmVwb3NpdG9yeSI6IlJfa2dET2FiYzEyMyJ9",
+				"signature": "AkET-wkDyMRYBmC5bKzrNjg9PaQwohtqoFRRtwfbJTcR35_u4s6KDs4H5SEnT_Kq8LWIr-Usn4aFej6agAXqBw"
+			}
+		},
+		{
+			"purpose": "base",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"repository": "R_kgDOabc123",
+				"os": "linux",
+				"environment": "2026.1205.1345",
+				"baseId": "0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d",
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"position": 2
+			},
+			"canonicalPayload": "{\"baseId\":\"0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d\",\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"environment\":\"2026.1205.1345\",\"expiresAt\":1798761600000,\"os\":\"linux\",\"position\":2,\"purpose\":\"base\",\"repository\":\"R_kgDOabc123\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJiYXNlSWQiOiIwYjZjOGYxZS0yZjZkLTRhM2UtOWMxZC03ZTVmNGEzYjJjMWQiLCJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZW52aXJvbm1lbnQiOiIyMDI2LjEyMDUuMTM0NSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwib3MiOiJsaW51eCIsInBvc2l0aW9uIjoyLCJwdXJwb3NlIjoiYmFzZSIsInJlcG9zaXRvcnkiOiJSX2tnRE9hYmMxMjMifQ",
+				"signature": "1vP8bdm-YlT23_cTNHgbq_knayRlIN3DgUKLpg8hz6owdM8Cs8Gv7L2_qq41Y0Q5kobPl9pPnt1zq3iuwfj8CA"
+			}
+		},
+		{
 			"note": "keys past the Basic Multilingual Plane sort before U+E000 by UTF-16 code units; only quotes, backslashes and control characters are escaped",
 			"purpose": "record",
 			"expiresAt": 1798761600000,

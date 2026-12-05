@@ -56,6 +56,8 @@ Each operation accepts exactly one purpose and refuses an object signed for any 
 | `checkpoint`    | A helper  | The digest of a saved generation.                                |
 | `base`          | A helper  | The digest of a repository's base.                               |
 
+For the fields of `builder-lease` and `base`, see [Build repository bases on pool builders](pool-image-bases.md).
+
 ## Sign an object
 
 To sign an object, follow these steps:

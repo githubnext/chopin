@@ -3,10 +3,14 @@ import {
 	admits,
 	adoptable,
 	awaitsConnection,
+	builderOf,
+	builds,
 	closingAt,
+	holds,
 	live,
 	nothingStarted,
 	plannerUnsaved,
+	POOL_BUILDER_LIFE_MS,
 	POOL_RUNNER_CLOSING_SAVE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
@@ -15,6 +19,9 @@ import {
 	POOL_RUNNER_UNSAVED_MS,
 	restore,
 	RUN_COPY,
+	runnerDocument,
+	runnerLease,
+	spare,
 	spareRunner,
 	step,
 } from "./runner-machine";
@@ -223,8 +230,9 @@ describe("a pool runner", () => {
 			[60_000, { type: "planner-attached", saved: true }],
 		];
 		let build: Array<[number, RunnerEvent]> = [[0, { ...LEASE, kind: "run" }]];
-		// Every way a runner closes, as its type says, so a new one needs its own here.
-		let ways: Record<CloseWhy, Array<[number, RunnerEvent]>> = {
+		// Every way a runner closes, as its type says, so a new one needs its own here; a builder's
+		// own way, `built`, is a builder's test's.
+		let ways: Record<Exclude<CloseWhy, "built">, Array<[number, RunnerEvent]>> = {
 			idle: [...planner, [61_000, { type: "tick" }], [
 				61_000 + POOL_RUNNER_RELEASE_MS,
 				{ type: "tick" },
@@ -1166,5 +1174,197 @@ describe("a pool runner", () => {
 		expect(step(restored, { type: "start-failed" }, 1).state.closeWhy).toBeUndefined();
 		// A runner already closing hears it once.
 		expect(step(failed.state, { type: "start-failed" }, 2).effects).toEqual([]);
+	});
+});
+
+const BUILDER = { type: "lease", kind: "builder", builder: "b1" } as const;
+
+describe("a pool builder", () => {
+	test("is leased from a spare for one base build, written to storage first, and is no document's runner", () => {
+		let { state, effects } = step(spareRunner(true), BUILDER, 5);
+		expect(state).toMatchObject({ vm: "open", builder: { id: "b1", at: 5 }, runs: 1 });
+		expect(effects).toEqual([{ type: "persist-lease", builder: "b1" }, { type: "announce" }]);
+		expect(builderOf(state)).toBe("b1");
+		expect(builds(state, "b1")).toBe(true);
+		expect(builds(state, "b2")).toBe(false);
+		expect(live(state)).toBe(true);
+		// No launch, and no credential a document's launch is given, ever reaches it.
+		expect(runnerLease(state)).toBeUndefined();
+		expect(runnerDocument(state)).toBeUndefined();
+		expect(holds(state, "document:d")).toBe(false);
+		expect(admits(state)).toBe(false);
+		expect(spare(state)).toBe(false);
+		for (
+			let event of [
+				{ type: "admit", kind: "planner" },
+				{ type: "admit", kind: "run" },
+				{ type: "adopt", kind: "planner" },
+				{ type: "adopt", kind: "run" },
+				{ ...LEASE, kind: "planner" },
+				{ ...LEASE, kind: "run" },
+				{ ...BUILDER, builder: "b2" },
+			] as RunnerEvent[]
+		) {
+			let next = step(state, event, 6);
+			expect(next.state, event.type).toEqual(state);
+			expect(next.effects, event.type).toEqual([]);
+		}
+	});
+
+	test("is spent as soon as its one build ends, its credentials revoked first, and never takes anything again", () => {
+		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
+		let ended = step(leased, { type: "run-ended" }, 600_000);
+		expect(ended.state).toMatchObject({ vm: "closing", closeWhy: "built", runs: 0 });
+		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(ended.effects).toContainEqual({
+			type: "closed",
+			why: "built",
+			builder: "b1",
+			leasedMs: 600_000,
+		});
+		// The spend waits for the revocation.
+		expect(
+			step(ended.state, { type: "effect-done", effect: "persist-spend", ok: true }, 600_001).state
+				.vm,
+		).toBe("closing");
+		let gone = spendDone(ended.state, 600_002).state;
+		expect(gone.vm).toBe("spent");
+		expect(builds(gone, "b1")).toBe(false);
+		expect(live(gone)).toBe(false);
+		for (
+			let event of [BUILDER, { ...LEASE, kind: "planner" }, { type: "admit", kind: "run" }, {
+				type: "tick",
+			}] as RunnerEvent[]
+		) {
+			expect(step(gone, event, 600_003).state).toEqual(gone);
+		}
+	});
+
+	test("isn't drained or retired while it builds, and a drain doesn't cut its build", () => {
+		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
+		expect(step(leased, { type: "drain-requested" }, 2).effects).toEqual([{
+			type: "answer",
+			status: 409,
+			error: "machine-leased",
+		}]);
+		expect(step(leased, { type: "retire-requested", draining: true }, 2).effects).toEqual([{
+			type: "answer",
+			status: 409,
+			error: "machine-leased",
+		}]);
+		let late = run([
+			[POOL_BUILDER_LIFE_MS - 3, { type: "tick" }],
+			[POOL_BUILDER_LIFE_MS - 2, {
+				type: "observed",
+				facts: {
+					connected: true,
+					placed: false,
+					stopping: false,
+					here: false,
+					attached: false,
+					turnRunning: false,
+					turnStarting: false,
+					waiting: false,
+					ranTurn: false,
+					portable: false,
+					runs: 0,
+					runStarted: false,
+					claimed: false,
+					queued: false,
+					revoked: false,
+					drained: true,
+					covered: false,
+					signedIn: true,
+				},
+			}],
+			[POOL_BUILDER_LIFE_MS - 1, { type: "tick" }],
+		], leased).state;
+		expect(late).toMatchObject({ vm: "open", runs: 1, pending: [] });
+	});
+
+	test("is let go when its lease ends, its build still going, as nothing it builds can be recorded then", () => {
+		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
+		let ended = run([[POOL_BUILDER_LIFE_MS, { type: "tick" }]], leased);
+		expect(ended.state).toMatchObject({ vm: "closing", closeWhy: "max-life", runs: 0 });
+		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		// Read back after a restart, the same: its lease ran from when it was leased.
+		let restored = restore({
+			builder: { id: "b1", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 10);
+		expect(step(restored, { type: "tick" }, POOL_BUILDER_LIFE_MS).state).toMatchObject({
+			vm: "closing",
+			closeWhy: "max-life",
+		});
+	});
+
+	test("ends with its machine: revoked, lost, or away past the recovery time, and owes only its spend", () => {
+		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
+		let away = run([
+			[2, { type: "disconnected" }],
+			[2 + POOL_RUNNER_RECOVERY_MS, { type: "tick" }],
+		], leased);
+		expect(away.state).toMatchObject({ vm: "closing", closeWhy: "gone", gone: "away", runs: 0 });
+		expect(owed(away.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(builds(away.state, "b1")).toBe(false);
+		expect(away.effects).not.toContain("notice");
+		expect(away.effects).not.toContain("requeue-or-report");
+		let lost = step(leased, { type: "gone", why: "lost" }, 3).state;
+		expect(owed(lost)).toEqual(["revoke-credentials", "persist-spend"]);
+		// Its report after it is gone is for nothing: it holds its lease no more.
+		expect(builds(lost, "b1")).toBe(false);
+	});
+
+	test("closes as a start that failed when its connector says its build made no base", () => {
+		let leased = run([[0, BUILDER], [1, { type: "run-started" }]]).state;
+		let failed = step(leased, { type: "build-failed" }, 2);
+		expect(failed.state).toMatchObject({ vm: "closing", closeWhy: "start-deadline", runs: 0 });
+		expect(owed(failed.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(failed.effects.map(effect => effect.type)).not.toContain("notice");
+		// A Planner's failed start says nothing of a builder's build, read back after a restart or not.
+		expect(step(leased, { type: "start-failed" }, 2).state).toEqual(leased);
+		let restored = restore({
+			builder: { id: "b1", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 2);
+		expect(step(restored, { type: "start-failed" }, 3).state).toEqual(restored);
+		// Nor does a runner hear a builder's.
+		let runner = run([[0, { ...LEASE, kind: "run" }]]).state;
+		expect(step(runner, { type: "build-failed" }, 1).state).toEqual(runner);
+	});
+
+	test("comes back a builder after a restart, with no Planner, its build taken as still running", () => {
+		let restored = restore({
+			builder: { id: "b1", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 10);
+		expect(restored).toMatchObject({ vm: "open", builder: { id: "b1", at: 0 }, planner: "none" });
+		expect(builds(restored, "b1")).toBe(true);
+		expect(runnerDocument(restored)).toBeUndefined();
+		// Past every Planner's deadline, nothing of a Planner is ended there, and it isn't released.
+		let later = run([
+			[10 + POOL_RUNNER_RECOVERY_MS, { type: "tick" }],
+			[10 + POOL_RUNNER_START_DEADLINE_MS, { type: "tick" }],
+			[10 + POOL_RUNNER_RELEASE_MS, { type: "tick" }],
+		], restored);
+		expect(later.state).toMatchObject({ vm: "open", runs: 1, pending: [] });
+		expect(later.effects).toEqual([]);
+		// Its build ending soon after the restart: spent once the recovery time has passed.
+		let ended = step(restored, { type: "run-ended" }, 11).state;
+		expect(ended).toMatchObject({ vm: "closing", closeWhy: "built", pending: [] });
+		expect(owed(step(ended, { type: "tick" }, 10 + POOL_RUNNER_RECOVERY_MS).state)).toEqual([
+			"revoke-credentials",
+			"persist-spend",
+		]);
+		expect(
+			restore({ builder: { id: "b1", at: 0 }, spent: true, draining: false, connected: true }, 10),
+		)
+			.toMatchObject({ vm: "spent", builder: { id: "b1" } });
 	});
 });

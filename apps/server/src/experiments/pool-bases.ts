@@ -1,0 +1,266 @@
+import { randomUUID } from "node:crypto";
+
+import { signingKeyId } from "../auth/signing-keys";
+import { publicKeyFromRaw, trustedKeys, verifySigned } from "./pool-signed";
+import { POOL_BUILDER_LIFE_MS } from "./runner-machine";
+
+import type { RunnerOs } from "@chopin/protocol/pool-size";
+import type { BuilderLeaseRecord, SnapshotBase } from "../storage/model";
+import type { SignedEnvelope, Signer } from "./pool-signed";
+
+/**
+ * A repository's base: a clone of it, with its setup done, as the image a Planner's files start
+ * from on a pool machine. Bases are built on builders (`runner-machine.ts`), one per builder lease,
+ * per repository, OS and pool image (`BaseKey`), and recorded only as the builder's helper signed
+ * them for what its lease names.
+ */
+
+/** How long a builder lease lasts: its base is recorded only before then, and its builder is let go. */
+export const BUILDER_LEASE_MS = POOL_BUILDER_LIFE_MS;
+/**
+ * How old a repository's current base may be before a Planner's next ask builds it again, in the
+ * background, while the current one serves: once a day at most, as a scheduled prebuild runs.
+ */
+export const BASE_REFRESH_MS = 24 * 60 * 60_000;
+/** How long a repository, OS and image waits for another build after one that left no base. */
+export const BASE_RETRY_MS = 60 * 60_000;
+
+/** A helper's digest of an image: the lowercase hex of a SHA-256. */
+const DIGEST = /^[0-9a-f]{64}$/;
+/** What a helper's base attestation names, and nothing else. */
+const ATTESTED = ["baseId", "digest", "environment", "os", "position", "repository"];
+/** A base's kind by the checkpoint of its builder lease the helper attests: its first, or second. */
+const KINDS = { 1: "clone-only", 2: "blueprint" } as const;
+/** The id the snapshot engine gives a base from its content. */
+export const CONTENT_ID = /^base-[0-9a-f]{32}$/;
+/** A SHA-256 in lowercase hex. */
+export const SHA256 = DIGEST;
+
+/** What a base is built and used for: a repository, on one OS, from one pool image. */
+export type BaseKey = { repositoryId: string; os: RunnerOs; image: string };
+
+/** A repository's owner and name, as Chopin last knew them: what its builder clones it by. */
+export type RepositoryName = { owner: string; name: string };
+
+/**
+ * A base build asked for, with the repository's name as it was last asked for, and the documents
+ * whose Planners have no base to start from meanwhile.
+ */
+export type BaseWait = {
+	key: BaseKey;
+	repository: RepositoryName;
+	at: number;
+	documents: Set<string>;
+};
+
+function keyText(key: BaseKey) {
+	return `${key.repositoryId}\n${key.os}\n${key.image}`;
+}
+
+/**
+ * A builder lease for `machineId`, whose registered helper key is `helperPublicKey`, to build
+ * `wait`'s base at `commit` from `now`: fresh ids for the lease and the base, so no two builders
+ * share a base's prefix.
+ */
+export function builderLeaseFor(
+	machineId: string,
+	helperPublicKey: string,
+	wait: Pick<BaseWait, "key" | "repository">,
+	commit: string,
+	now: number,
+): BuilderLeaseRecord {
+	let { key, repository } = wait;
+	return {
+		id: randomUUID(),
+		machineId,
+		baseId: randomUUID(),
+		repositoryId: key.repositoryId,
+		repositoryOwner: repository.owner,
+		repositoryName: repository.name,
+		commit,
+		os: key.os,
+		image: key.image,
+		keyId: signingKeyId(publicKeyFromRaw(helperPublicKey)),
+		leasedAt: new Date(now),
+		expiresAt: new Date(now + BUILDER_LEASE_MS),
+	};
+}
+
+/**
+ * The builder lease its machine's helper is handed, signed by Chopin (`builder-lease`): the helper
+ * key it is for, the lease and its base, and what it builds, until the lease ends.
+ */
+export function signBuilderLease(signer: Signer, lease: BuilderLeaseRecord): SignedEnvelope {
+	return signer.sign("builder-lease", lease.expiresAt.getTime(), {
+		helperKeyId: lease.keyId,
+		leaseId: lease.id,
+		baseId: lease.baseId,
+		repository: lease.repositoryId,
+		os: lease.os,
+		environment: lease.image,
+	});
+}
+
+/** Why a builder's report of its base was refused. */
+export class BaseRefused extends Error {
+	override name = "BaseRefused";
+}
+
+/**
+ * The digest `attestation` says `lease`'s builder made its base with, and its kind: a `base` signed
+ * object, by the builder machine's own registered helper key (`helperPublicKey`), unexpired at
+ * `now`, naming exactly the lease's repository, OS, image and base, and which of the lease's
+ * checkpoints it is (`position`): its first, the clean clone before setup (`clone-only`), or its
+ * second, after setup (`blueprint`). The helper counts them, never its caller. Its signature is
+ * checked before any field is read (`verifySigned`). Throws `SignedObjectRefused` or `BaseRefused`
+ * otherwise.
+ */
+export function attestedBase(
+	attestation: unknown,
+	helperPublicKey: string,
+	lease: BuilderLeaseRecord,
+	now: number,
+): { digest: string; kind: SnapshotBase["kind"] } {
+	let { fields } = verifySigned(attestation, trustedKeys([helperPublicKey]), "base", now);
+	if (Object.keys(fields).toSorted().join() !== ATTESTED.join()) {
+		throw new BaseRefused("The base attestation doesn't name exactly what a base's does");
+	}
+	if (
+		fields.repository !== lease.repositoryId || fields.os !== lease.os
+		|| fields.environment !== lease.image || fields.baseId !== lease.baseId
+	) {
+		throw new BaseRefused("The base attestation isn't for what its builder lease builds");
+	}
+	if (typeof fields.digest !== "string" || !DIGEST.test(fields.digest)) {
+		throw new BaseRefused("The base attestation's digest isn't a SHA-256 in lowercase hex");
+	}
+	if (fields.position !== 1 && fields.position !== 2) {
+		throw new BaseRefused("The base attestation's position isn't its lease's first or second");
+	}
+	return { digest: fields.digest, kind: KINDS[fields.position] };
+}
+
+/**
+ * The base builds Chopin wants, as one process keeps them: those waiting for a builder (oldest
+ * first), and those a builder holds, by builder lease. At most one per repository, OS and image
+ * waits or builds at a time. A build asked for where a base is current and less than a day old
+ * isn't; one that left no base isn't asked for again for `BASE_RETRY_MS`.
+ */
+export class BaseBuilds {
+	#waits = new Map<string, BaseWait>();
+	#building = new Map<string, Omit<BaseWait, "at">>();
+	#failed = new Map<string, number>();
+
+	constructor(
+		/** The current base of a key, as storage has it. */
+		private current: (key: BaseKey) => Promise<SnapshotBase | undefined>,
+		private now: () => number,
+	) {}
+
+	/**
+	 * A Planner of `documentId` (if any) asks for `key`'s base, its repository named `repository`
+	 * now: the current one, if one was recorded, and whether one is being built. One is asked for
+	 * where none is current or it is a day old, unless one waits, builds, or left no base within
+	 * `BASE_RETRY_MS`. The document is told how the build went (`ended`) only where it has no base to
+	 * start from meanwhile.
+	 */
+	async request(
+		key: BaseKey,
+		repository: RepositoryName,
+		documentId?: string,
+	): Promise<{ base?: SnapshotBase; building: boolean }> {
+		let base = await this.current(key);
+		let text = keyText(key);
+		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
+		let tell = (documents: Set<string>) => {
+			if (!base && documentId !== undefined) documents.add(documentId);
+		};
+		let answer = (building: boolean) => ({ ...base ? { base } : {}, building });
+		if (held) {
+			tell(held.documents);
+			return answer(true);
+		}
+		let waiting = this.#waits.get(text);
+		if (waiting) {
+			waiting.repository = { ...repository };
+			tell(waiting.documents);
+			return answer(true);
+		}
+		let now = this.now();
+		if (base && now - base.recordedAt.getTime() < BASE_REFRESH_MS) return answer(false);
+		let failed = this.#failed.get(text);
+		if (failed !== undefined && now - failed < BASE_RETRY_MS) return answer(false);
+		let wait: BaseWait = {
+			key: { ...key },
+			repository: { ...repository },
+			at: now,
+			documents: new Set(),
+		};
+		tell(wait.documents);
+		this.#waits.set(text, wait);
+		return answer(true);
+	}
+
+	/** The builds waiting for a builder, oldest first. */
+	waiting(): BaseWait[] {
+		return [...this.#waits.values()].toSorted((a, b) => a.at - b.at);
+	}
+
+	/**
+	 * `wait`'s build can't be built now, as its repository can't be read: it waits no more, and isn't
+	 * asked for again for `BASE_RETRY_MS`.
+	 */
+	unbuildable(wait: BaseWait) {
+		let text = keyText(wait.key);
+		if (this.#waits.get(text) !== wait) return;
+		this.#waits.delete(text);
+		this.#failed.set(text, this.now());
+	}
+
+	/** A builder took `wait`'s build, under builder lease `lease`. */
+	take(wait: BaseWait, lease: string) {
+		this.#waits.delete(keyText(wait.key));
+		this.#building.set(lease, {
+			key: wait.key,
+			repository: wait.repository,
+			documents: wait.documents,
+		});
+	}
+
+	/** A builder read back after a restart holds builder `lease`'s build. */
+	restore(lease: BuilderLeaseRecord) {
+		if (this.#building.has(lease.id)) return;
+		this.#building.set(lease.id, {
+			key: { repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
+			repository: { owner: lease.repositoryOwner, name: lease.repositoryName },
+			documents: new Set(),
+		});
+	}
+
+	/** What builder lease `lease` builds, if a builder holds it. */
+	building(lease: string): BaseKey | undefined {
+		return this.#building.get(lease)?.key;
+	}
+
+	/**
+	 * Builder lease `lease`'s build ended: with its base recorded (`recorded`), with none, or with
+	 * its machine lost. A lost one's build waits for another builder, with whoever waited on it; one
+	 * that left no base isn't asked for again for `BASE_RETRY_MS`. Returns the documents that waited
+	 * on it with no base to start from.
+	 */
+	ended(lease: string, how: "recorded" | "none" | "lost"): string[] {
+		let held = this.#building.get(lease);
+		if (!held) return [];
+		this.#building.delete(lease);
+		let text = keyText(held.key);
+		if (how === "lost") {
+			if (!this.#waits.has(text)) {
+				this.#waits.set(text, { ...held, at: this.now() });
+			}
+			return [];
+		}
+		if (how === "none") this.#failed.set(text, this.now());
+		else this.#failed.delete(text);
+		return [...held.documents];
+	}
+}

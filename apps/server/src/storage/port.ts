@@ -18,6 +18,9 @@ import type {
 	BackgroundJobCursor,
 	BackgroundJobDetail,
 	BackgroundJobPage,
+	BaseBuild,
+	BaseRecorded,
+	BuilderLeaseRecord,
 	CancelBackgroundJob,
 	ChannelAgent,
 	ChannelArchive,
@@ -121,6 +124,7 @@ import type {
 	SessionCredentials,
 	SettleBackgroundJob,
 	SignedOut,
+	SnapshotBase,
 	StagedChatAttachments,
 	StartResearchWorkspace,
 	StartResearchWorkspaceResult,
@@ -397,6 +401,42 @@ export interface MachineStore {
 		runner: { key: string; document: string; userId: string },
 		now: Date,
 	): Promise<boolean>;
+	/**
+	 * Lease a live, unleased, unspent pool machine that isn't draining, has a registered helper key
+	 * and still has `tokenHash` as its token, as the builder of `builder`, from `now`, written under
+	 * `lease` with the builder lease itself: true only for the call that leased it, false for anything
+	 * else. A machine leased so is never leased again, as a runner or a builder.
+	 */
+	leaseBuilder(
+		lease: Lease,
+		builder: BuilderLeaseRecord,
+		now: Date,
+		tokenHash: Uint8Array,
+	): Promise<boolean>;
+	/** The builder lease `id`, if one was written. */
+	builderLease(id: string): Promise<BuilderLeaseRecord | undefined>;
+	/**
+	 * Record `base` for its builder lease, written under `lease`, only while that builder lease is
+	 * unexpired at `now` and as storage's own clock reads it as it writes, its machine is still its
+	 * builder, unspent and unrevoked, with `tokenHash` still its token, and `base` names the lease's
+	 * repository, OS, image, machine and key: `recorded` for the one call that wrote it, `already`
+	 * once its lease has a base, `refused` otherwise. One base per builder lease, ever.
+	 */
+	recordBase(
+		lease: Lease,
+		base: SnapshotBase,
+		now: Date,
+		tokenHash: Uint8Array,
+	): Promise<BaseRecorded>;
+	/**
+	 * The base a Planner of `repositoryId` on `os` and `image` starts from: the last recorded with
+	 * its repository's setup, else the last recorded as a plain clone; none if none was recorded.
+	 */
+	currentBase(repositoryId: string, os: PoolOs, image: string): Promise<SnapshotBase | undefined>;
+	/** The base `id`, if it was recorded, whatever base is current now. */
+	base(id: string): Promise<SnapshotBase | undefined>;
+	/** Every builder lease, with its base if one was recorded, and whether it is open at `now`. */
+	baseBuilds(now: Date): Promise<BaseBuild[]>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/**

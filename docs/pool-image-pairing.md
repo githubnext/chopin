@@ -118,3 +118,7 @@ Each server slot signs at most 1,000 pair challenges in a burst, then 20 per sec
 Pair nonces start with 0–4. Key registration nonces start with 5–9. Chopin keeps accepted pair nonces and all issued key registration nonces for six hours and five minutes after the challenge expires. Expired entries don't count against the live cap. At full issuance, about 150,000 key entries can age through the live window and quarantine.
 
 Register the key before the connector takes work. There is no re-enrollment after the first lease. If a leased machine tries either key registration request, Chopin revokes it and ends its work as it would for a lost VM. Before the first lease, a fresh proof for the same key can recover a lost `204` without changing the key. Use a new challenge for that retry; a consumed challenge never works again. Don't re-enroll when a connector with a registered key restarts after taking work.
+
+## What's next
+
+To see how Chopin builds each repository's base on a paired machine with a registered key, see [Build repository bases on pool builders](pool-image-bases.md).

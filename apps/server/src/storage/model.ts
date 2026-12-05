@@ -379,6 +379,11 @@ export type StoredMachine = {
 	 * (`runnerKey`), its document, and who asked for the work that leased it, and when.
 	 */
 	lease?: MachineLease;
+	/**
+	 * The builder lease a pool machine is leased as instead, set once (`MachineStore.leaseBuilder`):
+	 * it runs one base build and no document's work.
+	 */
+	builder?: { id: string; at: Date };
 	/** When this pool machine was spent: it admits nothing again, ever. */
 	spentAt?: Date;
 	/**
@@ -411,6 +416,60 @@ export type PlannerRecord =
 	& Pick<StoredMachine, "plannerTurnId" | "plannerSaved" | "plannerJobs" | "plannerUnsaved">;
 /** What a pool machine is leased as: one document's runner. */
 export type MachineLease = { key: string; document: string; userId: string; at: Date };
+/**
+ * A pool machine's lease to build one repository's base, for one OS and one pool image: the base's
+ * id, chosen as it is leased, and the helper key that must sign it. It ends at `expiresAt`.
+ */
+export type BuilderLeaseRecord = {
+	id: string;
+	machineId: string;
+	baseId: string;
+	repositoryId: string;
+	/** The repository's owner and name as Chopin last knew them, for its builder to clone it by. */
+	repositoryOwner: string;
+	repositoryName: string;
+	/** The commit it builds: the default branch's head as the App read it when it was leased. */
+	commit: string;
+	os: PoolOs;
+	image: string;
+	/** The key ID of the machine's registered helper key. */
+	keyId: string;
+	leasedAt: Date;
+	expiresAt: Date;
+};
+/**
+ * A repository's base, as a builder's helper signed it: a plain clone (`clone-only`, where the
+ * repository's setup failed) or a clone with its setup done (`blueprint`).
+ */
+export type SnapshotBase = {
+	id: string;
+	builderLease: string;
+	repositoryId: string;
+	os: PoolOs;
+	image: string;
+	kind: "blueprint" | "clone-only";
+	/** The helper's digest of the base image, as it signed it. */
+	digest: string;
+	/**
+	 * The id the snapshot engine gave the base from its content (`base-<32 hex>`), by which a wake
+	 * finds it under the base's prefix. Two builds of the same content share it.
+	 */
+	contentId: string;
+	/** The SHA-256 of the base's image, and of its compact form, as the engine published them. */
+	rawSha256: string;
+	compactSha256: string;
+	machineId: string;
+	keyId: string;
+	recordedAt: Date;
+};
+/** What recording a base came to: recorded now, recorded before for its lease, or refused. */
+export type BaseRecorded = "recorded" | "already" | "refused";
+/**
+ * A builder lease and how its build came out: the base recorded for it, if any, and whether it is
+ * still open, so its builder may still write under its base's prefix (unexpired, and its machine
+ * still its builder, unspent and unrevoked).
+ */
+export type BaseBuild = { lease: BuilderLeaseRecord; base?: SnapshotBase; open: boolean };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;

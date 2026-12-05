@@ -530,6 +530,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - A name starting with `_`, such as a repository's bases, is never a document's.
   - On an account with a hierarchical namespace, it deletes the files first, then the empty folders, deepest first, and the document's own folder last. A folder that something was written to since stays.
   - An archived document's files stay. Nothing is deleted for age.
+- **Repository bases:** with `SNAPSHOT_IMAGES=on`, each repository's bases go under `REPOSITORY/_bases/BASE_ID/`, where `REPOSITORY` is the repository's ID and `BASE_ID` the base's. The pool machine that builds a base writes it, and the sweep never deletes it. See [Build repository bases on pool builders](pool-image-bases.md).
 
 #### What's next
 

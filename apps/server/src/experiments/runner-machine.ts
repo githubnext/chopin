@@ -12,6 +12,10 @@
  * stays in its state (`pending`) until its caller says it is done (`effect-done`), as a controller
  * reconciles until its work is done: one that failed is still owed, and is carried out again. A
  * runner is spent only once storage says so.
+ *
+ * A spare may instead be leased as a builder (`BuilderLease`): it runs one base build of a
+ * repository, for no document, and is spent once that build ends. A builder never takes a launch,
+ * and a runner never becomes a builder, since nothing returns to spare.
  */
 
 /**
@@ -49,18 +53,36 @@ export const POOL_RUNNER_RECOVERY_MS = 2 * 60_000;
  * deadline is to its rollout.
  */
 export const POOL_RUNNER_START_DEADLINE_MS = 10 * 60_000;
+/**
+ * How long a builder's lease lasts: no base is recorded from it after that, so a builder whose
+ * build is still going then is let go, as its build can come to nothing.
+ */
+export const POOL_BUILDER_LIFE_MS = 60 * 60_000;
 
 export type RunnerVm = "spare" | "open" | "closing" | "spent";
-export type CloseWhy = "idle" | "max-life" | "needs-change" | "drain" | "gone" | "start-deadline";
+export type CloseWhy =
+	| "idle"
+	| "max-life"
+	| "needs-change"
+	| "drain"
+	| "gone"
+	| "start-deadline"
+	/** A builder's one base build ended. */
+	| "built";
 export type Gone = "lost" | "revoked" | "away";
 export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 
 /** Whose runner a VM is: its runner key, document and requester. */
 export type RunnerLease = { key: string; document: string; userId: string };
 
+/** A builder's lease: the id of the one base build it was leased for, and when. */
+export type BuilderLease = { id: string; at: number };
+
 export type RunnerState = {
 	vm: RunnerVm;
 	lease?: RunnerLease & { at: number };
+	/** Leased as a builder instead (never with `lease`): no document's runner, ever. */
+	builder?: BuilderLease;
 	closeWhy?: CloseWhy;
 	gone?: Gone;
 	connected: boolean;
@@ -151,6 +173,8 @@ export type RunnerEvent =
 	| { type: "connected" }
 	| { type: "disconnected" }
 	| { type: "lease"; key: string; document: string; userId: string; kind: "planner" | "run" }
+	/** A spare leased as a builder, for the base build of builder lease `builder`. */
+	| { type: "lease"; kind: "builder"; builder: string }
 	| { type: "admit"; kind: "planner" | "run" }
 	/**
 	 * A launch found running there that this process didn't admit, as after a restart: it counts,
@@ -164,6 +188,11 @@ export type RunnerEvent =
 	| { type: "planner-attached"; saved: boolean; turn?: "running" | "idle" }
 	| { type: "run-started" }
 	| { type: "run-ended" }
+	/**
+	 * Its connector says a builder's build ended without making a base: it closes as a start that
+	 * failed does, so the pool's scaler holds off as for any VM where work can't start.
+	 */
+	| { type: "build-failed" }
 	| { type: "turn-asked" }
 	/**
 	 * A turn of its Planner is about to be sent: held (`hold-turn`) where the runner starts nothing
@@ -328,8 +357,8 @@ export type PendingEffect =
  */
 export type RunnerEffect =
 	| PendingEffect
-	/** Its lease, written to storage before the step is committed. */
-	| { type: "persist-lease"; lease?: RunnerLease }
+	/** Its lease, written to storage before the step is committed: a runner's, or a builder's. */
+	| { type: "persist-lease"; lease?: RunnerLease; builder?: string }
 	/** The server's drain mark, written to storage before the step is committed. */
 	| { type: "persist-drain"; draining: boolean }
 	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
@@ -363,9 +392,17 @@ export type RunnerEffect =
 	| { type: "released"; document?: string }
 	/**
 	 * It closed, once in its life, for `why`: what the server's log says of it, with how long ago
-	 * it was leased and its Planner last attached there (none if it never did).
+	 * it was leased and its Planner last attached there (none if it never did). A builder names its
+	 * builder lease instead of a document.
 	 */
-	| { type: "closed"; why: CloseWhy; document: string; leasedMs: number; attachedMs?: number }
+	| {
+		type: "closed";
+		why: CloseWhy;
+		document?: string;
+		builder?: string;
+		leasedMs: number;
+		attachedMs?: number;
+	}
 	| { type: "announce"; document?: string }
 	| { type: "answer"; status: 204 | 409; error?: "machine-leased" | "machine-not-drained" };
 
@@ -406,6 +443,8 @@ export function spareRunner(connected = false): RunnerState {
 /** A pool VM as storage keeps it: what a restart reads back. */
 export type PersistedRunner = {
 	lease?: { key: string; document: string; userId: string; at: number };
+	/** Its builder lease, where it was leased as a builder instead. */
+	builder?: BuilderLease;
 	spent: boolean;
 	draining: boolean;
 	/** Its connector is connected to this process now. */
@@ -424,12 +463,25 @@ export type PersistedRunner = {
  * conservatively: why a runner was closing, a copy being ended, or what a gone one still held, is
  * kept nowhere, so a live runner comes back open, away from now if not connected, and with a
  * Planner it may still have there: that copy is ended again (an idempotent end) before it may be
- * spent, as a Kubernetes finalizer runs again after a restart.
+ * spent, as a Kubernetes finalizer runs again after a restart. A builder comes back a builder, with
+ * no Planner, its build taken as still running there until its machine says it ended or is gone.
  */
 export function restore(persisted: PersistedRunner, now: number): RunnerState {
 	let state = spareRunner(persisted.connected);
 	state.draining = persisted.draining;
 	if (!persisted.connected) state.awaySince = now;
+	if (persisted.builder) {
+		state.builder = { ...persisted.builder };
+		if (persisted.spent) {
+			state.vm = "spent";
+			return state;
+		}
+		state.vm = "open";
+		state.runs = 1;
+		state.started = true;
+		state.loadedAt = now;
+		return state;
+	}
 	if (persisted.lease) state.lease = { ...persisted.lease };
 	if (persisted.spent) {
 		state.vm = "spent";
@@ -451,9 +503,12 @@ export function restore(persisted: PersistedRunner, now: number): RunnerState {
 	return state;
 }
 
-/** Whether a VM is its document's live runner: leased, not spent (a gone one too, until spent). */
+/**
+ * Whether a VM is its document's live runner, or a live builder: leased, not spent (a gone one
+ * too, until spent).
+ */
 export function live(state: RunnerState): boolean {
-	return !!state.lease && state.vm !== "spent";
+	return (!!state.lease || !!state.builder) && state.vm !== "spent";
 }
 
 /** Whether focus on its document keeps a VM awake: open and connected, draining or not. */
@@ -461,9 +516,9 @@ export function awake(state: RunnerState): boolean {
 	return state.vm === "open" && !state.gone;
 }
 
-/** Whether a VM takes a new launch of its document now: open, not draining, not gone. */
+/** Whether a VM takes a new launch of its document now: open, not draining, not gone, no builder. */
 export function admits(state: RunnerState): boolean {
-	return state.vm === "open" && !state.draining && !state.gone;
+	return state.vm === "open" && !state.draining && !state.gone && !state.builder;
 }
 
 export function canTransmitTurn(state: RunnerState): boolean {
@@ -493,10 +548,24 @@ export function runnerCloseWhy(state: RunnerState): CloseWhy | undefined {
 	return state.vm === "closing" || state.vm === "spent" ? state.closeWhy : undefined;
 }
 
-/** Whose live runner a VM is, if it is one. */
+/** Whose live runner a VM is, if it is one: never a builder's. */
 export function runnerLease(state: RunnerState): RunnerLease | undefined {
 	if (!live(state) || !state.lease) return undefined;
 	return { key: state.lease.key, document: state.lease.document, userId: state.lease.userId };
+}
+
+/** The builder lease a VM is the live builder of, if it is one. */
+export function builderOf(state: RunnerState): string | undefined {
+	return live(state) ? state.builder?.id : undefined;
+}
+
+/**
+ * Whether a VM holds builder lease `id` now: leased as its builder, open or closing, its spend not
+ * owed, and not gone. What a builder's report is checked against.
+ */
+export function builds(state: RunnerState, id: string): boolean {
+	return state.builder?.id === id && (state.vm === "open" || state.vm === "closing")
+		&& !spending(state) && !state.gone;
 }
 
 /** The document a VM is the live runner of, if it is one. */
@@ -652,6 +721,13 @@ function observe(
 	if (facts.connected !== state.connected) {
 		hear({ type: facts.connected ? "connected" : "disconnected" });
 	}
+	// A builder has no document's work to observe: only its machine revoked ends its build.
+	if (state.builder) {
+		if (state.vm !== "spent" && !state.gone && facts.revoked) {
+			hear({ type: "gone", why: "revoked" });
+		}
+		return { state, effects };
+	}
 	if (!state.lease || state.vm === "spent") return { state, effects };
 	// Its Planner's person's sign-in, which its Planner runs on.
 	if (facts.signedIn === (state.signedOutSince !== undefined)) {
@@ -766,7 +842,7 @@ export function step(
 	};
 	/** Spent, once nothing of its document holds anything live here. */
 	let spend = () => {
-		if (state.vm === "spent" || !state.lease || spending(state)) return;
+		if (state.vm === "spent" || !state.lease && !state.builder || spending(state)) return;
 		// Read back after a restart: what still runs there may not be adopted yet, unless it is gone.
 		if (
 			!state.gone && state.loadedAt !== undefined && now - state.loadedAt < POOL_RUNNER_RECOVERY_MS
@@ -835,6 +911,13 @@ export function step(
 		case "lease":
 			if (state.vm !== "spare" || !state.connected || state.draining || state.gone) break;
 			state.vm = "open";
+			if (event.kind === "builder") {
+				// Its one build, which ends it.
+				state.builder = { id: event.builder, at: now };
+				state.runs = 1;
+				effects.push({ type: "persist-lease", builder: event.builder }, { type: "announce" });
+				break;
+			}
 			state.lease = { key: event.key, document: event.document, userId: event.userId, at: now };
 			effects.push({ type: "persist-lease" });
 			if (event.kind === "planner") {
@@ -896,6 +979,8 @@ export function step(
 		case "run-ended":
 			if (state.runs === 0) break;
 			state.runs--;
+			// A builder's one build ended: it closes and is spent at once, never waiting out a release.
+			if (state.builder && state.vm === "open") close("built");
 			spend();
 			break;
 		case "turn-asked":
@@ -969,12 +1054,20 @@ export function step(
 			if (state.vm === "spent") break;
 			// Away past the recovery time: gone.
 			if (
-				state.lease && !state.gone && !state.connected && state.awaySince !== undefined
-				&& now - state.awaySince >= POOL_RUNNER_RECOVERY_MS
+				(state.lease || state.builder) && !state.gone && !state.connected
+				&& state.awaySince !== undefined && now - state.awaySince >= POOL_RUNNER_RECOVERY_MS
 			) {
 				return step(state, { type: "gone", why: "away" }, now, releaseMs);
 			}
 			if (lifeUp()) break;
+			// A builder whose lease has ended: what it still builds can't be recorded.
+			if (
+				state.builder && state.vm === "open" && now - state.builder.at >= POOL_BUILDER_LIFE_MS
+			) {
+				state.runs = 0;
+				close("max-life");
+				break;
+			}
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
 			// copy ends and its document takes a fresh VM, saying so. Not while the machine is away: a
 			// miss counts against its document and the pool, and it may only be changing connections.
@@ -1083,7 +1176,7 @@ export function step(
 			break;
 		case "gone":
 			if (state.vm === "spent" || state.gone) break;
-			if (!state.lease) {
+			if (!state.lease && !state.builder) {
 				// A spare that goes serves nobody: it is spent.
 				state.gone = event.why;
 				oweSpend();
@@ -1095,6 +1188,13 @@ export function step(
 			if (state.vm === "open") state.vm = "closing";
 			state.queued = false;
 			delete state.quietSince;
+			if (state.builder) {
+				// Its build went with it: nothing of a document's to end or report.
+				state.runs = 0;
+				effects.push({ type: "announce" });
+				spend();
+				break;
+			}
 			effects.push({ type: "requeue-or-report" });
 			// What its Planner hadn't saved goes with it, said, as its record here knows it, read back
 			// after a restart included.
@@ -1136,6 +1236,11 @@ export function step(
 		case "start-failed":
 			if (startingHere()) startMissed("start-failed");
 			break;
+		case "build-failed":
+			if (!state.builder || state.vm !== "open" || state.gone) break;
+			state.runs = 0;
+			close("start-deadline");
+			break;
 		case "start-fault":
 			if (startingHere()) state.startFault = true;
 			break;
@@ -1171,14 +1276,23 @@ export function step(
 	else delete state.quietSince;
 	state.stopping = stopping();
 	state.copies = state.pending.filter(endsCopy).length;
-	if (from.vm === "open" && state.vm === "closing" && state.lease && state.closeWhy) {
-		effects.push({
-			type: "closed",
-			why: state.closeWhy,
-			document: state.lease.document,
-			leasedMs: now - state.lease.at,
-			...state.attachedAt === undefined ? {} : { attachedMs: now - state.attachedAt },
-		});
+	if (from.vm === "open" && state.vm === "closing" && state.closeWhy) {
+		if (state.lease) {
+			effects.push({
+				type: "closed",
+				why: state.closeWhy,
+				document: state.lease.document,
+				leasedMs: now - state.lease.at,
+				...state.attachedAt === undefined ? {} : { attachedMs: now - state.attachedAt },
+			});
+		} else if (state.builder) {
+			effects.push({
+				type: "closed",
+				why: state.closeWhy,
+				builder: state.builder.id,
+				leasedMs: now - state.builder.at,
+			});
+		}
 	}
 	// What its caller needs to carry an effect out, so it reads nothing of the state itself.
 	let lease = state.lease ?? from.lease;

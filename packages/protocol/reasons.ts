@@ -329,6 +329,17 @@ export const NOTICES = {
 	"moved-off": () =>
 		"Chopin moved this session off its machine. Its next reply starts on another one.",
 	/**
+	 * Its repository's base was built without its setup, as the setup's step number `step` failed
+	 * with exit code `exitCode`: new sessions start from a plain clone.
+	 */
+	"base-setup-failed": (step: number, exitCode: number) =>
+		`Chopin couldn't prepare this repository: step ${step} of its setup failed (exit ${exitCode}). `
+		+ "New sessions start from a plain clone of the repository until its setup is fixed.",
+	/** Its repository's base was built without its setup, as the setup didn't finish in time. */
+	"base-setup-timed-out": () =>
+		"Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start "
+		+ "from a plain clone of the repository until its setup is fixed.",
+	/**
 	 * Its runner let it go after waiting, as for an idle one, for `login`, whose sign-in it runs on,
 	 * to sign in to Chopin again, at `origin`, the server's configured one.
 	 */
