@@ -158,7 +158,7 @@ describe("signed objects", () => {
 		expect(refusal("x".repeat(20_000), trusted, "record", 1_000)).toBe("too-large");
 	});
 
-	test("an object has one accepted envelope: any other encoding of the same bytes is refused as malformed", () => {
+	test("each payload and signature byte string has one accepted encoding: any other text for the same bytes is refused as malformed", () => {
 		let key = signer(freshPem());
 		let trusted = trustedKeys([key.publicKey]);
 		let envelope = key.sign("pair", 2_000, { nonce: "n1" });
