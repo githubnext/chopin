@@ -8,6 +8,7 @@ import {
 	POOL_CHOICE,
 } from "@chopin/protocol/connector";
 import { maskedTokens } from "@chopin/protocol/secret-text";
+import { GitHubTokenError } from "../github/client";
 import { NOTICES } from "@chopin/protocol/reasons";
 import { wakePlanner } from "../chat/wake";
 import { poolServer } from "../testing/pool-runners";
@@ -2850,6 +2851,49 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			let m2 = await env.connectPool("pool-2");
 			await env.runtime.plannerUsed(doc, true, "U_member");
 			expect(told(await m2.poll([]))).toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("waits as a signed-out one does when GitHub refuses its person's sign-in as it starts: no missed start, and its runner goes 30 minutes on, saying why", async () => {
+		// GitHub refuses every refresh: the person revoked Chopin's authorization, or it expired.
+		let env = await poolServer({
+			refresh: async () => {
+				throw new GitHubTokenError("The refresh token was revoked", 401, true);
+			},
+		});
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(told(await m1.poll([]))).toEqual([doc]);
+			// rival's GitHub token is due for its refresh as their Planner asks for its credential.
+			env.logins.skewMs = 8 * 60 * 60_000;
+			let refused = await env.req("POST", "/api/connector/planner", {
+				token: m1.token,
+				body: { document: doc },
+			});
+			expect(refused.status).toBe(409);
+			expect((await refused.json()).error).toBe("requester-sign-in-required");
+			env.logins.skewMs = 0;
+			// The refusal ended their sign-in here, which the runner sees as the pool settles.
+			await tick(env);
+			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
+				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
+				let demand = await tick(env);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
+				expect(demand.startBreaker).toEqual({ state: "closed" });
+			}
+			expect(env.notices).toEqual([]);
+			env.advance(1_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "idle" });
+			expect(env.notices).toEqual([[
+				doc,
+				"This session let its machine go because @rival isn't signed in to Chopin, and it runs on "
+				+ "their sign-in. Send a message to start it again.",
+			]]);
 		} finally {
 			await env.cleanup();
 		}
