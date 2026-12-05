@@ -99,5 +99,94 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("keeps one pending refusal per person until an answer from after it began settles it, a refusal is recorded, or they sign in again", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				let refusals = storage.githubRefusals;
+				let later = (ms: number) => new Date(AT.getTime() + ms);
+				let mine = async () =>
+					(await refusals.pendingPeople()).filter(found => found.userId === id);
+				expect(await refusals.pending(id)).toBeUndefined();
+				await refusals.pend(id, AT, "GitHub didn't answer");
+				// The first one stands: a second says nothing the first didn't.
+				await refusals.pend(id, later(1_000), "storage didn't answer");
+				expect(await refusals.pending(id)).toEqual({ since: AT, cause: "GitHub didn't answer" });
+				expect(await mine()).toEqual([{ userId: id, since: AT, cause: "GitHub didn't answer" }]);
+				// GitHub taking their authorization before it began says nothing about it.
+				await refusals.settle(id, later(-1));
+				expect(await refusals.pending(id)).toBeDefined();
+				await refusals.settle(id, AT);
+				expect(await refusals.pending(id)).toBeUndefined();
+				expect(await mine()).toEqual([]);
+
+				// A recorded refusal ends it, and none is pending while they stay refused.
+				await refusals.pend(id, later(2_000), "GitHub didn't answer");
+				expect(await refusals.refuse(id, later(3_000), SIGNED_IN)).toBe(true);
+				expect(await refusals.pending(id)).toBeUndefined();
+				await refusals.pend(id, later(4_000), "GitHub didn't answer");
+				expect(await refusals.pending(id)).toBeUndefined();
+
+				// Signing in again is GitHub authorizing them anew: it ends one begun before it.
+				await refusals.signedIn(id, later(5_000));
+				await refusals.pend(id, later(6_000), "GitHub didn't answer");
+				await refusals.signedIn(id, later(5_500));
+				expect(await refusals.pending(id)).toEqual({
+					since: later(6_000),
+					cause: "GitHub didn't answer",
+				});
+				await refusals.signedIn(id, later(7_000));
+				expect(await refusals.pending(id)).toBeUndefined();
+				expect(await refusals.refusedAt(id)).toBeUndefined();
+
+				// What Chopin asked before their latest sign-in says nothing about them now.
+				await refusals.pend(id, later(6_500), "GitHub didn't answer");
+				expect(await refusals.pending(id)).toBeUndefined();
+
+				let unknown = `U_${crypto.randomUUID()}`;
+				await refusals.pend(unknown, AT, "GitHub didn't answer");
+				expect(await refusals.pending(unknown)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("records a pending refusal as a refusal only in place of the very one listed, while the lease is held, and says both in one read", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				let lease = (await storage.leases.acquire(`writer-${id}`, "refusals", 60_000))!;
+				let refusals = storage.githubRefusals;
+				expect(await refusals.status(id)).toEqual({});
+				await refusals.pend(id, AT, "GitHub didn't answer");
+				expect(await refusals.status(id)).toEqual({
+					pending: { since: AT, cause: "GitHub didn't answer" },
+				});
+				// One pending since another time isn't the one listed.
+				expect(await refusals.refusePending(id, LATER, LATER, lease)).toBe(false);
+				expect(await refusals.refusedAt(id)).toBeUndefined();
+				// A lease another process took since records nothing.
+				await expect(
+					refusals.refusePending(id, AT, LATER, { ...lease, fencing: lease.fencing + 1 }),
+				)
+					.rejects.toMatchObject({ failure: "unavailable" });
+				expect(await refusals.refusedAt(id)).toBeUndefined();
+				expect(await refusals.refusePending(id, AT, LATER, lease)).toBe(true);
+				expect(await refusals.status(id)).toEqual({ refusedAt: LATER });
+				// Settled meanwhile: nothing is pending to record.
+				await refusals.signedIn(id, SIGNED_IN_AGAIN);
+				await refusals.pend(id, new Date(SIGNED_IN_AGAIN.getTime() + 1), "GitHub didn't answer");
+				await refusals.settle(id, LATER);
+				expect(
+					await refusals.refusePending(id, new Date(SIGNED_IN_AGAIN.getTime() + 1), LATER, lease),
+				).toBe(false);
+				expect(await refusals.status(id)).toEqual({});
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }

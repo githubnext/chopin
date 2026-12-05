@@ -31,7 +31,9 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 							last_refused_at = GREATEST(
 								COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
 								EXCLUDED.last_refused_at
-							)
+							),
+							pending_since = NULL,
+							pending_cause = NULL
 						WHERE github_refusals.signed_in_at IS NULL
 							OR github_refusals.signed_in_at <= ${signedInAt}
 						RETURNING user_id
@@ -97,8 +99,94 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 					-- The refusal it lifts is still when GitHub last refused them.
 					last_refused_at = COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
 					refused_at = NULL,
-					signed_in_at = GREATEST(github_refusals.signed_in_at, EXCLUDED.signed_in_at)
+					signed_in_at = GREATEST(github_refusals.signed_in_at, EXCLUDED.signed_in_at),
+					pending_since = CASE
+						WHEN github_refusals.pending_since <= EXCLUDED.signed_in_at THEN NULL
+						ELSE github_refusals.pending_since
+					END,
+					pending_cause = CASE
+						WHEN github_refusals.pending_since <= EXCLUDED.signed_in_at THEN NULL
+						ELSE github_refusals.pending_cause
+					END
 			`;
+		});
+	}
+	pend(userId: string, at: Date, cause: string) {
+		return this.run("record a GitHub refusal Chopin couldn't confirm", async () => {
+			await this.sql`
+				INSERT INTO github_refusals (user_id, pending_since, pending_cause)
+				SELECT id, ${at}, ${cause} FROM users WHERE id = ${userId}
+				ON CONFLICT (user_id) DO UPDATE SET
+					pending_since = EXCLUDED.pending_since,
+					pending_cause = EXCLUDED.pending_cause
+				WHERE github_refusals.refused_at IS NULL AND github_refusals.pending_since IS NULL
+					AND (github_refusals.signed_in_at IS NULL
+						OR github_refusals.signed_in_at <= EXCLUDED.pending_since)
+			`;
+		});
+	}
+	pending(userId: string) {
+		return this.run("read a GitHub refusal Chopin couldn't confirm", async () => {
+			let [row] = await this.sql<{ since: Date | string; cause: string | null }[]>`
+				SELECT pending_since AS since, pending_cause AS cause FROM github_refusals
+				WHERE user_id = ${userId} AND pending_since IS NOT NULL
+			`;
+			return row ? { since: new Date(row.since), cause: row.cause ?? "" } : undefined;
+		});
+	}
+	status(userId: string) {
+		return this.run("read whether GitHub refused an authorization or it is pending", async () => {
+			let [row] = await this.sql<
+				{ refusedAt: Date | string | null; since: Date | string | null; cause: string | null }[]
+			>`
+				SELECT refused_at AS "refusedAt", pending_since AS since, pending_cause AS cause
+				FROM github_refusals WHERE user_id = ${userId}
+			`;
+			return {
+				...(row?.refusedAt ? { refusedAt: new Date(row.refusedAt) } : {}),
+				...(row?.since ? { pending: { since: new Date(row.since), cause: row.cause ?? "" } } : {}),
+			};
+		});
+	}
+	settle(userId: string, authorizedAt: Date) {
+		return this.run("end a GitHub refusal Chopin couldn't confirm", async () => {
+			await this.sql`
+				UPDATE github_refusals SET pending_since = NULL, pending_cause = NULL
+				WHERE user_id = ${userId} AND pending_since <= ${authorizedAt}
+			`;
+		});
+	}
+	refusePending(userId: string, since: Date, at: Date, lease?: Lease) {
+		return this.run(
+			"record a GitHub refusal Chopin couldn't confirm in time",
+			() =>
+				this.sql.begin(async transaction => {
+					if (lease) {
+						await this.assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable("recording a refusal needs the writer lease", err);
+						});
+					}
+					let refused = await transaction<{ userId: string }[]>`
+					UPDATE github_refusals
+					SET refused_at = ${at}, pending_since = NULL, pending_cause = NULL
+					WHERE user_id = ${userId} AND pending_since = ${since}
+					RETURNING user_id AS "userId"
+				`;
+					return refused.length > 0;
+				}),
+		);
+	}
+	pendingPeople() {
+		return this.run("list GitHub refusals Chopin couldn't confirm", async () => {
+			let rows = await this.sql<{ userId: string; since: Date | string; cause: string | null }[]>`
+				SELECT user_id AS "userId", pending_since AS since, pending_cause AS cause
+				FROM github_refusals WHERE pending_since IS NOT NULL ORDER BY pending_since, user_id
+			`;
+			return rows.map(row => ({
+				userId: row.userId,
+				since: new Date(row.since),
+				cause: row.cause ?? "",
+			}));
 		});
 	}
 }

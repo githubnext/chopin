@@ -5089,6 +5089,62 @@ test("an MCP call made for someone signed in relies on their sign-in's check alo
  * sign-in, an open Chopin, the list, or an organization the App says he is in vouches for him, and
  * nothing else does.
  */
+test("no token is minted for a person while GitHub's answer about their authorization is pending, though one minted before still works, until GitHub answers", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, { app });
+	let { runtime, auth, clock } = world;
+	let { id, claim, machine } = await bobsRunOnPool(world);
+	let early = await machine("/api/connector/mcp-token", { run: claim.runToken });
+	expect(early.token).toStartWith("chopin_mcp_");
+	let pendingSince = new Date(Date.now() + clock.offset);
+	await auth.storage.githubRefusals.pend("bob", pendingSince, "GitHub didn't answer");
+	let unavailable = {
+		error: "unavailable",
+		message: expect.stringContaining("GitHub couldn't confirm bob's authorization of Chopin"),
+	};
+	expect(await machine("/api/connector/mcp-token", { run: claim.runToken })).toEqual(unavailable);
+	expect(
+		await machine("/api/connector/github-token", {
+			repository: "org/repo",
+			purpose: "run",
+			run: id,
+		}),
+	).toEqual(unavailable);
+	// What was minted before goes on working until it is renewed.
+	clock.offset += 30_000;
+	expect(await runtime.mcpCaller(early.token)).toBeDefined();
+	await auth.storage.githubRefusals.settle("bob", new Date(Date.now() + clock.offset));
+	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
+		.toStartWith("chopin_mcp_");
+});
+
+test("a GitHub token minted while GitHub's answer about its person became pending is revoked, not handed out", async () => {
+	let { app, revoked } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, { app });
+	let { auth, clock } = world;
+	let { id, machine } = await bobsRunOnPool(world);
+	let token = app.token.bind(app);
+	let given: string[] = [];
+	app.token = async (...args) => {
+		let minted = await token(...args);
+		given.push(minted.token);
+		await auth.storage.githubRefusals.pend(
+			"bob",
+			new Date(Date.now() + clock.offset),
+			"GitHub didn't answer",
+		);
+		return minted;
+	};
+	let answer = await machine("/api/connector/github-token", {
+		repository: "org/repo",
+		purpose: "run",
+		run: id,
+	});
+	expect(answer.error).toBe("unavailable");
+	expect(given).toHaveLength(1);
+	expect(await revokedSoon(revoked, given)).toEqual(given);
+});
+
 test("no token is minted for a person whose authorization GitHub revoked, until they sign in again", async () => {
 	const HISTORIES = ["signed in", "signed out", "refused", "refused, then signed in"] as const;
 	const ADMISSIONS = ["everyone", "listed", "member", "unsure", "removed"] as const;
