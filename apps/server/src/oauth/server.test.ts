@@ -2132,4 +2132,36 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		expect(large.status).toBe(413);
 		expect(large.headers.get("content-type")).toStartWith("text/html");
 	});
+
+	it("answers a forgotten grant's code and refresh token invalid_grant, and never revives it", async () => {
+		let { register, connect, handle, refresh, mcp, auth, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		expect(
+			(await handle("/oauth/revoke", form({ client_id: clientId, token: tokens.refresh_token })))
+				.status,
+		)
+			.toBe(200);
+		clock.advance(1_000);
+		expect(await auth.oauth!.sweep()).toBeGreaterThanOrEqual(1);
+		expect(await (await refresh(clientId, tokens.refresh_token)).json()).toMatchObject({
+			error: "invalid_grant",
+		});
+		let replayed = await handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code: tokens.code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+			}),
+		);
+		expect(await replayed.json()).toMatchObject({ error: "invalid_grant" });
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+		// A new approval of the same app is a new grant, under a new id.
+		let again = await connect(clientId);
+		expect(again.refresh_token.slice(0, 46)).not.toBe(tokens.refresh_token.slice(0, 46));
+		expect((await mcp(again.access_token, LIST)).status).toBe(200);
+	});
 });
