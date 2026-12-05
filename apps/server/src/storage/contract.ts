@@ -271,38 +271,57 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
-		it("deletes a login only where GitHub's refusal of its person still stands and covers it, while the lease is held", async () => {
+		it("deletes the logins of a person GitHub's refusal still standing covers, while the lease is held, and says which it holds no more", async () => {
 			let storage = await opened(factory);
 			try {
-				let { userId, lease } = await userAndChannel(storage);
+				// `userAndChannel` signs them in a day earlier too.
+				let { userId, sessionId: first, lease } = await userAndChannel(storage);
 				let now = new Date("2026-01-03T03:04:05.000Z");
 				let later = (ms: number) => new Date(now.getTime() + ms);
-				let sessionId = id("refused-session");
-				await storage.sessions.create({
-					id: sessionId,
-					userId,
-					createdAt: now,
-					expiresAt: later(60_000),
+				let login = async (name: string, createdAt: Date) => {
+					let sessionId = id(name);
+					await storage.sessions.create({
+						id: sessionId,
+						userId,
+						createdAt,
+						expiresAt: later(600_000),
+					});
+					return sessionId;
+				};
+				let early = await login("early-session", now);
+				let late = await login("late-session", later(2_000));
+				let kept = async (sessionId: string) => !!await storage.sessions.get(sessionId, now);
+				let gone = id("gone-session");
+				let held = [early, late, gone];
+				// No refusal: nothing ends, and only one never stored is gone.
+				expect(await storage.sessions.deleteRefusedOf(userId, held, { lease })).toEqual({
+					deleted: [],
+					absent: [gone],
 				});
-				let kept = async () => !!await storage.sessions.get(sessionId, now);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe("kept");
-				// A refusal recorded before the login began doesn't cover it.
-				expect(await storage.githubRefusals.refuse(userId, later(-1), later(-1))).toBe(true);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe("kept");
-				expect(await kept()).toBe(true);
-				expect(await storage.githubRefusals.refuse(userId, later(1), later(-1))).toBe(true);
-				// Not another person's, nor past the lease.
-				expect(await storage.sessions.deleteRefused(sessionId, "U_other", lease)).toBe("absent");
+				expect(await storage.githubRefusals.refuse(userId, later(1_000), later(-1))).toBe(true);
+				// Past the lease, nothing.
 				await expect(
-					storage.sessions.deleteRefused(sessionId, userId, {
-						...lease,
-						fencing: lease.fencing + 1,
+					storage.sessions.deleteRefusedOf(userId, held, {
+						lease: { ...lease, fencing: lease.fencing + 1 },
 					}),
 				).rejects.toMatchObject({ failure: "unavailable" });
-				expect(await kept()).toBe(true);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe("deleted");
-				expect(await kept()).toBe(false);
-				expect(await storage.sessions.deleteRefused(sessionId, userId, lease)).toBe("absent");
+				expect(await kept(early)).toBe(true);
+				// Bounded by a time before the early login began, only the one before it.
+				expect(
+					(await storage.sessions.deleteRefusedOf(userId, held, { lease, notAfter: later(-1) }))
+						.deleted,
+				).toEqual([first]);
+				// The refusal covers the early login, not the one begun after it was recorded.
+				expect(await storage.sessions.deleteRefusedOf(userId, held, { lease })).toEqual({
+					deleted: [early],
+					absent: [gone],
+				});
+				expect(await kept(early)).toBe(false);
+				expect(await kept(late)).toBe(true);
+				expect(await storage.sessions.deleteRefusedOf(userId, [early], { lease })).toEqual({
+					deleted: [],
+					absent: [early],
+				});
 			} finally {
 				await storage.close();
 			}

@@ -1463,26 +1463,30 @@ export class Sessions {
 	 * Ends the browser logins of `userId` held here that GitHub's refusal of them, recorded by another
 	 * process and found standing at `before`, covers: as if this process had learned it, without
 	 * recording it again, and with only what was minted on their word by `before` ending with it.
-	 * Storage decides each, as it deletes it (`sessions.deleteRefused`): a login they signed in with
-	 * after the refusal was recorded, or any once a sign-in ended the refusal, stays. As the writer.
+	 * Storage decides, as it deletes them (`sessions.deleteRefusedOf`): a login they signed in with
+	 * after the refusal was recorded, or after `notAfter` where it is given, or any once a sign-in
+	 * ended the refusal, stays; one storage holds that a process keeps no more ends here too. As the
+	 * writer.
 	 */
-	async revokedAtGitHub(userId: string, before: Date): Promise<void> {
+	async revokedAtGitHub(userId: string, before: Date, notAfter?: Date): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		this.#refusedAlone.delete(userId);
-		for (let current of Array.from(this.#sessions.values())) {
-			if (current.session.userId !== userId || current.source) continue;
-			let id = current.session.id;
-			try {
-				// One storage no longer keeps, as another writer ended it, ends here too.
-				let ended = await this.#storage.sessions.deleteRefused(id, userId, this.#fence());
-				if (ended !== "kept") await this.#endDeleted(id, before);
-			} catch (error) {
-				// Where storage couldn't end it, the next recheck asks again; the others end meanwhile.
+		let held = [...this.#sessions.values()]
+			.filter(current => current.session.userId === userId && !current.source)
+			.map(current => current.session.id);
+		let fence = this.#fence();
+		let { deleted, absent } = await this.#storage.sessions.deleteRefusedOf(userId, held, {
+			...(fence ? { lease: fence } : {}),
+			...(notAfter ? { notAfter } : {}),
+		});
+		// One storage keeps no more, as another writer ended it, ends here too.
+		for (let id of [...deleted, ...absent]) {
+			await this.#endDeleted(id, before).catch(error =>
 				console.warn(
-					`[sessions] could not end @${current.user.login}'s refused sign-in ${id.slice(0, 8)}… -`,
+					`[sessions] could not tell that refused sign-in ${id.slice(0, 8)}… ended -`,
 					error instanceof Error ? error.message : String(error),
-				);
-			}
+				)
+			);
 		}
 	}
 
@@ -1521,7 +1525,13 @@ export class Sessions {
 		if (people.size === 0) return;
 		let foundAt = this.#clock();
 		for (let userId of (await this.#storage.githubRefusals.refusedAmong([...people])).keys()) {
-			await this.revokedAtGitHub(userId, foundAt);
+			// Where storage couldn't end theirs, the next recheck asks again; the others end meanwhile.
+			await this.revokedAtGitHub(userId, foundAt).catch(error =>
+				console.warn(
+					"[sessions] could not end the sign-ins of a person GitHub refused -",
+					error instanceof Error ? error.message : String(error),
+				)
+			);
 		}
 	}
 

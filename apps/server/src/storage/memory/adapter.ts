@@ -463,23 +463,28 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return deleted;
 		},
-		deleteRefused: async (id, userId, lease) => {
+		deleteRefusedOf: async (userId, held, { lease, notAfter } = {}) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
 				} catch (err) {
-					throw unavailable("ending a refused login needs the writer lease", err);
+					throw unavailable("ending refused logins needs the writer lease", err);
 				}
 			}
 			// Read and deleted in one step, as the transaction Postgres runs.
 			let refusedAt = this.#githubRefusals.refusedAtNow(userId);
-			let stored = this.#sessions.get(id);
-			if (stored?.userId !== userId) return "absent";
-			if (!refusedAt || refusedAt < stored.createdAt) return "kept";
-			this.#sessions.delete(id);
-			this.#expireOwners(new Set([id]), new Date());
-			this.#plannerHolds.deleteSessions([id]);
-			return "deleted";
+			let covers = (createdAt: Date) =>
+				!!refusedAt && createdAt <= refusedAt && (!notAfter || createdAt <= notAfter);
+			let deleted = [...this.#sessions.values()]
+				.filter(stored => stored.userId === userId && covers(stored.createdAt))
+				.map(stored => stored.id);
+			for (let id of deleted) this.#sessions.delete(id);
+			if (deleted.length > 0) {
+				this.#expireOwners(new Set(deleted), new Date());
+				this.#plannerHolds.deleteSessions(deleted);
+			}
+			let absent = held.filter(id => !deleted.includes(id) && !this.#sessions.has(id));
+			return { deleted, absent };
 		},
 		deleteExpired: now => {
 			let expired = new Set<string>();
