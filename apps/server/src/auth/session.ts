@@ -870,6 +870,10 @@ export class Sessions {
 			return replacement;
 		} catch (err) {
 			if (err instanceof GitHubTokenError && err.terminal) {
+				// Its refresh token may be spent by the writer before this one, whose refresh landed
+				// after this process restored the login: what it stored since is the login now.
+				let stored = err.status === 401 ? await this.#storedSince(current) : undefined;
+				if (stored) return stored;
 				await this.#revokeExact(current, err.status === 401 ? "refused" : undefined);
 				return this.#sessions.get(id);
 			}
@@ -882,6 +886,26 @@ export class Sessions {
 			}
 			throw err;
 		}
+	}
+
+	/**
+	 * The login as storage keeps it, where it was rotated since `current` was read (a later revision),
+	 * opened and kept here in its place; else undefined.
+	 */
+	async #storedSince(current: MemorySession): Promise<MemorySession | undefined> {
+		if (!this.#key || current.source) return undefined;
+		let id = current.session.id;
+		let stored = await this.#storage.sessions.get(id, this.#clock()).catch(() => undefined);
+		if (!stored?.credentials || stored.credentials.revision <= current.revision) return undefined;
+		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
+		let newer = await this.#unseal(stored, current.secretHash, true, current.user);
+		if (!newer) return undefined;
+		console.info(
+			`[sessions] took @${current.user.login}'s sign-in ${
+				id.slice(0, 8)
+			}… as the writer before stored it, its own refresh token spent`,
+		);
+		return newer;
 	}
 
 	/** Takes a delegated login's newer token from its source; nothing is stored. */
