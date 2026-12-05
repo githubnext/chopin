@@ -70,7 +70,7 @@ Verify the cohort hashes first, then run the baseline and candidate batches unde
    bun node_modules/@playwright/test/cli.js test --config e2e/planner-visual-acceptance.config.ts
    ```
 
-   Replace `RUN_ID` with a unique directory-safe run identifier, for example `native-baseline-example`.
+   Replace `RUN_ID` with a lowercase slug of 3 to 64 letters, digits, and hyphens that starts with a letter or digit, for example `native-baseline-example`.
 
 `E2E_VISUAL_QUESTION_ANSWER` is a runner control that lets an `ask` turn finish, not a gold answer. Playwright's short server shutdown might leave the writer lease active for up to 30 seconds; confirm the lease expired before starting the candidate batch. Count every Planner turn, including repair turns, against your released budget, and don't send Jev calls in native five-case mode.
 
@@ -86,7 +86,7 @@ This mode enforces strict live-call budgets:
 - Records any unexpected `ask` as incomplete without answering it, and never retries or repairs a case for a better result.
 - Writes stage answers and usage without credentials to `jev-dispatches.jsonl`, linking source seed, Chat prompt, tool frames, saved source, and reopened browser evidence to the same channel ID.
 
-Don't run this mode until its external provider calls are released for the exact committed head. The native five-case mode and its answer control remain unchanged.
+The separate preflight artifact fixes the case roles and release budget. Don't run this mode until its external provider calls are released for the exact committed head. The native five-case mode and its answer control remain unchanged.
 
 ## Inspect run evidence
 
