@@ -1889,6 +1889,7 @@ if (url) {
 				"080_snapshot_pairing",
 				"082_github_revocations",
 				"085_github_refusal_pending",
+				"086_planner_system_instructions",
 				"087_document_refs",
 				"089_github_refusals_last",
 				"091_investigation_claim",
