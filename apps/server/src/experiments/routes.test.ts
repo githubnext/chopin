@@ -4771,6 +4771,66 @@ test("a pool machine's Planner gets an MCP token and a repository login only whi
 	await refused(await ask(other.token, { planner: ownCredential }));
 });
 
+test("a run's login ask checks again, as it acts, that its run is still on the machine", async () => {
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let asked: Parameters<RepositoryStores["open"]>[0][] = [];
+	class Watched extends RepositoryStores {
+		override open(launch: Parameters<RepositoryStores["open"]>[0]) {
+			asked.push(launch);
+			return super.open(launch);
+		}
+	}
+	let repositoryStores = new Watched({
+		storage,
+		lease: () => lease,
+		machineMay: storedMachineMay(storage.machines),
+		server: new FakeMachineStoreServer(),
+		key: new Uint8Array(32).fill(6),
+		clock: () => new Date(),
+		live: async () => undefined,
+	});
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { app } = fakeApp();
+	let { documentId, request, pairRunner, runtime } = await setup({ storage, lease }, {
+		repositoryStores,
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let laptop = await pairRunner(documentId, "bob");
+	let id = crypto.randomUUID();
+	let build = { repository: "org/repo", starter: "bob", machineId: laptop.machine };
+	builds.set(`${documentId} ${id}`, build);
+	let run = runtime.connections.runToken(
+		laptop.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
+	let answer = await request(
+		"/api/connector/repository-store",
+		{ run },
+		undefined,
+		laptop.machineToken,
+		CURRENT,
+	);
+	expect(answer.status).toBe(200);
+	let [launch] = asked;
+	expect(await launch?.current?.()).toBe(true);
+	// The run moved to another machine after its ask was let in: the ask ends nothing there.
+	builds.set(`${documentId} ${id}`, { ...build, machineId: crypto.randomUUID() });
+	expect(await launch?.current?.()).toBe(false);
+	builds.delete(`${documentId} ${id}`);
+	expect(await launch?.current?.()).toBe(false);
+});
+
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
 	let { documentId, document, pairRunner, planner, ask, end, server } =
 		await repositoryStoreSetup();

@@ -147,13 +147,39 @@ describe("repository database logins", () => {
 		// Its machine was lost and spent; the document's next runner takes the run.
 		expect(await storage.machines.spend(lease, laptop.id, now())).toBe(true);
 		let desktop = await paired("doc-1");
-		let moved = await stores.open(launch(desktop.id, "repo-a", slot));
+		// The run is the desktop's now, as Chopin checks again before ending the laptop's login.
+		let moved = await stores.open({
+			...launch(desktop.id, "repo-a", slot),
+			current: async () => true,
+		});
 		let database = repositoryStoreName("repo-a");
 		expect(moved.login).not.toBe(first.login);
 		expect(server.admits(first.login, first.password, database, now())).toBe(false);
 		expect(server.admits(moved.login, moved.password, database, now())).toBe(true);
 		expect(await stores.end(laptop.id, moved.login)).toBe(false);
 		expect(await stores.end(desktop.id, moved.login)).toBe(true);
+	});
+
+	test("never end the login of the machine a run moved to for an ask from the machine it left", async () => {
+		let { storage, server, stores, paired, launch, now, lease } = await setup();
+		let laptop = await paired("doc-1");
+		let slot = { kind: "run" as const, documentId: "doc-1", runId: "run-1" };
+		let stale = launch(laptop.id, "repo-a", slot);
+		await stores.open(stale);
+		expect(await storage.machines.spend(lease, laptop.id, now())).toBe(true);
+		let desktop = await paired("doc-1");
+		let moved = await stores.open({
+			...launch(desktop.id, "repo-a", slot),
+			current: async () => true,
+		});
+		// The laptop's ask was let in while the run was still there, and is served only now.
+		let late = stores.open({ ...stale, current: async () => false });
+		expect(late).rejects.toThrow("Chopin no longer runs this launch on this machine");
+		await late.catch(() => {});
+		expect(server.admits(moved.login, moved.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+		expect((await storage.repositoryLogins.get(moved.login))?.machineId).toBe(desktop.id);
 	});
 
 	test("drop a login's role once its deadline passed, and give it back unchanged to its launch asking again", async () => {

@@ -4300,6 +4300,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machineId: machine.id,
 			repositoryId: channel.repositoryId,
 			slot: { kind: "run", documentId: live.documentId, runId: live.runId },
+			// The same check again, as the login of another machine would end: the run may have moved
+			// there since this ask was let in.
+			current: async () => {
+				try {
+					let now = await liveRun(mcpSources, machine, asked.run, "repository-login");
+					return now.runId === live.runId && now.documentId === live.documentId;
+				} catch (error) {
+					if (error instanceof ExperimentError) return false;
+					throw error;
+				}
+			},
 		};
 	}
 	/**
