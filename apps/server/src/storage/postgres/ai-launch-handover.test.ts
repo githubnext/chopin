@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { AiCredentials } from "../../ai/credentials";
 import { contractId, testLease } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 
@@ -70,6 +71,18 @@ if (url) {
 					"skipped ending an AI launch because this server no longer holds the writer lease",
 				);
 				expect(await storage.aiPlaceholders.find(digest, now)).toMatchObject({ launchId });
+				let incoming = new AiCredentials({
+					storage,
+					lease: () => successor,
+					key: new Uint8Array(32),
+					origin: "https://chopin.test",
+					githubToken: async () => undefined,
+					copilotToken: async () => undefined,
+					machineMay: async () => true,
+					ownerLive: async launch => launch.launchId !== launchId,
+				});
+				expect(await incoming.retire()).toBe(1);
+				expect(await storage.aiPlaceholders.find(digest, now)).toBeUndefined();
 			} finally {
 				await storage.aiPlaceholders.deleteLaunch(successor, launchId);
 				await storage.leases.release(successor);

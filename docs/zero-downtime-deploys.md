@@ -102,7 +102,7 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 - **Fast reconnect (`restart-notice`):** Clients receive `restarting` (`reconnectWithinMs`) before WebSocket close `1012` and retry `resume` every 250 ms. Pool runner `chopin_p_` credentials validate immediately from PostgreSQL with no `401`. See [When the server is restarting](agent-connection.md#when-the-server-is-restarting).
 - **Credential withdrawal:** Only the server holding the writer lease can remove a machine's Planner credentials. If a withdrawal finishes late, it can't remove credentials issued by the next server.
 
-If the outgoing server tries to close an AI launch after losing the writer lease, it logs that it skipped cleanup. This message is informational; it doesn't mean the Planner lost its connection. Other cleanup failures still appear as errors.
+If the outgoing server tries to close an AI launch after losing the writer lease, it logs that it skipped cleanup. This message is informational; it doesn't mean the Planner lost its connection. The incoming server removes launches it doesn't own when it starts and on later sweeps. Other cleanup failures still appear as errors.
 
 ## A Planner turn across a deploy
 
