@@ -123,13 +123,13 @@ let figures = [
 ].join("\n") + "\n";
 
 let disclosures = [
-	'<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">',
+	'<Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">',
 	"",
 	"```gherkin",
-	"@test @proved",
-	"Scenario: a customer calling the list handler gets 403 and no statement runs",
-	"  Given a customer",
-	"  When they list promotions",
+	"@access",
+	"Scenario: a viewer who publishes a page gets 403 and nothing changes",
+	"  Given a viewer",
+	"  When they publish a page",
 	"  Then they get 403",
 	"```",
 	"",

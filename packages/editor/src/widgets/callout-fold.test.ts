@@ -39,11 +39,11 @@ test("a callout folded to its title hides every block, however few, until opened
 
 describe("choosing how much of a callout stays in view when closed", () => {
 	const CARD =
-		`<Callout id="${ID}" type="note" title="Invariant: only an admin can list promotions">\n`
-		+ `  <Details summary="Scenario: a customer gets 403">\n    \`\`\`gherkin\n    Scenario: a customer gets 403\n    \`\`\`\n  </Details>\n\n`
+		`<Callout id="${ID}" type="note" title="Invariant: only an editor can publish a page">\n`
+		+ `  <Details summary="Scenario: a viewer gets 403">\n    \`\`\`gherkin\n    Scenario: a viewer gets 403\n    \`\`\`\n  </Details>\n\n`
 		+ `  <Figure>\n    ![The model](https://example.com/model.png)\n\n    <Caption>The model.</Caption>\n  </Figure>\n`
 		+ `</Callout>\n`;
-	const folded = (fold: number) => CARD.replace('promotions">', `promotions" fold="${fold}">`);
+	const folded = (fold: number) => CARD.replace('a page">', `a page" fold="${fold}">`);
 
 	it("reaches another browser, and the server, for every choice and for unfolding", async () => {
 		let { one, two } = await room(CARD);

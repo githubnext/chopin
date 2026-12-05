@@ -44,10 +44,10 @@ function card(
 		channelId: "doc-a",
 		channelRevision: 1,
 		documentTitle: "Verify create order",
-		path: "/documents/octo-org/pet-store/verify-create-order",
-		repositoryId: "R_pet",
+		path: "/documents/octo-org/corner-shop/verify-create-order",
+		repositoryId: "R_shop",
 		repositoryOwner: "octo-org",
-		repositoryName: "pet-store",
+		repositoryName: "corner-shop",
 		projectPosition: 0,
 		title: `Title ${id}`,
 		prompt: `Prompt ${id}`,
@@ -147,7 +147,7 @@ describe("search", () => {
 		card("c", {
 			title: "Paging",
 			documentTitle: "Verify endpoint",
-			parent: { channelId: "p", title: "Verify the pet store" },
+			parent: { channelId: "p", title: "Verify the corner shop" },
 		}),
 	];
 
@@ -155,7 +155,7 @@ describe("search", () => {
 		expect(filterCards(cards, "cart").map(value => value.id)).toEqual(["a"]);
 		expect(filterCards(cards, "CREATE_ORDER").map(value => value.id)).toEqual(["a"]);
 		expect(filterCards(cards, "design tokens").map(value => value.id)).toEqual(["b"]);
-		expect(filterCards(cards, "pet store").map(value => value.id)).toEqual(["a", "c"]);
+		expect(filterCards(cards, "corner shop").map(value => value.id)).toEqual(["a", "c"]);
 		expect(filterCards(cards, "verify paging").map(value => value.id)).toEqual(["c"]);
 		expect(filterCards(cards, "  ").map(value => value.id)).toEqual(["a", "b", "c"]);
 		expect(filterCards(cards, "refund")).toEqual([]);
@@ -273,7 +273,7 @@ describe("past decisions read again", () => {
 		expect(cardsLeft(same, asked)).toBe(false);
 		// One answered here or elsewhere, or out of reach.
 		expect(cardsLeft(asked, withoutCard(asked, "doc-a/b", 3))).toBe(true);
-		expect(cardsLeft(asked, withoutRepositories(asked, ["R_pet"]))).toBe(true);
+		expect(cardsLeft(asked, withoutRepositories(asked, ["R_shop"]))).toBe(true);
 	});
 });
 
@@ -367,7 +367,7 @@ describe("reads", () => {
 		let seed = sendRead(EMPTY_INBOX, "doc-a");
 		let state = applyDocumentRead(seed.state, "doc-a", seed.sent, 1, [card("kept")]);
 		let whole = sendRead(state);
-		state = applyWholeRead(whole.state, [], whole.sent, ["R_pet"]);
+		state = applyWholeRead(whole.state, [], whole.sent, ["R_shop"]);
 		expect(keys(inboxCards(state))).toEqual(["doc-a/kept"]);
 		let again = sendRead(state);
 		state = applyWholeRead(again.state, [], again.sent);
@@ -389,7 +389,7 @@ describe("reads", () => {
 		state = applyDocumentRead(state, "doc-b", 2, 1, [
 			card("y", { channelId: "doc-b", repositoryId: "R_other" }),
 		]);
-		expect(keys(inboxCards(withoutRepositories(state, ["R_pet"])))).toEqual(["doc-b/y"]);
+		expect(keys(inboxCards(withoutRepositories(state, ["R_shop"])))).toEqual(["doc-b/y"]);
 	});
 });
 

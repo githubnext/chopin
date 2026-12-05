@@ -27,7 +27,7 @@ import type { LexicalEditor } from "lexical";
 
 const REGISTRY = registry();
 
-const FENCE = "```gherkin\n@test @proved\nScenario: a customer gets 403\n```";
+const FENCE = "```gherkin\n@access\nScenario: a viewer gets 403\n```";
 const IMAGE = "![The cart](https://example.com/cart.png)";
 
 function indent(text: string, by: string): string {

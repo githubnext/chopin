@@ -85,7 +85,7 @@ test("the inbox steps with K and J, and a save moves on to the next open card", 
 	await inbox.scrollIntoViewIfNeeded();
 	await expect(position).toHaveText("2 of 12");
 	await expect(inbox.getByRole("link", { name: "Open in document" }))
-		.toHaveAttribute("href", /\/verify-create-promotion\?decision=savings$/);
+		.toHaveAttribute("href", /\/verify-create-discount\?decision=savings$/);
 	await expect(inbox.getByRole("heading", { name: "Up next" })).toBeVisible();
 
 	// Outside any field, as another plate's composer takes the focus as the page opens.
