@@ -178,13 +178,13 @@ The following table summarizes the `chopin` CLI commands and options:
 
 `chopin` exits with one of these codes, as `chopin help` lists them:
 
-| Code   | Meaning                                                                                                                                                                                       |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`    | The command succeeded.                                                                                                                                                                        |
+| Code   | Meaning                                                                                                                                                                                                 |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`    | The command succeeded.                                                                                                                                                                                  |
 | `1`    | A runtime failure, an unknown command, a missing agent command, or an invalid option value, including extra arguments with `--service`, or `--install-from` without `--install` or `--planner-install`. |
-| `2`    | The parser refused the arguments: an unknown option, a missing value, an option `--prepare` or a prepared boot doesn't take, `--attest` with `CHOPIN_POOL_KEY`, or invalid `windows setup` arguments. |
-| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                |
-| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                       |
+| `2`    | The parser refused the arguments: an unknown option, a missing value, an option `--prepare` or a prepared boot doesn't take, `--attest` with `CHOPIN_POOL_KEY`, or invalid `windows setup` arguments.   |
+| `130`  | A second Ctrl+C interrupted the command while it was stopping.                                                                                                                                          |
+| `3010` | `windows setup` enabled a Windows feature that needs a reboot. Restart, then run the same command again.                                                                                                |
 
 ### Server URL and state folder
 
