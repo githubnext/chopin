@@ -189,7 +189,7 @@ Set `CHOPIN_OPERATORS` (and `CHOPIN_POOL_ATTESTATION_*` for Azure VMs) so server
 Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQL 16+) plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE` maintains one isolated Atomic database per repository (`r_<digest>`, `NOLOGIN` owner `chopin:repository-store`) so Planners and builds across pool VMs resume earlier repository sessions. Use the same repository server and administrative database for both deployment slots.
 
 - Each launch requests a temporary per-launch role (`r_<digest>_<16 hex>`, `POST /api/connector/repository-store`, `VALID UNTIL` 1 h for runs and 30 min for Planners, renewed while active) that connects only to its repository database (`ALTER ROLE … SET role`).
-- Chopin revokes `PUBLIC` `CONNECT` on other databases and verifies isolation live. List cloud-managed system databases that cannot revoke `PUBLIC` in `MACHINE_STORE_OPEN_DATABASES` (never list user-data or SQL-capture databases).
+- Chopin revokes `PUBLIC` `CONNECT` on other databases and verifies isolation before returning a new or reopened login. If a previous server stopped before completing the check, the next request runs it again. List cloud-managed system databases that cannot revoke `PUBLIC` in `MACHINE_STORE_OPEN_DATABASES` (never list user-data or SQL-capture databases).
 - Keep Atomic versions aligned across pool VM images sharing a repository database. Recover damaged repository sessions from PostgreSQL backups.
 - When Chopin withdraws a Planner or the role's deadline passes, it disables the login and closes its sessions. If the Planner returns while Chopin still has its login record, it uses the same role and password. Delayed cleanup cannot disable the role after a newer revision has reopened it.
 - A permanent end, such as `POST /api/connector/repository-store/end` or VM revocation, removes the role's access. Chopin temporarily reserves its name with a `NOLOGIN` role that has no password, memberships, or grants. This blocks delayed requests from bringing the login back. The sweep removes that reservation after the last issued deadline passes on the repository server.
@@ -217,7 +217,7 @@ Older Chopin builds look for a `chopin:repository-login` comment on live roles. 
    COMMENT ON ROLE "ROLE_NAME" IS 'chopin:repository-login';
    ```
 
-5. Leave all other roles unchanged. Don't restore a live comment on an ending or retired role. Remove a retired role only after its `rolvaliduntil` deadline passes on the repository server.
+5. Leave all other roles unchanged. Don't restore a live comment on a role marked `checking`, `ending`, or `retired`. Remove a retired role only after its `rolvaliduntil` deadline passes on the repository server.
 6. Rerun the list to verify that the roles you changed no longer appear.
 7. Start the older Chopin server.
 8. Open a Planner that uses the repository database to verify that it can load its earlier sessions.
