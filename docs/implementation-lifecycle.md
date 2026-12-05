@@ -19,8 +19,8 @@ Task drafting and build queueing behave as follows:
 
 - **What blocks Build plan:** An empty document, unresolved accepted comments, unfinished required investigations, or a plan marked **Draft** (see [Draft or ready to build](#draft-or-ready-to-build)). Clicking a blocked button jumps to the blocker.
 - **What doesn't block Build plan:** Open or reopened Decisions never block a build (see [Open decisions never block a build](#open-decisions-never-block-a-build)).
-- **Status badge:** Shows **Breaking into tasks…**, **Building 3 of 8**, **Built**, **N changes to build**, **Building changes…**, or **Build stopped** and **Build failed** with **Retry** (where `N` is the number of unbuilt changes).
-- **Incremental rebuilds:** After a build completes, later document edits show **N changes to build**. Clicking **Build** queues a rebuild onto existing pull requests (PRs) without re-drafting tasks.
+- **Status badge:** The badge shows the current stage, such as **Preparing tasks**, **Building 3 of 8**, **Built**, or **Building changes…**. **Build stopped** and **Build failed** offer **Retry**. When a blocker prevents a rebuild, the badge shows **Comments pending** or **Waiting to build**.
+- **Incremental rebuilds:** After a build completes, the badge counts unbuilt edits, such as **1 change ready** or **3 changes ready**. Click **Build** to queue a rebuild on the existing pull requests (PRs) without drafting tasks again.
 - **Deduplication:** Concurrent **Build plan** clicks start one drafting turn or return the active build rather than duplicating it.
 
 ### Running builds on the pool
