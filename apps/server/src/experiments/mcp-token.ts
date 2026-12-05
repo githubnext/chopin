@@ -42,8 +42,10 @@ const CONTEXT = "chopin:mcp-token:v1";
 const PREFIX = "chopin_mcp_";
 /** An HMAC-SHA256 signature in unpadded base64url. */
 const SIGNATURE_LENGTH = 43;
+/** The longest any launch token lasts, whatever it was minted from. */
+export const LAUNCH_TOKEN_MS = 60 * 60_000;
 /** How long a run's MCP token lasts; the connector asks for another before it ends. */
-export const RUN_MCP_TOKEN_MS = 60 * 60_000;
+export const RUN_MCP_TOKEN_MS = LAUNCH_TOKEN_MS;
 
 /** The launch a token was minted for. */
 export type McpLaunch =
@@ -76,6 +78,19 @@ export type McpLaunch =
 		 */
 		machineToken?: string;
 	};
+
+/** The AI launch a model relay token names, and where it runs. */
+export type AiLaunchClaims = {
+	machineId: string;
+	documentId: string;
+	/** The SHA-256 of the AI launch's own credential, in base64url. */
+	launch: string;
+	/** Whom the launch runs for. */
+	userId: string;
+	expiresAt: number;
+	/** The hash, in base64url, of the machine token it was minted with. */
+	machineToken: string;
+};
 
 /** The SHA-256 a Planner credential is stored under. */
 export function credentialDigest(token: string): Uint8Array {
@@ -133,18 +148,15 @@ function text(value: unknown): value is string {
 }
 
 /**
- * The launch a v2 token for `audience` names, if one of `keys` (that audience's public keys, by
- * ID) signed it, its `aud` is `aud`, and it hasn't expired at `now`. It needs no signing key. The
- * key ID is looked up among `keys` alone, and the payload is parsed only after its signature
- * verifies. Undefined otherwise.
+ * The claims of a v2 token for `audience`, if one of `keys` (that audience's public keys, by ID)
+ * signed it. It needs no signing key. The key ID is looked up among `keys` alone, and the payload
+ * is parsed only after its signature verifies. Undefined otherwise.
  */
-function readV2(
+function signedClaims(
 	token: string,
 	audience: Audience,
-	aud: string,
 	keys: ReadonlyMap<string, KeyObject>,
-	now: number,
-): McpLaunch | undefined {
+): Record<string, unknown> | undefined {
 	let { prefix } = AUDIENCES[audience];
 	if (!token.startsWith(prefix) || token.length > MAX_V2_LENGTH) return undefined;
 	let body = token.slice(prefix.length);
@@ -164,6 +176,22 @@ function readV2(
 		return undefined;
 	}
 	if (typeof claims !== "object" || claims === null || Array.isArray(claims)) return undefined;
+	return claims as Record<string, unknown>;
+}
+
+/**
+ * The launch a v2 token for `audience` names, if one of `keys` signed it (`signedClaims`), its `aud`
+ * is `aud`, and it hasn't expired at `now`. Undefined otherwise, as for an AI launch's token.
+ */
+function readV2(
+	token: string,
+	audience: Audience,
+	aud: string,
+	keys: ReadonlyMap<string, KeyObject>,
+	now: number,
+): McpLaunch | undefined {
+	let claims = signedClaims(token, audience, keys);
+	if (!claims) return undefined;
 	// A claim it doesn't know is left aside, as JWT's are (RFC 7519, section 4), so a server rolled
 	// back reads a newer one's tokens. A claim that narrows what a token may do therefore needs a new
 	// version, with its own prefix and signed tag, which this reader refuses: a server that left the
@@ -178,7 +206,7 @@ function readV2(
 		userId,
 		expiresAt,
 		machineToken,
-	} = claims as Record<string, unknown>;
+	} = claims;
 	if (
 		said !== aud || !text(machineId) || !text(documentId) || !text(userId)
 		|| !text(machineToken) || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)
@@ -230,7 +258,7 @@ export class McpTokens {
 	 * token names no live launch.
 	 */
 	mint(launch: McpLaunch & { machineToken: string }, audience: Audience): string {
-		let { prefix, path } = AUDIENCES[audience];
+		let { path } = AUDIENCES[audience];
 		let { machineId, documentId, userId, expiresAt, machineToken } = launch;
 		let claims = {
 			aud: this.#origin + path,
@@ -242,12 +270,51 @@ export class McpTokens {
 			expiresAt,
 			machineToken,
 		};
+		return this.#signV2(audience, claims);
+	}
+
+	/** `claims` as a v2 token for `audience`, signed with that audience's current key. */
+	#signV2(audience: Audience, claims: Record<string, unknown>): string {
+		let { prefix } = AUDIENCES[audience];
 		let payload = Buffer.from(JSON.stringify(claims), "utf8");
 		let key = this.#signing.get(audience)!;
 		let signature = sign(null, Buffer.concat([signedTag(audience), payload]), key.privateKey);
 		return `${prefix}${key.keyId}${signature.toString("base64url")}${
 			payload.toString("base64url")
 		}`;
+	}
+
+	/**
+	 * A token for the model relay, `<origin>/api/v1/ai`, that names one AI launch by its own
+	 * credential's digest and stands in for that credential. Its `machineToken` binds it to the
+	 * machine token it was minted with.
+	 */
+	mintAiLaunch(launch: AiLaunchClaims): string {
+		let { machineId, documentId, launch: digest, userId, expiresAt, machineToken } = launch;
+		return this.#signV2("ai", {
+			aud: this.#origin + AUDIENCES.ai.path,
+			kind: "ai-launch",
+			machineId,
+			documentId,
+			launch: digest,
+			userId,
+			expiresAt,
+			machineToken,
+		});
+	}
+
+	/** The AI launch an unexpired model relay token this deployment signed names; undefined otherwise. */
+	readAiLaunch(token: string, now: number): AiLaunchClaims | undefined {
+		if (!Number.isFinite(now)) return undefined;
+		let claims = signedClaims(token, "ai", this.#verifying.get("ai")!);
+		if (!claims) return undefined;
+		let { aud, kind, machineId, documentId, launch, userId, expiresAt, machineToken } = claims;
+		if (
+			aud !== this.#origin + AUDIENCES.ai.path || kind !== "ai-launch" || !text(machineId)
+			|| !text(documentId) || !text(launch) || !text(userId) || !text(machineToken)
+			|| typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= now
+		) return undefined;
+		return { machineId, documentId, launch, userId, expiresAt, machineToken };
 	}
 
 	/**
@@ -317,8 +384,9 @@ export type McpTokenSources = {
 /**
  * An MCP token for the launch a paired machine's own credential is for: `planner`, a Planner
  * credential issued to this machine, or `run`, a run credential of a run Chopin has on it now.
- * A Planner's token lasts as long as its credential, and acts as the person the credential was
- * issued for (a teammate's Planner's requester) or else the machine's owner; a run's lasts an hour.
+ * A Planner's token lasts as long as its credential, an hour at most, and acts as the person the
+ * credential was issued for (a teammate's Planner's requester) or else the machine's owner; a run's
+ * lasts an hour. It never outlasts, nor reaches further than, the credential it was minted from.
  */
 export async function mintMcpToken(
 	sources: McpTokenSources,
@@ -333,7 +401,7 @@ export async function mintMcpToken(
 		if (!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= now) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
-		let expiresAt = issued.expiresAt.getTime();
+		let expiresAt = Math.min(issued.expiresAt.getTime(), now + LAUNCH_TOKEN_MS);
 		// A Planner is always someone's: whose request placed it on its pool machine.
 		let userId = issued.requester;
 		if (userId === undefined) {

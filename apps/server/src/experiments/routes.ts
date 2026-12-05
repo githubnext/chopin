@@ -152,7 +152,16 @@ import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
-import { credentialDigest, liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
+import {
+	credentialDigest,
+	LAUNCH_TOKEN_MS,
+	liveMcpLaunch,
+	liveRun,
+	McpTokens,
+	mintMcpToken,
+} from "./mcp-token";
+import { exchangeRefusal } from "./token-exchange";
+import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
 import { AiCredentialError } from "../ai/credentials";
 import { AiLaunchRefused, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
@@ -1608,11 +1617,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * token (`route`), whatever the request's shape.
 	 */
 	let askedAs = new WeakMap<Request, StoredMachine>();
-	/** The machine whose token `request` bears, which `route` checks again before it answers. */
-	async function machineOf(request: Request) {
-		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+	/**
+	 * The machine whose token `request` bears, or carries as `token` (a token exchange's actor),
+	 * which `stillAsked` checks again before it answers.
+	 */
+	async function machineOf(request: Request, token = bearer(request)) {
+		let machine = await machineRefusal(() => auth.machines.authenticate(token));
 		askedAs.set(request, machine);
 		return machine;
+	}
+	/**
+	 * Refuses unless the machine `request` took a token for (`machineOf`) still has that token: what
+	 * such a request is handed, or told it wrote, goes out only while it does.
+	 */
+	async function stillAsked(request: Request) {
+		let asked = askedAs.get(request);
+		if (
+			asked
+			&& !sameToken(await machineRefusal(() => auth.machines.current(asked.id)), asked.tokenHash)
+		) fail("machine-revoked");
 	}
 	async function access(session: AuthenticatedSession | undefined, id: string, write: boolean) {
 		if (!session) fail("authentication-required");
@@ -3149,16 +3172,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					&& !ownOrigin(auth.config, request.headers.get("origin"))
 				) fail("origin-forbidden");
 				let answer = await action(request, params);
-				// What a request with a machine's token is handed, or told it wrote, goes out only while that
-				// is still the machine's token: one replaced as the request was answered gets nothing.
-				let asked = askedAs.get(request);
-				if (
-					asked && answer.ok
-					&& !sameToken(
-						await machineRefusal(() => auth.machines.current(asked.id)),
-						asked.tokenHash,
-					)
-				) fail("machine-revoked");
+				// One whose machine's token was replaced as it was answered gets nothing.
+				if (answer.ok) await stillAsked(request);
 				return answer;
 			} catch (error) {
 				let code = error instanceof ExperimentError
@@ -3744,6 +3759,53 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await auth.machines.seen(machine);
 		return json(minted);
 	});
+	/**
+	 * A model relay token for the AI launch whose own credential is `credential`, while that launch
+	 * is live on `machine` under the token the machine asked with: it stands in for the credential in
+	 * `x-chopin-launch`, and lasts no longer than the launch, nor an hour.
+	 */
+	async function aiLaunchToken(machine: StoredMachine, credential: string) {
+		let credentials = options.ai?.();
+		if (!credentials) fail("not-found");
+		let held = await credentials.heldLaunch(credential, machine);
+		if (!held || !await machineMay(machine.id, "ai-launch", held.documentId, held.userId)) {
+			fail(
+				"credential-invalid",
+				"That AI launch credential isn't one Chopin gave this machine, or its launch ended.",
+			);
+		}
+		let expiresAt = Math.min(held.expiresAt, mcpSources.now() + LAUNCH_TOKEN_MS);
+		let token = mcpSources.tokens.mintAiLaunch({
+			...held,
+			expiresAt,
+			machineToken: Buffer.from(machine.tokenHash).toString("base64url"),
+		});
+		return { token, expiresAt };
+	}
+	/**
+	 * Token exchange at `/oauth/token` (RFC 8693): a launch's token for one resource, for the
+	 * credential the launch holds (the subject), asked by the machine it runs on with its own token
+	 * (the actor). Its checks and its token are `/api/connector/mcp-token`'s for `/mcp`, and a model
+	 * relay token's for `/api/v1/ai`. It goes out only while the machine still has that token.
+	 */
+	async function exchangeLaunchToken(asked: ExchangeAsked): Promise<ExchangeAnswer> {
+		try {
+			compatible(asked.request, auth.config.origin, recommended);
+			microvmsOnly(asked.request, auth.config.origin, recommended);
+			let machine = await machineOf(asked.request, asked.actorToken);
+			let minted = "aiLaunch" in asked.subject
+				? await aiLaunchToken(machine, asked.subject.aiLaunch)
+				: await mintMcpToken(mcpSources, machine, asked.subject);
+			await auth.machines.seen(machine);
+			await stillAsked(asked.request);
+			return minted;
+		} catch (error) {
+			return { refused: exchangeRefusal(error) };
+		}
+	}
+	if (auth.machines.durable) {
+		auth.oauth?.serveExchange(exchangeLaunchToken, options.ai ? ["mcp", "ai"] : ["mcp"]);
+	}
 	/**
 	 * What a run on this machine is handed for the models its agent calls, in place of any key of
 	 * the machine's: a launch for the person the run acts for (whoever started it, on their own

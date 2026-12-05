@@ -18,7 +18,13 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 	"planner-link": ["planners.redeem", "planners.current"],
 	"github-token": ["app.token"],
 	"mcp-token": ["tokens.mint", "tokens.read"],
-	"ai-launch": ["aiPlaceholders.put", "aiPlaceholders.find", "aiPlaceholders.findLaunch"],
+	"ai-launch": [
+		"aiPlaceholders.put",
+		"aiPlaceholders.find",
+		"aiPlaceholders.findLaunch",
+		"tokens.mintAiLaunch",
+		"#launchTokens.readAiLaunch",
+	],
 	"repository-login": ["server.ensureLogin"],
 };
 
@@ -27,6 +33,10 @@ const EXCUSED = new Map([
 	[
 		"ai/credentials.ts, AiCredentials.endHeld(): this.#storage.aiPlaceholders.findLaunch",
 		"ends a launch, which hands nothing out",
+	],
+	[
+		"ai/credentials.ts, AiCredentials.#launchNamed(): this.#launchTokens.readAiLaunch",
+		"reads which launch a model relay token stands for; what then serves the launch passes machineMay through #launchLive",
 	],
 	[
 		"auth/machines.ts, Machines.issueToken(): found.revokedAt",

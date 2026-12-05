@@ -8,6 +8,13 @@ import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
 import { REFRESH_GRACE_MS } from "./tokens";
+import {
+	AI_LAUNCH_CREDENTIAL_TYPE,
+	MACHINE_TOKEN_TYPE,
+	RUN_CREDENTIAL_TYPE,
+	TOKEN_EXCHANGE,
+} from "./exchange";
+import type { ExchangeAnswer, ExchangeAsked } from "./exchange";
 
 import type { AuthConfig } from "../auth/config";
 import type {
@@ -1459,6 +1466,90 @@ describe("what Chopin's OAuth server holds an app to", () => {
 });
 
 describe("the edges of Chopin's OAuth endpoints", () => {
+	it("exchanges a launch's credential once a token exchange is served, with no client, and says why it refuses", async () => {
+		let { handle, auth, clock } = setup();
+		let exchange = (fields: Record<string, string> = {}) =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: TOKEN_EXCHANGE,
+					resource: RESOURCE,
+					subject_token: "run-credential",
+					subject_token_type: RUN_CREDENTIAL_TYPE,
+					actor_token: "machine-token",
+					actor_token_type: MACHINE_TOKEN_TYPE,
+					...fields,
+				}),
+			);
+		let unserved = await exchange();
+		expect(unserved.status).toBe(400);
+		expect(await unserved.json()).toMatchObject({ error: "unsupported_grant_type" });
+		let asked: ExchangeAsked[] = [];
+		let answers: ExchangeAnswer[] = [
+			{ token: "chopin_mcp2_token", expiresAt: clock.now.getTime() + 3_600_000 },
+			{
+				refused: {
+					error: "temporarily_unavailable",
+					description: "Chopin is starting",
+					status: 503,
+					reason: "unavailable",
+				},
+			},
+			{
+				refused: {
+					error: "invalid_client",
+					description: "Not a machine",
+					status: 401,
+					reason: "machine-revoked",
+				},
+			},
+		];
+		auth.oauth!.serveExchange(async exchange => {
+			asked.push(exchange);
+			return answers.shift()!;
+		}, ["mcp"]);
+		expect(
+			(await (await handle("/.well-known/oauth-authorization-server")).json())
+				.grant_types_supported,
+		).toEqual(["authorization_code", "refresh_token", TOKEN_EXCHANGE]);
+		// A client ID it doesn't know changes nothing: the machine's token is what authenticates.
+		let issued = await exchange({ client_id: "unknown" });
+		expect(issued.status).toBe(200);
+		expect(issued.headers.get("cache-control")).toBe("no-store");
+		expect(await issued.json()).toEqual({
+			access_token: "chopin_mcp2_token",
+			issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+			token_type: "Bearer",
+			expires_in: 3_600,
+		});
+		expect(asked).toMatchObject([{
+			audience: "mcp",
+			subject: { run: "run-credential" },
+			actorToken: "machine-token",
+		}]);
+		let busy = await exchange();
+		expect(busy.status).toBe(503);
+		expect(busy.headers.get("retry-after")).toBe("5");
+		expect(await busy.json()).toEqual({
+			error: "temporarily_unavailable",
+			error_description: "Chopin is starting",
+			chopin_error: "unavailable",
+		});
+		let revoked = await exchange();
+		expect(revoked.status).toBe(401);
+		expect(await revoked.json()).toMatchObject({
+			error: "invalid_client",
+			chopin_error: "machine-revoked",
+		});
+		// A resource it wasn't told to serve is refused before anything is minted.
+		let ai = await exchange({
+			resource: `${ORIGIN}/api/v1/ai`,
+			subject_token_type: AI_LAUNCH_CREDENTIAL_TYPE,
+		});
+		expect(await ai.json()).toMatchObject({ error: "invalid_target" });
+		expect(asked).toHaveLength(3);
+	});
+
 	it("publishes the flows it supports, and answers a registration with them and when it was issued", async () => {
 		let { handle } = setup();
 		expect(await (await handle("/.well-known/oauth-authorization-server")).json()).toMatchObject({

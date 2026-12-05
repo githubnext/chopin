@@ -40,6 +40,15 @@ import { createLocalJWKSet, SignJWT } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest, McpTokens } from "./mcp-token";
+import { registerOAuthRoutes } from "../oauth/server";
+import type { OAuthServer } from "../oauth/server";
+import {
+	AI_LAUNCH_CREDENTIAL_TYPE,
+	MACHINE_TOKEN_TYPE,
+	PLANNER_CREDENTIAL_TYPE,
+	RUN_CREDENTIAL_TYPE,
+	TOKEN_EXCHANGE,
+} from "../oauth/exchange";
 import { runnerKey } from "./runner-key";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
@@ -120,6 +129,8 @@ async function setup(
 		tenantKeys?: JWTVerifyGetKey;
 		/** Told when a document's runner's OS or phase may have changed. */
 		runnerChanged?: (documentId: string) => void;
+		/** Whether Chopin's OAuth authorization server is served, with token exchange. */
+		oauth?: boolean;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -209,7 +220,7 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, operators, refusing: _refusing, attestation, ...rest } = extra;
+	let { allowed, operators, refusing: _refusing, attestation, oauth, ...rest } = extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -246,7 +257,18 @@ async function setup(
 		}),
 		clock: () => new Date(Date.now() + clock.offset),
 		machines,
+		oauth: undefined as OAuthServer | undefined,
 	};
+	if (oauth) {
+		auth.oauth = registerOAuthRoutes(router, {
+			config: config as never,
+			storage,
+			sessions,
+			admission: auth.admission,
+			clock: auth.clock,
+			signIn: async () => new Response(null, { status: 302 }),
+		});
+	}
 	let runtime = registerExperimentRoutes(router, auth as never, {
 		lease: () => lease,
 		changed: () => {},
@@ -2241,8 +2263,8 @@ test("every connector route writes or hands back what a machine's token asks for
 	// that is still the machine's token (`route`): no shape of request, now or added later, escapes.
 	expect(source.match(/auth\.machines\.authenticate\(/g)).toEqual(["auth.machines.authenticate("]);
 	expect(source).toContain(
-		"function machineOf(request: Request) {\n"
-			+ "\t\tlet machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));",
+		"function machineOf(request: Request, token = bearer(request)) {\n"
+			+ "\t\tlet machine = await machineRefusal(() => auth.machines.authenticate(token));",
 	);
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
@@ -4989,4 +5011,225 @@ test("a connector that would run agents outside a microVM is told no database se
 	await refusedOutsideMicrovms(ask);
 	expect((await ask(CURRENT)).status).toBe(200);
 	expect((await ask(WINDOWS)).status).toBe(200);
+});
+
+/** A token exchange at `/oauth/token`, as a connector sends one, with `fields` and `headers`. */
+function exchanging(router: Router) {
+	return (fields: Record<string, string>, headers: Record<string, string> = CURRENT) =>
+		router.handle(
+			new Request("https://chopin.test/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+				body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, ...fields }),
+			}),
+		).then(response => response!);
+}
+
+/** A world with a build of bob's on the pool machine leased as its document's runner. */
+async function buildOnRunner(extra: Parameters<typeof setup>[1] = {}) {
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let world = await setup(undefined, {
+		oauth: true,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+		...extra,
+	});
+	let connection = await world.pairRunner(world.documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${world.documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let runToken = world.runtime.connections.runToken(
+		connection.connection.id,
+		world.documentId,
+		id,
+		1,
+		"implementation",
+	);
+	return { ...world, connection, runToken, exchange: exchanging(world.router) };
+}
+
+test("a launch's credential and its machine's token are exchanged at /oauth/token for the token /api/connector/mcp-token gives", async () => {
+	let { exchange, request, connection, runToken, runtime, auth, storage, documentId } =
+		await buildOnRunner();
+	let metadata = await (await request("/.well-known/oauth-authorization-server")).json();
+	expect(metadata.grant_types_supported).toContain(TOKEN_EXCHANGE);
+	let asked = {
+		resource: "https://chopin.test/mcp",
+		subject_token: runToken,
+		subject_token_type: RUN_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	};
+	let answer = await exchange(asked);
+	expect(answer.status).toBe(200);
+	expect(answer.headers.get("cache-control")).toBe("no-store");
+	let body = await answer.json();
+	expect(body).toMatchObject({
+		issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+		token_type: "Bearer",
+	});
+	expect(body.expires_in).toBeGreaterThan(3_590);
+	expect(body.expires_in).toBeLessThanOrEqual(3_600);
+	let alias = await (await request(
+		"/api/connector/mcp-token",
+		{ run: runToken },
+		undefined,
+		connection.machineToken,
+	)).json();
+	// The same launch, bound to the same machine token, whichever door it came through.
+	let tokens = new McpTokens(auth.config.encryptionKey, auth.config.origin);
+	let read = (token: string) => {
+		let { expiresAt: _, ...launch } = tokens.read(token, Date.now(), "mcp")!;
+		return launch;
+	};
+	expect(read(body.access_token)).toEqual(read(alias.token));
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = (token: string) =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", { headers: { authorization: `Bearer ${token}` } }),
+		);
+	expect((await caller(body.access_token))?.user).toMatchObject({ id: "bob" });
+	// A Planner's: no longer than its credential, for its document alone.
+	let credential = "chopin_p_" + "b".repeat(43);
+	let expiresAt = new Date(Date.now() + 2 * 3_600_000);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		requester: "bob",
+		expiresAt,
+	});
+	let planner = await (await exchange({
+		...asked,
+		subject_token: credential,
+		subject_token_type: PLANNER_CREDENTIAL_TYPE,
+	})).json();
+	expect(planner.expires_in).toBeLessThanOrEqual(3_600);
+	expect(tokens.read(planner.access_token, Date.now(), "mcp")).toMatchObject({
+		kind: "planner",
+		documentId,
+		userId: "bob",
+	});
+	let shorter = new Date(Date.now() + 600_000);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential + "c"),
+		machineId: connection.machine,
+		channelId: documentId,
+		requester: "bob",
+		expiresAt: shorter,
+	});
+	let brief = await (await exchange({
+		...asked,
+		subject_token: credential + "c",
+		subject_token_type: PLANNER_CREDENTIAL_TYPE,
+	})).json();
+	expect(brief.expires_in).toBeLessThanOrEqual(600);
+	expect(tokens.read(brief.access_token, Date.now(), "mcp")?.expiresAt).toBe(shorter.getTime());
+});
+
+test("a token exchange needs the machine's own live token, a credential given to that machine and a connector that sandboxes its agents", async () => {
+	let { exchange, connection, runToken, pairPool, request, clock } = await buildOnRunner();
+	let asked = {
+		resource: "https://chopin.test/mcp",
+		subject_token: runToken,
+		subject_token_type: RUN_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	};
+	let refused = async (fields: Record<string, string>, headers?: Record<string, string>) => {
+		let answer = await exchange(fields, headers);
+		return { status: answer.status, ...await answer.json() };
+	};
+	let { actor_token: _, ...unauthenticated } = asked;
+	expect(await refused(unauthenticated)).toMatchObject({ status: 400, error: "invalid_request" });
+	expect(await refused({ ...asked, actor_token: "chopin_m_" + "x".repeat(43) })).toMatchObject({
+		status: 401,
+		error: "invalid_client",
+	});
+	// Another machine's token: the credential isn't one Chopin gave it.
+	let other = await pairPool("pool-linux-2");
+	expect(await refused({ ...asked, actor_token: other.machineToken })).toMatchObject({
+		status: 400,
+		error: "invalid_grant",
+		chopin_error: "credential-invalid",
+	});
+	expect(await refused({ ...asked, subject_token: "not-a-credential" })).toMatchObject({
+		error: "invalid_grant",
+	});
+	expect(await refused({ ...asked, resource: "https://chopin.test/api/v1/ai" })).toMatchObject({
+		error: "invalid_target",
+	});
+	expect(await refused({ ...asked, scope: "documents:read" })).toMatchObject({
+		error: "invalid_scope",
+	});
+	expect(await refused(asked, {})).toMatchObject({
+		status: 400,
+		error: "unauthorized_client",
+		chopin_error: "connector-update-required",
+	});
+	// The machine's token replaced: the old one exchanges nothing more.
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		connection.machineToken,
+	)).json();
+	await request("/api/connector/machine", undefined, undefined, token);
+	expect(await refused(asked)).toMatchObject({ status: 401, error: "invalid_client" });
+});
+
+test("an AI launch's credential is exchanged for a model relay token on the machine it was handed to", async () => {
+	let launchExpiry = Date.now() + 10 * 60_000;
+	let held = { machine: "", documentId: "" };
+	let { exchange, connection, auth, documentId } = await buildOnRunner({
+		ai: () =>
+			({
+				heldLaunch: async (credential: string, machine: { id: string }) =>
+					credential === "chopin_launch_1" && machine.id === held.machine
+						? {
+							machineId: machine.id,
+							documentId: held.documentId,
+							launch: "bGF1bmNoLWRpZ2VzdA",
+							userId: "bob",
+							expiresAt: launchExpiry,
+						}
+						: undefined,
+			}) as unknown as AiCredentials,
+	});
+	held.machine = connection.machine;
+	held.documentId = documentId;
+	let asked = {
+		resource: "https://chopin.test/api/v1/ai",
+		subject_token: "chopin_launch_1",
+		subject_token_type: AI_LAUNCH_CREDENTIAL_TYPE,
+		actor_token: connection.machineToken,
+		actor_token_type: MACHINE_TOKEN_TYPE,
+	};
+	let body = await (await exchange(asked)).json();
+	expect(body.access_token).toStartWith("chopin_ai2_");
+	expect(body.expires_in).toBeLessThanOrEqual(600);
+	let tokens = new McpTokens(auth.config.encryptionKey, auth.config.origin);
+	expect(tokens.readAiLaunch(body.access_token, Date.now())).toEqual({
+		machineId: connection.machine,
+		documentId,
+		launch: "bGF1bmNoLWRpZ2VzdA",
+		userId: "bob",
+		expiresAt: launchExpiry,
+		machineToken: expect.any(String),
+	});
+	// It reaches the model relay alone.
+	expect(tokens.read(body.access_token, Date.now(), "mcp")).toBeUndefined();
+	let refused = await (await exchange({ ...asked, subject_token: "chopin_launch_2" })).json();
+	expect(refused).toMatchObject({ error: "invalid_grant", chopin_error: "credential-invalid" });
+	let mcp = await (await exchange({ ...asked, resource: "https://chopin.test/mcp" })).json();
+	expect(mcp).toMatchObject({ error: "invalid_target" });
 });

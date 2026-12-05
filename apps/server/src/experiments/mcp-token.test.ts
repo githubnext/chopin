@@ -7,6 +7,7 @@ import { derivedSigningKey } from "../auth/signing-keys";
 import {
 	claimsMcpToken,
 	credentialDigest,
+	LAUNCH_TOKEN_MS,
 	liveMcpLaunch,
 	McpTokens,
 	mintMcpToken,
@@ -415,5 +416,64 @@ describe("a launch's v2 token", () => {
 		for (let token of run) expect(await liveMcpLaunch(value, token)).toBeDefined();
 		state.run = undefined;
 		for (let token of run) expect(await liveMcpLaunch(value, token)).toBeUndefined();
+	});
+});
+
+describe("an AI launch's model relay token", () => {
+	let tokens = new McpTokens(KEY, ORIGIN);
+	const LAUNCH = {
+		machineId: "M_1",
+		documentId: "D_1",
+		launch: "0fdwQJwumlZXF0C3qeZE17U5iZxkv4PrXt87fTTB62k",
+		userId: "U_alice",
+		expiresAt: NOW + 60_000,
+		machineToken: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+	};
+
+	it("names its launch for the model relay alone, until it expires", () => {
+		let token = tokens.mintAiLaunch(LAUNCH);
+		expect(token).toStartWith("chopin_ai2_");
+		expect(tokens.readAiLaunch(token, NOW)).toEqual(LAUNCH);
+		expect(tokens.readAiLaunch(token, NOW + 60_000)).toBeUndefined();
+		expect(tokens.readAiLaunch(token, Number.NaN)).toBeUndefined();
+		// Nowhere else: not at /mcp, not as a launch of any other kind, not at another origin.
+		expect(tokens.read(token, NOW, "mcp")).toBeUndefined();
+		expect(tokens.read(token, NOW, "ai")).toBeUndefined();
+		expect(tokens.read(relabelled(token, "chopin_ai2_", "chopin_mcp2_"), NOW, "mcp"))
+			.toBeUndefined();
+		expect(new McpTokens(KEY, "https://other.test").readAiLaunch(token, NOW)).toBeUndefined();
+	});
+
+	it("is never another launch's token, of any kind or audience", () => {
+		expect(tokens.readAiLaunch(tokens.mint(RUN, "ai"), NOW)).toBeUndefined();
+		expect(tokens.readAiLaunch(tokens.mint(RUN, "mcp"), NOW)).toBeUndefined();
+		expect(
+			tokens.readAiLaunch(
+				relabelled(tokens.mint(RUN, "mcp"), "chopin_mcp2_", "chopin_ai2_"),
+				NOW,
+			),
+		).toBeUndefined();
+		let { machineToken: _, ...unbound } = LAUNCH;
+		expect(tokens.readAiLaunch(tokens.mintAiLaunch(unbound as never), NOW)).toBeUndefined();
+	});
+});
+
+describe("a launch's token, whatever it is minted from", () => {
+	it("lasts an hour at most, and never longer than the credential it came from", async () => {
+		let long = sources({
+			plannerCredential: async () => ({
+				machineId: "M_1",
+				channelId: "D_1",
+				expiresAt: new Date(NOW + 2 * 3_600_000),
+				requester: "U_bob",
+			}),
+		}).value;
+		expect((await mintMcpToken(long, MACHINE, { planner: "chopin_p_live" })).expiresAt)
+			.toBe(NOW + LAUNCH_TOKEN_MS);
+		let { value } = sources();
+		expect((await mintMcpToken(value, MACHINE, { planner: "chopin_p_live" })).expiresAt)
+			.toBe(NOW + 900_000);
+		expect((await mintMcpToken(value, MACHINE, { run: "run-credential" })).expiresAt)
+			.toBe(NOW + LAUNCH_TOKEN_MS);
 	});
 });

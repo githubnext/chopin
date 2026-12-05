@@ -136,7 +136,7 @@ The following rules govern token lifetime, origin checks, and revocation:
 | `/.well-known/oauth-authorization-server`   | Authorization server metadata ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)), every scope included                                                                                                                                                       |
 | `POST /oauth/register`                      | Dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) for public clients with HTTPS or loopback redirect URIs                                                                                                                       |
 | `GET`/`POST /oauth/authorize`               | The consent page, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                                              |
-| `POST /oauth/token`                         | Authorization codes with Proof Key for Code Exchange (PKCE) S256, and rotating refresh tokens                                                                                                                                                                  |
+| `POST /oauth/token`                         | Authorization codes with Proof Key for Code Exchange (PKCE) S256, rotating refresh tokens, and token exchange for pool launches (see [Launch tokens by token exchange](#launch-tokens-by-token-exchange))                                                      |
 | `POST /oauth/revoke`                        | Ends a grant and every token it issued ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009))                                                                                                                                                                    |
 
 The following rules govern challenges, scopes, approvals, grants, and tokens:
@@ -149,6 +149,24 @@ The following rules govern challenges, scopes, approvals, grants, and tokens:
 - **Refresh tokens rotate.** Each refresh issues the next one. A client that lost the answer may send the previous one again within 60 seconds and gets the same successor. Any older token, or the previous one later than that, ends the grant, because only a stolen copy or a client that lost track sends it.
 - **A grant ends** when the client revokes it, when the browser session that approved it signs out, when GitHub refuses the person's authorization (with the refusal, in one write), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant.
 - **Registrations store nothing.** Anyone may register a client, so the client ID itself carries the registered name and redirect URIs, signed with a key from `SESSION_ENCRYPTION_KEY`, and a client is stored only when a person first approves it. A stored client unused for 90 days is forgotten. Every OAuth request body is read no further than 16 KiB and for at most 10 seconds, at most 32 at once in each process (`503` with `Retry-After` beyond that), and each process takes at most 600 registrations a minute (`429`). Fairness between sources belongs to a trusted ingress in front of Chopin: Chopin reads no forwarded address.
+
+### Launch tokens by token exchange
+
+A pool machine trades a launch's own credential for a token that reaches one Chopin resource, at `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` ([RFC 8693](https://datatracker.ietf.org/doc/html/rfc8693)). The machine's own token is the `actor_token`, and it authenticates the request, so no `client_id` is needed. The following table lists what each resource takes:
+
+| `resource`             | `subject_token_type`                                                                                                     | Token issued    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------- |
+| `APP_ORIGIN/mcp`       | `urn:chopin:params:oauth:token-type:planner-credential` or `urn:chopin:params:oauth:token-type:run-credential`           | `chopin_mcp2_…` |
+| `APP_ORIGIN/api/v1/ai` | `urn:chopin:params:oauth:token-type:ai-launch-credential`, the launch credential the AI relay sends in `x-chopin-launch` | `chopin_ai2_…`  |
+
+Every exchange follows these rules:
+
+- **The actor is required.** `actor_token_type` is `urn:chopin:params:oauth:token-type:machine-token`. A token that isn't a live machine's gets `401` and `invalid_client`.
+- **Only the credential's own machine.** A credential Chopin didn't give the asking machine, or a launch that ended, gets `invalid_grant`.
+- **Never more than the credential.** A token lasts an hour at most, and never longer than the credential it came from. It reaches the credential's own document and nothing more. A request with `scope` gets `invalid_scope`, because a launch's token carries its launch's own access. A `resource` other than the two above, sent twice, or not matching the credential gets `invalid_target`.
+- **Same as the connector route.** `POST /api/connector/mcp-token` gives the same token as an exchange for `APP_ORIGIN/mcp`, after the same checks. Released connectors keep using it.
+- **The model relay takes either.** It accepts a `chopin_ai2_…` token in `x-chopin-launch` in place of the launch credential, only while the launch runs on that machine under the machine token the exchange used. Chopin's `/mcp` never takes one.
+- **Why it was refused.** Every refusal has `error` and `error_description`, and also `chopin_error`, the code `POST /api/connector/mcp-token` would answer, such as `run-unknown`. A `503` (`temporarily_unavailable`) comes with `Retry-After`: ask again.
 
 ### When GitHub refuses a token refresh
 
