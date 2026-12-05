@@ -57,7 +57,14 @@ describe("the GitHub App's own key", () => {
 			: generateKeyPairSync("ec", { namedCurve: "P-256" })).privateKey
 			.export({ type: "pkcs8", format: "pem" }) as string;
 	let clear = () => {
-		for (let key of ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GITHUB_APP_PRIVATE_KEY_FILE"]) {
+		for (
+			let key of [
+				"GITHUB_APP_ID",
+				"GITHUB_APP_KEY_VAULT_KEY",
+				"GITHUB_APP_PRIVATE_KEY",
+				"GITHUB_APP_PRIVATE_KEY_FILE",
+			]
+		) {
 			delete process.env[key];
 		}
 	};
@@ -67,13 +74,26 @@ describe("the GitHub App's own key", () => {
 		expect(loadAuth(8787, "127.0.0.1").app).toBeUndefined();
 	});
 
+	test("is a Key Vault key the server never reads, named by its identifier", () => {
+		clear();
+		base({
+			GITHUB_APP_ID: "12345",
+			GITHUB_APP_KEY_VAULT_KEY:
+				"https://chopin-prod.vault.azure.net/keys/github-app/0123456789abcdef0123456789abcdef/",
+		});
+		let app = loadAuth(8787, "127.0.0.1").app!;
+		expect(app.id).toBe("12345");
+		expect(app.key.where).toBe("key-vault");
+		clear();
+	});
+
 	test("is read inline, with escaped newlines, or from a file", async () => {
 		clear();
 		let key = pem();
 		base({ GITHUB_APP_ID: "12345", GITHUB_APP_PRIVATE_KEY: key.replaceAll("\n", "\\n") });
 		let inline = loadAuth(8787, "127.0.0.1").app!;
 		expect(inline.id).toBe("12345");
-		expect(inline.privateKey.asymmetricKeyType).toBe("rsa");
+		expect(inline.key.where).toBe("file");
 		clear();
 		let file = `${require("node:os").tmpdir()}/chopin-app-key-${crypto.randomUUID()}.pem`;
 		await Bun.write(file, key);
@@ -89,12 +109,24 @@ describe("the GitHub App's own key", () => {
 		let key = pem();
 		for (
 			let [extra, message] of ([
-				[{ GITHUB_APP_ID: "12345" }, "needs GITHUB_APP_PRIVATE_KEY"],
+				[{ GITHUB_APP_ID: "12345" }, "needs GITHUB_APP_KEY_VAULT_KEY, GITHUB_APP_PRIVATE_KEY or"],
 				[{ GITHUB_APP_PRIVATE_KEY: key }, "GITHUB_APP_ID must be"],
 				[{ GITHUB_APP_ID: "app", GITHUB_APP_PRIVATE_KEY: key }, "GITHUB_APP_ID must be"],
 				[
 					{ GITHUB_APP_ID: "1", GITHUB_APP_PRIVATE_KEY: key, GITHUB_APP_PRIVATE_KEY_FILE: "/x" },
-					"not both",
+					"only one of",
+				],
+				[
+					{
+						GITHUB_APP_ID: "1",
+						GITHUB_APP_PRIVATE_KEY: key,
+						GITHUB_APP_KEY_VAULT_KEY: "https://chopin.vault.azure.net/keys/github-app",
+					},
+					"only one of",
+				],
+				[
+					{ GITHUB_APP_ID: "1", GITHUB_APP_KEY_VAULT_KEY: "https://example.com/keys/github-app" },
+					"must be a Key Vault key identifier",
 				],
 				[
 					{ GITHUB_APP_ID: "1", GITHUB_APP_PRIVATE_KEY_FILE: "/nonexistent/key.pem" },

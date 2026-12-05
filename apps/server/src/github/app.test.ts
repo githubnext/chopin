@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { generateKeyPairSync, verify } from "node:crypto";
 
 import { GitHubAppClient } from "./app";
+import { fileAppKey } from "./app-key";
 import { GitHubError } from "./client";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
@@ -26,7 +27,7 @@ function github(answers: Record<string, [number, unknown?]>) {
 		return new Response(body === undefined ? null : JSON.stringify(body), { status });
 	};
 	let client = new GitHubAppClient(
-		{ id: "4242", privateKey },
+		{ id: "4242", key: fileAppKey(privateKey) },
 		{ fetch, api: "https://api.github.test", clock: () => NOW },
 	);
 	return { client, calls };
@@ -49,9 +50,9 @@ function claims(jwt: string) {
 }
 
 describe("the GitHub App acting as itself", () => {
-	it("signs a JWT GitHub accepts for under ten minutes, a minute early for clock drift", () => {
+	it("signs a JWT GitHub accepts for under ten minutes, a minute early for clock drift", async () => {
 		let { client } = github({});
-		let { header, payload } = claims(client.jwt());
+		let { header, payload } = claims(await client.jwt());
 		expect(header).toEqual({ alg: "RS256", typ: "JWT" });
 		expect(payload).toEqual({ iss: "4242", iat: NOW / 1000 - 60, exp: NOW / 1000 + 540 });
 	});

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { GitHubAppClient } from "../github/app";
+import { fileAppKey } from "../github/app-key";
 import { issuedTokens } from "./issued-tokens";
 
 /** Tokens kept as Chopin hands them out, with GitHub refusing to answer the first `failing` revocations. */
@@ -165,7 +166,7 @@ test("a token GitHub says is revoked or unknown already, as when its machine rev
 	let { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 	for (let status of [401, 404]) {
 		let asked = 0;
-		let app = new GitHubAppClient({ id: "1", privateKey }, {
+		let app = new GitHubAppClient({ id: "1", key: fileAppKey(privateKey) }, {
 			api: "https://api.github.test",
 			fetch: async () => {
 				asked++;
