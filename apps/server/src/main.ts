@@ -1334,7 +1334,9 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	let room = Rooms.get(channelId);
 	let opened = room?.plan;
 	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
-	if (opened.chat.queue.length === 0 && !threads && !opened.chat.staleRows?.length) return;
+	let waiting = () => opened.chat.queue[0] ?? Threads.waitingMessage(opened.chat);
+	let first = waiting();
+	if (!first && !threads && !opened.chat.staleRows?.length) return;
 	// A document archived while its Chat was closed keeps no line: what waited is let go, saying so,
 	// and never started.
 	let channel = await storage.channels.get(channelId).catch(() => undefined);
@@ -1347,7 +1349,7 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 		}
 		return;
 	}
-	let repository = opened.chat.queue[0]?.repository;
+	let repository = first?.repository;
 	if (!repository && threads) {
 		let rows = await storage.chatQueue.list(channelId).catch(() => []);
 		repository = rows.find(row => row.repository)?.repository;
@@ -1359,9 +1361,17 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	}
 	if (!repository || Rooms.get(channelId) !== room || room.plan !== opened) return;
 	let context = conversation(room, undefined, repository);
-	Chat.resume(context);
-	// A thread's line starts once its thread is loaded, which loading the threads does.
 	if (threads) await Threads.loadLines(context);
+	first = waiting();
+	if (plannerAttachments && first && !plannerAttachments.attached(channelId)) {
+		if (
+			await memberWrites(repository, first.userId, first.sessionId, first.handle)
+			&& waiting()?.entry === first.entry && room.plan === opened && !opened.chat.closed
+		) {
+			await experiments?.plannerAsked(channelId, "queued-message", first.userId);
+		}
+	}
+	Chat.resume(context);
 }
 
 /**
@@ -1555,18 +1565,19 @@ async function plannerStarting(channelId: string, cause: LeaseCause, by?: string
 	}
 	// A Planner a cut closed is shown as attached through its window and is on its way back: the
 	// request waits for it there, never refused for arriving first.
-	if (plannerAttachments.reconnecting(channelId)) {
-		await plannerAttachments.resumed(channelId);
+	if (plannerAttachments.reconnecting(channelId) && await plannerAttachments.resumed(channelId)) {
+		await experiments?.plannerAsked(channelId, cause, by);
 		return;
 	}
 	if (!experiments) return;
-	if (plannerAttachments.status(channelId).state === "attached") return;
 	await experiments.plannerAsked(channelId, cause, by);
 	let starting = await experiments.plannerStarting(channelId);
 	let phase = starting?.waiting === undefined
 		? undefined
 		: (await experiments.runnerStatus(channelId))?.phase;
-	if (starting && (starting.waiting === undefined || phase === "starting")) {
+	if (
+		starting && (starting.waiting === undefined || phase === "starting" || phase === "connecting")
+	) {
 		void plannerAiReady(channelId);
 		await plannerAttachments.attachedWithin(channelId, PLANNER_START_MS);
 	}
@@ -3507,6 +3518,7 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 			}
 			return storage.channels.archive({ id: channelId, now, lease: heldLease() });
 		});
+		experiments?.forgetPlannerRequest(channelId);
 		// An archived document keeps no Planner, not even one whose connection dropped.
 		await plannerAttachments?.documentEnded(channelId);
 		announceChannel(result.channel);
@@ -4250,9 +4262,11 @@ if (config.agent && config.harness === "remote") {
 			void ownerAvailable(channelId).catch(err =>
 				console.error("chopin: could not wake work after a Planner attached -", err)
 			);
-			void resumeLine(channelId).catch(err =>
-				console.error("chopin: could not start waiting messages after a Planner attached -", err)
-			);
+		}
+		if (planner.state === "attached" || planner.state === "none") {
+			void resumeLine(channelId).then(async () => {
+				if (planner.state === "attached") await handBuildToPlanner(buildHandoffDeps(), channelId);
+			}).catch(err => console.error("chopin: could not resume waiting Planner work -", err));
 		}
 	});
 }

@@ -1,6 +1,7 @@
 export type LeaseCause =
 	| "chat-send"
 	| "chat-retry"
+	| "queued-message"
 	| "comment-send"
 	| "decision-answer"
 	| "build"
@@ -13,6 +14,7 @@ export function mayLease(cause: LeaseCause): boolean {
 	switch (cause) {
 		case "chat-send":
 		case "chat-retry":
+		case "queued-message":
 		case "comment-send":
 		case "decision-answer":
 		case "build":

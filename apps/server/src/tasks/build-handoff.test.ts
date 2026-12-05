@@ -187,6 +187,31 @@ test("nothing is handed over without an agent, for an archived document, a child
 	expect(started).toEqual(["doc"]);
 });
 
+test("a failed build waits for an attached Planner without requesting one", async () => {
+	let context = await openPlan("# Build notes\n");
+	plans.push(context.plan);
+	context.plan.graph = { versions: [] };
+	context.plan.builds = [{ ...build("build-1"), state: "failed", error: "Disk full" }];
+	let attached = false;
+	let delivered: string[] = [];
+	let deps: HandoffDeps = {
+		agent: true,
+		channel: async () => ({}),
+		attached: async () => attached,
+		start: async (_channelId, compose) => {
+			let instruction = compose(context.plan);
+			if (instruction) delivered.push(instruction.text);
+			return !!instruction;
+		},
+	};
+	expect(await handBuildToPlanner(deps, context.plan.id)).toBe(false);
+	expect(delivered).toEqual([]);
+	attached = true;
+	expect(await handBuildToPlanner(deps, context.plan.id)).toBe(true);
+	expect(delivered).toHaveLength(1);
+	expect(delivered[0]).toContain("It failed: Disk full");
+});
+
 test("a blocked build reaches the document's Planner as one turn, behind the one running, never twice", async () => {
 	let context = await openPlan("# Banner plan\n");
 	plans.push(context.plan);

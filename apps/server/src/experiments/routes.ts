@@ -2109,9 +2109,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let channel = await useDocument(documentId);
 		if (!channel) return;
 		let holder = options.attachments?.()?.holding(channel.id);
-		if (holder?.attached && !await runnerTurnHeld(channel.id, by ?? channel.createdBy)) return;
+		if (holder?.attached) {
+			let moving = await runnerTurnHeld(channel.id, by ?? channel.createdBy);
+			holder = options.attachments?.()?.holding(channel.id);
+			if (!moving && holder?.attached) return;
+		}
 		if (holder?.disconnected) return;
-		if (stalledSince(channel.id) !== undefined) forgetStart(channel.id);
+		if (cause !== "queued-message" && stalledSince(channel.id) !== undefined) {
+			forgetStart(channel.id);
+		}
 		let placed = plannerRequests.get(channel.id);
 		plannerRequests.set(channel.id, placed ?? by);
 		if (by !== undefined && !holder && placed !== undefined) {
@@ -2264,8 +2270,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				continue;
 			}
 			if (now - seen < PLANNER_IDLE_MS || unsavedOnRunner(documentId)) continue;
+			if (plannerRequests.has(documentId)) {
+				if ((await auth.storage.chatQueue.list(documentId)).length > 0) continue;
+				if (inUse.get(documentId) !== seen) continue;
+			}
 			inUse.delete(documentId);
-			plannerRequests.delete(documentId);
+			forgetPlannerRequest(documentId);
 			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
 			// the document's deletion lifts it, so the reset still finds it and asks again for what
 			// waits in its line, and opening it while the fault lasts takes no new runner.
@@ -6575,6 +6585,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			() => {},
 		);
 	}
+	function forgetPlannerRequest(documentId: string): void {
+		plannerRequests.delete(documentId);
+		let id = plannerItem(documentId);
+		if (poolQueue.machineOf(id) === undefined) poolQueue.cancel(id);
+	}
+
 	/**
 	 * Documents were deleted for good: each machine running one's Planner stops it and is told who
 	 * deleted it, and once that Planner has exited its connector asks `planner/kept`, which says to
@@ -6583,7 +6599,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function documentsDeleted(deleted: ChannelRecord[], login: string) {
 		for (let channel of deleted) {
 			inUse.delete(channel.id);
-			plannerRequests.delete(channel.id);
+			forgetPlannerRequest(channel.id);
 			defaults.delete(channel.id);
 			for (let asked of retryAsked.values()) asked.delete(channel.id);
 			for (let [machineId, told] of dispatched) {
@@ -6626,6 +6642,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		plannerChanged,
 		plannerSeen,
 		plannerAsked,
+		forgetPlannerRequest,
 		plannerStarting,
 		setNeeds,
 		fixOs,

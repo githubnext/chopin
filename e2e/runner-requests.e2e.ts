@@ -1,5 +1,6 @@
+import { SQL } from "bun";
 import { chatInput } from "./chat-input";
-import { createChannel, seedChannel } from "./database";
+import { createChannel, databaseUrl, seedChannel } from "./database";
 import { deckSeed } from "./decision-deck-fixtures";
 import { freePort, operatorPage, poolChopin, poolConnection } from "./pool";
 import { authenticate, content, expect, ready, roomPath, test as roomTest, written } from "./room";
@@ -14,6 +15,7 @@ const test = roomTest.extend<{
 		port: number;
 		state: () => Promise<{ queued: number; leased: number }>;
 		leaseOne: () => Promise<void>;
+		restart: () => Promise<void>;
 	};
 }>({
 	pool: async ({ browser }, use, info) => {
@@ -37,6 +39,11 @@ const test = roomTest.extend<{
 					origin: chopin.origin,
 					port,
 					state,
+					async restart() {
+						await chopin.stop();
+						await chopin.start();
+						first = await poolConnection({ origin: chopin.origin, operator }, true);
+					},
 					async leaseOne() {
 						await expect.poll(state).toEqual({ queued: 1, leased: 0 });
 						expect((await first.tool("wait_for_work", { planners: [] })).planners).toHaveLength(1);
@@ -93,6 +100,37 @@ test("a new document leases no machine until its first message", async ({ pool, 
 	let chat = page.getByRole("complementary", { name: "Chat" });
 	await chatInput(chat).fill("@chopin Please draft the first paragraph.");
 	await chat.getByRole("button", { name: "Send message", exact: true }).click();
+	await pool.leaseOne();
+});
+
+test("a message kept across a server restart gets a runner without anyone opening the document", async ({ pool, page }) => {
+	let id = crypto.randomUUID();
+	let entry = "waiting-message";
+	await authenticate(page, MEMBER, pool.origin);
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n", {
+		transcript: [{
+			id: entry,
+			author: { kind: "member", handle: MEMBER },
+			text: "Review the score",
+			ts: Math.floor(Date.now() / 1000),
+			queued: { rev: 1, position: 1 },
+		}],
+	});
+	let database = new SQL(databaseUrl(pool.port));
+	try {
+		await database`
+			INSERT INTO chat_queue (channel_id, entry_id, user_id, handle, repository, created_at)
+			VALUES (${id}, ${entry}, ${`U_${MEMBER}`}, ${MEMBER},
+				${
+			JSON.stringify({ id: "R_score", owner: "octo-org", name: "score", defaultBranch: "main" })
+		}::jsonb,
+				${new Date()})
+		`;
+	} finally {
+		await database.close();
+	}
+	await pool.restart();
 	await pool.leaseOne();
 });
 

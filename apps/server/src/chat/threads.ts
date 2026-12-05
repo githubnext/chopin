@@ -973,6 +973,13 @@ export async function loadLines(
 	await ensureLoaded(bindTopLevel(topContext, override), override);
 }
 
+export function waitingMessage(topChat: Chat.Chat) {
+	for (let thread of channelState(topChat).threads.values()) {
+		if (thread.chat.queue[0]) return thread.chat.queue[0];
+	}
+	return undefined;
+}
+
 /**
  * Route a change to one's own message waiting in line (`chat:edit-queued`, `chat:cancel-queued`)
  * to the Chat it waits in: the top-level Chat, or the thread `thread` names.

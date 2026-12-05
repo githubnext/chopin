@@ -760,10 +760,12 @@ describe("PoolRunner walks through the real server", () => {
 							);
 						}
 					}
-					// The person has the document open: its Planner's status is read, as the page does, which puts a
-					// Planner asked for in line once some pool machine could take it.
-					if (stages && a.st.p1 === "queued" && a.srv !== "loading") {
-						await env.runtime.plannerStarting(doc);
+					// A message still waiting after the Planner leaves is resumed from the Chat line.
+					if (
+						stages && a.st.p1 === "queued" && a.pask.d1 && prev.st.p1 !== "queued"
+						&& a.srv !== "loading" && action !== "Ask"
+					) {
+						await env.runtime.plannerAsked(doc, "queued-message", "U_member");
 					}
 					await always("", a.srv === "loading");
 					// The server's runner per VM against the walk's (not while it is still reading them back).

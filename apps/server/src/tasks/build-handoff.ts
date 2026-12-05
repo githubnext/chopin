@@ -5,6 +5,8 @@
 
 import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 
+import { buildNotices } from "./build-notices";
+
 import type { Instruction } from "../chat/server-instruction";
 import type { Plan } from "../plan/service";
 import type { BuildHandoff } from "./build-notices";
@@ -98,10 +100,7 @@ export type HandoffDeps = {
 	channel: (
 		channelId: string,
 	) => Promise<{ parentChannelId?: string; archivedAt?: Date } | undefined>;
-	/**
-	 * Present under the remote harness: asks a machine to start the document's Planner, waits a
-	 * bounded time, and says whether one is attached.
-	 */
+	/** Present under the remote harness: whether an attached Planner can take another turn. */
 	attached?: (channelId: string) => Promise<boolean>;
 	/** Starts the Planner turn as `serverInstruction` does: under the existing owner only. */
 	start: (channelId: string, compose: (plan: Plan) => Instruction | undefined) => Promise<boolean>;
@@ -109,17 +108,20 @@ export type HandoffDeps = {
 
 /**
  * Hand a build that stopped before it finished to its document's Planner: one turn, which waits
- * behind a running one. Nothing starts for an archived document, without a Planner or without an
- * owner; the build's Chat line is all that shows then. Whether Chat accepted the turn.
+ * behind a running one. If the Planner isn't available yet, the latest build's stored result can
+ * be handed over when it attaches. Returns whether Chat accepted the turn.
  */
 export async function handBuildToPlanner(
 	deps: HandoffDeps,
 	channelId: string,
-	handoff: BuildHandoff,
+	handoff?: BuildHandoff,
 ): Promise<boolean> {
 	if (!deps.agent) return false;
 	let channel = await deps.channel(channelId);
 	if (!channel || channel.parentChannelId || channel.archivedAt) return false;
 	if (deps.attached && !await deps.attached(channelId)) return false;
-	return deps.start(channelId, plan => handoffInstruction(plan, handoff));
+	return deps.start(channelId, plan => {
+		let pending = handoff ?? buildNotices(plan).findLast(notice => notice.handoff)?.handoff;
+		return pending && handoffInstruction(plan, pending);
+	});
 }
