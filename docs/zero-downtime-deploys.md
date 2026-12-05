@@ -57,7 +57,8 @@ Confirm the following prerequisites:
 
 - Both slots share one PostgreSQL database and identical `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, `PREVIOUS_ORIGINS`, and `GITHUB_APP_CLIENT_ID` values (plus `/var/lib/chopin` when running `HARNESS=atomic`).
 - Every new database migration is **expand-only** so old and new slots can share PostgreSQL during handover.
-- Both slots use the handover settings listed in the following table:
+
+Both slots use the handover settings listed in the following table:
 
 | Setting                                      | Reference value            | Notes                                                                                                                         |
 | -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -100,6 +101,8 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
 ## A remote Planner and its machine
 
+Remote Planners survive overlapping restarts through these behaviors:
+
 - **Persisted holds:** At the cut, Chopin saves active remote Planner links, sessions, open questions, and unacknowledged answers to `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (counted from lease load). Chat requests, `invoke_planner`, and **Retry** wait inside that window, and model pickers keep their state until the client reports back.
 - **Fast reconnect (`restart-notice`):** Clients receive `restarting` (`reconnectWithinMs`) before WebSocket close `1012` and retry `resume` every 250 ms. Pool runner `chopin_p_` credentials validate immediately from PostgreSQL with no `401`. See [When the server is restarting](agent-connection.md#when-the-server-is-restarting).
 - **Credential withdrawal:** Only the server holding the writer lease can remove a machine's Planner credentials. If a withdrawal finishes late, it can't remove credentials issued by the next server.
@@ -107,6 +110,8 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 If the outgoing server tries to close an AI launch after losing the writer lease, it logs that it skipped cleanup. This message is informational; it doesn't mean the Planner lost its connection. The incoming server removes launches it doesn't own when it starts and on later sweeps. Other cleanup failures still appear as errors.
 
 ## A Planner turn across a deploy
+
+In-flight Planner turns handle a deploy as follows:
 
 - **Remote clients with `turn-handover`:** The outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), saves the turn cursor and completed write results in `planner_link_holds`, and exits. The new server resumes the same reply without replaying frames. If the client doesn't return within the window (at least 30 seconds), Chat posts a reconnect notice. See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
 - **Other turns:** Stopped cleanly with a notice; read-only or `HARNESS=atomic` turns re-queue once in place, and background jobs return to `pending` without spending retry attempts.
@@ -146,6 +151,8 @@ bun scripts/deploy-under-load.ts \
 `scripts/deploy-under-load.ts` (and the manual `.github/workflows/deploy-under-load.yml` workflow) asserts zero non-zero exits, a failover gap of 750 ms or less, zero non-2xx HTTP responses, zero lost or duplicated edits or Planner turns, zero dropped pool Planners, and completed builds. Keep server CPU under 90% so readiness checks and draining finish inside `stop_grace_period`.
 
 ## Scope limits
+
+This guide doesn't cover these unimplemented capabilities:
 
 - **Release safety (Stage 2):** Automated expand-only migration checks, canary rollback, and out-of-band migrations aren't implemented.
 - **Multi-process scaling (Stage 3):** Multiple active writer servers with per-document routing aren't implemented.
