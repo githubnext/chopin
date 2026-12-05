@@ -14,19 +14,17 @@ import {
 } from "./runner-machine";
 
 /**
- * PoolRunner.tla random walks (config Integ: one document and its Planner, Linux L1 and L2, Windows W1, an OS
- * switch, a VM lost, a server restart, max life and release) driven through the REAL server: pool connectors that
- * pair and poll, the Planner's link, the documents' needs route, a fake clock, a restart of the server mid-walk.
- * After every model step the server's runner state for each VM must be the model's, and storage must agree.
+ * Recorded walks of the pool runner's state machine (walk set Integ: one document and its Planner, Linux L1 and L2,
+ * Windows W1, an OS switch, a VM lost, a server restart, max life and release) driven through the REAL server: pool
+ * connectors that pair and poll, the Planner's link, the documents' needs route, a fake clock, a restart of the server
+ * mid-walk. After every step the server's runner state for each VM must be the walk's, and storage must agree.
  *
- * The walks (`runner-walks.jsonl`, one a line) are some of the model's, chosen so that together they
- * take every action, and most pairs of actions in a row, of each of its walk sets: VMs that connect
- * as they are made (Integ), an OS switch (IntegOs), pairing, connecting and claiming in stages
- * (IntegStages, IntegStagesL, one of them also with the connector's first poll after a restart
- * coming first, `race`), every entry point (IntegAll), builds (IntegBuild), Planners that never
- * start and the backoff after two (IntegStuck, IntegCap), and the model's
- * witnesses, each fault point firing (`force`). Each step keeps only what of the model's state
- * changed, and only the parts checked here.
+ * The walks (`runner-walks.jsonl`, one a line) are chosen so that together they take every action, and most pairs
+ * of actions in a row, of each walk set: VMs that connect as they are made (Integ), an OS switch (IntegOs), pairing,
+ * connecting and claiming in stages (IntegStages, IntegStagesL, one of them also with the connector's first poll
+ * after a restart coming first, `race`), every entry point (IntegAll), builds (IntegBuild), Planners that never
+ * start and the backoff after two (IntegStuck, IntegCap), and short walks with each fault point firing (`force`).
+ * Each step keeps only what of the walk's state changed, and only the parts checked here.
  */
 type Step = {
 	step: number;
@@ -42,7 +40,7 @@ type Walk = {
 };
 const walks: Walk[] = readFileSync(join(import.meta.dir, "runner-walks.jsonl"), "utf8").trim()
 	.split("\n").map(line => JSON.parse(line));
-/** A walk's steps, each with the model's state after it, from what each step changed. */
+/** A walk's steps, each with the walk's state after it, from what each step changed. */
 function stepsOf(walk: Walk): Step[] {
 	let state: Record<string, any> = {};
 	return walk.steps.map(({ action, params, changed }, step) => {
@@ -68,11 +66,11 @@ function seeded(text: string) {
 const FAULTS = true;
 const OS_OF: Record<string, string> = { L1: "L", L2: "L", W1: "W" };
 /**
- * The document's phase as the model derives it (PoolRunner.tla `Phase`, the "fixed" variant), for one document d1
+ * The document's phase as the walk's state gives it (the "fixed" phase rule), for one document d1
  * whose Planner is p1: ready once a launch began on its open runner; connecting with an open runner and none begun;
  * waiting or starting with work and no open runner, by whether a VM of its OS is coming (paired, or a fresh spare).
  */
-function modelPhase(a: Record<string, any>): string {
+function walkPhase(a: Record<string, any>): string {
 	const rids = Object.keys(a.vm);
 	const open = rids.filter(r => a.lease[r] === "d1" && a.state[r] === "open" && a.vm[r] === "up");
 	const begun = open.some(r => a.begun[r]);
@@ -98,7 +96,7 @@ const CAPS: Record<string, string> = {
 describe("PoolRunner walks through the real server", () => {
 	for (const walk of walks) {
 		const file = walk.walk;
-		/** Every fault point fires, and every refused input is tried (the model's short witnesses). */
+		/** Every fault point fires, and every refused input is tried (the short walks). */
 		const FORCE = !!walk.force;
 		it(`walk ${file}${walk.race ? ", the connector's first poll first after the restart" : ""}`, async () => {
 			const steps = stepsOf(walk);
@@ -108,7 +106,7 @@ describe("PoolRunner walks through the real server", () => {
 				|| Object.values(x.state.vm ?? {}).includes("booting") || (x.state.wl?.length ?? 0) > 0
 			);
 			// Fault points: before a settle, storage may refuse a spend and the end of a launch copy may fail;
-			// the settle is then tried again with storage back (the model's outbox: a failed write is no step).
+			// the settle is then tried again with storage back (the walk's outbox: a failed write is no step).
 			const faults = { spend: false, withdrawn: false, drainWrite: false, lostPool: false };
 			const seededRnd = seeded(file);
 			const rnd = () => FORCE ? 0 : seededRnd();
@@ -173,7 +171,7 @@ describe("PoolRunner walks through the real server", () => {
 					}
 				};
 				/**
-				 * Refused inputs (the model has no step for them): retire or drain asked of a live runner answers 409 and
+				 * Refused inputs (the walk has no step for them): retire or drain asked of a live runner answers 409 and
 				 * changes nothing, in memory or storage.
 				 */
 				const probeRefused = async (when: string) => {
@@ -220,7 +218,7 @@ describe("PoolRunner walks through the real server", () => {
 						}
 					}
 				};
-				// A settle without a poll (a poll would let that VM take queued work the model gives elsewhere).
+				// A settle without a poll (a poll would let that VM take queued work the walk gives elsewhere).
 				const settle = async (_r?: string) => {
 					if (FAULTS && rnd() < 0.5) {
 						const pick = rnd();
@@ -243,7 +241,7 @@ describe("PoolRunner walks through the real server", () => {
 				};
 				let prev = steps[0].state;
 				let cur = steps[0].state;
-				/** The notes before a release the code merged with dropping unsaved work (the model drops it later). */
+				/** The notes before a release the code merged with dropping unsaved work (the walk drops it later). */
 				let dropped: number | undefined;
 				for (const step of steps.slice(1)) {
 					stepNo = step.step;
@@ -304,7 +302,7 @@ describe("PoolRunner walks through the real server", () => {
 									break;
 								}
 								// A Planner claimed on a runner that closed before it attached is withdrawn there by the server
-								// (the model starts it, then stops it at StopClosing).
+								// (the walk starts it, then stops it at StopClosing).
 								const server = env.runtime.runnerState(vms[a.at.p1].id).vm;
 								if (
 									a.state[a.at.p1] === "closing" && (server === "closing" || server === "spent")
@@ -342,7 +340,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "Withdraw": {
 								await settle();
 								// One read back after a restart waits for its re-attach until the recovery time (R2): a clock the
-								// model doesn't have.
+								// walk doesn't have.
 								const x = vms[r!] && env.runtime.runnerState(vms[r!].id);
 								if (x && x.planner === "starting" && x.restoredAt !== undefined) {
 									env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
@@ -414,7 +412,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "ScalerPick":
 								break;
 							case "TurnStart": {
-								// (Without Turns in the model, an ask is taken with no turn run.)
+								// (Without Turns in the walks, an ask is taken with no turn run.)
 								if (a.pstate.d1 !== "busy") break;
 								// A turn runs on the attached Planner: its session starts once, then each turn is sent.
 								if (!planner.session) {
@@ -428,7 +426,7 @@ describe("PoolRunner walks through the real server", () => {
 									await started;
 								}
 								if (FORCE && vms[a.at.p1]) {
-									// (Witnesses: the turn starts half an hour before its runner's max life.)
+									// (The short walks: the turn starts half an hour before its runner's max life.)
 									const lease = env.runtime.runnerState(vms[a.at.p1].id).lease;
 									if (lease) {
 										env.advance(
@@ -447,7 +445,7 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							}
 							case "TurnEnd":
-								// It ends with its files unsaved (the model's dirty).
+								// It ends with its files unsaved (the walk's dirty).
 								planner.link.send({
 									type: "turn-end",
 									session: "s1",
@@ -494,7 +492,7 @@ describe("PoolRunner walks through the real server", () => {
 							}
 							case "Lost":
 								// A VM that left with nothing started there is waited for until its recovery time is up,
-								// as it may only be changing connections: the model's Lost is the server's lapse then.
+								// as it may only be changing connections: the walk's Lost is the server's lapse then.
 								env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
 								await settle();
 								break;
@@ -530,7 +528,7 @@ describe("PoolRunner walks through the real server", () => {
 							}
 							case "LeaseB":
 							case "AdmitOpenB":
-								// The VM the model gives the build polls for work: the line admits it there.
+								// The VM the walk gives the build polls for work: the line admits it there.
 								await vms[r!].pollWork().catch(() => {});
 								if (env.builds.get(buildId())?.connectionId === POOL_CHOICE) {
 									diverged.push(
@@ -548,8 +546,8 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							case "Lease":
 							case "AdmitOpen": {
-								// The model's Planner waits in the line with a turn asked: its client asks again (a held turn
-								// is retried) before the VM the model leases polls.
+								// The walk's Planner waits in the line with a turn asked: its client asks again (a held turn
+								// is retried) before the VM the walk leases polls.
 								await env.runtime.plannerUsed(doc, true, "U_member");
 								const poll = await vms[r!].poll([]);
 								expect(poll.planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
@@ -561,10 +559,10 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							}
 							case "Age": {
-								// (Its runner is read once the server has read storage's: the model may age it while loading.)
+								// (Its runner is read once the server has read storage's: the walk may age it while loading.)
 								await env.runtime.runnersRead();
 								// Just past max life from its lease. A Planner idle with unsaved files that long is past its 4 h
-								// unsaved bound too: the code may drop that work in the same step, with a note (the model's
+								// unsaved bound too: the code may drop that work in the same step, with a note (the walk's
 								// StopUnflushed, merged).
 								const lease = env.runtime.runnerState(vms[r!].id).lease;
 								env.advance(
@@ -589,7 +587,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "Release":
 								// The idle wait counts from when the server saw the runner quiet; a Planner idle with unsaved
 								// files is released only after the longer unsaved bound (4 h), which is that open runner's save
-								// bound too: the code closes the runner and drops the work at once, with a note (the model's
+								// bound too: the code closes the runner and drops the work at once, with a note (the walk's
 								// Release, then its StopUnflushed).
 								if (prev.pstate.d1 === "dirty" && prev.at.p1 === r) dropped = env.notices.length;
 								await settle(r);
@@ -614,7 +612,7 @@ describe("PoolRunner walks through the real server", () => {
 									&& dropped === undefined
 								) {
 									// Unless the server has already stopped it: an idle, saved Planner on a closing runner
-									// is stopped at once (the model's StopClosing, which comes next there).
+									// is stopped at once (the walk's StopClosing, which comes next there).
 									// (Only one saved: one with unsaved files keeps its save bound.)
 									const server = env.runtime.runnerState(vms[host].id).vm;
 									if (
@@ -647,7 +645,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "SpendClosing":
 								await settle();
 								// Read back after a restart, a runner is spent only after the recovery time (R1: what still runs
-								// there is adopted first): a clock the model doesn't have.
+								// there is adopted first): a clock the walk doesn't have.
 								if (vms[r!] && env.runtime.runnerState(vms[r!].id).vm !== "spent") {
 									env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
 									await settle();
@@ -723,7 +721,7 @@ describe("PoolRunner walks through the real server", () => {
 								};
 								if (!walk.race) await reask();
 								// The connector whose Planner ran on it before says so in its first poll.
-								// (One told to run it and starting it, claimed in the model, runs it too.)
+								// (One told to run it and starting it, claimed in the walk, runs it too.)
 								if (
 									(a.st.p1 === "running" || a.st.p1 === "claimed") && vms[a.at.p1]
 									&& a.vm[a.at.p1] === "up"
@@ -768,26 +766,26 @@ describe("PoolRunner walks through the real server", () => {
 						await env.runtime.plannerStarting(doc);
 					}
 					await always("", a.srv === "loading");
-					// The server's runner per VM against the model's (not while it is still reading them back).
+					// The server's runner per VM against the walk's (not while it is still reading them back).
 					for (const [rid, vm] of Object.entries(vms)) {
 						if (a.srv === "loading") break;
 						await env.runtime.runnersRead?.();
 						if (a.vm[rid] !== "up") continue;
 						const s = env.runtime.runnerState(vm.id);
-						const model = a.state[rid];
-						const ok = s.vm === model || (s.vm === "spent" && model === "closing");
+						const expected = a.state[rid];
+						const ok = s.vm === expected || (s.vm === "spent" && expected === "closing");
 						if (!ok) {
 							diverged.push(
-								`step ${step.step} (${step.action}): ${rid} is ${s.vm} on the server, ${model} in the model`,
+								`step ${step.step} (${step.action}): ${rid} is ${s.vm} on the server, ${expected} in the walk`,
 							);
 						}
 						const leased = await env.runtime.leasedRunner(vm.id);
 						if (
-							(model === "open" || model === "closing") && s.vm !== "spent"
+							(expected === "open" || expected === "closing") && s.vm !== "spent"
 							&& leased?.document !== doc
 						) {
 							diverged.push(
-								`step ${step.step} (${step.action}): storage has ${rid} leased to ${leased?.document}, the model to ${
+								`step ${step.step} (${step.action}): storage has ${rid} leased to ${leased?.document}, the walk to ${
 									a.lease[rid]
 								}`,
 							);
@@ -809,30 +807,30 @@ describe("PoolRunner walks through the real server", () => {
 								: m.leased
 								? "open"
 								: "spare";
-							const model = a.state[rid];
-							if (!(shown === model || (shown === "spent" && model === "closing"))) {
+							const expected = a.state[rid];
+							if (!(shown === expected || (shown === "spent" && expected === "closing"))) {
 								diverged.push(
-									`step ${step.step} (${step.action}): demand shows ${rid} ${shown}, the model ${model}`,
+									`step ${step.step} (${step.action}): demand shows ${rid} ${shown}, the walk ${expected}`,
 								);
 							}
 						}
 					}
-					// The document's phase (what its people see) is the model's.
+					// The document's phase (what its people see) is the walk's.
 					// (Not while its Planner is on a closing runner: the server stops or withdraws it there first.)
-					// (Nor while it is on a VM that went: the server puts it back in line at once, the model at Lost.)
+					// (Nor while it is on a VM that went: the server puts it back in line at once, the walk at Lost.)
 					const onClosing = Object.keys(a.at).some(w =>
 						a.at[w] !== "none" && (a.state[a.at[w]] === "closing" || a.vm[a.at[w]] !== "up")
 					);
 					if (stages && a.srv !== "loading" && !onClosing) {
 						const shown = (await env.runtime.runnerStatus(doc))?.phase ?? "absent";
-						const model = modelPhase(a);
-						if (shown !== model) {
+						const expected = walkPhase(a);
+						if (shown !== expected) {
 							diverged.push(
-								`step ${step.step} (${step.action}): the document is ${shown} on the server, ${model} in the model`,
+								`step ${step.step} (${step.action}): the document is ${shown} on the server, ${expected} in the walk`,
 							);
 						}
 					}
-					// A Planner mid-turn or with unsaved files keeps running where the model has it (no stop without the bound),
+					// A Planner mid-turn or with unsaved files keeps running where the walk has it (no stop without the bound),
 					// read after the demand read above, which settles.
 					if (dropped !== undefined && !(a.st.p1 === "running" && a.pstate.d1 === "dirty")) {
 						dropped = undefined;

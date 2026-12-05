@@ -1,4 +1,4 @@
-/** How far the runner a document's next launch will use has come (§23 "The runner's phase"); "none" when absent. */
+/** How far the runner a document's next launch will use has come; "none" when absent. */
 export type RunnerPhase = "none" | "waiting" | "starting" | "connecting" | "ready";
 
 /**

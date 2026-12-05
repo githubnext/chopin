@@ -29,10 +29,9 @@ import {
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 /**
- * Traces of the PoolRunner TLA+ model run through the real server: routes, polls, fake pool and
- * personal connectors, links, a fake clock and storage that can fail. Each asserts what the model's
- * property says (named in each, with its configuration), from a review of how the routes carry out
- * the runner state machine.
+ * Walks of the pool runner's state machine run through the real server: routes, polls, fake pool and
+ * personal connectors, links, a fake clock and storage that can fail. Each asserts the runner rule it
+ * names, from a review of how the routes carry out the runner state machine.
  */
 describe("PoolRunner traces through the real server (integration, with faults)", () => {
 	it("A. a gone closing runner whose Planner copy failed to end is ended again once storage recovers, and spent; the document's next turn takes the next runner (EndCopyStep retried, SpendAfterEnd; MaxLife: Copy, Design5_live)", async () => {
@@ -907,7 +906,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 });
 
 /**
- * F4 (the model's Walk_IntegAll.56: Restart, TurnEnd, Loaded, Flush, StopClosing). A Planner's turn
+ * F4 (walk Walk_IntegAll.56: Restart, TurnEnd, Loaded, Flush, StopClosing). A Planner's turn
  * ends unsaved, and its runner, its life up, closes and keeps it to its save bound. Its client then
  * says that turn is saved. Said on the link that ran the turn, the Planner stops at once and the next
  * turn takes a fresh runner; said on its next link, after a deploy's hand-over, the same.
@@ -1209,7 +1208,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
  * files of its own there: it is held on a runner that closes, as every turn is, but it is none of
  * the Planner's turns. Its files are unsaved from its start until its own word says they are saved:
  * not its end, not the Planner's word on its own turn, not a restart, nor a new Planner turn make
- * them so. Until then the Planner isn't saved (M1, and the model's background jobs).
+ * them so. Until then the Planner isn't saved (M1, and the walks' background jobs).
  */
 describe("a background job's files on a runner", () => {
 	/** A Planner on `pool-1` whose own turn ended, said saved or not (none: not yet). */

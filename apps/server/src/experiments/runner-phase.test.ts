@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { runnerPhase } from "./runner-phase";
 
-// A LemmaScript proof of runner-phase.ts shows each phase holds exactly when below,
-// and that it agrees with the TLA+ model's phase (with "coming" = paired-not-connected + connected fresh spares).
+// Each phase holds exactly when below, and "coming" counts paired-not-connected VMs plus connected fresh spares.
 describe("runnerPhase", () => {
-	test("is each phase exactly when §23 says", () => {
+	test("is each phase exactly when its rule says", () => {
 		for (let open of [false, true]) {
 			for (let started of [false, true]) {
 				for (let connected of [false, true]) {

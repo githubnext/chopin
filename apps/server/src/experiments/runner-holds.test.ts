@@ -54,10 +54,10 @@ describe("whether a machine holds a launch's credentials", () => {
 });
 
 /**
- * The proofs of these two decisions are over each one's pure mirror; these tables tie the mirror to
- * the code: on every case of the finite domain, each gives exactly what the proved theorem says.
+ * Each decision has a finite domain, so these tables check every case of it against the rule stated
+ * in each test's name.
  */
-describe("the credential gate's decisions, case by case as proved", () => {
+describe("the credential gate's decisions, case by case", () => {
 	let key = runnerKey("d1", "u1");
 
 	it("holds a launch on a pool VM leased under its key, open or closing, not gone, and not being spent", () => {
@@ -80,9 +80,10 @@ describe("the credential gate's decisions, case by case as proved", () => {
 							...lease ? { lease: { key: lease, document: "d", userId: "u1", at: 0 } } : {},
 						};
 						let spendOwed = pending.some(effect => effect.type === "persist-spend");
-						let proved = lease === key && (vm === "open" || vm === "closing") && gone === undefined
+						let expected = lease === key && (vm === "open" || vm === "closing")
+							&& gone === undefined
 							&& !spendOwed;
-						expect(holds(state, key)).toBe(proved);
+						expect(holds(state, key)).toBe(expected);
 						cases++;
 					}
 				}
@@ -99,8 +100,8 @@ describe("the credential gate's decisions, case by case as proved", () => {
 				for (let spent of [false, true]) {
 					for (let leaseKey of [undefined, key, runnerKey("d2", "u1")]) {
 						for (let user of ["u1", "u2"]) {
-							let proved = pool && !revoked && !spent && leaseKey === key;
-							expect(runnerHoldsOf({ pool, revoked, spent, leaseKey }, "d1", user)).toBe(proved);
+							let expected = pool && !revoked && !spent && leaseKey === key;
+							expect(runnerHoldsOf({ pool, revoked, spent, leaseKey }, "d1", user)).toBe(expected);
 							cases++;
 						}
 					}

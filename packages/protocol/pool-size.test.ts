@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { isRunnerCores } from "./pool-size";
 
-// A LemmaScript proof of the ladder shows:
 // Linux takes exactly 2, 4, 8, 16 and 32 cores; Windows exactly 4, 8, 16 and 32.
 describe("isRunnerCores", () => {
 	const ladder = { linux: [2, 4, 8, 16, 32], windows: [4, 8, 16, 32] } as const;

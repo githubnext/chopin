@@ -8,12 +8,12 @@ import type { StoredMachine } from "../storage/model";
 const NOW = new Date("2026-12-04T09:00:00Z");
 
 /**
- * `machineMayOf` on every case of its finite domain gives exactly what the gate's model proves: never
- * for a machine Chopin doesn't know or a person's own machine, never without a document, and for a
- * pool machine exactly while it is unrevoked, unspent and leased under the key of the launch, whose
+ * `machineMayOf` on every case of its finite domain gives exactly the gate's rule: never for a
+ * machine Chopin doesn't know or a person's own machine, never without a document, and for a pool
+ * machine exactly while it is unrevoked, unspent and leased under the key of the launch, whose
  * requester, where unknown, is the runner's own.
  */
-describe("the credential gate's storage decision, case by case as proved", () => {
+describe("the credential gate's storage decision, case by case", () => {
 	it("a person's own machine never; a pool machine exactly while unrevoked, unspent, a document named, and leased under its key", () => {
 		expect(machineMayOf(undefined, "D_1", "U_1")).toBe(false);
 		let cases = 1;
@@ -38,10 +38,10 @@ describe("the credential gate's storage decision, case by case as proved", () =>
 										}
 										: {},
 								} as StoredMachine;
-								let proved = kind === "pool" && revokedAt === undefined && spentAt === undefined
+								let expected = kind === "pool" && revokedAt === undefined && spentAt === undefined
 									&& documentId !== undefined && leased !== undefined
 									&& runnerKey(leased, "U_1") === runnerKey(documentId, requester ?? "U_1");
-								expect(machineMayOf(machine, documentId, requester)).toBe(proved);
+								expect(machineMayOf(machine, documentId, requester)).toBe(expected);
 								cases++;
 							}
 						}
