@@ -165,6 +165,8 @@ comments, and invoking `@chopin` persist state and require explicit scope.
 
 ## Capture screenshots
 
+Follow these checks when capturing screenshots:
+
 - Review the rendered image before citing it. An accessibility snapshot or a successful click
   doesn't prove the target was visible. If you can't inspect the image, report that limit.
 - Capture the requested target rather than the full page unless the full page is relevant. Scroll

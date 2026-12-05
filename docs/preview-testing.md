@@ -135,7 +135,7 @@ The checked-in `opencode.json` provides a complete OpenCode V2 setup: it sets `c
 1. Confirm that the test account and preview App expose only the single sandbox repository and that the PR commit is reviewed.
 2. Run the provenance coordinator to check the preview URL and Coolify ready comment for the reviewed PR. Before signing in, confirm that the running deployment matches the reviewed head commit. The comment's timestamp doesn't identify the deployed commit.
 3. Delegate to the restricted `preview-browser` worker with only that validated metadata.
-4. When filling the password field, verify that Playwright emits `process.env["CHOPIN_PREVIEW_GITHUB_PASSWORD"]`. Stop without submitting if it emits a raw variable name as a literal string.
+4. After filling the password field, confirm that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. Stop without submitting if it uses the key as a quoted literal.
 5. Confirm that the worker report lists the redacted username, the single sandbox repository, every check, and any failures.
 
 ## Troubleshoot preview runs
