@@ -187,11 +187,14 @@ export class SnapshotStore {
 				if (!sound) continue;
 				deleted += await this.#deleteAll(
 					token,
-					blobs.filter(blob => blob.directory || blob.modified < now - PROBE_KEPT_MS),
+					// A probe's folders go only once as old as its files, so a check being written keeps its own.
+					blobs.filter(blob => blob.modified < now - PROBE_KEPT_MS),
 				);
 				continue;
 			}
-			for (let prefix of (await this.#list(token, top, "/")).prefixes) {
+			// A hierarchical account says so in this listing too, for a document folder that's already empty.
+			let documents = await this.#list(token, top, "/");
+			for (let prefix of documents.prefixes) {
 				let [repository, document, rest] = prefix.split("/");
 				// A name starting with `_` is the store's own, such as a repository's bases, never a document's.
 				if (
@@ -207,7 +210,9 @@ export class SnapshotStore {
 				if (!sound || blobs.some(blob => blob.modified >= now - QUIET_MS)) continue;
 				deleted += await this.#deleteAll(token, blobs);
 				// A hierarchical account keeps the document's folder itself; it goes once empty.
-				if (hierarchical) await this.#deleteFolder(token, prefix.slice(0, -1));
+				if (hierarchical || documents.hierarchical) {
+					await this.#deleteFolder(token, prefix.slice(0, -1));
+				}
 			}
 		}
 		// A prefix no longer listed has gone, so its wait is forgotten.

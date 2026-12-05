@@ -14,7 +14,12 @@ function listing(prefix: string, body: string) {
  * directories under a prefix, without a delimiter, as blobs too. These listings are the shapes a real
  * account returned (account name and times changed).
  */
-function hierarchicalAzure(repository: string, document: string, written: string) {
+function hierarchicalAzure(
+	repository: string,
+	document: string,
+	written: string,
+	options: { emptyDocument?: boolean } = {},
+) {
 	let deleted: string[] = [];
 	let props = (kind: "directory" | "file") =>
 		`<Properties><Creation-Time>${written}</Creation-Time><Last-Modified>${written}</Last-Modified>`
@@ -44,7 +49,7 @@ function hierarchicalAzure(repository: string, document: string, written: string
 				),
 			);
 		}
-		if (prefix === `${repository}/${document}/`) {
+		if (prefix === `${repository}/${document}/` && !options.emptyDocument) {
 			return new Response(listing(
 				prefix,
 				`<Blob><Name>${prefix}1.bin</Name>${props("file")}</Blob>`
@@ -82,4 +87,20 @@ test("the sweep deletes a gone document's saved files and then its folders on an
 		"/snapshots/R_kgDOabc/doc-gone/d",
 		"/snapshots/R_kgDOabc/doc-gone",
 	]);
+});
+
+test("the sweep deletes a gone document's folder that's already empty on an account with a hierarchical namespace", async () => {
+	let written = "Sat, 05 Dec 2026 12:00:00 GMT";
+	let start = Date.parse("2026-12-05T13:00:00Z");
+	let now = start;
+	let azure = hierarchicalAzure("R_kgDOabc", "doc-gone", written, { emptyDocument: true });
+	let store = new SnapshotStore({
+		url: "https://chopinsnap.blob.core.windows.net/snapshots",
+		account: "chopinsnap",
+		container: "snapshots",
+	}, { fetch: azure.fetch, now: () => now });
+	await store.sweep(docGone);
+	now = start + 2 * 60 * 60_000;
+	await store.sweep(docGone);
+	expect(azure.deleted).toEqual(["/snapshots/R_kgDOabc/doc-gone"]);
 });

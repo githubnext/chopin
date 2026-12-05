@@ -109,6 +109,79 @@ describe("a document's snapshot credential", () => {
 		}
 		await expect(store.grant(["repo", "doc"], start)).rejects.toThrow("ended");
 	});
+
+	test("asks for a key that starts five minutes ago and lasts a day", async () => {
+		let bodies: string[] = [];
+		let versions: Array<string | null> = [];
+		let { fetch } = azure();
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				if (url.includes("userdelegationkey")) {
+					bodies.push(String(init?.body));
+					versions.push(new Headers(init?.headers).get("x-ms-version"));
+				}
+				return fetch(url, init);
+			},
+			now: () => start,
+		});
+		await store.grant(["repo", "doc"], start + 600_000);
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]).toContain("<Start>2026-12-05T11:55:00Z</Start>");
+		expect(bodies[0]).toContain("<Expiry>2026-12-06T12:00:00Z</Expiry>");
+		expect(versions).toEqual(["2025-01-05"]);
+	});
+
+	test("signs with its key while an hour of it is left past the credential, and asks again after", async () => {
+		let { asked, fetch } = azure();
+		let now = start;
+		let store = new SnapshotStore(config, { fetch, now: () => now });
+		await store.grant(["repo", "a"], now + 600_000);
+		// The key ends 24 hours after it was asked for; a credential lasts 15 minutes at most.
+		now = start + 24 * 60 * 60_000 - 60 * 60_000 - SNAPSHOT_SAS_MS;
+		await store.grant(["repo", "b"], now + SNAPSHOT_SAS_MS);
+		expect(asked.filter(url => url.includes("userdelegationkey"))).toHaveLength(1);
+		now += 1_000;
+		await store.grant(["repo", "c"], now + SNAPSHOT_SAS_MS);
+		expect(asked.filter(url => url.includes("userdelegationkey"))).toHaveLength(2);
+	});
+
+	test("refuses a credential when Azure refuses a key, or answers one without a field it signs with", async () => {
+		let answer = (text: string, status = 200) => async (url: string, init?: RequestInit) =>
+			url.startsWith("http://169.254.169.254/")
+				? azure().fetch(url, init)
+				: new Response(text, { status, statusText: status === 200 ? "OK" : "Forbidden" });
+		let refusing = new SnapshotStore(config, {
+			fetch: answer("<Error><Code>AuthorizationPermissionMismatch</Code></Error>", 403),
+			now: () => start,
+		});
+		await expect(refusing.grant(["repo", "doc"], start + 600_000)).rejects.toThrow(
+			"AuthorizationPermissionMismatch",
+		);
+		let silent = new SnapshotStore(config, { fetch: answer("", 403), now: () => start });
+		await expect(silent.grant(["repo", "doc"], start + 600_000)).rejects.toThrow("Forbidden");
+		let fields = {
+			SignedOid: "oid",
+			SignedTid: "tid",
+			SignedStart: "2026-12-05T11:55:00Z",
+			SignedExpiry: "2026-12-06T12:00:00Z",
+			SignedService: "b",
+			SignedVersion: "2025-01-05",
+			Value: "AAAA",
+		};
+		for (let missing of Object.keys(fields)) {
+			let xml = Object.entries(fields)
+				.filter(([name]) => name !== missing)
+				.map(([name, value]) => `<${name}>${value}</${name}>`)
+				.join("");
+			let store = new SnapshotStore(config, {
+				fetch: answer(`<?xml version="1.0"?><UserDelegationKey>${xml}</UserDelegationKey>`),
+				now: () => start,
+			});
+			await expect(store.grant(["repo", "doc"], start + 600_000)).rejects.toThrow(
+				`has no ${missing}`,
+			);
+		}
+	});
 });
 
 /**
@@ -169,6 +242,19 @@ function container(blobs: Record<string, number>, options: { badListing?: string
 /** Only `repo/gone` is gone, as far as a sweep asks. */
 async function onlyRepoGone(repository: string, document: string) {
 	return `${repository}/${document}` === "repo/gone";
+}
+
+/** A listed blob's XML without its name, its ETag or its time, or with a time nobody can read. */
+function unreadable(xml: string): string[] {
+	return [
+		xml.replace(/<Name>[^<]*<\/Name>/, ""),
+		xml.replace(/<Etag>[^<]*<\/Etag>/, ""),
+		xml.replace(/<Last-Modified>[^<]*<\/Last-Modified>/, ""),
+		xml.replace(
+			/<Last-Modified>[^<]*<\/Last-Modified>/,
+			"<Last-Modified>yesterday</Last-Modified>",
+		),
+	];
 }
 
 /** Every document is gone, as far as a sweep asks. */
@@ -300,6 +386,34 @@ describe("the snapshot store's sweep", () => {
 		refusing = true;
 		await expect(store.sweep(everythingGone)).rejects.toThrow("AuthorizationFailure");
 		expect(azure.deleted).toEqual([]);
+	});
+
+	test("keeps everything under a prefix where one blob is listed without its name, its ETag, or a time it can read", async () => {
+		for (let variant of [0, 1, 2, 3]) {
+			let azure = container({
+				"repo/gone/manifests/a.json": now - 3 * hour,
+				"repo/gone/manifests/b.json": now - 3 * hour,
+			});
+			let fetch = async (url: string, init?: RequestInit) => {
+				let response = await azure.fetch(url, init);
+				let parsed = new URL(url);
+				if (
+					init?.method === "DELETE" || parsed.searchParams.get("prefix") !== "repo/gone/"
+					|| parsed.searchParams.get("delimiter")
+				) {
+					return response;
+				}
+				let text = await response.text();
+				let blob =
+					/<Blob><Name>repo\/gone\/manifests\/b\.json<\/Name>[\s\S]*?<\/Blob>/.exec(text)![0];
+				return new Response(text.replace(blob, unreadable(blob)[variant]!));
+			};
+			let clock = now;
+			let store = new SnapshotStore(config, { fetch, now: () => clock });
+			await store.sweep(everythingGone);
+			clock = now + hour;
+			expect([variant, await store.sweep(everythingGone), azure.deleted]).toEqual([variant, 0, []]);
+		}
 	});
 
 	test("keeps every probe when the probes' listing can't be fully read", async () => {
