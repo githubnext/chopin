@@ -823,6 +823,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						draining: !!machine.drainingAt,
 						connected: connections.machine(machine.id).length > 0,
 						...plannerSavedOf(machine),
+						plannerKnown: machine.plannerTurn !== undefined,
 					}, auth.clock().getTime()),
 				);
 			}
