@@ -39,8 +39,8 @@ Read only the local reference that matches your current task:
 ## Choose the integration pattern
 
 Start from the user-facing behavior. Put semantic judgment in Jev and leave deterministic lookups,
-math, authorization checks, and actions in code. When the user is exploring options, propose 2–3
-concrete patterns tailored to their goal.
+math, authorization checks, and actions in code. When the user is exploring options, propose two
+or three patterns for their goal. Use the following table to choose a pattern:
 
 | Need                       | Pattern                                                                                        | Cookbook / guide                                                                                                                                                 |
 | -------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -53,26 +53,28 @@ concrete patterns tailored to their goal.
 
 ## Design the questions
 
+Choose a question type based on what the answer represents:
+
 | What the answer means     | Primitive                                            | How to interpret the output                                          |
 | ------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------- |
 | One of a closed set       | [Choice](https://docs.typesafe.ai/primitives/choice) | Selected option plus probability distribution over competing options |
-| Whether a condition holds | [Noul](https://docs.typesafe.ai/primitives/noul)     | Probability of yes; `0.5` is not a middle category                   |
+| Whether a condition holds | [Noul](https://docs.typesafe.ai/primitives/noul)     | Probability of yes; `0.5` isn't a middle category                    |
 | Degree along a scale      | [Score](https://docs.typesafe.ai/primitives/score)   | Numeric position on an ordered scale, which can be fractional        |
 
-Follow these design rules so the model sees everything it needs without hidden assumptions:
+Follow these rules to keep the question and its evidence explicit:
 
 - **Carry the full meaning in `instructions` and `criteria`.** Question keys match answers to
   questions. Don't rely on a key like `requests_refund` to explain the question.
 - **Supply concrete evidence in `state`.** Refer to fields such as `ticket.messages[0].text` when
   they identify the target. In Chopin, write `instructions` as a string. Put supporting definitions
   and examples in `state` when useful.
-- **Ask one coherent semantic judgment per question.** Split dimensions you may threshold or reuse
-  independently, while keeping the surrounding context needed to interpret meaning (single-purpose
-  does not mean context-free—bounded action selection and contextual intent are valid). Include a
-  `none` or no-match option whenever inputs may not fit, check candidate coverage, and describe
-  each `Score` level with observable criteria that stand on their own.
+- **Ask one question per judgment.** Separate dimensions when you might reuse them or apply
+  different thresholds, but keep the context that gives each question meaning. Include a `none`
+  option when no other option might fit. Give each `Score` level observable criteria.
 
 ## Combine and verify judgments
+
+Follow these rules when you combine questions or check their results:
 
 - **Batch questions that can use the same state.** Ask each question without relying on another
   answer in the batch. If an earlier answer changes the evidence or candidate set, send a second
@@ -81,7 +83,7 @@ Follow these design rules so the model sees everything it needs without hidden a
   weights can change without re-running inference. Remember what each signal means:
   - `Choice` and `Score` return `confidence` in `[0, 1]`. Don't use it as a probability that the
     workflow is correct.
-  - A weighted preference score cannot replace an explicit veto rule.
+  - A weighted preference score can't replace an explicit veto rule.
   - Typed JSON guarantees schema shape, never factual truth or user authorization.
 - **Evaluate and pin before shipping.** Tune definitions and thresholds on representative labeled
   examples (including ambiguous, no-match, and paraphrased cases), then validate on held-out data.

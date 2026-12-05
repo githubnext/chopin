@@ -75,7 +75,8 @@ Tune definitions and thresholds on development data; reserve held-out cases for 
 decision to deploy. Compare with a simple baseline and the existing application.
 
 Within the application's privacy constraints, record the configured model, question and policy
-versions, evidence, returned probabilities, action, timing, usage, and outcome. Report:
+versions, evidence, returned probabilities, action, timing, usage, and outcome. Report the
+following metrics:
 
 - Errors and coverage at the proposed automation threshold, including false actions
   and missed useful actions; report important categories separately.
@@ -86,7 +87,7 @@ versions, evidence, returned probabilities, action, timing, usage, and outcome. 
 
 Select the evaluated model ID rather than a moving alias when thresholds depend on it. Re-evaluate
 before changing it. The TypeSafe adapter reports the requested model ID, so don't treat a returned
-alias as proof of the underlying provider version. Cached cookbook outputs illustrate a past run.
+alias as evidence of the underlying provider version. Cached cookbook outputs illustrate a past run.
 Turn observed failures into retained regression cases. Evaluate meaningful paraphrases
 and option-order changes when robustness affects the action.
 

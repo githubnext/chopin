@@ -55,7 +55,7 @@ and a string list for Score criteria. For Noul, omit `criteria` for Yes and No o
   Use comparable criteria when ranking items. Choose as many levels as you can
   distinguish in your evidence.
 
-## Example: Interpret a document discussion
+## Interpret a document discussion
 
 The following JSON object is a `JevRequest` for Chopin's `Decide` function. The example illustrates
 request shape, not evaluated question wording or thresholds:
@@ -72,7 +72,7 @@ request shape, not evaluated question wording or thresholds:
 	"questions": {
 		"intent": {
 			"type": "choice",
-			"instructions": "What does `conversation.latest.text` express about `proposal`, in light of `conversation.previous`?",
+			"instructions": "What stance does `conversation.latest` take on `proposal`?",
 			"criteria": {
 				"accept": "Accepts the proposal as written, without changing its scope.",
 				"amend": "Proposes a condition or scope change to the proposal.",
@@ -82,14 +82,29 @@ request shape, not evaluated question wording or thresholds:
 		},
 		"filtered_scope": {
 			"type": "noul",
-			"instructions": "Does `conversation.latest.text` request limiting the CSV export in `proposal` to the rows currently selected by a filter?"
+			"instructions": "Does the latest message limit CSV export to filtered rows?"
 		}
 	}
 }
 ```
 
-The result contains `answers.intent` and `answers.filtered_scope`. Code can use `filtered_scope`
-when `intent` selects `amend`, then check authority and freshness before acting.
+Here is an example of the result's `answers` object. The probabilities illustrate the shape; they
+aren't expected values for a live request:
+
+```json
+{
+	"intent": {
+		"type": "choice",
+		"choice": "amend",
+		"probabilities": { "accept": 0.05, "amend": 0.9, "reject": 0.01, "none": 0.04 },
+		"confidence": 0.8
+	},
+	"filtered_scope": { "type": "noul", "noul": 0.91 }
+}
+```
+
+When `intent` selects `amend`, use `filtered_scope` as evidence. Check authority and freshness
+before acting.
 
 ## Debug the question before adding complexity
 
