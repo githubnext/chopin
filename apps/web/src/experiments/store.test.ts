@@ -56,3 +56,29 @@ test("the list asked for again every few seconds is published only when it chang
 	expect(heard).toBe(4);
 	expect(store.error).toBe("");
 });
+
+test("running or retrying an investigation is told as an ask, and a refused run as its end", async () => {
+	let refuse = false;
+	globalThis.fetch = (async (_path: string, init?: RequestInit) => {
+		if (init?.method !== "POST") return Response.json({ experiments: [summary(2)] });
+		return refuse
+			? Response.json({ error: "no-workspace" }, { status: 409 })
+			: Response.json(summary(2));
+	}) as unknown as typeof fetch;
+	let store = new ExperimentStore("document");
+	let heard: string[] = [];
+	let stop = store.onRun(event => heard.push(event));
+	// Making the card, its state and its place are no ask of the machine.
+	await store.action("", "", { id: "investigation", brief: "Compare startup approaches" });
+	await store.action("investigation", "state", { view: "list", patch: {} });
+	expect(heard).toEqual([]);
+	await store.action("investigation", "run", {});
+	await store.action("investigation", "retry", {});
+	expect(heard).toEqual(["asked", "asked"]);
+	refuse = true;
+	await store.action("investigation", "run", {}).catch(() => {});
+	expect(heard).toEqual(["asked", "asked", "asked", "refused"]);
+	stop();
+	await store.action("investigation", "run", {}).catch(() => {});
+	expect(heard).toHaveLength(4);
+});

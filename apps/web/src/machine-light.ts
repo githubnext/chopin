@@ -8,9 +8,10 @@ import type { SessionTone } from "./session-status";
  * The light that travels the edge of what waits for the document's machine (Chat's composer, a
  * comment sent to chopin, a queued build's card) while the server says the machine is on its way:
  * `waiting` in line, or under way (`starting`, `connecting`). It starts only from the person's own
- * ask in this page (a message or comment sent to chopin, a Decision answered, Build, an
- * investigation run, Retry), never because the page opened, reconnected or the document was
- * edited; then only the server's runner phase (`session:runner`) moves it, never a timer.
+ * ask in this page (a message or comment sent to chopin, an answer saved to a card chopin asked,
+ * Build, an investigation run, Retry), never because the page opened, reconnected or the
+ * document was edited; then only the server's runner phase (`session:runner`) moves it, never a
+ * timer.
  */
 export type MachineLight = "waiting" | "starting" | "connecting";
 
@@ -80,6 +81,18 @@ export function buildCardLight(
 		asked,
 	});
 	return { ...facts, ready: started && facts.ready };
+}
+
+/**
+ * Whether a Save of a Decision card's answer asks for the document's machine: the server took it,
+ * and chopin asked the card, so its answer is the Planner's to act on. A card a person asked starts
+ * nothing, and a refused Save (stale, invalid, or already resolved) asks for nothing.
+ */
+export function savedAnswerAsks(
+	reply: { ok: boolean },
+	origin: "planner" | "conversation" | "human" | undefined,
+): boolean {
+	return reply.ok && origin === "planner";
 }
 
 /**
