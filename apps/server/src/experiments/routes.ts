@@ -2441,7 +2441,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// document is judged on what holds now, with no wait between its checks and its stop.
 		let idleTimes = new Map<string, number>();
 		for (let documentId of Array.from(inUse.keys())) {
-			idleTimes.set(documentId, await plannerIdleMs(documentId));
+			// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
+			let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
+				console.error("chopin: could not read how long a document may go unused -", error);
+				return undefined;
+			});
+			if (idleMs !== undefined) idleTimes.set(documentId, idleMs);
 		}
 		let now = auth.clock().getTime();
 		let attached = () => options.attachments?.();

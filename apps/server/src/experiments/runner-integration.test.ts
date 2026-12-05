@@ -2549,6 +2549,32 @@ describe("a sweep's idle check, for each document it reads", () => {
 			await env.cleanup();
 		}
 	}, 60_000);
+
+	it(
+		"still releases the others when storage can't read one document just then",
+		async () => {
+			let env = await poolServer();
+			try {
+				let machine = await attached(env, "pool-1", env.channel.id);
+				let other = await document(env, "Other");
+				await env.runtime.plannerUsed(other, false, "U_member");
+				let read = env.storage.channels.get.bind(env.storage.channels);
+				env.storage.channels.get = async (id: string) => {
+					if (id === other) throw new Error("storage unavailable");
+					return read(id);
+				};
+				env.advance(5 * 60_000 + 1_000);
+				await env.runtime.sweep();
+				expect(env.runtime.runnerState(machine.id)).toMatchObject({
+					vm: "spent",
+					closeWhy: "idle",
+				});
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 });
 
 describe("an unused document's Planner with files it hasn't saved", () => {
