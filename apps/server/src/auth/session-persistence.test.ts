@@ -1232,6 +1232,41 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
 	});
 
+	it("a stopping process's sweep asks GitHub about no further person", async () => {
+		let { storage, clock, github } = await laptopAndPhone();
+		await storage.users.put({ id: "U_other", login: "hubot", avatarUrl: "", now: clock() });
+		let asked = 0;
+		let first = Promise.withResolvers<void>();
+		let held = Promise.withResolvers<void>();
+		let taking: Sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: async token => {
+				if (++asked === 1) {
+					first.resolve();
+					await held.promise;
+				}
+				return github.checkToken(token);
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		await taking.issue("U_other", github.grant("other"));
+		await storage.githubRefusals.pend("U_test", clock(), "github-unanswered");
+		await storage.githubRefusals.pend(
+			"U_other",
+			new Date(clock().getTime() + 1),
+			"github-unanswered",
+		);
+		let sweeping = taking.settlePending();
+		await first.promise;
+		// The process is asked to stop while GitHub is asked about the first person.
+		taking.stopRefreshing();
+		held.resolve();
+		await sweeping;
+		expect(asked).toBe(1);
+		expect(await storage.githubRefusals.pending("U_other")).toBeDefined();
+	});
+
 	it("leaves pending refusals to the writer: a process past its lease asks GitHub nothing", async () => {
 		let { storage, clock, advance, github } = await laptopAndPhone();
 		let past = new Sessions(storage, true, clock, {
