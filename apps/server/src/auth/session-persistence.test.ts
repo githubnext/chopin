@@ -19,13 +19,13 @@ let grant: GitHubTokenGrant = {
 	refreshExpiresIn: 15_897_600,
 };
 
-async function fixture() {
+async function fixture(signedIn = grant) {
 	let storage = new MemoryStorage();
 	let now = new Date("2026-08-13T12:00:00.000Z");
 	let clock = () => now;
 	await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
 	let sessions = new Sessions(storage, true, clock, { persistence });
-	let issued = await sessions.issue("U_test", grant);
+	let issued = await sessions.issue("U_test", signedIn);
 	let cookie = issued.cookie.split(";", 1)[0]!;
 	let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
 	return {
@@ -341,6 +341,78 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 		expect(revoked).toEqual([grant.accessToken]);
 		expect(await new Sessions(storage, true, clock, { persistence }).restoreSealed()).toBe(0);
+	});
+
+	it("answers a sign-out unavailable when its process loses the writer lease while it runs, and the next writer's sign-out lasts", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		let revoked: string[] = [];
+		let revokeToken = async (token: string) => {
+			revoked.push(token);
+		};
+		// Held when the sign-out starts, run out by the time it would delete the login.
+		let checks = 0;
+		let leaving = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => ++checks <= 1,
+			revokeToken,
+		});
+		expect(await leaving.authenticate(request)).toBeDefined();
+		checks = 0;
+		await expect(leaving.revoke(request)).rejects.toMatchObject({ failure: "unavailable" });
+		await leaving.revocations();
+		expect(revoked).toEqual([]);
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		expect(await new Sessions(storage, true, clock, { persistence }).restoreSealed()).toBe(1);
+
+		// Ending it as a Planner's machine ends is refused the same way.
+		let ending = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => ++checks <= 1,
+			revokeToken,
+		});
+		expect(await ending.authenticate(request)).toBeDefined();
+		checks = 0;
+		await expect(ending.end(issued.id)).rejects.toMatchObject({ failure: "unavailable" });
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+
+		// A fresh process whose lease runs out while it reads the login from storage.
+		let writer = true;
+		let reading = new Sessions(storage, true, clock, { persistence, writer: () => writer });
+		let get = storage.sessions.get.bind(storage.sessions);
+		storage.sessions.get = async (id, now) => {
+			let found = await get(id, now);
+			writer = false;
+			return found;
+		};
+		await expect(reading.revoke(request)).rejects.toMatchObject({ failure: "unavailable" });
+		storage.sessions.get = get;
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+
+		// The browser asks again and reaches the next writer: that sign-out lasts.
+		let taking = new Sessions(storage, true, clock, { persistence, revokeToken });
+		expect(await taking.revoke(request)).toBe(issued.id);
+		await taking.revocations();
+		expect(revoked).toEqual([grant.accessToken]);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await new Sessions(storage, true, clock, { persistence }).restoreSealed()).toBe(0);
+	});
+
+	it("answers a sign-out unavailable when, as it reads the login, something else here lets go of it past the writer lease", async () => {
+		let { storage, issued, request, clock, advance } = await fixture({
+			...grant,
+			refreshExpiresIn: 60 * 60,
+		});
+		let checks = 0;
+		let leaving = new Sessions(storage, true, clock, { persistence, writer: () => ++checks <= 1 });
+		expect(await leaving.restoreSealed()).toBe(1);
+		// Its refresh token has run out, so the next use of the login ends it.
+		advance(grant.accessExpiresIn * 1_000);
+		checks = 0;
+		// A background use of the login runs while the sign-out reads it, after the lease ran out.
+		let signingOut = leaving.revoke(request);
+		expect(await leaving.resolve(issued.id)).toBeUndefined();
+		await expect(signingOut).rejects.toMatchObject({ failure: "unavailable" });
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
 	});
 
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {

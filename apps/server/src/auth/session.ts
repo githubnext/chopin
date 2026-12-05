@@ -19,9 +19,16 @@ const RESTORE_AT_ONCE = 16;
 /** How long a restored login whose admission GitHub couldn't check waits first, then at most. */
 const VET_FIRST_WAIT_MS = 30_000;
 const VET_MAX_WAIT_MS = 10 * 60_000;
+/** How many times a sign-out reads a login that changed while it was read, before it asks again. */
+const SIGN_OUT_READS = 3;
 /** How often an ended login's token is tried to be revoked at GitHub, the wait growing fourfold. */
 const REVOKE_ATTEMPTS = 5;
 const REVOKE_BACKOFF_MS = 250;
+
+/** A sign-out or sign-in only the writer can make last, refused as unavailable so it is asked again. */
+function pastLease(): StorageError {
+	return new StorageError("unavailable", "this process no longer holds the writer lease");
+}
 
 /** Runs `work` over `items`, `limit` at a time, each with its index. */
 async function atMost<T>(
@@ -142,7 +149,11 @@ type SessionOptions = {
 	cookieSuffix?: string;
 };
 
-type Rejection = "revoked" | "changed" | "missing";
+/**
+ * How ending a login went: ended for good (`revoked`); only let go of here, past the writer lease,
+ * for the next writer to end (`released`); or it had already changed or gone from this process.
+ */
+type Rejection = "revoked" | "released" | "changed" | "missing";
 
 function random(bytes: number): Uint8Array {
 	let value = new Uint8Array(bytes);
@@ -388,7 +399,7 @@ export class Sessions {
 	async end(id: string): Promise<void> {
 		this.#leading();
 		let current = this.#sessions.get(id);
-		if (current) await this.#revokeExact(current);
+		if (current && await this.#revokeExact(current) === "released") throw pastLease();
 	}
 
 	/**
@@ -396,9 +407,7 @@ export class Sessions {
 	 * which its caller answers 503, so a browser keeps its cookie and its retry reaches the next writer.
 	 */
 	#leading(): void {
-		if (this.#options.writer?.() === false) {
-			throw new StorageError("unavailable", "this process no longer holds the writer lease");
-		}
+		if (this.#options.writer?.() === false) throw pastLease();
 	}
 
 	async authenticate(request: Request): Promise<AuthenticatedSession | undefined> {
@@ -1092,7 +1101,7 @@ export class Sessions {
 		// ending it means at GitHub and in storage, is the next writer's to say.
 		if (this.#options.writer?.() === false) {
 			this.#options.invalidate?.(current.accessToken);
-			return "revoked";
+			return "released";
 		}
 		this.#revokeAtGitHub(current, because);
 		this.#options.invalidate?.(current.accessToken);
@@ -1195,18 +1204,28 @@ export class Sessions {
 		return operation;
 	}
 
+	/**
+	 * Signs the browser's login out for good: resolves only once storage no longer keeps it, so no
+	 * later writer restores it. Past the writer lease, as the sign-out starts or by the time it would
+	 * delete, it is refused as unavailable. A login that changed or was let go of here while it was
+	 * read is read again, at most `SIGN_OUT_READS` times.
+	 */
 	async revoke(request: Request): Promise<string | undefined> {
 		let parsed = this.#parse(request);
 		if (!parsed) return undefined;
-		this.#leading();
-		if (this.#pendingDeletes.has(parsed.id)) {
-			await this.#deleteRegistry(parsed.id);
-			return parsed.id;
+		for (let read = 0; read < SIGN_OUT_READS; read++) {
+			this.#leading();
+			if (this.#pendingDeletes.has(parsed.id)) {
+				await this.#deleteRegistry(parsed.id);
+				return parsed.id;
+			}
+			let current = await this.#find(parsed);
+			if (!current || !equal(hash(parsed.secret), current.secretHash)) return undefined;
+			let ended = await this.#revokeExact(current);
+			if (ended === "revoked") return current.session.id;
+			if (ended === "released") throw pastLease();
 		}
-		let current = await this.#find(parsed);
-		if (!current || !equal(hash(parsed.secret), current.secretHash)) return undefined;
-		await this.#revokeExact(current);
-		return current.session.id;
+		throw new StorageError("unavailable", "the login kept changing while it was signed out of");
 	}
 
 	async cleanupExpired(): Promise<number> {
