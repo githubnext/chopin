@@ -6,6 +6,7 @@ Chopin uses GitHub for user sign-in, repository permissions, and GitHub Copilot 
 
 - **Browser and hosted Planner:** Requires both a GitHub repository role and an accessible GitHub App installation on that repository.
 - **External MCP clients (`/mcp`):** Sign in with OAuth to Chopin's own authorization server and present a Chopin token issued for `/mcp` alone (see [MCP clients and OAuth](#mcp-clients-and-oauth)). Chopin reads their repository roles with the GitHub App user access token of their own Chopin sign-in, which reaches only repositories that both they and the App can access. Older clients may still send a GitHub token as the bearer instead, unless `MCP_GITHUB_BEARER=deny`; Chopin then reads GitHub with that token.
+- **A Planner attached from a person's own computer (`/api/v1/agent`):** Signs in to Chopin the same way, in a browser or with the device grant, and presents a Chopin token issued for the agent link alone (see [The agent link and the device grant](#the-agent-link-and-the-device-grant)). A GitHub bearer token is still accepted from older clients unless `AGENT_GITHUB_BEARER=deny`.
 
 ## GitHub App
 
@@ -84,7 +85,7 @@ Three optional comma-separated, case-insensitive environment variables restrict 
 - **`GITHUB_ALLOWED_ORGANIZATIONS`:** Admits active members and administrators (never pending invites, outside collaborators, or billing managers).
 - **`GITHUB_ALLOWED_TEAMS`:** Accepts `ORG/TEAM_SLUG` entries admitting active members and maintainers, including child teams. Requires `GITHUB_APP_ID` and a private key; malformed entries fail startup.
 
-Chopin caches admission for 30 seconds per sign-in and rechecks on HTTP requests, WebSocket actions, MCP calls, Planner tool calls, every minute on idle sockets, and every 5 minutes on `/api/v1/agent` bearer links.
+Chopin caches admission for 30 seconds per sign-in and rechecks on HTTP requests, WebSocket actions, MCP calls, Planner tool calls, every minute on idle sockets, and on `/api/v1/agent` links at every new session and turn and every 5 minutes.
 
 Removing someone from a list, organization, or team has these effects:
 
@@ -131,21 +132,24 @@ The following rules govern token lifetime, origin checks, and revocation:
 
 `/mcp` is an OAuth protected resource, as the [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) asks, and Chopin is its authorization server. An MCP client, which Chopin's pages call an app, discovers the rest from one `401` answer. The following table lists the addresses Chopin serves for OAuth:
 
-| Address                                     | What it serves                                                                                                                                                                                                                                                 |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)): `resource` is exactly `APP_ORIGIN/mcp`, the authorization server is `APP_ORIGIN`, and the scopes offered are `documents:read documents:write`. Also served at the root form. |
-| `/.well-known/oauth-authorization-server`   | Authorization server metadata ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)), every scope included                                                                                                                                                       |
-| `POST /oauth/register`                      | Dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) for public apps with HTTPS or loopback redirect URIs                                                                                                                          |
-| `GET`/`POST /oauth/authorize`               | The consent page, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                                              |
-| `POST /oauth/token`                         | Authorization codes with Proof Key for Code Exchange (PKCE) S256, rotating refresh tokens, and token exchange for pool launches (see [Launch tokens by token exchange](#launch-tokens-by-token-exchange))                                                      |
-| `POST /oauth/revoke`                        | Ends a grant and every token it issued ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009))                                                                                                                                                                    |
+| Address                                              | What it serves                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/.well-known/oauth-protected-resource/mcp`          | Protected Resource Metadata ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)): `resource` is exactly `APP_ORIGIN/mcp`, the authorization server is `APP_ORIGIN`, and the scopes offered are `documents:read documents:write`. Also served at the root form. |
+| `/.well-known/oauth-authorization-server`            | Authorization server metadata ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)), every scope included                                                                                                                                                       |
+| `POST /oauth/register`                               | Dynamic client registration ([RFC 7591](https://www.rfc-editor.org/rfc/rfc7591)) for public apps with HTTPS or loopback redirect URIs                                                                                                                          |
+| `GET`/`POST /oauth/authorize`                        | The consent page, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                                              |
+| `POST /oauth/token`                                  | Authorization codes with Proof Key for Code Exchange (PKCE) S256, rotating refresh tokens, device codes, and token exchange for pool launches (see [Launch tokens by token exchange](#launch-tokens-by-token-exchange))                                        |
+| `POST /oauth/revoke`                                 | Ends a grant and every token it issued ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009))                                                                                                                                                                    |
+| `/.well-known/oauth-protected-resource/api/v1/agent` | Protected Resource Metadata of the agent link: `resource` is exactly `APP_ORIGIN/api/v1/agent`, and its one scope is `planner:attach`. See [The agent link and the device grant](#the-agent-link-and-the-device-grant).                                        |
+| `POST /oauth/device_authorization`                   | Starts a device sign-in ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) for a client registered with the device grant                                                                                                                                     |
+| `GET`/`POST /oauth/device`                           | The page where a person enters a device's code, after a GitHub sign-in from the last 10 minutes                                                                                                                                                                |
 
 The following rules govern challenges, scopes, approvals, grants, and tokens:
 
 - **The challenge.** A request with no token gets `401` with `WWW-Authenticate: Bearer realm="…", resource_metadata="…", scope="documents:read documents:write"`. A token that names nobody gets `error="invalid_token"`. A token lacking a tool's scope gets `403` with `error="insufficient_scope"` and the scope to ask for. Admission and repository-role refusals stay `403` with no challenge.
 - **Scopes.** `documents:read` reads; `documents:write` changes documents; `work:start` starts Planner turns and builds. Answering a decision and orchestrating need `documents:write` and `work:start`, because an answer can start the Planner. Each implies `documents:read`. A request naming no scope gets `documents:read documents:write`; one naming scopes gets the known ones plus `documents:read`, never more. A refresh may ask for fewer scopes, and its access token holds only those. A call that starts work also needs the person's admission and paying AI accounts, or a launch's live turn: the scope is never enough by itself.
 - **Approving.** Consent needs a GitHub sign-in from the last 10 minutes, so an older browser session goes through GitHub first. If GitHub returns another account than the session's, approval is refused and nobody is signed in. An approval is stored in one write ordered with the sign-out of the login that gives it and with a GitHub refusal of the person, so it never outlives either. The page can't be framed, and its form posts only to Chopin, which checks the request's `Origin` and a token tying the approval to the session and to exactly what the page showed.
-- **What a grant holds.** One person, one app, the resource `APP_ORIGIN/mcp`, its scopes, and the browser session that approved it. It holds no GitHub token: Chopin reads GitHub for the person with their own Chopin sign-in, so a grant works only while they have one. Its code is stored only as a SHA-256 digest, and its refresh tokens are not stored at all: each is derived from the grant and its generation with a key from `SESSION_ENCRYPTION_KEY`.
+- **What a grant holds.** One person, one app, one resource (`APP_ORIGIN/mcp`, or `APP_ORIGIN/api/v1/agent`), its scopes, and the browser session that approved it. It holds no GitHub token: Chopin reads GitHub for the person with their own Chopin sign-in, so a grant works only while they have one. Its code is stored only as a SHA-256 digest, and its refresh tokens are not stored at all: each is derived from the grant and its generation with a key from `SESSION_ENCRYPTION_KEY`.
 - **Tokens.** An access token (`chopin_at_…`) lasts an hour, names its grant, its audience, and its scopes, and is signed with a key of that audience alone, so a token issued for another resource never verifies at `/mcp`. Each use reads its grant again, so a revoked grant's tokens stop at once. A token is never passed on to GitHub.
 - **Refresh tokens rotate.** Each refresh issues the next one. An app that lost the answer may send the previous one again within 60 seconds and gets the same successor. Any older token, or the previous one later than that, ends the grant, because only a stolen copy or an app that lost track sends it.
 - **A grant ends** when the app revokes it, when the browser session that approved it signs out, when Chopin learns that GitHub refused the person's authorization (with the refusal, in one write: at once from the App's webhook, else at the person's next token refresh), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant. While a refusal of the person is pending, a grant waits instead of ending (see [Pending refusals](#pending-refusals)).
@@ -248,6 +252,31 @@ The following events end a pending refusal:
 A refusal recorded from a pending one is a refusal like any other for the sign-ins under way: one whose code exchange began before it was recorded is refused, and the person signs in again. It also does what any recorded refusal does, in the same write: it ends every OAuth grant of the person, and no login they have then approves an app again.
 
 A check that GitHub answers just before the person revokes the App can still clear a pending refusal. Chopin then learns of the revocation the next time one of the person's sign-ins is refreshed, as it does for any revocation.
+
+### The agent link and the device grant
+
+The agent link, `/api/v1/agent`, is a second protected resource. A client that attaches as a document's Planner from a person's own computer signs in for it as an MCP client signs in for `/mcp`, and presents a token issued for `APP_ORIGIN/api/v1/agent`. A token issued for `/mcp` never attaches, and an agent link token never reaches `/mcp`.
+
+The following rules govern the agent link's sign-in:
+
+- **One scope.** A grant for the agent link always holds `planner:attach`, whatever was asked, and nothing else. `/mcp`'s scopes are never granted for it, and `planner:attach` is never granted for `/mcp`.
+- **The challenge.** An upgrade with no token gets `401` with `WWW-Authenticate: Bearer realm="…", resource_metadata="APP_ORIGIN/.well-known/oauth-protected-resource/api/v1/agent", scope="planner:attach"`. A token that names nobody here, one for another resource included, gets `error="invalid_token"`.
+- **The link rests on its grant.** The token is checked when the link opens. After that, every new session, every turn, and a check every 5 minutes read the grant from storage again, with the person's admission. An ended grant, a login gone, or a refused person closes the link. A login that signs out, or a person GitHub refuses, in the same Chopin process has the link checked at once. In another process, an idle link can stay open up to 5 minutes, but it starts no new session or turn.
+- **What the device code buys.** Polling answers `authorization_pending` until the person decides, `slow_down` (and 5 more seconds between polls) for a poll that came too soon, `access_denied` once they cancel, and `expired_token` after 10 minutes. After approval, the device code redeems the grant once: a second redemption ends the grant.
+- **Guarding the code.** The device code is 256 random bits and stored only as a SHA-256 digest; the user code is stored only as a keyed digest. The page takes the code off its own address at once, so no history entry or referrer carries it. Each browser login may enter 5 codes that match nothing in 10 minutes. The approval is tied to the login that looked the code up and to exactly what its page showed, is stored in one write with its decision, and records that login, whose sign-out ends the grant. Never approve a code someone else sent you: it would let their device act as you.
+
+A client without a browser signs a person in with the device grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) in these steps:
+
+1. Register at `POST /oauth/register` with `grant_types` holding `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`, and no `redirect_uris`. Such a client can't use `/oauth/authorize`.
+2. Send `client_id` and `resource=APP_ORIGIN/api/v1/agent` to `POST /oauth/device_authorization`.
+3. Show the person the answer's `user_code`, such as `BCDF-GHJK`, and its `verification_uri`, `APP_ORIGIN/oauth/device`.
+4. Every `interval` seconds, send `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `client_id`, and `device_code` to `POST /oauth/token`, until it answers with tokens or with `access_denied` or `expired_token`.
+
+The person approves the sign-in in these steps:
+
+1. Open `APP_ORIGIN/oauth/device` in any browser. Sign in to GitHub when Chopin asks: approving needs a sign-in from the last 10 minutes.
+2. Enter the code the device shows, and check that the next page shows the same code.
+3. Select **Approve**, or **Cancel** if you didn't start this sign-in yourself.
 
 ### Browser cache and other authorization rules
 

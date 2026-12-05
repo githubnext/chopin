@@ -9,16 +9,30 @@ export const CODE_MS = 60_000;
  * successor is unused, and gets that same successor: a client that lost the answer keeps its grant.
  */
 export const REFRESH_GRACE_MS = 60_000;
+/** A device authorization waits this long for a person's decision and the client's redemption. */
+export const DEVICE_MS = 10 * 60_000;
+/** How often a device client may poll the token endpoint at first; each slow_down adds 5 seconds. */
+export const DEVICE_INTERVAL_SECONDS = 5;
+/** The device authorization grant's type (RFC 8628 section 3.4). */
+export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
 const ACCESS_PREFIX = "chopin_at_";
 const REFRESH_PREFIX = "chopin_rt_";
 const CODE_PREFIX = "chopin_ac_";
+const DEVICE_PREFIX = "chopin_dc_";
 const CLIENT_PREFIX = "chopin_ci_";
 const CLIENT = /^chopin_ci_([A-Za-z0-9_-]{1,4096})_([A-Za-z0-9_-]{43})$/;
 const ACCESS = /^chopin_at_([A-Za-z0-9_-]{1,512})_([A-Za-z0-9_-]{43})$/;
 const REFRESH =
 	/^chopin_rt_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_([1-9][0-9]{0,8})_([A-Za-z0-9_-]{43})$/;
 const CODE = /^chopin_ac_[A-Za-z0-9_-]{43}$/;
+const DEVICE = /^chopin_dc_[A-Za-z0-9_-]{43}$/;
+/**
+ * The letters a user code is made of: consonants only, so no code spells a word, and none that
+ * reads as a digit (RFC 8628 section 6.1).
+ */
+const USER_CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ";
+const USER_CODE_LENGTH = 8;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
@@ -44,8 +58,11 @@ function matches(expected: Buffer, presented: string): boolean {
 /** What an access token says, once its MAC and audience are checked and it hasn't expired. */
 export type AccessClaims = { grantId: string; scopes: string[]; expiresAt: Date };
 
-/** What a client registered as: its name and its redirect URIs. */
-export type ClientClaims = { name: string; redirectUris: string[]; issuedAt: Date };
+/**
+ * What a client registered as: its name, its redirect URIs, and whether it may use the device
+ * authorization grant. A device client may have no redirect URIs at all.
+ */
+export type ClientClaims = { name: string; redirectUris: string[]; issuedAt: Date; device?: true };
 
 /** Whether a bearer is shaped as one of Chopin's OAuth access tokens. */
 export function claimsAccessToken(token: string): boolean {
@@ -138,6 +155,7 @@ export class OAuthTokens {
 			n: claims.name,
 			r: claims.redirectUris,
 			t: Math.floor(claims.issuedAt.getTime() / 1_000),
+			...(claims.device ? { d: 1 } : {}),
 		})));
 		let signature = mac(this.#client, "chopin:oauth-client:v1", payload);
 		return `${CLIENT_PREFIX}${payload}_${base64(signature)}`;
@@ -156,12 +174,18 @@ export class OAuthTokens {
 			return undefined;
 		}
 		if (!claims || typeof claims !== "object") return undefined;
-		let { v, n, r, t } = claims as Record<string, unknown>;
+		let { v, n, r, t, d } = claims as Record<string, unknown>;
 		if (
 			v !== 1 || typeof n !== "string" || typeof t !== "number" || !Array.isArray(r)
-			|| r.length === 0 || r.some(uri => typeof uri !== "string")
+			|| (d !== undefined && d !== 1) || (r.length === 0 && d !== 1)
+			|| r.some(uri => typeof uri !== "string")
 		) return undefined;
-		return { name: n, redirectUris: r as string[], issuedAt: new Date(t * 1_000) };
+		return {
+			name: n,
+			redirectUris: r as string[],
+			issuedAt: new Date(t * 1_000),
+			...(d === 1 ? { device: true as const } : {}),
+		};
 	}
 
 	refresh(grantId: string, generation: number): string {
@@ -193,6 +217,43 @@ export function codeHash(code: string): Uint8Array {
 
 export function isCode(value: string): boolean {
 	return CODE.test(value);
+}
+
+/** A new device code (256 random bits), and the digest stored in its place. */
+export function newDeviceCode(): { code: string; hash: Uint8Array } {
+	let code = `${DEVICE_PREFIX}${base64(crypto.getRandomValues(new Uint8Array(32)))}`;
+	return { code, hash: codeHash(code) };
+}
+
+export function isDeviceCode(value: string): boolean {
+	return DEVICE.test(value);
+}
+
+/**
+ * A new user code: eight letters drawn evenly from 20, about 34.5 bits, shown as `BCDF-GHJK`. It
+ * is what a person types, so it stays short; the device code is what redeems.
+ */
+export function newUserCode(): string {
+	let letters: string[] = [];
+	while (letters.length < USER_CODE_LENGTH) {
+		for (let byte of crypto.getRandomValues(new Uint8Array(16))) {
+			// 240 is the largest multiple of 20 a byte holds: anything above would favour some letters.
+			if (byte < 240 && letters.length < USER_CODE_LENGTH) {
+				letters.push(USER_CODE_LETTERS[byte % 20]!);
+			}
+		}
+	}
+	return `${letters.slice(0, 4).join("")}-${letters.slice(4).join("")}`;
+}
+
+/**
+ * A user code as typed, in the one form it is compared in: its letters, uppercased, with the
+ * hyphen and any spaces dropped. Undefined when it can't be a user code at all.
+ */
+export function normalUserCode(typed: string): string | undefined {
+	let letters = typed.toUpperCase().replace(/[\s-]/g, "");
+	if (letters.length !== USER_CODE_LENGTH) return undefined;
+	return [...letters].every(letter => USER_CODE_LETTERS.includes(letter)) ? letters : undefined;
 }
 
 export function isChallenge(value: string): boolean {

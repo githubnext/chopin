@@ -1822,3 +1822,35 @@ export const OAUTH_GRANT_MAX_MS = 90 * 24 * 60 * 60_000;
 export const OAUTH_CLIENT_IDLE_MS = 90 * 24 * 60 * 60_000;
 /** A browser login's sign-out is remembered this long, refusing an approval begun in it. */
 export const OAUTH_SIGN_OUT_KEPT_MS = 24 * 60 * 60_000;
+
+/**
+ * A device authorization (RFC 8628): what a client without a browser asked for, waiting for a
+ * person to enter its user code and decide. Its device code is kept as a SHA-256 digest and its
+ * user code as a keyed digest, never as typed. Once approved, its grant's code is the device code.
+ */
+export type OAuthDeviceRecord = {
+	/** SHA-256 of the device code, which only the client holds. */
+	deviceHash: Uint8Array;
+	/** A keyed digest of the user code, in the form `normalUserCode` gives. */
+	userCode: Uint8Array;
+	clientId: string;
+	/** The name the client registered, kept to show on the consent page. */
+	clientName: string;
+	resource: string;
+	scopes: string[];
+	createdAt: Date;
+	/** Nothing is approved or redeemed from this moment on. */
+	expiresAt: Date;
+	/** How long the client must wait between polls; each poll that came too soon adds 5. */
+	intervalSeconds: number;
+	/** When the client last polled. */
+	polledAt?: Date;
+	/** A person's decision, recorded once and never changed. */
+	decision?: "approved" | "denied";
+	decidedAt?: Date;
+	/** The grant an approval made, whose code is the device code. */
+	grantId?: string;
+};
+
+/** A device authorization is forgotten this long after it expired. */
+export const OAUTH_DEVICE_KEPT_MS = 60 * 60_000;

@@ -336,10 +336,17 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 			token_endpoint: "https://chopin.test/oauth/token",
 			registration_endpoint: "https://chopin.test/oauth/register",
 			revocation_endpoint: "https://chopin.test/oauth/revoke",
+			device_authorization_endpoint: "https://chopin.test/oauth/device_authorization",
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
-			scopes_supported: ["documents:read", "documents:write", "work:start", "offline_access"],
+			scopes_supported: [
+				"documents:read",
+				"documents:write",
+				"work:start",
+				"planner:attach",
+				"offline_access",
+			],
 		});
 		expect(server).not.toHaveProperty("client_id_metadata_document_supported");
 	});
@@ -1773,7 +1780,12 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		expect(
 			(await (await handle("/.well-known/oauth-authorization-server")).json())
 				.grant_types_supported,
-		).toEqual(["authorization_code", "refresh_token", TOKEN_EXCHANGE]);
+		).toEqual([
+			"authorization_code",
+			"refresh_token",
+			"urn:ietf:params:oauth:grant-type:device_code",
+			TOKEN_EXCHANGE,
+		]);
 		// A client ID it doesn't know changes nothing: the machine's token is what authenticates.
 		let issued = await exchange({ client_id: "unknown" });
 		expect(issued.status).toBe(200);
@@ -1842,7 +1854,11 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		expect(await (await handle("/.well-known/oauth-authorization-server")).json()).toMatchObject({
 			response_types_supported: ["code"],
 			response_modes_supported: ["query"],
-			grant_types_supported: ["authorization_code", "refresh_token"],
+			grant_types_supported: [
+				"authorization_code",
+				"refresh_token",
+				"urn:ietf:params:oauth:grant-type:device_code",
+			],
 			revocation_endpoint_auth_methods_supported: ["none"],
 		});
 		let answer = await registration(handle, JSON.stringify({ redirect_uris: [REDIRECT] }));
@@ -2163,5 +2179,376 @@ describe("the edges of Chopin's OAuth endpoints", () => {
 		let again = await connect(clientId);
 		expect(again.refresh_token.slice(0, 46)).not.toBe(tokens.refresh_token.slice(0, 46));
 		expect((await mcp(again.access_token, LIST)).status).toBe(200);
+	});
+});
+
+const AGENT = `${ORIGIN}/api/v1/agent`;
+const DEVICE = "urn:ietf:params:oauth:grant-type:device_code";
+
+type DeviceStart = {
+	device_code: string;
+	user_code: string;
+	verification_uri: string;
+	verification_uri_complete: string;
+	expires_in: number;
+	interval: number;
+};
+
+/** The device grant, driven as a device client and a person in a browser drive it. */
+function deviceFlow(harness: ReturnType<typeof setup>) {
+	let { handle } = harness;
+
+	async function registerDevice(body: Record<string, unknown> = {}): Promise<string> {
+		let response = await handle("/oauth/register", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				client_name: "Terminal client",
+				grant_types: [DEVICE, "refresh_token"],
+				...body,
+			}),
+		});
+		expect(response.status).toBe(201);
+		return ((await response.json()) as { client_id: string }).client_id;
+	}
+
+	async function start(
+		clientId: string,
+		values: Record<string, string> = {},
+	): Promise<DeviceStart> {
+		let response = await handle(
+			"/oauth/device_authorization",
+			form({ client_id: clientId, resource: AGENT, ...values }),
+		);
+		expect(response.status).toBe(200);
+		return (await response.json()) as DeviceStart;
+	}
+
+	function poll(clientId: string, deviceCode: string): Promise<Response> {
+		return handle(
+			"/oauth/token",
+			form({ grant_type: DEVICE, client_id: clientId, device_code: deviceCode }),
+		);
+	}
+
+	/**
+	 * Opens the verification address with the code, signs in through GitHub as `github.account`, and
+	 * comes back to the code entry page: the browser's login and that page.
+	 */
+	async function signInAt(complete: string): Promise<{ cookie: string; page: Response }> {
+		let opened = await handle(new URL(complete).pathname + new URL(complete).search);
+		expect(opened.status).toBe(303);
+		let kept = cookies(opened).find(value => value.startsWith("__Host-chopin_oauth_device="))!;
+		let started = await handle(opened.headers.get("location")!, { headers: { cookie: kept } });
+		expect(started.status).toBe(302);
+		let state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+		let attempt = cookies(started).find(value => value.startsWith("__Host-chopin_oauth_state="))!;
+		let device = cookies(started).find(value => value.startsWith("__Host-chopin_oauth_device="))!;
+		let back = await handle(`/auth/github/callback?code=code&state=${state}`, {
+			headers: { cookie: attempt },
+		});
+		let cookie = cookies(back).find(value => value.startsWith("__Host-chopin_session="))!;
+		let page = await handle(back.headers.get("location")!, {
+			headers: { cookie: `${cookie}; ${device}` },
+		});
+		return { cookie, page };
+	}
+
+	/** The consent page's hidden fields for `userCode`, posted from the entry page by the login `cookie`. */
+	async function lookUp(cookie: string, userCode: string): Promise<Record<string, string>> {
+		let page = await handle(
+			"/oauth/device",
+			form({ user_code: userCode }, { cookie, origin: ORIGIN }),
+		);
+		expect(page.status).toBe(200);
+		let fields: Record<string, string> = {};
+		for (
+			let match of (await page.text()).matchAll(
+				/<input type="hidden" name="([^"]+)" value="([^"]*)">/g,
+			)
+		) {
+			fields[match[1]!] = match[2]!;
+		}
+		return fields;
+	}
+
+	function decide(
+		cookie: string,
+		fields: Record<string, string>,
+		decision: string,
+	): Promise<Response> {
+		return handle(
+			"/oauth/device/decide",
+			form({ ...fields, decision }, { cookie, origin: ORIGIN }),
+		);
+	}
+
+	/** A device client signed in by a person who approved its code: its tokens and the person's login. */
+	async function connected(clientId: string) {
+		let started = await start(clientId);
+		let { cookie } = await signInAt(started.verification_uri_complete);
+		let approved = await decide(cookie, await lookUp(cookie, started.user_code), "approve");
+		expect(approved.status).toBe(200);
+		let token = await poll(clientId, started.device_code);
+		expect(token.status).toBe(200);
+		let tokens = (await token.json()) as {
+			access_token: string;
+			refresh_token: string;
+			scope: string;
+		};
+		return { ...tokens, cookie, started };
+	}
+
+	return { registerDevice, start, poll, signInAt, lookUp, decide, connected };
+}
+
+describe("the device authorization grant and the agent link resource", () => {
+	it("describes the agent link as a resource of its own, which this Chopin issues tokens for", async () => {
+		let { handle } = setup();
+		let response = await handle("/.well-known/oauth-protected-resource/api/v1/agent");
+		expect(response.headers.get("access-control-allow-origin")).toBe("*");
+		expect(await response.json()).toEqual({
+			resource: AGENT,
+			authorization_servers: [ORIGIN],
+			scopes_supported: ["planner:attach"],
+			bearer_methods_supported: ["header"],
+			resource_name: "Chopin agent link",
+		});
+	});
+
+	it("signs a device in once a person approves its code in a fresh sign-in, and redeems it once", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		expect(started.device_code).toMatch(/^chopin_dc_[A-Za-z0-9_-]{43}$/);
+		expect(started.user_code).toMatch(/^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/);
+		expect(started.verification_uri).toBe(`${ORIGIN}/oauth/device`);
+		expect(started.verification_uri_complete).toBe(
+			`${ORIGIN}/oauth/device?user_code=${started.user_code}`,
+		);
+		expect([started.expires_in, started.interval]).toEqual([600, 5]);
+
+		let pending = await device.poll(clientId, started.device_code);
+		expect(pending.status).toBe(400);
+		expect(await pending.json()).toMatchObject({ error: "authorization_pending" });
+		let early = await device.poll(clientId, started.device_code);
+		expect(await early.json()).toMatchObject({ error: "slow_down", interval: 10 });
+
+		let { cookie, page } = await device.signInAt(started.verification_uri_complete);
+		expect(page.status).toBe(200);
+		// The code the address brought fills the form; the page itself carries it in no address.
+		expect(await page.text()).toContain(`value="${started.user_code}"`);
+		let fields = await device.lookUp(cookie, started.user_code.toLowerCase().replace("-", " "));
+		expect(Object.keys(fields).toSorted()).toEqual(["consent", "user_code"]);
+		expect((await device.decide(cookie, fields, "approve")).status).toBe(200);
+
+		harness.clock.advance(10_000);
+		let token = await device.poll(clientId, started.device_code);
+		expect(token.status).toBe(200);
+		let tokens = (await token.json()) as {
+			access_token: string;
+			refresh_token: string;
+			scope: string;
+		};
+		expect(tokens.scope).toBe("planner:attach");
+		let person = await harness.auth.oauth!.accept(tokens.access_token, AGENT);
+		expect(person?.user.login).toBe("alice");
+		// Issued for the agent link alone: /mcp refuses it.
+		expect((await harness.mcp(tokens.access_token, LIST)).status).toBe(401);
+		expect(await harness.auth.oauth!.accept(tokens.access_token)).toBeUndefined();
+
+		// A device code redeemed twice: the grant ends, and its refresh token with it.
+		let again = await device.poll(clientId, started.device_code);
+		expect(await again.json()).toMatchObject({ error: "invalid_grant" });
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeUndefined();
+		expect((await harness.refresh(clientId, tokens.refresh_token)).status).toBe(400);
+	});
+
+	it("never signs in a device whose code the person cancelled", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let fields = await device.lookUp(cookie, started.user_code);
+		expect((await device.decide(cookie, fields, "deny")).status).toBe(200);
+		expect(await (await device.poll(clientId, started.device_code)).json())
+			.toMatchObject({ error: "access_denied" });
+		// Decided once: approving the same page afterwards changes nothing.
+		let late = await device.decide(cookie, fields, "approve");
+		expect(late.status).toBe(400);
+		expect(await (await device.poll(clientId, started.device_code)).json())
+			.toMatchObject({ error: "access_denied" });
+	});
+
+	it("expires a code after ten minutes: nobody can approve it, and polling says so", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let fields = await device.lookUp(cookie, started.user_code);
+		harness.clock.advance(600_000);
+		expect((await device.decide(cookie, fields, "approve")).status).toBe(400);
+		expect(await (await device.poll(clientId, started.device_code)).json())
+			.toMatchObject({ error: "expired_token" });
+	});
+
+	it("takes an approval only with the consent page this same login was shown", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let alice = await device.signInAt(started.verification_uri_complete);
+		let fields = await device.lookUp(alice.cookie, started.user_code);
+		harness.github.account = { id: "U_carol", login: "carol", avatarUrl: "" };
+		let carol = await device.signInAt(started.verification_uri_complete);
+		let refused = await device.decide(carol.cookie, fields, "approve");
+		expect(refused.status).toBe(403);
+		expect(await (await device.poll(clientId, started.device_code)).json())
+			.toMatchObject({ error: "authorization_pending" });
+		// Without Chopin's own origin, nothing is decided either.
+		let foreign = await harness.handle(
+			"/oauth/device/decide",
+			form({ ...fields, decision: "approve" }, {
+				cookie: alice.cookie,
+				origin: "https://evil.test",
+			}),
+		);
+		expect(foreign.status).toBe(403);
+	});
+
+	it("lets a login enter five codes that match nothing in ten minutes, then asks it to wait", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		for (let attempt = 0; attempt < 5; attempt++) {
+			let wrong = await harness.handle(
+				"/oauth/device",
+				form({ user_code: "BBBB-BBBB" }, { cookie, origin: ORIGIN }),
+			);
+			expect(wrong.status).toBe(400);
+		}
+		let blocked = await harness.handle(
+			"/oauth/device",
+			form({ user_code: started.user_code }, { cookie, origin: ORIGIN }),
+		);
+		expect(blocked.status).toBe(429);
+		// Counted per login: another browser login enters the same code at once.
+		let other = await device.signInAt(started.verification_uri_complete);
+		expect(Object.keys(await device.lookUp(other.cookie, started.user_code))).toContain("consent");
+	});
+
+	it("ends a device's grant when the browser login that approved it signs out", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let tokens = await device.connected(clientId);
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeDefined();
+		let out = await harness.handle("/auth/logout", {
+			method: "POST",
+			headers: { cookie: tokens.cookie, origin: ORIGIN },
+		});
+		expect(out.status).toBe(204);
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeUndefined();
+		expect((await harness.refresh(clientId, tokens.refresh_token)).status).toBe(400);
+	});
+
+	it("registers a device-only client without redirects, which can't use the browser flow", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		expect(clientId.length).toBeLessThanOrEqual(1_024);
+		let page = await harness.handle(
+			harness.authorizePath(clientId, {}, await challengeOf(VERIFIER)),
+		);
+		expect(page.status).toBe(400);
+		expect(await page.text()).toContain("isn&#39;t one it registered");
+		for (
+			let body of [
+				{ grant_types: [DEVICE], redirect_uris: [REDIRECT] },
+				{ grant_types: [DEVICE], response_types: ["code"] },
+				{ grant_types: ["refresh_token"] },
+				{ grant_types: [DEVICE, "implicit"] },
+			]
+		) {
+			let answer = await harness.handle("/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+			expect([body, answer.status]).toEqual([body, 400]);
+		}
+		// A browser-flow client may not start a device sign-in.
+		let browser = await harness.register();
+		let refused = await harness.handle(
+			"/oauth/device_authorization",
+			form({ client_id: browser, resource: AGENT }),
+		);
+		expect(await refused.json()).toMatchObject({ error: "unauthorized_client" });
+		let unknown = await harness.handle(
+			"/oauth/device_authorization",
+			form({ client_id: "nobody", resource: AGENT }),
+		);
+		expect(unknown.status).toBe(401);
+		let target = await harness.handle(
+			"/oauth/device_authorization",
+			form({ client_id: clientId, resource: `${ORIGIN}/elsewhere` }),
+		);
+		expect(await target.json()).toMatchObject({ error: "invalid_target" });
+	});
+
+	it("keeps the user code off the verification page's address", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let started = await device.start(await device.registerDevice());
+		let opened = await harness.handle(`/oauth/device?user_code=${started.user_code}`);
+		expect(opened.status).toBe(303);
+		expect(opened.headers.get("location")).not.toContain(started.user_code);
+		expect(opened.headers.get("referrer-policy")).toBe("no-referrer");
+	});
+
+	it("signs an app in to the agent link through the browser flow, and refreshes it there", async () => {
+		let harness = setup();
+		let clientId = await harness.register();
+		let challenge = await challengeOf(VERIFIER);
+		let path = harness.authorizePath(
+			clientId,
+			{ resource: AGENT, scope: "documents:write" },
+			challenge,
+		);
+		let { cookie, resume, response } = await harness.signIn(path);
+		let fields = await harness.consent(response.headers.get("location")!, `${cookie}; ${resume}`);
+		expect(fields.scope).toBe("planner:attach");
+		let approved = await harness.handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		let code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+		let token = await harness.handle(
+			"/oauth/token",
+			form({
+				grant_type: "authorization_code",
+				client_id: clientId,
+				code,
+				code_verifier: VERIFIER,
+				redirect_uri: "http://127.0.0.1:43123/callback",
+				resource: AGENT,
+			}),
+		);
+		let tokens = (await token.json()) as {
+			access_token: string;
+			refresh_token: string;
+			scope: string;
+		};
+		expect(tokens.scope).toBe("planner:attach");
+		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeDefined();
+		let refreshed = await harness.refresh(clientId, tokens.refresh_token);
+		expect(refreshed.status).toBe(200);
+		let next = (await refreshed.json()) as { access_token: string };
+		expect(await harness.auth.oauth!.accept(next.access_token, AGENT)).toBeDefined();
 	});
 });

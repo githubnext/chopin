@@ -71,6 +71,7 @@ import type {
 	McpInvocationScope,
 	McpSession,
 	OAuthClientRecord,
+	OAuthDeviceRecord,
 	OAuthGrantRecord,
 	PauseBackgroundJob,
 	PendingMachineToken,
@@ -1408,8 +1409,40 @@ export interface OAuthStore {
 	/** `userId`'s grants that are redeemed and haven't ended, newest first. */
 	list(userId: string): Promise<OAuthGrantRecord[]>;
 	/**
-	 * Forgets grants that ended, codes never redeemed, clients unused for 90 days and sign-outs
-	 * older than a day whose login is gone, as of `now`; returns how many rows went.
+	 * Stores a new device authorization, unless `limit` that haven't expired are stored already
+	 * (returns false then). A user code already in use, which a retry with another one avoids,
+	 * throws a conflict.
+	 */
+	startDevice(request: OAuthDeviceRecord, limit: number): Promise<boolean>;
+	/** The device authorization whose device code has this digest. */
+	device(deviceHash: Uint8Array): Promise<OAuthDeviceRecord | undefined>;
+	/** The device authorization whose user code has this digest. */
+	deviceByUserCode(userCode: Uint8Array): Promise<OAuthDeviceRecord | undefined>;
+	/**
+	 * Approves a device authorization in one write: while it is undecided and hasn't expired at
+	 * `grant.createdAt`, stores `grant` (whose code is the device code) and its client as `approve`
+	 * does, with the same refusals, and records the decision. "decided" when it was decided or had
+	 * expired, "refused" when `approve`'s guards refused it; nothing is written in either case.
+	 */
+	approveDevice(
+		deviceHash: Uint8Array,
+		grant: OAuthGrantRecord,
+		client: OAuthClientRecord,
+	): Promise<"approved" | "decided" | "refused">;
+	/** Records a denial at `at`, while it is undecided and hasn't expired; whether this call did. */
+	denyDevice(deviceHash: Uint8Array, at: Date): Promise<boolean>;
+	/**
+	 * Records a poll at `at`. One sooner than the interval after the last poll adds 5 seconds to
+	 * the interval (RFC 8628 slow_down). Undefined when there is no such authorization.
+	 */
+	pollDevice(
+		deviceHash: Uint8Array,
+		at: Date,
+	): Promise<{ slowDown: boolean; intervalSeconds: number } | undefined>;
+	/**
+	 * Forgets grants that ended, codes never redeemed, clients unused for 90 days, sign-outs older
+	 * than a day whose login is gone, and device authorizations an hour past their expiry, as of
+	 * `now`; returns how many rows went.
 	 */
 	sweep(now: Date): Promise<number>;
 }

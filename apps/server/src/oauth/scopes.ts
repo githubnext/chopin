@@ -5,10 +5,18 @@ export const WRITE = "documents:write";
 /** Start work that runs on someone's AI accounts: Planner turns, builds, orchestration. */
 export const START = "work:start";
 
+/**
+ * Attach as a document's Planner over the agent link: the one scope of that resource, which no
+ * `/mcp` grant holds and no agent link grant lacks.
+ */
+export const ATTACH = "planner:attach";
+
 /** What the resource advertises: enough to read and edit, never to spend. */
 export const BASELINE = [READ, WRITE] as const;
-/** Every scope a grant can hold. */
+/** Every scope a grant at `/mcp` can hold. */
 export const SCOPES = [READ, WRITE, START] as const;
+/** Every scope a grant at the agent link holds, whatever was asked for. */
+export const AGENT_SCOPES = [ATTACH] as const;
 
 /**
  * The scopes each tool needs; a tool not listed needs `documents:read`. Answering a decision, and

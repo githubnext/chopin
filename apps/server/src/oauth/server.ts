@@ -7,14 +7,21 @@ import { StorageError } from "../storage/errors";
 import { OAUTH_GRANT_IDLE_MS, OAUTH_GRANT_MAX_MS } from "../storage/model";
 import { escaped, page, problem } from "./page";
 import { ACCESS_TOKEN_TYPE, EXCHANGE_PATHS, exchangeAsked, TOKEN_EXCHANGE } from "./exchange";
-import { BASELINE, granted, READ, SCOPES, START, WRITE } from "./scopes";
+import { AGENT_SCOPES, ATTACH, BASELINE, granted, READ, SCOPES, START, WRITE } from "./scopes";
 import {
 	claimsAccessToken,
 	CODE_MS,
 	codeHash,
+	DEVICE_GRANT,
+	DEVICE_INTERVAL_SECONDS,
+	DEVICE_MS,
 	isChallenge,
 	isCode,
+	isDeviceCode,
 	newCode,
+	newDeviceCode,
+	newUserCode,
+	normalUserCode,
 	OAuthTokens,
 	REFRESH_GRACE_MS,
 	verifies,
@@ -27,7 +34,7 @@ import { decrypted, encrypted, imported } from "../auth/session";
 import type { AuthenticatedSession, Sessions } from "../auth/session";
 import type { GitHubUser } from "../github/client";
 import type { Router } from "../http/router";
-import type { OAuthGrantRecord } from "../storage/model";
+import type { OAuthDeviceRecord, OAuthGrantRecord } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { ExchangeAudience, ExchangeRefusal, TokenExchange } from "./exchange";
 
@@ -45,6 +52,13 @@ const RESUME_MS = 10 * 60_000;
 const MAX_REDIRECT_LENGTH = 255;
 const MAX_NAME_LENGTH = 64;
 const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
+/** Device authorizations waiting across the store: past this many, a new one is refused for now. */
+const DEVICE_WAITING_LIMIT = 10_000;
+/** Device authorizations this process starts a minute. */
+const DEVICE_STARTS_PER_MINUTE = 600;
+/** User codes a browser login may enter that match nothing waiting, in `WRONG_CODES_WINDOW_MS`. */
+const WRONG_CODES_ALLOWED = 5;
+const WRONG_CODES_WINDOW_MS = 10 * 60_000;
 
 export { claimsAccessToken };
 
@@ -63,6 +77,10 @@ type Dependencies = {
 
 /** The person a Chopin access token names, while its grant, their login and admission stand. */
 export type OAuthPerson = {
+	/** The grant the token was issued from: what a long-lived connection reads again to stay open. */
+	grantId: string;
+	/** The browser login that approved the grant: its sign-out ends the grant. */
+	sessionId: string;
 	user: GitHubUser;
 	/** Their login's own GitHub token, held by the server: what Chopin's GitHub calls for them use. */
 	githubToken: string;
@@ -70,12 +88,22 @@ export type OAuthPerson = {
 };
 
 export type OAuthServer = {
-	/** The resource tokens are issued for: `<origin>/mcp`, exactly. */
+	/** `/mcp`, the resource tokens are issued for by default: `<origin>/mcp`, exactly. */
 	readonly resource: string;
-	/** Where the resource's metadata is served (RFC 9728). */
+	/** Where `/mcp`'s metadata is served (RFC 9728). */
 	readonly metadata: string;
-	/** The person a `chopin_at_` bearer names at the resource, or undefined when it names nobody. */
-	accept(token: string): Promise<OAuthPerson | undefined>;
+	/** The agent link, the second resource: `<origin>/api/v1/agent`, and where its metadata is. */
+	readonly agent: { readonly resource: string; readonly metadata: string };
+	/**
+	 * The person a `chopin_at_` bearer names at `resource` (`/mcp` unless named), or undefined when
+	 * it names nobody there: a token issued for the other resource never verifies.
+	 */
+	accept(token: string, resource?: string): Promise<OAuthPerson | undefined>;
+	/**
+	 * The person grant `grantId` acts for at `resource` now, read from storage: undefined once the
+	 * grant ended, the person has no held login, or GitHub refused them.
+	 */
+	current(grantId: string, resource: string): Promise<OAuthPerson | undefined>;
 	/** A browser login is signing out: the grants it approved end first. */
 	signingOut(sessionId: string): Promise<void>;
 	/** Forgets ended grants and unused clients. */
@@ -91,7 +119,7 @@ export type OAuthServer = {
  * A client as its ID says it registered. `key` is what it is stored and compared under: a digest
  * of its ID, the same size whatever the ID's.
  */
-type Client = { id: string; key: string; name: string; redirectUris: string[] };
+type Client = { id: string; key: string; name: string; redirectUris: string[]; device?: true };
 
 function clientKey(id: string): string {
 	return createHash("sha256").update(id).digest("base64url");
@@ -331,6 +359,8 @@ const SCOPE_WORDS: Readonly<Record<string, string>> = {
 	[READ]: "Read your documents and their decisions",
 	[WRITE]: "Create and edit documents, answer decisions and set what a document needs",
 	[START]: "Start Planner turns and builds, which run on your AI accounts",
+	[ATTACH]:
+		"Attach as the Planner of documents in repositories you can write to, and run the Planner turns their members start",
 };
 
 /** An authorization request's parameters, as the consent page and a sign-in carry them. */
@@ -355,7 +385,20 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	let origin = config.origin;
 	let resource = `${origin}/mcp`;
 	let resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;
+	let agentResource = `${origin}/api/v1/agent`;
+	let agentMetadata = `${origin}/.well-known/oauth-protected-resource/api/v1/agent`;
+	/** Every resource this Chopin issues tokens for, `/mcp` first, as the default. */
+	let resources = [resource, agentResource];
 	let tokens = new OAuthTokens(config.encryptionKey);
+	let userCodeKey = Buffer.from(
+		hkdfSync("sha256", config.encryptionKey, "", "chopin:oauth-user-code:v1", 32),
+	);
+	/** The form a user code is stored and looked up in: a keyed digest of its normal form. */
+	let userCodeDigest = (normal: string) =>
+		new Uint8Array(createHmac("sha256", userCodeKey).update(normal).digest());
+	/** The scopes a grant at `target` holds for `requested`: the agent link's is always its one scope. */
+	let scopesAt = (target: string, requested: string | undefined) =>
+		target === agentResource ? [...AGENT_SCOPES] : granted(requested);
 	/** Token exchange, once the server that mints launch tokens serves it, and the resources it issues for. */
 	let exchange: { mint: TokenExchange; resources: Map<string, ExchangeAudience> } | undefined;
 	let consentKey = Buffer.from(
@@ -443,6 +486,7 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 			key: clientKey(id!),
 			name: claims.name,
 			redirectUris: claims.redirectUris,
+			...(claims.device ? { device: true as const } : {}),
 		};
 	}
 
@@ -498,9 +542,10 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		}
 		let requested = single(parameters, "resource");
 		if (requested === "") return fail("invalid_request", "resource is repeated");
-		if (requested !== undefined && requested !== resource) {
-			return fail("invalid_target", `The only resource is ${resource}`);
+		if (requested !== undefined && !resources.includes(requested)) {
+			return fail("invalid_target", `The resources are ${resources.join(" and ")}`);
 		}
+		let target = requested ?? resource;
 		let scope = single(parameters, "scope");
 		if (scope === "") return fail("invalid_request", "scope is repeated");
 		return {
@@ -510,8 +555,8 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 				redirectUri,
 				redirectSent: presented !== undefined,
 				challenge,
-				resource,
-				scopes: granted(scope),
+				resource: target,
+				scopes: scopesAt(target, scope),
 				...(state ? { state } : {}),
 			},
 		};
@@ -619,7 +664,7 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		let name = escaped(authorization.client.name);
 		let body = `<h1>Connect ${name} to Chopin?</h1>
 <p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
-			escaped(authorization.resource)
+			escaped(resourceWords(authorization.resource))
 		}. It will be able to:</p>
 <ul>${
 			authorization.scopes.map(scope => `<li>${escaped(SCOPE_WORDS[scope] ?? scope)}</li>`).join("")
@@ -638,6 +683,13 @@ ${
 		return page(`Connect ${authorization.client.name}`, body, 200, [target.origin]);
 	}
 
+	/** A resource as the consent pages name it: its address, and for the agent link what it is. */
+	function resourceWords(target: string): string {
+		return target === agentResource
+			? `${target}, where a computer attaches as a document's Planner`
+			: target;
+	}
+
 	router.on("GET", "/.well-known/oauth-protected-resource/mcp", () => metadata(resourceDocument()));
 	router.on("GET", "/.well-known/oauth-protected-resource", () => metadata(resourceDocument()));
 	function resourceDocument() {
@@ -649,6 +701,14 @@ ${
 			resource_name: "Chopin",
 		};
 	}
+	router.on("GET", "/.well-known/oauth-protected-resource/api/v1/agent", () =>
+		metadata({
+			resource: agentResource,
+			authorization_servers: [origin],
+			scopes_supported: [...AGENT_SCOPES],
+			bearer_methods_supported: ["header"],
+			resource_name: "Chopin agent link",
+		}));
 
 	router.on("GET", "/.well-known/oauth-authorization-server", () =>
 		metadata({
@@ -657,18 +717,20 @@ ${
 			token_endpoint: `${origin}/oauth/token`,
 			registration_endpoint: `${origin}/oauth/register`,
 			revocation_endpoint: `${origin}/oauth/revoke`,
+			device_authorization_endpoint: `${origin}/oauth/device_authorization`,
 			response_types_supported: ["code"],
 			response_modes_supported: ["query"],
 			grant_types_supported: [
 				"authorization_code",
 				"refresh_token",
+				DEVICE_GRANT,
 				...(exchange ? [TOKEN_EXCHANGE] : []),
 			],
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none"],
 			revocation_endpoint_auth_methods_supported: ["none"],
 			authorization_response_iss_parameter_supported: true,
-			scopes_supported: [...SCOPES, "offline_access"],
+			scopes_supported: [...SCOPES, ...AGENT_SCOPES, "offline_access"],
 		}));
 
 	// Registering stores nothing: the client ID carries what was registered, signed, and a client is
@@ -699,34 +761,59 @@ ${
 			return oauthError("invalid_client_metadata", "The body must be a JSON object");
 		}
 		let metadata = body as Record<string, unknown>;
-		let uris = metadata.redirect_uris;
-		if (
-			!Array.isArray(uris) || uris.length === 0 || uris.length > MAX_REDIRECT_URIS
-			|| uris.some(uri => typeof uri !== "string")
-		) {
-			return oauthError("invalid_redirect_uri", "redirect_uris must list one to four URIs");
-		}
-		for (let uri of uris as string[]) {
-			let why = redirectProblem(uri);
-			if (why) return oauthError("invalid_redirect_uri", `${uri.slice(0, 200)} ${why}`);
-		}
 		let grants = metadata.grant_types;
+		let known = new Set(["authorization_code", "refresh_token", DEVICE_GRANT]);
 		if (
 			grants !== undefined
-			&& (!Array.isArray(grants) || !grants.includes("authorization_code")
-				|| grants.some(grant => grant !== "authorization_code" && grant !== "refresh_token"))
+			&& (!Array.isArray(grants) || grants.some(grant => !known.has(grant as string)))
 		) {
 			return oauthError(
 				"invalid_client_metadata",
-				"grant_types may hold only authorization_code and refresh_token",
+				`grant_types may hold only authorization_code, refresh_token and ${DEVICE_GRANT}`,
+			);
+		}
+		// RFC 7591 section 2: no grant_types means authorization_code alone.
+		let wanted = (grants as string[] | undefined) ?? ["authorization_code"];
+		let codes = wanted.includes("authorization_code");
+		let device = wanted.includes(DEVICE_GRANT);
+		if (!codes && !device) {
+			return oauthError(
+				"invalid_client_metadata",
+				`grant_types must hold authorization_code or ${DEVICE_GRANT}`,
+			);
+		}
+		let uris = metadata.redirect_uris;
+		if (codes) {
+			if (
+				!Array.isArray(uris) || uris.length === 0 || uris.length > MAX_REDIRECT_URIS
+				|| uris.some(uri => typeof uri !== "string")
+			) {
+				return oauthError("invalid_redirect_uri", "redirect_uris must list one to four URIs");
+			}
+			for (let uri of uris as string[]) {
+				let why = redirectProblem(uri);
+				if (why) return oauthError("invalid_redirect_uri", `${uri.slice(0, 200)} ${why}`);
+			}
+		} else if (uris !== undefined && (!Array.isArray(uris) || uris.length > 0)) {
+			// A client that only signs in on another device is never sent anywhere.
+			return oauthError(
+				"invalid_redirect_uri",
+				"A client using only the device grant registers no redirect_uris",
 			);
 		}
 		let responses = metadata.response_types;
 		if (
 			responses !== undefined
-			&& (!Array.isArray(responses) || responses.some(response => response !== "code"))
+			&& (!Array.isArray(responses)
+				|| responses.some(response => response !== "code")
+				|| (!codes && responses.length > 0))
 		) {
-			return oauthError("invalid_client_metadata", "response_types may hold only code");
+			return oauthError(
+				"invalid_client_metadata",
+				codes
+					? "response_types may hold only code"
+					: "A client using only the device grant registers no response_types",
+			);
 		}
 		let name = typeof metadata.client_name === "string"
 			// Shown on the consent page as plain text: no control characters, and short.
@@ -735,7 +822,8 @@ ${
 		let now = clock();
 		let client = {
 			name: name || "An unnamed app",
-			redirectUris: [...new Set(uris as string[])],
+			redirectUris: codes ? [...new Set(uris as string[])] : [],
+			...(device ? { device: true as const } : {}),
 		};
 		let clientId = tokens.client({ ...client, issuedAt: now });
 		if (clientId.length > MAX_CLIENT_ID_LENGTH) {
@@ -749,8 +837,12 @@ ${
 			client_id_issued_at: Math.floor(now.getTime() / 1_000),
 			client_name: client.name,
 			redirect_uris: client.redirectUris,
-			grant_types: ["authorization_code", "refresh_token"],
-			response_types: ["code"],
+			grant_types: [
+				...(codes ? ["authorization_code"] : []),
+				"refresh_token",
+				...(device ? [DEVICE_GRANT] : []),
+			],
+			response_types: codes ? ["code"] : [],
 			token_endpoint_auth_method: "none",
 		}, 201);
 	});
@@ -973,10 +1065,13 @@ ${
 			if (!grant || grant.clientId !== clientId || grant.generation === 0 || grant.endedAt) {
 				return oauthError("invalid_grant", "The grant has ended");
 			}
-			if (grant.resource !== resource) {
+			if (!resources.includes(grant.resource)) {
 				// Approved for this Chopin at an address it has moved from: connect again here.
 				await storage.oauth.revoke(grant.id, now);
-				return oauthError("invalid_grant", `Chopin's MCP server is now ${resource}; connect again`);
+				return oauthError(
+					"invalid_grant",
+					`Chopin is now at ${origin}; connect again`,
+				);
 			}
 			if (requested !== undefined && requested !== grant.resource) {
 				return oauthError("invalid_target", `This grant is for ${grant.resource} only`);
@@ -1027,6 +1122,442 @@ ${
 		return oauthError("temporarily_unavailable", "The grant is changing; try again", 503);
 	}
 
+	// The device authorization grant (RFC 8628): a client without a browser shows a user code, a person
+	// enters it on Chopin's page in any browser and decides, and the client polls with its device code.
+	let deviceStarts: number[] = [];
+	router.on("POST", "/oauth/device_authorization", async request => {
+		let at = clock().getTime();
+		deviceStarts = deviceStarts.filter(time => time > at - 60_000);
+		if (deviceStarts.length >= DEVICE_STARTS_PER_MINUTE) {
+			let response = oauthError("temporarily_unavailable", "Too many sign-ins; try again", 429);
+			response.headers.set("retry-after", "60");
+			return response;
+		}
+		deviceStarts.push(at);
+		let form = await formBody(request);
+		if (form instanceof Response) return form;
+		let client = registered(single(form, "client_id"));
+		if (!client) return oauthError("invalid_client", "Unknown client_id", 401);
+		if (!client.device) {
+			return oauthError(
+				"unauthorized_client",
+				`This app didn't register for ${DEVICE_GRANT}; register it with that grant type`,
+			);
+		}
+		let requested = single(form, "resource");
+		if (requested === "") return oauthError("invalid_request", "resource is repeated");
+		if (requested !== undefined && !resources.includes(requested)) {
+			return oauthError("invalid_target", `The resources are ${resources.join(" and ")}`);
+		}
+		let scope = single(form, "scope");
+		if (scope === "") return oauthError("invalid_request", "scope is repeated");
+		let target = requested ?? resource;
+		let now = clock();
+		try {
+			// A new user code may collide with one still kept: a fresh pair then, a few times at most.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				let device = newDeviceCode();
+				let userCode = newUserCode();
+				let stored: OAuthDeviceRecord = {
+					deviceHash: device.hash,
+					userCode: userCodeDigest(normalUserCode(userCode)!),
+					clientId: client.key,
+					clientName: client.name,
+					resource: target,
+					scopes: scopesAt(target, scope),
+					createdAt: now,
+					expiresAt: new Date(now.getTime() + DEVICE_MS),
+					intervalSeconds: DEVICE_INTERVAL_SECONDS,
+				};
+				let started;
+				try {
+					started = await storage.oauth.startDevice(stored, DEVICE_WAITING_LIMIT);
+				} catch (err) {
+					if (err instanceof StorageError && err.failure === "conflict") continue;
+					throw err;
+				}
+				if (!started) break;
+				let verification = `${origin}/oauth/device`;
+				return json({
+					device_code: device.code,
+					user_code: userCode,
+					verification_uri: verification,
+					verification_uri_complete: `${verification}?user_code=${userCode}`,
+					expires_in: Math.round(DEVICE_MS / 1_000),
+					interval: DEVICE_INTERVAL_SECONDS,
+				});
+			}
+		} catch (err) {
+			if (!(err instanceof StorageError)) throw err;
+		}
+		let response = oauthError(
+			"temporarily_unavailable",
+			"Too many sign-ins are waiting; try again in a minute",
+			503,
+		);
+		response.headers.set("retry-after", "60");
+		return response;
+	});
+
+	let deviceResumeName = secure ? "__Host-chopin_oauth_device" : "chopin_oauth_device";
+	let deviceResumeContext = `chopin:oauth-device:v1:${origin}`;
+
+	function deviceCookie(value: string, maxAge: number): string {
+		return [
+			`${deviceResumeName}=${value}`,
+			"Path=/",
+			"HttpOnly",
+			"SameSite=Lax",
+			`Max-Age=${Math.floor(maxAge / 1_000)}`,
+			...(secure ? ["Secure"] : []),
+		].join("; ");
+	}
+
+	/** The user code a browser brought, kept in a sealed cookie under `id` so no address carries it. */
+	async function keptCode(request: Request, id: string): Promise<string | undefined> {
+		let cookie = request.headers.get("cookie")?.split(";").map(part => part.trim())
+			.filter(part => part.startsWith(`${deviceResumeName}=`));
+		if (cookie?.length !== 1) return undefined;
+		try {
+			let kept = (await decrypted(
+				await resumeKey,
+				deviceResumeContext,
+				new Uint8Array(Buffer.from(cookie[0]!.slice(deviceResumeName.length + 1), "base64url")),
+			)) as { id?: unknown; expiresAt?: unknown; code?: unknown };
+			if (
+				kept.id !== id || typeof kept.expiresAt !== "string"
+				|| new Date(kept.expiresAt) <= clock() || typeof kept.code !== "string"
+			) return undefined;
+			return kept.code;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Answers with `response` after keeping `code` in the sealed cookie for the page at `id`. */
+	async function keepCode(code: string, id: string, response: Response): Promise<Response> {
+		let sealed = await encrypted(await resumeKey, deviceResumeContext, {
+			id,
+			expiresAt: new Date(clock().getTime() + RESUME_MS).toISOString(),
+			code,
+		});
+		let headers = new Headers(response.headers);
+		headers.append(
+			"set-cookie",
+			deviceCookie(Buffer.from(sealed).toString("base64url"), RESUME_MS),
+		);
+		return new Response(response.body, { status: response.status, headers });
+	}
+
+	/** Each browser login's user codes that matched nothing waiting, by when. */
+	let wrongCodes = new Map<string, number[]>();
+	function wrongCodesOf(sessionId: string): number[] {
+		let since = clock().getTime() - WRONG_CODES_WINDOW_MS;
+		let recent = (wrongCodes.get(sessionId) ?? []).filter(time => time > since);
+		if (recent.length) wrongCodes.set(sessionId, recent);
+		else wrongCodes.delete(sessionId);
+		return recent;
+	}
+	function wrongCode(sessionId: string): void {
+		// Keeps the map bounded: logins with no recent wrong code are dropped first.
+		if (wrongCodes.size > 10_000) {
+			for (let id of wrongCodes.keys()) wrongCodesOf(id);
+		}
+		wrongCodes.set(sessionId, [...wrongCodesOf(sessionId), clock().getTime()]);
+	}
+
+	function codeEntryPage(typed: string | undefined, problemText?: string, status = 200): Response {
+		let body = `<h1>Connect a device to Chopin</h1>
+<p>Enter the code your device shows. It looks like <strong>BCDF-GHJK</strong>.</p>
+${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
+<form method="post" action="/oauth/device" class="stacked">
+<label for="user_code">Code</label>
+<input id="user_code" name="user_code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="16" value="${
+			escaped(typed ?? "")
+		}" required>
+<button type="submit" class="primary">Continue</button>
+</form>`;
+		return page("Connect a device to Chopin", body, status, [origin]);
+	}
+
+	/** The consent token of a device approval: this login, this request, exactly as it was asked. */
+	function deviceConsentToken(sessionId: string, waiting: OAuthDeviceRecord): string {
+		return createHmac("sha256", consentKey).update(JSON.stringify([
+			"device",
+			sessionId,
+			Buffer.from(waiting.deviceHash).toString("base64url"),
+			waiting.clientId,
+			waiting.resource,
+			waiting.scopes,
+			waiting.expiresAt.toISOString(),
+		])).digest("base64url");
+	}
+
+	function deviceConsentPage(
+		authenticated: AuthenticatedSession,
+		waiting: OAuthDeviceRecord,
+		code: string,
+	): Response {
+		let shown = `${code.slice(0, 4)}-${code.slice(4)}`;
+		let name = escaped(waiting.clientName);
+		let body = `<h1>Connect ${name} on another device?</h1>
+<p>${name} will act as <strong>${escaped(authenticated.user.login)}</strong> at ${
+			escaped(resourceWords(waiting.resource))
+		}. It will be able to:</p>
+<ul>${waiting.scopes.map(scope => `<li>${escaped(SCOPE_WORDS[scope] ?? scope)}</li>`).join("")}</ul>
+<p>Approve only if you started this sign-in yourself, on a device you control, and it shows <strong>${shown}</strong>.</p>
+<p class="warn">Never approve a code someone else sent you: it would let their device act as you.</p>
+<p class="muted">You can disconnect it at any time by signing out of this browser session.</p>
+<form method="post" action="/oauth/device/decide">
+<input type="hidden" name="user_code" value="${escaped(code)}">
+<input type="hidden" name="consent" value="${
+			escaped(deviceConsentToken(authenticated.session.id, waiting))
+		}">
+<button type="submit" name="decision" value="deny">Cancel</button>
+<button type="submit" name="decision" value="approve" class="primary">Approve</button>
+</form>`;
+		return page(`Connect ${waiting.clientName}`, body, 200, [origin]);
+	}
+
+	router.on("GET", "/oauth/device", (request, url) =>
+		unavailableAsPage(async () => {
+			let typed = single(url.searchParams, "user_code");
+			if (typed !== undefined) {
+				// Off the address at once: the code stays in a sealed cookie, not in history or referrers.
+				let id = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
+				let moved = new Response(null, {
+					status: 303,
+					headers: {
+						location: `/oauth/device?resume=${id}`,
+						"cache-control": "no-store",
+						"referrer-policy": "no-referrer",
+					},
+				});
+				return keepCode(typed.slice(0, 32), id, moved);
+			}
+			let resume = single(url.searchParams, "resume");
+			let kept = resume ? await keptCode(request, resume) : undefined;
+			let { authenticated, fresh } = await signedIn(request);
+			if (!authenticated || !fresh) {
+				// Back from GitHub and still not signed in afresh: never send the browser round again.
+				if (single(url.searchParams, "signed") !== undefined) {
+					return problem("Chopin couldn't sign you in", "Start again on your device.");
+				}
+				let id = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
+				let response = await dependencies.signIn(
+					`/oauth/device?resume=${id}&signed=1`,
+					authenticated?.user.id,
+				);
+				return kept === undefined ? response : keepCode(kept, id, response);
+			}
+			if (!await admitted(authenticated)) {
+				return problem(
+					"This Chopin doesn't admit your GitHub account",
+					"Ask whoever runs this Chopin to admit it, then start again on your device.",
+					403,
+				);
+			}
+			let response = codeEntryPage(kept);
+			if (resume) response.headers.append("set-cookie", deviceCookie("", 0));
+			return response;
+		}));
+
+	/** The signed-in, fresh, admitted person a device page posts for, or the page that refuses it. */
+	async function devicePoster(
+		request: Request,
+	): Promise<{ authenticated: AuthenticatedSession; form: URLSearchParams } | Response> {
+		if (!ownOrigin(config, request.headers.get("origin"))) {
+			return problem(
+				"This didn't come from Chopin's page",
+				"Open the address your device shows and start again.",
+				403,
+			);
+		}
+		let form = await formBody(request);
+		if (form instanceof Response) {
+			return problem(
+				"This can't be read",
+				"Start again on your device.",
+				form.status === 503 ? 503 : 400,
+			);
+		}
+		let { authenticated, fresh } = await signedIn(request);
+		if (!authenticated || !fresh) {
+			return problem(
+				"Your sign-in has expired",
+				"Connecting a device needs a GitHub sign-in from the last ten minutes. Open the address your device shows again.",
+				403,
+			);
+		}
+		if (!await admitted(authenticated)) {
+			return problem(
+				"This Chopin doesn't admit your GitHub account",
+				"Ask whoever runs this Chopin to admit it, then start again on your device.",
+				403,
+			);
+		}
+		return { authenticated, form };
+	}
+
+	/** The device authorization still waiting under a typed user code, or why there is none. */
+	async function waitingFor(
+		typed: string | undefined,
+	): Promise<{ code: string; waiting: OAuthDeviceRecord } | undefined> {
+		let code = typed === undefined ? undefined : normalUserCode(typed);
+		let waiting = code ? await storage.oauth.deviceByUserCode(userCodeDigest(code)) : undefined;
+		if (!code || !waiting || waiting.decision || waiting.expiresAt <= clock()) return undefined;
+		return { code, waiting };
+	}
+
+	router.on("POST", "/oauth/device", request =>
+		unavailableAsPage(async () => {
+			let posted = await devicePoster(request);
+			if (posted instanceof Response) return posted;
+			let { authenticated, form } = posted;
+			let sessionId = authenticated.session.id;
+			if (wrongCodesOf(sessionId).length >= WRONG_CODES_ALLOWED) {
+				return problem(
+					"Too many codes didn't match",
+					"Wait ten minutes, then enter the code your device shows now.",
+					429,
+				);
+			}
+			let typed = single(form, "user_code");
+			let found = await waitingFor(typed);
+			if (!found) {
+				wrongCode(sessionId);
+				return codeEntryPage(
+					typed,
+					"That code doesn't match a sign-in waiting here, or it has expired. Check it, or start again on your device for a new one.",
+					400,
+				);
+			}
+			return deviceConsentPage(authenticated, found.waiting, found.code);
+		}));
+
+	router.on("POST", "/oauth/device/decide", request =>
+		unavailableAsPage(async () => {
+			let posted = await devicePoster(request);
+			if (posted instanceof Response) return posted;
+			let { authenticated, form } = posted;
+			let found = await waitingFor(single(form, "user_code"));
+			let consent = single(form, "consent");
+			let stale = () =>
+				problem(
+					"This sign-in can't be decided any more",
+					"It expired, or it was already approved or cancelled. Start again on your device.",
+				);
+			if (!found) return stale();
+			let { waiting } = found;
+			let expected = Buffer.from(deviceConsentToken(authenticated.session.id, waiting));
+			let actual = Buffer.from(consent ?? "");
+			if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+				return problem(
+					"This approval has expired",
+					"Approving needs the page Chopin showed this browser. Open the address your device shows again.",
+					403,
+				);
+			}
+			let now = clock();
+			if (single(form, "decision") !== "approve") {
+				await storage.oauth.denyDevice(waiting.deviceHash, now);
+				return page(
+					"Cancelled",
+					`<h1>Cancelled</h1><p>${
+						escaped(waiting.clientName)
+					} won't be connected. You can close this page.</p>`,
+				);
+			}
+			let outcome = await storage.oauth.approveDevice(waiting.deviceHash, {
+				id: crypto.randomUUID(),
+				userId: authenticated.user.id,
+				clientId: waiting.clientId,
+				resource: waiting.resource,
+				scopes: waiting.scopes,
+				sessionId: authenticated.session.id,
+				createdAt: now,
+				// The device code redeems the grant: its digest is the grant's code, until the request expires.
+				codeHash: waiting.deviceHash,
+				codeChallenge: "",
+				redirectUri: "",
+				codeExpiresAt: waiting.expiresAt,
+				generation: 0,
+				usedAt: now,
+			}, {
+				id: waiting.clientId,
+				name: waiting.clientName,
+				redirectUris: [],
+				createdAt: now,
+				usedAt: now,
+			});
+			if (outcome === "decided") return stale();
+			if (outcome === "refused") {
+				return problem(
+					"Your Chopin sign-in ended before the approval was saved",
+					"Sign in again, then start again on your device.",
+					403,
+				);
+			}
+			return page(
+				"Connected",
+				`<h1>Connected</h1><p>${escaped(waiting.clientName)} is connected as <strong>${
+					escaped(authenticated.user.login)
+				}</strong>. Return to your device; you can close this page.</p>`,
+			);
+		}));
+
+	/** A device client's poll: pending, slow down, denied, expired, or its tokens, once. */
+	async function redeemDevice(form: URLSearchParams, client: Client): Promise<Response> {
+		if (!client.device) {
+			return oauthError("unauthorized_client", `This app didn't register for ${DEVICE_GRANT}`);
+		}
+		let code = single(form, "device_code");
+		if (!code || !isDeviceCode(code)) {
+			return oauthError("invalid_request", "device_code is required");
+		}
+		let deviceHash = codeHash(code);
+		let waiting = await storage.oauth.device(deviceHash);
+		if (!waiting || waiting.clientId !== client.key) {
+			return oauthError("invalid_grant", "The device code is not one this app was given");
+		}
+		let requested = single(form, "resource");
+		if (requested !== undefined && requested !== waiting.resource) {
+			return oauthError("invalid_target", "resource differs from the device authorization's");
+		}
+		let now = clock();
+		if (waiting.decision === "denied") return oauthError("access_denied", "The person declined");
+		if (waiting.decision === "approved") {
+			let grant = waiting.grantId ? await storage.oauth.grant(waiting.grantId) : undefined;
+			if (!grant || grant.endedAt) return oauthError("invalid_grant", "The grant has ended");
+			if (grant.generation > 0) {
+				// A device code redeemed twice: whoever holds the first answer may not be this client.
+				await storage.oauth.revoke(grant.id, now);
+				return oauthError("invalid_grant", "The device code was already used");
+			}
+			if (grant.codeExpiresAt <= now) {
+				return oauthError("expired_token", "The device code has expired; start again");
+			}
+			if (!await storage.oauth.redeem(grant.id, now)) {
+				await storage.oauth.revoke(grant.id, now);
+				return oauthError("invalid_grant", "The device code was already used");
+			}
+			await storage.oauth.useClient(client.key, now);
+			return issued(grant, 1, now);
+		}
+		if (waiting.expiresAt <= now) {
+			return oauthError("expired_token", "The device code has expired; start again");
+		}
+		let polled = await storage.oauth.pollDevice(deviceHash, now);
+		if (polled?.slowDown) {
+			return json({
+				error: "slow_down",
+				error_description: `Poll at most every ${polled.intervalSeconds} seconds`,
+				interval: polled.intervalSeconds,
+			}, 400);
+		}
+		return oauthError("authorization_pending", "Waiting for the person to approve");
+	}
+
 	/** A launch's token for one resource, for its credential and its machine's token (RFC 8693). */
 	async function exchanged(form: URLSearchParams, request: Request): Promise<Response> {
 		if (!exchange) {
@@ -1066,11 +1597,12 @@ ${
 				return await redeemCode(form, client.key);
 			}
 			if (grantType === "refresh_token") return await refresh(form, client.key);
+			if (grantType === DEVICE_GRANT) return await redeemDevice(form, client);
 			return oauthError(
 				"unsupported_grant_type",
 				exchange
-					? "Only authorization_code, refresh_token and token exchange"
-					: "Only authorization_code and refresh_token",
+					? `Only authorization_code, refresh_token, ${DEVICE_GRANT} and token exchange`
+					: `Only authorization_code, refresh_token and ${DEVICE_GRANT}`,
 			);
 		} catch (err) {
 			if (err instanceof StorageError) {
@@ -1088,30 +1620,43 @@ ${
 		if (!token) return oauthError("invalid_request", "token is required");
 		let now = clock();
 		let grantId = tokens.readRefresh(token)?.grantId
-			?? tokens.readAccess(token, resource, now)?.grantId;
+			?? resources.map(target => tokens.readAccess(token, target, now)?.grantId).find(Boolean);
 		let grant = grantId ? await storage.oauth.grant(grantId) : undefined;
 		// RFC 7009: an unknown or already ended token is answered as revoked.
 		if (grant && grant.clientId === client?.key) await storage.oauth.revoke(grant.id, now);
 		return json({});
 	});
 
+	/** Who `grantId` acts for at `target` now, with at most `scopes`: read from storage each time. */
+	async function person(
+		grantId: string,
+		target: string,
+		scopes?: readonly string[],
+	): Promise<OAuthPerson | undefined> {
+		let now = clock();
+		let grant = await storage.oauth.grant(grantId);
+		if (!grant || grant.resource !== target || !standing(grant, now)) return undefined;
+		let held = await login(grant.userId);
+		if (!held || held.user.id !== grant.userId) return undefined;
+		return {
+			grantId: grant.id,
+			sessionId: grant.sessionId,
+			user: { id: held.user.id, login: held.user.login, avatarUrl: held.user.avatarUrl },
+			githubToken: held.access.token,
+			scopes: (scopes ?? grant.scopes).filter(scope => grant.scopes.includes(scope)),
+		};
+	}
+
 	return {
 		resource,
 		metadata: resourceMetadata,
-		async accept(token) {
-			let now = clock();
-			let claims = tokens.readAccess(token, resource, now);
-			if (!claims) return undefined;
-			let grant = await storage.oauth.grant(claims.grantId);
-			if (!grant || !standing(grant, now)) return undefined;
-			let held = await login(grant.userId);
-			if (!held || held.user.id !== grant.userId) return undefined;
-			return {
-				user: { id: held.user.id, login: held.user.login, avatarUrl: held.user.avatarUrl },
-				githubToken: held.access.token,
-				scopes: claims.scopes.filter(scope => grant.scopes.includes(scope)),
-			};
+		agent: { resource: agentResource, metadata: agentMetadata },
+		async accept(token, target = resource) {
+			if (!resources.includes(target)) return undefined;
+			let claims = tokens.readAccess(token, target, clock());
+			return claims && await person(claims.grantId, target, claims.scopes);
 		},
+		current: (grantId, target) => person(grantId, target),
 		async signingOut(sessionId) {
 			await storage.oauth.signOut(sessionId, clock());
 		},

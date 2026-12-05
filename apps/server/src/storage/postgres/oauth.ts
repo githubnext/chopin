@@ -1,5 +1,6 @@
 import {
 	OAUTH_CLIENT_IDLE_MS,
+	OAUTH_DEVICE_KEPT_MS,
 	OAUTH_GRANT_IDLE_MS,
 	OAUTH_GRANT_MAX_MS,
 	OAUTH_SIGN_OUT_KEPT_MS,
@@ -7,7 +8,7 @@ import {
 import { missing } from "../errors";
 
 import type { SQL, TransactionSQL } from "bun";
-import type { OAuthClientRecord, OAuthGrantRecord } from "../model";
+import type { OAuthClientRecord, OAuthDeviceRecord, OAuthGrantRecord } from "../model";
 import type { OAuthStore } from "../port";
 
 type ClientRow = {
@@ -35,6 +36,40 @@ type GrantRow = {
 	usedAt: Date | string;
 	endedAt: Date | string | null;
 };
+
+type DeviceRow = {
+	deviceHash: Uint8Array;
+	userCode: Uint8Array;
+	clientId: string;
+	clientName: string;
+	resource: string;
+	scopes: string[];
+	createdAt: Date | string;
+	expiresAt: Date | string;
+	intervalSeconds: number;
+	polledAt: Date | string | null;
+	decision: "approved" | "denied" | null;
+	decidedAt: Date | string | null;
+	grantId: string | null;
+};
+
+function device(row: DeviceRow): OAuthDeviceRecord {
+	return {
+		deviceHash: new Uint8Array(row.deviceHash),
+		userCode: new Uint8Array(row.userCode),
+		clientId: row.clientId,
+		clientName: row.clientName,
+		resource: row.resource,
+		scopes: [...row.scopes],
+		createdAt: new Date(row.createdAt),
+		expiresAt: new Date(row.expiresAt),
+		intervalSeconds: Number(row.intervalSeconds),
+		...(row.polledAt ? { polledAt: new Date(row.polledAt) } : {}),
+		...(row.decision ? { decision: row.decision } : {}),
+		...(row.decidedAt ? { decidedAt: new Date(row.decidedAt) } : {}),
+		...(row.grantId ? { grantId: row.grantId } : {}),
+	};
+}
 
 function client(row: ClientRow): OAuthClientRecord {
 	return {
@@ -103,25 +138,35 @@ export class PostgresOAuthStore implements OAuthStore {
 	}
 
 	approve(value: OAuthGrantRecord, client: OAuthClientRecord) {
-		return this.run("store an OAuth grant", () =>
-			this.sql.begin(async sql => {
-				// The person's row orders an approval with a GitHub refusal of them, recorded or pending,
-				// and the login's row with its sign-out: whichever comes second sees the first.
-				let [person] = await sql<{ id: string }[]>`
+		return this.run(
+			"store an OAuth grant",
+			() => this.sql.begin(sql => PostgresOAuthStore.#approveIn(sql, value, client)),
+		);
+	}
+
+	/** `approve`'s checks and writes, inside the transaction `sql`. */
+	static async #approveIn(
+		sql: TransactionSQL,
+		value: OAuthGrantRecord,
+		client: OAuthClientRecord,
+	): Promise<boolean> {
+		// The person's row orders an approval with a GitHub refusal of them, recorded or pending,
+		// and the login's row with its sign-out: whichever comes second sees the first.
+		let [person] = await sql<{ id: string }[]>`
 					SELECT id FROM users WHERE id = ${value.userId} FOR UPDATE
 				`;
-				if (!person) throw missing(`user ${value.userId} does not exist`);
-				let [login] = await sql<{ id: string }[]>`
+		if (!person) throw missing(`user ${value.userId} does not exist`);
+		let [login] = await sql<{ id: string }[]>`
 					SELECT id FROM web_sessions
 					WHERE id = ${value.sessionId} AND user_id = ${value.userId}
 						AND expires_at > ${value.createdAt}
 					FOR SHARE
 				`;
-				if (!login) return false;
-				// A login signed out of, or one the person had when GitHub refused them, can't approve,
-				// even once a later sign-in has lifted the refusal; nor can any while a refusal of them is
-				// pending (`GitHubRefusalStore.pend`).
-				let [blocked] = await sql<{ blocked: boolean }[]>`
+		if (!login) return false;
+		// A login signed out of, or one the person had when GitHub refused them, can't approve,
+		// even once a later sign-in has lifted the refusal; nor can any while a refusal of them is
+		// pending (`GitHubRefusalStore.pend`).
+		let [blocked] = await sql<{ blocked: boolean }[]>`
 					SELECT EXISTS (
 						SELECT 1 FROM oauth_sign_outs WHERE session_id = ${value.sessionId}
 					) OR EXISTS (
@@ -130,8 +175,8 @@ export class PostgresOAuthStore implements OAuthStore {
 							AND (refused_at IS NOT NULL OR pending_since IS NOT NULL)
 					) AS blocked
 				`;
-				if (blocked!.blocked) return false;
-				await sql`
+		if (blocked!.blocked) return false;
+		await sql`
 					INSERT INTO oauth_clients (id, name, redirect_uris, created_at, used_at)
 					VALUES (
 						${client.id}, ${client.name}, ${client.redirectUris}::text[], ${client.createdAt},
@@ -139,7 +184,7 @@ export class PostgresOAuthStore implements OAuthStore {
 					)
 					ON CONFLICT (id) DO UPDATE SET used_at = GREATEST(oauth_clients.used_at, EXCLUDED.used_at)
 				`;
-				await sql`
+		await sql`
 					INSERT INTO oauth_grants (
 						id, user_id, client_id, resource, scopes, session_id, created_at, code_hash,
 						code_challenge, redirect_uri, code_expires_at, generation, used_at
@@ -150,8 +195,7 @@ export class PostgresOAuthStore implements OAuthStore {
 						${value.usedAt}
 					)
 				`;
-				return true;
-			}));
+		return true;
 	}
 
 	grant(id: string) {
@@ -287,6 +331,108 @@ export class PostgresOAuthStore implements OAuthStore {
 		});
 	}
 
+	#devices() {
+		return this.sql`
+			SELECT device_hash AS "deviceHash", user_code AS "userCode", client_id AS "clientId",
+				client_name AS "clientName", resource, scopes, created_at AS "createdAt",
+				expires_at AS "expiresAt", interval_seconds AS "intervalSeconds", polled_at AS "polledAt",
+				decision, decided_at AS "decidedAt", grant_id AS "grantId"
+			FROM oauth_device_requests
+		`;
+	}
+
+	startDevice(request: OAuthDeviceRecord, limit: number) {
+		return this.run("store a device authorization", async () => {
+			// One statement: the count and the insert see the same rows, so this process can't pass
+			// the limit by itself. Two processes at once may each add one past it.
+			let rows = await this.sql<{ deviceHash: Uint8Array }[]>`
+				INSERT INTO oauth_device_requests (
+					device_hash, user_code, client_id, client_name, resource, scopes, created_at,
+					expires_at, interval_seconds
+				)
+				SELECT ${request.deviceHash}, ${request.userCode}, ${request.clientId},
+					${request.clientName}, ${request.resource}, ${request.scopes}::text[],
+					${request.createdAt}, ${request.expiresAt}, ${request.intervalSeconds}
+				WHERE (
+					SELECT count(*) FROM oauth_device_requests WHERE expires_at > ${request.createdAt}
+				) < ${limit}
+				RETURNING device_hash AS "deviceHash"
+			`;
+			return rows.length > 0;
+		});
+	}
+
+	device(deviceHash: Uint8Array) {
+		return this.run("read a device authorization", async () => {
+			let [row] = await this.sql<DeviceRow[]>`${this.#devices()} WHERE device_hash = ${deviceHash}`;
+			return row && device(row);
+		});
+	}
+
+	deviceByUserCode(userCode: Uint8Array) {
+		return this.run("read a device authorization by its user code", async () => {
+			let [row] = await this.sql<DeviceRow[]>`${this.#devices()} WHERE user_code = ${userCode}`;
+			return row && device(row);
+		});
+	}
+
+	approveDevice(deviceHash: Uint8Array, value: OAuthGrantRecord, client: OAuthClientRecord) {
+		return this.run("approve a device authorization", () =>
+			this.sql.begin(async sql => {
+				// Holds the request's row first: a second approval, or a denial, waits and then finds
+				// it decided.
+				let [open] = await sql<{ deviceHash: Uint8Array }[]>`
+					SELECT device_hash AS "deviceHash" FROM oauth_device_requests
+					WHERE device_hash = ${deviceHash} AND decision IS NULL
+						AND expires_at > ${value.createdAt}
+					FOR UPDATE
+				`;
+				if (!open) return "decided" as const;
+				if (!await PostgresOAuthStore.#approveIn(sql, value, client)) return "refused" as const;
+				await sql`
+					UPDATE oauth_device_requests
+					SET decision = 'approved', decided_at = ${value.createdAt}, grant_id = ${value.id}
+					WHERE device_hash = ${deviceHash}
+				`;
+				return "approved" as const;
+			}));
+	}
+
+	denyDevice(deviceHash: Uint8Array, at: Date) {
+		return this.run("deny a device authorization", async () => {
+			let rows = await this.sql<{ deviceHash: Uint8Array }[]>`
+				UPDATE oauth_device_requests SET decision = 'denied', decided_at = ${at}
+				WHERE device_hash = ${deviceHash} AND decision IS NULL AND expires_at > ${at}
+				RETURNING device_hash AS "deviceHash"
+			`;
+			return rows.length > 0;
+		});
+	}
+
+	pollDevice(deviceHash: Uint8Array, at: Date) {
+		return this.run("record a device authorization's poll", async () => {
+			let [row] = await this.sql<{ slowDown: boolean; intervalSeconds: number }[]>`
+				WITH previous AS (
+					SELECT device_hash, polled_at, interval_seconds FROM oauth_device_requests
+					WHERE device_hash = ${deviceHash}
+					FOR UPDATE
+				)
+				UPDATE oauth_device_requests AS request
+				SET polled_at = ${at},
+					interval_seconds = request.interval_seconds + CASE
+						WHEN previous.polled_at IS NOT NULL
+							AND ${at}::timestamptz < previous.polled_at
+								+ make_interval(secs => previous.interval_seconds)
+						THEN 5 ELSE 0 END
+				FROM previous
+				WHERE request.device_hash = previous.device_hash
+				RETURNING request.interval_seconds AS "intervalSeconds",
+					(request.interval_seconds <> previous.interval_seconds) AS "slowDown"
+			`;
+			return row && { slowDown: row.slowDown, intervalSeconds: Number(row.intervalSeconds) };
+		});
+	}
+
 	sweep(now: Date) {
 		return this.run("forget ended OAuth grants and unused clients", async () => {
 			let idle = new Date(now.getTime() - OAUTH_CLIENT_IDLE_MS);
@@ -311,7 +457,12 @@ export class PostgresOAuthStore implements OAuthStore {
 					)
 				RETURNING session_id AS "sessionId"
 			`;
-			return clients.length + grants.length + signOuts.length;
+			let devices = await this.sql<{ deviceHash: Uint8Array }[]>`
+				DELETE FROM oauth_device_requests
+				WHERE expires_at <= ${new Date(now.getTime() - OAUTH_DEVICE_KEPT_MS)}
+				RETURNING device_hash AS "deviceHash"
+			`;
+			return clients.length + grants.length + signOuts.length + devices.length;
 		});
 	}
 }

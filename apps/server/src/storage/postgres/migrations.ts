@@ -277,6 +277,9 @@ const MIGRATIONS = [{
 	id: "087_document_refs",
 	path: join(import.meta.dir, "migrations/087_document_refs.sql"),
 }, {
+	id: "088_oauth_device_requests",
+	path: join(import.meta.dir, "migrations/088_oauth_device_requests.sql"),
+}, {
 	id: "089_github_refusals_last",
 	path: join(import.meta.dir, "migrations/089_github_refusals_last.sql"),
 }, {
