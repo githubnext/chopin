@@ -228,6 +228,12 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				],
 			},
 			{
+				id: "machine-light",
+				label: "Machine light",
+				source: "apps/web/src/machine-light-edge.tsx",
+				states: ["waiting", "starting", "connecting", "queued-build", "ready", "failed"],
+			},
+			{
 				id: "build-status",
 				label: "Build status",
 				source: "apps/web/src/build-view.tsx",

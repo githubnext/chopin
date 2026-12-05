@@ -1,0 +1,123 @@
+/*
+ * The light on the edge of what waits for the document's machine: Chat's composer while its session
+ * starts, a queued build's card while its build waits for that machine. A short petrol light runs
+ * once round the edge every pass of the pen scribble (2.4s, in step with it), with a soft glow
+ * outside the box only, so nothing inside is washed over; dimmer while the session only waits in
+ * line. Ready closes it into the whole edge, which fades back to the hairline. It is one
+ * absolutely placed layer, so nothing moves for it.
+ */
+@property --machine-light-angle {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0turn;
+}
+
+.machine-light {
+	position: absolute;
+	inset: calc(-1 * var(--edge-width));
+	z-index: 1;
+	border-radius: inherit;
+	pointer-events: none;
+}
+
+.machine-light[data-light="waiting"] {
+	opacity: 0.6;
+}
+
+/*
+ * Each layer is the petrol, kept to its ring round the box and, while it runs, to the head of the
+ * light, which a turning cone draws. A mask's colour is its alpha, never painted.
+ */
+.machine-light::before,
+.machine-light::after {
+	content: "";
+	position: absolute;
+	border-radius: inherit;
+	background: var(--color-brand);
+	mask:
+		conic-gradient(
+			from var(--machine-light-angle),
+			transparent 0turn 0.7turn,
+			color-mix(in oklch, var(--color-text-primary) 18%, transparent) 0.86turn,
+			var(--color-text-primary) 0.99turn,
+			transparent 1turn
+		) intersect,
+		linear-gradient(var(--color-text-primary) 0 0) content-box exclude,
+		linear-gradient(var(--color-text-primary) 0 0);
+}
+
+/* The light itself, on the hairline and a little wider than it. */
+.machine-light::before {
+	inset: 0;
+	padding: calc(var(--edge-width) + 1px);
+}
+
+/*
+ * Its glow, outside the box only. It reaches out one large radius, so its outer corners are the
+ * box's own radius plus that and stay round about the box's.
+ */
+.machine-light::after {
+	--machine-light-shown: 0.4;
+	inset: calc(-1 * var(--radius-lg));
+	padding: var(--radius-lg);
+	border-radius: calc(var(--radius-lg) + var(--radius-lg));
+	filter: blur(calc(var(--radius-lg) * 0.6));
+	opacity: var(--machine-light-shown);
+}
+
+/* Ready: the whole edge lights at once, holds a moment, then fades back to the hairline. */
+.machine-light[data-light="ready"]::before,
+.machine-light[data-light="ready"]::after {
+	mask:
+		linear-gradient(var(--color-text-primary) 0 0) content-box exclude,
+		linear-gradient(var(--color-text-primary) 0 0);
+	animation: machine-light-ready var(--duration-linger) var(--motion-move) both;
+}
+
+@keyframes machine-light-in {
+	from {
+		opacity: 0;
+	}
+}
+
+@keyframes machine-light-pass {
+	to {
+		--machine-light-angle: 1turn;
+	}
+}
+
+@keyframes machine-light-ready {
+	0%,
+	30% {
+		opacity: var(--machine-light-shown, 1);
+	}
+	to {
+		opacity: 0;
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.machine-light {
+		animation: machine-light-in var(--duration-linger) var(--motion-smooth-out);
+	}
+
+	.machine-light:not([data-light="ready"])::before,
+	.machine-light:not([data-light="ready"])::after {
+		animation: machine-light-pass calc(var(--duration-linger) * 4) linear infinite;
+	}
+}
+
+/* Reduced motion: nothing runs round; the whole edge holds a soft petrol light and glow instead. */
+@media (prefers-reduced-motion: reduce) {
+	.machine-light::before,
+	.machine-light::after {
+		background: color-mix(in oklch, var(--color-brand) 70%, transparent);
+		mask:
+			linear-gradient(var(--color-text-primary) 0 0) content-box exclude,
+			linear-gradient(var(--color-text-primary) 0 0);
+	}
+
+	.machine-light::after {
+		--machine-light-shown: 0.25;
+	}
+}

@@ -21,6 +21,13 @@ export let specimens = [
 		part: ".design-audit-chat-stage",
 	},
 	{
+		id: "machine-light",
+		covers:
+			"Real composer, OS chip, session strip and Build card in each phase of the machine's light",
+		part: "[data-machine-light-static]",
+		narrow: '[data-machine-light-sample="starting"]',
+	},
+	{
 		id: "callouts",
 		covers: "Real static editor and five authored callout variants",
 		narrow: ".design-audit-document",

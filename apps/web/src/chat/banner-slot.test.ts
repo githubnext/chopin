@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { bannerSlot } from "./banner-slot";
+import { bannerSlot, slotTone } from "./banner-slot";
+import { sessionStatus } from "../session-status";
 import type { BannerSlot } from "./banner-slot";
 import type { ConnectionView } from "./connection-phase";
 
@@ -80,4 +81,12 @@ test("a failed reply's line leaves the transcript only when its banner is drawn"
 test("where the composer is not drawn there is no slot, and a failed reply's line stays in the transcript", () => {
 	expect(bannerSlot(lost, true, true, false)).toEqual({ quietsNotices: false });
 	expect(drawn(bannerSlot(online, false, true, false))).toBe(false);
+});
+
+test("the light on the composer reads a refused send or a failed reply in the slot as a failure", () => {
+	let waiting = sessionStatus({ kind: "waiting", position: 2 });
+	expect(slotTone({ lead: "session", quietsNotices: false }, waiting)).toBe("neutral");
+	expect(slotTone({ lead: "send", quietsNotices: true }, waiting)).toBe("danger");
+	expect(slotTone({ lead: "failure", quietsNotices: true }, waiting)).toBe("danger");
+	expect(slotTone({ quietsNotices: true }, waiting)).toBeUndefined();
 });

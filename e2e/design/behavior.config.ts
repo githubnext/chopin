@@ -14,6 +14,7 @@ export default defineConfig<DesignOptions>({
 		"chat-media.e2e.ts",
 		"touch-targets.e2e.ts",
 		"connecting-indicator.e2e.ts",
+		"machine-light.e2e.ts",
 		"emoji.e2e.ts",
 		"cursors.e2e.ts",
 		"contrast.e2e.ts",

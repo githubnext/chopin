@@ -8,7 +8,7 @@ This suite requires no database, GitHub sign-in, API key, or paid model calls. T
 
 Chopin splits design verification across three commands:
 
-- **Required in CI (`bun run design:behavior`):** Runs the 15 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (`1440 × 1000`, `wide`) and mobile (`390 × 844`, `narrow`) viewports. They verify keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, Build view status cards at all widths, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Add an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
+- **Required in CI (`bun run design:behavior`):** Runs the 16 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (`1440 × 1000`, `wide`) and mobile (`390 × 844`, `narrow`) viewports. They verify keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, Build view status cards at all widths, the machine light following the server's phase without moving anything, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Add an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
 - **Optional visual review (`bun run design:browser`):** Builds and runs a disposable Linux `amd64` container (Bun `1.4.5` with digest-pinned Playwright `1.62.1-noble`) for deterministic screenshot diffs and axe accessibility scans. Requires Docker.
 - **Local visual run (`bun run design:test`):** Runs visual checks against your host Chromium and the audit build served on port `5422` (`DESIGN_PORT` overrides it). Host screenshots aren't canonical baselines; always use `bun run design:browser` to compare or update baselines.
 
@@ -16,7 +16,7 @@ Static token and design-record checks remain required through `bun run ci`.
 
 ## Coverage
 
-[`coverage.ts`](coverage.ts) is the explicit screenshot manifest. Nine specimen plates (`13` specimen entries, with the button plate split into five short rows) are captured in light and dark themes at `1440 × 1000` (`wide`) and `390 × 844` (`narrow`), with `typography` split into header and stack on `narrow`, plus four interactive states (open menu, disabled dialog, error dialog, and open Select) at both widths: 62 baseline screenshots (30 `wide` and 32 `narrow`).
+[`coverage.ts`](coverage.ts) is the explicit screenshot manifest. Ten specimen plates (`14` specimen entries, with the button plate split into five short rows) are captured in light and dark themes at `1440 × 1000` (`wide`) and `390 × 844` (`narrow`), with `typography` split into header and stack on `narrow`, plus four interactive states (open menu, disabled dialog, error dialog, and open Select) at both widths: 66 baseline screenshots (32 `wide` and 34 `narrow`).
 
 The visual and behavioral suites enforce these checks:
 

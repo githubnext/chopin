@@ -50,7 +50,7 @@ import { refusedWhileBusy } from "./assistant-ui/send-stop";
 import type { DraftInputHandle } from "./draft-input";
 import type { CSSProperties } from "react";
 import { keepFormatPreference, readFormatPreference } from "./format-preference";
-import { bannerSlot } from "./banner-slot";
+import { bannerSlot, slotTone } from "./banner-slot";
 import { ConnectionBannerView } from "./connection-banner";
 import type { ConnectionBanner, TranscriptFacts } from "./connection-banner";
 import type { PlannerPresence } from "./planner-status";
@@ -59,6 +59,7 @@ import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
 import { SessionStatusView } from "../session-status-view";
+import { machineLight, useMachineLight } from "../machine-light";
 import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
@@ -282,11 +283,14 @@ export type ChatProps = {
 	/**
 	 * Where the server runs a pool, the document's runner as the room last said (`session:runner`):
 	 * its OS, which the composer's OS chip shows and `onChooseOs` changes until it is `fixed`, from
-	 * the document's first message on, and `onNewDocument` starts a document on the other.
+	 * the document's first message on, and `onNewDocument` starts a document on the other. `phase`
+	 * is how far the machine its next launch uses has come, which the light on the composer's edge
+	 * follows while the session strip says so.
 	 */
 	runner?: {
 		os: RunnerOs;
 		fixed: boolean;
+		phase?: Session.Runner["phase"];
 		onChooseOs: (os: RunnerOs) => void;
 		onNewDocument: (os: RunnerOs) => void;
 	};
@@ -1554,6 +1558,16 @@ export function Chat(
 		!readonly && !archived,
 		!!agent && !!strip,
 	);
+	// The light on the composer's edge: only while the strip it stands beside is drawn, so the words
+	// say what the light shows, and out the moment the strip warns, fails or goes. A refused send or
+	// a failed reply in the strip's place is a failure: the light goes out without the ready ring.
+	let light = useMachineLight(
+		machineLight(
+			runner?.phase,
+			slotTone(slot, strip),
+			plannerPlace === "attached",
+		),
+	);
 	let leadNode = slot.lead === "send" && sendBanner
 		? (
 			<ErrorState
@@ -1858,6 +1872,7 @@ export function Chat(
 						onNewDocument: runner.onNewDocument,
 					}
 					: undefined}
+				light={light}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode
 					? { id: bannerId, node: leadNode, invalid: slot.lead === "send" }

@@ -59,6 +59,7 @@
  * started it, the machine it runs on and the action, under a rule that runs edge to edge.
  */
 .build-card {
+	position: relative;
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
 	gap: calc(var(--spacing) * 3);
@@ -67,6 +68,18 @@
 	border-radius: var(--radius-xl);
 	background: var(--color-inset);
 	font-size: var(--text-sm);
+}
+
+/*
+ * The light a queued build's card takes while the document's machine is on its way. It is the
+ * card's one motion: the queued glyph holds still beside it.
+ */
+.build-card > .machine-light::after {
+	border-radius: calc(var(--radius-xl) + var(--radius-lg));
+}
+
+.build-card:has(> .machine-light:not([data-light="ready"])) .build-card-spin {
+	animation: none;
 }
 
 .build-card-top {

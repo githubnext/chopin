@@ -36,10 +36,12 @@ export function osNote(os: RunnerOs, fixed: boolean) {
 }
 
 export function OsChip(
-	{ os, fixed, disabled, onChoose, onNewDocument }: {
+	{ os, fixed, lit = false, disabled, onChoose, onNewDocument }: {
 		os: RunnerOs;
 		/** The document's first message has gone: its OS never changes again. */
 		fixed: boolean;
+		/** The document's machine is on its way: the mark glows with the light on the composer's edge. */
+		lit?: boolean;
 		disabled: boolean;
 		onChoose: (os: RunnerOs) => void;
 		/** Starts a new document in the same project, on `os`, and opens it. */
@@ -53,11 +55,14 @@ export function OsChip(
 				aria-label={`Runs on ${name}`}
 				className="btn btn-sm btn-ghost composer-os-chip"
 				data-fixed={fixed ? "" : undefined}
+				data-lit={lit ? "" : undefined}
 				data-press="none"
 				disabled={disabled}
 				title={osNote(os, fixed)}
 			>
-				<Icon size={14} />
+				<span aria-hidden="true" className="composer-os-mark">
+					<Icon size={14} />
+				</span>
 				<span>{name}</span>
 				<ChevronIcon aria-hidden="true" className="composer-model-chevron" size={12} />
 			</Menu.Trigger>
