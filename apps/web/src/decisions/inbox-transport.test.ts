@@ -16,8 +16,8 @@ const DEFINITION: Definition = {
 	questions: [
 		{
 			id: "unit",
-			header: "Promotion savings",
-			question: "Are promotion savings worked out per unit or per order line?",
+			header: "Discount savings",
+			question: "Are discount savings worked out per unit or per order line?",
 			multiple: false,
 			options: [
 				{ id: "per-unit", label: "Per unit", description: "" },
@@ -79,7 +79,7 @@ describe("answers", () => {
 		let model = create(DEFINITION);
 		expect(inboxAnswers(DEFINITION, model)).toEqual({
 			ok: false,
-			message: "Promotion savings requires an answer",
+			message: "Discount savings requires an answer",
 		});
 	});
 });

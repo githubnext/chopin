@@ -47,12 +47,12 @@ function messages(source: string): string[] {
 
 /** An invariant as a plan writes it: its statement the title, its specification and model inside. */
 const CARD =
-	`<Callout id="${ID}" type="note" title="Invariant: only an admin can list promotions" fold="0">
-  <Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">
+	`<Callout id="${ID}" type="note" title="Invariant: only an editor can publish a page" fold="0">
+  <Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">
     \`\`\`gherkin
-    @test @proved @spot_customer_list_gets_403
-    Scenario: a customer calling the list handler gets 403 and no statement runs
-      Given a customer
+    @access @smoke
+    Scenario: a viewer who publishes a page gets 403 and nothing changes
+      Given a viewer
     \`\`\`
   </Details>
 

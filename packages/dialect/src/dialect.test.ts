@@ -555,7 +555,7 @@ describe("limits", () => {
 	it("takes a callout title of one long sentence, up to 200 characters, and says when one is longer", () => {
 		let callout = (title: string) =>
 			`<Callout id="${ID}" type="note" title="${title}">\n\ny\n\n</Callout>\n`;
-		let sentence = "Deleting removes only the named promotion with 204, or returns 404 and changes "
+		let sentence = "Deleting removes only the named page with 204, or returns 404 and changes "
 			+ "nothing when it is absent, whatever the caller's role and the table's other rows";
 		expect(sentence.length).toBeGreaterThan(150);
 		expect(validate(parse(callout(sentence)))).toEqual({ ok: true });

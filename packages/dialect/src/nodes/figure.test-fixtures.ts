@@ -81,7 +81,7 @@ A reference[^01K0N4V4E7Y6P4MJ5WD8XZF3B2] and <Underline>x</Underline> inline.
   <Note by="ana" text="Too long; the data changes every 10s." />
 </Decision>
 `,
-	`# Promotions Management API Specification
+	`# Pages API
 
 | Author(s) | Tags               |
 | --------- | ------------------ |
@@ -89,48 +89,49 @@ A reference[^01K0N4V4E7Y6P4MJ5WD8XZF3B2] and <Underline>x</Underline> inline.
 
 ## Summary
 
-- **What it does:** the promotions API lets an admin list, create, and delete the store's promotions.
-- **What the proofs assume:** Axum and SQLite; see the [Trusted Computing Base](#glossary).
+- **What it does:** the pages API lets an editor list, create, and delete the site's pages.
+- **What it relies on:** Axum and SQLite; see the [glossary](#glossary).
 
-## Entrypoints
+## Endpoints
 
-### \`DELETE /api/promotions/{id}\` → [\`delete_promotion\`](verified/verus/spec/promotions_http.rs#L246-L269)
+### \`DELETE /api/pages/{id}\` → [\`delete_page\`](src/pages/http.rs#L246-L269)
 
 \`\`\`mermaid
 ---
-title: An admin deletes p1 twice
+title: An editor deletes p1 twice
 ---
 stateDiagram-v2
     state "Deleted with 204" as D204
     [*] --> D204: the delete removes one row
 \`\`\`
 
-**Caption:** An admin deletes p1, then deletes p1 again. The first delete gets 204; the second gets 404 and changes nothing.
+**Caption:** An editor deletes p1, then deletes p1 again. The first delete gets 204; the second gets 404 and changes nothing.
 
-#### Invariant: Deleting removes only the named promotion
+#### Deleting removes only the named page
 
 \`\`\`gherkin
-@test @proved
+@access
 Scenario: deleting p1 twice
   Given p1 exists
-  When  an admin deletes p1 twice
+  When  an editor deletes p1 twice
   Then  the first gets 204 and the second 404
 \`\`\`
 
-<Callout id="01K0N4W3B7P27CBAEC7A8C8WEE" type="note" title="See the formal spec" fold="1">
-  [\`promotions_http.rs:246-269\`](verified/verus/spec/promotions_http.rs#L246-L269)
+<Callout id="01K0N4W3B7P27CBAEC7A8C8WEE" type="note" title="See the handler" fold="1">
+  [\`http.rs:246-269\`](src/pages/http.rs#L246-L269)
 
   \`\`\`rust
-  pub async fn delete_promotion(id: String) -> Response
-      ensures ok(response) ==> removed(id),
+  pub async fn delete_page(id: String) -> Response {
+      remove(id).await
+  }
   \`\`\`
 
-  **Caption:** _The contract every delete keeps._
+  **Caption:** _What every delete does._
 </Callout>
 
 ![The admin page](https://example.com/admin.png)
 
-_Figure 1: the admin page lists promotions newest first._
+_Figure 1: the editor's list shows pages newest first._
 
 <Columns id="01K0N4W3B7P27CBAEC7A8C8WEB">
   <Column id="01K0N4W3B7P27CBAEC7A8C8WEC">
@@ -149,9 +150,9 @@ _Figure 1: the admin page lists promotions newest first._
 ## Glossary
 
 <Callout id="01K0N4W3B7P27CBAEC7A8C8WEF" type="note" title="Glossary" fold="1">
-  **Request logic**: the proved code that decides each step. _Avoid_: decision core.
+  **Handler**: the code that answers each request.
 
-  **Payment gateway** _(assumed)_: the provider charges once.
+  **Store**: the database the handler reads and writes.
 </Callout>
 `,
 ];

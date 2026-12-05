@@ -9,19 +9,19 @@ import { content, expect, test, written } from "./room";
 
 import type { Locator, Page } from "@playwright/test";
 
-const SUMMARY = "Scenario: a customer calling the list handler gets 403 and no statement runs";
+const SUMMARY = "Scenario: a viewer who publishes a page gets 403 and nothing changes";
 
-const FOLDED = `# Promotions
+const FOLDED = `# Publishing
 
-<Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="Invariant: only an admin can list promotions" fold="1">
+<Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="Invariant: only an editor can publish a page" fold="1">
 
 <Details summary="${SUMMARY}">
 
 \`\`\`gherkin
-@test @proved @spot_customer_list_gets_403
-Scenario: a customer calling the list handler gets 403 and no statement runs
-  Given a customer
-  When they list promotions
+@access @smoke
+Scenario: a viewer who publishes a page gets 403 and nothing changes
+  Given a viewer
+  When they publish a page
   Then they get 403
 \`\`\`
 
@@ -104,7 +104,7 @@ test("each reader opens a disclosure for themselves, and the document never chan
 	await toggle(writer).click();
 	await expect(toggle(writer)).toHaveAttribute("aria-expanded", "true");
 	await expect(toggle(reader)).toHaveAttribute("aria-expanded", "false");
-	await written(writer, room, /<Details summary="Scenario: a customer calling[^"]*">\n/);
+	await written(writer, room, /<Details summary="Scenario: a viewer who publishes[^"]*">\n/);
 });
 
 /** Put the page's caret in a disclosure's blocks, as an arrow key or a search can. */
@@ -157,7 +157,7 @@ test("the summary is edited in place, saved, undone, and reaches another reader"
 	await written(
 		writer,
 		room,
-		/summary="Scenario: a customer calling the list handler gets 403 and no statement runs, whatever the id"/,
+		/summary="Scenario: a viewer who publishes a page gets 403 and nothing changes, whatever the id"/,
 	);
 	await expect(toggle(reader)).toHaveAccessibleName(`${SUMMARY}, whatever the id`);
 

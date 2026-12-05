@@ -301,7 +301,7 @@ test("a callout title renamed by someone else while one was offline shows their 
 });
 
 /** One sentence, as a plan titles the folded card that proves an invariant. */
-const SENTENCE = "Deleting removes only the named promotion with 204, or returns 404 and changes "
+const SENTENCE = "Deleting removes only the named page with 204, or returns 404 and changes "
 	+ "nothing when it is absent, whatever the caller's role, and leaves every other row as it was";
 
 const LONG_TITLE =

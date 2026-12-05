@@ -136,7 +136,7 @@ describe("a figure's source", () => {
 
 	it("keeps a caption's code, emphasis, links, underline and math", () => {
 		let stored = "<Figure>\n  ![a](https://example.com/a.png)\n\n"
-			+ "  <Caption>`PromotionsHost::run` sends _only_ the **named** SQL to "
+			+ "  <Caption>`PagesHost::run` sends _only_ the **named** SQL to "
 			+ "[SQLite](https://sqlite.org), <Underline>once</Underline>, in $O(1)$ \\< 2 steps.</Caption>\n"
 			+ "</Figure>\n";
 		expect(codes(stored)).toEqual([]);
@@ -147,7 +147,7 @@ describe("a figure's source", () => {
 			name: "Caption",
 			attributes: [],
 			children: [
-				{ type: "inlineCode", value: "PromotionsHost::run" },
+				{ type: "inlineCode", value: "PagesHost::run" },
 				{ type: "text", value: " sends " },
 				{ type: "emphasis", children: [{ type: "text", value: "only" }] },
 				{ type: "text", value: " the " },

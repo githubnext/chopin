@@ -8,20 +8,20 @@ import { content, expect, test, written } from "./room";
 
 import type { Locator, Page } from "@playwright/test";
 
-const TITLE = "Invariant: only an admin can list promotions";
+const TITLE = "Invariant: only an editor can publish a page";
 
-const CARD = `# Promotions
+const CARD = `# Publishing
 
 <Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="${TITLE}" fold="0">
 
 The handler checks the caller's role before it reads anything.
 
-<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">
+<Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">
 
 \`\`\`gherkin
-Scenario: a customer calling the list handler gets 403 and no statement runs
-  Given a customer
-  When they list promotions
+Scenario: a viewer who publishes a page gets 403 and nothing changes
+  Given a viewer
+  When they publish a page
   Then they get 403
 \`\`\`
 

@@ -169,15 +169,16 @@ describe("applying a batch", () => {
 		let outcome = edit.apply(subject, 1, [{
 			op: "insert",
 			index: 0,
-			source: '<Callout type="note" title="Invariant: only an admin lists promotions" fold="1">\n\n'
-				+ '<Details summary="Scenario: a customer gets 403 & no SQL runs">\n\n'
-				+ "```gherkin\nScenario: a customer gets 403\n```\n\n</Details>\n\n</Callout>\n",
+			source:
+				'<Callout type="note" title="Invariant: only an editor publishes a page" fold="1">\n\n'
+				+ '<Details summary="Scenario: a viewer gets 403 & nothing changes">\n\n'
+				+ "```gherkin\nScenario: a viewer gets 403\n```\n\n</Details>\n\n</Callout>\n",
 		}]);
 
 		expect(outcome.ok).toBe(true);
 		expect(room.project(subject.document)).toContain(
-			'  <Details summary="Scenario: a customer gets 403 &#38; no SQL runs">\n'
-				+ "    ```gherkin\n    Scenario: a customer gets 403\n    ```\n  </Details>\n",
+			'  <Details summary="Scenario: a viewer gets 403 &#38; nothing changes">\n'
+				+ "    ```gherkin\n    Scenario: a viewer gets 403\n    ```\n  </Details>\n",
 		);
 	});
 
@@ -185,13 +186,14 @@ describe("applying a batch", () => {
 		let outcome = edit.apply(subject, 1, [{
 			op: "insert",
 			index: 0,
-			source: '<Callout type="note" title="Invariant: only an admin lists promotions" fold="0">\n\n'
-				+ "Only an admin sees the list.\n\n</Callout>\n",
+			source:
+				'<Callout type="note" title="Invariant: only an editor publishes a page" fold="0">\n\n'
+				+ "Only an editor publishes.\n\n</Callout>\n",
 		}]);
 
 		expect(outcome.ok).toBe(true);
 		expect(room.project(subject.document)).toMatch(
-			/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}" type="note" title="Invariant: only an admin lists promotions" fold="0">\n {2}Only an admin sees the list\.\n<\/Callout>\n/,
+			/<Callout id="[0-7][0-9A-HJKMNP-TV-Z]{25}" type="note" title="Invariant: only an editor publishes a page" fold="0">\n {2}Only an editor publishes\.\n<\/Callout>\n/,
 		);
 	});
 

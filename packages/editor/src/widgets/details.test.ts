@@ -35,7 +35,7 @@ import type { LexicalEditor } from "lexical";
 const REGISTRY = registry();
 const ID = "01K0N4W3B7P27CBAEC7A8C8WEA";
 
-const TEST = "```gherkin\n@test @proved\nScenario: a customer gets 403\n```";
+const TEST = "```gherkin\n@access\nScenario: a viewer gets 403\n```";
 const IMAGE = "![The cart](https://example.com/cart.png)";
 
 function editor(source: string): LexicalEditor {
@@ -75,8 +75,8 @@ describe("adding and removing a disclosure", () => {
 				TEST.replace(/\n/g, "\n  ")
 			}\n\n  After the test.\n</Details>\n\nLast.\n`,
 		);
-		change(instance, () => void $details().setSummary("Scenario: a customer gets 403"));
-		expect(saved(instance)).toContain('<Details summary="Scenario: a customer gets 403">');
+		change(instance, () => void $details().setSummary("Scenario: a viewer gets 403"));
+		expect(saved(instance)).toContain('<Details summary="Scenario: a viewer gets 403">');
 	});
 
 	it("puts blocks in a disclosure only where one may sit, and never a callout or another", () => {

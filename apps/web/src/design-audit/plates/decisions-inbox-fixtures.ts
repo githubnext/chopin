@@ -16,7 +16,7 @@ import type { Question } from "@chopin/protocol";
 
 type Fixture = {
 	id: string;
-	repository: "pet-store-example" | "chopin" | "design-system";
+	repository: "shop-example" | "chopin" | "design-system";
 	document: string;
 	header: string;
 	prompt: string;
@@ -32,7 +32,7 @@ type Fixture = {
 const FIXTURES: Fixture[] = [
 	{
 		id: "line-items",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify order list",
 		header: "Order line items",
 		prompt: "Should GET /orders list each order's line items, or only its total?",
@@ -41,17 +41,17 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "savings",
-		repository: "pet-store-example",
-		document: "Verify create promotion",
-		header: "Promotion savings",
-		prompt: "Are promotion savings worked out per unit or per order line?",
+		repository: "shop-example",
+		document: "Verify create discount",
+		header: "Discount savings",
+		prompt: "Are discount savings worked out per unit or per order line?",
 		options: ["Per unit", "Per order line"],
 		minutes: 4,
 		questions: 2,
 	},
 	{
 		id: "empty-cart",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify create order",
 		header: "Empty cart",
 		prompt: "What should `create_order` answer when the cart is empty?",
@@ -60,7 +60,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "admin",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify create category",
 		header: "Who may edit categories",
 		prompt: "Do category routes need the admin role, or any signed-in user?",
@@ -82,7 +82,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "unknown-path",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify serve_frontend",
 		header: "Paths outside the frontend's build folder",
 		prompt: "What should `serve_frontend` answer for a path outside the frontend's dist folder?",
@@ -92,7 +92,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "password",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify login and register, with the password rules the signup form shows",
 		header: "Password length",
 		prompt: "What is the shortest password register accepts?",
@@ -113,7 +113,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "banner",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify get_banner",
 		header: "No active banner",
 		prompt: "What does `get_banner` return when no banner is active?",
@@ -123,7 +123,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "signout",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify Cart",
 		header: "Cart after sign-out",
 		prompt: "Does the cart keep its items after the person signs out?",
@@ -133,7 +133,7 @@ const FIXTURES: Fixture[] = [
 	},
 	{
 		id: "stock",
-		repository: "pet-store-example",
+		repository: "shop-example",
 		document: "Verify create order",
 		header: "Last item in stock",
 		prompt: "Two orders race for the last item: which one wins?",
@@ -154,7 +154,7 @@ const FIXTURES: Fixture[] = [
 ];
 
 const REPOSITORIES = {
-	"pet-store-example": { id: "R_pet", position: 0 },
+	"shop-example": { id: "R_shop", position: 0 },
 	chopin: { id: "R_chopin", position: 1 },
 	"design-system": { id: "R_design", position: 2 },
 } as const;
@@ -200,7 +200,7 @@ function card(fixture: Fixture, now: Date): DecisionInboxCard {
 function earlier(index: number): Fixture {
 	return {
 		id: `earlier-${index}`,
-		repository: index % 3 === 0 ? "design-system" : "pet-store-example",
+		repository: index % 3 === 0 ? "design-system" : "shop-example",
 		document: `Verify endpoint ${index + 1}`,
 		header: `Endpoint ${index + 1} paging`,
 		prompt: `Should endpoint ${index + 1} page its results?`,
@@ -225,12 +225,12 @@ function fixtureOf(card: DecisionInboxCard): Fixture {
 const SECOND_QUESTIONS = [
 	{
 		header: "Stacking",
-		prompt: "Can two promotions apply to one order line?",
+		prompt: "Can two discounts apply to one order line?",
 		options: ["Never", "When both allow it"],
 	},
 	{
 		header: "Expiry",
-		prompt: "Does a promotion that expires mid-checkout still apply?",
+		prompt: "Does a discount that expires mid-checkout still apply?",
 		options: ["Yes, as shown", "No, recalculate"],
 	},
 ];

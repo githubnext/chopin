@@ -24,10 +24,10 @@ function card(id: string, overrides: Partial<DecisionInboxCard> = {}): DecisionI
 		channelId: "doc-a",
 		channelRevision: 1,
 		documentTitle: "Verify create order",
-		path: "/documents/octo-org/pet-store/verify-create-order",
-		repositoryId: "R_pet",
+		path: "/documents/octo-org/corner-shop/verify-create-order",
+		repositoryId: "R_shop",
 		repositoryOwner: "octo-org",
-		repositoryName: "pet-store",
+		repositoryName: "corner-shop",
 		projectPosition: 0,
 		title: `Title ${id}`,
 		prompt: `Prompt ${id}`,
@@ -163,7 +163,7 @@ describe("the list", () => {
 	test("a row is two lines: what and how long ago, then project and document", () => {
 		let html = rows({ cards: [cards[0]!] });
 		expect(html).toMatch(
-			/decision-row-title">Title today<\/span><span class="decision-row-age">4m<\/span><span class="decision-row-place"><span class="decision-row-project">pet-store<\/span><span class="decision-row-document">Verify create order/,
+			/decision-row-title">Title today<\/span><span class="decision-row-age">4m<\/span><span class="decision-row-place"><span class="decision-row-project">corner-shop<\/span><span class="decision-row-document">Verify create order/,
 		);
 		expect(html).toContain('href="/decisions/doc-a/today"');
 		// Separated by layout, never a glyph; built from code points, as scripts/no-middot.test.ts is.
@@ -178,7 +178,7 @@ describe("the list", () => {
 		expect(html).toMatch(/aria-current="page"[^>]*aria-label="Title hour\./);
 		expect(html.match(/decision-row-count/g)).toHaveLength(1);
 		expect(html).toContain(
-			'aria-label="Title today. pet-store, Verify create order. 2 questions. not opened yet"',
+			'aria-label="Title today. corner-shop, Verify create order. 2 questions. not opened yet"',
 		);
 	});
 

@@ -321,7 +321,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 		"--capability",
 		"tool:verus",
 		"--env",
-		"PDD_KIT_IMAGE=1",
+		"TOOL_IMAGE=1",
 		"--",
 		"agent",
 	]);
@@ -333,7 +333,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 		server: prepared.url,
 		pool: true,
 		capabilities: ["tool:verus"],
-		env: { PDD_KIT_IMAGE: "1" },
+		env: { TOOL_IMAGE: "1" },
 		prepared: { version: VERSION, tools: [] },
 	});
 	expect(existsSync(join(prepared.directory, "machine.json"))).toBe(false);
@@ -346,7 +346,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 			"--capability",
 			"tool:verus",
 			"--env",
-			"PDD_KIT_IMAGE=1",
+			"TOOL_IMAGE=1",
 			"--",
 			"agent",
 		],
@@ -389,7 +389,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 						plannerCommand: [],
 						pool: true,
 						capabilities: ["tool:verus"],
-						env: { PDD_KIT_IMAGE: "1" },
+						env: { TOOL_IMAGE: "1" },
 						...installFrom ? { installFrom } : {},
 						prepared: {
 							version,
@@ -428,7 +428,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	);
 	let saved = JSON.parse(await readFile(join(booted.directory, "config.json"), "utf8")).connect;
 	expect(saved).toMatchObject({
-		env: { PDD_KIT_IMAGE: "1" },
+		env: { TOOL_IMAGE: "1" },
 		capabilities: ["tool:verus", "size:8"],
 		prepared: { version: VERSION },
 	});

@@ -496,7 +496,7 @@ describe("round trip proof", () => {
 	it("accepts disclosures as agents write them", () => {
 		expect(() =>
 			room.validate(
-				'<Details summary="Scenario: a customer gets 403">\n\n```gherkin\nScenario: x\n```\n\n'
+				'<Details summary="Scenario: a viewer gets 403">\n\n```gherkin\nScenario: x\n```\n\n'
 					+ "<Figure>\n\n![a](https://example.com/a.png)\n\n<Caption>c</Caption>\n\n</Figure>\n\n"
 					+ "</Details>\n",
 			)

@@ -69,19 +69,18 @@ function shape(node: Nodes): unknown {
 	return kept;
 }
 
-const GHERKIN = "```gherkin\n@test @proved @spot_customer_list_gets_403\n"
-	+ "Scenario: a customer calling the list handler gets 403 and no statement runs\n"
-	+ "  Given a customer\n  When they list promotions\n  Then they get 403\n```";
+const GHERKIN = "```gherkin\n@access @smoke\n"
+	+ "Scenario: a viewer who publishes a page gets 403 and nothing changes\n"
+	+ "  Given a viewer\n  When they publish a page\n  Then they get 403\n```";
 
 describe("a disclosure's source", () => {
 	it("is stored indented, as agents write it with blank lines, inside a callout", () => {
 		let written =
-			`<Callout id="${ID}" type="note" title="Invariant: a customer gets 403" fold="1">\n\n`
-			+ '<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">\n\n'
+			`<Callout id="${ID}" type="note" title="Invariant: a viewer gets 403" fold="1">\n\n`
+			+ '<Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">\n\n'
 			+ `${GHERKIN}\n\n</Details>\n\n</Callout>\n`;
-		let stored =
-			`<Callout id="${ID}" type="note" title="Invariant: a customer gets 403" fold="1">\n`
-			+ '  <Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">\n'
+		let stored = `<Callout id="${ID}" type="note" title="Invariant: a viewer gets 403" fold="1">\n`
+			+ '  <Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">\n'
 			+ GHERKIN.split("\n").map(line => `    ${line}`.trimEnd()).join("\n").replace(
 				/^ {4}(?=\S)/gm,
 				"    ",
@@ -289,7 +288,7 @@ function block(r: Random): RootContent {
 			type: "code",
 			lang: r.pick(["gherkin", "rust", "mermaid"]),
 			meta: null,
-			value: `@test @proved\nScenario: ${words(r)}\n  Given ${words(r)}`,
+			value: `@access\nScenario: ${words(r)}\n  Given ${words(r)}`,
 		};
 	}
 	if (kind === 1) {

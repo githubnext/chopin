@@ -130,14 +130,14 @@ statement and nothing else until a reader opens it; `fold="1"` to `fold="3"` kee
 in view. Without `fold` a callout never folds. A caret moving into a closed callout opens it.
 
 ````mdx
-<Callout type="note" title="Invariant: only an admin can list promotions" fold="0">
+<Callout type="note" title="Invariant: only an editor can publish a page" fold="0">
 
-<Details summary="Scenario: a customer calling the list handler gets 403 and no statement runs">
+<Details summary="Scenario: a viewer who publishes a page gets 403 and nothing changes">
 
 ```gherkin
-Scenario: a customer calling the list handler gets 403 and no statement runs
-  Given a customer
-  When they list promotions
+Scenario: a viewer who publishes a page gets 403 and nothing changes
+  Given a viewer
+  When they publish a page
   Then they get 403
 ```
 
