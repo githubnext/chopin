@@ -666,6 +666,30 @@ describe("a pool runner", () => {
 		);
 	});
 
+	test("only the open runner's bound on an idle unsaved Planner is marked as that bound; a closing runner's save bound isn't", () => {
+		// The open runner's 4-hour bound.
+		let leased = step(spareRunner(true), {
+			type: "lease",
+			key: "document:d",
+			document: "d",
+			userId: "u",
+			kind: "planner",
+		}, 0);
+		let unsaved = step(leased.state, { type: "planner-attached", saved: false }, 0);
+		let bound = step(unsaved.state, { type: "tick" }, POOL_RUNNER_UNSAVED_MS);
+		expect(bound.effects).toContainEqual(
+			expect.objectContaining({ notice: "unsaved-dropped", why: "idle", unsavedBound: true }),
+		);
+		// A closing runner's save bound drops an unsaved Planner without that marker, whatever closed it.
+		let closing = step(unsaved.state, { type: "needs-changed", covered: false }, 1);
+		let closingBound = step(closing.state, { type: "tick" }, 1 + POOL_RUNNER_CLOSING_SAVE_MS);
+		let dropped = closingBound.effects.find(effect =>
+			effect.type === "notice" && effect.notice === "unsaved-dropped"
+		);
+		expect(dropped).toBeDefined();
+		expect(dropped).not.toHaveProperty("unsavedBound");
+	});
+
 	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {
 		let restored = restore({
 			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
