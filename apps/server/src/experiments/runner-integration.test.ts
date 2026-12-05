@@ -2899,6 +2899,105 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		}
 	});
 
+	it("never holds a build's runner for its person's sign-in, nor tells Chat anything of it: the runner is let go as idle runners are", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+			await env.runtime.pool.asked({
+				id: "b1",
+				user: "U_rival",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			} as never, doc);
+			let m1 = await env.connectPool("pool-1");
+			await m1.pollWork();
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				planner: "none",
+				runs: 1,
+			});
+			// rival signs out while their build runs, and it runs past the release time.
+			await env.signOut("rival");
+			await tick(env);
+			env.advance(POOL_RUNNER_RELEASE_MS + 60_000);
+			await tick(env);
+			env.builds.get("b1")!.state = "succeeded";
+			await tick(env);
+			// Its release time runs from when it went quiet, as any runner's.
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", runs: 0 });
+			env.advance(POOL_RUNNER_RELEASE_MS);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "idle" });
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("keeps the runner of a turn that runs for 2 hours after its person signs out, and starts its wait only once the turn ends", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_rival");
+			expect(told(await m1.poll([]))).toEqual([doc]);
+			let link = await m1.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await m1.poll([doc]);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s1", {
+				channelId: doc,
+				isolated: false,
+			});
+			await started;
+			let turn = session.doPromptTurn({
+				prompt: "prove it",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let { turn: id } = await link.next("turn");
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "running-turn" });
+			// rival signs out, and the turn, a long proof, runs on for 2 hours.
+			await env.signOut("rival");
+			for (let waited = 0; waited < 2 * 60 * 60_000; waited += 5 * 60_000) {
+				env.advance(5 * 60_000);
+				await tick(env);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({
+					vm: "open",
+					planner: "running-turn",
+				});
+			}
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			await turn;
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn: id,
+				flushed: true,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await tick(env);
+			// The turn finished: its runner's wait for rival starts now, not when they signed out.
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "idle" });
+			env.advance(POOL_RUNNER_RELEASE_MS - 60_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id).vm).toBe("open");
+			env.advance(60_000);
+			await tick(env);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "idle" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("still misses its start where its machine says it failed to start it while its person is signed out", async () => {
 		let env = await poolServer();
 		try {

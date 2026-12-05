@@ -50,6 +50,27 @@ describe("hosted login sessions", () => {
 		expect(await sessions.forUser("U_first")).toBeUndefined();
 	});
 
+	it("counts a person signed in only while a login of theirs is live and one of its GitHub tokens is still usable", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "octocat", avatarUrl: "", now });
+		let sessions = new Sessions(storage, false, () => now);
+		await sessions.issue("U_test", {
+			accessToken: "ghu_short",
+			accessExpiresIn: 60,
+			refreshToken: "ghr_short",
+			refreshExpiresIn: 120,
+		});
+		expect(sessions.signedIn("U_test")).toBe(true);
+		expect(sessions.signedIn("U_other")).toBe(false);
+		// Its access token has expired, and its refresh token renews it.
+		now = new Date(now.getTime() + 90_000);
+		expect(sessions.signedIn("U_test")).toBe(true);
+		// Both have: nothing it holds reaches GitHub, though the login itself hasn't expired.
+		now = new Date(now.getTime() + 60_000);
+		expect(sessions.signedIn("U_test")).toBe(false);
+	});
+
 	it("stores only registry metadata while credentials remain process-local", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");

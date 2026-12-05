@@ -992,13 +992,24 @@ export function step(
 				delete state.signedOutSince;
 				// It can start only once its person is back: its deadline runs from now.
 				if (startingHere()) state.startingSince = now;
-			} else if (state.vm === "open") state.signedOutSince ??= now;
+			} else if (state.vm === "open" && state.planner !== "none") {
+				// Only a Planner runs on its person's sign-in here: a build's runner waits for nobody's.
+				// Once set it stays, so a Planner whose copy ends here meanwhile still waits it out.
+				state.signedOutSince ??= now;
+			}
 			break;
 		case "planner-reported": {
 			let lease = runnerLease(state);
 			if (lease && adoptable(state)) effects.push({ type: "adopt-reported", lease });
 			break;
 		}
+	}
+	// A turn of its Planner or a run under way here, or one that ended in this step, holds the wait
+	// for its person's sign-in back: it counts only from when that work has ended, as the idle wait
+	// does.
+	let working = (value: RunnerState) => value.planner === "running-turn" || value.runs > 0;
+	if (state.signedOutSince !== undefined && (working(state) || working(from))) {
+		state.signedOutSince = now;
 	}
 	if (quiet(state)) state.quietSince ??= now;
 	else delete state.quietSince;

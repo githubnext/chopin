@@ -483,15 +483,18 @@ export class Sessions {
 	}
 
 	/**
-	 * Whether this process holds a live browser login of `userId`, without yielding or asking GitHub:
+	 * Whether this process holds a live browser login of `userId` with a GitHub token it can still
+	 * use, its access token or the refresh token that renews it, without yielding or asking GitHub:
 	 * what a Planner on a machine runs on (`forUser`). A new process holds none until each person's
 	 * browser calls it again, as only the browser's cookie restores a stored login.
 	 */
 	signedIn(userId: string): boolean {
+		let now = this.#clock();
 		for (let current of this.#sessions.values()) {
-			if (current.session.userId === userId && !current.source && this.isLive(current.session.id)) {
-				return true;
-			}
+			if (
+				current.session.userId === userId && !current.source && this.isLive(current.session.id)
+				&& (current.accessExpiresAt > now || current.refreshExpiresAt > now)
+			) return true;
 		}
 		return false;
 	}
