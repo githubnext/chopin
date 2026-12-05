@@ -56,29 +56,19 @@ export const EXCEPTIONS = {
 	pathDocs: {
 		"docs/hosted-endpoints-design.md": "a design record that also names files its plan adds later",
 	},
-	cliForeignOptions: {
-		"--acp": "an option of `copilot`, in the built-in agents table",
-		"--allow-all": "an option of `copilot`, in the built-in agents table",
-		"--model": "an argument passed through to an agent after `--`",
-		"--available-backends": "an option of MXC's `lxc-exec`, which chopin runs",
-	},
 	cliNotCommands: {
 		update: "AGENTS.md lists it among commands chopin no longer has",
 		runs: "the start of an error chopin prints, quoted in chopin-cli.md's troubleshooting table",
 	},
 	cliUndocumented: {
-		"--service":
-			"internal: `chopin help` says the service runs it with what --install-service saved",
 		"--dev-programs": "a developer option of `windows setup`, described in `chopin help`",
 	},
 	serverEnvUndocumented: {
 		APPDATA: "an operating system variable",
 		HOME: "an operating system variable",
 		LOCALAPPDATA: "an operating system variable",
-		PATH: "an operating system variable",
 		USERPROFILE: "an operating system variable",
 		XDG_CONFIG_HOME: "an operating system variable, default of CHOPIN_LOCAL_CREDENTIALS_DIR",
-		XDG_STATE_HOME: "an operating system variable",
 		NODE_ENV: "development only: guards the fixture injectors",
 		DEV_COMMENTS: "development only: injects fixture comments",
 		DEV_QUESTIONS: "development only: injects fixture questions",
@@ -86,6 +76,7 @@ export const EXCEPTIONS = {
 		PG_DATABASE: "read only to list the names MACHINE_STORE_URL's administrator database may have",
 	},
 	connectorEnvUndocumented: {
+		HOME: "an operating system variable",
 		LOCALAPPDATA: "an operating system variable",
 		PROGRAMDATA: "an operating system variable",
 		SYSTEMROOT: "an operating system variable",
@@ -95,28 +86,73 @@ export const EXCEPTIONS = {
 	},
 	envDocumentedNotRead: {
 		AI_GATEWAY_API_KEY: "read by the bundled @bastani/atomic-ai provider",
-		CLOUDFLARE_API_KEY: "read by the bundled @bastani/atomic-ai provider",
-		CLOUDFLARE_ACCOUNT_ID: "read by the bundled @bastani/atomic-ai provider",
 	},
 	mcpNames: {} as Record<string, string>,
 	quotedCopy: {} as Record<string, string>,
 } as const;
 
+const USED = new Set<string>();
+
+/** Whether `EXCEPTIONS[group]` lets `key` through, noting that the exception is still needed. */
+function allowed(group: keyof typeof EXCEPTIONS, key: string): boolean {
+	let found = Object.hasOwn(EXCEPTIONS[group], key);
+	if (found) USED.add(`${group}.${key}`);
+	return found;
+}
+
+/** Exceptions no doc needs any more, which should go. */
+export function unusedExceptions(): string[] {
+	return Object.entries(EXCEPTIONS).flatMap(([group, entries]) =>
+		Object.keys(entries).filter(key => !USED.has(`${group}.${key}`)).map(key => `${group}.${key}`)
+	);
+}
+
 const PATH_PREFIX = /^(?:apps|packages|scripts|docs|e2e|evals|deploy|skills)\//;
 const CLI_DOCS = /^docs\/(?:chopin-cli\.md|sessions\/[^/]+\.md|pool-[^/]+\.md)$/;
 const ENV_NAME = "[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*";
 
-/** One line of a doc, outside fenced code, with its inline code spans. */
-type Line = { number: number; text: string; fenced: boolean; spans: string[] };
+/**
+ * One line of a doc: its inline code spans outside fenced code, and inside a shell fence the
+ * command it holds, continued lines joined and comments dropped.
+ */
+type Line = { number: number; text: string; fenced: boolean; spans: string[]; command?: string };
+
+const SHELLS = new Set(["bash", "sh", "shell", "console", "zsh", "powershell", "pwsh", "ps1"]);
 
 function linesOf(text: string): Line[] {
-	let fenced = false;
+	let fence: string | undefined;
+	let continued: Line | undefined;
 	return text.split("\n").map((text, index) => {
-		let fence = /^\s*(?:```|~~~)/.test(text);
-		if (fence) fenced = !fenced;
-		let spans = fence ? [] : [...text.matchAll(/`([^`\n]+)`/g)].map(match => match[1]!);
-		return { number: index + 1, text, fenced: fenced || fence, spans };
+		let opener = /^\s*(?:```|~~~)\s*(\S*)/.exec(text);
+		let line: Line = { number: index + 1, text, fenced: true, spans: [] };
+		if (opener) {
+			fence = fence === undefined ? opener[1]!.toLowerCase() : undefined;
+			continued = undefined;
+			return line;
+		}
+		if (fence === undefined) {
+			return {
+				...line,
+				fenced: false,
+				spans: [...text.matchAll(/`([^`\n]+)`/g)].map(match => match[1]!),
+			};
+		}
+		if (!SHELLS.has(fence)) return line;
+		let command = text.replace(/(?:^|\s)#.*$/, "").trim();
+		if (continued) {
+			continued.command = `${continued.command} ${command.replace(/\\$/, "")}`;
+			if (!command.endsWith("\\") && !command.endsWith("`")) continued = undefined;
+			return line;
+		}
+		line.command = command.replace(/[\\`]$/, "");
+		if (/[\\`]$/.test(command)) continued = line;
+		return line;
 	});
+}
+
+/** The code a line holds: its shell command inside a shell fence, else its inline code spans. */
+function codeOf(line: Line): string[] {
+	return line.command === undefined ? line.spans : [line.command];
 }
 
 /** GitHub's anchor for a heading: lowercase, punctuation dropped, spaces as hyphens. */
@@ -187,15 +223,18 @@ export function checkLinks(docs: Map<string, string>, facts: Facts): Problem[] {
 export function checkPaths(docs: Map<string, string>, facts: Facts): Problem[] {
 	let problems: Problem[] = [];
 	for (let [file, text] of docs) {
-		if (Object.hasOwn(EXCEPTIONS.pathDocs, file)) continue;
+		if (allowed("pathDocs", file)) continue;
 		for (let line of linesOf(text)) {
 			for (let span of line.spans) {
 				let path = span.replace(/(?::\d+(?:-\d+)?|#.*)$/, "").replace(/\/$/, "");
 				if (!PATH_PREFIX.test(path) || /\s/.test(path)) continue;
 				if (/[*<>{}…]|\/[A-Z][A-Z0-9_]{2,}(?:\/|\.|$)/.test(path)) continue;
 				if (facts.files.has(path) || facts.dirs.has(path)) continue;
-				if (Object.hasOwn(EXCEPTIONS.paths, path)) continue;
-				if (Object.keys(EXCEPTIONS.upstreamPaths).some(prefix => path.startsWith(prefix))) continue;
+				if (allowed("paths", path)) continue;
+				let upstream = Object.keys(EXCEPTIONS.upstreamPaths).find(prefix =>
+					path.startsWith(prefix)
+				);
+				if (upstream && allowed("upstreamPaths", upstream)) continue;
 				problems.push({
 					file,
 					line: line.number,
@@ -214,10 +253,9 @@ export function checkScripts(docs: Map<string, string>, facts: Facts): Problem[]
 	let all = new Set([...facts.scripts.values()].flatMap(names => [...names]));
 	for (let [file, text] of docs) {
 		for (let line of linesOf(text)) {
-			let code = line.fenced ? [line.text] : line.spans;
-			for (let piece of code) {
-				for (let match of piece.matchAll(/\bbun run ([a-z0-9][^\s`'"]*)/g)) {
-					let name = match[1]!;
+			for (let piece of codeOf(line)) {
+				for (let match of piece.matchAll(/\bbun run ([a-z0-9][\w:./-]*)/g)) {
+					let name = match[1]!.replace(/[.:]+$/, "");
 					if (all.has(name) || /[/]|\.(?:ts|js|mjs)$/.test(name)) continue;
 					problems.push({
 						file,
@@ -238,43 +276,43 @@ export function checkScripts(docs: Map<string, string>, facts: Facts): Problem[]
 export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 	let problems: Problem[] = [];
 	let accepted = [...facts.cli.options.keys()].sort().join(", ");
+	let option = (file: string, line: number, name: string) => {
+		if (facts.cli.options.has(name)) return;
+		problems.push({
+			file,
+			line,
+			message:
+				`names \`${name}\`, which no \`chopin\` command accepts (apps/connector/src/main.ts's `
+				+ `parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept ${accepted}). Fix the name.`,
+		});
+	};
 	for (let [file, text] of docs) {
 		for (let line of linesOf(text)) {
-			let code = line.fenced ? [line.text] : line.spans;
-			for (let piece of code) {
-				let invoked = /(?:^|[$;|&]\s*|\bsudo\s+)(?:[A-Z_]+=\S+\s+)*chopin ([a-z][a-z-]*)\b/.exec(
-					piece.trimStart(),
+			for (let piece of codeOf(line)) {
+				let calls = piece.matchAll(
+					/(?:^|[$;|&(]\s*|\bsudo\s+)(?:[A-Z_]+=\S+\s+)*chopin ([a-z][a-z-]*)([^;|&)]*)/g,
 				);
-				let word = invoked?.[1];
-				if (
-					word && !facts.cli.commands.has(word) && !Object.hasOwn(EXCEPTIONS.cliNotCommands, word)
-				) {
-					problems.push({
-						file,
-						line: line.number,
-						message:
-							`runs \`chopin ${word}\`, but apps/connector/src/main.ts's COMMANDS has no \`${word}\` `
-							+ `(it has ${
-								[...facts.cli.commands].filter(name => !name.startsWith("-")).join(", ")
-							}). Name a command that exists.`,
-					});
-				}
-				if (!CLI_DOCS.test(file)) continue;
-				for (let match of piece.matchAll(/(?:^|[^\w-])(--[a-z][a-z-]*)/g)) {
-					let option = match[1]!;
-					if (
-						facts.cli.options.has(option) || Object.hasOwn(EXCEPTIONS.cliForeignOptions, option)
-					) {
-						continue;
+				for (let [, word, rest] of calls) {
+					if (!facts.cli.commands.has(word!) && !allowed("cliNotCommands", word!)) {
+						problems.push({
+							file,
+							line: line.number,
+							message:
+								`runs \`chopin ${word}\`, but apps/connector/src/main.ts's COMMANDS has no \`${word}\` `
+								+ `(it has ${
+									[...facts.cli.commands].filter(name => !name.startsWith("-")).join(", ")
+								}). Name a command that exists.`,
+						});
 					}
-					problems.push({
-						file,
-						line: line.number,
-						message:
-							`names \`${option}\`, which no \`chopin\` command accepts (apps/connector/src/main.ts's `
-							+ `parseArgs and windows-setup.ts's WINDOWS_OPTIONS accept ${accepted}). Fix the name, `
-							+ "or, if it belongs to another program, add it to EXCEPTIONS.cliForeignOptions.",
-					});
+					// What follows a bare `--` goes to the agent, not to chopin.
+					let own = rest!.split(/\s--(?:\s|$)/)[0]!;
+					for (let match of own.matchAll(/(?:^|\s)(--[a-z][a-z-]*)/g)) {
+						option(file, line.number, match[1]!);
+					}
+				}
+				// A guide names an option on its own, such as `--prepare` or `--install COMMAND`.
+				if (CLI_DOCS.test(file) && line.command === undefined && /^--[a-z]/.test(piece)) {
+					option(file, line.number, /^(--[a-z][a-z-]*)/.exec(piece)![1]!);
 				}
 			}
 		}
@@ -284,7 +322,7 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 	let named = (word: string) =>
 		new RegExp(`(?:^|[^\\w-])${word.replace(/[-]/g, "\\-")}(?![\\w-])`).test(guide);
 	for (let [option, command] of facts.cli.options) {
-		if (named(option) || Object.hasOwn(EXCEPTIONS.cliUndocumented, option)) continue;
+		if (named(option) || allowed("cliUndocumented", option)) continue;
 		problems.push({
 			file: "docs/chopin-cli.md",
 			line: 1,
@@ -334,7 +372,7 @@ export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
 	for (let line of linesOf(guide)) {
 		for (let span of line.spans) {
 			if (!/^[a-z]+(?:_[a-z]+)+$/.test(span) || tools.has(span)) continue;
-			if (Object.hasOwn(EXCEPTIONS.mcpNames, span)) continue;
+			if (allowed("mcpNames", span)) continue;
 			problems.push({
 				file,
 				line: line.number,
@@ -378,17 +416,13 @@ function expandNames(line: string, known: Set<string>): { name: string; guessed:
 /** Rule 6: environment variables the code reads are documented, and documented ones are read. */
 export function checkEnvironment(docs: Map<string, string>, facts: Facts): Problem[] {
 	let problems: Problem[] = [];
-	let pages: [string, Map<string, string>, Record<string, string>, string][] = [
-		["docs/self-hosting.md", facts.serverEnv, EXCEPTIONS.serverEnvUndocumented, "the server"],
-		[
-			"docs/chopin-cli.md",
-			facts.connectorEnv,
-			EXCEPTIONS.connectorEnvUndocumented,
-			"the connector",
-		],
+	type Group = "serverEnvUndocumented" | "connectorEnvUndocumented";
+	let pages: [string, Map<string, string>, Group, string][] = [
+		["docs/self-hosting.md", facts.serverEnv, "serverEnvUndocumented", "the server"],
+		["docs/chopin-cli.md", facts.connectorEnv, "connectorEnvUndocumented", "the connector"],
 	];
 	let read = new Set([...facts.serverEnv.keys(), ...facts.connectorEnv.keys()]);
-	for (let [file, reads, undocumented, who] of pages) {
+	for (let [file, reads, group, who] of pages) {
 		let page = docs.get(file);
 		if (page === undefined) continue;
 		let documented = new Set<string>();
@@ -396,14 +430,13 @@ export function checkEnvironment(docs: Map<string, string>, facts: Facts): Probl
 			for (let { name } of expandNames(line.text, read)) documented.add(name);
 		}
 		for (let [name, where] of reads) {
-			if (documented.has(name) || page.includes(name) || Object.hasOwn(undocumented, name)) {
-				continue;
-			}
+			let named = new RegExp(`(?<![A-Z0-9_])${name}(?![A-Z0-9_])`).test(page);
+			if (documented.has(name) || named || allowed(group, name)) continue;
 			problems.push({
 				file,
 				line: 1,
 				message: `never names ${name}, which ${who} reads (${where}). Document it, or add it to `
-					+ "EXCEPTIONS with the reason an operator never sets it.",
+					+ `EXCEPTIONS.${group} with the reason an operator never sets it.`,
 			});
 		}
 	}
@@ -413,7 +446,7 @@ export function checkEnvironment(docs: Map<string, string>, facts: Facts): Probl
 			if (!line.text.startsWith("| `")) continue;
 			let first = line.text.split("|")[1]!;
 			for (let { name, guessed } of expandNames(first, read)) {
-				if (read.has(name) || Object.hasOwn(EXCEPTIONS.envDocumentedNotRead, name)) continue;
+				if (read.has(name) || allowed("envDocumentedNotRead", name)) continue;
 				problems.push({
 					file: "docs/self-hosting.md",
 					line: line.number,
@@ -478,8 +511,9 @@ export function checkQuotedCopy(docs: Map<string, string>, facts: Facts): Proble
 	for (let [file, text] of docs) {
 		for (let line of linesOf(text)) {
 			for (let span of line.spans) {
+				// One quoted word is usually a value, such as a JSON string, not copy.
 				let match = /^"([A-Z0-9][^"]{3,160})"$/.exec(span);
-				if (!match || Object.hasOwn(EXCEPTIONS.quotedCopy, match[1]!)) continue;
+				if (!match || !/\s/.test(match[1]!) || allowed("quotedCopy", match[1]!)) continue;
 				if (producedBy(match[1]!, facts.copy)) continue;
 				problems.push({
 					file,
@@ -733,6 +767,13 @@ if (import.meta.main) {
 	let facts = await readFacts();
 	let docs = new Map(docPaths(facts.files).map(file => [file, read(file)]));
 	let problems = RULES.flatMap(rule => rule(docs, facts));
+	for (let stale of unusedExceptions()) {
+		problems.push({
+			file: "scripts/check-docs.ts",
+			line: 1,
+			message: `EXCEPTIONS.${stale} lets nothing through any more. Remove it.`,
+		});
+	}
 	for (let problem of problems) {
 		console.error(`${problem.file}:${problem.line}: ${problem.message}`);
 	}
