@@ -188,20 +188,20 @@ Public web search for `/research` calls GitHub's Copilot MCP endpoint using your
 
 ### Contributing and architecture
 
-| Topic                                                | Document                                                    |
-| ---------------------------------------------------- | ----------------------------------------------------------- |
-| Repository map, commands, and engineering rules      | [Maintainer guide](AGENTS.md)                               |
-| System architecture, packages, and trust boundaries  | [Architecture](docs/architecture.md)                        |
-| Channel identity, HTTP routes, and Decisions inbox   | [Repository channels](docs/channels.md)                     |
-| PostgreSQL schema, browser cache, and writer lease   | [Storage and persistence](docs/storage.md)                  |
-| Planner harnesses, AI accounts, and credential proxy | [Hosted agent (Planner)](docs/hosted-agent.md)              |
-| Remote Planner WebSocket wire protocol               | [Agent connection](docs/agent-connection.md)                |
-| Durable background jobs and isolated workers         | [Background jobs and workers](docs/background-jobs.md)      |
-| Design tokens, contrast checks, and exceptions       | [Design contract](docs/design-contract.md)              |
-| Copying and patching assistant-ui components         | [Adding an assistant-ui element](docs/assistant-ui.md)      |
-| Develop on a remote exe.dev VM                       | [exe.dev remote development](docs/exe-dev.md)               |
-| Verify authenticated PR previews with Playwright     | [PR preview testing](docs/preview-testing.md)               |
-| Release the `chopin` CLI                             | [Releasing the chopin CLI](docs/releasing-cli.md)           |
+| Topic                                                | Document                                               |
+| ---------------------------------------------------- | ------------------------------------------------------ |
+| Repository map, commands, and engineering rules      | [Maintainer guide](AGENTS.md)                          |
+| System architecture, packages, and trust boundaries  | [Architecture](docs/architecture.md)                   |
+| Channel identity, HTTP routes, and Decisions inbox   | [Repository channels](docs/channels.md)                |
+| PostgreSQL schema, browser cache, and writer lease   | [Storage and persistence](docs/storage.md)             |
+| Planner harnesses, AI accounts, and credential proxy | [Hosted agent (Planner)](docs/hosted-agent.md)         |
+| Remote Planner WebSocket wire protocol               | [Agent connection](docs/agent-connection.md)           |
+| Durable background jobs and isolated workers         | [Background jobs and workers](docs/background-jobs.md) |
+| Design tokens, contrast checks, and exceptions       | [Design contract](docs/design-contract.md)             |
+| Copying and patching assistant-ui components         | [Adding an assistant-ui element](docs/assistant-ui.md) |
+| Develop on a remote exe.dev VM                       | [exe.dev remote development](docs/exe-dev.md)          |
+| Verify authenticated PR previews with Playwright     | [PR preview testing](docs/preview-testing.md)          |
+| Release the `chopin` CLI                             | [Releasing the chopin CLI](docs/releasing-cli.md)      |
 
 ## Development
 
