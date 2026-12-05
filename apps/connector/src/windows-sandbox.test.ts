@@ -17,7 +17,7 @@ import type { AgentSize } from "@chopin/protocol/connector";
 import { type ResourcePool, resourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import type { SessionHelper } from "./windows-helper";
-import { createWindowsSandbox, relocate } from "./windows-sandbox";
+import { createWindowsSandbox, relocate, runsIn } from "./windows-sandbox";
 import {
 	type AgentUser,
 	appIdFor,
@@ -888,6 +888,84 @@ test("a launch with no repository starts in a working directory that is there", 
 		stdin: "ignore",
 	});
 	expect(log).toContain(`exec A1-B1 in ${win32.join(launches, "0000000000000001", "work")}`);
+});
+
+test("an agent's start check runs in its launch's own work folder: chopin's empty folder it names is lent to no launch", async () => {
+	let log: Log = [];
+	let { sandbox, directory, launches } = await sandboxFor(log);
+	// As the connect and install checks start an agent: in the state folder's `check` (`checkFolder`).
+	let check = join(directory, "check");
+	await ran(sandbox, {
+		kind: "build",
+		command: ["atomic-acp"],
+		cwd: check,
+		env: {},
+		stdin: "pipe",
+	});
+	let work = join(launches, "0000000000000001", "work");
+	expect(log).toContain(`exec A1-B1 in ${work}`);
+	expect(log.filter(line => line.startsWith(`lend ${work} `))).toEqual([
+		`lend ${work} S-1-5-21-1-2-3-1001 change`,
+	]);
+	expect(log.some(line => line.startsWith("lend ") && line.includes(check))).toBe(false);
+});
+
+test("a launch is refused before anything is made when its session couldn't open the folder it runs in", async () => {
+	let log: Log = [];
+	let { sandbox, base, directory } = await sandboxFor(log);
+	let checkout = join(base, "Users", "ada", "shop");
+	// A Planner's launch that would run in a folder of the connector's, which it neither has nor reads.
+	let launch = { ...plannerLaunch(base, checkout), cwd: join(directory, "check") };
+	let made = log.length;
+	expect(() => sandbox.spawn(launch)).toThrow(
+		`Not run: ${
+			join(directory, "check")
+		} is no folder its session may open. A launch runs in its work folder, a folder of the person's it reads, or one of its own.`,
+	);
+	expect(log.slice(made)).toEqual([]);
+});
+
+test("a launch runs where its account may open the folder: its work folder, a folder it reads or its own, as its session has each", () => {
+	let launch = (cwd: string, more: Partial<Launch> = {}): Launch => ({
+		kind: "build",
+		command: ["node"],
+		cwd,
+		env: {},
+		stdin: "ignore",
+		...more,
+	});
+	let repository = { source: "C:\\Users\\ada\\shop\\.git", path: "C:\\chopin-work\\shop" };
+	expect(runsIn(launch("C:\\chopin-work"))).toBe("moved");
+	expect(runsIn(launch("c:\\CHOPIN-WORK\\shop", { repository }))).toBe("moved");
+	expect(
+		runsIn(launch("C:\\Users\\ada\\shop\\docs", { reads: ["C:\\Users\\ada\\shop"], repository })),
+	)
+		.toBe("moved");
+	expect(
+		runsIn(
+			launch("C:\\state\\guests\\1\\agent", {
+				agentHome: "C:\\state\\guests\\1\\agent",
+				repository,
+			}),
+		),
+	)
+		.toBe("lent");
+	expect(
+		runsIn(
+			launch("C:\\state\\guests\\1\\launch.tokens", {
+				own: ["C:\\state\\guests\\1\\launch.tokens"],
+				disk: "C:\\state\\a.disk",
+			}),
+		),
+	)
+		.toBe("lent");
+	// No repository and no disk: its own work folder, in place of a folder it has no way into.
+	expect(runsIn(launch("C:\\state\\check"))).toBe("work");
+	// A folder whose name only starts the same, or holds the one it has, is none of its own.
+	expect(runsIn(launch("C:\\chopin-workshop", { repository }))).toBeUndefined();
+	expect(runsIn(launch("C:\\Users\\ada", { reads: ["C:\\Users\\ada\\shop"], repository })))
+		.toBeUndefined();
+	expect(runsIn(launch("C:\\state\\check", { disk: "C:\\state\\a.disk" }))).toBeUndefined();
 });
 
 test("a sandbox names what it staged, its MXC and its tools by key, for --prepare to record", async () => {
