@@ -357,6 +357,11 @@ function snapshotImages(
 	}
 	let openssl = Bun.which("openssl", { PATH: process.env.PATH });
 	if (!openssl) throw new Error("SNAPSHOT_IMAGES requires openssl on the server's PATH");
+	if (!attestation.windowsResources?.length) {
+		console.info(
+			"chopin: image pairing is on; no Windows pool is configured in CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES, so Windows managed-identity pairing is refused",
+		);
+	}
 	return { snapshotImages: { signing, openssl } };
 }
 

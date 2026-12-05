@@ -7,7 +7,7 @@ If you operate an Azure pool or implement a pool connector, use this guide to pa
 Complete these prerequisites before enabling snapshot pairing:
 
 - Configure [Azure managed-identity pairing](chopin-cli.md#server-configuration-and-pool-api).
-- For Windows pools, set `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES` to a comma-separated list of Windows Flexible scale-set ARM IDs. Each set must be within `CHOPIN_POOL_ATTESTATION_RESOURCES`. Chopin checks the validated resource ID and the `<set>_<8 hex digits>` VM name, not the connector's OS label.
+- For Windows pools, set `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES` to a comma-separated list of Windows Flexible scale-set ARM IDs. Each set must be within `CHOPIN_POOL_ATTESTATION_RESOURCES`. Chopin checks the validated resource ID and the `<set>_<8 hex digits>` VM name, not the connector's OS label. Keep the list stable and don't include Linux sets. Limit permission to create named VMs in these resource groups to trusted operators and the scaler. With the flag on, standalone Windows VMs can't use managed-identity pairing; use an operator one-time key. An empty list allows no Windows managed-identity pairing.
 - Set `CHOPIN_OPERATORS` so an operator can issue the scaler's bearer token.
 - Deploy a scaler that can register Linux VM identities from Azure inventory.
 - Give each Linux connector its expected Azure Resource Manager (ARM) resource ID during provisioning.

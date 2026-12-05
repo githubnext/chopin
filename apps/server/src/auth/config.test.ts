@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { loadAuth } from "./config";
@@ -260,9 +260,18 @@ test("snapshot image pairing is opt-in and requires an Azure config and a privat
 	);
 	let keys = generateKeyPairSync("ed25519");
 	process.env.POOL_SIGNING_KEY = keys.privateKey.export({ format: "pem", type: "pkcs8" });
-	expect(loadAuth(8787, "127.0.0.1").snapshotImages?.signing.publicKey).toBe(
-		keys.publicKey.export({ format: "jwk" }).x,
-	);
+	let note = spyOn(console, "info").mockImplementation(() => {});
+	try {
+		process.env.CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES = "";
+		expect(loadAuth(8787, "127.0.0.1").snapshotImages?.signing.publicKey).toBe(
+			keys.publicKey.export({ format: "jwk" }).x,
+		);
+		expect(note).toHaveBeenCalledWith(
+			expect.stringContaining("CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES"),
+		);
+	} finally {
+		note.mockRestore();
+	}
 	process.env.PATH = "";
 	expect(() => loadAuth(8787, "127.0.0.1")).toThrow("requires openssl");
 });
