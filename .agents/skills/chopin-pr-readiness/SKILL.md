@@ -32,14 +32,15 @@ Use this guide if you contribute to Chopin and need to verify, open, or hand off
    the report's `Shippable` and score lines in the PR description.
 4. **Run formatting, design checks, and type checks.** After code edits, run
    `bun run fix` and inspect its changes. Then run `bun run ci` and `bun run types` on
-   the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
+   the final source. Don't rely on standalone `dprint` or `oxlint` runs; `bun run ci` also checks
    Chopin's design contracts and token rules. Even a comment edit can invalidate a whole-file
    design-exception hash; review the affected data flow before renewing an exception rather than
    blindly updating its hash.
 5. **Match tests to the behavior changed.**
-   - Run targeted unit and domain tests (`bun test <paths>`).
+   - Run targeted unit and domain tests with `bun test PATH...`. Replace `PATH` with the relevant
+     test file or directory. To run several, give each path as a separate argument.
    - Use Chromium for end-to-end (E2E) tests (`bun run e2e` or focused Playwright specs) when changing focus,
-     selection, layout, scrolling, or browser event ordering, because jsdom/unit stubs cannot
+     selection, layout, scrolling, or browser event ordering, because unit tests can't
      reproduce real paint and event timing. For shared controls or layout changes, include nearby
      keyboard, navigation, and responsive cases.
    - Before running E2E tests locally, check the ports in the
@@ -70,6 +71,8 @@ summary before pushing another commit:
      and test name.
 
 ## Open and hand off the PR
+
+Follow these checks when opening and handing off a PR:
 
 - Track which commit SHA each local check ran against, and re-run affected checks after any edit or
   rebase. Batch small review fixes locally before pushing so you avoid churning the full CI suite.

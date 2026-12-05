@@ -67,7 +67,7 @@ bun run docker:down         # tear down the local Compose project
 
 Browser shards reuse a client build cached on a hash of its sources. A documentation-only change must still pass `bun run ci`.
 
-**Merging:** `main` accepts pull requests through GitHub's merge queue. **Merge when ready** (`gh pr merge <number> --rebase --auto`) enqueues a pull request once its checks pass. The queue rebases it onto `main` behind earlier pull requests, runs `ci.yml` on the `merge_group`, and merges once `format, lint, types, tests`, `e2e`, and `container` pass (failures leave the queue). Pull requests need not be up to date with `main` first, and `main` stays linear (rebase merges only, no merge commits).
+**Merging:** `main` accepts pull requests through GitHub's merge queue. **Merge when ready** (`gh pr merge PR_NUMBER --repo githubnext/chopin --auto`) enqueues a pull request after its checks pass. Replace `PR_NUMBER` with the pull request number. The queue chooses the merge method. The queue rebases it onto `main` behind earlier pull requests, runs `ci.yml` on the `merge_group`, and merges once `format, lint, types, tests`, `e2e`, and `container` pass (failures leave the queue). Pull requests need not be up to date with `main` first, and `main` stays linear (rebase merges only, no merge commits).
 
 ## Repository map
 
