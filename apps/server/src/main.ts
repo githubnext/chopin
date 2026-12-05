@@ -4910,17 +4910,6 @@ try {
 	});
 	resettingLease = resetting;
 	let reset = await resetting;
-	// Before anything is served or attaches: every login storage keeps sealed works again for its
-	// person's Planners and background work, whether or not their browser is open, and each is told
-	// in the log. A browser request still needs its own cookie.
-	await timed("logins", () =>
-		hostedAuth.sessions.restoreSealed().catch(error => {
-			console.error(
-				"chopin: could not restore stored sign-ins; each comes back as its browser calls -",
-				error,
-			);
-			return 0;
-		}));
 	// Before any room opens, so no child Conversation is ever loaded or served.
 	let children = await timed(
 		"children",
@@ -4950,6 +4939,18 @@ cleanSessions();
 sessionCleanup = setInterval(cleanSessions, SESSION_CLEANUP_MS);
 
 try {
+	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
+	// keeps sealed works again for its person's Planners and background work, whether or not their
+	// browser is open, once their admission is checked again, and each is told in the log. A browser
+	// request still needs its own cookie.
+	await timed("logins", () =>
+		hostedAuth.sessions.restoreSealed().catch(error => {
+			console.error(
+				"chopin: could not restore stored sign-ins; each comes back as its browser calls -",
+				error,
+			);
+			return 0;
+		}));
 	// Before anything attaches or is served, so a client that returns finds its hold.
 	if (plannerAttachments && !config.auth.local) {
 		await timed("holds", async () => {

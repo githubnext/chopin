@@ -90,6 +90,56 @@ describe("encrypted hosted sessions", () => {
 		expect(await restarted.restoreSealed()).toBe(0);
 	});
 
+	it("counts a restored login signed in only once its person's admission is checked again", async () => {
+		let { storage, clock } = await fixture();
+		// They were removed from those Chopin admits since they signed in.
+		let refused = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async () => false,
+		});
+		expect(await refused.restoreSealed()).toBe(1);
+		expect(refused.signedIn("U_test")).toBe(false);
+		await refused.vetted();
+		expect(refused.signedIn("U_test")).toBe(false);
+		expect(await refused.forUser("U_test")).toBeUndefined();
+
+		let again = await fixture();
+		let admitted = new Sessions(again.storage, true, again.clock, {
+			persistence,
+			authorize: async () => true,
+		});
+		expect(await admitted.restoreSealed()).toBe(1);
+		await admitted.vetted();
+		expect(admitted.signedIn("U_test")).toBe(true);
+	});
+
+	it("restores many logins at once, reading each person once, never more than 16 at a time", async () => {
+		let { storage, clock } = await fixture();
+		let issuer = new Sessions(storage, true, clock, { persistence });
+		for (let index = 0; index < 40; index++) {
+			let userId = `U_many_${index}`;
+			await storage.users.put({ id: userId, login: `many${index}`, avatarUrl: "", now: clock() });
+			await issuer.issue(userId, grant);
+			if (index % 2 === 0) await issuer.issue(userId, grant);
+		}
+		let reading = 0;
+		let most = 0;
+		let reads = new Map<string, number>();
+		let get = storage.users.get.bind(storage.users);
+		storage.users.get = async id => {
+			reads.set(id, (reads.get(id) ?? 0) + 1);
+			most = Math.max(most, ++reading);
+			await Bun.sleep(5);
+			reading--;
+			return get(id);
+		};
+		let restarted = new Sessions(storage, true, clock, { persistence });
+		expect(await restarted.restoreSealed()).toBe(61);
+		expect(most).toBeGreaterThan(1);
+		expect(most).toBeLessThanOrEqual(16);
+		expect(Math.max(...reads.values())).toBe(1);
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);
