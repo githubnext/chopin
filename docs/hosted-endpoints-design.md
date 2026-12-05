@@ -95,7 +95,7 @@ Hosted browser sessions keep their GitHub credentials encrypted in PostgreSQL. T
 - **Each signed-in person's GitHub App user-to-server token and refresh token**, encrypted in PostgreSQL ([Authentication](authentication.md)). GitHub's user tokens last eight hours and their refresh tokens six months ([refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)).
 - **Each person's AI credentials** in `ai_credentials`.
 - **The GitHub App's private key**, from which installation tokens are minted.
-- **`SESSION_ENCRYPTION_KEY`**, which decrypts the stored credentials. Through HKDF it also derives the keys that sign every launch's MCP token: an Ed25519 key per audience and key number (`chopin:launch-token:v2:<audience>:key-<n>`), and the v1 HMAC key (`chopin:mcp-token:v1`), which still verifies tokens minted before v2.
+- **`SESSION_ENCRYPTION_KEY`**, which decrypts the stored credentials. Through HKDF ([RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)), a key derivation function built on hash-based message authentication codes (HMAC), it also derives the keys that sign every launch's MCP token: an Ed25519 key per audience and key number (`chopin:launch-token:v2:<audience>:key-<n>`), and the v1 HMAC key (`chopin:mcp-token:v1`), which still verifies tokens minted before v2.
 
 None of these leaves the server today. After this design the server holds even more: cached write installation tokens, every grant, and the git proxy that parses untrusted streams from VMs. That is why the design adds a [server hardening](#hardening-the-server) phase.
 
