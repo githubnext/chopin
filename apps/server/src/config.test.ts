@@ -391,7 +391,7 @@ describe("configuration", () => {
 
 	it("refuses to start on allowed teams without the GitHub App's ID and key, which name them", () => {
 		expect(() => configured({ GITHUB_ALLOWED_TEAMS: "octo-org/core" })).toThrow(
-			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's private key",
+			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's key: the App reads which team each entry names",
 		);
 	});
 
