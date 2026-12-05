@@ -811,13 +811,15 @@ async function snapshotPairing() {
 	};
 }
 
-async function scaler(context: Awaited<ReturnType<typeof setup>>): Promise<string> {
+async function scaler(
+	context: Awaited<ReturnType<typeof setup>>,
+): Promise<{ id: string; token: string }> {
 	let minted = await send(context, "POST", "/api/pool/scaler-tokens", {
 		body: { name: "scaler" },
 		cookie: context.alice.cookie,
 	});
 	expect(minted.status).toBe(201);
-	return (await minted.json()).token;
+	return await minted.json();
 }
 
 function vmMapping(
@@ -872,7 +874,9 @@ test("snapshot pairing requires Azure proof, records its VM ID, and accepts the 
 		let pending = await pair("vm-a", { challenge, document });
 		expect(pending.status).toBe(503);
 		expect(pending.headers.get("retry-after")).toBe("60");
-		expect((await vmMapping(context, await scaler(context), resource("vm-a"), azureVm)).status)
+		expect(
+			(await vmMapping(context, (await scaler(context)).token, resource("vm-a"), azureVm)).status,
+		)
 			.toBe(204);
 		let paired = await pair("vm-a", { challenge, document });
 		expect(paired.status).toBe(200);
@@ -894,7 +898,7 @@ test("the trusted scaler's exact VM mapping must still be available when pairing
 		let context = await setup(undefined, keys.config);
 		let name = "registered-vm";
 		let resource = keys.resource(name);
-		let controller = await scaler(context);
+		let { token: controller } = await scaler(context);
 		expect(
 			(await send(context, "PUT", "/api/pool/attestations/mappings", {
 				cookie: context.alice.cookie,
@@ -988,7 +992,9 @@ async function snapshotMachine(
 	name: string,
 	vmId = azureVm,
 ) {
-	expect((await vmMapping(context, await scaler(context), keys.resource(name), vmId)).status).toBe(
+	expect(
+		(await vmMapping(context, (await scaler(context)).token, keys.resource(name), vmId)).status,
+	).toBe(
 		204,
 	);
 	let issued = await context.request(
@@ -1129,7 +1135,12 @@ test("snapshot pairing refuses an unusable Azure document or challenge without c
 		let valid = fixture.document(nonce, now);
 		let token = await keys.jwt("vm-evidence");
 		expect(
-			(await vmMapping(context, await scaler(context), keys.resource("vm-evidence"), azureVm))
+			(await vmMapping(
+				context,
+				(await scaler(context)).token,
+				keys.resource("vm-evidence"),
+				azureVm,
+			))
 				.status,
 		).toBe(204);
 		let pair = (challenge: SignedEnvelope, document: typeof valid) =>
@@ -1358,6 +1369,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				await aStorage.migrate();
 				let lease = await aStorage.leases.acquire("writer", crypto.randomUUID(), 60_000);
 				expect(lease).toBeDefined();
+				let scalerId: string | undefined;
 				try {
 					let keys = await snapshotPairing();
 					let a = await setup({ storage: aStorage, lease }, keys.config);
@@ -1377,7 +1389,8 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					);
 					let nameA = crypto.randomUUID(), nameB = crypto.randomUUID();
 					let uuidA = crypto.randomUUID(), uuidB = crypto.randomUUID();
-					let controller = await scaler(a);
+					let { token: controller, id } = await scaler(a);
+					scalerId = id;
 					expect((await vmMapping(a, controller, keys.resource(nameA), uuidA)).status).toBe(204);
 					expect((await vmMapping(b, controller, keys.resource(nameB), uuidB)).status).toBe(204);
 					let pair = async (slot: typeof a, name: string, vmId: string) =>
@@ -1514,6 +1527,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					expect((await join()).status).toBe(200);
 					expect((await vmMapping(b, controller, legacyResource, newVm)).status).toBe(409);
 				} finally {
+					if (scalerId) await aStorage.pool.revokeScalerToken(scalerId, new Date());
 					if (lease) await aStorage.leases.release(lease);
 				}
 			} finally {
