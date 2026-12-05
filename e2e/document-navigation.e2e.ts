@@ -195,6 +195,8 @@ test("account menu closes on Escape and outside click, and returns focus", async
 	await account.click();
 	await expect(menu).toBeVisible();
 	await page.keyboard.press("ArrowDown");
+	await expect(menu.getByRole("menuitem", { name: "Connected apps" })).toBeFocused();
+	await page.keyboard.press("ArrowDown");
 	await expect(menu.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeFocused();
 	// The Theme row is one stop, at its chosen segment (theme.e2e.ts walks it).
 	await page.keyboard.press("ArrowDown");
@@ -224,7 +226,7 @@ test("the account menu takes arrow keys from the moment it appears", async ({ jo
 			new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "ArrowDown" }),
 		);
 	});
-	await expect(menu.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeFocused();
+	await expect(menu.getByRole("menuitem", { name: "Connected apps" })).toBeFocused();
 });
 
 test("document action menu motion settles keyboard opening immediately", async ({ join }) => {
