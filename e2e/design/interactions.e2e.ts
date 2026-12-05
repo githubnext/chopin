@@ -94,14 +94,16 @@ test("reduced motion also applies to pointer-opened overlays", async ({ page }) 
 	await expect(dialog).toHaveCount(0);
 });
 
-test("OS chip: both systems until the first message, then only a new document on the other, by keyboard", async ({ page }) => {
+test("OS chip: both systems until chopin is asked to work, then only a new document on the other, by keyboard", async ({ page }) => {
 	let chat = plate(page, "chat");
 	// Other plates hold menus drawn open; the chip's is the one saying what its document runs on.
 	let menuOf = (note: string) => page.getByRole("menu").filter({ hasText: note });
 	let choosing = chat.getByRole("button", { name: "Runs on Linux", exact: true });
 	await choosing.focus();
 	await page.keyboard.press("ArrowDown");
-	let choices = menuOf("Runs on Linux. You can change this until you send the first message.");
+	let choices = menuOf(
+		"Runs on Linux. Choose the OS before asking chopin to work on this document.",
+	);
 	await expect(choices).toBeVisible();
 	await expect(choices.getByRole("menuitemradio")).toHaveCount(2);
 	await expect(choices.getByRole("menuitemradio", { name: "Linux", exact: true }))

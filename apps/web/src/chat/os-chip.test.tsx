@@ -17,10 +17,10 @@ function words(markup: string) {
 	return markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
-test("before the first message, the chip offers both systems and says they can change until then", () => {
+test("before chopin is asked to work, the chip offers both systems and says to choose first", () => {
 	let menu = open(<OsChoices onChoose={() => {}} os="linux" />);
 	expect(words(menu)).toContain(
-		"Runs on Linux. You can change this until you send the first message.",
+		"Runs on Linux. Choose the OS before asking chopin to work on this document.",
 	);
 	expect(menu.match(/role="menuitemradio"/g)).toHaveLength(2);
 	expect(menu).toMatch(/role="menuitemradio"[^>]*aria-checked="true"[^>]*>.*?Linux/);
@@ -35,7 +35,7 @@ test("before the first message, the chip offers both systems and says they can c
 	);
 	expect(chip).toContain('aria-label="Runs on Linux"');
 	expect(chip).toContain(
-		'title="Runs on Linux. You can change this until you send the first message."',
+		'title="Runs on Linux. Choose the OS before asking chopin to work on this document."',
 	);
 	expect(chip).not.toContain("data-fixed");
 });

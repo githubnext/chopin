@@ -70,7 +70,7 @@ type Specimen =
 		files?: FileView[];
 		/** Speech can be turned into words: the microphone, and the voice while it listens. */
 		dictation?: "idle" | "listening";
-		/** The server runs a pool: the OS chip, choosing until the first message, then `fixed`. */
+		/** The server runs a pool: the OS chip, choosing until chopin is asked to work, then `fixed`. */
 		os?: { os: RunnerOs; fixed: boolean };
 	};
 
@@ -356,7 +356,7 @@ export function ConversationPlate() {
 					<ComposerSpecimen dictation="listening" text="Ship the cap" />
 				</div>
 				<div>
-					<StateLabel>Its OS, until the first message</StateLabel>
+					<StateLabel>Its OS, before chopin is asked</StateLabel>
 					<ComposerSpecimen os={{ os: "linux", fixed: false }} text="Plan the build server" />
 				</div>
 				<div>

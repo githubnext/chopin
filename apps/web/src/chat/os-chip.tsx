@@ -1,10 +1,11 @@
 /**
  * The composer's OS chip, beside the model pill, where the server runs a pool: the OS the
- * document's runner runs, with its mark, opening a menu. Until the document's first message the
- * menu offers the two, the chosen one checked as the model pill's chosen model is, and choosing one
- * sets the document's OS for everyone in it; the room hears it back (`session:runner`), so the chip
- * shows what the server holds. From the first message on the OS is fixed (`fixed`), and the menu
- * says so and offers a new document on the other OS instead.
+ * document's runner runs, with its mark, opening a menu. Until chopin is first asked to work on
+ * the document (the server fixes the OS as the request is made, even while it waits for a
+ * machine) the menu offers the two, the chosen one checked as the model pill's chosen model is,
+ * and choosing one sets the document's OS for everyone in it; the room hears it back
+ * (`session:runner`), so the chip shows what the server holds. From then on the OS is fixed
+ * (`fixed`), and the menu says so and offers a new document on the other OS instead.
  */
 
 import { Menu } from "@base-ui/react/menu";
@@ -32,7 +33,7 @@ export function otherOs(os: RunnerOs): RunnerOs {
 export function osNote(os: RunnerOs, fixed: boolean) {
 	return fixed
 		? `Runs on ${osName(os)}. To use ${osName(otherOs(os))}, start a new document.`
-		: `Runs on ${osName(os)}. You can change this until you send the first message.`;
+		: `Runs on ${osName(os)}. Choose the OS before asking chopin to work on this document.`;
 }
 
 export function OsChip(
