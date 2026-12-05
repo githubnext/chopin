@@ -588,7 +588,7 @@ describe("a pool runner", () => {
 	test("read back after a restart with its last turn not known saved, a Planner that doesn't attach again in time has its people told before its copy ends and its runner is released", () => {
 		for (
 			let [plannerSaved, notice] of [
-				[false, "unsaved-dropped"],
+				[false, "unconfirmed-dropped"],
 				[undefined, "unconfirmed-dropped"],
 			] as const
 		) {
@@ -619,6 +619,51 @@ describe("a pool runner", () => {
 		// Gone instead, it tells nobody either.
 		expect(step(restored, { type: "gone", why: "lost" }, 101).effects.map(effect => effect.type))
 			.not.toContain("notice");
+	});
+
+	test("read back after a restart and released unused while its person is signed out, before it attaches, a Planner not known saved has its people told that Chopin couldn't confirm its files", () => {
+		for (
+			let [stored, notice] of [
+				[{ plannerKnown: true }, "unconfirmed-dropped"],
+				[{ plannerKnown: true, plannerSaved: false }, "unconfirmed-dropped"],
+				[{ plannerKnown: false }, undefined],
+			] as const
+		) {
+			let restored = restore({
+				lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+				spent: false,
+				draining: false,
+				connected: true,
+				...stored,
+			}, 100);
+			let signedOut = step(restored, { type: "sign-in", live: false }, 101);
+			let unused = step(signedOut.state, { type: "unused" }, 102);
+			let ticked = step(unused.state, { type: "tick" }, 103);
+			expect(ticked.state.vm, JSON.stringify(stored)).toBe("closing");
+			let dropped = ticked.effects.filter(effect =>
+				effect.type === "notice" && effect.notice.endsWith("-dropped")
+			);
+			expect(dropped, JSON.stringify(stored)).toEqual(
+				notice ? [expect.objectContaining({ notice })] : [],
+			);
+		}
+	});
+
+	test("a runner that closes with a Planner it adopted, never attached here, tells its people Chopin couldn't confirm its files", () => {
+		let leased = step(spareRunner(true), {
+			type: "lease",
+			key: "document:d",
+			document: "d",
+			userId: "u",
+			kind: "run",
+		}, 0);
+		let adopted = step(leased.state, { type: "adopt", kind: "planner" }, 1);
+		let closed = step(adopted.state, { type: "needs-changed", covered: false }, 2);
+		expect(closed.state.vm).toBe("closing");
+		expect(closed.effects.map(effect => effect.type)).toContain("end-planner-copy");
+		expect(closed.effects).toContainEqual(
+			expect.objectContaining({ type: "notice", notice: "unconfirmed-dropped" }),
+		);
 	});
 
 	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {

@@ -197,10 +197,13 @@ export const NOTICES = {
 	/** Its runner closed (its life was up, its OS changed, it drained) before it saved. */
 	"closed-unsaved": () =>
 		"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
-	/** After a restart, Chopin couldn't tell whether its files were saved. */
+	/**
+	 * Chopin couldn't tell whether its files were saved before its session stopped there, as after a
+	 * restart, or for a session it found running that never attached.
+	 */
 	"restart-unconfirmed": () =>
-		"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there "
-		+ "was dropped.",
+		"Chopin couldn't confirm this session's files were saved before it stopped. Anything unsaved "
+		+ "there was dropped.",
 	/** It didn't start on its runner in time, and why, where its machine said. */
 	"start-moved": (why?: string) =>
 		withWhy(
