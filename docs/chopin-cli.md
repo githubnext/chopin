@@ -132,21 +132,21 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`<app>[bot]`), nev
 
 ## Commands and environment
 
-| Command                                                                                                               | What it does                                                                                      |
-| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `chopin connect --prepare <settings>`                                                                                 | Stage MXC, run sandbox checks, build agent tools, and save settings for an image (pairs nothing). |
-| `chopin connect --attest <audience> [--attest-client-id <id>] --name <label> --capability size:<n> --install-service` | Pair an Azure pool VM by managed identity, connect, and install the background service.           |
-| `CHOPIN_POOL_KEY=… chopin connect --name <label> --capability size:<n> --install-service`                             | Pair a pool VM with an operator one-time key, connect, and install the background service.        |
-| `chopin connect … --agent <id>`                                                                                       | Use a built-in agent (`copilot` or `atomic`), or pass a custom ACP command after `--`.            |
-| `chopin connect … --planner-command <cmd>`                                                                            | Set the Planner backend command for `HARNESS=remote` servers.                                     |
-| `chopin connect … --capability <label>`                                                                               | Advertise a capability label (`size:<cores>`, `tool:verus`; repeatable).                          |
-| `chopin connect … --env KEY=VALUE`                                                                                    | Pass an extra non-secret env var to launches (`PATH` and `CHOPIN_*` forbidden; repeatable).       |
-| `chopin connect … --install <cmd>` / `--planner-install <cmd>`                                                        | Build commands for custom agents or Planners (repeatable).                                        |
-| `chopin connect … --install-from <dir>`                                                                               | Host folder mounted read-only at `/install-from` during tools build.                              |
-| `chopin connect … --sandbox-host <host>`                                                                              | Allow an extra outbound host or `host:port` through the proxy (repeatable).                       |
-| `chopin status [--json]`                                                                                              | Show server, pairing, connector, service, sandbox, capabilities, and log path.                    |
-| `chopin windows setup --for <user>`                                                                                   | Windows: install session helper, ProjFS projection, HNS, ProjFS, and block NTLM for `<user>`.     |
-| `chopin version` / `chopin help`                                                                                      | Print version or CLI help.                                                                        |
+| Command                                                                                                                         | What it does                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `chopin connect --prepare [OPTIONS]`                                                                                            | Stage MXC, run sandbox checks, build agent tools, and save settings for an image (pairs nothing).             |
+| `chopin connect --attest AUDIENCE [--attest-client-id CLIENT_ID] --name MACHINE_NAME --capability size:CORES --install-service` | Pair an Azure pool VM by managed identity, connect, and install the background service.                       |
+| `CHOPIN_POOL_KEY=… chopin connect --name MACHINE_NAME --capability size:CORES --install-service`                                | Pair a pool VM with an operator one-time key, connect, and install the background service.                    |
+| `chopin connect … --agent AGENT_ID`                                                                                             | Use a built-in agent (`copilot` or `atomic`), or pass a custom ACP command after `--`.                        |
+| `chopin connect … --planner-command COMMAND`                                                                                    | Set the Planner backend command for `HARNESS=remote` servers.                                                 |
+| `chopin connect … --capability LABEL`                                                                                           | Advertise a capability label (`size:CORES`, `tool:verus`; repeatable).                                        |
+| `chopin connect … --env KEY=VALUE`                                                                                              | Pass an extra non-secret env var to launches (`PATH` and `CHOPIN_*` forbidden; repeatable).                   |
+| `chopin connect … --install COMMAND` / `--planner-install COMMAND`                                                              | Build commands for custom agents or Planners (repeatable).                                                    |
+| `chopin connect … --install-from DIRECTORY`                                                                                     | Host folder mounted read-only at `/install-from` during tools build.                                          |
+| `chopin connect … --sandbox-host HOST`                                                                                          | Allow an extra outbound host or `HOST:PORT` through the proxy (repeatable).                                   |
+| `chopin status [--json]`                                                                                                        | Show server, pairing, connector, service, sandbox, capabilities, and log path.                                |
+| `chopin windows setup --for LOCAL_USER`                                                                                         | Windows: install session helper, checkout projection, HNS, ProjFS, and refuse NTLM sign-ins for `LOCAL_USER`. |
+| `chopin version` / `chopin help`                                                                                                | Print version or CLI help.                                                                                    |
 
 ### Server URL and state folder
 
@@ -188,9 +188,9 @@ When a document's Planner fails to start repeatedly, Chat displays **Can't start
 | `… isn't writable by you`                                     | Fix ownership on the install folder, then retry.                                                           |
 | `… is not on your PATH`                                       | Add the printed directory to `PATH`.                                                                       |
 | `… can't run Chopin's work`                                   | Read the printed reason. Linux pool VMs need x86_64 with MXC/AppArmor; Windows needs Windows 11 26H2+ x64. |
-| `chopin runs … of its own and doesn't know how to install it` | Add `--install '<cmd>'` (or `--planner-install '<cmd>'`) during `--prepare`.                               |
+| `chopin runs … of its own and doesn't know how to install it` | Add `--install 'COMMAND'` (or `--planner-install 'COMMAND'`) during `--prepare`.                           |
 | `Can't reach Chopin at …`                                     | Check `CHOPIN_URL`, network connectivity, and proxy settings.                                              |
-| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`      | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest <audience>` on Azure.                   |
+| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`      | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest AUDIENCE` on Azure.                     |
 | `Chopin refused the pool pairing key`                         | Key was spent, expired, or minted for another label; mint a new one.                                       |
 | `… speaks connector protocol …`                               | Rebuild the pool VM image with the `chopin` version named in the message.                                  |
 | `… didn't answer ACP initialize`                              | Agent failed to start inside its sandbox; check `--install` commands and `chopin.log`.                     |
