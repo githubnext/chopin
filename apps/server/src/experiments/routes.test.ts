@@ -3577,7 +3577,7 @@ test("no token is minted for a person whose authorization GitHub revoked, until 
 				let { bob, runtime, auth, sessions } = world;
 				let { id, claim, machine } = await bobsRunOnPool(world);
 				let early = await machine("/api/connector/mcp-token", { run: claim.runToken });
-				expect(early.token).toStartWith("chopin_mcp_");
+				expect(early.token).toStartWith("chopin_mcp2_");
 
 				if (history === "signed out") await sessions.end(bob.id);
 				if (history.startsWith("refused")) refusing.add("bob");
@@ -3965,7 +3965,7 @@ test("a launch's MCP token reaches Chopin's tools only for its own documents, wh
 		expiresAt: new Date(Date.now() + 900_000),
 	});
 	let planner = await mint({ planner: credential });
-	expect(planner.token).toStartWith("chopin_mcp_");
+	expect(planner.token).toStartWith("chopin_mcp2_");
 	expect((await caller(planner.token))?.user).toMatchObject({ id: "alice", login: "alice" });
 	expect(await reaches(planner.token, documentId)).toBe(true);
 	expect(await reaches(planner.token, child)).toBe(true);
@@ -4318,7 +4318,7 @@ test("a build's MCP token minted with a machine token replaced since acts as nob
 	expect(await caller()).toBeUndefined();
 });
 
-test("a launch's v2 token reaches Chopin's tools as its v1 token does, until its machine token is replaced, and one for another audience never does", async () => {
+test("a launch's token reaches Chopin's tools until its machine token is replaced, and its token for another audience never does", async () => {
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
 		implementations: () =>
@@ -4343,25 +4343,23 @@ test("a launch's v2 token reaches Chopin's tools as its v1 token does, until its
 		1,
 		"implementation",
 	);
-	let v1 = (await (await request(
+	let mcp = (await (await request(
 		"/api/connector/mcp-token",
 		{ run: runToken },
 		undefined,
 		connection.machineToken,
 	)).json()).token as string;
-	// The same launch's tokens as this server signs them in v2, for /mcp and for git.
+	expect(mcp).toStartWith("chopin_mcp2_");
+	// The same launch's token for git, as this server signs it.
 	let tokens = new McpTokens(auth.config.encryptionKey, auth.config.origin);
-	let launch = tokens.read(v1, auth.clock().getTime(), "mcp")!;
-	let bound = { ...launch, machineToken: launch.machineToken! };
-	let v2 = tokens.mint(bound, "mcp");
-	let git = tokens.mint(bound, "git");
+	let launch = tokens.read(mcp, auth.clock().getTime(), "mcp")!;
+	let git = tokens.mint({ ...launch, machineToken: launch.machineToken! }, "git");
 	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
 	let caller = (token: string) =>
 		adapter.caller(
 			new Request("https://chopin.test/mcp", { headers: { authorization: `Bearer ${token}` } }),
 		);
-	expect((await caller(v1))?.user).toMatchObject({ id: "bob" });
-	expect((await caller(v2))?.user).toMatchObject({ id: "bob" });
+	expect((await caller(mcp))?.user).toMatchObject({ id: "bob" });
 	expect(await caller(git)).toBeUndefined();
 	expect(await caller("chopin_mcp2_" + git.slice("chopin_git_".length))).toBeUndefined();
 	clock.offset = 30_000;
@@ -4372,8 +4370,7 @@ test("a launch's v2 token reaches Chopin's tools as its v1 token does, until its
 		connection.machineToken,
 	)).json();
 	await request("/api/connector/machine", undefined, undefined, token);
-	expect(await caller(v1)).toBeUndefined();
-	expect(await caller(v2)).toBeUndefined();
+	expect(await caller(mcp)).toBeUndefined();
 });
 
 test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {
@@ -4858,8 +4855,8 @@ test("a connector that would run agents outside a microVM gets no MCP token", as
 			headers,
 		);
 	await refusedOutsideMicrovms(ask);
-	expect((await (await ask(CURRENT)).json()).token).toStartWith("chopin_mcp_");
-	expect((await (await ask(WINDOWS)).json()).token).toStartWith("chopin_mcp_");
+	expect((await (await ask(CURRENT)).json()).token).toStartWith("chopin_mcp2_");
+	expect((await (await ask(WINDOWS)).json()).token).toStartWith("chopin_mcp2_");
 });
 
 test("a connector that would run agents outside a microVM is handed no AI launch", async () => {

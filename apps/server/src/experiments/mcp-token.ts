@@ -13,7 +13,7 @@
  * and unexpired (the Planner stopped on the machine, or the machine unpaired, deletes it), and a
  * run's only while Chopin still has the run on that machine.
  *
- * Tokens come in two versions, and `/mcp` takes both:
+ * Tokens come in two versions. Chopin mints v2, and `/mcp` still takes v1 tokens minted before:
  * - v1, `chopin_mcp_…`: HMAC-SHA256 under one key, its audience implicit.
  * - v2: Ed25519, for exactly one audience (`AUDIENCES`), named in its `aud` claim, its prefix,
  *   its key and the bytes its signature covers, so a token for one audience never reads as
@@ -56,7 +56,10 @@ export type McpLaunch =
 		/** Who it acts as: the machine's owner, or the requester of a teammate's Planner there. */
 		userId: string;
 		expiresAt: number;
-		/** The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). */
+		/**
+		 * The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). A v1
+		 * token minted before machine tokens were replaced has none.
+		 */
 		machineToken?: string;
 	}
 	| {
@@ -67,7 +70,10 @@ export type McpLaunch =
 		/** Who it acts as: the person who started the run. */
 		userId: string;
 		expiresAt: number;
-		/** The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). */
+		/**
+		 * The machine token it was minted with, its hash in base64url (see `McpTokens.mint`). A v1
+		 * token minted before machine tokens were replaced has none.
+		 */
 		machineToken?: string;
 	};
 
@@ -245,27 +251,6 @@ export class McpTokens {
 	}
 
 	/**
-	 * A v1 token for `launch`. Its `machineToken` binds it to the machine token it was minted with:
-	 * once that is replaced, the token names no live launch. One minted before machine tokens were
-	 * replaced has none.
-	 */
-	mintV1(launch: McpLaunch): string {
-		let fields = launch.kind === "planner"
-			? ["planner", launch.machineId, launch.documentId, launch.credential]
-			: ["run", launch.machineId, launch.documentId, launch.runId];
-		let payload = Buffer.from(
-			[
-				...fields,
-				launch.userId,
-				String(launch.expiresAt),
-				...launch.machineToken ? [launch.machineToken] : [],
-			].join("\n"),
-		).toString("base64url");
-		// The signature first, at its fixed length, keeps the whole token one base64url word.
-		return `${PREFIX}${this.#signV1(payload).toString("base64url")}${payload}`;
-	}
-
-	/**
 	 * The launch an unexpired token this deployment signed for `audience` names: a v2 token for that
 	 * audience, or for `/mcp`, a v1 token too. Anything else is refused.
 	 */
@@ -359,7 +344,7 @@ export async function mintMcpToken(
 		}
 		// It rests on Chopin still vouching for whom it acts as.
 		await sources.vouch?.(userId);
-		let token = sources.tokens.mintV1({
+		let token = sources.tokens.mint({
 			kind: "planner",
 			machineId: machine.id,
 			documentId: issued.channelId,
@@ -367,19 +352,19 @@ export async function mintMcpToken(
 			userId,
 			expiresAt,
 			machineToken,
-		});
+		}, "mcp");
 		return { token, expiresAt };
 	}
 	let run = await liveRun(sources, machine, from.run, "mcp-token");
 	await sources.vouch?.(run.userId);
 	let expiresAt = now + RUN_MCP_TOKEN_MS;
-	let token = sources.tokens.mintV1({
+	let token = sources.tokens.mint({
 		kind: "run",
 		machineId: machine.id,
 		...run,
 		expiresAt,
 		machineToken,
-	});
+	}, "mcp");
 	return { token, expiresAt };
 }
 
