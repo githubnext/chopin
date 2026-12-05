@@ -746,12 +746,13 @@ mod tests {
 		let said = launched(&job, HOG);
 		assert!(said.contains("OutOfMemoryException") && said.contains("still running"), "{said}");
 		assert!((16..512).contains(&stopped_at(&said, "hog")), "{said}");
-		// Four busy programs use about the one processor that is its share, not one each.
+		// Four busy programs use about the one processor that is its share, not one each: counted until
+		// the last of them ends, however long each took to start.
 		let before = cpu_seconds(&jobs, &job.name);
 		let started = Instant::now();
 		launched(
 			&job,
-			"1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', '$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt $end) {}' }\nStart-Sleep 7\n",
+			"$busy = 1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', '$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt $end) {}' }\n$busy | Wait-Process\n",
 		);
 		let used = (cpu_seconds(&jobs, &job.name) - before) / started.elapsed().as_secs_f64();
 		assert!((0.5..=1.3).contains(&used), "the launch used {used} of 1 processor's share");
