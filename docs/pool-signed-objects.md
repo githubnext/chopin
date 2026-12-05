@@ -13,6 +13,8 @@ The implementation is `apps/server/src/experiments/pool-signed.ts`, and the test
 - **Signed object:** a set of fields, with a purpose and an expiry, signed with Ed25519.
 - **Envelope:** a signed object as it travels, a JSON object with four fields.
 - **Canonical JSON:** JSON with object keys sorted by their UTF-16 code units, no whitespace, and integers only.
+  Strings are written as ECMAScript's `JSON.stringify` writes them: only `"`, `\` and control characters are
+  escaped, so `"n"` is never written `"\u006e"`.
 - **Key ID:** the first 16 hex digits of the SHA-256 of an Ed25519 public key's 32 raw bytes.
 
 ## Envelope
@@ -69,17 +71,28 @@ To verify an envelope against a set of trusted public keys, for one purpose, at 
 Stop at the first step that fails, and refuse the object for the reason in brackets:
 
 1. Check that the envelope is at most 16 KiB of JSON (`too-large`).
-2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, that `v` is `1`, and that
-   `payload` and `signature` are base64url (`malformed`).
-3. Find the trusted key whose ID is `keyId` (`unknown-key`). Compute each trusted key's ID yourself; never take it
+2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, and that `v` is `1` (`malformed`).
+3. Decode `payload` and `signature` from base64url, and check that each is the one base64url encoding of its bytes,
+   without padding, and that the signature is 64 bytes (`malformed`). Re-encode the decoded bytes and compare: a
+   lenient decoder accepts other strings for the same bytes, such as one with an extra character.
+4. Find the trusted key whose ID is `keyId` (`unknown-key`). Compute each trusted key's ID yourself; never take it
    from configuration.
-4. Verify the signature over the domain string followed by the payload's decoded bytes (`bad-signature`). Don't parse
+5. Verify the signature over the domain string followed by the payload's decoded bytes (`bad-signature`). Don't parse
    the payload before this step succeeds.
-5. Parse the payload as a JSON object (`malformed`).
-6. Check that `purpose` is the one the operation accepts (`wrong-purpose`).
-7. Check that `expiresAt` is an integer (`malformed`), and that the current time is before it (`expired`).
+6. Parse the payload as a JSON object, and check that its bytes are its own canonical JSON (`malformed`). This
+   refuses a payload with whitespace, keys out of order, a key twice, or a number that isn't an integer as written,
+   such as `2e3`.
+7. Check that `purpose` is the one the operation accepts (`wrong-purpose`).
+8. Check that `expiresAt` is an integer (`malformed`), and that the current time is before it (`expired`).
 
 The object's fields are then the payload's fields other than `purpose` and `expiresAt`.
+
+Steps 3 and 6 give each object exactly one envelope that verifies. An operation that must accept an object once, such
+as a pairing challenge, can then remember what it accepted by any of the envelope's strings.
+
+A verified object can be presented again until it expires: verification doesn't remember what it accepted. An
+operation that must happen once puts its own nonce or lease ID in the signed fields, keeps the ones it has accepted
+until they expire, and limits how far ahead `expiresAt` may be.
 
 ## Rotate a key
 
@@ -98,5 +111,6 @@ test keys, published on purpose; never use them for anything else. It contains:
 - `now`: the time at which to verify;
 - `valid`: objects signed with `signingKey`, each with its fields, its canonical payload and its envelope. Ed25519
   signatures are deterministic, so signing the same fields gives the same envelope byte for byte;
-- `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`) and the time
-  to verify at, if it differs from `now`.
+- `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`), the time
+  to verify at, if it differs from `now`, and sometimes a `note` saying what's wrong with it. Some are signed by
+  `signingKey` over a payload that isn't canonical JSON, so a verifier that skips step 6 accepts them.

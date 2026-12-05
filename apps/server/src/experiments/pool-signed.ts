@@ -21,7 +21,8 @@ import {
  * - `keyId` names the public key that verifies it (see `signingKeyId`).
  *
  * A verifier checks the signature over the payload's exact bytes before it reads any field, then
- * the purpose and the expiry. It trusts a set of public keys, so a key can be rotated: objects
+ * the purpose and the expiry. It accepts only the canonical encoding, so each object has exactly one
+ * envelope. It trusts a set of public keys, so a key can be rotated: objects
  * signed with the old key verify until they expire, while the verifier still trusts it.
  * `docs/pool-signed-objects.md` describes the format for other implementations, and
  * `pool-signed.vectors.json` holds test vectors for them.
@@ -186,6 +187,15 @@ export type Verified = {
 };
 
 const BASE64URL = /^[A-Za-z0-9_-]*$/;
+/** The length of an Ed25519 signature, in bytes. */
+const SIGNATURE_BYTES = 64;
+
+/** The bytes `text` decodes to, if `text` is their one base64url encoding without padding. */
+function canonicalBase64url(text: string): Buffer | undefined {
+	if (!BASE64URL.test(text)) return undefined;
+	let bytes = Buffer.from(text, "base64url");
+	return bytes.toString("base64url") === text ? bytes : undefined;
+}
 
 /**
  * The fields of `envelope` if a trusted key signed it for `purpose` and it hasn't expired at
@@ -217,19 +227,25 @@ export function verifySigned(
 	let { v, keyId, payload, signature } = envelope as Record<string, unknown>;
 	if (
 		v !== 1 || typeof keyId !== "string" || typeof payload !== "string"
-		|| typeof signature !== "string" || !BASE64URL.test(payload) || !BASE64URL.test(signature)
-		|| Object.keys(envelope).length !== 4
+		|| typeof signature !== "string" || Object.keys(envelope).length !== 4
 	) {
 		return refuse("malformed", "The signed object isn't an envelope");
 	}
 	if (payload.length + signature.length + keyId.length > MAX_SIGNED_OBJECT_BYTES) {
 		refuse("too-large", "The signed object is too large");
 	}
+	let bytes = canonicalBase64url(payload);
+	let signatureBytes = canonicalBase64url(signature);
+	if (!bytes || !signatureBytes || signatureBytes.length !== SIGNATURE_BYTES) {
+		return refuse(
+			"malformed",
+			"The signed object's payload or signature isn't canonical base64url",
+		);
+	}
 	let key = trusted.get(keyId);
 	if (!key) return refuse("unknown-key", "The signed object's key isn't trusted");
-	let bytes = Buffer.from(payload, "base64url");
 	let signed = Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), bytes]);
-	if (!verify(null, signed, key, Buffer.from(signature, "base64url"))) {
+	if (!verify(null, signed, key, signatureBytes)) {
 		refuse("bad-signature", "The signed object's signature doesn't verify");
 	}
 	let parsed: unknown;
@@ -240,6 +256,15 @@ export function verifySigned(
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		return refuse("malformed", "The signed object's payload isn't an object");
+	}
+	let canonical: string | undefined;
+	try {
+		canonical = canonicalJson(parsed as CanonicalValue);
+	} catch {
+		canonical = undefined;
+	}
+	if (canonical === undefined || !Buffer.from(canonical, "utf8").equals(bytes)) {
+		return refuse("malformed", "The signed object's payload isn't canonical JSON");
 	}
 	let { purpose: said, expiresAt, ...fields } = parsed as Record<string, unknown>;
 	if (said !== purpose) {
