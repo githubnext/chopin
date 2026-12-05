@@ -155,6 +155,31 @@ describe("local credential persistence", () => {
 		expect(values.size).toBe(0);
 	});
 
+	it("says once, at debug level and by its key alone, that a credential couldn't be deleted from the vault", async () => {
+		let { values, secrets } = fake();
+		let { store, record } = await fixture(secrets);
+		expect(await store.saveSecure(record)).toBe(true);
+		secrets.delete = async () => {
+			throw new Error("vault locked");
+		};
+		let logged: unknown[][] = [];
+		let debug = console.debug;
+		console.debug = (...entries: unknown[]) => logged.push(entries);
+		try {
+			await store.delete(record);
+			await store.delete({ ...record, bindingId: crypto.randomUUID() });
+		} finally {
+			console.debug = debug;
+		}
+		expect(values.size).toBe(1);
+		expect(logged).toHaveLength(1);
+		let line = JSON.stringify(logged);
+		expect(line).toContain(credentialName(record));
+		for (let secret of [record.accessToken, record.refreshToken, record.bindingSecretHash]) {
+			expect(line).not.toContain(secret);
+		}
+	});
+
 	it("rejects a path inside the checkout and atomically saves an outside file", async () => {
 		let { secrets } = fake();
 		expect(() => new LocalCredentials(join(process.cwd(), "credentials"), secrets))
