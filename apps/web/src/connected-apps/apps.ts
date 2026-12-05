@@ -91,8 +91,9 @@ export function approvedLine(app: ConnectedApp, now: Date, locale?: string): str
 	let browser = app.thisSession ? "in this browser" : "in another browser";
 	let place = app.loopback
 		? app.thisSession ? "for an app on this computer" : "for an app on that computer"
-		: `for ${app.redirectHost}`;
-	return `Approved ${day(new Date(app.approvedAt), now, locale)} ${browser}, ${place}`;
+		: app.redirectHost && `for ${app.redirectHost}`;
+	let approved = `Approved ${day(new Date(app.approvedAt), now, locale)} ${browser}`;
+	return place ? `${approved}, ${place}` : approved;
 }
 
 /**

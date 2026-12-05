@@ -9,7 +9,10 @@ export type ConnectedApp = {
 	id: string;
 	/** The name the app registered with, as the consent page showed it. */
 	name: string;
-	/** The host Chopin sent the approval back to, as `127.0.0.1:43123` or `vscode.dev`. */
+	/**
+	 * The host Chopin sent the approval back to, as `127.0.0.1:43123` or `vscode.dev`, or empty
+	 * when Chopin can't tell.
+	 */
 	redirectHost: string;
 	/** That host is a loopback address: the app runs on the computer that approved it. */
 	loopback: boolean;
