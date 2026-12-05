@@ -299,7 +299,7 @@ export class RepositoryStores {
 		let role = repositoryLoginName(database);
 		let password = newStorePassword();
 		let now = this.#options.clock();
-		return storage.claim({
+		return storage.claim(this.#options.lease(), {
 			role,
 			database,
 			repositoryId: launch.repositoryId,
