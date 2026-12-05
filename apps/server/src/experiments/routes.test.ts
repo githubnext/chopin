@@ -782,6 +782,36 @@ test(
 	10_000,
 );
 
+test("public pairing caps concurrent database lookups without queueing", async () => {
+	let keys = await snapshotPairing();
+	let context = await setup(undefined, keys.config);
+	let resourceId = keys.resource("lookup-capacity");
+	let entered = Promise.withResolvers<void>();
+	let held = Promise.withResolvers<boolean>();
+	let lookups = 0;
+	let spy = spyOn(context.storage.machines, "poolVmCanPair").mockImplementation(() => {
+		if (++lookups === 16) entered.resolve();
+		return held.promise;
+	});
+	let pending = Array.from({ length: 16 }, () => pairChallenge(context, resourceId));
+	try {
+		await entered.promise;
+		let refused = await pairChallenge(context, resourceId);
+		expect(refused.status).toBe(503);
+		expect(refused.headers.get("retry-after")).toBe("1");
+		expect(await refused.json()).toMatchObject({ error: "attestation-busy" });
+		expect(lookups).toBe(16);
+		held.reject(new Error("lookup failed"));
+		await Promise.all(pending);
+		spy.mockResolvedValue(true);
+		expect((await pairChallenge(context, resourceId)).status).toBe(200);
+	} finally {
+		held.resolve(false);
+		await Promise.allSettled(pending);
+		spy.mockRestore();
+	}
+});
+
 test("a Windows pool machine pairs without a helper and cannot register an image key when Linux snapshots are on", async () => {
 	let keys = await snapshotPairing();
 	let context = await setup(undefined, keys.config);

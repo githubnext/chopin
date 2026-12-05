@@ -18,6 +18,7 @@ const IMDS_SKEW_MS = 2 * 60_000;
 const ISSUE_BURST = 2_000;
 const ISSUE_PER_SECOND = 20;
 const VERIFY_CONCURRENCY = 16;
+const PAIR_LOOKUP_CONCURRENCY = 16;
 const NONCES_PER_PURPOSE = 5_000_000_000;
 const PAIR_ISSUE_BURST = 1_000;
 
@@ -39,6 +40,17 @@ export class PoolImageAdmission {
 	#pairBudget: IssuanceBudget = { tokens: PAIR_ISSUE_BURST, cap: PAIR_ISSUE_BURST };
 	#keyBudget: IssuanceBudget = { tokens: ISSUE_BURST, cap: ISSUE_BURST };
 	#verifying = 0;
+	#lookingUp = 0;
+
+	async lookup<T>(work: () => Promise<T>): Promise<T> {
+		if (this.#lookingUp >= PAIR_LOOKUP_CONCURRENCY) throw new PoolImageBusy(503, 1);
+		this.#lookingUp++;
+		try {
+			return await work();
+		} finally {
+			this.#lookingUp--;
+		}
+	}
 
 	pair(now: Date) {
 		this.#take(this.#pairBudget, now);
