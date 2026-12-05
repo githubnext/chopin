@@ -521,7 +521,8 @@ export class PlannerAttachments {
 
 	/**
 	 * A hold a restart rebuilt for a browser sign-in is taken back only once that sign-in is back,
-	 * which its browser's cookie restores. The returning client's first message, its `resume`, waits
+	 * which the writer restores from storage as it takes the lease (`Sessions.restoreSealed`), or its
+	 * browser's cookie restores. The returning client's first message, its `resume`, waits
 	 * for it through the hold's window: nothing is refused, the link stays as it is, the document
 	 * shows the machine attached, and the sessions are handed back the moment the sign-in is. A
 	 * resume still without it when the window is over, or after it, is refused with `unavailable`,
