@@ -488,13 +488,16 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 		}
 		let resolved = await documents.resolve(clientId);
 		if (resolved.kind === "client") return { ...resolved.client, key: clientKey(clientId) };
-		return resolved.kind === "refused"
-			? problem("Chopin can't use this app's description", resolved.why)
-			: problem(
-				"Chopin couldn't read this app's description",
-				`${resolved.why} Try again in a minute.`,
-				503,
-			);
+		if (resolved.kind === "refused") {
+			return problem("Chopin can't use this app's description", resolved.why);
+		}
+		let unavailable = problem(
+			"Chopin couldn't read this app's description",
+			`${resolved.why} Try again in a minute.`,
+			503,
+		);
+		unavailable.headers.set("retry-after", "60");
+		return unavailable;
 	}
 
 	/** Checks an authorization request in the order RFC 6749 4.1.2.1 asks. */

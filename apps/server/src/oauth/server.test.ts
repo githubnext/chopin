@@ -3553,9 +3553,13 @@ const APP_DOCUMENT = {
 
 /**
  * Apps' metadata documents on a made-up internet: every host at one public address, each URL in
- * `served` answered with its document, kept a minute.
+ * `served` answered with its document and `cache` as its Cache-Control.
  */
-function hosted(served: Map<string, unknown>, fetched: string[] = []): DocumentFetching {
+function hosted(
+	served: Map<string, unknown>,
+	fetched: string[] = [],
+	cache = "max-age=60",
+): DocumentFetching {
 	return {
 		lookup: async () => ["93.184.216.34"],
 		connect: async url => {
@@ -3563,7 +3567,7 @@ function hosted(served: Map<string, unknown>, fetched: string[] = []): DocumentF
 			let document = served.get(url.href);
 			return document === undefined
 				? new Response("", { status: 404 })
-				: Response.json(document, { headers: { "cache-control": "max-age=60" } });
+				: Response.json(document, { headers: { "cache-control": cache } });
 		},
 	};
 }
@@ -3688,6 +3692,28 @@ describe("apps that name themselves by the URL of their metadata document", () =
 		});
 		expect((await redeem(loopbackCode, loopback)).status).toBe(200);
 		expect((await redeem(webCode, web)).status).toBe(200);
+	});
+
+	it("reads a document its headers forbid keeping again at the approval, and holds to it", async () => {
+		let served = new Map<string, unknown>([[APP, APP_DOCUMENT]]);
+		let fetched: string[] = [];
+		let { consent, signIn, authorizePath, handle } = setup(
+			CONFIG,
+			hosted(served, fetched, "no-store"),
+		);
+		let path = authorizePath(APP, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		// The app's document drops the redirect the page showed, with no time passing.
+		served.set(APP, { ...APP_DOCUMENT, redirect_uris: ["https://editor.example/callback"] });
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		expect(approved.status).toBe(400);
+		expect(approved.headers.get("location")).toBeNull();
+		// The request before the sign-in, the consent page and the approval each read it.
+		expect(fetched).toEqual([APP, APP, APP]);
 	});
 
 	it("holds an approval to the name its page showed", async () => {

@@ -378,7 +378,7 @@ describe("client ID metadata documents", () => {
 		}
 	});
 
-	test("reads no more than 5 KB, whether or not the length is declared", async () => {
+	test("reads no more than 5 KiB, whether or not the length is declared", async () => {
 		let large = JSON.stringify({ ...DOCUMENT, padding: "x".repeat(6 * 1_024) });
 		let declared = network({
 			serve: () =>
@@ -403,7 +403,7 @@ describe("client ID metadata documents", () => {
 		});
 		expect(await streamed.documents.resolve(ID)).toEqual({
 			kind: "refused",
-			why: `The app's description at ${ID} is larger than 5 KB.`,
+			why: `The app's description at ${ID} is larger than 5 KiB.`,
 		});
 		// It stopped reading at the limit: an endless body is never read to its end.
 		expect(pulled).toBeLessThan(10);
@@ -502,25 +502,45 @@ describe("client ID metadata documents", () => {
 });
 
 describe("keeping client documents", () => {
-	test("keeps a document as long as its cache headers allow, between a minute and a day", () => {
+	test("keeps a document only as long as its cache headers allow, a day at most", () => {
+		let now = Date.parse("Tue, 01 Sep 2026 09:00:00 GMT");
 		let cases: [Record<string, string>, number][] = [
 			[{ "cache-control": "max-age=600" }, 600 * SECOND],
 			[{ "cache-control": "public, max-age=300" }, 300 * SECOND],
 			[{ "cache-control": "max-age=600, s-maxage=900" }, 900 * SECOND],
 			[{ "cache-control": "max-age=600", age: "100" }, 500 * SECOND],
-			[{ "cache-control": "max-age=600", age: "590" }, MINUTE],
-			[{ "cache-control": "max-age=5" }, MINUTE],
-			[{ "cache-control": "max-age=0" }, MINUTE],
-			[{ "cache-control": "max-age=forever" }, MINUTE],
-			[{ "cache-control": "no-store,no-cache,max-age=0" }, MINUTE],
-			[{ "cache-control": "private, max-age=600" }, MINUTE],
+			[{ "cache-control": "max-age=600", age: "590" }, 10 * SECOND],
+			[{ "cache-control": "max-age=600", age: "700" }, 0],
+			[{ "cache-control": "max-age=5" }, 5 * SECOND],
+			[{ "cache-control": "max-age=0" }, 0],
+			[{ "cache-control": "max-age=forever" }, 0],
+			[{ "cache-control": "no-store,no-cache,max-age=0" }, 0],
+			[{ "cache-control": "no-cache, max-age=600" }, 0],
+			[{ "cache-control": "private, max-age=600" }, 0],
 			[{ "cache-control": "max-age=31536000" }, 24 * 60 * MINUTE],
 			[{}, 5 * MINUTE],
-			[{ expires: "Thu, 01 Jan 2099 00:00:00 GMT" }, 5 * MINUTE],
+			[{ expires: "Tue, 01 Sep 2026 09:10:00 GMT" }, 10 * MINUTE],
+			[
+				{ expires: "Tue, 01 Sep 2026 09:10:00 GMT", date: "Tue, 01 Sep 2026 09:08:00 GMT" },
+				2 * MINUTE,
+			],
+			[{ expires: "Tue, 01 Sep 2026 08:00:00 GMT" }, 0],
+			[{ expires: "0" }, 0],
+			[{ "cache-control": "max-age=60", expires: "0" }, MINUTE],
 		];
 		for (let [headers, fresh] of cases) {
-			expect([headers, freshFor(new Headers(headers))]).toEqual([headers, fresh]);
+			expect([headers, freshFor(new Headers(headers), now)]).toEqual([headers, fresh]);
 		}
+	});
+
+	test("fetches a document its headers forbid keeping every time it is asked for", async () => {
+		let { documents, connections } = network({
+			serve: () => json(DOCUMENT, { "cache-control": "no-store, no-cache, max-age=0" }),
+		});
+		for (let round = 0; round < 3; round++) {
+			expect((await documents.resolve(ID)).kind).toBe("client");
+		}
+		expect(connections).toHaveLength(3);
 	});
 
 	test("fetches a document again only once it is stale", async () => {
@@ -704,5 +724,81 @@ describe("the connection a document is fetched over", () => {
 		} finally {
 			server.stop(true);
 		}
+	});
+});
+
+/** A promise and the means to settle it. */
+function deferred<T>() {
+	let settle!: (value: T) => void;
+	let promise = new Promise<T>(resolve => {
+		settle = resolve;
+	});
+	return { promise, settle };
+}
+
+describe("the work fetching documents leaves open", () => {
+	test("asks DNS once for a host whose lookup is still open, even past a fetch's deadline", async () => {
+		let answer = deferred<string[]>();
+		let { documents, lookups } = network({ lookup: () => answer.promise });
+		expect((await documents.resolve(ID)).kind).toBe("unavailable");
+		expect((await documents.resolve(ID)).kind).toBe("unavailable");
+		expect(lookups).toEqual(["editor.example"]);
+		answer.settle([PUBLIC]);
+		await Bun.sleep(1);
+		// Once the lookup has ended, the next fetch asks again.
+		expect(await documents.resolve(ID)).toMatchObject({ kind: "client" });
+		expect(lookups).toEqual(["editor.example", "editor.example"]);
+	});
+
+	test("starts no fetch while 8 lookups and connections are still open", async () => {
+		let hung = new Map<string, ReturnType<typeof deferred<string[]>>>();
+		let { documents, lookups, connections } = network({
+			lookup: host => {
+				let waiting = deferred<string[]>();
+				if (host.startsWith("slow-")) {
+					hung.set(host, waiting);
+					return waiting.promise;
+				}
+				return Promise.resolve([PUBLIC]);
+			},
+			serve: url =>
+				url.hostname.startsWith("stuck-")
+					? new Promise<Response>(() => {})
+					: json({ ...DOCUMENT, client_id: url.href }),
+		});
+		let id = (host: string) => `https://${host}.example/client.json`;
+		let started = await Promise.all(
+			[...["slow-1", "slow-2", "slow-3", "slow-4"], ...["stuck-1", "stuck-2", "stuck-3", "stuck-4"]]
+				.map(host => documents.resolve(id(host))),
+		);
+		expect(started.map(each => each.kind)).toEqual(Array(8).fill("unavailable"));
+		expect(lookups).toHaveLength(8);
+		expect(connections).toHaveLength(4);
+
+		expect(await documents.resolve(id("next"))).toEqual({
+			kind: "unavailable",
+			why: "Chopin is reading too many app descriptions right now.",
+		});
+		expect(lookups).toHaveLength(8);
+
+		let first = hung.get("slow-1.example")!;
+		first.settle(["10.0.0.1"]);
+		await Bun.sleep(1);
+		expect(await documents.resolve(id("next"))).toMatchObject({ kind: "client" });
+	});
+
+	test("answers without waiting for a refused body to be let go", async () => {
+		let { documents } = network({
+			serve: () =>
+				new Response(
+					new ReadableStream({
+						cancel: () => new Promise<void>(() => {}),
+					}),
+					{ status: 404, headers: { "content-type": "application/json" } },
+				),
+		});
+		let started = performance.now();
+		expect((await documents.resolve(ID)).kind).toBe("refused");
+		expect(performance.now() - started).toBeLessThan(150);
 	});
 });
