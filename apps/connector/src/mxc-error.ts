@@ -3,7 +3,7 @@
  * `error`: `{"error":{"code","message","operation","nativeCode","remediation"}}`.
  */
 export type MxcError = {
-	code?: string;
+	code: string;
 	message: string;
 	/** The platform call that failed, such as `IsoSessionOps.RunProcessWithOptionsAsync`. */
 	operation?: string;
@@ -24,22 +24,27 @@ function words(value: unknown) {
 	return typeof value === "string" && value ? value : undefined;
 }
 
-/** The MXC error `line` is, one line of its JSON, if it is one. */
+/**
+ * The MXC error `line` is, if it is one: a line of JSON with the code and message every one has.
+ */
 export function mxcError(line: string): MxcError | undefined {
-	let error: Record<string, unknown> | undefined;
+	let error: unknown;
 	try {
 		error = JSON.parse(line.trim())?.error;
 	} catch {
 		return undefined;
 	}
-	let message = words(error?.message);
-	if (!error || !message) return undefined;
+	if (!error || typeof error !== "object") return undefined;
+	let fields = error as Record<string, unknown>;
+	let code = words(fields.code);
+	let message = words(fields.message);
+	if (!code || !message) return undefined;
 	return {
-		code: words(error.code),
+		code,
 		message,
-		operation: words(error.operation),
-		nativeCode: words(error.nativeCode),
-		remediation: words(error.remediation),
+		operation: words(fields.operation),
+		nativeCode: words(fields.nativeCode),
+		remediation: words(fields.remediation),
 	};
 }
 

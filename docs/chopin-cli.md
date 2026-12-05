@@ -198,4 +198,4 @@ When a document's Planner fails to start repeatedly, Chat displays **Can't start
 | `… has no …`                                                  | Install command did not place the expected executable on `PATH` inside the tools folder.                   |
 | `This machine is already paired with …`                       | `--name` applies only on first pairing; replace the VM or pair a new machine.                              |
 
-Where an agent never started because its sandbox couldn't start it, `… didn't answer ACP initialize` gives MXC's error in full, not cut to 200 characters: what failed, the call that failed and its code (a Windows HRESULT also with its Win32 error, as in `0x8007065f, Win32 error 1631 ERROR_CREATE_FAILED`), and what MXC says to do.
+Where an agent never started because its sandbox couldn't start it, `… didn't answer ACP initialize` gives MXC's error whole (up to 2,000 characters), not cut to 200: what failed, the call that failed and its code (a Windows HRESULT also with its Win32 error, as in `0x8007065f, Win32 error 1631 ERROR_CREATE_FAILED`), and what MXC says to do.

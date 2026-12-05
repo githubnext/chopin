@@ -105,7 +105,7 @@ function fakeWxc(
 			if (options.failWith) {
 				return {
 					code: 1,
-					stdout: JSON.stringify({ error: { message: options.failWith } }),
+					stdout: JSON.stringify({ error: { code: "backend_error", message: options.failWith } }),
 					stderr: "",
 				};
 			}
@@ -114,7 +114,9 @@ function fakeWxc(
 				return {
 					code: 1,
 					stdout: "",
-					stderr: JSON.stringify({ error: { message: "AddUserAsync2 failed", nativeCode: BUSY } }),
+					stderr: JSON.stringify({
+						error: { code: "backend_error", message: "AddUserAsync2 failed", nativeCode: BUSY },
+					}),
 				};
 			}
 			let appId = JSON.parse(readFileSync(args[0]!, "utf8")).isolationSession.provision.appId;
