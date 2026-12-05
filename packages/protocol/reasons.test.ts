@@ -282,5 +282,20 @@ describe("a notice that a session's files were dropped", () => {
 		expect(droppedFiles([{ reason: "changed", path: "/etc/passwd" }])).toBe(
 			"Files it hadn't saved there were dropped: 1 file.",
 		);
+		// A name that would read as another: a right-to-left override, a zero-width space, a line
+		// separator.
+		for (let path of ["invoice\u202Etxt.exe", "re\u200Bport.md", "a\u2028b.md", "a\u2029b.md"]) {
+			expect(droppedFiles([{ reason: "changed", path }])).toBe(
+				"Files it hadn't saved there were dropped: 1 file.",
+			);
+		}
+	});
+
+	test("cuts a long path between characters, never inside one", () => {
+		let path = `${"a".repeat(DROPPED_PATH_CHARS - 2)}😀😀😀.md`;
+		let shown = droppedFiles([{ reason: "changed", path }]).match(/`([^`]*)`/)?.[1] ?? "";
+		expect(Array.from(shown)).toHaveLength(DROPPED_PATH_CHARS);
+		expect(shown).toBe(`${"a".repeat(DROPPED_PATH_CHARS - 2)}😀…`);
+		expect(shown.isWellFormed()).toBe(true);
 	});
 });
