@@ -301,10 +301,12 @@ describe("signed objects", () => {
 		expect(trustedKeys([signer(freshPem()).publicKey]).size).toBe(1);
 	});
 
-	test("refuses as expired at a clock that isn't a number", () => {
+	test("refuses as expired at a clock that isn't a finite number", () => {
 		let key = signer(freshPem());
 		let envelope = key.sign("record", 2_000, {});
-		expect(refusal(envelope, trustedKeys([key.publicKey]), "record", Number.NaN)).toBe("expired");
+		for (let now of [Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
+			expect(refusal(envelope, trustedKeys([key.publicKey]), "record", now)).toBe("expired");
+		}
 	});
 
 	test("purpose and expiry belong to the envelope, so a field can't set them", () => {
