@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
-import { approvedLine, noticeTitle, scopeLine, unseen, usedLine } from "./apps";
+import { approvedLine, noticeTitle, scopeLines, unseen, usedLine } from "./apps";
+import { signedOutLine } from "./sign-out";
 
 import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 
@@ -34,14 +35,13 @@ describe("the new-app notice", () => {
 });
 
 describe("a connected app's lines", () => {
-	test("say what it may do", () => {
-		expect(scopeLine(["documents:read"])).toBe("Can read your documents");
-		expect(scopeLine(["documents:read", "documents:write"])).toBe(
-			"Can read and edit your documents",
-		);
-		expect(scopeLine(["documents:read", "documents:write", "work:start"])).toBe(
-			"Can read and edit your documents, and ask chopin to work and start builds on your AI accounts",
-		);
+	test("say what it may do, in the consent page's words, a line per scope", () => {
+		expect(scopeLines(["documents:read"])).toEqual(["Read your documents and their decisions"]);
+		expect(scopeLines(["work:start", "documents:write", "documents:read"])).toEqual([
+			"Read your documents and their decisions",
+			"Create and edit documents, answer decisions, and set what a document needs",
+			"Ask chopin to work and start builds, on your AI accounts",
+		]);
 	});
 
 	test("say where it was approved and where its answer went", () => {
@@ -81,6 +81,18 @@ describe("a connected app's lines", () => {
 		);
 		expect(usedLine({ ...ATOMIC, lastUsedAt: "2026-08-20T12:00:00.000Z" }, NOW, "en-US")).toBe(
 			"Last used Aug 20",
+		);
+	});
+});
+
+describe("the sign-in page after a sign-out", () => {
+	test("names the apps the sign-out disconnected", () => {
+		expect(signedOutLine([])).toBeUndefined();
+		expect(signedOutLine(["atomic"])).toBe(
+			"Signing out also disconnected atomic, which you approved in this browser. To use it again, connect it again from the app.",
+		);
+		expect(signedOutLine(["atomic", "VS Code", "Claude Code"])).toBe(
+			"Signing out also disconnected 3 apps you approved in this browser: atomic, VS Code, and Claude Code. To use one again, connect it again from the app.",
 		);
 	});
 });

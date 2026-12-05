@@ -1,4 +1,4 @@
-import { PLANNER_NAME } from "@chopin/protocol/planner-name";
+import { SCOPE_WORDS } from "@chopin/protocol/connected-apps";
 
 import type { ConnectedApp, ConnectedAppList } from "@chopin/protocol/connected-apps";
 
@@ -66,14 +66,11 @@ export function unseen(apps: readonly ConnectedApp[]): ConnectedApp[] {
 	return apps.filter(app => !app.acknowledged && !app.thisSession);
 }
 
-/** What the app may do, in one line: "Can read and edit your documents". */
-export function scopeLine(scopes: readonly string[]): string {
-	let documents = scopes.includes("documents:write")
-		? "Can read and edit your documents"
-		: "Can read your documents";
-	return scopes.includes("work:start")
-		? `${documents}, and ask ${PLANNER_NAME} to work and start builds on your AI accounts`
-		: documents;
+/** What the app may do, a line per scope, in the consent page's words and order. */
+export function scopeLines(scopes: readonly string[]): string[] {
+	return Object.entries(SCOPE_WORDS)
+		.filter(([scope]) => scopes.includes(scope))
+		.map(([, words]) => words);
 }
 
 const DAY_MS = 24 * 60 * 60_000;

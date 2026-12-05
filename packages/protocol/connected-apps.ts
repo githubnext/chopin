@@ -3,6 +3,20 @@
  * person approved and when, never a token or code.
  */
 
+import { PLANNER_NAME } from "./planner-name";
+
+/**
+ * What each scope lets an app do, in the words the consent page and Connected apps both show, so a
+ * person reads the same thing where they approve an app and where they review it.
+ */
+export const SCOPE_WORDS: Readonly<Record<string, string>> = {
+	"documents:read": "Read your documents and their decisions",
+	"documents:write": "Create and edit documents, answer decisions, and set what a document needs",
+	"work:start": `Ask ${PLANNER_NAME} to work and start builds, on your AI accounts`,
+	"planner:attach":
+		"Attach as the Planner of documents in repositories you can write to, and run the Planner turns their members start",
+};
+
 /** One app that can act for the person at Chopin's MCP server, and what it may do there. */
 export type ConnectedApp = {
 	/** The grant's ID, which `DELETE /api/oauth/grants/:id` ends. */

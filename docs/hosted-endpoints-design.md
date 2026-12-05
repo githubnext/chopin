@@ -242,7 +242,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 - **Migration:** one migration adds `oauth_clients` (DCR clients and cached CIMD documents) and `oauth_grants` (grant, approving session, scopes, refresh-token hashes, timestamps).
 - **Hashes only:** codes and tokens are stored only as hashes. The one exception is a successor refresh token during its 60-second grace, which is kept envelope-encrypted until its first use or the grace ends.
 
-**Settings.** "Connected apps", a page reached from the account menu, lists each grant (client, scopes, when and from which session it was approved, last use) with **Disconnect**.
+**Settings.** "Connected apps", a page reached from the account menu, lists each grant (app, scopes, when and from which session it was approved, last use) with **Disconnect**.
 
 ### `/mcp` is a protected resource
 
