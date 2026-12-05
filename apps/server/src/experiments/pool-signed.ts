@@ -51,11 +51,15 @@ export const MAX_SIGNED_OBJECT_DEPTH = 32;
 /** A key ID as `signingKeyId` writes it. */
 const KEY_ID = /^[0-9a-f]{16}$/;
 
-/** How deep `value` nests, an object or array counting 1 and its contents more. */
-function depthOf(value: unknown): number {
-	if (typeof value !== "object" || value === null) return 0;
+/**
+ * Whether `value` nests deeper than `limit`, an object or array counting 1 and its contents more. It
+ * looks no deeper than `limit` + 1, so its own depth never depends on the input's.
+ */
+function nestsDeeperThan(value: unknown, limit: number): boolean {
+	if (typeof value !== "object" || value === null) return false;
+	if (limit === 0) return true;
 	let inner = Array.isArray(value) ? value : Object.values(value);
-	return 1 + inner.reduce<number>((deepest, item) => Math.max(deepest, depthOf(item)), 0);
+	return inner.some(item => nestsDeeperThan(item, limit - 1));
 }
 
 /** A signed object as it travels. */
@@ -206,7 +210,7 @@ export function signer(pem: string): Signer {
 				throw new TypeError("purpose and expiresAt are the envelope's, not a field");
 			}
 			let object = { ...fields, purpose, expiresAt };
-			if (depthOf(object) > MAX_SIGNED_OBJECT_DEPTH) {
+			if (nestsDeeperThan(object, MAX_SIGNED_OBJECT_DEPTH)) {
 				throw new TypeError(`A signed object nests at most ${MAX_SIGNED_OBJECT_DEPTH} deep`);
 			}
 			let payload = Buffer.from(canonicalJson(object), "utf8");
@@ -319,7 +323,7 @@ export function verifySigned(
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		return refuse("malformed", "The signed object's payload isn't an object");
 	}
-	if (depthOf(parsed) > MAX_SIGNED_OBJECT_DEPTH) {
+	if (nestsDeeperThan(parsed, MAX_SIGNED_OBJECT_DEPTH)) {
 		return refuse("malformed", "The signed object's payload nests too deep");
 	}
 	let canonical: string | undefined;
