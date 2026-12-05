@@ -110,15 +110,26 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				}),
 		);
 	}
-	deleteReplaced(machineId: string, tokenHash: Uint8Array) {
-		return this.run("remove a machine's Planner credentials of a replaced token", async () => {
-			let removed = await this.sql<{ machineId: string }[]>`
-				DELETE FROM planner_credentials
-				WHERE machine_id = ${machineId} AND machine_token_hash IS DISTINCT FROM ${tokenHash}
-				RETURNING machine_id AS "machineId"
-			`;
-			return removed.length;
-		});
+	deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array) {
+		return this.run(
+			"remove a machine's Planner credentials of a replaced token",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let [held] = await transaction<{ id: string }[]>`
+					SELECT id FROM machines
+					WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
+					FOR SHARE
+				`;
+					if (!held) return 0;
+					let removed = await transaction<{ machineId: string }[]>`
+					DELETE FROM planner_credentials
+					WHERE machine_id = ${machineId} AND machine_token_hash IS DISTINCT FROM ${tokenHash}
+					RETURNING machine_id AS "machineId"
+				`;
+					return removed.length;
+				}),
+		);
 	}
 	deleteExpired(now: Date) {
 		return this.run("remove expired Planner credentials", async () => {

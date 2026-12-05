@@ -119,7 +119,7 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				let current = credential(later(900), { machineTokenHash: token });
 				expect(await storage.plannerCredentials.put(current)).toBe(true);
 				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
-				expect(await storage.plannerCredentials.deleteReplaced(machineId, token)).toBe(2);
+				expect(await storage.plannerCredentials.deleteReplaced(lease, machineId, token)).toBe(2);
 				expect(await storage.plannerCredentials.find(replaced.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.find(current.digest, AT)).toEqual(current);
 
@@ -150,6 +150,31 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.deleteForMachine(successor, machineId, channelId))
 					.toBe(1);
 				expect(await storage.plannerCredentials.find(fresh.digest, AT)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("late token replacement cleanup leaves the current token's Planner credential usable", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { machineId, credential, replace } = await paired(storage);
+				let former = await testLease(storage);
+				let replaced = await replace();
+				let older = credential(later(900), { machineTokenHash: replaced });
+				expect(await storage.plannerCredentials.put(older)).toBe(true);
+				let current = await replace();
+				let fresh = credential(later(900), { machineTokenHash: current });
+				expect(await storage.plannerCredentials.put(fresh)).toBe(true);
+
+				expect(await storage.leases.release(former)).toBe(true);
+				let lease = (await storage.leases.acquire(former.name, id("successor"), 60_000))!;
+				await expect(storage.plannerCredentials.deleteReplaced(former, machineId, current))
+					.rejects.toMatchObject({ failure: "conflict" });
+				expect(await storage.plannerCredentials.deleteReplaced(lease, machineId, replaced)).toBe(0);
+				expect(await storage.plannerCredentials.find(fresh.digest, AT)).toEqual(fresh);
+				expect(await storage.plannerCredentials.deleteReplaced(lease, machineId, current)).toBe(1);
+				expect(await storage.plannerCredentials.find(older.digest, AT)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

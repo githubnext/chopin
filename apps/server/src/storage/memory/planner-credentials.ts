@@ -77,7 +77,9 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		}
 		return removed;
 	}
-	async deleteReplaced(machineId: string, tokenHash: Uint8Array) {
+	async deleteReplaced(lease: Lease, machineId: string, tokenHash: Uint8Array) {
+		this.deps.assertLease(lease);
+		if (!this.deps.machineHolds(machineId, tokenHash)) return 0;
 		let removed = 0;
 		for (let [key, value] of this.#credentials) {
 			if (
