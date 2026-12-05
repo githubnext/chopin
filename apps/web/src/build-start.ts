@@ -1,6 +1,6 @@
 import { ApiError } from "./api";
 
-import type { ImplementationSnapshot } from "@chopin/protocol/implementation";
+import type { BuildRequest, ImplementationSnapshot } from "@chopin/protocol/implementation";
 
 export function implementationEndpoint(room: string): string {
 	return `/api/channels/${encodeURIComponent(room)}/implementation`;
@@ -27,18 +27,18 @@ function noMachine(error: unknown): boolean {
 /**
  * Approve the snapshot's tasks and start building them on the server's pool.
  *
- * The one place the browser starts a build. `no-machine` means no machine could take it; any
- * other refusal throws.
+ * The one place the browser starts a build. It answers with the build the server queued, or
+ * `no-machine` where no machine could take it; any other refusal throws.
  */
 export async function startBuild(
 	room: string,
 	snapshot: ImplementationSnapshot,
-): Promise<"started" | "no-machine"> {
+): Promise<{ started: string } | "no-machine"> {
 	let graph = snapshot.graph;
 	if (!graph) throw new ApiError("There are no tasks to build", 409);
 	// The server puts it in the pool's line.
 	try {
-		await implementationResponse(
+		let build = await implementationResponse<BuildRequest>(
 			await fetch(implementationEndpoint(room), {
 				method: "POST",
 				headers: { "content-type": "application/json" },
@@ -50,7 +50,7 @@ export async function startBuild(
 				}),
 			}),
 		);
-		return "started";
+		return { started: build.id };
 	} catch (error) {
 		if (noMachine(error)) return "no-machine";
 		throw error;
@@ -75,13 +75,17 @@ export async function stopBuild(room: string, id: string): Promise<void> {
 	);
 }
 
-/** Build the edits since the last build onto its pull requests, on the viewer's own agent. */
-export async function rebuildChanges(room: string): Promise<void> {
-	await implementationResponse(
+/**
+ * Build the edits since the last build onto its pull requests, on the viewer's own agent. Answers
+ * with the build of the changes the server queued.
+ */
+export async function rebuildChanges(room: string): Promise<string> {
+	let build = await implementationResponse<{ id: string }>(
 		await fetch(`${implementationEndpoint(room)}/rebuild`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: "{}",
 		}),
 	);
+	return build.id;
 }

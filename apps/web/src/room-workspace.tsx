@@ -207,6 +207,9 @@ type ManagedHello = Session.Hello & { archivedAt?: string; canManage: boolean };
 type ManagedChannel = Session.Channel & { archivedAt?: string; canManage: boolean };
 type ManagedAccess = Session.Access & { canManage: boolean };
 type WorkspaceMetadata = DocumentMetadata;
+/** What asked for the document's machine from this page: a message, a comment, Build, or Retry. */
+type MachineAsk = "chat" | "comment" | "build" | "retry";
+const NO_ASKS: ReadonlySet<MachineAsk> = new Set();
 
 // Lives here rather than in `title-edit.ts` to keep it out of the initial bundle.
 function claimTitleEdit(id: string): TitleEdit | undefined {
@@ -665,16 +668,27 @@ export function RoomWorkspace(
 	// Chat's composer, a comment sent to chopin (its `thread`), Build, or Retry on the session strip.
 	// The machine light shows only after one, never because the page opened, reconnected or the
 	// document was edited, and the ask ends once the session runs, or its strip warns or fails.
-	let [ask, setAsk] = useState<{ thread?: string }>();
+	// Each kind of ask stands until its own action fails, or the session runs, warns or fails.
+	let [asks, setAsks] = useState<ReadonlySet<MachineAsk>>(NO_ASKS);
 	// The thread whose reply draws the light for a comment's ask, kept through the ready ring.
 	let [askedThread, setAskedThread] = useState<string>();
-	let askMachine = useCallback((thread?: string) => {
-		setAsk(thread ? { thread } : {});
+	let askMachine = useCallback((kind: MachineAsk, thread?: string) => {
+		setAsks(current => new Set(current).add(kind));
 		if (thread) setAskedThread(thread);
 	}, []);
-	let endAsk = useCallback(() => setAsk(undefined), []);
+	let endAsk = useCallback((kind: MachineAsk) => {
+		setAsks(current => {
+			if (!current.has(kind)) return current;
+			let next = new Set(current);
+			next.delete(kind);
+			return next;
+		});
+	}, []);
+	let askChat = useCallback(() => askMachine("chat"), [askMachine]);
+	let endChatAsk = useCallback(() => endAsk("chat"), [endAsk]);
+	let asked = asks.size > 0;
 	useEffect(() => {
-		setAsk(undefined);
+		setAsks(NO_ASKS);
 		setAskedThread(undefined);
 	}, [room]);
 	let [chatSendAcks, setChatSendAcks] = useState<{ wire?: Wire; enabled: boolean }>({
@@ -887,15 +901,17 @@ export function RoomWorkspace(
 	}, [roomRunner]);
 	let sessionTone = session.status?.tone;
 	let sessionRuns = attachment?.state === "attached";
+	// The ask ends once the session runs or its machine is ready, and when its strip turns to a
+	// warning or a failure. One made over a strip that already warns (Retry, or a message while new
+	// starts are paused) stands until the session moves on.
 	useEffect(() => {
-		if (!ask) return;
-		if (
-			sessionRuns || livePhase === "ready" || sessionTone === "warning" || sessionTone === "danger"
-		) {
-			setAsk(undefined);
-		}
-	}, [ask, sessionRuns, livePhase, sessionTone]);
-	useEffect(() => threads.onAsk(thread => askMachine(thread)), [threads, askMachine]);
+		if (asked && (sessionRuns || livePhase === "ready")) setAsks(NO_ASKS);
+	}, [asked, sessionRuns, livePhase]);
+	let sessionFailing = sessionTone === "warning" || sessionTone === "danger";
+	useEffect(() => {
+		if (sessionFailing) setAsks(NO_ASKS);
+	}, [sessionFailing]);
+	useEffect(() => threads.onAsk(thread => askMachine("comment", thread)), [threads, askMachine]);
 	// A comment sent to chopin lights its reply's edge too, with the same words in the strip.
 	let commentLight = useMachineLight(
 		machineLight({
@@ -903,7 +919,7 @@ export function RoomWorkspace(
 			tone: sessionTone,
 			arrived: sessionRuns,
 			connected: status === "connected",
-			asked: !!ask?.thread,
+			asked: asks.has("comment"),
 		}),
 	);
 	useEffect(() => threads.lightReply(askedThread, commentLight), [
@@ -926,16 +942,17 @@ export function RoomWorkspace(
 		room,
 		userId,
 		wire,
+		onRefused: () => endAsk("build"),
 	});
 	// Build plan, Retry after a stopped build and building the changes are each the person's ask.
 	let build = {
 		...planBuild,
 		press: () => {
-			askMachine();
+			askMachine("build");
 			planBuild.press();
 		},
 		rebuild: () => {
-			askMachine();
+			askMachine("build");
 			planBuild.rebuild();
 		},
 	};
@@ -2296,7 +2313,7 @@ export function RoomWorkspace(
 										...(session.retry
 											? {
 												onRetry: () => {
-													askMachine();
+													askMachine("retry");
 													session.retry!();
 												},
 											}
@@ -2312,14 +2329,14 @@ export function RoomWorkspace(
 										os: runner.runner.os,
 										fixed: !!runner.runner.fixed,
 										phase: livePhase,
-										asked: !!ask,
+										asked,
 										onChooseOs: chooseOs,
 										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
 									}
 									: undefined}
 								onTranscript={setTranscriptFacts}
-								onAsk={askMachine}
-								onAskEnded={endAsk}
+								onAsk={askChat}
+								onAskEnded={endChatAsk}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}
 								onOpenChild={presentation.onChildOpen}
 								connected={status === "connected"}
@@ -2524,7 +2541,11 @@ export function RoomWorkspace(
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
 								placement={placement}
-								runner={{ phase: livePhase, connected: status === "connected", asked: !!ask }}
+								runner={{
+									phase: livePhase,
+									connected: status === "connected",
+									...(build.requested ? { requested: build.requested } : {}),
+								}}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}
