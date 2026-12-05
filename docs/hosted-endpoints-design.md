@@ -456,7 +456,12 @@ What changes is where the token goes. The signer mints it per installation, repo
 **Push (`pushBranches`).** The proxy reads `git-receive-pack`'s pkt-line command list (`<old> <new> <ref>` per line) and decides each command by the [ref policy](#the-ref-policy). It never forwards the client's pack straight to a branch:
 
 1. **Stage.** It pushes the pack to GitHub under a non-branch ref, `refs/chopin/staging/<launch>/<n>`. That ref runs no workflow.
-2. **Check workflows.** For each command, it compares the tree object ID of `.github/workflows` at `new` with the one at the default branch's tip, at the ref's current tip, or at the launch's base branch. It reads them through the Git trees API, which is exact and has no cap. A command whose tree differs from all three is refused unless the repository's workflow edits were allowed. Accepting the ref's own tip and the base branch keeps legitimate work on a long-lived release branch, whose workflows differ from the default branch's.
+2. **Check workflows.** For each command, it compares the tree object ID of `.github/workflows` at `new` with a few accepted trees. It reads them through the Git trees API, which is exact and has no cap. A command whose tree matches none is refused unless the repository's workflow edits were allowed. The accepted trees are:
+   - the default branch's tip;
+   - the launch's **base branch**, if it is the default branch or a branch GitHub reports as protected. The base is the branch Chopin recorded when the launch started (the build's or the Planner's base), never a value the client sends, and always resolved as `refs/heads/<name>`. A client can't make a fork pull request's head (`refs/pull/N/head`) or a person's unprotected branch count. Nor can it re-push a tree that a lower-privileged actor, such as Dependabot, pushed with lesser secrets, so that it runs with the App's;
+   - the ref's own current tip, but only for a ref the document owns or one in its `prBranches`, whose tip is the document's own commit or a person's.
+
+   This keeps legitimate work on a long-lived release branch, which is normally protected and whose workflows differ from the default branch's.
 3. **Forward.** It sends the client's own commands to GitHub as a push with no pack, so GitHub's compare-and-swap on `old` still applies. A `prBranches` fast-forward goes as the `force: false` PATCH instead.
 4. **Clean up.** It deletes the staging ref, reads GitHub's report-status, and answers the client for the refs the client named.
 
@@ -508,6 +513,8 @@ Why the policy is built this way:
 
 - **Fast-forwards can't be seen in the command list.** Whether a push fast-forwards depends on the pack that follows the list ([gitprotocol-pack](https://git-scm.com/docs/gitprotocol-pack)), and GitHub doesn't refuse a non-fast-forward without branch protection. So the proxy decides from compare-and-swap ownership, which the list alone carries, and leaves fast-forward checks on other branches to GitHub's `force: false`.
 - **Staging refs.** `refs/chopin/` is outside `refs/heads/`, so a client can't push there: the first row refuses it. The `PATCH` always moves the client's ref to the client's own `new`.
+  - **Swept.** A staging ref lives for one push, and the proxy deletes it at the end. A sweep deletes any left behind by a crash: those older than 10 minutes, and all of them when the proxy starts.
+  - **Still visible while it lives.** GitHub Actions starts no run for it (probed), but the ref is advertised to `git ls-remote` and to mirror fetches (`+refs/*:refs/*`). A `push` webhook may still reach integrations outside Actions; most CI systems build only branches and tags, but Chopin can't check every integration. This is stated as a [remaining risk](#remaining-risks), and the namespace is documented so an integration can ignore `refs/chopin/`.
 - **The cases this covers** (model-checked against invariants 4a–4d):
   - A document that deletes its branch loses it.
   - A person or another document that recreates or moves the branch makes the document's `old` stale, so the document can't rewind it.
@@ -741,9 +748,16 @@ Devin comes first because it is the reference for hosted machines. The others fi
   - set the default `GITHUB_TOKEN` to read-only, raising it in a workflow only where needed ([`permissions`](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions));
   - follow GitHub's [security hardening for GitHub Actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions);
   - add a ruleset on the default branch that closes both of `GITHUB_TOKEN`'s paths, its pushes and its merges. The strongest form restricts updates to bypass actors that exclude GitHub Actions. Requiring an approving review works only with the repository's "Allow GitHub Actions to create and approve pull requests" setting off, and Chopin's own App holds `pull_requests: write` through phase 5. GitHub doesn't document that an App's approval is excluded from the required count, so prefer the restrict route, or require a code owner's review, since code owners are people and teams. A ruleset can't target one actor: it applies to everyone not on its bypass list. Refusing pushes alone isn't enough, because a workflow's token with `contents: write` and `pull-requests: write` can still merge a pull request. This closes the default branch only.
-  - for the other branches, optionally add a ruleset on every branch that restricts updates to bypass actors: Chopin's App and the people who work there, by repository role, and not GitHub Actions. A triggered workflow then can't write another document's branch either.
+  - for the other branches, optionally add a ruleset on every branch that restricts updates to bypass actors, and not GitHub Actions. The bypass list must hold Chopin's App, the people who work there (by repository role), and every other automation that pushes branches, such as Dependabot and release bots, or the ruleset blocks them too. A triggered workflow then can't write another document's branch either.
 
   `/chopin doctor` and Chopin's repository warnings check for it. They flag a default `GITHUB_TOKEN` that can write, and any workflow on the default branch that a push to another branch, a `pull_request` or a `pull_request_target` triggers with write permissions or write secrets. The Copilot cloud agent avoids this by not running workflows until a person approves; GitHub offers that only to its own agent.
+- **Code that existing workflows run, outside `.github/workflows`.** The staging check compares only the `.github/workflows` tree. Existing workflows also run:
+  - build scripts;
+  - local composite actions (`.github/actions/**`, or any `uses: ./path`);
+  - reusable workflows referenced from outside `.github/workflows`.
+
+  A launch may change any of these, and an existing workflow then runs the change with its own secrets. That is part of the poisoned-pipeline residual above, and the same advice applies.
+- **Staging refs seen outside Actions.** For the seconds a staging ref lives, it is visible to `git ls-remote` and mirror fetches, and a `push` webhook may reach integrations outside GitHub Actions. An integration that builds every ref would build the staged commit. Most build only branches and tags, and the namespace (`refs/chopin/`) is documented so others can ignore it.
 - **Workflow edits where a repository's edits were allowed (D4).** A pushed workflow raises its own `GITHUB_TOKEN` through `permissions:`, up to what the organization allows, and reads every repository-level secret. Only whoever runs Chopin can allow it today (`GITHUB_APP_WORKFLOW_REPOSITORIES`), at a repository admin's request, and the docs say what it allows.
 - **The interim pull-request token (phases 4–5).** It reaches every pull request in the repository, as listed above, until phase 5.
 - **`github.com` on the sandbox allow list (D7).** A host allow list can't enforce reads only, and `github.com` accepts writes from any token. An agent could still copy data to _an attacker's_ repository with the attacker's own token, as `sandbox-policy.ts` already says. Devin accepts the same exposure: its machines have no network policy unless a security profile sets one.
@@ -897,7 +911,11 @@ Each phase's pull request includes at least these tests. They exercise the publi
   - a recreation at the same commit ends the earlier owner's record and `prBranches` entry;
   - a push whose answer is lost records nothing, and the document's next push to that ref is refused as not its branch;
   - a command whose `new` has a `.github/workflows` tree different from the default branch's tip, the ref's tip and the base branch's is refused unless edits are allowed. That holds whether `new` is a new commit, an existing one, or a new one stacked on an existing workflow commit;
-  - a long-lived release branch's own workflows are accepted;
+  - a long-lived release branch's own workflows are accepted when it is the launch's recorded base and protected;
+  - a base branch that isn't the default branch or protected adds no accepted tree;
+  - a base named by the client, or outside `refs/heads/`, is ignored: Chopin's recorded base is used;
+  - a ref's own tip counts only for a ref the document owns or one in its `prBranches`;
+  - a staging ref older than 10 minutes is swept;
   - a push that GitHub refuses for a workflow file prints the line that says how an admin allows it;
   - LFS downloads pass and LFS uploads are refused.
 - Limits and transport:
@@ -1037,7 +1055,7 @@ Invariants marked **(checked)** were model-checked, and the one marked **(re-che
    - a fast-forward of a branch in `prBranches(doc)`, made through GitHub's `force: false`.
    - 4a. **No commit anyone else pushed is dropped (model check in progress).** `owned(doc, ref)` is recorded only on GitHub's `ok` for that ref, never after a lost answer. It is removed by the document's own delete and by any other document's creation of that ref. A rewind or delete is forwarded only when the ref's tip is the document's own last push, so whatever a person or another document pushed on top of it is never dropped.
    - 4b. **`prBranches(doc)` grows only from the document's own pull requests:** those `open_pull_request` opened for it, or whose head it owns. Another document's creation of the ref, or the document's own delete, takes it out. This is covered by 4a's check, which includes the `force: false` fast-forwards made through `prBranches`; it has no invariant of its own.
-   - 4c. **No workflow commit new to GitHub reaches it through a launch** unless the repository's workflow edits were allowed (checked, for commits new to GitHub). This holds for the VM's token from phase W, and for the proxy's. A branch pointed at, or built on top of, a workflow commit GitHub already has is refused by the proxy's staging check from phase 3, and is a remaining risk before it.
+   - 4c. **No workflow commit new to GitHub reaches it through a launch** unless the repository's workflow edits were allowed (checked, for commits new to GitHub). This holds for the VM's token from phase W, and for the proxy's. A branch pointed at, or built on top of, a workflow commit GitHub already has is refused by the proxy's staging check from phase 3 (checked, on a small model), and is a remaining risk before it.
    - 4d. **End to end, a launch never causes a write to the default branch or to another document's branch (checked, under an assumption).** That includes writes through workflows it triggers, as long as no workflow that a non-default branch's push or a same-repository pull request triggers has write permissions or write secrets. A ruleset on the default branch that closes both of `GITHUB_TOKEN`'s paths, its pushes and its merges, makes the default-branch half hold without that assumption. The other-document half still needs it, unless a ruleset on every branch keeps GitHub Actions off its bypass list (see [Remaining risks](#remaining-risks)). Both ruleset cases are being checked in the model, with a workflow that writes another branch.
 5. **Revocation (checked).**
    - After `EndLaunch(l)` or `RevokeMachine(m)` commits, no `Use` of a token of `l` or `m` is accepted.
