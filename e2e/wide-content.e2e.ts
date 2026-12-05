@@ -234,6 +234,39 @@ test("a wide flowchart on a phone opens fitted and offers its full-screen readin
 	await expectNoHorizontalOverflow(page);
 });
 
+test("a diagram that fits legibly never shows Actual size, not even on its first frame", async ({ join, page, seed }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	// Read the controls as the commit that draws the diagram ends: what the next frame would paint,
+	// before anything React runs after painting.
+	await page.addInitScript(() => {
+		let drawn: boolean[] = [];
+		Object.assign(window, { diagramFirstFrames: drawn });
+		new MutationObserver((_, observer) => {
+			if (!document.querySelector(".plan-diagram svg")) return;
+			observer.disconnect();
+			drawn.push(
+				[...document.querySelectorAll("button")].some(button =>
+					/Actual size|Fit diagram to width/.test(button.textContent ?? "")
+				),
+			);
+		}).observe(document, { childList: true, subtree: true });
+	});
+	await seed(
+		"# Small\n\n```mermaid\nflowchart LR\n\tA[Ask] --> B[Answer]\n```\n\nAfter the diagram.\n",
+	);
+	await join("ana");
+
+	await expect(content(page).getByRole("region", { name: "Diagram preview" })).toHaveAttribute(
+		"data-fit",
+		"",
+	);
+	await expect.poll(() =>
+		page.evaluate(() => (window as { diagramFirstFrames?: boolean[] }).diagramFirstFrames)
+	)
+		.toEqual([false]);
+	await expect(content(page).getByRole("button", { name: "Actual size" })).toHaveCount(0);
+});
+
 test("a reader's Actual size holds while a desktop window is resized", async ({ join, seed }) => {
 	await seed(`# Delivery\n\n${FLOW}\nThen it ships.\n`);
 	let page = await join("ana", { viewport: { width: 1280, height: 900 } });

@@ -724,7 +724,8 @@ export function Diagram({ id, html, stale }: { id: string; html: string; stale: 
 		[expanded, html, id],
 	);
 
-	useEffect(() => {
+	// Measured before the first paint, so a drawing that fits never shows a control it doesn't need.
+	useLayoutEffect(() => {
 		let element = region.current;
 		let svg = element?.querySelector("svg");
 		if (!element || !svg) return;
