@@ -6,7 +6,9 @@
 	"scripts": {
 		"dev": "vite",
 		"build": "vite build",
+		"build:design-audit": "VITE_DESIGN_AUDIT=on VITE_MESSAGE_ANALYSIS=on VITE_CHILD_MOTION_TOGGLE=on vite build --outDir ../../e2e/.scratch/design-audit-client --emptyOutDir",
 		"preview": "vite preview",
+		"preview:design-audit": "vite preview --outDir ../../e2e/.scratch/design-audit-client --host 127.0.0.1 --strictPort",
 		"types": "tsgo --noEmit --skipLibCheck"
 	},
 	"dependencies": {
