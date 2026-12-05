@@ -887,6 +887,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * leased.
 	 */
 	let runnerStates: Map<string, RunnerState> | undefined;
+	/**
+	 * Each pool machine's OS as its labels last said, from storage as runners are read and from each
+	 * connection since: what a runner's release time is read from while its machine is away.
+	 */
+	let knownOs = new Map<string, RunnerOs>();
 	let poolRunnersRead: Promise<void> | undefined;
 	function readPoolRunners() {
 		poolRunnersRead ??= (async () => {
@@ -900,6 +905,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
+				let labels = poolLabels(machine.capabilities);
+				if (labels.ok) knownOs.set(machine.id, labels.labels.os);
 				if (machine.plannerTurn !== undefined) {
 					plannerTurns.set(machine.id, {
 						n: machine.plannerTurn,
@@ -1062,16 +1069,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
 	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
 	/**
-	 * How long a pool machine's runner stays with nothing of its document to do before it is released
-	 * (`releaseMsFor`), by the OS its labels say, as its connector last said (or storage, while it is
-	 * away). One whose labels say no OS, which nothing is ever placed on, waits as a Windows runner.
+	 * How long a pool machine's runner stays with nothing of its document to do before it is released:
+	 * the operator's time where one is set, else its OS's (`releaseMsFor`), as its connection's labels
+	 * say, or as they last said while it is away (`knownOs`). One whose labels never said an OS, which
+	 * nothing is ever placed on, waits as a Windows runner. Read at once, with no wait, so a runner's
+	 * step decides on the state its caller saw.
 	 */
-	async function runnerReleaseMs(machineId: string): Promise<number> {
-		let found = poolLabels(
-			connections.newest(machineId)?.about?.capabilities
-				?? (await auth.storage.machines.get(machineId))?.capabilities,
-		);
-		return releaseMsFor(found.ok ? found.labels.os : "windows", options.poolRunnerReleaseMs);
+	function runnerReleaseMs(machineId: string): number {
+		if (options.poolRunnerReleaseMs !== undefined) return options.poolRunnerReleaseMs;
+		let found = poolLabels(connections.newest(machineId)?.about?.capabilities);
+		if (found.ok) knownOs.set(machineId, found.labels.os);
+		return releaseMsFor(knownOs.get(machineId) ?? "windows");
 	}
 	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
@@ -1083,7 +1091,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		event: RunnerEvent,
 	): Promise<RunnerEffect[] | false> {
-		let releaseMs = await runnerReleaseMs(machineId);
+		let releaseMs = runnerReleaseMs(machineId);
 		let from = runnerOf(machineId);
 		let now = auth.clock();
 		let { state, effects } = step(from, event, now.getTime(), releaseMs);
@@ -2422,6 +2430,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
 	 */
 	async function plannersIdle() {
+		// How long each document may go unused is read first: from here to its Planner's stop, a
+		// document is judged on what holds now, with no wait between its checks and its stop.
+		let idleTimes = new Map<string, number>();
+		for (let documentId of Array.from(inUse.keys())) {
+			idleTimes.set(documentId, await plannerIdleMs(documentId));
+		}
 		let now = auth.clock().getTime();
 		for (let [documentId, seen] of inUse) {
 			let attached = options.attachments?.();
@@ -2432,8 +2446,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				inUse.set(documentId, now);
 				continue;
 			}
-			let idleMs = await plannerIdleMs(documentId);
-			if (now - seen < idleMs || unsavedOnRunner(documentId)) continue;
+			// One first used while those were read waits for the next sweep.
+			let idleMs = idleTimes.get(documentId);
+			if (idleMs === undefined || now - seen < idleMs || unsavedOnRunner(documentId)) continue;
 			if (plannerRequests.has(documentId)) {
 				if ((await auth.storage.chatQueue.list(documentId)).length > 0) continue;
 				if (inUse.get(documentId) !== seen) continue;

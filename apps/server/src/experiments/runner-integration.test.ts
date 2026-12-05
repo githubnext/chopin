@@ -2394,6 +2394,109 @@ describe("a runner's sleep, as a Devin session's", () => {
 	);
 });
 
+/**
+ * Holds the next read of `documentId`'s record until `release` is called, as a slow storage would:
+ * `held` settles once a read waits there.
+ */
+function holdNextRead(env: Awaited<ReturnType<typeof poolServer>>, documentId: string) {
+	let read = env.storage.channels.get.bind(env.storage.channels);
+	let release!: () => void;
+	let gate = new Promise<void>(resolve => {
+		release = resolve;
+	});
+	let reached!: () => void;
+	let held = new Promise<void>(resolve => {
+		reached = resolve;
+	});
+	let armed = true;
+	env.storage.channels.get = async (id: string) => {
+		if (armed && id === documentId) {
+			armed = false;
+			reached();
+			await gate;
+		}
+		return read(id);
+	};
+	return { held, release };
+}
+
+describe("a sweep that waits on storage for a document's idle time", () => {
+	const LINUX = "os:linux,arch:x64,size:8";
+
+	it("never cuts a turn that starts while it waits", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await env.connectPool("pool-1", LINUX);
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await machine.poll([])).planners).toHaveLength(1);
+			// Its client can't say whether its turns are saved, so a running turn alone keeps it.
+			let link = await machine.backend();
+			await link.next("attached");
+			await machine.poll([env.channel.id]);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s1", {
+				channelId: env.channel.id,
+				isolated: false,
+			});
+			await started;
+			// Nobody has used the document for longer than a Linux runner's 5 minutes.
+			env.advance(5 * 60_000 + 1_000);
+			let read = holdNextRead(env, env.channel.id);
+			let sweep = env.runtime.sweep();
+			await read.held;
+			// A turn starts, and reaches the machine, while the sweep waits on storage.
+			let handle = await session.doPromptTurn({
+				prompt: "work",
+				skills: [],
+				tools: [],
+				emit: () => {},
+			});
+			let done = Promise.resolve(handle.done).then(
+				() => "finished",
+				(error: Error) => error.message,
+			);
+			let { turn: id } = await link.next("turn");
+			read.release();
+			await sweep;
+			link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+			expect(await done).toBe("finished");
+			expect(env.runtime.runnerState(machine.id)).toMatchObject({ vm: "open" });
+		} finally {
+			await env.cleanup();
+		}
+	}, 60_000);
+
+	it("keeps the runner of a document opened again while it waits", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await env.connectPool("pool-1", LINUX);
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await machine.poll([])).planners).toHaveLength(1);
+			// The Planner attaches 4 minutes on, so its runner has been idle for less than its 5 minutes
+			// when the document has gone unused for longer.
+			env.advance(4 * 60_000);
+			let link = await machine.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await machine.poll([env.channel.id]);
+			env.advance(60_000 + 1_000);
+			let read = holdNextRead(env, env.channel.id);
+			let sweep = env.runtime.sweep();
+			await read.held;
+			// Someone opens the document while the sweep waits on storage.
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			read.release();
+			await sweep;
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(machine.id)).toMatchObject({ vm: "open" });
+			expect(env.runtime.runnerState(machine.id).closeWhy).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	}, 60_000);
+});
+
 describe("an unused document's Planner with files it hasn't saved", () => {
 	type Env = Awaited<ReturnType<typeof poolServer>>;
 	/** What the Planner's client names as not saved, unless a test names other things. */

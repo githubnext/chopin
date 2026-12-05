@@ -27,7 +27,7 @@ The server reads these pool settings from its environment:
 | `POOL_DEFAULT_NEEDS`                 | `os:linux` | Comma-separated capability labels added when a document names none of that kind.                                       |
 | `POOL_PLANNERS_PER_USER`             | unset      | Optional max concurrent Planners per person (1–100).                                                                   |
 | `POOL_RUNS_PER_USER`                 | unset      | Optional max concurrent builds and investigations per person (1–100).                                                  |
-| `POOL_RUNNER_RELEASE_MINUTES`        | unset      | Idle minutes (5–120) before any runner with its Planner saved is released. Unset: Linux 5, Windows 30.                 |
+| `POOL_RUNNER_RELEASE_MINUTES`        | unset      | Idle minutes (5–120) before Chopin releases any runner with its Planner saved. Unset: Linux 5, Windows 30.             |
 | `CHOPIN_POOL_ATTESTATION_TENANT`     | unset      | Microsoft Entra tenant ID for Azure VM managed-identity pairing (set with the next four, or none).                     |
 | `CHOPIN_POOL_ATTESTATION_AUDIENCE`   | unset      | Token audience requested from the Azure Instance Metadata Service (IMDS), for example `https://management.azure.com/`. |
 | `CHOPIN_POOL_ATTESTATION_RESOURCES`  | unset      | Comma-separated allowed Azure resource group or Flexible Virtual Machine Scale Sets (VMSS) IDs.                        |
