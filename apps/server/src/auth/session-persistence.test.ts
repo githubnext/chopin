@@ -464,8 +464,8 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
 	});
 
-	it("asks GitHub about at most the three newest other logins of a person, and takes three refused as their refusal", async () => {
-		let { storage, clock, advance, github, laptop, writer } = await laptopAndPhone();
+	it("asks GitHub about at most three other logins of a person, newest first, and with one left unasked ends the refused login alone", async () => {
+		let { storage, clock, advance, github, laptop, phone, writer } = await laptopAndPhone();
 		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
 		for (let name of ["tablet", "desktop", "studio"]) {
 			advance(60_000);
@@ -473,10 +473,29 @@ describe("encrypted hosted sessions", () => {
 		}
 		let taking = writer();
 		expect(await taking.restoreSealed()).toBe(5);
-		github.revokeAuthorization();
+		// The leaving writer lost what GitHub answered for the laptop and the three newest: only the
+		// phone, the oldest, still holds tokens GitHub takes.
+		for (let name of ["laptop", "tablet", "desktop", "studio"]) await github.refresh(`ghr_${name}`);
 		advance(60 * 60_000);
 		expect(await taking.resolve(laptop.id)).toBeUndefined();
 		expect(github.checked).toEqual(["ghu_studio", "ghu_desktop", "ghu_tablet"]);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect((await taking.resolve(phone.id))?.access.token).toBe("ghu_rotated_1");
+	});
+
+	it("records GitHub refusing a person from three other logins it refused, though they signed in on those after the refused one", async () => {
+		let { storage, clock, advance, github, laptop, writer } = await laptopAndPhone();
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		for (let name of ["tablet", "desktop"]) {
+			advance(60_000);
+			await leaving.issue("U_test", github.grant(name));
+		}
+		let taking = writer();
+		expect(await taking.restoreSealed()).toBe(4);
+		github.revokeAuthorization();
+		advance(60 * 60_000);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(github.checked).toEqual(["ghu_desktop", "ghu_tablet", "ghu_rotated_1"]);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
 		expect(await storage.sessions.sealed(clock())).toEqual([]);
 	});
