@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
 const ROOT = new URL("../", import.meta.url);
-const WEB = new URL("apps/web", ROOT).pathname;
-const GALLERY = new URL("apps/web/src/chat/image-gallery.tsx", ROOT).pathname;
+const WEB = fileURLToPath(new URL("apps/web", ROOT));
+const GALLERY = fileURLToPath(new URL("apps/web/src/chat/image-gallery.tsx", ROOT));
 const PICTURE = `data:image/png;base64,${
 	readFileSync(new URL("./fixtures/raster-18x6.png", import.meta.url)).toString("base64")
 }`;

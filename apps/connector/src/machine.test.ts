@@ -25,6 +25,7 @@ import {
 	vmIdentity,
 } from "./machine";
 import { createOutput } from "./output";
+import { shellWord } from "./images";
 import { ConnectorError } from "./mcp";
 import { POOL_STORE_ANSWER } from "@chopin/protocol/machine-store.test-fixtures";
 
@@ -642,9 +643,13 @@ test.skipIf(process.platform === "win32")(
 		let home = await scratch("chopin-home-");
 		let bin = await scratch("chopin-agent-bin-");
 		let agent = join(import.meta.dir, "testing/fake-agent.ts");
-		await writeFile(join(bin, "fake-acp"), `#!/bin/sh\nexec '${process.execPath}' '${agent}'\n`, {
-			mode: 0o755,
-		});
+		await writeFile(
+			join(bin, "fake-acp"),
+			`#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(agent)}\n`,
+			{
+				mode: 0o755,
+			},
+		);
 		let chopin = fakeChopin();
 		await quietPair(chopin.url, "box", home);
 		chopin.calls.length = 0;

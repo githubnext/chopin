@@ -8,6 +8,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { readConfig } from "./config";
+import { shellWord } from "./images";
 import { connect, type Injected } from "./main";
 import type { Outcome, ServiceHost } from "./service";
 
@@ -75,9 +76,13 @@ async function setup(
 	await mkdir(bin);
 	// An agent that answers ACP initialize, as install's check needs.
 	let fake = join(import.meta.dir, "testing", "fake-agent.ts");
-	await writeFile(join(bin, "agent"), `#!/bin/sh\nexec '${process.execPath}' '${fake}'\n`, {
-		mode: 0o755,
-	});
+	await writeFile(
+		join(bin, "agent"),
+		`#!/bin/sh\nexec ${shellWord(process.execPath)} ${shellWord(fake)}\n`,
+		{
+			mode: 0o755,
+		},
+	);
 	/** A pool machine's connect: the one size it was made for, and no checkout. */
 	let pool = ["--capability", "size:8", "--install-service"];
 	let calls: string[] = [];
@@ -245,9 +250,9 @@ test.skipIf(process.platform === "win32")(
 		// Fixed, the same key pairs.
 		await writeFile(
 			join(machine.bin, "agent"),
-			`#!/bin/sh\nexec '${process.execPath}' '${
-				join(import.meta.dir, "testing", "fake-agent.ts")
-			}'\n`,
+			`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+				shellWord(join(import.meta.dir, "testing", "fake-agent.ts"))
+			}\n`,
 			{ mode: 0o755 },
 		);
 		process.env.CHOPIN_POOL_KEY = POOL_KEY;
