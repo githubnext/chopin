@@ -175,9 +175,9 @@ creation succeeds, use the revision workflow for later changes.
    have the same `revision`; restart the read if it changes. `update_document` replaces the
    entire source, so a partial read can lose content.
 2. **Preserve all server-owned projections verbatim.** Put the full replacement MDX in `plan`,
-   keeping unchanged prose intact. Copy every `Questionnaire`, `Decision`, and `Research` component
-   unchanged, including IDs and recorded answers—Chopin owns those records and rejects edits that
-   invent, strip, or rewrite them.
+   keeping unchanged prose intact. Copy every `Questionnaire`, `Decision`, `Research`, and
+   `Investigation` component unchanged, including IDs and recorded answers. Chopin owns those records
+   and rejects edits that add, remove, or rewrite their components.
 3. **Submit a revision-guarded update.** Call `update_document` with `id`, the exact `revision`
    just read, the complete `plan`, and a fresh nonblank `idempotencyKey` (at most 128 characters).
    Retain the exact request arguments until you observe the result. `update_document` requires
