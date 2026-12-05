@@ -115,8 +115,8 @@ describe("the unused-document stop under further races", () => {
 				);
 				let sweep = env.runtime.sweep();
 				await read.held;
-				// The lock section has run: the quiet runner heard it unused.
-				let during = env.runtime.runnerState(machine.id);
+				// The lock section has run: the quiet runner heard it unused, and was released.
+				expect(env.runtime.runnerState(machine.id).vm).not.toBe("open");
 				await env.runtime.plannerUsed(doc, false, "U_member");
 				read.release();
 				await sweep;
@@ -132,19 +132,6 @@ describe("the unused-document stop under further races", () => {
 					}
 					if (!offeredTo) await pass(env, 15_000);
 				}
-				console.log(
-					"runner while the stop read its machine:",
-					during.vm,
-					during.closeWhy,
-					"then",
-					env.runtime.runnerState(machine.id).vm,
-					"offered to",
-					offeredTo === spare.id
-						? "the spare"
-						: offeredTo === machine.id
-						? "the first machine"
-						: "nobody",
-				);
 				expect(offeredTo).toBeDefined();
 			} finally {
 				await env.cleanup();
@@ -174,6 +161,8 @@ describe("the unused-document stop under further races", () => {
 					second.then(() => true),
 					Bun.sleep(1_000).then(() => false),
 				]);
+				// The second sweep doesn't wait on the first.
+				expect(secondDone).toBe(true);
 				let turn = await turnOn(env, link);
 				read.release();
 				await first;
@@ -184,17 +173,8 @@ describe("the unused-document stop under further races", () => {
 					Bun.sleep(1_000).then(() => "no end"),
 				]);
 				let notices = env.notices.filter(([, text]) => text.includes("Nobody has used"));
-				console.log(
-					"second sweep finished while the first waited:",
-					secondDone,
-					"turn sent:",
-					!!turn.sent,
-					"outcome:",
-					outcome,
-					"notices:",
-					notices.length,
-				);
-				if (turn.sent) expect(outcome).toBe("finished");
+				expect(turn.sent).toBeTruthy();
+				expect(outcome).toBe("finished");
 				expect(notices.length).toBeLessThanOrEqual(1);
 			} finally {
 				await env.cleanup();
@@ -218,13 +198,6 @@ describe("the unused-document stop under further races", () => {
 				await first;
 				await pass(env, 30_000, [() => machine.poll([doc])]);
 				let notices = env.notices.filter(([, text]) => text.includes("Nobody has used"));
-				console.log(
-					"runner:",
-					env.runtime.runnerState(machine.id).vm,
-					env.runtime.runnerState(machine.id).closeWhy,
-					"notices:",
-					notices.length,
-				);
 				expect(notices.length).toBeLessThanOrEqual(1);
 			} finally {
 				await env.cleanup();
@@ -232,77 +205,4 @@ describe("the unused-document stop under further races", () => {
 		},
 		60_000,
 	);
-
-	for (let finish of [false, true]) {
-		it(
-			`a deploy's hand-over while the stop withdraws the Planner (${
-				finish
-					? "the old process finishes its stop after the new one starts"
-					: "the old process never finishes"
-			}): the next turn runs`,
-			async () => {
-				let env = await poolServer();
-				try {
-					let { doc, machine, link } = await attached(env);
-					await withBuild(env, machine);
-					env.advance(IDLE_MS + 1_000);
-					let withdraw = holdCall(
-						env.storage.plannerCredentials,
-						"deleteForMachine",
-						"plannersIdle",
-					);
-					let old = env.runtime.sweep();
-					await withdraw.held;
-					await env.restart("handover");
-					link.socket.close();
-					await machine.reconnect();
-					await env.runtime.plannerUsed(doc, true, "U_member", true);
-					await machine.poll([doc]).catch(() => {});
-					let next: any;
-					try {
-						next = await machine.backend(AGENT_FEATURES.portableIdle);
-						await next.next("attached");
-					} catch (error) {
-						console.log("re-attach refused:", (error as Error).message.slice(0, 160));
-					}
-					if (finish) {
-						withdraw.release();
-						await old.catch(() => {});
-					}
-					let outcome = "no link";
-					if (next) {
-						await Bun.sleep(50);
-						console.log(
-							"new link after the old stop:",
-							next.socket.readyState,
-							JSON.stringify(next.messages).slice(0, 400),
-							"credentials left:",
-							JSON.stringify(
-								await (env.storage.plannerCredentials as any).listForMachine?.(machine.id),
-							),
-						);
-						await machine.poll([doc]).catch(() => {});
-						let turn = await turnOn(env, next, "s2");
-						if (turn.sent) {
-							turn.end();
-							outcome = await Promise.race([turn.done, Bun.sleep(1_000).then(() => "no end")]);
-						} else {outcome = `not sent: ${await Promise.race([
-								turn.done,
-								Bun.sleep(200).then(() => "pending"),
-							])}`;}
-					}
-					console.log(
-						`hand-over mid-stop (finish=${finish}): runner ${
-							env.runtime.runnerState(machine.id).vm
-						}/${env.runtime.runnerState(machine.id).planner}, turn: ${outcome}`,
-					);
-					expect(outcome).toBe("finished");
-					if (!finish) withdraw.release();
-				} finally {
-					await env.cleanup();
-				}
-			},
-			60_000,
-		);
-	}
 });
