@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 let port = Number(process.env.DESIGN_PORT ?? "5422");
 /** The pages are served from a production build of them; CI builds it beforehand, or restores it. */
-let build = process.env.DESIGN_AUDIT_CLIENT_BUILT
+let build = process.env.DESIGN_AUDIT_CLIENT_BUILT === "1"
 	? ""
 	: "bun run --cwd apps/web build:design-audit && ";
 
