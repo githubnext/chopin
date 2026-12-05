@@ -454,8 +454,11 @@ test.skipIf(process.platform !== "linux")(
 		let image = await poolImage({
 			pair: () => {
 				let error = refusals.shift();
+				let retryAfter = error === "attestation-clock"
+					? new Date(Math.ceil((Date.now() + 1_000) / 1_000) * 1_000).toUTCString()
+					: "1";
 				return error
-					? Response.json({ error }, { status: 503, headers: { "Retry-After": "1" } })
+					? Response.json({ error }, { status: 503, headers: { "Retry-After": retryAfter } })
 					: Response.json({ token: MACHINE_TOKEN });
 			},
 		});
@@ -489,6 +492,27 @@ test.skipIf(process.platform !== "linux")(
 		});
 		let result = await image.connect();
 		expect(result.code, result.stderr).toBe(1);
+		expect(result.stderr).toContain("can't be retried in time");
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an HTTP-date Retry-After beyond the signed expiry prevents another pairing attempt",
+	async () => {
+		let image = await poolImage({
+			lifetimeMs: 2_500,
+			pair: () =>
+				new Response(null, {
+					status: 429,
+					headers: {
+						"Retry-After": new Date(Date.now() + 20_000).toUTCString(),
+					},
+				}),
+		});
+		let result = await image.connect();
+		expect(result.code).toBe(1);
 		expect(result.stderr).toContain("can't be retried in time");
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
 		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
@@ -546,13 +570,25 @@ test.skipIf(process.platform !== "linux").each([502, 503, 504, 429])(
 );
 
 test.skipIf(process.platform !== "linux")(
-	"a server redirect does not resend the pairing proof",
+	"a server redirect with a stalled body does not resend the pairing proof",
 	async () => {
 		let image = await poolImage({
-			pair: () => new Response(null, { status: 307, headers: { Location: "/other" } }),
+			lifetimeMs: 2_000,
+			pair: () =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(AZURE_TOKEN));
+						},
+					}),
+					{ status: 307, headers: { Location: "/other" } },
+				),
 		});
 		let result = await image.connect();
 		expect(result.code).toBe(1);
+		expect(result.stderr).toBe(
+			"Chopin answered with a redirect. Set CHOPIN_URL to the server's final https:// address.\n",
+		);
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
 		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
 	},
@@ -591,6 +627,39 @@ test.skipIf(process.platform !== "linux").each(
 		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
 	},
 	45_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a pairing conflict after a lost response stops the boot immediately without a machine token",
+	async () => {
+		let attempts = 0;
+		let image = await poolImage({
+			connectTimeoutMs: 14_000,
+			pair: (_call, setIdleTimeout) => {
+				if (++attempts > 1) return Response.json({ error: "attestation-in-use" }, { status: 409 });
+				setIdleTimeout(1);
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`{"token":"${MACHINE_TOKEN}`));
+						},
+					}),
+				);
+			},
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(3);
+		expect(result.stderr).toContain(
+			"Chopin refused to pair this VM again, and the connector did not receive a machine token",
+		);
+		expect(result.stdout + result.stderr).not.toContain(MACHINE_TOKEN);
+		await expect(image.stored()).rejects.toMatchObject({ code: "ENOENT" });
+		let posts = image.calls.filter(call => call.path === PAIR_PATH);
+		expect(posts).toHaveLength(2);
+		expect(posts[1]!.body).toBe(posts[0]!.body);
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+	15_000,
 );
 
 test.skipIf(process.platform !== "linux")(
