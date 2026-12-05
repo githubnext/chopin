@@ -8,10 +8,10 @@ const TONES: (SessionTone | undefined)[] = [undefined, "neutral", "warning", "da
 const PHASES = [undefined, "waiting", "starting", "connecting", "ready"] as const;
 
 /** Each phase against each tone (`undefined`: no words drawn), as `light` or `off`, and `ready`. */
-function table(arrived: boolean, connected = true) {
+function table(arrived: boolean, connected = true, asked = true) {
 	return PHASES.map(phase =>
 		TONES.map(tone => {
-			let { light, ready } = machineLight({ phase, tone, arrived, connected });
+			let { light, ready } = machineLight({ phase, tone, arrived, connected, asked });
 			return `${light ?? "off"}${ready ? " ready" : ""}`;
 		})
 	);
@@ -31,6 +31,14 @@ test("once the work has its machine the light never starts, and goes out as read
 	expect(table(true)).toEqual(PHASES.map(() => ["off ready", "off ready", "off", "off"]));
 });
 
+test("without the person's own ask from this page there is no light, whatever the machine does", () => {
+	expect(
+		table(false, true, false).flat().every(cell =>
+			!cell.startsWith("waiting") && !cell.startsWith("starting") && !cell.startsWith("connecting")
+		),
+	).toBe(true);
+});
+
 test("while the room is not connected there is no light and no ready ring, whatever it last said", () => {
 	for (let arrived of [false, true]) {
 		expect(table(arrived, false).flat().every(cell => cell === "off")).toBe(true);
@@ -43,8 +51,9 @@ test("a queued build's card has the light while the machine is on its way, and t
 		build: "queued" | "starting" | "running" | "stopped" | "failed" | undefined,
 		tone?: SessionTone,
 		connected = true,
+		asked = true,
 	) => {
-		let { light, ready } = buildCardLight({ phase, build, tone, connected });
+		let { light, ready } = buildCardLight({ phase, build, tone, connected, asked });
 		return `${light ?? "off"}${ready ? " ready" : ""}`;
 	};
 	// Queued while the machine is on its way: on, in the placement's own tone or Queued's neutral.
@@ -63,5 +72,7 @@ test("a queued build's card has the light while the machine is on its way, and t
 	expect(card("connecting", "failed")).toBe("off");
 	expect(card("connecting", undefined)).toBe("off");
 	expect(card("starting", "queued", undefined, false)).toBe("off");
+	// Somebody else's build, or one this person didn't start from this page: no light.
+	expect(card("starting", "queued", undefined, true, false)).toBe("off");
 	expect(card("ready", "running", undefined, false)).toBe("off");
 });

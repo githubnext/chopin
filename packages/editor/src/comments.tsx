@@ -316,6 +316,7 @@ function Composer({
 	addressed: initial = false,
 	autoFocus,
 	expanded,
+	light,
 	mode,
 	onCancel,
 	onSend,
@@ -326,6 +327,11 @@ function Composer({
 	autoFocus?: boolean;
 	/** Keep Send to Chopin showing, as a sheet's pinned composer does. */
 	expanded?: boolean;
+	/**
+	 * The machine's light on the field's edge, drawn by the app's `.machine-light` rules, while the
+	 * document's machine starts for a note this person sent to Chopin here.
+	 */
+	light?: ThreadView["light"];
 	mode: "new" | "reply";
 	onCancel?: () => void;
 	onSend: (text: string, to?: "planner") => void | Promise<Sent>;
@@ -447,6 +453,7 @@ function Composer({
 	return (
 		<div
 			className="plan-comment-composer field"
+			data-light={light}
 			data-mode={mode}
 			data-open={open || undefined}
 			onBlur={event => {
@@ -454,6 +461,7 @@ function Composer({
 			}}
 			onFocus={() => setFocused(true)}
 		>
+			{light && <span aria-hidden="true" className="machine-light" data-light={light} />}
 			<div className="plan-comment-composer-input">
 				{to && (
 					<span aria-hidden="true" className="plan-comment-address-chip" ref={chip}>
@@ -617,7 +625,13 @@ export function ThreadCard({
 
 			{canEdit && (
 				<Pinned sheet={sheet}>
-					<Composer expanded={sheet} mode="reply" onSend={onReply} onTyping={onTyping} />
+					<Composer
+						expanded={sheet}
+						light={view.light}
+						mode="reply"
+						onSend={onReply}
+						onTyping={onTyping}
+					/>
 				</Pinned>
 			)}
 		</article>

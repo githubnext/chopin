@@ -1119,8 +1119,18 @@
 }
 
 .plan-comment-composer {
+	position: relative;
 	display: grid;
 	min-width: 0;
+}
+
+/*
+ * The machine's light on a reply's edge, drawn by the app's `.machine-light` rules while the
+ * document's machine starts for a note this person sent to Chopin here: its glow's corners round
+ * the field's own.
+ */
+.plan-comment-composer > .machine-light::after {
+	border-radius: calc(var(--radius-md) + var(--radius-lg));
 }
 
 /*

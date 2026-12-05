@@ -289,6 +289,19 @@ test.describe("with motion allowed", () => {
 		expect(await lightSeen(page)).toEqual(["none"]);
 	});
 
+	test("a machine starting that the person didn't ask for from this page draws no light", async ({ page }) => {
+		await live(page).scrollIntoViewIfNeeded();
+		await watchLight(page);
+		await say(page, "Not asked here");
+		await expect(live(page).locator("[data-session-status]")).toContainText(
+			"Every Linux machine is busy",
+		);
+		await page.waitForTimeout(800);
+		await expect(live(page).locator(".machine-light")).toHaveCount(0);
+		// The strip changing is all that moved: no light was drawn, not even for a moment.
+		expect((await lightSeen(page)).filter(value => value !== "none")).toEqual([]);
+	});
+
 	test("the light goes out at once when the session can't start, with no ring", async ({ page }) => {
 		await live(page).scrollIntoViewIfNeeded();
 		await say(page, "Connecting");

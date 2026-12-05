@@ -186,10 +186,11 @@ export function BuildView(
 		placement?: SessionStatus;
 		/**
 		 * How far the document's machine has come (`session:runner`, as the room said since the
-		 * socket last connected) and whether the room is connected now, which the light on a queued
-		 * build's card follows. The light adds no OS mark: the document's machine is its Planner's.
+		 * socket last connected), whether the room is connected now, and whether the person asked for
+		 * the machine from this page, which the light on their queued build's card follows. The
+		 * light adds no OS mark: the document's machine is its Planner's.
 		 */
-		runner?: { phase: Session.Runner["phase"]; connected: boolean };
+		runner?: { phase: Session.Runner["phase"]; connected: boolean; asked: boolean };
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
@@ -229,6 +230,7 @@ export function BuildView(
 				: activeBuild?.state,
 			tone: placement?.tone,
 			connected: !!runner?.connected,
+			asked: !!runner?.asked && activeBuild?.user === userId,
 		}),
 	);
 

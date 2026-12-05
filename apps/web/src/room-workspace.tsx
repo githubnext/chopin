@@ -79,6 +79,7 @@ import {
 	spokenPlanner,
 } from "./session-status";
 import { useSessionStrip } from "./use-session-status";
+import { machineLight, useMachineLight } from "./machine-light";
 import {
 	ConnectionAnnouncement,
 	NO_TRANSCRIPT,
@@ -660,6 +661,22 @@ export function RoomWorkspace(
 	let [runner, setRunner] = useState<{ wire?: Wire; runner?: Session.Runner; current?: boolean }>(
 		{},
 	);
+	// The person's own ask, from this page, for the document's machine: a message to chopin from
+	// Chat's composer, a comment sent to chopin (its `thread`), Build, or Retry on the session strip.
+	// The machine light shows only after one, never because the page opened, reconnected or the
+	// document was edited, and the ask ends once the session runs, or its strip warns or fails.
+	let [ask, setAsk] = useState<{ thread?: string }>();
+	// The thread whose reply draws the light for a comment's ask, kept through the ready ring.
+	let [askedThread, setAskedThread] = useState<string>();
+	let askMachine = useCallback((thread?: string) => {
+		setAsk(thread ? { thread } : {});
+		if (thread) setAskedThread(thread);
+	}, []);
+	let endAsk = useCallback(() => setAsk(undefined), []);
+	useEffect(() => {
+		setAsk(undefined);
+		setAskedThread(undefined);
+	}, [room]);
 	let [chatSendAcks, setChatSendAcks] = useState<{ wire?: Wire; enabled: boolean }>({
 		enabled: false,
 	});
@@ -868,12 +885,38 @@ export function RoomWorkspace(
 		let state = placementState(roomRunner);
 		return state && sessionStatus(state);
 	}, [roomRunner]);
+	let sessionTone = session.status?.tone;
+	let sessionRuns = attachment?.state === "attached";
+	useEffect(() => {
+		if (!ask) return;
+		if (
+			sessionRuns || livePhase === "ready" || sessionTone === "warning" || sessionTone === "danger"
+		) {
+			setAsk(undefined);
+		}
+	}, [ask, sessionRuns, livePhase, sessionTone]);
+	useEffect(() => threads.onAsk(thread => askMachine(thread)), [threads, askMachine]);
+	// A comment sent to chopin lights its reply's edge too, with the same words in the strip.
+	let commentLight = useMachineLight(
+		machineLight({
+			phase: livePhase,
+			tone: sessionTone,
+			arrived: sessionRuns,
+			connected: status === "connected",
+			asked: !!ask?.thread,
+		}),
+	);
+	useEffect(() => threads.lightReply(askedThread, commentLight), [
+		threads,
+		askedThread,
+		commentLight,
+	]);
 	// Read where it runs again when the Planner moves to another machine.
 	let refreshMachine = machinePlacement.refresh;
 	useEffect(() => {
 		refreshMachine();
 	}, [plannerAttachment.planner, refreshMachine]);
-	let build = useBuildPlan({
+	let planBuild = useBuildPlan({
 		canEdit: effectiveCanEdit && !metadata.archivedAt && shownConnected,
 		connected: shownConnected,
 		enabled: profile.implementation,
@@ -884,6 +927,18 @@ export function RoomWorkspace(
 		userId,
 		wire,
 	});
+	// Build plan, Retry after a stopped build and building the changes are each the person's ask.
+	let build = {
+		...planBuild,
+		press: () => {
+			askMachine();
+			planBuild.press();
+		},
+		rebuild: () => {
+			askMachine();
+			planBuild.rebuild();
+		},
+	};
 	let namedBuildBlockers = useMemo(() => buildBlockers(build.snapshot), [build.snapshot]);
 	let planChange = usePlanStateChange(room, build.snapshot, build.reload);
 	let runningBuild = useMemo(() => buildRun(build.snapshot), [build.snapshot]);
@@ -2238,7 +2293,14 @@ export function RoomWorkspace(
 									? {
 										status: session.status,
 										retryDisabled: session.retryDisabled,
-										...(session.retry ? { onRetry: session.retry } : {}),
+										...(session.retry
+											? {
+												onRetry: () => {
+													askMachine();
+													session.retry!();
+												},
+											}
+											: {}),
 										onRefused: session.refused,
 									}
 									: agent
@@ -2250,11 +2312,14 @@ export function RoomWorkspace(
 										os: runner.runner.os,
 										fixed: !!runner.runner.fixed,
 										phase: livePhase,
+										asked: !!ask,
 										onChooseOs: chooseOs,
 										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
 									}
 									: undefined}
 								onTranscript={setTranscriptFacts}
+								onAsk={askMachine}
+								onAskEnded={endAsk}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}
 								onOpenChild={presentation.onChildOpen}
 								connected={status === "connected"}
@@ -2459,7 +2524,7 @@ export function RoomWorkspace(
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
 								placement={placement}
-								runner={{ phase: livePhase, connected: status === "connected" }}
+								runner={{ phase: livePhase, connected: status === "connected", asked: !!ask }}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}
