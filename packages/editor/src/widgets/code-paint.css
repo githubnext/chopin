@@ -43,17 +43,32 @@
 }
 
 /*
- * Code keeps its lines and scrolls sideways in its own lane, as Notion's does, until the block's
- * Wrap lines is on (`[data-plan-wrap]`, a more particular rule). On a phone, in a narrow
- * document, it wraps instead, as the drawn copy did. Diagrams and patches keep their own rules.
+ * Code wraps; plain text keeps its layout. A named code block's long lines wrap at any width,
+ * until its fence says `nowrap` (`[data-plan-nowrap]`, a more particular rule): then it keeps its
+ * lines and scrolls sideways in its own lane, as Notion's does, except on a phone, in a narrow
+ * document, where code wraps anyway. A fence named as plain text (`[data-plan-text]`) holds an
+ * ASCII drawing or a terminal transcript, whose meaning is its layout, so it never wraps.
+ * Diagrams keep their own rules.
  */
 .plan-content
 	.planCode:where([data-plan-language]:not([data-plan-language="mermaid"], [data-plan-language="seecode"], [data-plan-language="wireframe"], [data-plan-language="diff"]))
 	[data-plan-source] {
-	white-space: pre;
-	overflow-x: auto;
 	/* A tab is two columns, as the drawn copy had it. */
 	tab-size: 2;
+}
+
+.plan-content
+	.planCode:where([data-plan-language]:not([data-plan-language="mermaid"], [data-plan-language="seecode"], [data-plan-language="wireframe"]))
+	[data-plan-source] {
+	overflow-x: auto;
+	overflow-wrap: anywhere;
+}
+
+.plan-content
+	.planCode:is([data-plan-nowrap], [data-plan-text]):where([data-plan-language]:not([data-plan-language="mermaid"], [data-plan-language="seecode"], [data-plan-language="wireframe"]))
+	[data-plan-source] {
+	white-space: pre;
+	overflow-wrap: normal;
 }
 
 @container (max-width: 40rem) {

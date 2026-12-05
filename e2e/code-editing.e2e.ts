@@ -231,18 +231,28 @@ test("a paste into code keeps its text and indentation exactly", async ({ contex
 	await written(page, room, "```ts\nstart" + pasted + "\n```");
 });
 
-test("Wrap lines wraps the coloured source in place", async ({ join, room, seed }) => {
+test("a long line in a new code block wraps, coloured in place, and Wrap lines makes it scroll", async ({ join, room }) => {
 	let long = `const value = "${"word ".repeat(40).trim()}";`;
-	await seed(`\`\`\`ts\n${long}\n\`\`\`\n`);
 	let page = await join("ana");
+	await codeBlock(page);
+	await page.keyboard.insertText(long);
 	let block = content(page).locator(".planCode");
+	await block.hover();
+	await block.getByRole("button", { name: /^Code language/ }).click();
+	await page.getByRole("option", { name: "TypeScript", exact: true }).click();
+	await written(page, room, /^```typescript$/m);
 	let source = block.locator("[data-plan-source]");
-	await expect.poll(() => source.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+	await expect.poll(() => paintedText(page, "keyword")).toContain("const");
+	await expect.poll(() => source.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(false);
+	expect(await source.evaluate(node => getComputedStyle(node).whiteSpace)).toBe("pre-wrap");
 
 	await block.hover();
-	await block.getByRole("button", { name: "Wrap lines" }).click();
-	await written(page, room, /^```ts wrap$/m);
-	await expect.poll(() => source.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(false);
+	let toggle = block.getByRole("button", { name: "Wrap lines" });
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await toggle.click();
+	await expect(toggle).toHaveAttribute("aria-pressed", "false");
+	await written(page, room, /^```typescript nowrap$/m);
+	await expect.poll(() => source.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
 	await expect.poll(() => paintedText(page, "keyword")).toContain("const");
 });
 

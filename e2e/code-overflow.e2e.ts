@@ -1,6 +1,6 @@
 /**
- * A fenced block asks the stylesheet whether to wrap or scroll its lines, and asks where the page's
- * layout is current.
+ * A fenced block that says `nowrap` asks the stylesheet whether to wrap or scroll its lines (a phone
+ * wraps them anyway), and asks where the page's layout is current.
  *
  * The answer is a custom property, and a container query decides it, so reading it makes the
  * browser lay the page out. Read in the commit that mounts a block, each block's read came after
@@ -22,7 +22,7 @@ const BLOCKS = 40;
 const FENCES = Array.from(
 	{ length: BLOCKS },
 	(_, index) =>
-		`Block ${index}.\n\n\`\`\`diff\n${
+		`Block ${index}.\n\n\`\`\`diff nowrap\n${
 			index % 2
 				? `--- a/block_${index}.rs\n+++ b/block_${index}.rs\n@@ -1 +1 @@\n-fn block_${index}() {}\n+fn block_${index}() -> usize { ${index} }`
 				: `- Feature: block ${index}\n+ Feature: block ${index}, read`

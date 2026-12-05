@@ -141,7 +141,7 @@ test("Full width keeps the reader's place as the column moves", async ({ join, s
 		.toBeCloseTo(before, -1);
 });
 
-test("Wrap lines wraps one block for every reader, and stays", async ({ join, room, seed }) => {
+test("code wraps, and Wrap lines makes one block scroll for every reader, and stays", async ({ join, room, seed }) => {
 	await seed(DOCUMENT);
 	let ana = await join("ana");
 	let bo = await join("bo");
@@ -150,41 +150,42 @@ test("Wrap lines wraps one block for every reader, and stays", async ({ join, ro
 		content(page).locator(".planCode").nth(index).locator("[data-plan-source]").evaluate(source =>
 			getComputedStyle(source).whiteSpace.startsWith("pre-wrap") ? "wrap" : "scroll"
 		);
-	await expect.poll(() => wraps(ana, 0)).toBe("scroll");
+	let sideways = () =>
+		blocks.first().locator("[data-plan-source]").evaluate(view =>
+			view.scrollWidth - view.clientWidth
+		);
+	await expect.poll(() => wraps(ana, 0)).toBe("wrap");
+	// A wrapped block scrolls nothing sideways.
+	await expect.poll(sideways).toBeLessThanOrEqual(1);
 
 	await blocks.first().hover();
 	let toggle = blocks.first().getByRole("button", { name: "Wrap lines", exact: true });
-	await expect(toggle).toHaveAttribute("aria-pressed", "false");
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
 	await expectAccessible(ana, ".planCode .plan-code-chrome");
 	await toggle.click();
-	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
-	await expect.poll(() => wraps(ana, 0)).toBe("wrap");
-	await expect.poll(() => wraps(ana, 1)).toBe("scroll");
-	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
-	await expect.poll(() => wraps(bo, 1)).toBe("scroll");
-	// A wrapped block scrolls nothing sideways.
-	await expect.poll(() =>
-		blocks.first().locator("[data-plan-source]").evaluate(view =>
-			view.scrollWidth - view.clientWidth
-		)
-	).toBeLessThanOrEqual(1);
-	await written(ana, room, /^```ts wrap\n/m);
+	await expect.poll(() => wraps(ana, 0)).toBe("scroll");
+	await expect.poll(() => wraps(ana, 1)).toBe("wrap");
+	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 1)).toBe("wrap");
+	await expect.poll(sideways).toBeGreaterThan(1);
+	await written(ana, room, /^```ts nowrap\n/m);
 
 	await bo.reload();
-	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
-	await expect.poll(() => wraps(bo, 1)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect.poll(() => wraps(bo, 1)).toBe("wrap");
 
-	// Off from the keyboard: the button is reachable by Tab in the block's controls.
+	// On again from the keyboard: the button is reachable by Tab in the block's controls.
 	await toggle.focus();
 	await ana.keyboard.press("Space");
-	await expect(toggle).toHaveAttribute("aria-pressed", "false");
-	await expect.poll(() => wraps(bo, 0)).toBe("scroll");
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect.poll(() => wraps(bo, 0)).toBe("wrap");
 	await written(ana, room, /^```ts\nlet unreasonablyLongName/m);
 });
 
-test("an earlier version is read at the document's width, with its blocks wrapped", async ({ join, room, seed }) => {
-	await seed(DOCUMENT.replace("```ts\n", "```ts wrap\n"));
+test("an earlier version is read at the document's width, each block wrapped as its fence says", async ({ join, room, seed }) => {
+	await seed(DOCUMENT.replace("```ts\n", "```ts nowrap\n"));
 	let ana = await join("ana");
 	await ana.setViewportSize({ width: 1600, height: 900 });
 	await content(ana).getByText("A paragraph long enough").click();
@@ -213,17 +214,17 @@ test("an earlier version is read at the document's width, with its blocks wrappe
 	await expect.poll(() => version.evaluate(element => element.getBoundingClientRect().width))
 		.toBeCloseTo(whole, 0);
 	await expect(ana.locator(".history-version .planCode").first()).toHaveAttribute(
-		"data-plan-wrap",
+		"data-plan-nowrap",
 		"",
 	);
 	await expect(ana.locator(".history-version .planCode").nth(1)).not.toHaveAttribute(
-		"data-plan-wrap",
+		"data-plan-nowrap",
 		"",
 	);
 });
 
 test("a phone keeps its own column and offers neither setting", async ({ baseURL, join, room, seed }) => {
-	await seed(DOCUMENT.replace("```ts\n", "```ts wrap\n"));
+	await seed(DOCUMENT.replace("```ts\n", "```ts nowrap\n"));
 	let ana = await join("ana", PHONE);
 	let set = await ana.request.patch(`/api/channels/${room}`, {
 		data: { fullWidth: true },

@@ -105,9 +105,9 @@ test("a named fence is coloured where it is written, with nothing drawn beside i
 	await expect(content(page).getByRole("button", { name: "Show source" })).toHaveCount(0);
 });
 
-test("a wide line scrolls inside its code widget", async ({ join, seed }) => {
+test("a wide line in a block that doesn't wrap scrolls inside its code widget", async ({ join, seed }) => {
 	await seed(
-		'```ts\nexport const unbrokenPreviewLine = "ThisPreviewLineIsDeliberatelyLongEnoughToRequireTheCodeWidgetToOwnHorizontalScrollingWithoutWideningTheCollaborativeDocument";\n```\n',
+		'```ts nowrap\nexport const unbrokenPreviewLine = "ThisPreviewLineIsDeliberatelyLongEnoughToRequireTheCodeWidgetToOwnHorizontalScrollingWithoutWideningTheCollaborativeDocument";\n```\n',
 	);
 	let page = await join("ana", { viewport: { width: 390, height: 844 } });
 	let source = content(page).locator("[data-plan-source]");
@@ -117,7 +117,7 @@ test("a wide line scrolls inside its code widget", async ({ join, seed }) => {
 	await expectNoHorizontalOverflow(page);
 });
 
-test("an inserted wide diagram stays readable in its own keyboard scroller", async ({ join }) => {
+test("an inserted wide diagram opens fitted, and at its actual size stays readable in its own keyboard scroller", async ({ join }) => {
 	let page = await join("ana", { viewport: { width: 1440, height: 1000 } });
 	await content(page).click();
 	await page.keyboard.type("/diagram");
@@ -126,15 +126,23 @@ test("an inserted wide diagram stays readable in its own keyboard scroller", asy
 
 	let region = content(page).getByRole("region", { name: "Diagram preview" });
 	await expect(region).toBeVisible();
+	await expect.poll(async () => {
+		let geometry = await diagramGeometry(page);
+		return geometry.region.scrollWidth - geometry.region.clientWidth;
+	}).toBeLessThanOrEqual(1);
+	await content(page).getByRole("button", { name: "Actual size" }).click();
 
 	for (let viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
 		await page.setViewportSize(viewport);
+		await expect.poll(async () => {
+			let geometry = await diagramGeometry(page);
+			return geometry.region.scrollWidth > geometry.region.clientWidth;
+		}).toBe(true);
 		let geometry = await diagramGeometry(page);
 		expect(geometry.labels).toBe(4);
 		expect(geometry.nodes).toBeGreaterThanOrEqual(4);
 		expect(geometry.edges).toBe(3);
 		expect(geometry.verticallyContained).toBe(true);
-		expect(geometry.region.scrollWidth).toBeGreaterThan(geometry.region.clientWidth);
 		await expectNoHorizontalOverflow(page);
 	}
 
@@ -170,7 +178,11 @@ ${WIDE_MERMAID}
 		rerendered.region.clientWidth,
 	);
 	let resized = await diagramGeometry(page);
-	expect(resized.svg.height).toBeCloseTo(rerendered.svg.height, 0);
+	// Fitted to the narrower frame, its height follows its width.
+	expect(resized.svg.height / resized.svg.width).toBeCloseTo(
+		rerendered.svg.height / rerendered.svg.width,
+		1,
+	);
 	expect(resized.regionHeight).toBeGreaterThanOrEqual(resized.svg.height);
 	expect(resized.verticallyContained).toBe(true);
 	await expectNoHorizontalOverflow(page);
@@ -269,6 +281,44 @@ test("a fence named as text is bare text until a writer is in it", async ({ join
 			)
 		)
 	).toBe(true);
+});
+
+/** The rows a block's text is drawn on, however many lines its source has. */
+function rows(source: Locator): Promise<number> {
+	return source.evaluate(node => {
+		let range = document.createRange();
+		range.selectNodeContents(node);
+		return new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size;
+	});
+}
+
+test("code wraps, and a fence named as text keeps its drawing's shape with no Wrap lines", async ({ join, seed }) => {
+	let drawing = [
+		"+----------------------------------------------------------------------------------------+",
+		"| Header that is drawn by hand, wider than a narrow window, so wrapping would break the box |",
+		"+----------------------------------------------------------------------------------------+",
+	].join("\n");
+	let code = `const value = "${"word ".repeat(40).trim()}";`;
+	await seed(`\`\`\`text\n${drawing}\n\`\`\`\n\n\`\`\`ts\n${code}\n\`\`\`\n`);
+	let page = await join("ana", { viewport: { width: 700, height: 900 } });
+	let blocks = content(page).locator(".planCode");
+	let text = blocks.nth(0).locator("[data-plan-source]");
+	let ts = blocks.nth(1).locator("[data-plan-source]");
+
+	// Each of the drawing's three lines stays one line, and the box scrolls sideways instead.
+	await expect(text).toBeVisible();
+	await expect.poll(() => rows(text)).toBe(3);
+	expect(await text.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true);
+	// The code's one long line wraps onto more than one.
+	await expect.poll(() => rows(ts)).toBeGreaterThan(1);
+	expect(await ts.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+
+	// Only the code is offered Wrap lines, even with a writer in the drawing.
+	await text.click();
+	await blocks.nth(1).hover();
+	await expect(content(page).getByRole("button", { name: "Wrap lines" })).toHaveCount(1);
+	await expect(blocks.nth(0).getByRole("button", { name: "Wrap lines" })).toHaveCount(0);
+	await expectNoHorizontalOverflow(page);
 });
 
 test("a patch is drawn as the change it describes", async ({ join, seed }) => {

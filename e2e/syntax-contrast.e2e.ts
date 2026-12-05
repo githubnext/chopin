@@ -62,9 +62,9 @@ test("code is coloured in place and a diff keeps its drawn preview, each with di
 	).toBeGreaterThanOrEqual(4);
 });
 
-test("a narrow code block scrolls its own lane to the caret", async ({ join, seed }) => {
+test("a narrow code block that doesn't wrap scrolls its own lane to the caret", async ({ join, seed }) => {
 	await seed(
-		'```typescript\nexport const longLine = "ThisCodeLineIsIntentionallyLongEnoughToNeedItsOwnKeyboardScrollAreaInTheNarrowDocumentPane";\n```\n',
+		'```typescript nowrap\nexport const longLine = "ThisCodeLineIsIntentionallyLongEnoughToNeedItsOwnKeyboardScrollAreaInTheNarrowDocumentPane";\n```\n',
 	);
 	let page = await join("ana", { viewport: { width: 390, height: 844 } });
 	let source = content(page).locator(".planCode [data-plan-source]");

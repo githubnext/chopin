@@ -1,7 +1,8 @@
 /**
  * A fenced block in a Chat message is Slack's code block in Chopin's colours: as wide as the
  * message's text, in main Chat and the thread panel, on a desktop and a phone, a tall message
- * included; long lines scroll inside it in a lane the keyboard reaches; a block that names its
+ * included; long lines of code wrap inside it, and a block named as plain text keeps its lines and
+ * scrolls them in a lane the keyboard reaches; a block that names its
  * language is coloured with the document's highlighter, in Chopin's text roles, and one that names
  * none stays as written; a block that streams in keeps what it already coloured.
  */
@@ -18,11 +19,17 @@ const PHONE = { hasTouch: true, isMobile: true, viewport: { width: 390, height: 
 
 const TS = "export function queueFor(team: string) {\n\treturn `queue:${team}`; // one per team\n}";
 const LONG =
-	'fn main() { println!("a line that is much longer than the Chat pane is wide, so its block has to scroll sideways"); }';
+	'fn main() { println!("a line that is much longer than the Chat pane is wide, so it wraps in its block"); }';
+/** A terminal transcript, laid out by hand: its lines are its meaning, so they never wrap. */
+const TRANSCRIPT =
+	"$ bun test --timings=.github/bun-test-timings.json --update-timings --parallel --no-isolate apps/server";
 const PARAGRAPH =
 	"The harp section needs its pedal mechanism regulated, a new set of strings and a rehearsal booking at the venue before anything ships.";
 
-/** A message taller than the pane: prose, a short block, a long one, a one-liner, one in a list, a plain one. */
+/**
+ * A message taller than the pane: prose, a short block, a long one, a transcript, a one-liner, one in
+ * a list, a plain one.
+ */
 const TALL = [
 	"Here is the queue helper.",
 	"",
@@ -35,6 +42,10 @@ const TALL = [
 	"",
 	"```rust",
 	LONG,
+	"```",
+	"",
+	"```text",
+	TRANSCRIPT,
 	"```",
 	"",
 	"```bash",
@@ -121,7 +132,7 @@ test("a code block is as wide as the message's text, in a message taller than th
 	await seed("# Code\n", { transcript: transcript() });
 	await join("ana");
 	let chat = chatOf(page);
-	await expect(reply(chat).locator(".aui-md-pre")).toHaveCount(5);
+	await expect(reply(chat).locator(".aui-md-pre")).toHaveCount(6);
 	let pane = (await chat.locator("[data-chat-scroll]").boundingBox())!;
 	expect((await reply(chat).boundingBox())!.height).toBeGreaterThan(pane.height);
 	// The message's text is the row's whole column: the same width as a short message's.
@@ -139,27 +150,43 @@ test("a code block is as wide as the message's text, in a message taller than th
 	await expect.poll(() => shortfalls(chat)).toEqual([]);
 });
 
-test("a long line scrolls inside its block, never widening the message, and the keyboard reaches and scrolls it", async ({ join, page, seed }) => {
+test("a long line of code wraps inside its block, and a transcript keeps its lines in a lane the keyboard reaches and scrolls", async ({ join, page, seed }) => {
 	await seed("# Code\n", { transcript: transcript() });
 	await join("ana");
 	let message = reply(chatOf(page));
 	let long = message.locator(".aui-md-pre").filter({ hasText: "println" });
 	await long.scrollIntoViewIfNeeded();
+	expect(await rows(long)).toBeGreaterThan(1);
 	expect(await long.evaluate(element => element.scrollWidth - element.clientWidth))
-		.toBeGreaterThan(40);
-	expect(await long.evaluate(element => getComputedStyle(element).overflowX)).toBe("auto");
+		.toBeLessThanOrEqual(1);
 	await expectNoHorizontalOverflow(page);
 	expect(await shortfalls(chatOf(page))).toEqual([]);
 
-	await message.locator(".aui-code-header-root").filter({ hasText: "rust" })
+	let typed = message.locator(".aui-md-pre").filter({ hasText: "update-timings" });
+	await typed.scrollIntoViewIfNeeded();
+	expect(await rows(typed)).toBe(1);
+	expect(await typed.evaluate(element => element.scrollWidth - element.clientWidth))
+		.toBeGreaterThan(40);
+	expect(await typed.evaluate(element => getComputedStyle(element).overflowX)).toBe("auto");
+
+	await message.locator(".aui-code-header-root").filter({ hasText: /^text/ })
 		.getByRole("button", { name: "Copy code" }).focus();
 	await page.keyboard.press("Tab");
-	await expect(long).toBeFocused();
+	await expect(typed).toBeFocused();
 	// The lane says it has focus with the keyboard ring.
-	expect(await long.evaluate(element => getComputedStyle(element).outlineStyle)).not.toBe("none");
+	expect(await typed.evaluate(element => getComputedStyle(element).outlineStyle)).not.toBe("none");
 	await page.keyboard.press("ArrowRight");
-	await expect.poll(() => long.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+	await expect.poll(() => typed.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
 });
+
+/** The rows a block's text is drawn on. */
+function rows(block: Locator): Promise<number> {
+	return block.evaluate(element => {
+		let range = document.createRange();
+		range.selectNodeContents(element);
+		return new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size;
+	});
+}
 
 /** A colour as the screen draws it, by painting it, so a token's `oklch()` becomes sRGB. */
 async function painted(page: Page, colours: string[]): Promise<number[][]> {
@@ -334,20 +361,23 @@ test("a block that streams in keeps the lines it already coloured, the same elem
 test.describe("on a phone", () => {
 	test.use(PHONE);
 
-	test("a code block is as wide as the message's text, a long line scrolls inside it, and the page never widens", async ({ join, page, seed }) => {
+	test("a code block is as wide as the message's text, a long line of code wraps inside it, a transcript scrolls, and the page never widens", async ({ join, page, seed }) => {
 		await seed("# Code\n", { transcript: transcript() });
 		await join("ana");
 		await page.getByRole("navigation", { name: "Workspace view" })
 			.getByRole("button", { name: /^Chat/ }).click();
 		let chat = chatOf(page);
-		await expect(reply(chat).locator(".aui-md-pre")).toHaveCount(5);
+		await expect(reply(chat).locator(".aui-md-pre")).toHaveCount(6);
 		await expect(reply(chat).locator('[data-token="keyword"]').first()).toBeVisible();
 		expect(await shortfalls(chat)).toEqual([]);
 		await expectNoHorizontalOverflow(page);
-		// A long line keeps its line and scrolls inside its block, as on a desktop.
+		// A long line of code wraps inside its block, as on a desktop; a transcript keeps its line.
 		let long = reply(chat).locator(".aui-md-pre").filter({ hasText: "println" });
-		expect(await long.evaluate(element => getComputedStyle(element).whiteSpace)).toBe("pre");
-		expect(await long.evaluate(element => element.scrollWidth - element.clientWidth))
+		expect(await long.evaluate(element => getComputedStyle(element).whiteSpace)).toBe("pre-wrap");
+		expect(await rows(long)).toBeGreaterThan(1);
+		let typed = reply(chat).locator(".aui-md-pre").filter({ hasText: "update-timings" });
+		expect(await typed.evaluate(element => getComputedStyle(element).whiteSpace)).toBe("pre");
+		expect(await typed.evaluate(element => element.scrollWidth - element.clientWidth))
 			.toBeGreaterThan(40);
 	});
 });

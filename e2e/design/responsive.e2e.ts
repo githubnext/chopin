@@ -62,8 +62,9 @@ test(
 	},
 );
 
-test("code keeps a keyboard-reachable scroll lane", async ({ page }, info) => {
-	let preview = plate(page, "code").getByRole("group", { name: "Code", exact: true }).first();
+test("code that doesn't wrap keeps a keyboard-reachable scroll lane", async ({ page }, info) => {
+	let preview = plate(page, "code").locator(".planCode[data-plan-nowrap]")
+		.getByRole("group", { name: "Code", exact: true });
 	await expect(preview).toHaveAttribute("tabindex", "0");
 	await preview.focus();
 	await expect(preview).toBeFocused();

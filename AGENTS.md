@@ -265,7 +265,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
 - Register colour ranges only for code blocks within a screen of the reader (`watchNearness` in `packages/editor/src/widgets/near-viewport.ts`): Chromium re-checks every registered highlight range after any DOM change, so registering a long document's every block made each keystroke pay for colours off screen (`e2e/code-paint-near.e2e.ts`).
 - Unnamed fences are plain text (never guess language). Invalid `patch` falls back to plain code until repaired.
 - Enter in a code block inserts a line break; Escape, Mod+Enter, and end arrows exit (`packages/editor/src/widgets/code-keys.tsx`); paste inserts raw text. Enter on a diff preview requires a Lexical selection in the canonical node.
-- Wrap lines uses the bare word `wrap` in the fence info string (`codeWraps` / `withCodeWrap` in dialect; untouched if absent). Full width is channel metadata (`channels.full_width` via `PATCH /api/channels/:id` and `session:channel`), outside Yjs history.
+- Code wraps; plain text keeps its layout. Wrap lines, on by default, turns wrapping off for one code or diff block with the bare word `nowrap` in the fence info string (`codeScrolls` / `withCodeScroll` in dialect; untouched if absent). The retired word `wrap` means nothing; a block keeps it until Wrap lines is pressed on it, when `withCodeScroll` drops it. A fence named as plain text never wraps and offers no Wrap lines. Full width is channel metadata (`channels.full_width` via `PATCH /api/channels/:id` and `session:channel`), outside Yjs history.
 
 ### Work per update
 
