@@ -55,14 +55,14 @@ Optional screenshot diffs and axe scans (`bun run design:browser`) expect zero c
 
 `bun scripts/check-design-record.ts` checks `DESIGN.md` and `apps/web/.impeccable/design.json` against the theme CSS (`@theme static` for light and `:root[data-theme="dark"]` for dark overrides). It resolves CSS `var(--token)` and `{colors.petrol}` aliases and fails on missing fields, unknown aliases, duplicates, cycles, or mismatches. The following table lists every checked category:
 
-| Checked category                                              | Theme owner                                                                                              |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Fifteen named colors and `-dark` variants, plus JSON metadata | Semantic color tokens (`--color-divider` for Chat divider)                                               |
-| Five border radii (`rounded`)                                 | `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-xl`, `--radius-full`                              |
-| Seven typography roles (size, font stack, line height)        | `--text-*`, `--font-sans`, paired line heights (`--document-line-height` for prose)                      |
-| Eight spacing steps                                           | Multiples of `--spacing`                                                                                 |
-| Five shadow levels                                            | `--shadow-resting`, `--shadow-resting-strong`, `--shadow-raised`, `--shadow-overlay`, `--shadow-stacked` |
-| Seven motion timings and curves                               | Fast, base, and linger durations; smooth-out and move curves; sidebar open and close durations           |
+| Checked category                                              | Theme owner                                                                                                                                     |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fifteen named colors and `-dark` variants, plus JSON metadata | Semantic color tokens (`--color-divider` for Chat divider)                                                                                      |
+| Five border radii (`rounded`)                                 | `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-xl`, `--radius-full`                                                                     |
+| Seven typography roles (size, font stack, line height)        | `--text-*`, `--font-document-heading` (heading roles) and `--font-sans` (other roles), paired line heights (`--document-line-height` for prose) |
+| Eight spacing steps                                           | Multiples of `--spacing`                                                                                                                        |
+| Five shadow levels                                            | `--shadow-resting`, `--shadow-resting-strong`, `--shadow-raised`, `--shadow-overlay`, `--shadow-stacked`                                        |
+| Seven motion timings and curves                               | Fast, base, and linger durations; smooth-out and move curves; sidebar open and close durations                                                  |
 
 The check also verifies two single-declaration component bindings:
 

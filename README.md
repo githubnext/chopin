@@ -198,6 +198,7 @@ The following table lists guides for deploying, securing, and operating a Chopin
 | Configure GitHub sign-in and allowlists               | [Authentication and authorization](docs/authentication.md) |
 | Let pool runners push as Chopin's GitHub App          | [GitHub App identity](docs/github-app-identity.md)         |
 | Operate the hosted runner pool (`chopin` CLI)         | [Hosted runner pool and `chopin` CLI](docs/chopin-cli.md)  |
+| Signed objects between Chopin and pool image helpers  | [Pool signed objects](docs/pool-signed-objects.md)         |
 | Pool VM isolation (Linux MXC versus Windows sessions) | [Isolated agent sessions](docs/sessions/README.md)         |
 | Linux pool sandboxes (MXC and AppArmor)               | [Linux pool sandboxes (MXC)](docs/sessions/linux.md)       |
 | Windows pool sessions (MXC and session helper)        | [Windows pool sessions (MXC)](docs/sessions/windows.md)    |
