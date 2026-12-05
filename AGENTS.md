@@ -7,7 +7,7 @@ Chopin is an experimental collaborative authoring system: several people and a h
 - **New to this repo?** Follow [Run locally](README.md#run-locally) for prerequisites, GitHub App setup, `.env`, PostgreSQL, and starting Chopin locally.
 - **Changing cross-package behavior?** Read [README.md](README.md) for product framing and [Architecture](docs/architecture.md) first.
 - **Changing UI or interface copy?** Read [design guidance](apps/web/DESIGN.md) first. Design jigs are temporary local artifacts—keep them out of commits and pull requests.
-- **Writing or auditing documentation?** Apply the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) as the writing standard, honoring Chopin's terminology and local conventions in this file first.
+- **Writing or auditing documentation?** Follow [Local style](#local-style) and the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`).
 - **Opening a PR or fixing CI?** Use the [PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
 
 Key technical references:
@@ -360,7 +360,21 @@ Use the narrowest layer that exercises the behavior:
 - Do not add compatibility paths without a concrete persisted-data or external consumer requirement.
 - Terminology: **Planner** (hosted agent), **coding agent** (external MCP client), **GitHub App for Chopin** (deployment identity), **room** (live server representation only), **document** (authored product artifact; use **plan** only for planning workflows, literal UI labels, or implementation names like `plan:*`, `read_plan`, `planRevision`).
 
-Run `bun run fix` after code edits and inspect its changes. For user-facing and internal documentation (guides, READMEs, CLI help text, and design docs), apply the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) as the writing standard—honoring Chopin's terminology and conventions in this file first—then run `bun run ci` and validate relative links with exact casing.
+Run `bun run fix` after code edits and inspect its changes. For documentation edits, follow [Local style](#local-style). Run `bun run ci` and validate relative links with exact casing.
+
+### Local style
+
+Chopin splits writing rules by surface:
+
+- **Interface copy** (every word rendered in the web app, including the reasons in `packages/protocol/reasons.ts` that the app shows): [`apps/web/DESIGN.md`](apps/web/DESIGN.md) governs.
+- **Documentation** (docs pages, READMEs, CLI help text, and PR descriptions): the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) governs, with the following Chopin rules taking precedence:
+  - **Terminology:** The terminology list under [Coding conventions](#coding-conventions) (**Planner**, **coding agent**, **GitHub App for Chopin**, **room**, and **document** rather than **plan**) overrides word-list rule W7.
+  - **Spelling:** Use American English (W8), except `cancelled`, which is Chopin's house form (W8 deferred for `cancelled` only). Mixed British forms (`colour`, `behaviour`) in prose are findings; code identifiers and CSS stay untouched.
+  - **Headings:** Use sentence case (S1 agrees with local style).
+
+Copy this line into an audit report's `**Local style guide:**` field:
+
+`AGENTS.md#local-style` and `apps/web/DESIGN.md` — interface copy (including `packages/protocol/reasons.ts`) follows `apps/web/DESIGN.md`; Chopin terminology overrides W7; `cancelled` is the house form (W8 deferred for `cancelled` only); S1 agrees.
 
 ## Diagnostics
 
