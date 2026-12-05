@@ -12,7 +12,7 @@ web
 
 Developers, designers, and product owners who co-author plans in real time before handing implementation work to coding agents.
 
-## Product purpose
+## Product Purpose
 
 Help a team research options, make decisions together, and reach clear agreement in a shared plan that guides implementation.
 
@@ -20,7 +20,7 @@ Help a team research options, make decisions together, and reach clear agreement
 
 Chopin combines a live, repository-connected document with team conversation, attributed decisions, and a hosted Planner that reads the repository and co-authors the document. People remain responsible for the decisions.
 
-## Operating context
+## Operating Context
 
 Chopin operates in these collaborative workflows:
 
@@ -29,7 +29,7 @@ Chopin operates in these collaborative workflows:
 - People can ask the Planner to investigate repository context and propose document changes. A `/research` request publishes a completed child document with its own collaboration context.
 - A separate coding agent can connect through Model Context Protocol (MCP) for document work and the experimental implementation handoff.
 
-## Capabilities and constraints
+## Capabilities and Constraints
 
 Product design and interface changes must respect these boundaries:
 
@@ -40,7 +40,7 @@ Product design and interface changes must respect these boundaries:
 - Chopin is experimental research software; the implementation handoff is not a complete production workflow.
 - Use **document** for the authored artifact, **Planner** for the hosted agent, and **coding agent** for an external MCP client. Use **plan** for the planning workflow or a literal interface label.
 
-## Evidence on hand
+## Evidence on Hand
 
 The following references anchor this context:
 
@@ -48,7 +48,7 @@ The following references anchor this context:
 - [Architecture](../../docs/architecture.md) defines document and channel boundaries and product terminology.
 - The development-only design audit at `src/design-audit/` contains live specimens of the interface.
 
-## Product principles
+## Product Principles
 
 Every interface and workflow decision follows four principles:
 
