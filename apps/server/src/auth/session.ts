@@ -1473,22 +1473,24 @@ export class Sessions {
 			if (current.session.userId !== userId || current.source) continue;
 			let id = current.session.id;
 			try {
-				if (!await this.#storage.sessions.deleteRefused(id, userId, this.#fence())) continue;
+				// One storage no longer keeps, as another writer ended it, ends here too.
+				let ended = await this.#storage.sessions.deleteRefused(id, userId, this.#fence());
+				if (ended !== "kept") await this.#endDeleted(id, before);
 			} catch (error) {
-				// The next recheck asks again; the others are ended meanwhile.
+				// Where storage couldn't end it, the next recheck asks again; the others end meanwhile.
 				console.warn(
 					`[sessions] could not end @${current.user.login}'s refused sign-in ${id.slice(0, 8)}… -`,
 					error instanceof Error ? error.message : String(error),
 				);
-				continue;
 			}
-			await this.#endDeleted(id, before);
 		}
 	}
 
 	/**
-	 * Ends here the login `id` storage has deleted as GitHub refused its person (`revokedAtGitHub`):
-	 * nothing is left in storage for the next writer, so all of it happens, whatever the lease.
+	 * Ends here the login `id` storage has deleted as GitHub refused its person, or keeps no more
+	 * (`revokedAtGitHub`): nothing is left in storage for the next writer, so all of it happens,
+	 * whatever the lease. It is out of memory before `onRevoked` is told, which can fail as for any
+	 * ended login (`#deleteRegistry`).
 	 */
 	async #endDeleted(id: string, before: Date): Promise<void> {
 		let held = this.#sessions.get(id);

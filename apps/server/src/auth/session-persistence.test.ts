@@ -812,6 +812,30 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
 	});
 
+	it("lets go of a login storage no longer keeps for a refusal, and one whose end can't be told holds up no other", async () => {
+		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		let told: string[] = [];
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			onRevoked: async id => {
+				told.push(id);
+				if (id === phone.id) throw new Error("a Planner couldn't be stopped");
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		// Another writer ended the phone's sign-in already.
+		expect(await storage.sessions.delete(phone.id)).toBe(true);
+		await taking.recheckRefusals();
+		expect(told.toSorted()).toEqual([laptop.id, phone.id].toSorted());
+		expect(taking.signedIn("U_test")).toBe(false);
+		expect(await taking.resolve(phone.id)).toBeUndefined();
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+	});
+
 	it("ends nothing where the person signs in again between reading their refusal and ending their logins", async () => {
 		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
 		let taking: Sessions = new Sessions(storage, true, clock, {

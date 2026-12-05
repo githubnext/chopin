@@ -481,11 +481,12 @@ export class MemoryStorage implements StorageAdapter {
 			// Read and deleted in one step, as the transaction Postgres runs.
 			let refusedAt = this.#githubRefusals.refusedAtNow(userId);
 			let stored = this.#sessions.get(id);
-			if (!refusedAt || stored?.userId !== userId || refusedAt < stored.createdAt) return false;
+			if (stored?.userId !== userId) return "absent";
+			if (!refusedAt || refusedAt < stored.createdAt) return "kept";
 			this.#sessions.delete(id);
 			this.#expireOwners(new Set([id]), new Date());
 			this.#plannerHolds.deleteSessions([id]);
-			return true;
+			return "deleted";
 		},
 		deleteExpired: now => {
 			let expired = new Set<string>();

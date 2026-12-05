@@ -880,23 +880,23 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE user_id = ${userId}
 						FOR SHARE
 					`;
-					if (!refusal?.refusedAt) return false;
 					// The login as stored, held too: it ends only if the refusal covers it.
-					let [covered] = await transaction<{ id: string }[]>`
-						SELECT id FROM web_sessions
-						WHERE id = ${id} AND user_id = ${userId} AND created_at <= ${new Date(
-						refusal.refusedAt,
-					)}
+					let [stored] = await transaction<{ createdAt: Date | string }[]>`
+						SELECT created_at AS "createdAt" FROM web_sessions
+						WHERE id = ${id} AND user_id = ${userId}
 						FOR UPDATE
 					`;
-					if (!covered) return false;
+					if (!stored) return "absent";
+					if (!refusal?.refusedAt || new Date(refusal.refusedAt) < new Date(stored.createdAt)) {
+						return "kept";
+					}
 					await transaction`
 						UPDATE agent_state
 						SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
 						WHERE owner_session_id = ${id}
 					`;
 					await transaction`DELETE FROM web_sessions WHERE id = ${id}`;
-					return true;
+					return "deleted";
 				})),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>
