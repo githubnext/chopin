@@ -114,12 +114,15 @@ function failure(err: unknown): Response {
 		return json({ error: err.message }, err.status);
 	}
 	if (err instanceof StorageError) {
-		return json(
-			{
-				error: err.failure === "unavailable" ? "storage is unavailable" : "session storage failed",
-			},
-			err.failure === "unavailable" ? 503 : 500,
+		let unavailable = err.failure === "unavailable";
+		let response = json(
+			{ error: unavailable ? "storage is unavailable" : "session storage failed" },
+			unavailable ? 503 : 500,
 		);
+		// For now: as when a process past its writer lease can't make a sign-in or a sign-out last,
+		// which the next writer can. Its cookie stays as it was.
+		if (unavailable) response.headers.set("retry-after", "1");
+		return response;
 	}
 	return json({ error: "request failed" }, 500);
 }
@@ -509,10 +512,8 @@ export function registerAuthRoutes(
 			return response;
 		} catch (err) {
 			// Not signed out yet, as by a process past its writer lease: the cookie stays, and the
-			// browser asks again, which reaches the next writer.
-			let refused = failure(err);
-			if (refused.status === 503) refused.headers.set("retry-after", "1");
-			return refused;
+			// browser asks again (Retry-After), which reaches the next writer.
+			return failure(err);
 		}
 	});
 	return context;
