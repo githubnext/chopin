@@ -54,7 +54,7 @@ You need the following:
 
 [The design contract](design-contract.md#copied-registry-source) enforces exact hashes: never edit copied files directly or put hand-written code in `apps/web/src/components/`. To upgrade an element, run `shadcn add --overwrite` and re-run `record-registry-sources.ts`. After upgrading Tailwind, run `bun scripts/record-registry-sources.ts` with no arguments to regenerate `geometry.css`.
 
-## Patching a copy
+## Patch a copy
 
 Edit a copied file only through a **recorded patch** (`FILE_PATH.patch`, where `FILE_PATH` is the path of the copied file) when Chopin needs a hook, prop, slot, or `data-` attribute upstream lacks. Each hunk header carries a one-line reason, at least 8 characters, after its closing `@@`:
 

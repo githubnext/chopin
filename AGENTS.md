@@ -367,7 +367,7 @@ Run `bun run fix` after code edits and inspect its changes. For documentation ed
 
 Chopin splits writing rules by surface:
 
-- **Interface copy** (every word rendered in the web app, including the reasons in `packages/protocol/reasons.ts` that the app shows): [`apps/web/DESIGN.md`](apps/web/DESIGN.md) governs.
+- **Interface copy** (every word rendered in the web app, including the reasons in `packages/protocol/reasons.ts`): [`apps/web/DESIGN.md`](apps/web/DESIGN.md) governs.
 - **Documentation** (docs pages, READMEs, CLI help text, and PR descriptions): the [technical-documentation skill](.agents/skills/technical-documentation/SKILL.md) (`/skill:technical-documentation`) governs, with the following Chopin rules taking precedence:
   - **Terminology:** The terminology list under [Coding conventions](#coding-conventions) (**Planner**, **coding agent**, **GitHub App for Chopin**, **room**, and **document** rather than **plan**) overrides word-list rule W7.
   - **Spelling:** Use American English (W8), except `cancelled`, which is Chopin's house form (W8 deferred for `cancelled` only). Mixed British forms (`colour`, `behaviour`) in prose are findings; code identifiers and CSS stay untouched.

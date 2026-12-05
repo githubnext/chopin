@@ -36,7 +36,7 @@ UI components copied with `shadcn add` (assistant-ui elements and shadcn primiti
 
 - Every copied file must appear in `apps/web/src/components/sources.json` with its registry, item name, upstream revision, and SHA-256 hash. Unlisted files under `apps/web/src/components/` fail CI.
 - Editing a copied file directly breaks its hash check. Upgrade by re-running `shadcn add --overwrite` and re-recording.
-- To add an extension point (hook, prop, slot, or `data-` attribute—never classes or sizes), apply a recorded `FILE_PATH.patch` (where `FILE_PATH` is the copied file path) with a reason per hunk. Reversing the patch must reproduce the exact upstream bytes. See [Patching a copy](assistant-ui.md#patching-a-copy).
+- To add an extension point (hook, prop, slot, or `data-` attribute—never classes or sizes), apply a recorded `FILE_PATH.patch` (where `FILE_PATH` is the copied file path) with a reason per hunk. Reversing the patch must reproduce the exact upstream bytes. See [Patch a copy](assistant-ui.md#patch-a-copy).
 - Copied files never receive per-finding exceptions; Chopin's own code keeps every rule intact.
 - The generated Tailwind geometry layer (`tailwindcss/theme.css`) checks against the installed Tailwind version automatically.
 
