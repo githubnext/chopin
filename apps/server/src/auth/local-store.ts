@@ -55,6 +55,8 @@ export class LocalCredentials {
 	readonly #secrets: NativeSecrets;
 	readonly #timeout: number;
 	readonly #pending = new Map<string, Set<Promise<unknown>>>();
+	/** Whether a delete from the vault has failed for this store yet, which is said once. */
+	#undeleted = false;
 
 	constructor(directory: string, secrets: NativeSecrets = Bun.secrets, timeout = LIMIT_MS) {
 		this.#directory = resolve(directory.replace(/^~(?=\/|$)/, userHome()));
@@ -245,7 +247,14 @@ export class LocalCredentials {
 				Promise.resolve().then(() => this.#secrets.delete({ service: SERVICE, name })),
 			);
 		} catch {
-			// The binding is already invalidated even when the vault cannot be reached.
+			// The binding is already invalidated even when the vault cannot be reached, and what is
+			// left there can't restore a Chopin sign-in without the browser's binding secret.
+			if (!this.#undeleted) {
+				this.#undeleted = true;
+				console.debug(
+					`chopin: could not delete local credential key ${name} from the system vault`,
+				);
+			}
 		}
 		let pending = this.#pending.get(name);
 		if (pending) {
