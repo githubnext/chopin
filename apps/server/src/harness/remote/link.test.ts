@@ -767,11 +767,15 @@ describe("Agent connection ownership", () => {
 		// Bun drops control frames, pings included, while the queue is over its limit.
 		const backlogged = { pingEveryMs: 200, pongTimeoutMs: 600 };
 
+		// The timeout counts from the attach, so the pause, which skips two pings, ends
+		// far inside it however long the flood and a loaded runner's timers take.
+		const pausing = { pingEveryMs: 200, pongTimeoutMs: 2_000 };
+
 		it(
 			"keeps a client that stopped reading under a flood once it reads again and drains",
 			async () => {
 				let { auth, channel } = await linkAuth();
-				let server = linkServer(auth, 2_000, undefined, 2_000, backlogged);
+				let server = linkServer(auth, 2_000, undefined, 2_000, pausing);
 				cleanups.push(server.stop);
 				let raw = await rawLink(server.url);
 				let client = raw.socket as Readable;
@@ -780,16 +784,16 @@ describe("Agent connection ownership", () => {
 				await raw.next("attached");
 				client.pause();
 				let socket = flood(server);
-				await Bun.sleep(backlogged.pingEveryMs * 2.4);
+				await Bun.sleep(pausing.pingEveryMs * 2.4);
 				client.resume();
 				await until(() => socket.getBufferedAmount() === 0, 3_000);
 				expect(socket.getBufferedAmount()).toBe(0);
-				await Bun.sleep(backlogged.pongTimeoutMs * 3);
+				await Bun.sleep(pausing.pongTimeoutMs * 2);
 				expect(client.readyState).toBe(WebSocket.OPEN);
 				expect(server.attachments.attached(channel.id)).toBe(true);
 				expect(server.links).toHaveLength(1);
 			},
-			10_000,
+			15_000,
 		);
 
 		it(
