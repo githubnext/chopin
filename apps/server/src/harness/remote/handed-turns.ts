@@ -11,6 +11,11 @@ import type { JsonValue, PlannerHeldTurn } from "../../storage/model";
 export type HandedTurnEnd =
 	/** No client took it back by its deadline. */
 	| "deadline"
+	/**
+	 * No client took it back by its deadline, and the person it runs for isn't signed in to Chopin
+	 * now: what is missing is their sign-in, not their machine.
+	 */
+	| "signed-out"
 	/** Its client came back without it. */
 	| "unnamed"
 	/** Its session ended, or the turn could not be taken back. */
@@ -31,6 +36,10 @@ export type HandedTurnInit = {
 	adoptable: boolean;
 	/** When it ends if nobody took it back. */
 	until: Date;
+	/** Whether the person it runs for holds a sign-in here now, as its deadline asks. */
+	signedIn?: () => boolean;
+	/** Where they sign in again: the server's configured origin. */
+	origin?: string;
 };
 
 /** A turn handed on to the next process: what that process takes back, and how to call it off. */
@@ -49,6 +58,7 @@ export class HandedTurn {
 	readonly login: string;
 	readonly adoptable: boolean;
 	readonly until: Date;
+	readonly origin: string | undefined;
 	state: "waiting" | "adopted" | "ended" = "waiting";
 	/** Why it ended, once it has without being taken back. */
 	why: HandedTurnEnd | undefined;
@@ -76,6 +86,7 @@ export class HandedTurn {
 		this.login = init.login;
 		this.adoptable = init.adoptable;
 		this.until = init.until;
+		this.origin = init.origin;
 		if (!init.adoptable) {
 			this.state = "ended";
 			this.why = "ended";
@@ -83,7 +94,7 @@ export class HandedTurn {
 			return;
 		}
 		this.#timer = setTimeout(
-			() => this.end("deadline"),
+			() => this.end(init.signedIn?.() === false ? "signed-out" : "deadline"),
 			Math.max(0, init.until.getTime() - Date.now()),
 		);
 		this.#timer.unref?.();

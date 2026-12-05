@@ -525,6 +525,8 @@ describe("a remote turn nobody takes back", () => {
 		let d = await deploy();
 		await cut(d, { withinMs: 300, windowMs: 100 });
 		let next = await takeOver(d);
+		// Its person is signed in to the new process: what's missing is their machine.
+		await next.browserReturns();
 		expect(next.context.chat.busy).toBe(true);
 		await next.adopted;
 		await until(() => !next.context.chat.busy);
@@ -537,6 +539,20 @@ describe("a remote turn nobody takes back", () => {
 		await next.browserReturns();
 		let late = await resume(d, next);
 		expect(await late.next("resumed")).toMatchObject({ sessions: [], turns: [] });
+	});
+
+	it("ends at its deadline saying its person must sign in again where they aren't signed in, and where", async () => {
+		let d = await deploy();
+		await cut(d, { withinMs: 300, windowMs: 100 });
+		// Its person signed out before the deploy: no sign-in of theirs comes back.
+		let next = await takeOver(d);
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(said(next.context).at(-1)).toContain(
+			"Chopin restarted during this reply and @member isn't signed in to Chopin now, so it stopped "
+				+ "here. Once they sign in again at https://chopin.test, ask again.",
+		);
+		expect(said(next.context).join("\n")).not.toContain("didn't reconnect");
 	});
 
 	it("ends at once when its client comes back without it", async () => {
