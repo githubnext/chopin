@@ -297,18 +297,28 @@ export class PostgresMachineStore implements MachineStore {
 					)
 				`;
 				let [capacity] = await transaction<
-					{ available: boolean; machineFull: boolean; retryAfter: number | null }[]
+					{
+						available: boolean;
+						machineFull: boolean;
+						globalRetry: number;
+						machineRetry: number | null;
+					}[]
 				>`
 					SELECT count(*) < ${POOL_IMAGE_CHALLENGE_CAP} AS available,
-						count(*) FILTER (WHERE machine_id = ${challenge.machineId}) >= ${POOL_IMAGE_MACHINE_CHALLENGE_CAP} AS "machineFull",
-						ceil(EXTRACT(EPOCH FROM ((min(expires_at) FILTER (WHERE machine_id = ${challenge.machineId})) - statement_timestamp())))::int AS "retryAfter"
+						count(*) FILTER (WHERE machine_id = ${challenge.machineId} AND consumed_at IS NULL) >= ${POOL_IMAGE_MACHINE_CHALLENGE_CAP} AS "machineFull",
+						ceil(EXTRACT(EPOCH FROM (min(expires_at) - statement_timestamp())))::int AS "globalRetry",
+						ceil(EXTRACT(EPOCH FROM ((min(expires_at) FILTER (WHERE machine_id = ${challenge.machineId} AND consumed_at IS NULL)) - statement_timestamp())))::int AS "machineRetry"
 					FROM pool_image_challenges
-					WHERE consumed_at IS NULL AND expires_at > statement_timestamp()
+					WHERE expires_at > statement_timestamp()
 				`;
-				if (capacity?.machineFull && capacity.retryAfter !== null) {
-					return { retryAfter: capacity.retryAfter };
+				if (capacity && (!capacity.available || capacity.machineFull)) {
+					return {
+						retryAfter: Math.max(
+							capacity.available ? 0 : capacity.globalRetry,
+							capacity.machineFull ? capacity.machineRetry ?? 1 : 0,
+						),
+					};
 				}
-				if (!capacity?.available) return "full";
 				let rows = await transaction`
 					INSERT INTO pool_image_challenges (nonce, purpose, machine_id, payload, issued_at, expires_at)
 					VALUES (${challenge.nonce}, ${challenge.purpose}, ${challenge.machineId}, ${challenge.payload},

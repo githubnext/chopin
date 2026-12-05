@@ -1644,11 +1644,11 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 						controller.token,
 					);
 					await sql`
-				INSERT INTO pool_image_challenges (nonce, purpose, machine_id, payload, issued_at, expires_at)
-				SELECT nonce, 'register-key', ${marker} || nonce, ${marker}, now(), now() + interval '5 minutes'
+				INSERT INTO pool_image_challenges (nonce, purpose, machine_id, payload, issued_at, expires_at, consumed_at)
+				SELECT nonce, 'register-key', ${marker} || nonce, ${marker}, now(), now() + interval '90 seconds', now()
 				FROM (SELECT sequence::text AS nonce FROM generate_series(8000000000, 8000002000) AS sequence) candidate
 				WHERE NOT EXISTS (SELECT 1 FROM pool_image_challenges WHERE nonce = candidate.nonce)
-				LIMIT (SELECT 1999 - count(*) FROM pool_image_challenges WHERE consumed_at IS NULL AND expires_at > now())
+				LIMIT (SELECT 1999 - count(*) FROM pool_image_challenges WHERE expires_at > now())
 			`;
 					let key = snapshotSigningKey();
 					let issue = (slot: typeof a) =>
@@ -1660,10 +1660,14 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 						);
 					let results = await Promise.all([issue(a), issue(b)]);
 					expect(results.map(answer => answer.status).sort()).toEqual([200, 429]);
-					expect(results.find(answer => answer.status === 429)?.headers.get("retry-after")).toBe(
-						"5",
+					let retryAfter = Number(
+						results.find(answer => answer.status === 429)?.headers.get("retry-after"),
 					);
+					expect(retryAfter).toBeGreaterThanOrEqual(88);
+					expect(retryAfter).toBeLessThanOrEqual(90);
 					expect((await issue(b)).status).toBe(429);
+					await sql`UPDATE pool_image_challenges SET issued_at = now() - interval '2 minutes', expires_at = now() - interval '1 second' WHERE payload = ${marker}`;
+					expect((await issue(b)).status).toBe(200);
 				} finally {
 					if (scalerId) await aStorage.pool.revokeScalerToken(scalerId, new Date());
 					if (lease) await aStorage.leases.release(lease);

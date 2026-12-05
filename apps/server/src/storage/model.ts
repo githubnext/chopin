@@ -371,7 +371,7 @@ export type MachineLease = { key: string; document: string; userId: string; at: 
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;
-export type PoolImageReservation = "reserved" | "collision" | "full" | { retryAfter: number };
+export type PoolImageReservation = "reserved" | "collision" | { retryAfter: number };
 
 export type PoolImageChallenge = {
 	nonce: string;
