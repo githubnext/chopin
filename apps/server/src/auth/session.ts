@@ -1364,6 +1364,8 @@ export class Sessions {
 	async settlePending(): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		for (let { userId, since } of await this.#storage.githubRefusals.pendingPeople()) {
+			// A process stopping asks GitHub about nobody more: the next writer's sweep does.
+			if (!this.#refreshing) return;
 			// One person's trouble holds up no other: the next sweep asks again.
 			await this.#settlePendingOf(userId, since).catch(error =>
 				console.warn(
