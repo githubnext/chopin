@@ -2467,11 +2467,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (inUse.get(documentId) !== seen) continue;
 			}
 			inUse.delete(documentId);
+			// A document used again before its stop is decided is kept, and judged again only after
+			// another idle time: a turn asked of its attached Planner doesn't put it back in use itself.
+			let keep = () => {
+				if (!inUse.has(documentId)) inUse.set(documentId, now);
+			};
 			// Its runner is released once nothing of it is left to do there, without waiting out the
 			// release time: nobody uses it. A turn begins only under the pool lock, so a document used
 			// again while the lock was awaited is seen here, and keeps its Planner and its runner.
 			let unused = await connections.locked("pool", async () => {
-				if (usedAgain(documentId)) return false;
+				if (usedAgain(documentId)) {
+					keep();
+					return false;
+				}
 				forgetPlannerRequest(documentId);
 				// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
 				// the document's deletion lifts it, so the reset still finds it and asks again for what
@@ -2503,7 +2511,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					id => id !== documentId,
 					documentId,
 					() => {
-						if (usedAgain(documentId)) return false;
+						// A document used again after its runner heard it unused keeps its Planner; a quiet
+						// runner may have been released already, and its next turn then waits for another.
+						if (usedAgain(documentId)) {
+							keep();
+							return false;
+						}
 						defaults.delete(documentId);
 						idleStopping.add(documentId);
 						return true;
