@@ -100,30 +100,45 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 					last_refused_at = COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
 					refused_at = NULL,
 					signed_in_at = GREATEST(github_refusals.signed_in_at, EXCLUDED.signed_in_at),
+					-- Only one begun before it: at the same moment, which came first can't be told.
 					pending_since = CASE
-						WHEN github_refusals.pending_since <= EXCLUDED.signed_in_at THEN NULL
+						WHEN github_refusals.pending_since < EXCLUDED.signed_in_at THEN NULL
 						ELSE github_refusals.pending_since
 					END,
 					pending_cause = CASE
-						WHEN github_refusals.pending_since <= EXCLUDED.signed_in_at THEN NULL
+						WHEN github_refusals.pending_since < EXCLUDED.signed_in_at THEN NULL
 						ELSE github_refusals.pending_cause
 					END
 			`;
 		});
 	}
-	pend(userId: string, at: Date, cause: string) {
-		return this.run("record a GitHub refusal Chopin couldn't confirm", async () => {
-			await this.sql`
-				INSERT INTO github_refusals (user_id, pending_since, pending_cause)
-				SELECT id, ${at}, ${cause} FROM users WHERE id = ${userId}
-				ON CONFLICT (user_id) DO UPDATE SET
-					pending_since = EXCLUDED.pending_since,
-					pending_cause = EXCLUDED.pending_cause
-				WHERE github_refusals.refused_at IS NULL AND github_refusals.pending_since IS NULL
-					AND (github_refusals.signed_in_at IS NULL
-						OR github_refusals.signed_in_at <= EXCLUDED.pending_since)
-			`;
-		});
+	pend(userId: string, at: Date, cause: string, lease?: Lease) {
+		return this.run(
+			"record a GitHub refusal Chopin couldn't confirm",
+			() =>
+				this.sql.begin(async transaction => {
+					if (lease) {
+						await this.assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable(
+								"recording a refusal Chopin couldn't confirm needs the writer lease",
+								err,
+							);
+						});
+					}
+					await transaction`
+					INSERT INTO github_refusals (user_id, pending_since, pending_cause)
+					SELECT id, ${at}, ${cause} FROM users WHERE id = ${userId}
+					ON CONFLICT (user_id) DO UPDATE SET
+						pending_since = EXCLUDED.pending_since,
+						pending_cause = EXCLUDED.pending_cause
+					WHERE github_refusals.refused_at IS NULL AND github_refusals.pending_since IS NULL
+						AND (github_refusals.signed_in_at IS NULL
+							OR github_refusals.signed_in_at <= EXCLUDED.pending_since)
+						AND (github_refusals.confirmed_at IS NULL
+							OR github_refusals.confirmed_at <= EXCLUDED.pending_since)
+				`;
+				}),
+		);
 	}
 	pending(userId: string) {
 		return this.run("read a GitHub refusal Chopin couldn't confirm", async () => {
@@ -148,13 +163,36 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 			};
 		});
 	}
-	settle(userId: string, authorizedAt: Date) {
-		return this.run("end a GitHub refusal Chopin couldn't confirm", async () => {
-			await this.sql`
-				UPDATE github_refusals SET pending_since = NULL, pending_cause = NULL
-				WHERE user_id = ${userId} AND pending_since <= ${authorizedAt}
-			`;
-		});
+	settle(userId: string, authorizedAt: Date, lease?: Lease) {
+		return this.run(
+			"end a GitHub refusal Chopin couldn't confirm",
+			() =>
+				this.sql.begin(async transaction => {
+					if (lease) {
+						await this.assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable(
+								"ending a refusal Chopin couldn't confirm needs the writer lease",
+								err,
+							);
+						});
+					}
+					await transaction`
+					INSERT INTO github_refusals (user_id, confirmed_at)
+					SELECT id, ${authorizedAt} FROM users WHERE id = ${userId}
+					ON CONFLICT (user_id) DO UPDATE SET
+						confirmed_at = GREATEST(github_refusals.confirmed_at, EXCLUDED.confirmed_at),
+						-- Only one begun before it: at the same moment, which came first can't be told.
+						pending_since = CASE
+							WHEN github_refusals.pending_since < EXCLUDED.confirmed_at THEN NULL
+							ELSE github_refusals.pending_since
+						END,
+						pending_cause = CASE
+							WHEN github_refusals.pending_since < EXCLUDED.confirmed_at THEN NULL
+							ELSE github_refusals.pending_cause
+						END
+				`;
+				}),
+		);
 	}
 	refusePending(userId: string, since: Date, at: Date, lease?: Lease) {
 		return this.run(

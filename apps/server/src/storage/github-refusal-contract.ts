@@ -115,12 +115,17 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await refusals.pend(id, later(1_000), "storage didn't answer");
 				expect(await refusals.pending(id)).toEqual({ since: AT, cause: "GitHub didn't answer" });
 				expect(await mine()).toEqual([{ userId: id, since: AT, cause: "GitHub didn't answer" }]);
-				// GitHub taking their authorization before it began says nothing about it.
+				// GitHub taking their authorization before it began, or at the same moment, says nothing
+				// about it.
 				await refusals.settle(id, later(-1));
-				expect(await refusals.pending(id)).toBeDefined();
 				await refusals.settle(id, AT);
+				expect(await refusals.pending(id)).toBeDefined();
+				await refusals.settle(id, later(1));
 				expect(await refusals.pending(id)).toBeUndefined();
 				expect(await mine()).toEqual([]);
+				// Nor is one from what was asked before that recorded once it is settled, however late.
+				await refusals.pend(id, AT, "GitHub didn't answer");
+				expect(await refusals.pending(id)).toBeUndefined();
 
 				// A recorded refusal ends it, and none is pending while they stay refused.
 				await refusals.pend(id, later(2_000), "GitHub didn't answer");
@@ -133,6 +138,7 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await refusals.signedIn(id, later(5_000));
 				await refusals.pend(id, later(6_000), "GitHub didn't answer");
 				await refusals.signedIn(id, later(5_500));
+				await refusals.signedIn(id, later(6_000));
 				expect(await refusals.pending(id)).toEqual({
 					since: later(6_000),
 					cause: "GitHub didn't answer",
@@ -184,6 +190,30 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 					await refusals.refusePending(id, new Date(SIGNED_IN_AGAIN.getTime() + 1), LATER, lease),
 				).toBe(false);
 				expect(await refusals.status(id)).toEqual({});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("records and ends a pending refusal only while the lease is held", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				let lease = (await storage.leases.acquire(`writer-${id}`, "refusals", 60_000))!;
+				let stale = { ...lease, fencing: lease.fencing + 1 };
+				let refusals = storage.githubRefusals;
+				await expect(refusals.pend(id, AT, "GitHub didn't answer", stale)).rejects.toMatchObject({
+					failure: "unavailable",
+				});
+				expect(await refusals.pending(id)).toBeUndefined();
+				await refusals.pend(id, AT, "GitHub didn't answer", lease);
+				await expect(refusals.settle(id, LATER, stale)).rejects.toMatchObject({
+					failure: "unavailable",
+				});
+				expect(await refusals.pending(id)).toBeDefined();
+				await refusals.settle(id, LATER, lease);
+				expect(await refusals.pending(id)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

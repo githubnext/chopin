@@ -949,9 +949,10 @@ export interface GitHubRefusalStore {
 	/**
 	 * Chopin couldn't tell whether GitHub refused them, for `cause`, from what it asked at `at`:
 	 * recorded as pending, unless they are refused, one is pending already, which stands, or they
-	 * signed in after `at`.
+	 * signed in, or GitHub was found taking their authorization (`settle`), after `at`. With `lease`,
+	 * only while that lease is held; past it, it records nothing and throws unavailable.
 	 */
-	pend(userId: string, at: Date, cause: string): Promise<void>;
+	pend(userId: string, at: Date, cause: string, lease?: Lease): Promise<void>;
 	/** Their pending refusal: since when, and why. */
 	pending(userId: string): Promise<PendingGitHubRefusal | undefined>;
 	/**
@@ -959,8 +960,13 @@ export interface GitHubRefusalStore {
 	 * seen as one or the other.
 	 */
 	status(userId: string): Promise<{ refusedAt?: Date; pending?: PendingGitHubRefusal }>;
-	/** GitHub took their authorization at `authorizedAt`: ends a pending refusal begun no later. */
-	settle(userId: string, authorizedAt: Date): Promise<void>;
+	/**
+	 * GitHub took their authorization when asked at `authorizedAt`: ends a pending refusal begun
+	 * before it (one begun at the same moment stays), and one from evidence before it, recorded later,
+	 * is never recorded (`pend`). With `lease`, only while that lease is held; past it, it records
+	 * nothing and throws unavailable.
+	 */
+	settle(userId: string, authorizedAt: Date, lease?: Lease): Promise<void>;
 	/** Every pending refusal, oldest first. */
 	pendingPeople(): Promise<Array<PendingGitHubRefusal & { userId: string }>>;
 	/**
