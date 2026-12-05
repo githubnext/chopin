@@ -552,10 +552,19 @@ describe("limits", () => {
 		expect(codes(deep)).toContain("too-deep");
 	});
 
-	it("rejects over-long attribute text", () => {
-		let long = "x".repeat(120);
-		expect(codes(`<Callout id="${ID}" type="note" title="${long}">y</Callout>`))
-			.toContain("attribute-too-long");
+	it("takes a callout title of one long sentence, up to 200 characters, and says when one is longer", () => {
+		let callout = (title: string) =>
+			`<Callout id="${ID}" type="note" title="${title}">\n\ny\n\n</Callout>\n`;
+		let sentence = "Deleting removes only the named promotion with 204, or returns 404 and changes "
+			+ "nothing when it is absent, whatever the caller's role and the table's other rows";
+		expect(sentence.length).toBeGreaterThan(150);
+		expect(validate(parse(callout(sentence)))).toEqual({ ok: true });
+		expect(validate(parse(callout("x".repeat(200))))).toEqual({ ok: true });
+
+		let refused = validate(parse(callout("x".repeat(201))));
+		expect(refused.ok ? [] : refused.issues.map(issue => [issue.code, issue.message])).toEqual([
+			["attribute-too-long", "`Callout.title` exceeds 200 characters"],
+		]);
 	});
 
 	it("bounds questionnaire projections only by the source size", () => {
