@@ -24,8 +24,8 @@ function failure(err: unknown): Response {
 /**
  * What /mcp answers a request whose own bearer names nobody, as RFC 6750 and MCP's authorization
  * spec ask: a `Bearer` challenge in the server's realm, and, where the request bore a token,
- * `invalid_token` with why, in the header and in the body alike; a header that names no bearer
- * token, `invalid_request`. A person's token whose sign-in has ended or expired
+ * `invalid_token` with why, in the header and in the body alike; a bearer token that isn't one,
+ * `invalid_request`. A person's token whose sign-in has ended or expired
  * is told where they sign in again, the server's configured origin; a launch's token, which nobody
  * at its machine signs in for, only that it no longer works. Once Chopin serves its OAuth Protected
  * Resource Metadata, its address goes here too, as `resource_metadata`.
@@ -35,10 +35,10 @@ function challenge(config: Pick<AuthConfig, "origin">, request: Request): Respon
 	let realm = `Bearer realm="${origin.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "")}"`;
 	let authorization = request.headers.get("authorization");
 	let token = authorization?.match(BEARER)?.[1];
-	// A header that names no bearer token as RFC 6750 writes one is a malformed request, not a token
-	// that has stopped working.
-	if (authorization !== null && token === undefined) {
-		let description = "This request's Authorization header isn't a bearer token.";
+	// A bearer token that isn't one as RFC 6750 writes it is a malformed request, not a token that
+	// has stopped working. Another scheme altogether is answered as no token is (its section 3).
+	if (authorization !== null && token === undefined && /^Bearer(?:\s|$)/i.test(authorization)) {
+		let description = "This request's bearer token isn't one.";
 		return Response.json({ error: "invalid_request", error_description: description }, {
 			status: 400,
 			headers: {
