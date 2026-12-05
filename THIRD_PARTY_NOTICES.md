@@ -107,8 +107,8 @@ entry, so `apps/web/tsconfig.json` and `vite.config.ts` point its `@assistant-ui
 beside `@base-ui/react` and `react-markdown`. `apps/web/tsconfig.json` points their `lucide-react`
 imports at `src/chat/assistant-ui/lucide.tsx`, which draws each named icon with Chopin's own
 (`packages/icons`), so no lucide artwork is installed or shipped. The hand-adapted components in
-[assistant-ui elements](#assistant-ui-elements) (the connection and failure banners) remain separate
-until migrated to registry copies.
+[assistant-ui elements](#assistant-ui-elements) (the connection and failure banners) are adapted by
+hand rather than copied from the registry.
 
 The Chat composer, message images, and read-only Markdown are drawn from these copies. The composer's
 model pill opens the Model selector; its `@` and `/` menus are the Composer's menu with its Mentions row
