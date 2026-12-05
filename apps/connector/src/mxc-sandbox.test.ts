@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import {
@@ -578,7 +578,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		}
 	});
 
-	test("the places a program's path leads through are each link, file or folder, and its real end, with .. taken after the links before it", () => {
+	test("the places a program's path leads through are each link, file or folder, each folder a .. leaves, and its real end, with .. taken after the links before it", () => {
 		let root = realpathSync(mkdtempSync(join(scratch, "hops-")));
 		mkdirSync(join(root, "a", "deep"), { recursive: true });
 		mkdirSync(join(root, "b"));
@@ -588,13 +588,16 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		expect(linkHops(join(root, "c", "y"))).toEqual([
 			join(root, "c"),
 			join(root, "a", "y"),
+			join(root, "a"),
 			join(root, "b", "x"),
 		]);
 		// `d` leads into a/deep, so d/.. is a, not root, as Linux looks it up.
 		symlinkSync(join(root, "a", "deep"), join(root, "d"));
 		expect(linkHops(`${root}/d/../y`)).toEqual([
 			join(root, "d"),
+			join(root, "a", "deep"),
 			join(root, "a", "y"),
+			join(root, "a"),
 			join(root, "b", "x"),
 		]);
 		symlinkSync("loop", join(root, "loop"));
@@ -665,6 +668,43 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			await new Promise(resolve => child.once("workload", resolve));
 			expect(seen).toHaveLength(1);
 			end();
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a program whose link passes through a plain folder its sandbox doesn't have, and leaves it by .., is refused", async () => {
+		let base = mkdtempSync(join(scratch, "dotdot-"));
+		let tools = realpathSync(mkdtempSync(join(scratch, "tools-")));
+		let elsewhere = realpathSync(mkdtempSync(join(scratch, "elsewhere-")));
+		mkdirSync(join(tools, "bin"));
+		mkdirSync(join(tools, "lib"));
+		mkdirSync(join(elsewhere, "sub"));
+		writeFileSync(join(tools, "lib", "x"), "#!/bin/sh\n", { mode: 0o755 });
+		// The link goes into elsewhere/sub, then back out with .. into the tools: Linux needs
+		// elsewhere/sub to exist, and the sandbox doesn't have it.
+		symlinkSync(`${elsewhere}/sub/../../${basename(tools)}/lib/x`, join(tools, "bin", "npm"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandboxWith(base, {
+			path: [join(tools, "bin")],
+			reads: [tools],
+			keys: [],
+		}, seen);
+		try {
+			expect(() =>
+				made.spawn({
+					command: ["npm", "--version"],
+					cwd: "/",
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+				})
+			).toThrow(
+				`Not run: npm leads through ${
+					join(elsewhere, "sub")
+				}, which isn't in a folder its sandbox reads.`,
+			);
+			expect(seen).toEqual([]);
 		} finally {
 			await made.close();
 		}
