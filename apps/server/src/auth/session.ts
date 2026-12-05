@@ -1104,10 +1104,28 @@ export class Sessions {
 		this.#deciding.set(userId, turn);
 		await before;
 		let ending: Promise<Rejection> | undefined;
+		let pinned: MemorySession[] = [];
 		try {
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
-			let refusedSince = await this.#refusesPerson(current);
+			let refused = await this.#refusesPerson(current);
 			if (!await this.#reserve(current)) return this.#sessions.get(id);
+			// The refusal rests on GitHub refusing the others too: each is kept as it was asked about, or
+			// a later revision landed meanwhile, as the writer before this one's late refresh of it, and
+			// GitHub refusing it said nothing about the person.
+			for (let other of refused?.evidence ?? []) {
+				if (await this.#reserve(other)) {
+					pinned.push(other);
+					continue;
+				}
+				console.info(
+					`[sessions] GitHub refused the refresh token of @${current.user.login}'s sign-in ${
+						id.slice(0, 8)
+					}…, which ends alone: another sign-in of theirs changed while GitHub was asked`,
+				);
+				refused = undefined;
+				break;
+			}
+			let refusedSince = refused?.since;
 			// GitHub ended its refresh token: nothing is left to refresh, or to revoke with.
 			current.refreshExpiresAt = this.#clock();
 			let earlier = this.#refusedAlone.get(userId);
@@ -1127,6 +1145,11 @@ export class Sessions {
 			if (this.#deciding.get(userId) === turn) this.#deciding.delete(userId);
 		}
 		await ending;
+		// Those GitHub refused, and the person-wide refusal didn't end, as they signed in since: their
+		// tokens are spent all the same.
+		for (let other of pinned) {
+			if (this.#sessions.get(other.session.id) === other) await this.#revokeExact(other);
+		}
 		return this.#sessions.get(id);
 	}
 
@@ -1142,13 +1165,16 @@ export class Sessions {
 	 * more are left once GitHub was asked about `REFUSAL_CHECKS` of them, the login ends alone, and it
 	 * resolves to undefined: their other logins meet the refusal, if it was one, as they refresh.
 	 */
-	async #refusesPerson(current: MemorySession): Promise<Date | undefined> {
+	async #refusesPerson(
+		current: MemorySession,
+	): Promise<{ since: Date; evidence: MemorySession[] } | undefined> {
 		let others = Array.from(this.#sessions.values()).filter(other =>
 			other !== current && other.session.userId === current.session.userId && !other.source
 			&& this.isLive(other.session.id)
 		);
 		let refusedSince = current.validAt;
-		if (others.length === 0) return refusedSince;
+		let evidence: MemorySession[] = [];
+		if (others.length === 0) return { since: refusedSince, evidence };
 		let alone = (why: string) => {
 			console.info(
 				`[sessions] GitHub refused the refresh token of @${current.user.login}'s sign-in ${
@@ -1192,9 +1218,10 @@ export class Sessions {
 				return alone("another sign-in of theirs changed while GitHub was asked");
 			}
 			if (latest.validAt > refusedSince) refusedSince = latest.validAt;
+			evidence.push(latest);
 			refused++;
 		}
-		return refusedSince;
+		return { since: refusedSince, evidence };
 	}
 
 	/** Takes a delegated login's newer token from its source; nothing is stored. */
