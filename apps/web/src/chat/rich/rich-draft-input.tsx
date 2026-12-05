@@ -859,7 +859,8 @@ export let RichDraftInput = forwardRef<RichDraftHandle, RichDraftInputProps>(
 				aria-controls={controls}
 				aria-activedescendant={activeDescendant}
 				aria-readonly={readOnly}
-				aria-multiline="true"
+				// ARIA 1.2 lets a textbox say it takes many lines, and not a combobox.
+				aria-multiline={role === "textbox" ? "true" : undefined}
 				ref={root}
 				className="composer-draft-input"
 				contentEditable={!readOnly}
