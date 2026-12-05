@@ -510,7 +510,7 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 	}, [compact, pinned]);
 
 	useEffect(() => {
-		if (!pinned || pinned === ALL || pinned === "orphans" || pinned.startsWith(LIST)) {
+		if (!pinned || pinned === ALL || pinned.startsWith(LIST)) {
 			setFromAll(false);
 		}
 	}, [pinned]);
@@ -687,7 +687,7 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 	let openIds = pinned?.startsWith(LIST)
 		? markers.find(marker => `${LIST}${marker.key}` === pinned)?.views.map(view => view.thread.id)
 			?? []
-		: pinned && pinned !== "orphans" && pinned !== ALL
+		: pinned && pinned !== ALL
 		? [pinned]
 		: [];
 	let openKey = openIds.join(" ");
@@ -955,15 +955,11 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 		draftOpen.current = open;
 
 		if (!pinned) return;
-		let available = pinned === "orphans"
-			? state.threads.some(view => view.thread.status === "open" && view.orphaned)
-			: pinned === ALL
-			? state.threads.some(view => view.thread.status === "open" && !view.orphaned && !view.drifted)
+		let available = pinned === ALL
+			? state.threads.some(view => view.thread.status === "open" && !view.drifted)
 			: pinned.startsWith(LIST)
 			? markersRef.current.some(marker => `${LIST}${marker.key}` === pinned)
-			: state.threads.some(view =>
-				view.thread.id === pinned && view.thread.status === "open" && !view.orphaned
-			);
+			: state.threads.some(view => view.thread.id === pinned && view.thread.status === "open");
 		if (available) return;
 		setPinned(undefined);
 		setPreview(undefined);
@@ -997,7 +993,7 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 			?.focus();
 	}, [pinned]);
 
-	let sheetId = compact && pinned !== "orphans" && pinned !== ALL ? pinned : undefined;
+	let sheetId = compact && pinned !== ALL ? pinned : undefined;
 	let sheetPassages = useMemo(() => {
 		if (!sheetId) return undefined;
 		let list = sheetId.startsWith(LIST) ? sheetId.slice(LIST.length) : undefined;
@@ -1050,7 +1046,6 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 
 	if (!host) return null;
 
-	let orphaned = state.threads.filter(view => view.thread.status === "open" && view.orphaned);
 	let markerOf = (id: string) => {
 		let entry = placed.find(candidate => candidate.view.thread.id === id);
 		return entry ? markers.find(marker => marker.key === entry.marker) : undefined;
@@ -1106,7 +1101,6 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 				onReply={(text, to) => store.reply(view.thread.id, text, to)}
 				onResolve={() => resolve(view.thread.id)}
 				onTyping={writing => store.announce(view.thread.id, writing)}
-				quote={view.quote}
 				sheet={sheet}
 				view={view}
 				writing={state.writing[view.thread.id]}
@@ -1116,7 +1110,7 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 	let pinnedList = pinned?.startsWith(LIST)
 		? markers.find(marker => `${LIST}${marker.key}` === pinned)
 		: undefined;
-	let pinnedView = pinned && pinned !== "orphans" && !pinnedList
+	let pinnedView = pinned && !pinnedList
 		? state.threads.find(view => view.thread.id === pinned && view.thread.status === "open")
 		: undefined;
 	let pinnedMarker = pinnedList ?? (pinnedView ? markerOf(pinnedView.thread.id) : undefined);
@@ -1193,16 +1187,6 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 				sheet
 			/>
 		);
-	} else if (compact && pinned === "orphans" && orphaned.length > 0) {
-		compactKey = "orphans";
-		compactId = "plan-comment-thread-orphans";
-		compactLabel = "Orphaned comments";
-		compactHeading = commentSheetHeading({
-			kind: "other",
-			title: `${commentCount(orphaned.length)} without prose`,
-		});
-		compactClose = dismiss;
-		compactContent = orphaned.map(view => card(view));
 	} else if (
 		compact && pinned && (pinnedView || pinnedList || (pinned === ALL && allViews.length > 0))
 	) {
@@ -1459,36 +1443,6 @@ export function CommentLayer({ store }: { store: ThreadStore }) {
 					}
 					: undefined}
 			/>
-
-			{orphaned.length > 0 && (
-				<div className="plan-comment-orphans">
-					<button
-						aria-controls={pinned === "orphans" ? "plan-comment-thread-orphans" : undefined}
-						aria-expanded={pinned === "orphans"}
-						aria-label={`${orphaned.length} orphaned comments`}
-						className="plan-comment-orphan-button"
-						onClick={event => {
-							origin.current = event.currentTarget;
-							setPinned(current => current === "orphans" ? undefined : "orphans");
-						}}
-						type="button"
-					>
-						{commentCount(orphaned.length)} without prose
-					</button>
-					<CommentSurface
-						compact={false}
-						immediately={immediately}
-						value={pinned === "orphans" && !compact
-							? {
-								ariaLabel: "Orphaned comments",
-								children: orphaned.map(view => card(view)),
-								className: "plan-comment-card plan-comment-orphan-card",
-								id: "plan-comment-thread-orphans",
-							}
-							: undefined}
-					/>
-				</div>
-			)}
 		</div>,
 		host,
 	);

@@ -53,8 +53,7 @@ export type ThreadView = {
 	places: Points[];
 	/** Fallback block for an open thread whose exact phrase no longer resolves. */
 	targetKey?: string;
-	orphaned: boolean;
-	/** Nowhere left to point: the prose is gone and nothing replaced it. */
+	/** Its exact phrase no longer resolves, though a block of it is still here. */
 	drifted: boolean;
 	/**
 	 * The agent has said what an accepted thread produced.
@@ -540,18 +539,20 @@ export class ThreadStore {
 					let { places } = placement;
 					let targetKey = thread.status === "open" ? placement.targetKey : undefined;
 					let first = places[0];
+					// Every word it marks is gone and nothing it produced is here: the thread
+					// leaves with its text, and the server resolves it.
+					if (thread.status === "open" && editor && anchors && places.length === 0 && !targetKey) {
+						continue;
+					}
 
 					views.push({
 						thread,
 						places,
-						// Only when there is nowhere left to point. A thread
-						// whose subject was rewritten but whose result resolves
-						// has not lost its place; it has moved to the prose it
-						// produced, which is the whole point of accepting it.
+						// A thread whose subject was rewritten but whose result
+						// resolves has not lost its place; it has moved to the
+						// prose it produced, which is the whole point of accepting it.
 						drifted: !!editor && !!anchors && places.length === 0,
 						...(targetKey ? { targetKey } : {}),
-						orphaned: thread.status === "open" && !!editor && !!anchors
-							&& places.length === 0 && !targetKey,
 						applied: !!anchors && !anchors.result.pending,
 						quote: thread.quote ?? anchors?.subject.quote ?? "",
 						...(first && editor ? { at: order(editor, first.anchorKey) } : {}),
@@ -567,7 +568,6 @@ export class ThreadStore {
 						thread,
 						places: [],
 						drifted: true,
-						orphaned: false,
 						applied: false,
 						quote: thread.quote ?? "",
 					});
@@ -636,10 +636,15 @@ export class ThreadStore {
 			if (places.length > 0) return { places };
 		}
 
+		let found = locate(binding, subject) ?? this.#recover(binding, subject);
+		// Positions into deleted text all resolve to where it was cut from: no words are left.
+		if (found && empty(found)) {
+			let places = open ? written() : [];
+			return { places };
+		}
 		let targetKey = subject.blocks
 			.map(block => resolve(binding, block))
 			.find((key): key is string => !!key);
-		let found = locate(binding, subject) ?? this.#recover(binding, subject);
 		if (!found && open) {
 			let places = written();
 			if (places.length > 0) return { places };
@@ -676,6 +681,11 @@ function produced(binding: Binding, anchors: Plan.ThreadAnchors): string[] {
 		if (key && !keys.includes(key)) keys.push(key);
 	}
 	return keys;
+}
+
+/** A range that covers no text. */
+function empty(points: Points): boolean {
+	return points.anchorKey === points.focusKey && points.anchorOffset === points.focusOffset;
 }
 
 function same(a: string[], b: string[]): boolean {
@@ -737,17 +747,18 @@ export function handlesOpenComment(layer: string | undefined, target: string | u
 
 /** What a layer does with a request for a thread: open it, wait for it to arrive, or say why not. */
 export function openOutcome(
-	view: { orphaned?: boolean; drifted?: boolean } | undefined,
+	view: { drifted?: boolean } | undefined,
 	status: Comment.Status | undefined,
 	waited: boolean,
 ): { open: true } | { wait: true } | { gone: string } {
 	if (status === "resolved") return { gone: "This comment was resolved" };
-	if (status === undefined) {
-		// Thread state arrives after the document does; a request waits for it.
+	// Thread state arrives after the document does, and a thread whose words were just removed
+	// is resolved a moment later; a request waits for either.
+	if (status === undefined || (status === "open" && !view)) {
 		return waited ? { gone: "This comment is no longer here" } : { wait: true };
 	}
 	if (status !== "open") return { gone: "This comment is no longer here" };
-	if (view?.orphaned || view?.drifted) return { gone: "This comment's passage has changed" };
+	if (view?.drifted) return { gone: "This comment's passage has changed" };
 	return { open: true };
 }
 

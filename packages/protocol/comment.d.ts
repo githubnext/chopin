@@ -206,7 +206,12 @@ export declare namespace Comment {
 			);
 	}
 
-	/** The thread is closed. Nobody may add to it until it is reopened. */
+	/**
+	 * The thread is closed. Nobody may add to it until it is reopened.
+	 *
+	 * Also sent when an edit took every word the thread marks: `resolver` is who made the edit,
+	 * `quote` the words as they read before it, and the edit that brings them back reopens it.
+	 */
 	export type Resolved = KIND<"comment:resolved"> & {
 		id: string;
 		status: Status;
@@ -216,7 +221,7 @@ export declare namespace Comment {
 		quote: string;
 	};
 
-	/** A resolved thread is open again. Followed by a `plan:anchors`. */
+	/** A resolved thread is open again, or its removed words are back. Followed by a `plan:anchors`. */
 	export type Reopened = KIND<"comment:reopened"> & { thread: Thread };
 
 	/**

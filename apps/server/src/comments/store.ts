@@ -250,9 +250,23 @@ export function reopen(
 	let next: Thread = { ...record, status: "open" };
 	delete next.at;
 	delete next.quote;
+	delete next.removed;
 	delete next.resolver;
 	records.set(id, next);
 	return { ok: true, thread: next, previous: record };
+}
+
+/**
+ * Remember a thread resolved some other way than `resolve`, so a late reply to it hears who
+ * resolved it rather than that it failed.
+ */
+export function closed(threads: Threads, record: Thread): void {
+	threads.typing.delete(record.id);
+	sweep(threads);
+	threads.closed.set(record.id, {
+		result: { status: record.status, resolver: record.resolver ?? "system" },
+		expires: Date.now() + CLOSED_TTL,
+	});
 }
 
 /**

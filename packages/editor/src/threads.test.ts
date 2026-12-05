@@ -634,12 +634,19 @@ describe("opening a thread from elsewhere", () => {
 		expect(openOutcome(undefined, undefined, true)).toEqual({
 			gone: "This comment is no longer here",
 		});
-		expect(openOutcome(undefined, "open", false)).toEqual({ open: true });
+		expect(openOutcome({ drifted: false }, "open", false)).toEqual({ open: true });
 		expect(openOutcome(undefined, "resolved", false)).toEqual({
 			gone: "This comment was resolved",
 		});
-		expect(openOutcome({ orphaned: true }, "open", false)).toEqual({
+		expect(openOutcome({ drifted: true }, "open", false)).toEqual({
 			gone: "This comment's passage has changed",
+		});
+	});
+
+	it("waits for an open thread whose words were just removed, as its resolution arrives", () => {
+		expect(openOutcome(undefined, "open", false)).toEqual({ wait: true });
+		expect(openOutcome(undefined, "open", true)).toEqual({
+			gone: "This comment is no longer here",
 		});
 	});
 });
