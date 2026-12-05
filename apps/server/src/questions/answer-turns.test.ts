@@ -716,7 +716,7 @@ test("an agent's answer, as another document's orchestration gives it, is handed
 	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
-	await Chat.close(h.chat);
+	await h.close();
 });
 
 test("a turn carrying only people's Saves is the request of the earliest of them to save, alone", async () => {
