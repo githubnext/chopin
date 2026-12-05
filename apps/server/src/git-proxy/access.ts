@@ -26,7 +26,13 @@ export type AccessContext = {
 
 export type AccessRefusal = {
 	status: 401 | 403;
-	error: "token-invalid" | "launch-ended" | "machine-ended" | "not-admitted" | "document-archived";
+	error:
+		| "token-invalid"
+		| "launch-ended"
+		| "machine-ended"
+		| "not-admitted"
+		| "document-archived"
+		| "repository-forbidden";
 	/** Plain words, safe to show the client. */
 	message: string;
 };
@@ -46,6 +52,7 @@ const ERRORS = new Set<AccessRefusal["error"]>([
 	"machine-ended",
 	"not-admitted",
 	"document-archived",
+	"repository-forbidden",
 ]);
 
 function text(value: unknown, max = 256): value is string {

@@ -36,7 +36,64 @@ import {
 /** A handler a later phase adds for a request the proxy has already admitted. */
 export type AdmittedHandler = (request: Request, context: AccessContext) => Promise<Response>;
 
+/** How long GitHub may take to answer a request's headers. */
+export const UPSTREAM_HEADERS_MS = 60_000;
+/** How long one request to GitHub may last, its whole answer included. */
+export const UPSTREAM_TOTAL_MS = 60 * 60_000;
+/** The most requests the proxy has in flight at once, across every launch. */
+export const MAX_IN_FLIGHT = 256;
+
+/**
+ * What ends a request to GitHub: the client going away, GitHub not answering its headers within
+ * `headersMs`, or the whole exchange passing `totalMs`. `why` says which, once one has.
+ */
+export function upstreamBounds(
+	client: AbortSignal,
+	headersMs = UPSTREAM_HEADERS_MS,
+	totalMs = UPSTREAM_TOTAL_MS,
+) {
+	let controller = new AbortController();
+	let why: RefusedRequest | undefined;
+	let stop = (reason: RefusedRequest) => {
+		why ??= reason;
+		controller.abort(reason);
+	};
+	let onClient = () => stop(new RefusedRequest(499, "The client went away."));
+	if (client.aborted) onClient();
+	else client.addEventListener("abort", onClient, { once: true });
+	let headers: ReturnType<typeof setTimeout> | undefined = setTimeout(
+		() => stop(new RefusedRequest(504, "GitHub didn't answer in time. Try again.")),
+		headersMs,
+	);
+	let total = setTimeout(
+		() => stop(new RefusedRequest(504, "The fetch took longer than the proxy allows.")),
+		totalMs,
+	);
+	return {
+		signal: controller.signal,
+		get why() {
+			return why;
+		},
+		/** GitHub answered its headers. */
+		answered() {
+			clearTimeout(headers);
+			headers = undefined;
+		},
+		/** The exchange ended, however it ended. */
+		done() {
+			clearTimeout(headers);
+			clearTimeout(total);
+			client.removeEventListener("abort", onClient);
+		},
+	};
+}
+
 export type GitProxyDeps = BodyLimits & {
+	/** The most requests in flight at once across every launch; `MAX_IN_FLIGHT` by default. */
+	maxInFlight?: number;
+	/** How long GitHub may take to answer headers, and a whole request; the constants by default. */
+	upstreamHeadersMs?: number;
+	upstreamTotalMs?: number;
 	/** Chopin's public origin; a git token's `aud` is this plus `/git`. */
 	origin: string;
 	/** The git audience's public keys that verify, by key ID. */
@@ -351,20 +408,38 @@ export function createGitProxy(deps: GitProxyDeps): GitProxy {
 			let body = endpoint.kind === "upload-pack"
 				? await checkedStart(uploadRequestBody(request, deps))
 				: undefined;
+			// The launch, its machine, its person and their push access are asked again right before
+			// GitHub is, so neither a kept token nor the wait for the body above stands in for them.
+			let current = await deps.access.check(token);
+			if (!current.ok || current.context.repository.id !== context.repository.id) {
+				void body?.cancel();
+				let refusal = current.ok
+					? { status: 403, message: "This launch's repository changed." }
+					: current.refusal;
+				return says(refusal.status, refusal.message);
+			}
+			let bounds = upstreamBounds(request.signal, deps.upstreamHeadersMs, deps.upstreamTotalMs);
 			let response: Response;
 			try {
 				response = await deps.upstream.git(fullName, endpoint.upstream, installation.token, {
 					method: body ? "POST" : "GET",
 					headers: upstreamHeaders(request, !!body),
 					...(body ? { body } : {}),
+					signal: bounds.signal,
 				});
 			} catch (error) {
+				bounds.done();
 				let cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
 				if (cause instanceof RefusedRequest || cause instanceof PktLineError) throw cause;
+				if (bounds.why) throw bounds.why;
 				throw error;
 			}
+			bounds.answered();
 			handed = true;
-			return relay(response, context, endpoint.kind, release);
+			return relay(response, context, endpoint.kind, () => {
+				bounds.done();
+				release();
+			});
 		} finally {
 			if (!handed) release();
 		}
@@ -383,6 +458,10 @@ export function createGitProxy(deps: GitProxyDeps): GitProxy {
 		async fetch(request) {
 			if (draining) {
 				return says(503, "Chopin's git proxy is restarting. Try again.", { "retry-after": "1" });
+			}
+			// Bounded before anything is asked of Chopin's server or GitHub.
+			if (inFlight >= (deps.maxInFlight ?? MAX_IN_FLIGHT)) {
+				return says(503, "Chopin's git proxy is busy. Try again.", { "retry-after": "1" });
 			}
 			inFlight++;
 			let response: Response;

@@ -2,7 +2,7 @@
 
 This page is for people who run a Chopin deployment. It explains what Chopin's git proxy does, how to run it beside the server, and what a git client sees when the proxy refuses a request. It doesn't cover the launch relay on pool machines, which sends a launch's git to the proxy.
 
-The proxy serves fetches only. It refuses pushes and Git LFS with `403`.
+The proxy serves fetches only. It refuses pushes and Git LFS with `403`. Starting it changes nothing for launches that already run: a launch's git reaches the proxy only when its relay sends it there, and until then it reaches GitHub as before.
 
 ## How the proxy works
 
@@ -12,15 +12,17 @@ For each request, the proxy does the following:
 
 1. Matches the request exactly: `GET …/info/refs?service=git-upload-pack`, or `POST …/git-upload-pack` with the content type `application/x-git-upload-pack-request`. The repository path may end with nothing, `.git`, or `/`. Any other path is an unknown repository path.
 2. Reads the launch's git token from the `Authorization` header, as a bearer token or as the password of Basic credentials, and verifies its signature with the git audience's public keys.
-3. Asks Chopin's server whether the token's launch is still live: its Planner or run, its machine and the machine's token, its document, and the person it acts for. The server answers from its own records on every request, and names the launch's repository by its GitHub node ID.
-4. Fetches from GitHub with a read-only installation token for that repository, at the name GitHub gives that node ID now. The request carries only `Git-Protocol`, `User-Agent`, `Accept`, and the body's content type. It never carries the client's `Authorization` header, and the proxy never follows a redirect.
-5. Streams GitHub's answer back to the client without buffering it.
+3. Asks Chopin's server whether the token's launch is still live: its Planner or run, its machine and the machine's token, its document, the person it acts for, and that person's push access to the repository. The server answers from its own records on every request, and names the launch's repository by its GitHub node ID.
+4. Gets a read-only installation token for that repository, minted for the repository's GitHub ID and kept for that person until 5 minutes before it expires.
+5. Asks Chopin's server the same question again, right before it asks GitHub, so neither a kept token nor a slow request body stands in for the answer.
+6. Fetches from GitHub at the name GitHub gives that node ID now. The request carries only `Git-Protocol`, `User-Agent`, `Accept`, and the body's content type. It never carries the client's `Authorization` header, and the proxy never follows a redirect.
+7. Streams GitHub's answer to the client. It holds only a few chunks at a time, and reads from GitHub only as fast as the client reads from it.
 
 Each check reads Chopin's records as they are at that moment, within these bounds:
 
 - A fetch that already streams when its launch ends finishes. The launch's next request is refused.
 - A person removed from Chopin's admission is refused within 30 seconds, as at `/mcp`.
-- A person who can no longer push to the repository on GitHub, but is still admitted to Chopin, keeps fetching until the proxy renews its installation token for them, at most 55 minutes later. A launch's own GitHub token lasts an hour on its machine.
+- A person who can no longer push to the repository on GitHub is refused within 30 seconds: Chopin keeps GitHub's answer about their access for that long.
 
 The proxy holds the git audience's public keys and the installation tokens it fetches with. It doesn't hold `SESSION_ENCRYPTION_KEY`, the database URL, the GitHub App's private key, or any key that signs tokens. It refuses to start if any of these is in its environment.
 
@@ -64,7 +66,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 
    ```caddyfile
    handle /git/* {
-   	reverse_proxy GIT_PROXY_ADDRESS:8788
+       reverse_proxy GIT_PROXY_ADDRESS:8788
    }
    ```
 
@@ -116,7 +118,10 @@ When the proxy refuses a request, it answers with plain text that git shows its 
 
 The proxy applies the following limits:
 
-- A launch has at most 4 git requests in flight at once.
+- The proxy takes at most 256 requests at once, across every launch. It checks this before it asks Chopin's server or GitHub anything, and answers `503` past it.
+- Once Chopin's server has admitted a request, its launch has at most 4 git requests in flight at once.
+- GitHub has 60 seconds to answer a request's headers, and a whole request to GitHub ends after 60 minutes. Past either, the client gets `504`, or its answer stops where it is.
+- A client that disconnects cancels its request to GitHub, whether or not GitHub has answered yet.
 - A fetch request's body is at most 64 MiB once decoded, and at most 16 MiB as gzip.
 - A client has 2 minutes to send a request's body.
 - A protocol version 2 request must start with one of the read-only commands `ls-refs`, `fetch`, `object-info`, or `bundle-uri`. The proxy checks the command before GitHub sees any of the request.

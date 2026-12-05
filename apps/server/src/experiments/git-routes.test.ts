@@ -37,7 +37,6 @@ function routes(overrides: Partial<GitProxyRoutes> = {}) {
 				return { token: "ghs_minted", expiresAt: 1_800_000_000_000 };
 			},
 		},
-		workflowEdits: repository => repository === "octo-org/score",
 		...overrides,
 	});
 	async function ask(path: string, body?: unknown, secret = SECRET) {
@@ -97,7 +96,7 @@ test("the access route answers the context, or the refusal with its own status",
 	expect((await ask("/api/internal/git/access", { token: "t", extra: 1 })).status).toBe(400);
 });
 
-test("an installation token is read-only or the push set, with workflows only where allowed", async () => {
+test("an installation token is read-only: a token that writes is minted for nobody", async () => {
 	let { ask, minted } = routes();
 	expect(
 		await ask("/api/internal/git/installation-token", {
@@ -106,23 +105,21 @@ test("an installation token is read-only or the push set, with workflows only wh
 			permissions: "read",
 		}),
 	).toEqual({ status: 200, body: { token: "ghs_minted", expiresAt: 1_800_000_000_000 } });
-	await ask("/api/internal/git/installation-token", {
-		token: "chopin_git_live",
-		repositoryId: "R_kgDOscore",
-		permissions: "write",
-	});
-	let notAllowed = routes({ workflowEdits: () => false });
-	await notAllowed.ask("/api/internal/git/installation-token", {
-		token: "chopin_git_live",
-		repositoryId: "R_kgDOscore",
-		permissions: "write",
+	expect(
+		await ask("/api/internal/git/installation-token", {
+			token: "chopin_git_live",
+			repositoryId: "R_kgDOscore",
+			permissions: "write",
+		}),
+	).toEqual({
+		status: 403,
+		body: {
+			error: "write-not-served",
+			message: "Pushes through Chopin's git proxy aren't on, so no token that writes is minted.",
+		},
 	});
 	expect(minted.map(request => request.permissions)).toEqual([
 		{ contents: "read", metadata: "read" },
-		{ contents: "write", metadata: "read", workflows: "write" },
-	]);
-	expect(notAllowed.minted.map(request => request.permissions)).toEqual([
-		{ contents: "write", metadata: "read" },
 	]);
 });
 

@@ -557,3 +557,65 @@ describe("the GitHub App acting as itself", () => {
 		}
 	});
 });
+
+describe("the GitHub App minting by repository ID", () => {
+	it("finds a repository's numeric ID and current name by its node ID, and none it can't see", async () => {
+		let { client, calls } = github({
+			"POST /graphql": [200, {
+				data: { node: { id: "R_kgDOscore", databaseId: 101, nameWithOwner: "octo-org/score" } },
+			}],
+		});
+		expect(await client.repositoryByNodeId("ghs_reader", "R_kgDOscore")).toEqual({
+			databaseId: 101,
+			fullName: "octo-org/score",
+		});
+		expect(calls[0]).toMatchObject({
+			method: "POST",
+			path: "/graphql",
+			bearer: "ghs_reader",
+			body: { variables: { id: "R_kgDOscore" } },
+		});
+		let hidden = github({ "POST /graphql": [200, { data: { node: null }, errors: [{}] }] });
+		expect(await hidden.client.repositoryByNodeId("ghs_reader", "R_kgDOscore")).toBeUndefined();
+		let other = github({
+			"POST /graphql": [200, {
+				data: { node: { id: "R_other", databaseId: 7, nameWithOwner: "a/b" } },
+			}],
+		});
+		await expect(other.client.repositoryByNodeId("ghs_reader", "R_kgDOscore")).rejects.toThrow(
+			GitHubError,
+		);
+	});
+
+	it("mints for exactly the repository ID asked for, and revokes a token GitHub made for more", async () => {
+		let answer = (repositories: unknown[]) =>
+			[201, {
+				token: "ghs_scoped",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { contents: "read", metadata: "read" },
+				repositories,
+			}] as [number, unknown];
+		let { client, calls } = github({
+			"POST /app/installations/77/access_tokens": answer([{ id: 101 }]),
+		});
+		expect(await client.tokenForRepositoryId("77", 101, { contents: "read", metadata: "read" }))
+			.toMatchObject({ token: "ghs_scoped", expiresAt: Date.parse("2026-11-12T13:00:00Z") });
+		expect(calls[0]!.body).toEqual({
+			repository_ids: [101],
+			permissions: { contents: "read", metadata: "read" },
+		});
+		for (let repositories of [[{ id: 101 }, { id: 102 }], [{ id: 102 }], []]) {
+			let wide = github({
+				"POST /app/installations/77/access_tokens": answer(repositories),
+				"DELETE /installation/token": [204],
+			});
+			await expect(wide.client.tokenForRepositoryId("77", 101, { contents: "read" })).rejects
+				.toThrow(GitHubError);
+			expect(wide.calls.at(-1)).toMatchObject({
+				method: "DELETE",
+				path: "/installation/token",
+				bearer: "ghs_scoped",
+			});
+		}
+	});
+});

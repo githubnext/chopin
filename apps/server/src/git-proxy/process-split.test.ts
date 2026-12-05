@@ -31,7 +31,7 @@ let github: FakeGitHub;
 let mainServer: ReturnType<typeof Bun.serve>;
 let proxyServer: ReturnType<typeof Bun.serve>;
 let work: string;
-let live = { planner: true, machine: true };
+let live = { planner: true, machine: true, push: true };
 let mints = 0;
 let tokens = new McpTokens(new Uint8Array(32).fill(5), ORIGIN);
 let gitToken: string;
@@ -67,6 +67,7 @@ beforeAll(async () => {
 		}),
 		user: async id => ({ id, login: "bob" }),
 		admitted: async () => "admitted",
+		role: async () => (live.push ? "push" : "no-push"),
 	};
 	let router = new Router();
 	registerGitProxyRoutes(router, {
@@ -79,7 +80,6 @@ beforeAll(async () => {
 				return { token: github.token, expiresAt: Date.now() + 3_600_000 };
 			},
 		},
-		workflowEdits: () => false,
 	});
 	mainServer = Bun.serve({
 		port: 0,
@@ -166,6 +166,19 @@ test("an ended launch's next fetch is refused, though its installation token is 
 	let revoked = await clone("after-revoke");
 	expect(revoked.err).toContain("This launch's machine is no longer Chopin's.");
 	live.machine = true;
+});
+
+test("a person who loses push access is refused at the next fetch, though their installation token is kept", async () => {
+	let before = mints;
+	expect((await clone("before-removal")).code).toBe(0);
+	live.push = false;
+	let removed = await clone("after-removal");
+	expect(removed.code).not.toBe(0);
+	expect(removed.err).toContain(
+		"bob can't push to octo-org/score, so their launch reaches it no more.",
+	);
+	live.push = true;
+	expect(mints).toBe(before);
 });
 
 test("the proxy refuses to start with any of the server's secrets, or without its own settings", () => {

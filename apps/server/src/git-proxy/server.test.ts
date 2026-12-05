@@ -148,7 +148,27 @@ test("Chopin is asked on every request, not once per launch", async () => {
 		expect(response.status).toBe(200);
 		await response.arrayBuffer();
 	}
-	expect(h.checked.length).toBe(3);
+	// Once to admit it, and once more right before GitHub is asked.
+	expect(h.checked.length).toBe(6);
+});
+
+test("a launch that ends between its admission and the request to GitHub reaches GitHub not at all", async () => {
+	let asked = 0;
+	h.decide = () =>
+		++asked === 1
+			? { ok: true, context: CONTEXT }
+			: {
+				ok: false,
+				refusal: {
+					status: 403,
+					error: "repository-forbidden",
+					message: "bob can't push to octo-org/score.",
+				},
+			};
+	let response = await h.proxy.fetch(uploadPack(LS_REFS));
+	expect(response.status).toBe(403);
+	expect(await response.text()).toBe("bob can't push to octo-org/score.\n");
+	expect(posts()).toEqual([]);
 });
 
 test("only the read-only smart HTTP endpoints are served, each matched exactly", async () => {
@@ -422,4 +442,81 @@ test("draining refuses new requests and waits for those in flight", async () => 
 	await open.body!.cancel();
 	await draining;
 	expect(drained).toBe(true);
+});
+
+function stalledProxy(options: Partial<Parameters<typeof createGitProxy>[0]> = {}) {
+	let signals: AbortSignal[] = [];
+	let proxy = createGitProxy({
+		origin: "https://chopin.example",
+		keys: () => h.keys,
+		access: { check: async () => ({ ok: true, context: CONTEXT }) },
+		tokens: { get: async () => ({ token: "t", expiresAt: Date.now() + 3_600_000 }), forget() {} },
+		upstream: {
+			fullName: async () => "octo-org/score",
+			// GitHub never answers: only the request's own signal ends the wait.
+			git: async (
+				_name: string,
+				_endpoint: string,
+				_token: string,
+				init: { signal?: AbortSignal },
+			) => {
+				signals.push(init.signal!);
+				return await new Promise<Response>((_resolve, reject) => {
+					init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+				});
+			},
+		} as unknown as GitHubUpstream,
+		log: () => {},
+		...options,
+	});
+	return { proxy, signals };
+}
+
+test("GitHub not answering its headers in time is a 504, and the launch's slot comes back", async () => {
+	let { proxy, signals } = stalledProxy({ upstreamHeadersMs: 50 });
+	let response = await proxy.fetch(request("octo-org/score/info/refs?service=git-upload-pack"));
+	expect(response.status).toBe(504);
+	expect(signals[0]!.aborted).toBe(true);
+	expect(proxy.inFlight()).toBe(0);
+});
+
+test("a client that goes away before GitHub answers cancels the request to GitHub", async () => {
+	let { proxy, signals } = stalledProxy();
+	let client = new AbortController();
+	let pending = proxy.fetch(
+		new Request(request("octo-org/score/info/refs?service=git-upload-pack"), {
+			signal: client.signal,
+		}),
+	);
+	while (signals.length === 0) await Bun.sleep(1);
+	client.abort();
+	await pending;
+	expect(signals[0]!.aborted).toBe(true);
+	expect(proxy.inFlight()).toBe(0);
+});
+
+test("the proxy takes at most its budget of requests at once, before asking anything", async () => {
+	let checks = 0;
+	let { proxy } = stalledProxy({
+		maxInFlight: 2,
+		upstreamHeadersMs: 200,
+		access: {
+			check: async () => {
+				checks++;
+				return { ok: true, context: CONTEXT };
+			},
+		},
+	});
+	let held = [
+		proxy.fetch(request("octo-org/score/info/refs?service=git-upload-pack")),
+		proxy.fetch(request("octo-org/score/info/refs?service=git-upload-pack")),
+	];
+	while (proxy.inFlight() < 2) await Bun.sleep(1);
+	let before = checks;
+	let busy = await proxy.fetch(request("octo-org/score/info/refs?service=git-upload-pack"));
+	expect(busy.status).toBe(503);
+	expect(await busy.text()).toBe("Chopin's git proxy is busy. Try again.\n");
+	expect(checks).toBe(before);
+	for (let response of await Promise.all(held)) expect(response.status).toBe(504);
+	expect(proxy.inFlight()).toBe(0);
 });
