@@ -396,10 +396,10 @@ async function dispatchServer(
 	/** Where the document's work runs, as `login` reads it: read-only. */
 	let choice = async (login: string) =>
 		(await send(`/api/documents/${channel.id}/machine`, { login })).json();
-	/** Someone opens the document in Chopin; closing it starts its idle time. */
+	/** Open the document and send its Planner a message. */
 	let visit = async (id = channel.id) => {
 		open.add(id);
-		await runtime.plannerUsed(id);
+		await runtime.plannerAsked(id, "chat-send");
 	};
 	let url = expect.stringContaining(`https://chopin.test/`);
 	return {
@@ -964,8 +964,8 @@ describe("a Planner backend that keeps failing to start", () => {
 });
 
 describe("a document's Planner on the machine the line placed it on", () => {
-	it("tells that machine to run it, and stops it there once the machine drains, for another", async () => {
-		let { machine, visit, choice, channel, server, url } = await dispatchServer();
+	it("stops the Planner on a draining machine and waits for another request", async () => {
+		let { machine, visit, choice, channel, server, url, runtime } = await dispatchServer();
 		let headers: Record<string, string> = {};
 		let laptop = await machine("laptop", { headers });
 		let desk = await machine("desk");
@@ -989,9 +989,10 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect((await choice("member")).planner)
 			.toEqual({ state: "attached", login: "member", ...onPool });
 
-		// The laptop drains: its idle Planner stops there, and the desk takes it from the line.
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await laptop.poll([channel.id])).toMatchObject({ kind: "planners", planners: [] });
+		expect(await desk.poll([])).toEqual({ waiting: true });
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await desk.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		expect(await first.next("refused")).toMatchObject({ code: "access-revoked" });
 		expect((await first.closed).code).toBe(LINK_CLOSE.forbidden);
@@ -1278,7 +1279,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 	});
 
 	it("stops the Planner when its machine disconnects or an operator revokes it", async () => {
-		let { machine, visit, channel, server, send } = await dispatchServer({ operators: ["member"] });
+		let { machine, visit, channel, server, send, runtime } = await dispatchServer({
+			operators: ["member"],
+		});
 		let laptop = await machine("laptop");
 		await visit();
 		expect((await laptop.poll([])).planners).toHaveLength(1);
@@ -1289,6 +1292,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(server.attachments.attached(channel.id)).toBe(false);
 
 		let desk = await machine("desk");
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect((await desk.poll([])).planners).toHaveLength(1);
 		link = await desk.backend();
 		await link.next("attached");
@@ -1380,8 +1384,8 @@ describe("a document's Planner, placed by the line", () => {
 		expect((await runtime.plannerStarting(channel.id))?.machineId).not.toBe(plain.id);
 	});
 
-	it("keeps the Planner on its machine when another comes online, and moves it when that machine disconnects", async () => {
-		let { machine, visit, choice, channel, server, url } = await dispatchServer();
+	it("doesn't replace a reader's lost runner until someone sends a message", async () => {
+		let { machine, visit, choice, channel, server, url, runtime } = await dispatchServer();
 		let laptop = await machine("laptop");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
@@ -1399,9 +1403,12 @@ describe("a document's Planner, placed by the line", () => {
 		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
 		expect(server.attachments.holding(channel.id)?.machineId).toBe(laptop.id);
 
-		// Its machine disconnects: the next machine to take from the line runs it, and no other.
 		expect((await laptop.disconnect()).status).toBe(200);
 		expect(await first.next("refused")).toMatchObject({ code: "access-revoked" });
+		await runtime.plannerSeen(channel.id);
+		expect(await desk.poll([])).toEqual({ waiting: true });
+		expect(await tower.poll([])).toEqual({ waiting: true });
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await desk.poll([], 1_000)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -1522,7 +1529,7 @@ describe("a document's Planner, placed by the line", () => {
 		});
 		await room.cards(1);
 
-		// Cut and restore holds in a fresh server process WITHOUT calling visit()/plannerUsed()
+		// Cut and restore holds in a fresh server process WITHOUT calling a new Planner request
 		// so process-local `inUse` is empty.
 		dispatch.server.attachments.shutdown();
 		let frozen = dispatch.server.attachments.freeze(10_000);
@@ -2198,7 +2205,7 @@ describe("the pool", () => {
 		expect((await github(first)).status).toBe(409);
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
 		// The document's next turn leases the other for its Planner; the spent one still gets nothing.
-		await runtime.plannerUsed(channel.id, true, "U_member");
+		await runtime.plannerAsked(channel.id, "chat-retry", "U_member");
 		expect(await second.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -2237,10 +2244,10 @@ describe("the pool", () => {
 
 	it("runs the Planner for whoever asked for it first, never as the document's creator", async () => {
 		let { first, open, runtime, channel, url, server, choice } = await pooled();
-		// rival edits member's document, and opens it first.
+		// Rival asks for work in member's document before member does.
 		open.add(channel.id);
-		await runtime.plannerUsed(channel.id, false, "U_rival");
-		await runtime.plannerUsed(channel.id, false, "U_member");
+		await runtime.plannerAsked(channel.id, "chat-send", "U_rival");
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		let link = await first.backend();
 		await link.next("attached");
@@ -2412,7 +2419,7 @@ describe("the pool", () => {
 		// isn't asked to run the Planner again, and no other machine starts it.
 		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
 		expect(await pool.poll([channel.id], 50)).toMatchObject({ kind: "planners", planners: [] });
-		await visit();
+		await runtime.plannerSeen(channel.id);
 		expect(await other.poll([], 50)).toEqual({ waiting: true });
 		// Once it can be, the runner is spent and its connector hears the Planner left. Open as the
 		// document is, its Planner waits for no runner until its next turn, which leases the other.
@@ -2426,9 +2433,9 @@ describe("the pool", () => {
 		expect(await pool.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		expect(notices).toEqual([]);
 		expect(await runtime.leasedRunner(pool.id)).toBeUndefined();
-		await visit();
+		await runtime.plannerSeen(channel.id);
 		expect(await other.poll([], 50)).toEqual({ waiting: true });
-		await runtime.plannerUsed(channel.id, false, "U_member", true);
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await other.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -2436,7 +2443,7 @@ describe("the pool", () => {
 		expect(JSON.stringify(await pool.poll([], 50))).not.toContain(`"planners":[{`);
 	});
 
-	it("never moves a Planner off a machine for a yield that began on another it has left", async () => {
+	it("doesn't put a yielding Planner back in line if its machine is lost", async () => {
 		let reachable = false;
 		let { machine, visit, channel, storage, url, skew, runtime, server } = await dispatchServer({
 			app: teamApp().app,
@@ -2482,17 +2489,14 @@ describe("the pool", () => {
 		// Its yield begins there, but its copy can't be ended yet.
 		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
 		await first.poll([channel.id], 50);
-		// That machine is lost; its copy ends once storage answers, and the Planner waits again.
 		reachable = true;
 		await first.disconnect();
 		let second = await machine("pool-2", sized);
-		expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
-		// There, its last turn isn't saved: idle however long, it keeps its room.
-		await ranOneTurn(server, second, channel.id, false);
-		await second.poll([channel.id], 50);
-		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
-		expect(await second.poll([channel.id], 300)).toEqual({ waiting: true });
-		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
+		expect(await second.poll([])).toMatchObject({ planners: [{ id: notes.id }] });
+		expect(await runtime.plannerStarting(channel.id)).toBeUndefined();
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
+		let third = await machine("pool-3", sized);
+		expect(await third.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
 	});
 
 	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, whose next turn was cut short, or whose client can't say, to make room", async () => {
@@ -2598,7 +2602,7 @@ describe("the pool", () => {
 			"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
 		]]);
 		let fresh = await machine("pool-2", spare);
-		await runtime.plannerUsed(channel.id, false, "U_member", true);
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await fresh.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -2777,11 +2781,11 @@ describe("the pool", () => {
 		await fresh.poll([channel.id], 50);
 		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
 		expect(await fresh.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
-		await visit();
+		await runtime.plannerSeen(channel.id);
 		await busy.poll([], 50);
 		expect(await runtime.runnerStatus(channel.id)).toEqual({ os: "linux" });
 		// Its next turn takes a fresh runner: it waits for one.
-		await runtime.plannerUsed(channel.id, false, "U_member", true);
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		await busy.poll([], 50);
 		expect((await runtime.runnerStatus(channel.id))?.phase).toBe("waiting");
 		void url;
@@ -2806,7 +2810,7 @@ describe("the pool", () => {
 			});
 		// Member's own document holds the only runner, so member was served last.
 		open.add(channel.id);
-		await runtime.plannerUsed(channel.id, false, "U_member");
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(await busy.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		// Then member asks for two more, and rival for one after them.
 		let first = await document("First", "U_member");
@@ -2816,7 +2820,7 @@ describe("the pool", () => {
 			let [id, by] of [[first.id, "U_member"], [second.id, "U_member"], [rivals.id, "U_rival"]]
 		) {
 			open.add(id!);
-			await runtime.plannerUsed(id!, false, by);
+			await runtime.plannerAsked(id!, "chat-send", by);
 		}
 		await busy.poll([channel.id], 50);
 		// Rival, never served, goes first, though asked for last.
@@ -2908,7 +2912,7 @@ describe("the pool", () => {
 		await visit();
 		announced.length = 0;
 		// Open all along, it was in use: a turn asked of it now still wakes and says so.
-		await runtime.plannerUsed(channel.id, false, "U_member", true);
+		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
 		expect(announced).toContain(channel.id);
 	});
 
@@ -2943,7 +2947,7 @@ describe("the pool", () => {
 		});
 		for (let id of [channel.id, other.id]) {
 			open.add(id);
-			await runtime.plannerUsed(id, false, "U_member");
+			await runtime.plannerAsked(id, "chat-send", "U_member");
 			await runtime.plannerStarting(id);
 		}
 		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
@@ -3051,9 +3055,7 @@ describe("the pool", () => {
 			link.socket.close();
 			await link.closed;
 			await laptop.disconnect();
-			expect(await desk.poll([], 300), String(saved)).toMatchObject({
-				planners: [{ id: channel.id, url }],
-			});
+			expect(await desk.poll([], 300), String(saved)).toEqual({ waiting: true });
 			expect(notices, String(saved)).toEqual(
 				saved
 					? []
@@ -3255,8 +3257,8 @@ describe("a person asking for a Planner that is not there", () => {
 			await polling;
 			return Date.now() - began;
 		};
-		expect(await waited(() => runtime.plannerUsed(channel.id))).toBeGreaterThan(1_200);
-		expect(await waited(() => runtime.plannerUsed(channel.id, true))).toBeLessThan(900);
+		expect(await waited(() => runtime.plannerSeen(channel.id))).toBeGreaterThan(1_200);
+		expect(await waited(() => runtime.plannerAsked(channel.id, "chat-retry"))).toBeLessThan(900);
 	});
 
 	it("tells the machine that will start it, once, in its next Planner poll, and tells a machine nobody asked nothing", async () => {
@@ -3268,12 +3270,12 @@ describe("a person asking for a Planner that is not there", () => {
 		// Opening it again is not asking: the poll hears nothing.
 		let polling = laptop.poll([channel.id], 600);
 		await Bun.sleep(100);
-		await runtime.plannerUsed(channel.id);
+		await runtime.plannerSeen(channel.id);
 		expect(await polling).toEqual({ waiting: true });
 		// Asking for it lists it, with the same list it already runs, in the poll that is waiting.
 		polling = laptop.poll([channel.id], 3_000);
 		await Bun.sleep(100);
-		await runtime.plannerUsed(channel.id, true);
+		await runtime.plannerAsked(channel.id, "chat-retry");
 		expect(await polling).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -3282,14 +3284,14 @@ describe("a person asking for a Planner that is not there", () => {
 		// Said once: the next poll hears nothing more of it.
 		expect(await laptop.poll([channel.id], 400)).toEqual({ waiting: true });
 		// Asked while no poll waits: the first poll after hears it at once.
-		await runtime.plannerUsed(channel.id, true);
+		await runtime.plannerAsked(channel.id, "chat-retry");
 		expect(await laptop.poll([channel.id], 3_000)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 			retry: [channel.id],
 		});
 		// A machine that was not the one asked is told nothing.
-		await runtime.plannerUsed(channel.id, true);
+		await runtime.plannerAsked(channel.id, "chat-retry");
 		expect(await desk.poll([], 400)).not.toHaveProperty("retry");
 	});
 });
@@ -3319,21 +3321,13 @@ describe("a burst of documents a Planner turn makes", () => {
 			branchHead: async () => "0123456789abcdef0123456789abcdef01234567",
 			origin: async () => undefined,
 			created: async () => undefined,
-			// As the server wires it: a document made with an instruction is in use at once, so its
-			// Planner is asked for as New document's is.
-			create: (creator, input, instructed) =>
-				createDocument(
-					{ storage, clock: () => new Date() },
-					{
-						onChannelCreated: channel => {
-							if (instructed) void runtime.plannerUsed(channel.id);
-						},
-					},
-					creator,
-					input,
-				),
+			create: (creator, input) =>
+				createDocument({ storage, clock: () => new Date() }, {}, creator, input),
 			modelChoice: async () => undefined,
-			invoke: async () => undefined,
+			invoke: async ({ channel, user }) => {
+				await runtime.plannerAsked(channel.id, "chat-send", user.id);
+				return undefined;
+			},
 			appOrigin: "https://chopin.test",
 		};
 		let burst = 12;

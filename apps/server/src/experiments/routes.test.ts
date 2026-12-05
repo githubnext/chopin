@@ -2367,7 +2367,7 @@ test("every connector route writes or hands back what a machine's token asks for
 	/** A document of alice's whose Planner `paired` takes from the line as it polls. */
 	let plannerOn = async (paired: Paired) => {
 		let target = await document();
-		await runtime.plannerUsed(target, false, "alice");
+		await runtime.plannerAsked(target, "chat-send", "alice");
 		expect(text(await tool(paired.token, "wait_for_work", { planners: [] })).planners)
 			.toEqual([expect.objectContaining({ id: target })]);
 		return target;
@@ -3716,7 +3716,7 @@ test("a machine Chopin revokes by itself has every GitHub token it was handed re
 			connection.machineToken,
 		).then(async response => (await response.json()).token as string);
 	// The document's Planner runs there, and then an investigation of it.
-	await runtime.plannerUsed(documentId, false, "alice");
+	await runtime.plannerAsked(documentId, "chat-send", "alice");
 	expect(text(await tool(connection.token, "wait_for_work", { planners: [] })).planners)
 		.toEqual([expect.objectContaining({ id: documentId })]);
 	let id = crypto.randomUUID();

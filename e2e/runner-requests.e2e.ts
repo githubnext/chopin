@@ -1,0 +1,153 @@
+import { chatInput } from "./chat-input";
+import { createChannel, seedChannel } from "./database";
+import { deckSeed } from "./decision-deck-fixtures";
+import { freePort, operatorPage, poolChopin, poolConnection } from "./pool";
+import { authenticate, content, expect, ready, roomPath, test as roomTest, written } from "./room";
+
+import type { Page } from "@playwright/test";
+
+const MEMBER = "runner-request-reader";
+
+const test = roomTest.extend<{
+	pool: {
+		origin: string;
+		port: number;
+		state: () => Promise<{ queued: number; leased: number }>;
+		leaseOne: () => Promise<void>;
+	};
+}>({
+	pool: async ({ browser }, use, info) => {
+		let port = freePort();
+		let chopin = await poolChopin(port, `runner_requests_${info.workerIndex}`, "remote");
+		try {
+			let operator = await operatorPage(browser, chopin.origin);
+			try {
+				let first = await poolConnection({ origin: chopin.origin, operator }, true);
+				await poolConnection({ origin: chopin.origin, operator }, true);
+				let state = async () => {
+					let response = await operator.request.get(`${chopin.origin}/api/pool/demand`);
+					expect(response.ok()).toBe(true);
+					let { queued, machines } = await response.json() as {
+						queued: number;
+						machines: Array<{ leased: boolean }>;
+					};
+					return { queued, leased: machines.filter(machine => machine.leased).length };
+				};
+				await use({
+					origin: chopin.origin,
+					port,
+					state,
+					async leaseOne() {
+						await expect.poll(state).toEqual({ queued: 1, leased: 0 });
+						expect((await first.tool("wait_for_work", { planners: [] })).planners).toHaveLength(1);
+						await expect.poll(state).toEqual({ queued: 0, leased: 1 });
+					},
+				});
+			} finally {
+				await operator.context().close();
+			}
+		} finally {
+			await chopin.remove();
+		}
+	},
+});
+
+async function open(page: Page, pool: { origin: string }, id: string) {
+	await authenticate(page, MEMBER, pool.origin);
+	await page.goto(`${pool.origin}${roomPath(id)}`);
+	await ready(page);
+}
+
+test("opening, reading, and reconnecting to a document leases no machine", async ({ pool, page }) => {
+	let id = crypto.randomUUID();
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n\nNotes to read.\n");
+	let planner: string[] = [];
+	page.on("websocket", ws =>
+		ws.on("framereceived", ({ payload }) => {
+			if (typeof payload !== "string") return;
+			let frame = JSON.parse(payload);
+			if (frame.kind === "session:planner") planner.push(frame.planner.state);
+		}));
+	await open(page, pool, id);
+	await expect(content(page).getByText("Notes to read.")).toBeVisible();
+	await page.reload();
+	await ready(page);
+	await expect.poll(() => planner.length).toBeGreaterThanOrEqual(2);
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	expect(new Set(planner)).toEqual(new Set(["none"]));
+});
+
+test("a new document leases no machine until its first message", async ({ pool, page }) => {
+	await authenticate(page, MEMBER, pool.origin);
+	let project = await page.request.post(`${pool.origin}/api/navigation/projects`, {
+		data: { owner: "octo-org", repository: "score" },
+		headers: { origin: pool.origin },
+	});
+	expect(project.status()).toBe(201);
+	await page.goto(pool.origin);
+	await page.getByRole("complementary", { name: "Projects", exact: true })
+		.getByRole("button", { name: "New document", exact: true }).click();
+	await ready(page);
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	let chat = page.getByRole("complementary", { name: "Chat" });
+	await chatInput(chat).fill("@chopin Please draft the first paragraph.");
+	await chat.getByRole("button", { name: "Send message", exact: true }).click();
+	await pool.leaseOne();
+});
+
+test("drafting a comment leases nothing; sending it to the Planner leases one", async ({ pool, page }) => {
+	let id = crypto.randomUUID();
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n\nThe harp needs new strings.\n");
+	await open(page, pool, id);
+	await content(page).locator("p").first().selectText();
+	await page.getByRole("button", { name: "Comment on this passage", exact: true }).click();
+	let card = page.getByRole("dialog", { name: "New comment" });
+	await card.getByRole("textbox", { name: "Comment" }).pressSequentially("@chopin Explain this");
+	await expect(card.getByRole("checkbox", { name: "Send to chopin" })).toBeChecked();
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	await card.getByRole("button", { name: "Post comment", exact: true }).click();
+	await pool.leaseOne();
+});
+
+test("answering a Decision from the Planner leases one machine", async ({ pool, page }) => {
+	let id = crypto.randomUUID();
+	let { source, state } = deckSeed({ before: "# The score" }, 1);
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, source, state);
+	await open(page, pool, id);
+	let card = page.getByRole("article", { name: "Decision", exact: true });
+	await card.getByText("Option 1", { exact: true }).click();
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	await card.getByRole("button", { name: "Save", exact: true }).click();
+	await pool.leaseOne();
+});
+
+test("a background plan check doesn't start a sleeping Planner", async ({ pool, page }) => {
+	test.setTimeout(60_000);
+	let id = crypto.randomUUID();
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n\nThe harp needs new strings.\n", {
+		revision: 1,
+		planState: {
+			state: "ready",
+			reason: "Ready to build",
+			revision: 1,
+			by: { kind: "planner" },
+			at: new Date().toISOString(),
+			seq: 1,
+			keys: ["initial-ready"],
+		},
+	});
+	await open(page, pool, id);
+	await content(page).locator("p").click();
+	await page.keyboard.press("End");
+	await page.keyboard.insertText(" Use nylon.");
+	await written(page, id, /Use nylon\./);
+	let deadline = performance.now() + 32_000;
+	await expect.poll(async () => {
+		let state = await pool.state();
+		return { ...state, afterCheck: performance.now() >= deadline };
+	}, { timeout: 36_000, intervals: [1_000] }).toEqual({ queued: 0, leased: 0, afterCheck: true });
+});

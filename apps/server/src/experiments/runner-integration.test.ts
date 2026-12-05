@@ -41,7 +41,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 		try {
 			let m1 = await env.connectPool("pool-1", "os:linux,arch:x64,size:8");
 			let m2 = await env.connectPool("pool-2", "os:linux,arch:x64,size:8");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
 			await l1.next("attached");
@@ -53,7 +53,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			failWithdrawn = false;
 			env.advance(5 * 60_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-retry", "U_member");
 			let next = await m2.poll([]);
 			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
 			expect(next.planners?.map((p: { id: string }) => p.id)).toEqual([env.channel.id]);
@@ -79,7 +79,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
 			expect(env.runtime.runnerState(spare.id).draining).toBe(false);
 			expect(demand.counts.find((c: { os: string }) => c.os === "linux").spares).toBe(1);
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await spare.poll([])).planners).toHaveLength(1);
 		} finally {
 			await env.cleanup();
@@ -90,7 +90,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
 			await l1.next("attached");
@@ -108,7 +108,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 		try {
 			let m1 = await env.connectPool("pool-1");
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
 			await l1.next("attached");
@@ -124,7 +124,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			await m2.poll([]);
 			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
 			expect(await env.runtime.leasedRunner(m1.id)).toBeUndefined();
-			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-retry", "U_member");
 			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([
 				env.channel.id,
 			]);
@@ -138,7 +138,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 		let env = await poolServer({ failSpend: () => failSpend });
 		try {
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
 			await l1.next("attached");
@@ -215,7 +215,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 					body: { os: "windows" },
 				})).status,
 			).toBe(200);
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect(await linux.poll([])).toEqual({ waiting: true });
 			expect(await env.runtime.runnerStatus(doc)).toEqual({
 				os: "windows",
@@ -251,7 +251,7 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			await env.runtime.sweep();
 			await env.runtime.plannerStarting(doc);
 			expect(await env.runtime.runnerStatus(doc)).toEqual({
@@ -282,7 +282,7 @@ const poolHeaders = (draining = false) => ({
 /** A runner whose attached Planner ran one turn, ended and said not saved, with no settle since. */
 async function unsavedTurn(env: Awaited<ReturnType<typeof poolServer>>) {
 	let m1 = await env.connectPool("pool-1");
-	await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+	await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 	expect((await m1.poll([])).planners).toHaveLength(1);
 	let link = await m1.backend(AGENT_FEATURES.portableIdle);
 	await link.next("attached");
@@ -391,7 +391,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 			});
 			await Bun.sleep(20);
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
-			expect(await env.runtime.runnerTurnHeld(env.channel.id)).toBe(true);
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			await Bun.sleep(50);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "max-life" });
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
@@ -414,7 +414,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 			let done = Promise.resolve(handle.done).catch((error: unknown) => error);
 			await link.next("turn");
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
-			expect(await env.runtime.runnerTurnHeld(env.channel.id)).toBe(true);
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			await Bun.sleep(50);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({
 				vm: "closing",
@@ -483,7 +483,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
@@ -544,7 +544,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				env.channel.id,
 			]);
@@ -568,7 +568,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 				return scaled();
 			};
 			await env.restart();
-			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-retry", "U_member");
 			expect(await env.runtime.plannerStarting(env.channel.id)).toMatchObject({ waiting: 1 });
 			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
 			expect(demand.queued).toBe(1);
@@ -596,7 +596,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 				body: {},
 			});
 			expect(drained.status).toBe(204);
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			await env.runtime.sweep();
 			await env.runtime.plannerStarting(doc);
 			expect(await env.runtime.runnerStatus(doc)).toEqual({
@@ -902,7 +902,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 					.status,
 			)
 				.toBe(204);
-			await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+			await env.runtime.plannerAsked(env.channel.id, "chat-retry", "U_member");
 			await env.runtime.sweep();
 			expect(await env.runtime.runnerStatus(env.channel.id)).toEqual({
 				os: "linux",
@@ -947,7 +947,7 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 		let doc = env.channel.id;
 		let m1 = await env.connectPool("pool-1");
 		let m2 = await env.connectPool("pool-2");
-		await env.runtime.plannerUsed(doc, true, "U_member");
+		await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 		expect((await m1.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
 		let link = await m1.backend(AGENT_FEATURES.portableIdle);
 		await link.next("attached");
@@ -1014,7 +1014,7 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
 			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
 		} finally {
 			await env.cleanup();
@@ -1049,7 +1049,7 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 			// What ran on the old runner may be adopted until the recovery time is up; then it is spent.
 			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
 			expect(env.notices).toEqual([]);
 		} finally {
@@ -1576,7 +1576,7 @@ describe("what the server's log says of a runner", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			env.advance(60_000);
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
@@ -1607,7 +1607,7 @@ describe("what the server's log says of a runner", () => {
 		try {
 			let doc = env.channel.id;
 			let missed = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await missed.poll([])).planners).toHaveLength(1);
 			let view = async (id: string) => {
 				let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
@@ -1619,7 +1619,7 @@ describe("what the server's log says of a runner", () => {
 			expect(await view(missed.id)).toMatchObject({ spent: true, closeWhy: "start-deadline" });
 
 			let released = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await released.poll([])).planners).toHaveLength(1);
 			let link = await released.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
@@ -1652,7 +1652,7 @@ describe("what the server's log says of a runner", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			env.advance(POOL_RUNNER_START_DEADLINE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
@@ -1678,14 +1678,14 @@ describe("a Planner that never starts on its runner", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
 			env.advance(POOL_RUNNER_START_DEADLINE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1693,7 +1693,7 @@ describe("a Planner that never starts on its runner", () => {
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			// Two missed starts in a row: it waits for someone to ask, and a spare takes nothing.
 			let m3 = await env.connectPool("pool-3");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerSeen(doc);
 			expect(await m3.poll([])).toEqual({ waiting: true });
 			// Retry is chat:wake: the document has no Planner attached, so its machine is asked again.
 			let deps = {
@@ -1718,7 +1718,7 @@ describe("a Planner that never starts on its runner", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1736,7 +1736,7 @@ describe("a Planner that never starts on its runner", () => {
 				"This session didn't connect to its machine within 10 minutes, so it moved to another one.",
 			]);
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1745,7 +1745,7 @@ describe("a Planner that never starts on its runner", () => {
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m2.id).vm).toBe("spent");
 			let m3 = await env.connectPool("pool-3");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerSeen(doc);
 			expect(await m3.poll([])).toEqual({ waiting: true });
 			expect(await env.runtime.plannerStarting(doc)).toMatchObject({
 				pool: true,
@@ -1760,7 +1760,7 @@ describe("a Planner that never starts on its runner", () => {
 				await (await env.req("GET", `/api/documents/${doc}/machine`, { login: "member" }))
 					.json();
 			expect(placed.planner).toMatchObject({ state: "starting", pool: true });
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await m3.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1805,7 +1805,7 @@ describe("a Planner whose backend fails to start on its runner", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1824,7 +1824,7 @@ describe("a Planner whose backend fails to start on its runner", () => {
 				+ "It stopped before it connected (exit 1). The machine's log has the details.",
 			]);
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
@@ -1840,14 +1840,14 @@ describe("why a session starts again, or waits, as a code", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
 			// Its backend stopped before it started there.
 			await startFailed(env, m1, doc);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "start-failed" });
 			let m2 = await env.connectPool("pool-2");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
@@ -1862,18 +1862,18 @@ describe("why a session starts again, or waits, as a code", () => {
 				if (Date.now() > deadline) throw new Error("the Planner was never released");
 				await Bun.sleep(50);
 			}
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ machineId: m2.id });
 			expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
 			// Its machine is lost.
 			await m2.disconnect();
 			await Bun.sleep(20);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "machine-lost" });
 			// Another document's didn't start on its machine in time.
 			let two = await document(env, "Two");
-			await env.runtime.plannerUsed(two, false, "U_member");
+			await env.runtime.plannerAsked(two, "chat-send", "U_member");
 			let m3 = await env.connectPool("pool-3");
 			let taken = (await m3.poll([])).planners?.map((planner: { id: string }) => planner.id);
 			let other = await env.connectPool("pool-4");
@@ -1883,7 +1883,7 @@ describe("why a session starts again, or waits, as a code", () => {
 			env.advance(POOL_RUNNER_START_DEADLINE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(machine.id).closeWhy).toBe("start-deadline");
-			await env.runtime.plannerUsed(two, false, "U_member");
+			await env.runtime.plannerAsked(two, "chat-send", "U_member");
 			expect(await env.runtime.plannerStarting(two)).toMatchObject({ again: "start-moved" });
 		} finally {
 			await env.cleanup();
@@ -1895,7 +1895,7 @@ describe("why a session starts again, or waits, as a code", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			let failure = {
@@ -1938,7 +1938,7 @@ describe("why a session starts again, or waits, as a code", () => {
 			expect(
 				(await env.req("PUT", "/api/pool/sizes", { login: "member", body: { linux: 16 } })).status,
 			).toBe(200);
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			await env.runtime.plannerStarting(doc);
 			expect(await spare.poll([])).toEqual({ waiting: true });
 			expect(await env.runtime.runnerStatus(doc)).toEqual({
@@ -1961,14 +1961,14 @@ describe("a Planner that stalled for missing its start twice", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			await startFailed(env, m1, doc);
 			await demand();
 			// The second miss: its copy on that runner can't end yet.
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			failWithdrawn = true;
@@ -1989,7 +1989,7 @@ describe("a Planner that stalled for missing its start twice", () => {
 			let asked = await (await demand()).json();
 			expect(asked.unplaceable).toEqual([]);
 			// Someone asks: it is placed again.
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 		} finally {
@@ -2011,7 +2011,7 @@ describe("a deploy during Planner credential withdrawal", () => {
 			try {
 				let doc = env.channel.id;
 				let machine = await env.connectPool("pool-1");
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				expect((await machine.poll([])).planners).toHaveLength(1);
 				let old = await machine.backend(AGENT_FEATURES.portableIdle);
 				await old.next("attached");
@@ -2046,7 +2046,7 @@ describe("a deploy during Planner credential withdrawal", () => {
 				await env.restart("handover");
 				old.socket.close();
 				await machine.reconnect();
-				await env.runtime.plannerUsed(doc, true, "U_member", true);
+				await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 				await machine.poll([doc]);
 				let response = await env.req("POST", "/api/connector/planner", {
 					token: machine.token,
@@ -2145,7 +2145,7 @@ describe("a Planner whose runner was released idle", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners).toHaveLength(1);
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
@@ -2165,7 +2165,7 @@ describe("a Planner whose runner was released idle", () => {
 			let spare = await env.connectPool("pool-2");
 			expect(await spare.poll([])).toEqual({ waiting: true });
 			// A turn asks: it takes a runner.
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 		} finally {
@@ -2179,7 +2179,7 @@ describe("a runner's release, against its document going unused", () => {
 	/** A Planner attached and idle with nothing unsaved on its runner, on a document nobody opens. */
 	let attached = async (env: Env) => {
 		let m1 = await env.connectPool("pool-1");
-		await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+		await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 		expect((await m1.poll([])).planners).toHaveLength(1);
 		let link = await m1.backend(AGENT_FEATURES.portableIdle);
 		await link.next("attached");
@@ -2196,7 +2196,7 @@ describe("a runner's release, against its document going unused", () => {
 
 	for (let order of ["sweep-first", "demand-first"] as const) {
 		it(
-			`releasing it as its document goes unused, the same minute (${order}), the document's next opening places its Planner at once`,
+			`reopening after the runner slept leases nothing (${order})`,
 			async () => {
 				expect(POOL_RUNNER_RELEASE_MS).toBe(PLANNER_IDLE_MS);
 				let env = await poolServer();
@@ -2205,10 +2205,9 @@ describe("a runner's release, against its document going unused", () => {
 					let spare = await env.connectPool("pool-2");
 					for (let i = 0; i < PLANNER_IDLE_MS / 15_000 + 4; i++) await quarter(env, order);
 					expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
-					// Opened again, with no message: nobody used it, so its Planner is placed now.
-					await env.runtime.plannerUsed(env.channel.id, false, "U_member");
-					expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
-						.toEqual([env.channel.id]);
+					await env.runtime.plannerSeen(env.channel.id);
+					expect(await spare.poll([])).toEqual({ waiting: true });
+					expect(env.runtime.runnerState(spare.id).lease).toBeUndefined();
 				} finally {
 					await env.cleanup();
 				}
@@ -2227,7 +2226,7 @@ describe("a runner's release, against its document going unused", () => {
 				let m1 = await attached(env);
 				let closedAt = async (use: boolean) => {
 					for (let at = 15_000; at <= releaseMs + 60_000; at += 15_000) {
-						if (use) await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+						if (use) await env.runtime.plannerSeen(env.channel.id);
 						await quarter(env, "demand-first");
 						if (env.runtime.runnerState(m1.id).vm !== "open") return at;
 					}
@@ -2238,7 +2237,7 @@ describe("a runner's release, against its document going unused", () => {
 				env.advance(60_000);
 				await env.req("GET", "/api/pool/demand", { login: "member" });
 				m1 = await env.connectPool("pool-2");
-				await env.runtime.plannerUsed(env.channel.id, true, "U_member");
+				await env.runtime.plannerAsked(env.channel.id, "chat-retry", "U_member");
 				expect((await m1.poll([])).planners).toHaveLength(1);
 				let link = await m1.backend(AGENT_FEATURES.portableIdle);
 				await link.next("attached");
@@ -2259,7 +2258,7 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 	let unsaved = async (env: Env) => {
 		let doc = env.channel.id;
 		let m1 = await env.connectPool("pool-1");
-		await env.runtime.plannerUsed(doc, true, "U_member");
+		await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 		expect((await m1.poll([])).planners).toHaveLength(1);
 		let link = await m1.backend(AGENT_FEATURES.portableIdle);
 		await link.next("attached");
@@ -2381,7 +2380,7 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			// The one-shot connection registers and never polls; a build started meanwhile asks every
 			// machine to take what it can now, and the waiting Planner is placed there.
 			let fresh = await env.connectPool("pool-fresh");
@@ -2441,7 +2440,7 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			let fresh = await env.connectPool("pool-fresh");
 			expect((await fresh.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
@@ -2473,7 +2472,7 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 		let said = spyOn(console, "error").mockImplementation(() => {});
 		try {
 			let doc = env.channel.id;
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			let fresh = await env.connectPool("pool-fresh");
 			expect((await fresh.poll([])).planners).toHaveLength(1);
 			// Storage can't read the machine, once, as its connection ends without a word.
@@ -2507,7 +2506,7 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 		let env = await poolServer();
 		try {
 			let doc = env.channel.id;
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			let fresh = await env.connectPool("pool-fresh");
 			expect((await fresh.poll([])).planners).toHaveLength(1);
 			await fresh.disconnect();
@@ -2519,7 +2518,7 @@ describe("a boot's one-shot connection, as `chopin connect --install-service` ma
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
 			let other = await env.connectPool("pool-other");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerSeen(doc);
 			expect((await other.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			expect((await env.runtime.plannerStarting(doc))?.failure).toBeUndefined();
@@ -2540,7 +2539,7 @@ describe("a Planner that stalled, while the pool's start breaker is open", () =>
 			let index = 0;
 			let runner = async (of: string) => {
 				let machine = await env.connectPool(`pool-${++index}`);
-				await env.runtime.plannerUsed(of, false, "U_member");
+				await env.runtime.plannerAsked(of, "chat-send", "U_member");
 				expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
 					.toEqual([of]);
 				return machine;
@@ -2582,12 +2581,12 @@ describe("a document's Planner's start, as one record", () => {
 			try {
 				let doc = env.channel.id;
 				let m1 = await env.connectPool("pool-1");
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 					.toEqual([doc]);
 				await startFailed(env, m1, doc);
 				await env.req("GET", "/api/pool/demand", { login: "member" });
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "start-failed" });
 				let m2 = await env.connectPool("pool-2");
 				if (ending === "it attaches") {
@@ -2609,7 +2608,7 @@ describe("a document's Planner's start, as one record", () => {
 						(await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" })).status,
 					).toBe(200);
 				}
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
 				// It misses once more: a first miss again, so it moves rather than stalls.
 				if (ending !== "it attaches") {
@@ -2636,7 +2635,7 @@ describe("a Planner whose start fails for its person's sake, their AI account", 
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			for (let reason of ["auth", "quota", "rate-limited"]) {
@@ -2670,7 +2669,7 @@ describe("a Planner whose start fails for its person's sake, their AI account", 
 			for (let doc of docs) {
 				for (let miss = 0; miss < 2; miss++) {
 					let machine = await env.connectPool(`pool-${++index}`);
-					await env.runtime.plannerUsed(doc, false, "U_member");
+					await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 					expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
 						.toEqual([doc]);
 					await startFailed(env, machine, doc, 2, "auth");
@@ -2707,7 +2706,7 @@ describe("the pool's start breaker", () => {
 	async function opened() {
 		let env = await poolServer();
 		let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
-		for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_member");
+		for (let doc of docs) await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		let failed = new Set<string>();
 		for (let index = 1; failed.size < docs.length; index++) {
 			expect(await breaker(env)).toEqual({ state: "closed" });
@@ -2725,7 +2724,7 @@ describe("the pool's start breaker", () => {
 		try {
 			let later = await document(env, "Four");
 			let spare = await env.connectPool("pool-4");
-			await env.runtime.plannerUsed(later, false, "U_member");
+			await env.runtime.plannerAsked(later, "chat-send", "U_member");
 			expect(await spare.poll([])).toEqual({ waiting: true });
 			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
 			expect(demand.startBreaker).toMatchObject({ state: "open" });
@@ -2751,10 +2750,10 @@ describe("the pool's start breaker", () => {
 			let index = 0;
 			for (let ask = 0; ask < 2; ask++) {
 				// Each ask costs it at most the 2 runners its own stall allows.
-				await env.runtime.plannerUsed(one, true, "U_member");
+				await env.runtime.plannerAsked(one, "chat-retry", "U_member");
 				for (let miss = 0; miss < 2; miss++) {
 					let machine = await env.connectPool(`pool-${++index}`);
-					await env.runtime.plannerUsed(one, false, "U_member");
+					await env.runtime.plannerSeen(one);
 					expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
 						.toEqual([one]);
 					await startFailed(env, machine, one);
@@ -2763,7 +2762,7 @@ describe("the pool's start breaker", () => {
 			}
 			// Another person's Planner fails on the pool too: the fault is the pool's.
 			let two = await document(env, "Two");
-			await env.runtime.plannerUsed(two, false, "U_member");
+			await env.runtime.plannerAsked(two, "chat-send", "U_member");
 			let machine = await env.connectPool(`pool-${++index}`);
 			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([two]);
@@ -2778,21 +2777,21 @@ describe("the pool's start breaker", () => {
 		let env = await poolServer();
 		try {
 			let one = env.channel.id;
-			await env.runtime.plannerUsed(one, false, "U_member");
+			await env.runtime.plannerAsked(one, "chat-send", "U_member");
 			let first = await env.connectPool("pool-1");
 			expect((await first.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([one]);
 			await startFailed(env, first, one);
 			// It starts on its next runner.
 			let second = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(one, false, "U_member");
+			await env.runtime.plannerAsked(one, "chat-send", "U_member");
 			expect((await second.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([one]);
 			let link = await second.backend(undefined, one);
 			await link.next("attached");
 			// Two more fail, for two other documents: two in a row, not three.
 			let docs = [await document(env, "Two"), await document(env, "Three")];
-			for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_member");
+			for (let doc of docs) await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			for (let index = 3; index <= 4; index++) {
 				let machine = await env.connectPool(`pool-${index}`);
 				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
@@ -2810,8 +2809,8 @@ describe("the pool's start breaker", () => {
 			let [four, five] = [await document(env, "Four"), await document(env, "Five")];
 			let first = await env.connectPool("pool-4");
 			let second = await env.connectPool("pool-5");
-			await env.runtime.plannerUsed(four, false, "U_member");
-			await env.runtime.plannerUsed(five, false, "U_member");
+			await env.runtime.plannerAsked(four, "chat-send", "U_member");
+			await env.runtime.plannerAsked(five, "chat-send", "U_member");
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
 			// Half-open: one try, and only one.
 			let tried = (await first.poll([])).planners?.map((planner: { id: string }) => planner.id);
@@ -2834,10 +2833,8 @@ describe("the pool's start breaker", () => {
 		let { env, docs } = await opened();
 		try {
 			let more = [await document(env, "Four"), await document(env, "Five")];
-			for (let doc of more) await env.runtime.plannerUsed(doc, false, "U_member");
+			for (let doc of more) await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			let waiting = [...docs, ...more];
-			// Each waits in line, as its room's status places it.
-			for (let doc of waiting) await env.runtime.plannerStarting(doc);
 			let demand =
 				async () => (await (await env.req("GET", "/api/pool/demand", { login: "member" })).json());
 			let paused = { os: "linux", phase: "waiting", reason: "pool-start-paused" } as const;
@@ -2904,7 +2901,7 @@ describe("the pool's start breaker", () => {
 			let { env } = await opened();
 			try {
 				let four = await document(env, "Four");
-				await env.runtime.plannerUsed(four, false, "U_member");
+				await env.runtime.plannerAsked(four, "chat-send", "U_member");
 				env.advance(POOL_START_BREAKER_BACKOFF_MS);
 				let spare = await env.connectPool("pool-4");
 				let [tried] = (await spare.poll([])).planners!.map((planner: { id: string }) => planner.id);
@@ -2929,7 +2926,7 @@ describe("the pool's start breaker", () => {
 	async function stalled(env: Awaited<ReturnType<typeof poolServer>>, doc: string, from: number) {
 		for (let index = from; index < from + 2; index++) {
 			let machine = await env.connectPool(`pool-${index}`);
-			await env.runtime.plannerUsed(doc, false, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([doc]);
 			await startFailed(env, machine, doc);
@@ -2950,7 +2947,7 @@ describe("the pool's start breaker", () => {
 			// A Planner starts on the pool between, so the two stalls are no streak that opens the breaker.
 			let starts = await document(env, "Starts");
 			let host = await env.connectPool("pool-3");
-			await env.runtime.plannerUsed(starts, false, "U_member");
+			await env.runtime.plannerAsked(starts, "chat-send", "U_member");
 			expect((await host.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([starts]);
 			let link = await host.backend(undefined, starts);
@@ -2979,7 +2976,7 @@ describe("the pool's start breaker", () => {
 			// once its people use it.
 			expect(await env.runtime.runnerStatus(quiet)).toEqual({ os: "linux" });
 			expect(await env.runtime.plannerStarting(quiet)).toBeUndefined();
-			await env.runtime.plannerUsed(quiet, false, "U_member");
+			await env.runtime.plannerAsked(quiet, "chat-send", "U_member");
 			let next = await env.connectPool("pool-7");
 			expect((await next.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([quiet]);
@@ -3004,12 +3001,12 @@ describe("the pool's start breaker", () => {
 				// Nobody has it open for a while; then someone opens it, which isn't asking.
 				env.advance(PLANNER_IDLE_MS);
 				await env.runtime.sweep();
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerSeen(doc);
 				expect((await env.runtime.plannerStarting(doc))?.failure?.code).toBe("start-stalled");
 				let spare = await env.connectPool("pool-3");
 				expect(await spare.poll([])).toEqual({ waiting: true });
 				// Asking for it lifts the stall.
-				await env.runtime.plannerUsed(doc, true, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 				expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
 					.toEqual([doc]);
 			} finally {
@@ -3024,7 +3021,7 @@ describe("the pool's start breaker", () => {
 		try {
 			let four = await document(env, "Four");
 			let first = await env.connectPool("pool-4");
-			await env.runtime.plannerUsed(four, false, "U_member");
+			await env.runtime.plannerAsked(four, "chat-send", "U_member");
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
 			let [tried] = (await first.poll([])).planners!.map((planner: { id: string }) => planner.id);
 			await startFailed(env, first, tried!);
@@ -3046,7 +3043,7 @@ describe("the pool's start breaker", () => {
 		try {
 			// rival's three Planners fail to start, each on a runner of its own: the breaker opens.
 			let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
-			for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_rival");
+			for (let doc of docs) await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			for (let index = 1; index <= docs.length; index++) {
 				let machine = await env.connectPool(`pool-${index}`);
 				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
@@ -3054,7 +3051,6 @@ describe("the pool's start breaker", () => {
 			}
 			expect(await breaker(env)).toMatchObject({ state: "open" });
 			let mine = await document(env, "Mine");
-			await env.runtime.plannerUsed(mine, false, "U_member");
 			let first = await env.connectPool("pool-4");
 			let second = await env.connectPool("pool-5");
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
@@ -3062,6 +3058,7 @@ describe("the pool's start breaker", () => {
 			let [tried] = (await first.poll([])).planners!.map((planner: { id: string }) => planner.id);
 			expect(docs).toContain(tried!);
 			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+			await env.runtime.plannerAsked(mine, "chat-send", "U_member");
 			// rival signs out before it starts: that says nothing of the pool's machines.
 			await env.signOut("rival");
 			let state = await breaker(env);
@@ -3101,7 +3098,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			// rival signed out of Chopin; a message they sent before asks for their Planner again.
 			await env.signOut("rival");
 			let spare = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(await spare.poll([])).toEqual({ waiting: true });
 			expect((await tick(env)).unplaceable).toEqual([]);
 			expect(env.runtime.runnerState(spare.id).vm).toBe("spare");
@@ -3121,7 +3118,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			// Its backend is slow to start, and rival signs out before it attaches.
 			env.advance(POOL_RUNNER_START_DEADLINE_MS - 30_000);
@@ -3132,7 +3129,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			// out the release time, from when rival signed out.
 			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
 				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
-				await env.runtime.plannerUsed(doc);
+				await env.runtime.plannerSeen(doc);
 				await env.runtime.sweep();
 				let demand = await tick(env);
 				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "starting" });
@@ -3150,7 +3147,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 			expect((await env.runtime.plannerStarting(doc))?.failure).toBeUndefined();
 			// Whoever asks next has it started for them, on a runner of its own.
 			let m2 = await env.connectPool("pool-2");
-			await env.runtime.plannerUsed(doc, true, "U_member");
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 			expect(told(await m2.poll([]))).toEqual([doc]);
 		} finally {
 			await env.cleanup();
@@ -3167,7 +3164,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			// rival's GitHub token is due for its refresh as their Planner asks for its credential.
 			env.logins.skewMs = 8 * 60 * 60_000;
@@ -3242,7 +3239,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			let link = await m1.backend(AGENT_FEATURES.portableIdle);
 			await link.next("attached");
@@ -3304,7 +3301,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			await env.signOut("rival");
 			await tick(env);
@@ -3330,14 +3327,14 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			await (await m1.backend(undefined, doc)).next("attached");
 			await env.signOut("rival");
 			await env.restart("crash", 0, "restored");
 			await m1.reconnect();
 			// A message rival sent before the crash asks for their Planner again.
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			await m1.poll([doc]);
 			for (let waited = 0; waited < POOL_RUNNER_RELEASE_MS; waited += 5 * 60_000) {
 				env.advance(waited + 5 * 60_000 < POOL_RUNNER_RELEASE_MS ? 5 * 60_000 : 5 * 60_000 - 1_000);
@@ -3365,7 +3362,7 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		try {
 			let doc = env.channel.id;
 			let m1 = await env.connectPool("pool-1");
-			await env.runtime.plannerUsed(doc, false, "U_rival");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_rival");
 			expect(told(await m1.poll([]))).toEqual([doc]);
 			await (await m1.backend(undefined, doc)).next("attached");
 			await tick(env);
@@ -3451,7 +3448,7 @@ describe("a runner past its 12 hours", () => {
 				// The build, then the next reply's Planner, start on the other machine.
 				await m2.pollWork();
 				expect(env.builds.get("b1")!.connectionId).not.toBe(POOL_CHOICE);
-				await env.runtime.plannerUsed(doc, true, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
 				expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
 				let l2 = await m2.backend(AGENT_FEATURES.portableIdle);
 				await l2.next("attached");

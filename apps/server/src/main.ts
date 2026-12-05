@@ -253,6 +253,7 @@ import type { RepositoryAuthorizer, WatchTopics } from "./socket/decision-watch"
 import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
+import { type LeaseCause, mayLease } from "./experiments/lease-cause";
 import type { ChannelRecord, JsonValue, Lease, PlannerLinkHold } from "./storage/model";
 import type { Deleter } from "./channels/deletion";
 import type {
@@ -454,7 +455,7 @@ let readinessReviews = new ReadinessReviews({
 			{
 				instruction: serverInstructionDeps(),
 				channel: id => storage.channels.get(id),
-				attached: plannerAttachments ? id => plannerAttachments!.confirmed(id) : undefined,
+				attached: plannerAttachments ? plannerReady : undefined,
 			},
 			channelId,
 			current => {
@@ -587,23 +588,11 @@ function documentBackend(): Service.Backend {
 	};
 }
 
-/**
- * What a build that stopped before it finished needs to reach its document's Planner: under the
- * remote harness a machine is asked to start the Planner, as an `@chopin` message does, and the
- * turn starts once one is attached within the bounded wait.
- */
 function buildHandoffDeps() {
 	return {
 		agent: !!config.agent,
 		channel: (id: string) => storage.channels.get(id),
-		...(plannerAttachments
-			? {
-				attached: async (id: string) => {
-					await plannerStarting(id);
-					return plannerAttachments!.confirmed(id);
-				},
-			}
-			: {}),
+		...(plannerAttachments ? { attached: plannerReady } : {}),
 		start: serverInstruction,
 	};
 }
@@ -623,7 +612,7 @@ const decisionAnswers = answerTurns({
 		if (!config.agent) return "drop";
 		let channel = await storage.channels.get(channelId);
 		if (!channel || channel.parentChannelId) return "drop";
-		if (plannerAttachments && !await plannerAttachments.confirmed(channelId)) return false;
+		if (plannerAttachments && !await plannerReady(channelId)) return false;
 		return serverInstruction(channelId, compose);
 	},
 	// Answers saved while a Planner turn runs or waits join the turn after it.
@@ -644,10 +633,11 @@ function handOffAnswer(
 	id: string,
 	generation: number,
 	saver: Saver | undefined,
+	by = saver?.userId,
 ): void {
-	void decisionAnswers.answered(channelId, id, generation, saver).catch(err =>
-		console.error("chopin: could not keep a saved decision for the Planner -", err)
-	);
+	void decisionAnswers.answered(channelId, id, generation, saver).then(async () => {
+		if (by !== undefined) await plannerStarting(channelId, "decision-answer", by);
+	}).catch(err => console.error("chopin: could not keep a saved decision for the Planner -", err));
 }
 
 /**
@@ -911,13 +901,19 @@ function announceAlone(room: Rooms.Room): void {
 	Initiative.announceAlone(opened.chat, server, room.id, conversationPeople(room, opened));
 }
 
-function chat(room: Rooms.Room, ws: Socket): Chat.Room {
-	return conversation(room, ws.data.sessionId, {
-		id: ws.data.repositoryId,
-		owner: ws.data.repositoryOwner,
-		name: ws.data.repositoryName,
-		defaultBranch: ws.data.repositoryDefaultBranch,
-	}, { userId: ws.data.principalId, handle: ws.data.handle });
+function chat(room: Rooms.Room, ws: Socket, cause?: LeaseCause): Chat.Room {
+	return conversation(
+		room,
+		ws.data.sessionId,
+		{
+			id: ws.data.repositoryId,
+			owner: ws.data.repositoryOwner,
+			name: ws.data.repositoryName,
+			defaultBranch: ws.data.repositoryDefaultBranch,
+		},
+		{ userId: ws.data.principalId, handle: ws.data.handle },
+		cause,
+	);
 }
 
 /** A room's Chat, shared by browser messages and MCP handoffs. */
@@ -926,6 +922,7 @@ function conversation(
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
 	person?: Payer,
+	cause?: LeaseCause,
 ): Chat.Room {
 	let opened = room.plan!;
 	let context: Chat.Room = conversationRuntime.bind({
@@ -977,7 +974,10 @@ function conversation(
 				if (await plannerAttachments!.confirmed(room.id)) {
 					// On a runner that closes (its life is up, or its OS changed), it takes no new turn: the
 					// next starts on a fresh pool machine.
-					return await experiments?.runnerTurnHeld(room.id) ? refusal("runner-moving") : undefined;
+					let askedBy = cause !== undefined && mayLease(cause) ? person?.userId : undefined;
+					return await experiments?.runnerTurnHeld(room.id, askedBy)
+						? refusal("runner-moving")
+						: undefined;
 				}
 				let channel = await storage.channels.get(room.id);
 				let path = channel
@@ -990,7 +990,9 @@ function conversation(
 				);
 			}
 			: undefined,
-		plannerStarting: plannerAttachments ? by => plannerStarting(room.id, by) : undefined,
+		plannerStarting: plannerAttachments && cause
+			? by => plannerStarting(room.parentChannelId ?? room.id, cause, by)
+			: undefined,
 		...(experiments ? { setNeeds: experiments.setNeeds } : {}),
 		aiAccount: plannerAttachments
 			? userId =>
@@ -1445,6 +1447,7 @@ async function openRootChat(
 	repository: Chat.Room["repository"],
 	person: Payer | undefined,
 	alsoHold?: string,
+	cause?: LeaseCause,
 ): Promise<{ context: Chat.Room; release: () => void }> {
 	if (deletingChannels.has(rootId) || archivingChannels.has(rootId)) {
 		throw new Error("the root document is unavailable");
@@ -1461,7 +1464,7 @@ async function openRootChat(
 		await plan(holds[0]!.room, server);
 		// The person whose action this is: work it sets off runs on their AI accounts.
 		return {
-			context: conversation(holds[0]!.room, claimantSessionId, repository, person),
+			context: conversation(holds[0]!.room, claimantSessionId, repository, person, cause),
 			release,
 		};
 	} catch (err) {
@@ -1534,17 +1537,22 @@ async function plannerNotAttached(
 	return notAttachedRefusal(url, repository, !!experiments?.plannerMachines);
 }
 
-/**
- * An `@chopin` message or `invoke_planner` call: the document is in use, so a machine starts its
- * Planner if none runs it, and the request waits a bounded time for it to attach.
- */
-async function plannerStarting(channelId: string, by?: string): Promise<void> {
+async function plannerReady(channelId: string): Promise<boolean> {
+	return !!await plannerAttachments?.confirmed(channelId)
+		&& !await experiments?.runnerTurnHeld(channelId);
+}
+
+async function plannerStarting(channelId: string, cause: LeaseCause, by?: string): Promise<void> {
+	if (!plannerAttachments || !mayLease(cause)) return;
 	// A message to its Planner fixes its document's OS from now on, whether or not it runs yet; its
 	// first turn does too (`runnerTurnStart`), so one this can't fix still is before it runs.
 	await experiments?.fixOs(channelId).catch(err =>
 		console.error("chopin: could not fix a document's OS as its Planner was asked -", err)
 	);
-	if (!plannerAttachments || plannerAttachments.attached(channelId)) return;
+	if (plannerAttachments.attached(channelId)) {
+		await experiments?.plannerAsked(channelId, cause, by);
+		return;
+	}
 	// A Planner a cut closed is shown as attached through its window and is on its way back: the
 	// request waits for it there, never refused for arriving first.
 	if (plannerAttachments.reconnecting(channelId)) {
@@ -1553,11 +1561,12 @@ async function plannerStarting(channelId: string, by?: string): Promise<void> {
 	}
 	if (!experiments) return;
 	if (plannerAttachments.status(channelId).state === "attached") return;
-	// A turn: a Planner whose runner was released idle takes a fresh one.
-	await experiments.plannerUsed(channelId, false, by, true);
+	await experiments.plannerAsked(channelId, cause, by);
 	let starting = await experiments.plannerStarting(channelId);
-	// One that waits its turn on the machine isn't started by asking, so nothing waits for it.
-	if (starting && starting.waiting === undefined) {
+	let phase = starting?.waiting === undefined
+		? undefined
+		: (await experiments.runnerStatus(channelId))?.phase;
+	if (starting && (starting.waiting === undefined || phase === "starting")) {
 		void plannerAiReady(channelId);
 		await plannerAttachments.attachedWithin(channelId, PLANNER_START_MS);
 	}
@@ -2096,7 +2105,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 			room.plan?.chat.typists?.sent(ws.data.client, frame.thread);
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.sendMessage(chat(room, ws), ws, frame);
+				await Threads.sendMessage(chat(room, ws, "chat-send"), ws, frame);
 			} catch (error) {
 				// Nothing it threw says the message is at fault: it is sent again.
 				fail(
@@ -2126,7 +2135,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "chat:retry":
 			try {
 				if (!await plannerWritable(room, ws, frame.rid)) return;
-				await Threads.retryMessage(chat(room, ws), ws, frame);
+				await Threads.retryMessage(chat(room, ws, "chat-retry"), ws, frame);
 			} catch (error) {
 				fail(
 					ws,
@@ -2181,6 +2190,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					fail(ws, frame.rid, readiness.draft);
 					return;
 				}
+				if (frame.build) await plannerStarting(room.id, "build", ws.data.principalId);
 				let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
 				let result = await Chat.draftTasks(
 					chat(room, ws),
@@ -2362,7 +2372,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				room.id,
 				ws,
 				frame,
-				frame.to === "planner" ? chat(room, ws) : undefined,
+				frame.to === "planner" ? chat(room, ws, "comment-send") : undefined,
 			);
 			return;
 
@@ -2373,7 +2383,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				room.plan,
 				ws,
 				frame,
-				frame.to === "planner" ? chat(room, ws) : undefined,
+				frame.to === "planner" ? chat(room, ws, "comment-send") : undefined,
 			);
 			return;
 
@@ -2738,16 +2748,13 @@ function openRoomSocket(ws: Socket): void {
 	});
 	if (plannerAttachments) {
 		tell(ws, { kind: "session:planner", ts: 0, planner: plannerAttachments.status(room.id) });
-		// Opening a document puts its Planner in the line for a machine, placed for whoever opens it
-		// first while none runs it.
 		void (async () => {
-			await experiments?.plannerUsed(room.id, false, ws.data.principalId);
+			await experiments?.plannerSeen(room.id);
 			let planner = await plannerStatus(room.id);
-			if (planner.state === "starting") void plannerAiReady(room.id);
 			if (!ws.data.closed && planner.state === "starting") {
 				tell(ws, { kind: "session:planner", ts: 0, planner });
 			}
-		})().catch(err => console.error("chopin: could not start a document's Planner -", err));
+		})().catch(err => console.error("chopin: could not read a document's Planner status -", err));
 	}
 	void experiments?.runnerStatus(room.id).then(runner => {
 		if (runner && !ws.data.closed) tell(ws, { kind: "session:runner", ts: 0, ...runner });
@@ -3225,13 +3232,12 @@ function plannerDocuments(): NewDocumentDeps {
 			let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 			return stored ? (await Service.readStored(stored)).creation?.origin : undefined;
 		},
-		create: (creator, input, instructed) =>
+		create: (creator, input) =>
 			createHostedDocument(
 				hostedAuth,
 				{
 					isChannelDeleting: id => deletingChannels.has(id),
-					// One with an instruction is in use at once, so its Planner is started as New document's is.
-					onChannelCreated: instructed ? documentCreated : announceCatalogue,
+					onChannelCreated: announceCatalogue,
 					onDocumentPersisted: documentPersisted,
 				},
 				creator,
@@ -3259,11 +3265,18 @@ function plannerDocuments(): NewDocumentDeps {
 				channels: storage.channels,
 				deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
 				transition: withDocumentTransition,
-				open: rootId =>
-					openRootChat(rootId, input.session?.session.id, input.repository, {
-						userId: input.user.id,
-						handle: input.user.login,
-					}),
+				open: (rootId, request) =>
+					openRootChat(
+						rootId,
+						request.session?.session.id,
+						request.repository,
+						{
+							userId: request.user.id,
+							handle: request.user.login,
+						},
+						undefined,
+						request.system ? "system" : "chat-send",
+					),
 				plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
 				systemTurns,
 			}, input),
@@ -3376,7 +3389,7 @@ function createdDocuments(): OrchestrateDeps {
 							{
 								onCommitted: () => conversationRuntime.wake(opened),
 								onPlannerAnswer: (id, generation) =>
-									handOffAnswer(input.channel.id, id, generation, undefined),
+									handOffAnswer(input.channel.id, id, generation, undefined, input.user.id),
 							},
 						);
 						if (!settled.ok) {
@@ -3420,18 +3433,6 @@ function announceCatalogue(channel: Pick<ChannelRecord, "id" | "repositoryId">):
 		repositoryId: channel.repositoryId,
 		channelId: channel.id,
 	});
-}
-
-/**
- * Someone made a document with New document and opens it next: it is in use now, so its Planner
- * goes in the line for a machine at once, placed for its creator, while the page is still loading,
- * rather than once the page has joined the document.
- */
-function documentCreated(channel: ChannelRecord): void {
-	announceCatalogue(channel);
-	void experiments?.plannerUsed(channel.id, false, channel.createdBy).catch(err =>
-		console.error("chopin: could not start a new document's Planner -", err)
-	);
 }
 
 function announceChannel(channel: ChannelRecord): void {
@@ -4359,10 +4360,7 @@ planStateWake = new StaleReadyWake({
 	read: readPlanStateForWake,
 	busy: id => plannerStateOf(id) === "working",
 	start: async (id, compose) => {
-		if (plannerAttachments) {
-			await plannerStarting(id);
-			if (!await plannerAttachments.confirmed(id)) return false;
-		}
+		if (plannerAttachments && !await plannerReady(id)) return false;
 		return serverInstruction(id, compose);
 	},
 	changed: id => {
@@ -4512,6 +4510,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			release();
 			return { kind: "planner-unavailable", message: refusal };
 		}
+		await plannerStarting(channel.id, "build", user.id);
 		let { text, said } = draftInstruction(opened, user.login, true);
 		let done = Promise.withResolvers<void>();
 		let result = await Chat.draftTasks(
@@ -4555,11 +4554,18 @@ registerMcpRoutes(router, hostedAuth, {
 			channels: storage.channels,
 			deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
 			transition: withDocumentTransition,
-			open: rootId =>
-				openRootChat(rootId, input.session?.session.id, input.repository, {
-					userId: input.user.id,
-					handle: input.user.login,
-				}),
+			open: (rootId, request) =>
+				openRootChat(
+					rootId,
+					request.session?.session.id,
+					request.repository,
+					{
+						userId: request.user.id,
+						handle: request.user.login,
+					},
+					undefined,
+					request.system ? "system" : "chat-send",
+				),
 			plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
 			systemTurns,
 		}, input),
@@ -4572,8 +4578,8 @@ registerMcpRoutes(router, hostedAuth, {
 	onChannelCreated: announceCatalogue,
 	onDocumentPersisted: documentPersisted,
 	onDecisionCommitted: opened => conversationRuntime.wake(opened),
-	onPlannerAnswer: (channelId, id, generation) =>
-		handOffAnswer(channelId, id, generation, undefined),
+	onPlannerAnswer: (channelId, id, generation, userId) =>
+		handOffAnswer(channelId, id, generation, undefined, userId),
 	decisionAnswers: mcpDecisionAnswers,
 	startBuild: input => implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
@@ -4588,7 +4594,7 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelArchived: archiveChannel,
 	onChannelDeleted: (id, by) => documentDeletion.delete(id, by),
 	deletedChannel: id => documentDeletion.recent(id)?.channel,
-	onChannelCreated: documentCreated,
+	onChannelCreated: announceCatalogue,
 	renameChannel: (id, title) =>
 		withImplementationPlan(
 			id,
@@ -4974,7 +4980,7 @@ try {
 			}
 			// Which documents are in use lived in the process that has gone, and a machine is asked to
 			// run only the Planners of documents in use: one told it runs none stops its backend.
-			for (let row of rows) if (row.machineId) await experiments!.plannerUsed(row.channelId);
+			for (let row of rows) if (row.machineId) await experiments!.plannerSeen(row.channelId);
 		});
 	}
 	await timed("experiments", () => experiments!.service.recover(true));

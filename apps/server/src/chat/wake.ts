@@ -9,7 +9,7 @@ type Deps = {
 	attachments?: { status(channelId: string): Session.PlannerAttachment };
 	experiments?: {
 		plannerMachines: boolean;
-		plannerUsed(channelId: string, ask?: boolean, by?: string): Promise<void>;
+		plannerAsked(channelId: string, cause: "chat-retry", by?: string): Promise<void>;
 		plannerStarting(channelId: string): Promise<unknown>;
 	};
 };
@@ -30,7 +30,7 @@ export async function wakePlanner(
 	if (state === "attached" || state === "disconnected" || state === "held") {
 		return { asked: false, why: state };
 	}
-	await experiments.plannerUsed(channelId, true, by);
+	await experiments.plannerAsked(channelId, "chat-retry", by);
 	return await experiments.plannerStarting(channelId)
 		? { asked: true }
 		: { asked: false, why: "no-machine" };

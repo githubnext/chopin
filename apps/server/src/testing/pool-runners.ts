@@ -467,7 +467,7 @@ export async function poolServer(opts: {
 			start();
 			let rows = await storage.plannerHolds.list();
 			await server.attachments.restore(rows);
-			for (let row of rows) if (row.machineId) await runtime.plannerUsed(row.channelId);
+			for (let row of rows) if (row.machineId) await runtime.plannerSeen(row.channelId);
 		},
 		/**
 		 * `login`'s browser calls Chopin: the process restores their login from its cookie, or, where

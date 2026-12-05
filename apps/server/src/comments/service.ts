@@ -455,6 +455,7 @@ async function admit(
 	if (msg.to !== "planner" || !context) {
 		return { refused: `A comment can only be sent to ${PLANNER_NAME}.` };
 	}
+	if (context.person) await context.plannerStarting?.(context.person.userId).catch(() => {});
 	let admitted: Wire.Planner | "busy";
 	if (context.root) {
 		try {
@@ -507,16 +508,16 @@ export async function start(
 	let text = said(msg.text);
 	if (!text) return refuse("invalid", "A comment needs something in it.");
 
-	let admitted = await admit(msg, context);
-	if ("refused" in admitted) {
-		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
-	}
-
 	let passage: Wired.Passage;
 	try {
 		passage = room.passageAt(plan.document, msg.blocks, msg.quote, msg.offset, msg.length);
 	} catch (err) {
 		return refuse("invalid", err instanceof Error ? err.message : "could not mark that passage");
+	}
+
+	let admitted = await admit(msg, context);
+	if ("refused" in admitted) {
+		return refuse(msg.to === "planner" ? "busy" : "invalid", admitted.refused, admitted.code);
 	}
 
 	let first = Store.note(ws.data.handle, text, admitted.planner ? "planner" : undefined);

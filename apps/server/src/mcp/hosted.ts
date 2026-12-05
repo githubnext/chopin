@@ -157,7 +157,12 @@ export type HostedCallbacks = {
 		intent: NonNullable<ReturnType<typeof settleIntent>>,
 	) => void;
 	/** Notified after an unawaited Planner decision is answered (durable Planner turn handoff). */
-	onPlannerAnswer?: (channelId: string, decisionId: string, generation: number) => void;
+	onPlannerAnswer?: (
+		channelId: string,
+		decisionId: string,
+		generation: number,
+		userId: string,
+	) => void;
 	/** Optional shared idempotency coordinator for `answer_decision` and `orchestrate answer`. */
 	decisionAnswers?: IdempotentDecisionAnswers;
 	/** Shared build starter for MCP `build_plan` and `orchestrate build`. */
@@ -647,7 +652,7 @@ export function hosted(
 									{
 										onCommitted: intent => callbacks.onDecisionCommitted?.(plan, intent),
 										onPlannerAnswer: (id, generation) =>
-											callbacks.onPlannerAnswer?.(channel.id, id, generation),
+											callbacks.onPlannerAnswer?.(channel.id, id, generation, user.id),
 									},
 								);
 								if (!settled.ok) {

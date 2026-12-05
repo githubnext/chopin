@@ -19,6 +19,7 @@ import { MICROVMS } from "../apps/server/src/testing/microvms";
 import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 } from "../packages/protocol/connector";
 
@@ -64,7 +65,7 @@ async function stopped(child: Child) {
  * (`E2E_DATABASE_URL_3`), made afresh and migrated. `start` (again, after `stop`) brings it up on the
  * same database, as a deploy does; what it logs is kept.
  */
-export async function poolChopin(port: number, name: string) {
+export async function poolChopin(port: number, name: string, harness?: "remote") {
 	let origin = `http://${HOST}:${port}`;
 	let database = e2eDatabaseName(name);
 	let cluster = new URL(
@@ -95,7 +96,8 @@ export async function poolChopin(port: number, name: string) {
 		GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
 		CHOPIN_OPERATORS: POOL_OPERATOR,
 		SESSION_ENCRYPTION_KEY: process.env.SESSION_ENCRYPTION_KEY!,
-		AGENT: "off",
+		AGENT: harness ? "on" : "off",
+		...(harness ? { HARNESS: harness } : {}),
 		BACKGROUND_JOBS: "off",
 		WEB_RESEARCH: "off",
 		CONVERSATION_PLAN: "off",
@@ -372,12 +374,16 @@ const POOL_CONNECTOR = {
  * itself: `tool` makes one of its connector's MCP calls, its result read, and `revoke` ends it, as
  * the operator does.
  */
-export async function poolConnection({ origin, operator }: Pool) {
+export async function poolConnection({ origin, operator }: Pool, planner = false) {
+	let headers = {
+		...POOL_CONNECTOR,
+		...(planner ? { [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" } : {}),
+	};
 	let label = `pool-${crypto.randomUUID().slice(0, 8)}`;
 	let { key } = await changed(operator, origin, "POST", "/api/pool/pairing-keys", { label });
 	let machine = await (await fetch(`${origin}/api/connector/pairings`, {
 		method: "POST",
-		headers: { "content-type": "application/json", ...POOL_CONNECTOR },
+		headers: { "content-type": "application/json", ...headers },
 		body: JSON.stringify({ pool: true, key, label }),
 	})).json() as { token: string };
 	let paired = await (await fetch(`${origin}/api/connector/connections`, {
@@ -385,7 +391,7 @@ export async function poolConnection({ origin, operator }: Pool) {
 		headers: {
 			"content-type": "application/json",
 			authorization: `Bearer ${machine.token}`,
-			...POOL_CONNECTOR,
+			...headers,
 		},
 		body: JSON.stringify({ label, checkouts: [] }),
 	})).json() as { token: string };
@@ -396,7 +402,7 @@ export async function poolConnection({ origin, operator }: Pool) {
 				headers: {
 					"content-type": "application/json",
 					authorization: `Bearer ${token}`,
-					...POOL_CONNECTOR,
+					...headers,
 				},
 				body: JSON.stringify({
 					jsonrpc: "2.0",

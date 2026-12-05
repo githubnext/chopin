@@ -5,15 +5,15 @@ import { answerWake, wakePlanner } from "./wake";
 import type { Session } from "@chopin/protocol";
 
 function deps(planner: Session.PlannerAttachment, machine: boolean, machines = true) {
-	let asked: Array<[string, boolean | undefined]> = [];
+	let asked: Array<[string, string]> = [];
 	return {
 		asked,
 		deps: {
 			attachments: { status: () => planner },
 			experiments: {
 				plannerMachines: machines,
-				plannerUsed: async (id: string, ask?: boolean) => {
-					asked.push([id, ask]);
+				plannerAsked: async (id: string, cause: "chat-retry") => {
+					asked.push([id, cause]);
 				},
 				plannerStarting: async () => machine ? { login: "ana", machineId: "m" } : undefined,
 			},
@@ -24,7 +24,7 @@ function deps(planner: Session.PlannerAttachment, machine: boolean, machines = t
 test("a document with no Planner and a machine that can run it asks that machine, once", async () => {
 	let { deps: wired, asked } = deps({ state: "none" }, true);
 	expect(await wakePlanner("doc", wired)).toEqual({ asked: true });
-	expect(asked).toEqual([["doc", true]]);
+	expect(asked).toEqual([["doc", "chat-retry"]]);
 });
 
 test("a document with no Planner and no machine to run it asks nobody and says so", async () => {
@@ -74,7 +74,7 @@ test("a request that passes the write check on a root document asks the machine 
 	let { deps: wired, asked } = deps({ state: "none" }, true);
 	let { ws, sent } = socket();
 	await answerWake(ws, "r1", { id: "doc" }, async () => true, wired);
-	expect(asked).toEqual([["doc", true]]);
+	expect(asked).toEqual([["doc", "chat-retry"]]);
 	expect(sent).toHaveLength(1);
 	expect(sent[0]).toMatchObject({ kind: "chat:wake", rid: "r1", asked: true });
 });
@@ -90,7 +90,7 @@ test("a child document is refused, since its Chat is its root's, and asks no mac
 
 test("a failure while asking is a passing refusal the client sends again", async () => {
 	let { deps: wired } = deps({ state: "none" }, true);
-	wired.experiments.plannerUsed = async () => {
+	wired.experiments.plannerAsked = async () => {
 		throw new Error("storage");
 	};
 	let { ws, sent } = socket();
