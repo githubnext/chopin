@@ -55,7 +55,7 @@ Verify the cohort hashes first, then run the baseline and candidate batches unde
    bun test evals/planner-visual/cohort.test.ts
    ```
 
-2. Run the released five-case baseline batch (use a separate `E2E_VISUAL_RUN_ID` for the candidate batch after committing guidance changes and validating examples):
+2. Run the released five-case baseline batch. For the candidate batch, set `E2E_VISUAL_PHASE=correction` and use a separate `E2E_VISUAL_RUN_ID` after committing guidance changes and validating examples:
 
    ```bash
    E2E_PLANNER_VISUAL_ACCEPTANCE=1 \
@@ -70,7 +70,7 @@ Verify the cohort hashes first, then run the baseline and candidate batches unde
    bun node_modules/@playwright/test/cli.js test --config e2e/planner-visual-acceptance.config.ts
    ```
 
-   Replace `RUN_ID` with a lowercase slug of 3 to 64 letters, digits, and hyphens that starts with a letter or digit, for example `native-baseline-example`.
+   Replace `RUN_ID` with a lowercase slug of 3 to 64 letters, digits, and hyphens that starts with a letter or digit, for example `native-baseline-example`. For the native five-case subset, `E2E_VISUAL_PHASE` accepts `baseline` or `correction`.
 
 `E2E_VISUAL_QUESTION_ANSWER` is a runner control that lets an `ask` turn finish, not a gold answer. Playwright's short server shutdown might leave the writer lease active for up to 30 seconds; confirm the lease expired before starting the candidate batch. Count every Planner turn, including repair turns, against your released budget, and don't send Jev calls in native five-case mode.
 

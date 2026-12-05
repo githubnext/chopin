@@ -6,7 +6,7 @@ import { recordedSources } from "../apps/web/src/recorded-sources.test-fixtures"
 
 /**
  * Chopin never joins inline information with a middle dot, bullet or dot operator.
- * Separate the pieces with layout (sibling elements with a gap, weight, colour or a line
+ * Separate the pieces with layout (sibling elements with a gap, weight, color or a line
  * break), or cut the metadata. See "Words" in apps/web/DESIGN.md.
  */
 let root = dirname(import.meta.dir);
@@ -55,6 +55,6 @@ test("no middle-dot separators in tracked source", () => {
 	expect(
 		problems,
 		"Never separate inline information with a middle dot. Use layout (a gap between sibling "
-			+ "elements, weight, colour, a line break) or cut the metadata; see apps/web/DESIGN.md.",
+			+ "elements, weight, color, a line break) or cut the metadata; see apps/web/DESIGN.md.",
 	).toEqual([]);
 }, 60_000);
