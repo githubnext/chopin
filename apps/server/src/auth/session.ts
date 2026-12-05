@@ -43,7 +43,31 @@ const PENDING_MAX_WAIT_MS = 60 * 60_000;
  * as of the latest it took any of those logins; standing, as GitHub said at that time; or unsure,
  * and why.
  */
-type Verdict = { refused: Date; evidence: MemorySession[] } | { stands: Date } | { unsure: string };
+type Verdict =
+	| { refused: Date; evidence: MemorySession[] }
+	| { stands: Date }
+	| { unsure: UnsureCause; detail?: string };
+
+/**
+ * Why GitHub's answer about a person was unsure, as a pending refusal keeps it (`pend`), and what the
+ * log says of each; what failed is said in the log alone.
+ */
+const UNSURE = {
+	"no-sign-in": "no sign-in of theirs to ask about",
+	"check-unavailable": "GitHub can't be asked whether their authorization stands",
+	"refreshing": "a sign-in of theirs is being refreshed or near its end",
+	"changed": "a sign-in of theirs changed while GitHub was asked",
+	"unasked": "GitHub was asked about some of their other sign-ins, not all",
+	"storage-unanswered": "storage didn't say in time",
+	"github-unanswered": "GitHub didn't say in time whether their authorization stands",
+	"refresh-under-way": "a refresh of theirs is under way",
+} as const;
+type UnsureCause = keyof typeof UNSURE;
+
+/** What the log says of an unsure answer. */
+function unsureText(verdict: { unsure: UnsureCause; detail?: string }): string {
+	return verdict.detail ? `${UNSURE[verdict.unsure]} (${verdict.detail})` : UNSURE[verdict.unsure];
+}
 
 /** What `work` settles to, or undefined where `ms` pass first. */
 async function within<T>(
@@ -376,6 +400,8 @@ export class Sessions {
 	#rechecking: Promise<void> | undefined;
 	/** Where GitHub couldn't say about a pending refusal: how often in a row, and not before when again. */
 	readonly #pendingWaits = new Map<string, { failures: number; retryAt: number }>();
+	/** The people whose pending refusal is being recorded as one (`settlePending`). */
+	readonly #agingOut = new Set<string>();
 	#refreshing = true;
 	#migrated = false;
 	readonly cookieName: string;
@@ -1012,6 +1038,10 @@ export class Sessions {
 		try {
 			await this.#options.beforeRefresh?.(id, current.revision);
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
+			// GitHub isn't asked while this person's pending refusal is being recorded (`settlePending`).
+			if (this.#agingOut.has(current.session.userId)) {
+				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
+			}
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			let askedAt = this.#clock();
 			let grant = await refresh(current.refreshToken);
@@ -1179,7 +1209,7 @@ export class Sessions {
 							// Those kept so far stay signed in, as storage now keeps them.
 							this.#caughtUp(pinned);
 							pinned = [];
-							verdict = { unsure: "a sign-in of theirs changed while GitHub was asked" };
+							verdict = { unsure: "changed" };
 							await this.#pend(userId, askedAt, verdict.unsure);
 						}
 					}
@@ -1187,7 +1217,7 @@ export class Sessions {
 					let alone = "stands" in verdict
 						? "GitHub still takes another sign-in of theirs"
 						: "unsure" in verdict
-						? verdict.unsure
+						? unsureText(verdict)
 						: undefined;
 					if (alone) {
 						console.info(
@@ -1268,33 +1298,33 @@ export class Sessions {
 		if (others.length === 0) {
 			return refused
 				? { refused: refused.validAt, evidence: [] }
-				: { unsure: "no sign-in of theirs to ask about" };
+				: { unsure: "no-sign-in" };
 		}
 		let check = this.#options.checkToken;
-		if (!check) return { unsure: "GitHub can't be asked whether their authorization stands" };
+		if (!check) return { unsure: "check-unavailable" };
 		let refusedSince = refused?.validAt ?? new Date(0);
 		let deadline = Date.now() + REFUSAL_CHECK_MS;
 		// How many GitHub was asked about, counted as it is asked, and those it refused.
 		let asked = 0;
 		let evidence: MemorySession[] = [];
 		// Why one couldn't be asked about: then GitHub refusing the rest says nothing for sure.
-		let skipped: string | undefined;
+		let skipped: UnsureCause | undefined;
 		for (let other of others.toReversed()) {
 			// One left unasked may be a sign-in GitHub still takes.
 			if (asked === REFUSAL_CHECKS) {
-				skipped ??= `GitHub was asked about ${REFUSAL_CHECKS} other sign-ins of theirs, not all`;
+				skipped ??= "unasked";
 				break;
 			}
 			let id = other.session.id;
 			if (this.#refreshes.has(id)) {
-				skipped ??= "a sign-in of theirs is being refreshed";
+				skipped ??= "refreshing";
 				continue;
 			}
 			// The writer before this one may have refreshed it, and stored that, after this process
 			// restored it: the tokens kept here are then spent.
 			let read = await within(this.#storedSince(other), deadline - Date.now());
-			if (!read) return { unsure: "storage took too long to say" };
-			if ("error" in read) return { unsure: `storage couldn't say (${String(read.error)})` };
+			if (!read) return { unsure: "storage-unanswered", detail: "too slow" };
+			if ("error" in read) return { unsure: "storage-unanswered", detail: String(read.error) };
 			let latest = this.#sessions.get(id);
 			// One that ended meanwhile is no longer a sign-in of theirs.
 			if (!latest || !this.isLive(id)) continue;
@@ -1303,22 +1333,16 @@ export class Sessions {
 				this.#refreshes.has(id)
 				|| latest.accessExpiresAt.getTime() <= askedAt.getTime() + REFRESH_EARLY_MS
 			) {
-				skipped ??= "a sign-in of theirs is being refreshed or near its end";
+				skipped ??= "refreshing";
 				continue;
 			}
 			asked++;
 			let known = await within(check(latest.accessToken), deadline - Date.now());
-			if (!known) {
-				return { unsure: "GitHub took too long to say whether their authorization stands" };
-			}
-			if ("error" in known) {
-				return {
-					unsure: `GitHub couldn't say whether their authorization stands (${String(known.error)})`,
-				};
-			}
+			if (!known) return { unsure: "github-unanswered", detail: "too slow" };
+			if ("error" in known) return { unsure: "github-unanswered", detail: String(known.error) };
 			if (known.value) return { stands: askedAt };
 			if (this.#sessions.get(id) !== latest) {
-				skipped ??= "a sign-in of theirs changed while GitHub was asked";
+				skipped ??= "changed";
 				continue;
 			}
 			if (latest.validAt > refusedSince) refusedSince = latest.validAt;
@@ -1326,7 +1350,7 @@ export class Sessions {
 		}
 		if (skipped) return { unsure: skipped };
 		return evidence.length === 0 && !refused
-			? { unsure: "no sign-in of theirs to ask about" }
+			? { unsure: "no-sign-in" }
 			: { refused: refusedSince, evidence };
 	}
 
@@ -1340,30 +1364,43 @@ export class Sessions {
 	async settlePending(): Promise<void> {
 		if (this.#options.writer?.() === false) return;
 		for (let { userId, since } of await this.#storage.githubRefusals.pendingPeople()) {
-			let now = this.#clock().getTime();
-			let unconfirmed = now - since.getTime() >= PENDING_REFUSAL_MS;
-			let waited = this.#pendingWaits.get(userId);
-			if (!unconfirmed && waited && waited.retryAt > now) continue;
-			let verdict = await this.#decide<Verdict>(userId, async () => {
-				// A refresh of theirs under way is GitHub answering: its answer comes first.
+			// One person's trouble holds up no other: the next sweep asks again.
+			await this.#settlePendingOf(userId, since).catch(error =>
+				console.warn(
+					"[sessions] could not settle a pending GitHub refusal -",
+					error instanceof Error ? error.message : String(error),
+				)
+			);
+		}
+	}
+
+	/** `settlePending` for one person, whose refusal has been pending since `since`. */
+	async #settlePendingOf(userId: string, since: Date): Promise<void> {
+		let now = this.#clock().getTime();
+		let unconfirmed = now - since.getTime() >= PENDING_REFUSAL_MS;
+		let waited = this.#pendingWaits.get(userId);
+		if (!unconfirmed && waited && waited.retryAt > now) return;
+		let pinned: MemorySession[] = [];
+		let verdict: Verdict;
+		try {
+			verdict = await this.#decide<Verdict>(userId, async () => {
+				// While it is recorded, nothing of theirs asks GitHub (`#rotateOnce`): a refresh already under
+				// way answers first.
+				if (unconfirmed) this.#agingOut.add(userId);
 				let verdict: Verdict = !unconfirmed
 					? await this.#askGitHub(userId)
 					: this.#refreshingAny(userId)
-					? { unsure: "a refresh of theirs is under way" }
+					? { unsure: "refresh-under-way" }
 					: { refused: since, evidence: [] };
 				if ("refused" in verdict) {
 					let reserved: MemorySession[] = [];
-					let pinned: MemorySession[];
 					try {
 						pinned = await this.#pin(verdict.evidence, reserved);
 					} catch (error) {
 						this.#caughtUp(reserved);
 						throw error;
 					}
-					if (pinned.length < verdict.evidence.length) {
-						this.#caughtUp(pinned);
-						return { verdict: { unsure: "a sign-in of theirs changed while GitHub was asked" } };
-					}
+					if (pinned.length < verdict.evidence.length) return { verdict: { unsure: "changed" } };
 					// Recorded in place of the pending refusal listed, if it is still pending, as the writer;
 					// then their logins from before end here, recording nothing again.
 					let at = this.#clock();
@@ -1373,37 +1410,40 @@ export class Sessions {
 						at,
 						this.#fence(),
 					);
-					if (!recorded) this.#caughtUp(pinned);
 					return { verdict, ...(recorded ? { ending: this.revokedAtGitHub(userId, at) } : {}) };
 				}
 				if ("stands" in verdict) await this.#settle(userId, verdict.stands);
 				return { verdict };
 			});
-			if (!("unsure" in verdict)) {
-				this.#pendingWaits.delete(userId);
-				continue;
-			}
-			let failures = (waited?.failures ?? 0) + 1;
-			let wait = Math.min(PENDING_MAX_WAIT_MS, PENDING_FIRST_WAIT_MS * 2 ** (failures - 1));
-			this.#pendingWaits.set(userId, {
-				failures,
-				retryAt: this.#clock().getTime() + wait * (0.5 + Math.random() / 2),
-			});
-			// A login whose access token is near its end is asked by refreshing it, as its next use would.
-			let soon = this.#clock().getTime() + REFRESH_EARLY_MS;
-			for (let current of [...this.#sessions.values()].toReversed()) {
-				if (
-					current.session.userId !== userId || current.source || !this.isLive(current.session.id)
-					|| current.accessExpiresAt.getTime() > soon || this.#refreshes.has(current.session.id)
-				) continue;
-				await this.resolve(current.session.id).catch(error =>
-					console.warn(
-						"[sessions] could not refresh a sign-in to ask GitHub about a pending refusal -",
-						error instanceof Error ? error.message : String(error),
-					)
-				);
-				break;
-			}
+		} finally {
+			this.#agingOut.delete(userId);
+			// Reserved and not ended, however it went: they take the revision storage now keeps.
+			this.#caughtUp(pinned);
+		}
+		if (!("unsure" in verdict)) {
+			this.#pendingWaits.delete(userId);
+			return;
+		}
+		let failures = (waited?.failures ?? 0) + 1;
+		let wait = Math.min(PENDING_MAX_WAIT_MS, PENDING_FIRST_WAIT_MS * 2 ** (failures - 1));
+		this.#pendingWaits.set(userId, {
+			failures,
+			retryAt: this.#clock().getTime() + wait * (0.5 + Math.random() / 2),
+		});
+		// A login whose access token is near its end is asked by refreshing it, as its next use would.
+		let soon = this.#clock().getTime() + REFRESH_EARLY_MS;
+		for (let current of [...this.#sessions.values()].toReversed()) {
+			if (
+				current.session.userId !== userId || current.source || !this.isLive(current.session.id)
+				|| current.accessExpiresAt.getTime() > soon || this.#refreshes.has(current.session.id)
+			) continue;
+			await this.resolve(current.session.id).catch(error =>
+				console.warn(
+					"[sessions] could not refresh a sign-in to ask GitHub about a pending refusal -",
+					error instanceof Error ? error.message : String(error),
+				)
+			);
+			break;
 		}
 	}
 

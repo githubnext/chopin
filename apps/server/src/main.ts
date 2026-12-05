@@ -303,6 +303,8 @@ const SESSION_CLEANUP_MS = 5 * 60_000;
  * the read, no login is used after another process records its person's refusal.
  */
 const REFUSAL_RECHECK_MS = 15_000;
+/** How often the writer asks GitHub again about the people whose refusal is pending. */
+const PENDING_SWEEP_MS = 5 * 60_000;
 const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
 /** How long `@chopin` and `invoke_planner` wait for a Planner a machine is starting. */
@@ -340,6 +342,8 @@ let implementations: ReturnType<typeof registerImplementationRoutes> | undefined
 let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
 let refusalRecheck: ReturnType<typeof setInterval> | undefined;
+let pendingSweep: ReturnType<typeof setInterval> | undefined;
+let settlingPending: Promise<void> | undefined;
 let recheckingRefusals: Promise<void> | undefined;
 let cleaningSessions: Promise<void> | undefined;
 let aiCredentials: AiCredentials | undefined;
@@ -3053,11 +3057,13 @@ function drain(graceful: boolean): Promise<void> {
 		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 		if (sessionCleanup) clearInterval(sessionCleanup);
 		if (refusalRecheck) clearInterval(refusalRecheck);
+		if (pendingSweep) clearInterval(pendingSweep);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
 		for (
 			let result of await Promise.allSettled([
 				cleaningSessions,
 				sweeping,
+				settlingPending,
 				// After the recheck under way, and every end it starts.
 				hostedAuth.sessions.refusalEnds(),
 			])
@@ -3204,12 +3210,7 @@ function cleanSessions(): void {
 	if (cleaningSessions) return;
 	cleaningSessions = hostedAuth.sessions.cleanupExpired().then(() => {}, err => {
 		console.error("chopin: could not delete expired login sessions -", err);
-	}).then(() =>
-		// GitHub is asked again about the people whose refusal is pending, as the writer.
-		hostedAuth.sessions.settlePending().catch(err => {
-			console.error("chopin: could not ask GitHub again about pending refusals -", err);
-		})
-	).then(async () => {
+	}).then(async () => {
 		let now = hostedAuth.clock();
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);
@@ -5015,6 +5016,14 @@ refusalRecheck = setInterval(() => {
 		recheckingRefusals = undefined;
 	});
 }, REFUSAL_RECHECK_MS);
+// Apart from the clean-up above, so a slow GitHub holds up nothing else.
+pendingSweep = setInterval(() => {
+	settlingPending ??= hostedAuth.sessions.settlePending().catch(err => {
+		console.error("chopin: could not ask GitHub again about pending refusals -", err);
+	}).finally(() => {
+		settlingPending = undefined;
+	});
+}, PENDING_SWEEP_MS);
 
 try {
 	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
@@ -5127,6 +5136,7 @@ try {
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
 	if (refusalRecheck) clearInterval(refusalRecheck);
+	if (pendingSweep) clearInterval(pendingSweep);
 	await sweeping;
 	let stoppingLease = writerLease.stop();
 	await cleaningSessions;

@@ -955,7 +955,8 @@ describe("encrypted hosted sessions", () => {
 		expect(await taking.resolve(laptop.id)).toBeUndefined();
 		let pending = await storage.githubRefusals.pending("U_test");
 		expect(pending?.since).toEqual(clock());
-		expect(pending?.cause).toContain("GitHub couldn't say");
+		// What failed is in the log; what is kept says only why it was unsure.
+		expect(pending?.cause).toBe("github-unanswered");
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 		// The phone's next refresh is GitHub taking their authorization again.
 		advance(7 * 60 * 60 * 1_000);
@@ -1171,6 +1172,64 @@ describe("encrypted hosted sessions", () => {
 		answer.resolve();
 		expect(await using).toBeDefined();
 		expect(await storage.githubRefusals.pending("U_test")).toBeDefined();
+	});
+
+	it("keeps the sign-ins the sweep reserved at the revision storage keeps where recording the refusal fails, so their next refresh lands", async () => {
+		let { storage, clock, laptop, phone, github } = await laptopAndPhone();
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			// GitHub answers that it knows neither token, wrongly.
+			checkToken: async () => false,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		await storage.githubRefusals.pend("U_test", clock(), "github-unanswered");
+		storage.githubRefusals.refusePending = async () => {
+			throw new StorageError("unavailable", "database unavailable");
+		};
+		await taking.settlePending();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		for (let login of [laptop, phone]) {
+			let used = await taking.use((await taking.resolve(login.id))!, async token => {
+				if (token === "ghu_laptop" || token === "ghu_rotated_1") {
+					throw new GitHubError("Bad credentials", 401);
+				}
+				return token;
+			});
+			expect(used.value).toStartWith("ghu_rotated_");
+			expect((await storage.sessions.get(login.id, clock()))?.credentials?.revision).toBe(
+				login === laptop ? 3 : 4,
+			);
+		}
+	});
+
+	it("asks GitHub nothing for a person while their refusal, pending 24 hours, is being recorded", async () => {
+		let { storage, clock, advance, github, phone } = await laptopAndPhone();
+		let refreshed = 0;
+		let taking: Sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async token => {
+				refreshed++;
+				return github.refresh(token);
+			},
+			checkToken: github.checkToken,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		await storage.githubRefusals.pend("U_test", clock(), "github-unanswered");
+		advance(24 * 60 * 60 * 1_000);
+		// A use of the phone's sign-in starts a refresh as the refusal is being recorded.
+		let record = storage.githubRefusals.refusePending.bind(storage.githubRefusals);
+		let using: Promise<unknown> | undefined;
+		storage.githubRefusals.refusePending = async (...args) => {
+			using = taking.resolve(phone.id).catch(() => undefined);
+			await Bun.sleep(1);
+			return record(...args);
+		};
+		await taking.settlePending();
+		await using;
+		expect(refreshed).toBe(0);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
+		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
 	});
 
 	it("leaves pending refusals to the writer: a process past its lease asks GitHub nothing", async () => {
