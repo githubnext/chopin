@@ -2564,6 +2564,12 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 			environment: IMAGE,
 		});
 		expect(expiresAt).toBe(Date.parse(job.expiresAt));
+		// The signed lease ends just as its runner's hour does: one instant for both.
+		let state = context.runtime.runnerState(machine.id);
+		expect(Date.parse(job.expiresAt)).toBe(state.builder!.at + 60 * 60_000);
+		expect((await context.storage.machines.builderLease(job.leaseId))?.expiresAt.getTime()).toBe(
+			Date.parse(job.expiresAt),
+		);
 		// Asked again, the same job and commit, its credentials renewed.
 		let renewed = await (await ask("/api/connector/base-build")).json();
 		expect([renewed.leaseId, renewed.commit]).toEqual([job.leaseId, job.commit]);
