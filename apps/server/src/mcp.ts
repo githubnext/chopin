@@ -988,9 +988,11 @@ export const TOOLS: Tool[] = [
 			+ "return its URL without waiting for the turn. The turn runs under the document's "
 			+ "Planner owner; without one, the caller's live Chopin browser login becomes the "
 			+ "owner, and otherwise the call is refused. A member's instruction can request a pool "
-			+ 'runner. With as: "system", the instruction needs an already attached Planner when '
-			+ "the Planner runs remotely, and Chat shows a short notice instead of the caller's "
-			+ "message. If no Planner can take the instruction, the call returns planner-not-attached. "
+			+ 'runner. With as: "system", an automatic follow-up never requests a runner. If the '
+			+ "remote Planner is asleep, Chopin keeps the follow-up for up to an hour and delivers it "
+			+ "after a later request makes the Planner available. Up to ten follow-ups can wait per "
+			+ "document. An accepted response doesn't mean a waiting follow-up ran. When it runs, Chat "
+			+ "shows a short notice instead of the caller's message. "
 			+ "Questions appear in Decisions. To retry safely after a lost reply, "
 			+ "pass the same idempotencyKey: a repeat of the same request returns the first result "
 			+ "and posts nothing, and a different request under that key is refused with "

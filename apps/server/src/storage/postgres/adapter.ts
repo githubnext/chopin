@@ -1464,6 +1464,7 @@ export class PostgresStorage implements StorageAdapter {
 					if (!saved) throw corrupt("changing channel archival returned no record");
 					if (archived) {
 						await transaction`DELETE FROM ai_placeholders WHERE channel_id = ${input.id}`;
+						await transaction`DELETE FROM planner_system_instructions WHERE channel_id = ${input.id}`;
 					}
 					return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
 				}),

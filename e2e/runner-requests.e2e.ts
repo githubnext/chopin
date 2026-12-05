@@ -1,8 +1,10 @@
 import { SQL } from "bun";
+import { connectAgent } from "../packages/agent-link/src/client";
+import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { chatInput } from "./chat-input";
 import { createChannel, databaseUrl, seedChannel } from "./database";
 import { deckSeed } from "./decision-deck-fixtures";
-import { freePort, operatorPage, poolChopin, poolConnection } from "./pool";
+import { connectAi, freePort, operatorPage, poolChopin, poolConnection } from "./pool";
 import { authenticate, content, expect, ready, roomPath, test as roomTest, written } from "./room";
 
 import type { Page } from "@playwright/test";
@@ -15,6 +17,7 @@ const test = roomTest.extend<{
 		port: number;
 		state: () => Promise<{ queued: number; leased: number }>;
 		leaseOne: () => Promise<void>;
+		plannerCredential: (document: string) => Promise<string>;
 		restart: () => Promise<void>;
 	};
 }>({
@@ -39,6 +42,7 @@ const test = roomTest.extend<{
 					origin: chopin.origin,
 					port,
 					state,
+					plannerCredential: doc => first.plannerCredential(doc),
 					async restart() {
 						await chopin.stop();
 						await chopin.start();
@@ -180,6 +184,79 @@ test("answering a Decision from the Planner leases one machine", async ({ pool, 
 	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
 	await card.getByRole("button", { name: "Save", exact: true }).click();
 	await pool.leaseOne();
+});
+
+test("a stored automatic instruction waits for a separate turn after someone's request", async ({ pool, page }) => {
+	test.setTimeout(70_000);
+	let id = crypto.randomUUID();
+	let personText = "Review how the harp is tuned";
+	let systemText = "Check the tuning notes afterwards";
+	await authenticate(page, MEMBER, pool.origin);
+	await connectAi(page, pool.origin);
+	await createChannel(pool.port, id, undefined, MEMBER);
+	await seedChannel(pool.port, id, "# The score\n");
+	let invoke = async () => {
+		let response = await fetch(`${pool.origin}/mcp`, {
+			method: "POST",
+			headers: { authorization: `Bearer ghu_e2e_${MEMBER}_1`, "content-type": "application/json" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: {
+					name: "invoke_planner",
+					arguments: { id, instruction: systemText, as: "system", idempotencyKey: "tuning-notes" },
+				},
+			}),
+		});
+		let wire = await response.json();
+		expect(wire.result, JSON.stringify(wire)).toMatchObject({ structuredContent: { id } });
+	};
+	await invoke();
+	await invoke();
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	await pool.restart();
+	let followups: string[] = [];
+	page.on("websocket", ws =>
+		ws.on("framereceived", ({ payload }) => {
+			if (typeof payload !== "string") return;
+			let frame = JSON.parse(payload);
+			if (
+				frame.kind === "chat:message" && frame.entry.author.kind === "system"
+				&& frame.entry.text === `Automatic follow-up requested by @${MEMBER}.`
+			) {
+				followups.push(frame.entry.id);
+			}
+		}));
+	await open(page, pool, id);
+	expect(await pool.state()).toEqual({ queued: 0, leased: 0 });
+	await chatInput(page).fill(`@chopin ${personText}`);
+	await page.getByRole("button", { name: "Send message", exact: true }).click();
+	await pool.leaseOne();
+	let prompts: string[] = [];
+	let client = await connectAgent({
+		url: pool.origin,
+		token: await pool.plannerCredential(id),
+		document: id,
+		handlers: {
+			ai() {},
+			turn(context) {
+				let prompt = context.message.prompt;
+				if (prompt.includes(systemText)) prompts.push("automatic");
+				else if (prompt.includes(personText) && !prompts.includes("member")) prompts.push("member");
+				context.emit({ type: "text-start", id: "answer" });
+				context.emit({ type: "text-delta", id: "answer", delta: "Done." });
+				context.emit({ type: "text-end", id: "answer" });
+				finishTurn(context);
+			},
+		},
+	});
+	try {
+		await expect.poll(() => prompts).toEqual(["member", "automatic"]);
+		await expect.poll(() => followups.length).toBe(1);
+	} finally {
+		await client.detach();
+	}
 });
 
 test("a background plan check doesn't start a sleeping Planner", async ({ pool, page }) => {
