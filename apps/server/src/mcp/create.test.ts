@@ -179,6 +179,56 @@ describe("the MCP creation protocol", () => {
 			.toEqual([expect.objectContaining({ code: "parse", path: "root" })]);
 	});
 
+	it("refuses a wireframe or seecode fence its validator refuses, naming the line and the fence, before the host persists it", async () => {
+		let received: CreateDocumentInput[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			create: {
+				async create(_caller, input) {
+					received.push(input);
+					return { kind: "forbidden" as const };
+				},
+			},
+		});
+		let issues = async (id: number, plan: string) => {
+			let result = await json(await mcp(call(id, { ...creation, plan })));
+			expect((result.result as { isError: boolean }).isError).toBe(true);
+			return (result.result as { structuredContent: { issues: unknown[] } }).structuredContent
+				.issues;
+		};
+		let wireframe = '```wireframe\npanel "Review"\n  slider "Volume"\n```\n';
+
+		expect(await issues(10, `# Draft\n\nPrivate rollout notes.\n\n${wireframe}`)).toEqual([{
+			code: "invalid-wireframe",
+			message:
+				'Invalid wireframe (lines count from inside the fence): line 2: Unknown kind "slider".',
+			path: "root > code[0]",
+		}]);
+		// A fence inside a component is named by its place there.
+		expect(
+			await issues(11, `# Draft\n\n<Callout type="note">\n\n${wireframe}\n</Callout>\n`),
+		).toEqual([expect.objectContaining({
+			code: "invalid-wireframe",
+			path: "root > Callout[0] > code[0]",
+		})]);
+		expect(await issues(12, '# Draft\n\n```seecode\n{"type":"architecture"}\n```\n')).toEqual([
+			expect.objectContaining({
+				code: "invalid-seecode",
+				message: expect.stringContaining("Invalid seecode diagram"),
+				path: "root > code[0]",
+			}),
+		]);
+		expect(received).toHaveLength(0);
+
+		// A wireframe its validator takes is created.
+		await mcp(call(13, {
+			...creation,
+			plan: '# Draft\n\n```wireframe\npanel "Review"\n  button "Save"\n```\n',
+		}));
+		expect(received).toHaveLength(1);
+	});
+
 	it("allows a corrected retry with the same idempotency key after validation fails", async () => {
 		let received: CreateDocumentInput[] = [];
 		let mcp = handler({

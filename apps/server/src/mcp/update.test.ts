@@ -150,6 +150,26 @@ describe("the MCP update protocol", () => {
 		});
 	});
 
+	it("returns the fence issue the host refused a rewrite with", async () => {
+		let issue = {
+			code: "invalid-wireframe",
+			message:
+				'Invalid wireframe (lines count from inside the fence): line 2: Unknown kind "slider".',
+			path: "root > code[0]",
+		};
+		let mcp = handler({
+			caller: () => "octocat",
+			documents: reader(),
+			update: {
+				async update() {
+					return { kind: "invalid" as const, issues: [issue] };
+				},
+			},
+		});
+		let result = await json(await mcp(call(5, update)));
+		expect(result.result).toMatchObject({ isError: true, structuredContent: { issues: [issue] } });
+	});
+
 	it("rejects malformed update arguments before consulting the host", async () => {
 		let called = false;
 		let mcp = handler({

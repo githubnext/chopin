@@ -1154,11 +1154,13 @@ export function hosted(
 								},
 							}), caller.launch?.unpaid ? null : caller.user.id);
 							if (!outcome.ok) {
-								return outcome.reason === "stale"
-									? {
-										kind: "revision-conflict" as const,
-										revision: outcome.revision,
-									}
+								if (outcome.reason === "stale") {
+									return { kind: "revision-conflict" as const, revision: outcome.revision };
+								}
+								// A fence the caller introduced is theirs to fix, so the validator's words
+								// reach them; any other refusal says nothing of the document.
+								return outcome.issue
+									? { kind: "invalid" as const, issues: [outcome.issue] }
 									: { kind: "protected" as const };
 							}
 
