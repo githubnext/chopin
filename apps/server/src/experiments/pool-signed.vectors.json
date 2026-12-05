@@ -1,0 +1,104 @@
+{
+	"description": "Test vectors for Chopin's pool signed objects (docs/pool-signed-objects.md). The keys are test keys, published on purpose.",
+	"domain": "chopin-pool-signed-object/v1\n",
+	"signingKey": {
+		"privateKeyPkcs8Pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICUPBz1rZWNRPNFQRZU27W+N375Ja6WaaxmqLuPqcTS5\n-----END PRIVATE KEY-----\n",
+		"publicKey": "_U9gwG8pAa6G0Fg7v2cC77u8vdw6t97pPLZvoz7QAu0",
+		"keyId": "b184520a24c21584"
+	},
+	"otherKey": {
+		"privateKeyPkcs8Pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAomYrcWR6E+ciLl6oTyu8Sg9f8hu4/frJSZedooBFBV\n-----END PRIVATE KEY-----\n",
+		"publicKey": "MmPvxMBMjz7FC9OMUFTJIsndc_n4puyjDDCMx7sKi94",
+		"keyId": "c1cf04104a0f0a41"
+	},
+	"now": 1798758000000,
+	"valid": [
+		{
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"document": "doc-1",
+				"generation": 3,
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"helperKeyId": "1a2b3c4d5e6f7a8b"
+			},
+			"canonicalPayload": "{\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"document\":\"doc-1\",\"expiresAt\":1798761600000,\"generation\":3,\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			}
+		},
+		{
+			"purpose": "builder-lease",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"helperKeyId": "1a2b3c4d5e6f7a8b",
+				"repository": "octo/repo",
+				"os": "linux",
+				"environment": "env-1"
+			},
+			"canonicalPayload": "{\"environment\":\"env-1\",\"expiresAt\":1798761600000,\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"os\":\"linux\",\"purpose\":\"builder-lease\",\"repository\":\"octo/repo\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJlbnZpcm9ubWVudCI6ImVudi0xIiwiZXhwaXJlc0F0IjoxNzk4NzYxNjAwMDAwLCJoZWxwZXJLZXlJZCI6IjFhMmIzYzRkNWU2ZjdhOGIiLCJvcyI6ImxpbnV4IiwicHVycG9zZSI6ImJ1aWxkZXItbGVhc2UiLCJyZXBvc2l0b3J5Ijoib2N0by9yZXBvIn0",
+				"signature": "IZKhi7K6cJ5S8eM5xMlJol6qj4R8qRHrtDB2oqMSe1kKeW-zYBxB1LNYWPhtlsfSIYFQ5_mvqpFLoX0RRULVAQ"
+			}
+		}
+	],
+	"refused": [
+		{
+			"why": "bad-signature",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6NCwiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			}
+		},
+		{
+			"why": "unknown-key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "c1cf04104a0f0a41",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "g4EWiICxW1blQS-IHZ_DuWBNGCaxK-2CX4T6AlS3SN09dq3bqFa5wPHmk3izdrPVV2o9mSbytKtDmDzfj4p-Dw"
+			}
+		},
+		{
+			"why": "wrong-purpose",
+			"purpose": "builder-lease",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			}
+		},
+		{
+			"why": "expired",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			},
+			"now": 1798761600000
+		},
+		{
+			"why": "malformed",
+			"purpose": "record",
+			"envelope": {
+				"v": 2,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			}
+		}
+	]
+}
