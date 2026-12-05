@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../../testing/microvms";
 import { testLease } from "../../storage/contract-support";
+import { credentialDigest } from "../../experiments/mcp-token";
 import {
 	PROVIDER_SECRETS,
 	providerWordsWithSecrets,
@@ -2031,7 +2032,7 @@ describe("the pool", () => {
 			},
 		});
 		let world = await pooled(undefined, { snapshotStore: store });
-		let { first, visit, channel, storage, send } = world;
+		let { first, visit, storage, send } = world;
 		await visit();
 		await first.poll([]);
 		let credential = await first.credential();
@@ -2042,7 +2043,7 @@ describe("the pool", () => {
 		});
 		await asked;
 		// Chopin stops running the Planner there while Azure answers.
-		await storage.plannerCredentials.deleteForMachine(first.id, channel.id);
+		await storage.plannerCredentials.delete(credentialDigest(credential));
 		release();
 		let refused = await answer;
 		expect(refused.status).not.toBe(200);
