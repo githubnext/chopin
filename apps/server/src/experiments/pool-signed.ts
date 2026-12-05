@@ -312,7 +312,7 @@ export function verifySigned(
 	if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) {
 		return refuse("malformed", "The signed object has no expiry");
 	}
-	// Written so that a clock that isn't a number refuses too.
-	if (!(now < expiresAt)) refuse("expired", "The signed object has expired");
+	// A clock reading that isn't a finite number refuses too.
+	if (!Number.isFinite(now) || now >= expiresAt) refuse("expired", "The signed object has expired");
 	return { purpose, expiresAt, fields };
 }
