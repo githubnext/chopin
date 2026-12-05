@@ -117,7 +117,17 @@ let figures = [
 	"  Draft --> Review --> Saved",
 	"```",
 	"",
-	"<Caption>A diagram's caption says what to notice in it.</Caption>",
+	"<Caption>A diagram's caption says what to notice in it: here, that nothing is saved until it has been reviewed, however long the review takes.</Caption>",
+	"",
+	"</Figure>",
+	"",
+	"<Figure>",
+	"",
+	"```ts",
+	"let saved = await review(draft);",
+	"```",
+	"",
+	"<Caption>A code listing's caption, *in emphasis*.</Caption>",
 	"",
 	"</Figure>",
 ].join("\n") + "\n";
@@ -339,7 +349,7 @@ export function AuthoredContent() {
 				title="Images"
 			/>
 			<EditorPlate
-				description="An image and a diagram, each with the caption under it as its figcaption."
+				description="An image, a diagram and a code listing, each with its caption centred under it in the caption's smaller, quieter type: a short caption with code and a link, a two-line caption with balanced lines, and one in emphasis."
 				item="figure"
 				source={figures}
 				title="Figures"

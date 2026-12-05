@@ -601,7 +601,8 @@ export function SingleImage({ host, image }: { host: ImageHost; image: ChatImage
 					</div>
 				)}
 			</div>
-			{image.caption && <figcaption className="chat-image-text">{image.caption}</figcaption>}
+			{image.caption && <figcaption className="chat-image-text caption">{image.caption}
+			</figcaption>}
 		</figure>
 	);
 }

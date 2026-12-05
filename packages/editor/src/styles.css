@@ -4592,12 +4592,30 @@
 /* Figures ---------------------------------------------------------------- */
 
 /*
- * A figure is what it shows and the caption under it, read as one block: the caption sits close
- * to its image or drawing and quieter than prose, the way a gallery's captions do.
+ * A figure is what it shows and the caption under it, read as one block: the caption sits close to
+ * its picture or drawing, centred under it in the caption's own smaller, quieter type (the shared
+ * `caption` utility), and clearly apart from the paragraph after. A caption never moves what it
+ * captions: a figure takes the wide row its picture or diagram takes on its own, centred about the
+ * column, and its picture is centred in it as it is there.
  */
 .plan-content .planFigure {
 	margin-block: 1.5em;
 	margin-inline: 0;
+}
+
+.plan-content
+	> .planFigure:is(:has(> p > [data-plan-src]:first-child
+		+ br[data-lexical-managed-linebreak]:last-child), :has(> :is([data-plan-language="mermaid"], [data-plan-language="seecode"]))):not(:has(.plan-image-missing)) {
+	inline-size: var(--plan-wide-inline-size);
+	max-inline-size: var(--plan-wide-inline-size);
+	margin-inline: var(--plan-wide-inline-offset);
+}
+
+.plan-content
+	.planFigure
+	> p:has(> [data-plan-src]:first-child
+		+ br[data-lexical-managed-linebreak]:last-child):not(:has(.plan-image-missing)) {
+	text-align: center;
 }
 
 .plan-content .planFigure > :first-child {
@@ -4611,21 +4629,18 @@
 }
 
 .plan-content .planFigureCaption {
-	margin-block: 0.5rem 0;
-	color: var(--color-text-secondary);
-	font-size: var(--text-sm);
-	line-height: 1.5;
+	margin-block: calc(var(--spacing) * 2) 0;
 }
 
 .plan-content[contenteditable="true"] .planFigureCaption:has(> br:only-child) {
 	position: relative;
 }
 
-/* Said to the eye only: a placeholder is no name for the figure. */
+/* Said to the eye only: a placeholder is no name for the figure. Centred, where the caret is. */
 .plan-content[contenteditable="true"] .planFigureCaption:has(> br:only-child)::before {
 	content: "Write a caption…" / "";
 	position: absolute;
-	inset-inline-start: 0;
+	inset-inline: 0;
 	color: var(--color-text-quaternary);
 	pointer-events: none;
 }

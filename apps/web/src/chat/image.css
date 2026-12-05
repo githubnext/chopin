@@ -11,6 +11,8 @@
 
 .chat-image {
 	--image-edge: var(--color-button-outline-edge);
+	/* The frame's width, which the caption under it shares. */
+	--chat-image-stage-size: min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2));
 	position: relative;
 	display: flex;
 	flex-direction: column;
@@ -21,18 +23,15 @@
 
 /*
  * An image of a known shape is drawn at it, inside Slack's 480 by 360 and never larger than it is.
- * Only the frame takes its size, so the name above and the caption below keep the message's width.
+ * Only the frame takes its size, so the name above keeps the message's width; the caption below is
+ * centred under the frame.
  */
 /* The stage is the image's own box: its frame, and its toolbar over it. */
 .chat-image-stage {
 	position: relative;
 	container: chat-image / inline-size;
-	inline-size: min(100%, calc(360px + var(--edge-width) * 2));
+	inline-size: var(--chat-image-stage-size);
 	max-inline-size: 100%;
-}
-
-.chat-image[data-sized] .chat-image-stage {
-	inline-size: min(100%, calc(var(--image-box, 360px) + var(--edge-width) * 2));
 }
 
 /* A placeholder is never too small to say what happened, however small the image was. */
@@ -192,12 +191,15 @@
 	color: var(--color-text-secondary);
 }
 
+/*
+ * The caption (the shared `caption` utility) is centred under the frame: no wider than the frame or
+ * the caption's measure, and never narrower than a short line, however small the image.
+ */
 .chat-image-text {
-	margin-block-start: calc(var(--spacing) * 1.5);
-	overflow-wrap: anywhere;
-	color: var(--color-text-tertiary);
-	font-size: var(--text-xs);
-	line-height: var(--text-xs--line-height);
+	inline-size: var(--chat-image-stage-size);
+	min-inline-size: min(100%, 10rem);
+	margin-block-start: calc(var(--spacing) * 2);
+	margin-inline: max(0px, (var(--chat-image-stage-size) - var(--caption-measure)) / 2) 0;
 }
 
 /* Several images: Slack's grid of two, three (one tall beside two) or four, 4px apart. */

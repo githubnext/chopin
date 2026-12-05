@@ -92,7 +92,7 @@ function DocumentSpecimen() {
 					<div className="plan-content diagram-gallery-document-diagrams">
 						<figure data-specimen-diagram="first">
 							<Diagram spec={first.spec} />
-							<figcaption>
+							<figcaption className="caption">
 								{label(first.type)} <span className="text-text-tertiary">first instance</span>
 							</figcaption>
 						</figure>
@@ -100,7 +100,7 @@ function DocumentSpecimen() {
 							? (
 								<figure data-specimen-diagram="second">
 									<Diagram spec={second.spec} />
-									<figcaption>
+									<figcaption className="caption">
 										{label(second.type)} <span className="text-text-tertiary">second instance</span>
 									</figcaption>
 								</figure>

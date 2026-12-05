@@ -380,6 +380,25 @@
 	}
 }
 
+/*
+ * A caption under a picture or a drawing, as a well-made publication sets one: a step below the
+ * text around it, in the quiet ink, centred under what it captions on a short measure, its lines
+ * balanced so a two-line caption never leaves one word alone on its last.
+ */
+@utility caption {
+	max-inline-size: min(100%, var(--caption-measure));
+	margin-inline: auto;
+	overflow-wrap: anywhere;
+	color: var(--color-text-tertiary);
+	font-size: var(--text-xs);
+	line-height: var(--text-xs--line-height);
+	text-align: center;
+	text-wrap: balance;
+}
+
+/* The dialect writes a figure's caption with it, and the dialect's sources are not scanned. */
+@source inline("caption");
+
 @utility field-ghost {
 	border: var(--edge-width) solid transparent;
 	border-radius: var(--radius-md);
