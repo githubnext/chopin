@@ -13,7 +13,7 @@ import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
-import { POOL_RUNNER_RELEASE_MS, POOL_RUNNER_UNSAVED_MS } from "./experiments/runner-machine";
+import { POOL_RUNNER_RELEASE_MINUTES, POOL_RUNNER_RELEASE_MS } from "./experiments/runner-machine";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
@@ -120,8 +120,8 @@ export type Config = {
 	poolDefaultNeeds: string[];
 	/**
 	 * POOL_RUNNER_RELEASE_MINUTES: how long a pool runner stays with nothing of its document to do
-	 * before it is released, in whole minutes from 1 to 240 (the bound on an unsaved Planner). 30 by
-	 * default.
+	 * before it is released, in whole minutes from 5 to 120, the range of a Devin session's sleep
+	 * timeout. 30 by default.
 	 */
 	poolRunnerReleaseMs: number;
 	/**
@@ -322,17 +322,17 @@ function milliseconds(name: string, fallback: number, max = 600_000): number {
 }
 
 /**
- * POOL_RUNNER_RELEASE_MINUTES, in milliseconds: whole minutes from 1 to the bound on an unsaved
- * Planner (`POOL_RUNNER_UNSAVED_MS`), `POOL_RUNNER_RELEASE_MS` by default.
+ * POOL_RUNNER_RELEASE_MINUTES, in milliseconds: whole minutes in `POOL_RUNNER_RELEASE_MINUTES`'s
+ * range (runner-machine.ts), `POOL_RUNNER_RELEASE_MS` by default.
  */
 function poolRunnerReleaseMs(): number {
 	let raw = process.env.POOL_RUNNER_RELEASE_MINUTES;
 	if (raw === undefined) return POOL_RUNNER_RELEASE_MS;
 	let minutes = Number(raw);
-	let most = POOL_RUNNER_UNSAVED_MS / 60_000;
-	if (!/^\d+$/.test(raw) || minutes < 1 || minutes > most) {
+	let { least, most } = POOL_RUNNER_RELEASE_MINUTES;
+	if (!/^\d+$/.test(raw) || minutes < least || minutes > most) {
 		throw new Error(
-			`POOL_RUNNER_RELEASE_MINUTES must be a whole number of minutes from 1 to ${most}`,
+			`POOL_RUNNER_RELEASE_MINUTES must be a whole number of minutes from ${least} to ${most}`,
 		);
 	}
 	return minutes * 60_000;

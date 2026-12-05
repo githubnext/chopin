@@ -3103,3 +3103,81 @@ describe("a Planner whose person isn't signed in to Chopin now", () => {
 		}
 	});
 });
+
+/**
+ * A runner's 12 hours are a limit on reuse, as Codex Cloud keeps a task's container for follow-ups
+ * up to 12 hours: past them it takes nothing new, and what runs there runs to its end.
+ */
+describe("a runner past its 12 hours", () => {
+	it(
+		"lets a reply under way there finish, however long, then saves and closes, saying nothing; the document's next build and reply start on another machine",
+		async () => {
+			let env = await poolServer();
+			try {
+				let doc = env.channel.id;
+				let { m1, link, session } = await unsavedTurn(env);
+				let handle = await session.doPromptTurn({
+					prompt: "plan",
+					skills: [],
+					tools: [],
+					emit: () => {},
+				});
+				let done = Promise.resolve(handle.done).catch((error: unknown) => error);
+				let { turn } = await link.next("turn");
+				let m2 = await env.connectPool("pool-2");
+				let demand = () => env.req("GET", "/api/pool/demand", { login: "member" });
+				// Six hours past its 12, the reply still runs there.
+				env.advance(POOL_RUNNER_MAX_LIFE_MS + 6 * 3_600_000);
+				await demand();
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({
+					vm: "closing",
+					closeWhy: "max-life",
+					planner: "running-turn",
+					stopping: false,
+				});
+				expect(await Promise.race([done, Bun.sleep(50).then(() => "running")])).toBe("running");
+				// A build asked meanwhile starts on neither: not on the old runner, nor on another while
+				// the old one is still the document's.
+				env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+				await env.runtime.pool.asked({
+					id: "b1",
+					user: "U_member",
+					repositoryId: env.channel.repositoryId,
+					createdAt: new Date(env.now()).toISOString(),
+				} as never, doc);
+				await m1.pollWork();
+				await m2.pollWork();
+				expect(env.builds.get("b1")!.connectionId).toBe(POOL_CHOICE);
+				// The reply ends, and saves: its Planner stops there, nothing is dropped, and the runner is
+				// spent.
+				link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+				expect(await done).not.toBeInstanceOf(Error);
+				link.send({
+					type: "flushed",
+					session: "s1",
+					turn,
+					flushed: true,
+					snapshot: "snap-2",
+					omitted: [],
+				});
+				await Bun.sleep(20);
+				await demand();
+				await demand();
+				expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
+				// The build, then the next reply's Planner, start on the other machine.
+				await m2.pollWork();
+				expect(env.builds.get("b1")!.connectionId).not.toBe(POOL_CHOICE);
+				await env.runtime.plannerUsed(doc, true, "U_member");
+				expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+				let l2 = await m2.backend(AGENT_FEATURES.portableIdle);
+				await l2.next("attached");
+				await m2.poll([doc]);
+				expect(env.runtime.runnerState(m2.id)).toMatchObject({ vm: "open", planner: "idle" });
+				expect(env.notices).toEqual([]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+});

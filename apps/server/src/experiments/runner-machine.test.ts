@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	admits,
 	adoptable,
 	closingAt,
 	live,
@@ -469,6 +470,74 @@ describe("a pool runner", () => {
 		expect(owed(left)).toEqual(["revoke-credentials", "persist-spend"]);
 	});
 
+	test("cuts nothing under way by any of its timers: a turn and a build running 13 hours outlast its release, its unsaved bound, its 12 hours and its save window, which count from the turn's end", () => {
+		let running = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+			[5, { type: "turn-started" }],
+			[6, { type: "admit", kind: "run" }],
+			[7, { type: "run-started" }],
+		]).state;
+		let hours13 = 13 * 3_600_000;
+		let late = run(
+			[
+				POOL_RUNNER_RELEASE_MS,
+				POOL_RUNNER_UNSAVED_MS,
+				POOL_RUNNER_MAX_LIFE_MS,
+				POOL_RUNNER_MAX_LIFE_MS + POOL_RUNNER_MAXLIFE_SAVE_MS,
+				hours13,
+			].map(at => [at + 10, { type: "tick" }] as [number, RunnerEvent]),
+			running,
+		);
+		expect(late.state).toMatchObject({
+			vm: "closing",
+			closeWhy: "max-life",
+			planner: "running-turn",
+			runs: 1,
+			stopping: false,
+			pending: [],
+		});
+		expect(late.effects).not.toContain("end-planner-copy");
+		expect(late.effects).not.toContain("released");
+		// Past its 12 hours it takes nothing new.
+		expect(admits(late.state)).toBe(false);
+		// The turn ends unsaved at 13 hours: its save window counts from then.
+		let end = hours13 + 20;
+		let ended = run([[end, { type: "turn-ended" }]], late.state).state;
+		expect(step(ended, { type: "tick" }, end + POOL_RUNNER_MAXLIFE_SAVE_MS - 1).state.stopping)
+			.toBe(false);
+		expect(
+			step(ended, { type: "tick" }, end + POOL_RUNNER_MAXLIFE_SAVE_MS).effects.map(e => e.type),
+		).toEqual(["end-planner-copy", "notice"]);
+		// Saved, its Planner stops at once; the runner is spent only once the build ends too.
+		let saved = run([
+			[end + 1, { type: "saved", flushed: true }],
+			[end + 2, { type: "effect-done", effect: "end-planner-copy", ok: true }],
+		], ended);
+		expect(saved.effects).not.toContain("notice");
+		expect(owed(saved.state)).toEqual([]);
+		let built = step(saved.state, { type: "run-ended" }, end + 3);
+		expect(owed(built.state)).toEqual(["revoke-credentials", "persist-spend"]);
+	});
+
+	test("admits nothing once its 12 hours are up by the clock, before any tick says so: it closes instead", () => {
+		for (let [leased, asked] of [["planner", "run"], ["run", "planner"]] as const) {
+			let open = run([[0, { ...LEASE, kind: leased }]]).state;
+			let before = step(open, { type: "admit", kind: asked }, POOL_RUNNER_MAX_LIFE_MS - 1).state;
+			expect(asked === "run" ? before.runs : before.planner, leased).toBe(
+				asked === "run" ? 1 : "starting",
+			);
+			let late = step(open, { type: "admit", kind: asked }, POOL_RUNNER_MAX_LIFE_MS).state;
+			expect(late, leased).toMatchObject({
+				vm: "closing",
+				closeWhy: "max-life",
+				// What it was leased for, and nothing more.
+				runs: leased === "run" ? 1 : 0,
+				planner: leased === "planner" ? "starting" : "none",
+			});
+		}
+	});
+
 	test("closes, as a turn's check sees it, at its life's end or once its document's needs aren't covered, before any event says so", () => {
 		let open = run([[0, { ...LEASE, kind: "run" }]]).state;
 		expect(closingAt(open, POOL_RUNNER_MAX_LIFE_MS - 1, true)).toBe(false);
@@ -514,6 +583,31 @@ describe("a pool runner", () => {
 		let back = step(restored, { type: "planner-attached", saved: true }, 101);
 		expect(back.state).toMatchObject({ planner: "idle" });
 		expect(step(back.state, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS).effects).toEqual([]);
+	});
+
+	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {
+		let restored = restore({
+			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
+			spent: false,
+			draining: false,
+			connected: true,
+		}, 100);
+		let reported = step(restored, { type: "planner-reported" }, 101);
+		expect(reported.effects.map(effect => effect.type)).toEqual(["adopt-reported"]);
+		for (let at of [100 + POOL_RUNNER_RECOVERY_MS, 100 + POOL_RUNNER_START_DEADLINE_MS - 1]) {
+			expect(step(reported.state, { type: "tick" }, at).effects, `${at}`).toEqual([]);
+		}
+		let late = step(reported.state, { type: "tick" }, 100 + POOL_RUNNER_START_DEADLINE_MS);
+		expect(late.effects.map(effect => effect.type)).toEqual(["end-planner-copy"]);
+		// Its link back with the turn still running, it is bound as running, and kept.
+		let back = step(reported.state, {
+			type: "planner-attached",
+			saved: false,
+			turn: "running",
+		}, 100 + 5 * 60_000);
+		expect(back.state).toMatchObject({ planner: "running-turn" });
+		expect(step(back.state, { type: "tick" }, 100 + POOL_RUNNER_START_DEADLINE_MS).effects)
+			.toEqual([]);
 	});
 
 	test("counts a build found running there after a restart, open or closing, and spends nothing under it (R1)", () => {

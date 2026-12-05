@@ -16,17 +16,32 @@
 
 /**
  * How long a runner stays with nothing of its document to do before it is released, unless an
- * operator sets another (`POOL_RUNNER_RELEASE_MINUTES`, passed to `step` as `releaseMs`).
+ * operator sets another (`POOL_RUNNER_RELEASE_MINUTES`, passed to `step` as `releaseMs`): a Devin
+ * session's sleep, at the 30 minutes Devin gives machines that are slow to wake. The next message
+ * wakes it on a runner, from what it saved.
  */
 export const POOL_RUNNER_RELEASE_MS = 30 * 60_000;
-/** How long after its lease a runner closes, so no document keeps an old image for long. */
-export const POOL_RUNNER_MAX_LIFE_MS = 24 * 60 * 60_000;
+/**
+ * How long after its lease a runner takes new work, so no document keeps an old image for long.
+ * Past it, the runner closes: it starts nothing new, what runs there (a turn, a build, an
+ * investigation) runs to its end however long, as a Devin session runs as long as its work, and
+ * its document's next turn or run wakes on another runner, from what it saved.
+ */
+export const POOL_RUNNER_MAX_LIFE_MS = 12 * 60 * 60_000;
 /** How long a closing runner's Planner has to save its last turn after an OS switch. */
 export const POOL_RUNNER_SWITCH_SAVE_MS = 10 * 60_000;
-/** How long a closing runner's Planner has to save its last turn after its life or a drain. */
+/**
+ * How long a closing runner's Planner has to save its last turn after its life or a drain, counted
+ * from that turn's end.
+ */
 export const POOL_RUNNER_MAXLIFE_SAVE_MS = 60 * 60_000;
 /** How long an open runner's idle Planner may leave its last turn unsaved before it is released. */
 export const POOL_RUNNER_UNSAVED_MS = 4 * 60 * 60_000;
+/**
+ * The whole minutes an operator may set `POOL_RUNNER_RELEASE_MINUTES` to: the range Devin lets an
+ * enterprise set its sessions' sleep timeout to.
+ */
+export const POOL_RUNNER_RELEASE_MINUTES = { least: 5, most: 120 } as const;
 /** How long a runner may be away before it is gone, as after a restart. */
 export const POOL_RUNNER_RECOVERY_MS = 2 * 60_000;
 /**
@@ -90,6 +105,12 @@ export type RunnerState = {
 	 * hasn't attached again within the recovery time has its copy ended again.
 	 */
 	restoredAt?: number;
+	/**
+	 * Its connector said, after that restart, that it runs the Planner (`planner-reported`): it gets
+	 * the start deadline instead of the recovery time to attach again, so a turn running there isn't
+	 * cut while its link backs off reconnecting.
+	 */
+	reported?: true;
 	/**
 	 * When a starting process read it back (`restore`): until the recovery time has passed, what
 	 * ran there may not be adopted yet, so it isn't spent.
@@ -735,7 +756,8 @@ export function step(
 			effects.push({ type: "announce" });
 			break;
 		case "admit":
-			if (!admits(state)) break;
+			// Its life up by the clock, it closes before it takes anything, as a turn's start does.
+			if (lifeUp() || !admits(state)) break;
 			if (event.kind === "planner") {
 				if (state.planner !== "none") break;
 				state.planner = "starting";
@@ -757,6 +779,7 @@ export function step(
 		case "planner-attached":
 			if (state.planner !== "starting" || !state.connected) break;
 			delete state.restoredAt;
+			delete state.reported;
 			delete state.startingSince;
 			delete state.startFault;
 			// A turn already running when it attaches, even on a closing runner, is bound as running:
@@ -853,9 +876,11 @@ export function step(
 			// so its document's next turn may start here.
 			if (
 				state.planner === "starting" && state.restoredAt !== undefined
-				&& now - state.restoredAt >= POOL_RUNNER_RECOVERY_MS
+				&& now - state.restoredAt
+					>= (state.reported ? POOL_RUNNER_START_DEADLINE_MS : POOL_RUNNER_RECOVERY_MS)
 			) {
 				delete state.restoredAt;
+				delete state.reported;
 				stop(false);
 			}
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
@@ -909,6 +934,7 @@ export function step(
 				delete state.savedUnknown;
 				delete state.idleSince;
 				delete state.restoredAt;
+				delete state.reported;
 				delete state.startingSince;
 				delete state.startFault;
 			}
@@ -929,6 +955,7 @@ export function step(
 			delete state.savedUnknown;
 			delete state.idleSince;
 			delete state.restoredAt;
+			delete state.reported;
 			delete state.startingSince;
 			delete state.startFault;
 			spend();
@@ -1000,7 +1027,9 @@ export function step(
 			break;
 		case "planner-reported": {
 			let lease = runnerLease(state);
-			if (lease && adoptable(state)) effects.push({ type: "adopt-reported", lease });
+			if (!lease || !adoptable(state)) break;
+			effects.push({ type: "adopt-reported", lease });
+			if (state.planner === "starting") state.reported = true;
 			break;
 		}
 	}
