@@ -118,8 +118,8 @@ export type Result =
 		reason: "invalid";
 		message: string;
 		/**
-		 * When the refusal is a fence the batch introduced that its language's validator refused:
-		 * that validator's words, as a dialect issue naming where the fence is.
+		 * When `replace` refused a fence the new source introduced that its language's validator
+		 * refused: that validator's words, as a dialect issue naming where the fence is.
 		 */
 		issue?: Issue;
 	};
@@ -232,7 +232,7 @@ export function prepare(
 		};
 	}
 	let fence = introducedFenceIssue(root.children, children);
-	if (fence) return { ok: false, reason: "invalid", message: fence.message, issue: fence };
+	if (fence) return { ok: false, reason: "invalid", message: fence.message };
 
 	let next: string;
 	try {
