@@ -2,6 +2,8 @@ import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 
+import { StorageError } from "../storage/errors";
+
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
 import type {
@@ -384,8 +386,19 @@ export class Sessions {
 
 	/** Ends a login this process holds, as signing out does. */
 	async end(id: string): Promise<void> {
+		this.#leading();
 		let current = this.#sessions.get(id);
 		if (current) await this.#revokeExact(current);
+	}
+
+	/**
+	 * A sign-out only the writer can make last: past its lease a process refuses it as unavailable,
+	 * which its caller answers 503, so a browser keeps its cookie and its retry reaches the next writer.
+	 */
+	#leading(): void {
+		if (this.#options.writer?.() === false) {
+			throw new StorageError("unavailable", "this process no longer holds the writer lease");
+		}
 	}
 
 	async authenticate(request: Request): Promise<AuthenticatedSession | undefined> {
@@ -1185,6 +1198,7 @@ export class Sessions {
 	async revoke(request: Request): Promise<string | undefined> {
 		let parsed = this.#parse(request);
 		if (!parsed) return undefined;
+		this.#leading();
 		if (this.#pendingDeletes.has(parsed.id)) {
 			await this.#deleteRegistry(parsed.id);
 			return parsed.id;

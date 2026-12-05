@@ -508,7 +508,11 @@ export function registerAuthRoutes(
 			if (local) response.headers.append("set-cookie", local.clearBinding);
 			return response;
 		} catch (err) {
-			return failure(err);
+			// Not signed out yet, as by a process past its writer lease: the cookie stays, and the
+			// browser asks again, which reaches the next writer.
+			let refused = failure(err);
+			if (refused.status === 503) refused.headers.set("retry-after", "1");
+			return refused;
 		}
 	});
 	return context;
