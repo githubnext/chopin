@@ -50,8 +50,8 @@ const CREATOR_WRITABLE = new Set(["archive-1", "archive-8", "archive-9"]);
 // A person of octo-org/score whose access is whatever the file named for it says whenever GitHub is
 // asked: "writer" lets them push, "revoked" takes the repository away, "unavailable" answers as
 // GitHub does when it cannot be reached, and anything else, or no file, leaves them a reader. The
-// test that owns the handle writes the file; the same path is made in e2e/reaction-access.e2e.ts
-// and e2e/chat-typing.e2e.ts.
+// test that owns the handle writes the file; the same path is made in e2e/reaction-access.e2e.ts,
+// e2e/chat-typing.e2e.ts and e2e/research-offers.e2e.ts.
 const ACCESS_GATED = "gated-access-";
 
 function accessGate(handle: string): string {
@@ -247,11 +247,6 @@ const references = new Map<string, unknown>([
 	["issues/7", issueFixture(7, "Support GitLab links", "closed", "not_planned")],
 ]);
 
-// One synthetic principal models an App permission being revoked after socket
-// admission. The test invalidates the same access cache a real setup callback
-// invalidates before asking the server to recheck this identity.
-const revokedViewerRepositoryReads = new Map<string, number>();
-
 function copilotGate(handle: string): string {
 	return join(tmpdir(), "chopin-e2e-copilot", handle);
 }
@@ -395,18 +390,6 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				available = available.map(value => ({
 					...value,
 					permissions: { ...value.permissions, push: false },
-				}));
-			}
-			if (handle.startsWith("revoked-after-admission-")) {
-				let reads = revokedViewerRepositoryReads.get(handle) ?? 0;
-				revokedViewerRepositoryReads.set(handle, reads + 1);
-				available = available.map(value => ({
-					...value,
-					permissions: {
-						...value.permissions,
-						pull: value.name === "score" ? reads === 0 : value.permissions.pull,
-						push: false,
-					},
 				}));
 			}
 			if (handle.startsWith(ACCESS_GATED)) {

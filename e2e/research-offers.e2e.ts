@@ -1,5 +1,9 @@
 /** Read accepted research-offer links over an admitted, read-only socket. */
 
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { authenticate, expect, test } from "./room";
 import { createChannel } from "./database";
 import {
@@ -14,7 +18,7 @@ import type { OfferSpec } from "./research-offer-fixtures";
 import type { Page } from "@playwright/test";
 
 type WireFrame = { kind: string; rid?: string; [key: string]: unknown };
-type Wire = { socket: WebSocket };
+type Wire = { socket: WebSocket; kinds: string[]; closed?: number };
 
 function port(baseURL: string): number {
 	return Number(new URL(baseURL).port);
@@ -27,7 +31,13 @@ async function connectReader(page: Page, channelId: string): Promise<void> {
 		url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
 		url.searchParams.set("channel", id);
 		let socket = new WebSocket(url);
-		target.__researchLinkWire = { socket };
+		let wire: Wire = { socket, kinds: [] };
+		socket.addEventListener("message", event => {
+			if (typeof event.data !== "string") return;
+			wire.kinds.push((JSON.parse(event.data) as { kind: string }).kind);
+		});
+		socket.addEventListener("close", event => wire.closed = event.code);
+		target.__researchLinkWire = wire;
 		await new Promise<void>((resolve, reject) => {
 			socket.addEventListener("open", () => resolve(), { once: true });
 			socket.addEventListener("error", () => reject(new Error("reader socket failed")), {
@@ -64,6 +74,17 @@ async function wireRequest(page: Page, frame: WireFrame): Promise<WireFrame> {
 			socket.send(JSON.stringify({ ...input, rid, ts: 0 }));
 		});
 	}, frame);
+}
+
+/** What the reader's socket has been told, by kind, and the code it closed with, if it has. */
+function heard(page: Page): Promise<{ kinds: string[]; closed?: number }> {
+	return page.evaluate(() => {
+		let wire = (window as typeof window & { __researchLinkWire?: Wire }).__researchLinkWire;
+		return {
+			kinds: wire?.kinds ?? [],
+			...(wire?.closed === undefined ? {} : { closed: wire.closed }),
+		};
+	});
 }
 
 async function seededReader(page: Page, handle: string, baseURL: string, channelId: string) {
@@ -178,23 +199,38 @@ test("research-link rechecks a pull viewer after GitHub access is revoked", asyn
 		brief: "Check a synthetic permission revalidation.",
 		status: "accepted",
 	};
-	let handle = `revoked-after-admission-${crypto.randomUUID().slice(0, 8)}`;
-	let { state, transcript } = offerSources([spec], handle);
-	await seed("# Research link authorization fixture\n", { transcript });
-	await saveConversationState(room, state);
-	await seededReader(page, handle, origin, room);
+	// GitHub answers for this reader as the file named for it says (e2e/github.ts): it may pull
+	// until the file says "revoked".
+	let handle = `gated-access-research-${crypto.randomUUID().slice(0, 8)}`;
+	let gates = join(tmpdir(), "chopin-e2e-access");
+	let gate = join(gates, handle);
+	await mkdir(gates, { recursive: true });
+	await rm(gate, { force: true });
+	try {
+		let { state, transcript } = offerSources([spec], handle);
+		await seed("# Research link authorization fixture\n", { transcript });
+		await saveConversationState(room, state);
+		await seededReader(page, handle, origin, room);
+		// The room asks GitHub about a reader once as it joins, before telling them who is writing.
+		// That is over before GitHub takes the repository away, so the research link is next to ask.
+		await expect.poll(async () => (await heard(page)).kinds).toContain("chat:typists");
 
-	let invalidated = await page.request.get(`${origin}/auth/github/setup`, {
-		maxRedirects: 0,
-	});
-	expect(invalidated.status()).toBe(303);
-	let rejected = await wireRequest(page, {
-		kind: "conversation-plan:research-link",
-		offerId: spec.id,
-	});
-	expect(rejected).toMatchObject({
-		kind: "session:error",
-		message: "authorization expired",
-	});
-	expect(rejected).not.toHaveProperty("researchRequestId");
+		await writeFile(gate, "revoked");
+		let invalidated = await page.request.get(`${origin}/auth/github/setup`, {
+			maxRedirects: 0,
+		});
+		expect(invalidated.status()).toBe(303);
+		let rejected = await wireRequest(page, {
+			kind: "conversation-plan:research-link",
+			offerId: spec.id,
+		});
+		expect(rejected).toMatchObject({
+			kind: "session:error",
+			message: "authorization expired",
+		});
+		expect(rejected).not.toHaveProperty("researchRequestId");
+		await expect.poll(async () => (await heard(page)).closed).toBe(4403);
+	} finally {
+		await rm(gate, { force: true });
+	}
 });
