@@ -385,7 +385,13 @@ Three more checks passed:
 - **Grants (15):** a refusal that GitHub makes and Chopin learns later ends them, with and without the webhook.
 - **Invariant 12:** it holds under the held-login rule, assuming every renewal that can happen eventually does.
 
-**Deploys under the current rule.** That rule holds a login only while the work running at sign-out runs. With a deploy added to its model, invariants 5, 6, 11 and 12 hold, as long as the held state and the work resting on each held login are stored durably, as this design does. The failing control keeps the held state only in memory: a deploy then loses a held login while its turn runs, and that turn's token renewal goes from allowed to refused. That breaks 11, and it is the outage again.
+**Deploys under the current rule.** That rule holds a login only while the work running at sign-out runs. A deploy was added to that rule's model. With the held state and the work resting on each held login stored durably, as this design does, these hold across it:
+
+- a launch's end, a sign-out everywhere and a refusal ending its tokens (5, and 6's second clause for launches);
+- a sign-out ending no running work (6's first clause);
+- invariants 11 and 12.
+
+That model has no machines, no 30-second user removal and no grants. Machine revocation and the 30-second removal were checked under the earlier held-login rule with deploys, and grants under the current rule without a deploy. The failing control keeps the held state only in memory: a deploy then loses a held login while its turn runs, and that turn's token renewal goes from allowed to refused. That breaks 11, and it is the outage again.
 
 ### Launch tokens
 
@@ -1090,11 +1096,16 @@ The check covers every interleaving within those bounds, but it is not a proof f
        - With only the default-branch ruleset it does not hold: a workflow triggered by one document's push sets another document's branch. So this half needs the assumption.
        - With a ruleset on every branch that Chopin's App and people bypass and GitHub Actions doesn't, it holds without the assumption (checked on a small model at a smaller bound than the other ref-policy checks, with 4a's no-clobber check included).
        - See [Remaining risks](#remaining-risks).
-5. **Revocation (checked on a small model, under the current held-login rule and across a deploy).**
+5. **Revocation (checked on a small model, in parts).**
    - After `EndLaunch(l)` or `RevokeMachine(m)` commits, no `Use` of a token of `l` or `m` is accepted.
    - After `RemoveUser(u)` at time τ, no `Use` with `sub = u` is accepted after τ + 30 s.
    - After `RevokeGrant(g)`, no token of `g` is accepted.
-6. **A sign-out is not a revocation (checked on a small model, under the current held-login rule and across a deploy).**
+
+   The parts were checked as follows:
+   - a launch's end, and a sign-out everywhere or a refusal: under the current held-login rule, across a deploy;
+   - machine revocation and the 30-second removal: under the earlier held-login rule, with deploys;
+   - grant revocation: under the current rule, without a deploy.
+6. **A sign-out is not a revocation (checked on a small model).** The first clause, and the second for launches, were checked under the current held-login rule and across a deploy. The second for grants was checked without a deploy.
    - `SignOut(s)` alone ends no running work, and a turn running at that moment completes.
    - After `SignOutEverywhere(p)` commits, or after Chopin learns of `GitHubRevokes(p)`, no launch or grant resting on `p` is live, and none of their tokens is accepted.
 7. **Held logins are bounded (checked on a small model).** A login with no cookie is kept only while work that was running at its sign-out is still running.
@@ -1113,8 +1124,8 @@ The check covers every interleaving within those bounds, but it is not a proof f
       - **What would close it, for a later phase (not this design):**
         - sender-constrained refresh tokens (DPoP, [RFC 9449](https://datatracker.ietf.org/doc/html/rfc9449)) for every client, so a stolen token is useless without the client's key;
         - or a shorter grace, with reuse allowed only from the same client instance, for example one bound to a per-installation key.
-11. **A deploy changes no decision, beyond the admission cache (checked on a small model, under the current held-login rule).** A `Deploy` never turns a refusal into an acceptance. It turns an acceptance into a refusal only inside the 30-second grace of invariant 5.
-12. **Liveness (checked on a small model, assuming every renewal that can happen eventually does).** A launch that stays live on a live machine for an admitted person, whose authorization GitHub keeps, keeps obtaining tokens across any number of `Deploy`s, and across `SignOut`s while the work running at the sign-out runs. After that work, and its save, end, a launch resting on a held login stops renewing (invariant 7). It was checked under the current held-login rule with a deploy in the model, so the deploy side and the held-login side hold together. This is the outage, stated as a property.
+11. **A deploy changes no decision, beyond the admission cache (checked on a small model, under the current held-login rule).** A `Deploy` never turns a refusal into an acceptance. It turns an acceptance into a refusal only inside the 30-second grace of invariant 5. That exception rests on the first phase-1 model, which had the admission cache.
+12. **Liveness (checked on a small model, assuming every renewal that can happen eventually does).** A launch that stays live on a live machine for an admitted person, whose authorization GitHub keeps, keeps obtaining tokens across a `Deploy`, and across `SignOut`s while the work running at the sign-out runs. After that work, and its save, end, a launch resting on a held login stops renewing (invariant 7). It was checked under the current held-login rule with one deploy in the model, so the deploy side and the held-login side hold together. This is the outage, stated as a property.
 13. **Consent binds the code.** A code is issued only after consent for the exact person, client, redirect, resource and scopes, given within 10 minutes of a GitHub authorization. A code is single-use and PKCE-bound, and the token endpoint's `resource` equals the one at authorize.
 14. **`work:start` is decided at use time,** from a live turn or the person's admission and paying accounts, never from a token's claim alone.
 15. **Grants end (checked on a small model, with and without the webhook).** A grant ends on revoke, on sign out everywhere, on the sign-out of the session that approved it, at 90 days, and once Chopin has learned of a refusal. It is never used after any of these. Learning of a refusal is a step of its own: the webhook, or the person's next login refresh.
