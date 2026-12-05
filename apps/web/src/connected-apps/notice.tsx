@@ -7,14 +7,15 @@ import type { ConnectedApp } from "@chopin/protocol/connected-apps";
 
 import "./notice.css";
 
-/** While the tab is in view, the notice asks again this often. */
+/** While the tab is in view, the notice asks again this long after it last asked. */
 const RECHECK_MS = 60_000;
 
 /**
  * The apps connected to the person's account from another browser that they haven't seen yet,
- * asked for when the page opens, once a minute while the tab is in view, when the tab comes back
- * into view after a minute or more, and when the person leaves Connected apps. Apps dismissed here
- * stay gone while their acknowledgement is on its way.
+ * asked for when the page opens, a minute after the last ask while the tab is in view, as the tab
+ * comes back into view after a minute or more, and when the person leaves Connected apps. An app
+ * dismissed here stays hidden while its acknowledgement is on its way, and shows again if that
+ * fails; once it lands, the list no longer offers it.
  */
 function useUnseenApps(paused: boolean) {
 	let [apps, setApps] = useState<ConnectedApp[]>([]);
@@ -31,23 +32,33 @@ function useUnseenApps(paused: boolean) {
 	}, []);
 	useEffect(() => {
 		if (paused) return;
-		void ask();
-		let due = () => {
-			if (document.visibilityState === "visible" && Date.now() - asked.current >= RECHECK_MS) {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let check = () => {
+			clearTimeout(timer);
+			if (document.visibilityState !== "visible") return;
+			let wait = asked.current + RECHECK_MS - Date.now();
+			if (wait <= 0) {
 				void ask();
+				wait = RECHECK_MS;
 			}
+			timer = setTimeout(check, wait);
 		};
-		let timer = setInterval(due, RECHECK_MS);
-		document.addEventListener("visibilitychange", due);
+		void ask();
+		timer = setTimeout(check, RECHECK_MS);
+		document.addEventListener("visibilitychange", check);
 		return () => {
-			clearInterval(timer);
-			document.removeEventListener("visibilitychange", due);
+			clearTimeout(timer);
+			document.removeEventListener("visibilitychange", check);
 		};
 	}, [ask, paused]);
 	let dismiss = useCallback((ids: readonly string[]) => {
 		for (let id of ids) dismissed.current.add(id);
 		setApps(current => current.filter(app => !ids.includes(app.id)));
-	}, []);
+		void acknowledgeApps(ids).catch(() => {
+			for (let id of ids) dismissed.current.delete(id);
+			void ask();
+		});
+	}, [ask]);
 	return [apps, dismiss] as const;
 }
 
@@ -61,11 +72,7 @@ export default function ConnectedAppsNotice(
 ) {
 	let [apps, dismiss] = useUnseenApps(paused);
 	if (paused || apps.length === 0) return null;
-	let shown = apps.map(app => app.id);
-	let acknowledge = () => {
-		dismiss(shown);
-		void acknowledgeApps(shown).catch(() => {});
-	};
+	let acknowledge = () => dismiss(apps.map(app => app.id));
 	return (
 		<div className="navigation-error connected-apps-notice">
 			<InlineNotice

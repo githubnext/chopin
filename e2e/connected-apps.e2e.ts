@@ -180,3 +180,29 @@ test("a browser left open on Chopin is told of an app connected meanwhile, withi
 	await expect(notice(watching)).toContainText("Atomic was connected to your Chopin account");
 	await expect(watching).toHaveURL(/\/runners$/);
 });
+
+test("a dismissal that doesn't reach Chopin leaves the notice up, and one that does ends it", async ({ baseURL, browser, page }) => {
+	let handle = person();
+	await authenticate(page, handle, baseURL!);
+	await connectAtomic(page, baseURL!);
+	let elsewhere = await browserFor(browser, handle, baseURL!);
+	await open(elsewhere, "/runners");
+	await expect(notice(elsewhere)).toBeVisible();
+
+	await elsewhere.route(
+		"**/api/oauth/grants/*/acknowledge",
+		route => route.fulfill({ status: 503 }),
+	);
+	let refused = elsewhere.waitForResponse(response => response.url().endsWith("/acknowledge"));
+	await notice(elsewhere).getByRole("button", { name: "Dismiss" }).click();
+	expect((await refused).status()).toBe(503);
+	await expect(notice(elsewhere)).toBeVisible();
+
+	await elsewhere.unroute("**/api/oauth/grants/*/acknowledge");
+	let acknowledged = elsewhere.waitForResponse(response => response.url().endsWith("/acknowledge"));
+	await notice(elsewhere).getByRole("button", { name: "Dismiss" }).click();
+	expect((await acknowledged).status()).toBe(204);
+	await expect(notice(elsewhere)).toHaveCount(0);
+	await open(elsewhere, "/runners");
+	await expect(notice(elsewhere)).toHaveCount(0);
+});
