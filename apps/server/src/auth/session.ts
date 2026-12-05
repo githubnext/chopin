@@ -7,6 +7,7 @@ import { StorageError } from "../storage/errors";
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
 import type {
+	Lease,
 	SessionCredentials,
 	StoredWebSession,
 	UserRecord,
@@ -142,6 +143,12 @@ type SessionOptions = {
 	 * no login and revokes nothing at GitHub as a login ends here: that is the next writer's to do.
 	 */
 	writer?: () => boolean;
+	/**
+	 * The writer lease this process holds, which a login's delete is fenced by: past it, storage
+	 * deletes nothing, so a process that took the lease and restored the login keeps it until its
+	 * own sign-out.
+	 */
+	lease?: () => Lease;
 	beforeRefresh?: (sessionId: string, revision: number) => Promise<void>;
 	onRevoked?: (sessionId: string, ended?: SessionEnd) => Promise<void>;
 	invalidate?: (accessToken: string) => void;
@@ -408,6 +415,12 @@ export class Sessions {
 	 */
 	#leading(): void {
 		if (this.#options.writer?.() === false) throw pastLease();
+	}
+
+	/** The writer lease a login's delete is fenced by, where it has one; past it, unavailable. */
+	#fence(): Lease | undefined {
+		this.#leading();
+		return this.#options.lease?.();
 	}
 
 	async authenticate(request: Request): Promise<AuthenticatedSession | undefined> {
@@ -1188,7 +1201,7 @@ export class Sessions {
 			}
 			let deleted: boolean;
 			try {
-				deleted = await this.#storage.sessions.delete(id);
+				deleted = await this.#storage.sessions.delete(id, this.#fence());
 				this.#pendingDeletes.delete(id);
 			} catch (err) {
 				this.#pendingDeletes.add(id);
@@ -1205,10 +1218,11 @@ export class Sessions {
 	}
 
 	/**
-	 * Signs the browser's login out for good: resolves only once storage no longer keeps it, so no
-	 * later writer restores it. Past the writer lease, as the sign-out starts or by the time it would
-	 * delete, it is refused as unavailable. A login that changed or was let go of here while it was
-	 * read is read again, at most `SIGN_OUT_READS` times.
+	 * Signs the browser's login out for good: resolves with its id only once storage no longer keeps
+	 * it, so no later writer restores it, and with undefined only where storage keeps no login with
+	 * this cookie's secret. Past the writer lease, as the sign-out starts or by the time its delete
+	 * would commit, it is refused as unavailable. A login that changed, was let go of, or began to be
+	 * deleted here while it was read is read again, at most `SIGN_OUT_READS` times.
 	 */
 	async revoke(request: Request): Promise<string | undefined> {
 		let parsed = this.#parse(request);
@@ -1220,7 +1234,15 @@ export class Sessions {
 				return parsed.id;
 			}
 			let current = await this.#find(parsed);
-			if (!current || !equal(hash(parsed.secret), current.secretHash)) return undefined;
+			if (!current) {
+				// Its delete began while it was read, or storage keeps it with this cookie's secret
+				// where this process can't open it: either way it is deleted, from the top.
+				if (this.#pendingDeletes.has(parsed.id) || this.#sessions.has(parsed.id)) continue;
+				if (!await this.#kept(parsed)) return undefined;
+				if (!this.#sessions.has(parsed.id)) this.#pendingDeletes.add(parsed.id);
+				continue;
+			}
+			if (!equal(hash(parsed.secret), current.secretHash)) return undefined;
 			let ended = await this.#revokeExact(current);
 			if (ended === "revoked") return current.session.id;
 			if (ended === "released") throw pastLease();
@@ -1228,11 +1250,18 @@ export class Sessions {
 		throw new StorageError("unavailable", "the login kept changing while it was signed out of");
 	}
 
+	/** Whether storage keeps a login under this cookie's id and secret. */
+	async #kept(parsed: { id: string; secret: Uint8Array }): Promise<boolean> {
+		if (!this.#key) return false;
+		let stored = await this.#storage.sessions.get(parsed.id, this.#clock());
+		return !!stored?.credentials && equal(hash(parsed.secret), stored.credentials.secretHash);
+	}
+
 	async cleanupExpired(): Promise<number> {
 		let now = this.#clock();
 		let removed = 0;
 		for (let id of this.#pendingDeletes) {
-			await this.#storage.sessions.delete(id);
+			await this.#storage.sessions.delete(id, this.#fence());
 			this.#pendingDeletes.delete(id);
 		}
 		for (let current of this.#sessions.values()) {

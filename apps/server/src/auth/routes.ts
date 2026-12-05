@@ -206,6 +206,7 @@ export function registerAuthRoutes(
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
 		...(dependencies.writer ? { writer: dependencies.writer } : {}),
+		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		// An ended login's token is revoked at GitHub, with the App's own credentials, so it can't be
 		// used again wherever a copy of it went.
 		...(github.revokeToken && config.clientSecret && !config.local

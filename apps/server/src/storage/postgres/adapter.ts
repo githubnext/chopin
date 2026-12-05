@@ -826,9 +826,14 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				return updated.length > 0;
 			}),
-		delete: id =>
+		delete: (id, lease) =>
 			this.#run("delete login session", () =>
 				this.#sql.begin(async transaction => {
+					if (lease) {
+						await this.#assertLease(transaction, lease).catch((err: unknown) => {
+							throw unavailable("a sign-out needs the writer lease", err);
+						});
+					}
 					await transaction`
 					UPDATE agent_state
 					SET owner_session_id = NULL, status = 'unavailable', updated_at = now()

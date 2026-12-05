@@ -152,7 +152,12 @@ export interface SessionStore {
 	 */
 	sealed(now: Date): Promise<StoredWebSession[]>;
 	rotate(id: string, expectedRevision: number, credentials: SessionCredentials): Promise<boolean>;
-	delete(id: string): Promise<boolean>;
+	/**
+	 * Deletes a login. With `lease`, it deletes only while that lease is held, checked in the same
+	 * transaction, so a process taking the lease over waits for it and can't restore what it
+	 * deleted; once the lease has passed, it deletes nothing and throws unavailable.
+	 */
+	delete(id: string, lease?: Lease): Promise<boolean>;
 	deleteExpired(now: Date): Promise<number>;
 	/**
 	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials. A
