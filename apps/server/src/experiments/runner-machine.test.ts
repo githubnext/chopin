@@ -688,6 +688,22 @@ describe("a pool runner", () => {
 		);
 		expect(dropped).toBeDefined();
 		expect(dropped).not.toHaveProperty("unsavedBound");
+		// Released idle, then a run and a Planner adopted there before the copy ended: the closing
+		// runner's save bound drops the Planner, why "idle", still without the mark.
+		let saved = step(leased.state, { type: "planner-attached", saved: true, turn: "idle" }, 0);
+		let used = step(saved.state, { type: "unused" }, 1);
+		let released = step(used.state, { type: "tick" }, 2);
+		let run = step(released.state, { type: "adopt", kind: "run" }, 3);
+		let ended = step(run.state, { type: "effect-done", effect: "end-planner-copy", ok: true }, 4);
+		let adopted = step(ended.state, { type: "adopt", kind: "planner" }, 5);
+		let back = step(adopted.state, { type: "planner-attached", saved: false, turn: "idle" }, 6);
+		let idleBound = step(back.state, { type: "tick" }, 6 + POOL_RUNNER_CLOSING_SAVE_MS);
+		expect(idleBound.effects).toContainEqual(
+			expect.objectContaining({ type: "notice", notice: "unsaved-dropped", why: "idle" }),
+		);
+		expect(idleBound.effects.find(effect => effect.type === "notice")).not.toHaveProperty(
+			"unsavedBound",
+		);
 	});
 
 	test("read back after a restart, waits the start deadline, not the recovery time, for a Planner its machine says it runs: a turn there isn't cut while its link backs off", () => {
