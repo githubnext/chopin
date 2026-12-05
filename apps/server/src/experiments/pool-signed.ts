@@ -21,8 +21,8 @@ import {
  * - `keyId` names the public key that verifies it (see `signingKeyId`).
  *
  * A verifier checks the signature over the payload's exact bytes before it reads any field, then
- * the purpose and the expiry. It accepts only the canonical encoding, so each object has exactly one
- * envelope. It trusts a set of public keys, so a key can be rotated: objects
+ * the purpose and the expiry. It accepts only the canonical encoding of the payload and of the
+ * signature, so each object has one payload and one signature that verify. It trusts a set of public keys, so a key can be rotated: objects
  * signed with the old key verify until they expire, while the verifier still trusts it.
  * `docs/pool-signed-objects.md` describes the format for other implementations, and
  * `pool-signed.vectors.json` holds test vectors for them.
@@ -39,7 +39,7 @@ export type SignedPurpose =
 
 /** The bytes every signature covers before the payload, so a signature means nothing elsewhere. */
 export const SIGNED_OBJECT_DOMAIN = "chopin-pool-signed-object/v1\n";
-/** The largest envelope a verifier reads, in bytes of its JSON. */
+/** The largest envelope a verifier reads, in bytes of its JSON in UTF-8. */
 export const MAX_SIGNED_OBJECT_BYTES = 16 * 1024;
 
 /** A signed object as it travels. */
@@ -70,15 +70,26 @@ export class SignedObjectRefused extends Error {
 	}
 }
 
+/** A lone UTF-16 surrogate, which no other implementation's strings can hold. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/** `text` as canonical JSON writes it; throws for a lone surrogate. */
+function canonicalString(text: string): string {
+	if (LONE_SURROGATE.test(text)) {
+		throw new TypeError("Canonical JSON holds well-formed Unicode only, with no lone surrogate");
+	}
+	return JSON.stringify(text);
+}
+
 /**
  * The canonical JSON of `value`: object keys sorted by their UTF-16 code units, no whitespace,
- * and integers only, so two implementations make the same bytes. Throws for a float, a
- * non-finite number, an unsafe integer or `undefined`.
+ * integers only, and strings as `JSON.stringify` writes them, so two implementations make the same
+ * bytes. Throws for a float, a non-finite number, an unsafe integer, `undefined` or a string or key
+ * with a lone surrogate.
  */
 export function canonicalJson(value: CanonicalValue): string {
-	if (value === null || typeof value === "boolean" || typeof value === "string") {
-		return JSON.stringify(value);
-	}
+	if (value === null || typeof value === "boolean") return JSON.stringify(value);
+	if (typeof value === "string") return canonicalString(value);
 	if (typeof value === "number") {
 		if (!Number.isSafeInteger(value)) {
 			throw new TypeError(`Canonical JSON holds safe integers only, not ${value}`);
@@ -92,7 +103,7 @@ export function canonicalJson(value: CanonicalValue): string {
 			keys.map(key => {
 				let item = value[key];
 				if (item === undefined) throw new TypeError(`Canonical JSON holds no undefined (${key})`);
-				return `${JSON.stringify(key)}:${canonicalJson(item)}`;
+				return `${canonicalString(key)}:${canonicalJson(item)}`;
 			}).join(",")
 		}}`;
 	}
@@ -105,7 +116,7 @@ export function signingKeyId(publicKey: KeyObject): string {
 }
 
 /** The 32 raw bytes of an Ed25519 public key. */
-function rawPublicKey(publicKey: KeyObject): Buffer {
+export function rawPublicKey(publicKey: KeyObject): Buffer {
 	let jwk = publicKey.export({ format: "jwk" });
 	if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.x !== "string") {
 		throw new TypeError("A signing key must be an Ed25519 key");
@@ -113,10 +124,35 @@ function rawPublicKey(publicKey: KeyObject): Buffer {
 	return Buffer.from(jwk.x, "base64url");
 }
 
-/** An Ed25519 public key from its 32 raw bytes, as base64url. */
+/** The prime of Ed25519's field. */
+const ED25519_P = 2n ** 255n - 19n;
+/**
+ * The canonical encodings, sign bit clear, of Ed25519's points of order 1, 2, 4 and 8. A signature
+ * check with one of them as the key can accept a signature made without any private key.
+ */
+const SMALL_ORDER = [
+	"0000000000000000000000000000000000000000000000000000000000000000",
+	"0100000000000000000000000000000000000000000000000000000000000000",
+	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+	"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+].map(hex => Buffer.from(hex, "hex"));
+
+/**
+ * An Ed25519 public key from its 32 raw bytes, as base64url. Throws for an encoding that isn't
+ * canonical and for a point of small order, which no key pair has.
+ */
 export function publicKeyFromRaw(raw: string): KeyObject {
 	let bytes = Buffer.from(raw, "base64url");
 	if (bytes.length !== 32) throw new TypeError("An Ed25519 public key is 32 bytes");
+	let y = Buffer.from(bytes);
+	y[31] = y[31]! & 0x7f;
+	if (BigInt(`0x${Buffer.from(y).reverse().toString("hex")}`) >= ED25519_P) {
+		throw new TypeError("An Ed25519 public key's encoding must be canonical");
+	}
+	if (SMALL_ORDER.some(point => point.equals(y))) {
+		throw new TypeError("An Ed25519 public key can't be a point of small order");
+	}
 	return createPublicKey({
 		key: { kty: "OKP", crv: "Ed25519", x: bytes.toString("base64url") },
 		format: "jwk",
@@ -212,7 +248,7 @@ export function verifySigned(
 		throw new SignedObjectRefused(reason, message);
 	};
 	if (typeof envelope === "string") {
-		if (envelope.length > MAX_SIGNED_OBJECT_BYTES) {
+		if (Buffer.byteLength(envelope, "utf8") > MAX_SIGNED_OBJECT_BYTES) {
 			refuse("too-large", "The signed object is too large");
 		}
 		try {
@@ -231,7 +267,10 @@ export function verifySigned(
 	) {
 		return refuse("malformed", "The signed object isn't an envelope");
 	}
-	if (payload.length + signature.length + keyId.length > MAX_SIGNED_OBJECT_BYTES) {
+	if (
+		Buffer.byteLength(JSON.stringify({ v, keyId, payload, signature }), "utf8")
+			> MAX_SIGNED_OBJECT_BYTES
+	) {
 		refuse("too-large", "The signed object is too large");
 	}
 	let bytes = canonicalBase64url(payload);
@@ -273,6 +312,7 @@ export function verifySigned(
 	if (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt)) {
 		return refuse("malformed", "The signed object has no expiry");
 	}
-	if (now >= expiresAt) refuse("expired", "The signed object has expired");
+	// Written so that a clock that isn't a number refuses too.
+	if (!(now < expiresAt)) refuse("expired", "The signed object has expired");
 	return { purpose, expiresAt, fields };
 }

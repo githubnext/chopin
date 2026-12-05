@@ -14,7 +14,8 @@ The implementation is `apps/server/src/experiments/pool-signed.ts`, and the test
 - **Envelope:** a signed object as it travels, a JSON object with four fields.
 - **Canonical JSON:** JSON with object keys sorted by their UTF-16 code units, no whitespace, and integers only.
   Strings are written as ECMAScript's `JSON.stringify` writes them: only `"`, `\` and control characters are
-  escaped, so `"n"` is never written `"\u006e"`.
+  escaped, so `"n"` is never written `"\u006e"`. Strings and keys are well-formed Unicode: one with a lone
+  surrogate can't be signed and is refused.
 - **Key ID:** the first 16 hex digits of the SHA-256 of an Ed25519 public key's 32 raw bytes.
 
 ## Envelope
@@ -35,10 +36,10 @@ The payload is a JSON object holding the operation's fields, plus these two:
 | `purpose`   | What the object is for. See [Purposes](#purposes).                                      |
 | `expiresAt` | When the object stops being valid, in milliseconds since the Unix epoch, as an integer. |
 
-The domain string is the 29 bytes `chopin-pool-signed-object/v1` followed by a line feed (`\n`). Every signature
+The domain string is 29 bytes: the 28 ASCII bytes `chopin-pool-signed-object/v1`, then a line feed (`\n`). Every signature
 covers it, so a signature made for this format verifies nowhere else.
 
-An envelope is at most 16 KiB of JSON.
+An envelope is at most 16 KiB (16,384 bytes) of JSON, counted in UTF-8.
 
 ## Purposes
 
@@ -70,8 +71,10 @@ To sign an object, follow these steps:
 To verify an envelope against a set of trusted public keys, for one purpose, at the current time, follow these steps.
 Stop at the first step that fails, and refuse the object for the reason in brackets:
 
-1. Check that the envelope is at most 16 KiB of JSON (`too-large`).
-2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, and that `v` is `1` (`malformed`).
+1. If the envelope arrives as text, check that it's at most 16 KiB in UTF-8 (`too-large`), and parse it (`malformed`).
+2. Check that it's an object with exactly `v`, `keyId`, `payload` and `signature`, that `v` is `1`, and that the other
+   three are strings (`malformed`). Then check that its JSON, with those four fields, is at most 16 KiB in UTF-8
+   (`too-large`).
 3. Decode `payload` and `signature` from base64url, and check that each is the one base64url encoding of its bytes,
    without padding, and that the signature is 64 bytes (`malformed`). Re-encode the decoded bytes and compare: a
    lenient decoder accepts other strings for the same bytes, such as one with an extra character.
@@ -87,12 +90,25 @@ Stop at the first step that fails, and refuse the object for the reason in brack
 
 The object's fields are then the payload's fields other than `purpose` and `expiresAt`.
 
-Steps 3 and 6 give each object exactly one envelope that verifies. An operation that must accept an object once, such
-as a pairing challenge, can then remember what it accepted by any of the envelope's strings.
+Steps 3 and 6 give each object one `payload` string and one `signature` string that verify. The envelope's own JSON
+text can still differ, in spaces or field order, so never recognize an object by that text.
 
 A verified object can be presented again until it expires: verification doesn't remember what it accepted. An
-operation that must happen once puts its own nonce or lease ID in the signed fields, keeps the ones it has accepted
-until they expire, and limits how far ahead `expiresAt` may be.
+operation that must happen once, such as a pairing challenge, puts its own nonce or lease ID in the signed fields,
+keeps the ones it has accepted until they expire, and limits how far ahead `expiresAt` may be.
+
+## Trust the right keys
+
+A verifier trusts only the keys allowed to sign the purpose it checks:
+
+- **`pair`, `register-key`, `record` and `builder-lease`:** Chopin's pool signing keys.
+- **`checkpoint` and `base`:** the one helper key registered for the machine the object must come from. Never a set
+  shared with other machines, and never Chopin's keys.
+
+A verifier also refuses to trust a key that no key pair can have: a public key whose encoding isn't canonical (its
+y coordinate is at least the field prime, 2^255 − 19) or whose point has small order. A signature check with such a
+key can accept a signature made without a private key. A helper key is trusted only after its machine signs a
+challenge with it, and the whole key is kept, not only its ID.
 
 ## Rotate a key
 
@@ -113,4 +129,5 @@ test keys, published on purpose; never use them for anything else. It contains:
   signatures are deterministic, so signing the same fields gives the same envelope byte for byte;
 - `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`), the time
   to verify at, if it differs from `now`, and sometimes a `note` saying what's wrong with it. Some are signed by
-  `signingKey` over a payload that isn't canonical JSON, so a verifier that skips step 6 accepts them.
+  `signingKey` over a payload that isn't canonical JSON, isn't a JSON object, or has no integer `expiresAt`, so a
+  verifier that skips step 6 or step 8 accepts them.
