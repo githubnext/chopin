@@ -236,6 +236,39 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("rotates a login's credentials with a lease only while that lease is held", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let sessionId = id("fenced-session");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				await storage.sessions.create({
+					id: sessionId,
+					userId,
+					createdAt: now,
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				});
+				let next = { ...credentials, ciphertext: new Uint8Array(64).fill(3), revision: 2 };
+				// A lease another process took since, as its fencing says, rotates nothing.
+				await expect(
+					storage.sessions.rotate(sessionId, 1, next, { ...lease, fencing: lease.fencing + 1 }),
+				).rejects.toMatchObject({ failure: "unavailable" });
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(credentials);
+				expect(await storage.sessions.rotate(sessionId, 1, next, lease)).toBe(true);
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(next);
+				// The revision is checked as without a lease.
+				expect(await storage.sessions.rotate(sessionId, 1, next, lease)).toBe(false);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("rotates encrypted credentials by revision without recreating deleted sessions", async () => {
 			let storage = await opened(factory);
 			try {

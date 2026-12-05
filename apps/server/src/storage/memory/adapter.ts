@@ -414,14 +414,21 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(session);
 		},
-		rotate: (id, expectedRevision, credentials) => {
+		rotate: async (id, expectedRevision, credentials, lease) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("ending a login needs the writer lease", err);
+				}
+			}
 			let current = this.#sessions.get(id);
-			if (current?.credentials?.revision !== expectedRevision) return Promise.resolve(false);
+			if (current?.credentials?.revision !== expectedRevision) return false;
 			if (credentials.revision !== expectedRevision + 1) {
 				throw conflict("invalid credential revision");
 			}
 			this.#sessions.set(id, session({ ...current, credentials }));
-			return Promise.resolve(true);
+			return true;
 		},
 		delete: async (id, lease) => {
 			if (lease) {
