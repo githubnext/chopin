@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
@@ -66,21 +66,46 @@ const BUBBLEWRAP_READS = [
 const MAX_LINK_HOPS = 40;
 
 /**
- * Each place `file`'s path leads through, links followed one at a time, its folders named as they
- * really are: the file itself, then each link's target, ending at the program. A sandbox finds the
- * program only if it reads every one of them.
+ * Each place `file`'s path leads through, as Linux looks it up: one name at a time from `/`, each
+ * symbolic link's own place, file or folder, then where it leads, with `..` taken after the links
+ * before it, ending at the program's real path. A sandbox finds the program only if it reads every
+ * one of them.
  */
 export function linkHops(file: string): string[] {
 	let hops: string[] = [];
-	let current = file;
-	for (let hop = 0; hop <= MAX_LINK_HOPS; hop++) {
-		let here = join(realpathSync(dirname(current)), basename(current));
-		hops.push(here);
-		if (!lstatSync(here).isSymbolicLink()) return hops;
-		current = resolve(dirname(here), readlinkSync(here));
+	// Not normalized first: a `..` after a link is taken where the link leads.
+	let names = (file.startsWith("/") ? file : `${process.cwd()}/${file}`).split("/");
+	let reached = "/";
+	let links = 0;
+	while (names.length) {
+		let name = names.shift()!;
+		if (name === "" || name === ".") continue;
+		if (name === "..") {
+			reached = dirname(reached);
+			continue;
+		}
+		let next = join(reached, name);
+		if (!lstatSync(next).isSymbolicLink()) {
+			reached = next;
+			continue;
+		}
+		if (++links > MAX_LINK_HOPS) {
+			throw new Error(`${file} leads through more than ${MAX_LINK_HOPS} links`);
+		}
+		hops.push(next);
+		let target = readlinkSync(next);
+		if (target.startsWith("/")) reached = "/";
+		names.unshift(...target.split("/"));
 	}
-	throw new Error(`${file} leads through more than ${MAX_LINK_HOPS} links`);
+	hops.push(reached);
+	return hops;
 }
+
+/**
+ * Links at the root that every MXC sandbox has as the host does, pointing into the folders
+ * bubblewrap gives it (`/bin` to `/usr/bin` and the like): a program's path may pass through them.
+ */
+const SANDBOX_ALIASES = ["/bin", "/sbin", "/lib", "/lib64"];
 
 /**
  * How long lxc-exec lets a launch run: the longest it takes (a u32 of milliseconds, about 49 days),
@@ -341,7 +366,9 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			}
 			// A link that leads, at any step, out of every folder the sandbox reads is dangling inside it.
 			let file = hops.at(-1)!;
-			let outside = hops.find(hop => !bound.some(folder => within(hop, folder)));
+			let outside = hops.find(hop =>
+				!SANDBOX_ALIASES.includes(hop) && !bound.some(folder => within(hop, folder))
+			);
 			if (outside !== undefined) {
 				throw new SandboxRefused(
 					outside === file
