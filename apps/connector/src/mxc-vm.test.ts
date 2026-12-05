@@ -23,10 +23,11 @@ let sandbox: Sandbox;
 let repository = join(scratch, "repo");
 
 function git(cwd: string, ...args: string[]) {
-	let result = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], {
-		cwd,
-		encoding: "utf8",
-	});
+	let result = spawnSync(
+		"git",
+		["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args],
+		{ cwd, encoding: "utf8" },
+	);
 	if (result.status !== 0) throw new Error(result.stderr);
 	return result.stdout.trim();
 }
