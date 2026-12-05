@@ -292,8 +292,8 @@ describe("the GitHub client", () => {
 		}]);
 		answer = new Response(null, { status: 404 });
 		expect(await client.checkToken(input)).toBe(false);
-		// Spammed, rate limited or down: GitHub said nothing about the token.
-		for (let status of [422, 403, 429, 502]) {
+		// Spammed, rate limited, down, or an answer GitHub doesn't document: nothing said of the token.
+		for (let status of [204, 422, 403, 429, 502]) {
 			answer = new Response(null, { status });
 			await expect(client.checkToken(input)).rejects.toBeInstanceOf(GitHubError);
 		}

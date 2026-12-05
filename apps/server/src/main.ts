@@ -3015,7 +3015,7 @@ function drain(graceful: boolean): Promise<void> {
 		requests.close();
 		hostedAuth.sessions.stopRefreshing();
 		// Each refresh GitHub has already answered is stored before the lease goes, however the drain
-		// runs meanwhile.
+		// runs meanwhile; the ones that couldn't be are named in the log.
 		let refreshesSettled = hostedAuth.sessions.settled(REFRESHES_SETTLE_MS);
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
@@ -3099,11 +3099,14 @@ function drain(graceful: boolean): Promise<void> {
 				await plannerAttachments?.persist(frozenHolds);
 			},
 			release: async () => {
-				if (!await refreshesSettled) {
+				let unstored = await refreshesSettled;
+				if (unstored.length > 0) {
 					console.warn(
-						`chopin: releasing the writer lease with a GitHub token refresh still unstored after ${
+						`chopin: releasing the writer lease although ${unstored.length} GitHub token refresh(es) failed to store GitHub's answer or still ran after ${
 							REFRESHES_SETTLE_MS / 1_000
-						} s; if it never lands, the next writer finds that sign-in's refresh token already spent`,
+						} s (sign-ins ${
+							unstored.map(id => `${id.slice(0, 8)}…`).join(", ")
+						}); the next writer may find their refresh tokens already spent`,
 					);
 				}
 				await attempt(() => writerLease.stop());
