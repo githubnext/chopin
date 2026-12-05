@@ -264,8 +264,9 @@ async function bounded(response: Response, signal: AbortSignal): Promise<Uint8Ar
 }
 
 /**
- * Fetches `url` from `address` and nowhere else: no DNS question is asked, and TLS checks the
- * certificate against the URL's own host. `ca` adds a trusted root.
+ * Fetches `url` from `address` and nowhere else: no DNS question is asked, no proxy the process is
+ * configured with is used, and TLS checks the certificate against the URL's own host whatever the
+ * process's TLS settings. `ca` adds a trusted root.
  */
 export function connectPinned(
 	url: URL,
@@ -286,7 +287,11 @@ export function connectPinned(
 		redirect: "manual",
 		signal,
 		decompress: false,
+		// A proxy would make the connection, to wherever it is configured to: the checked address
+		// is only kept by connecting directly.
+		proxy: false,
 		tls: {
+			rejectUnauthorized: true,
 			serverName: host,
 			// A request with a check of its own gets a connection of its own, never one opened for
 			// another host at the same address.
