@@ -165,7 +165,8 @@ export type HostedCallbacks = {
 	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
 };
 
-const BEARER = new RegExp("^Bearer ([A-Za-z0-9._~+/-]+=*)$", "i");
+/** A bearer token, as RFC 6750's `b64token`: the one shape a request names its caller in. */
+export const BEARER = new RegExp("^Bearer ([A-Za-z0-9._~+/-]+=*)$", "i");
 
 type Document = {
 	id: string;

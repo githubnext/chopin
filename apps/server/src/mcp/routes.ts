@@ -3,7 +3,7 @@ import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { claimsMcpToken } from "../experiments/mcp-token";
 import { GitHubError } from "../github/client";
-import { hosted } from "./hosted";
+import { BEARER, hosted } from "./hosted";
 
 import type { AuthConfig } from "../auth/config";
 import type { HostedAuth } from "../auth/routes";
@@ -21,20 +21,31 @@ function failure(err: unknown): Response {
 	return new Response("MCP request failed", { status: 500 });
 }
 
-/** The token an MCP request bears, as `hosted`'s caller reads it. */
-const BEARER = /^Bearer\s+(\S+)$/i;
-
 /**
- * What /mcp answers a request it takes as nobody's, as RFC 6750 and MCP's authorization spec ask: a
- * `Bearer` challenge in the server's realm, and, where the request bore a token, `invalid_token`
- * with why, in the header and in the body alike. A person's token whose sign-in has ended or expired
+ * What /mcp answers a request whose own bearer names nobody, as RFC 6750 and MCP's authorization
+ * spec ask: a `Bearer` challenge in the server's realm, and, where the request bore a token,
+ * `invalid_token` with why, in the header and in the body alike; a header that names no bearer
+ * token, `invalid_request`. A person's token whose sign-in has ended or expired
  * is told where they sign in again, the server's configured origin; a launch's token, which nobody
  * at its machine signs in for, only that it no longer works. Once Chopin serves its OAuth Protected
  * Resource Metadata, its address goes here too, as `resource_metadata`.
  */
 function challenge(config: Pick<AuthConfig, "origin">, request: Request): Response {
 	let origin = config.origin;
-	let token = request.headers.get("authorization")?.match(BEARER)?.[1];
+	let realm = `Bearer realm="${origin.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "")}"`;
+	let authorization = request.headers.get("authorization");
+	let token = authorization?.match(BEARER)?.[1];
+	// A header that names no bearer token as RFC 6750 writes one is a malformed request, not a token
+	// that has stopped working.
+	if (authorization !== null && token === undefined) {
+		let description = "This request's Authorization header isn't a bearer token.";
+		return Response.json({ error: "invalid_request", error_description: description }, {
+			status: 400,
+			headers: {
+				"www-authenticate": `${realm}, error="invalid_request", error_description="${description}"`,
+			},
+		});
+	}
 	let description = token === undefined
 		? `Sign in at ${origin} to use these tools.`
 		: claimsMcpToken(token) || token.startsWith("chopin_")
@@ -42,7 +53,6 @@ function challenge(config: Pick<AuthConfig, "origin">, request: Request): Respon
 		: `Your ${new URL(origin).host} session has expired. Sign in again at ${origin}.`;
 	// Only what RFC 6750 lets a challenge's quoted words hold.
 	let quoted = description.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "");
-	let realm = `Bearer realm="${origin.replace(/[^\x20\x21\x23-\x5b\x5d-\x7e]/g, "")}"`;
 	return Response.json(
 		token === undefined
 			? { error_description: description }
@@ -76,18 +86,21 @@ export function registerMcpRoutes(
 	persistence?: ImplementationPersistence,
 	callbacks?: HostedCallbacks,
 ): void {
-	let endpoint = handler(hosted(auth, persistence, callbacks));
+	// Only a request whose own bearer names nobody is challenged: a 401 from a credential the server
+	// holds, which a tool's work met, says nothing of the caller's token.
+	let endpoint = handler({
+		...hosted(auth, persistence, callbacks),
+		refuse: request => challenge(auth.config, request),
+	});
 	let route = async (request: Request): Promise<Response> => {
 		if (request.headers.has("origin") && !ownOrigin(auth.config, request.headers.get("origin"))) {
 			return protectedResponse(new Response("origin is not allowed", { status: 403 }));
 		}
-		let answered: Response;
 		try {
-			answered = await endpoint(request);
+			return protectedResponse(await endpoint(request));
 		} catch (err) {
-			answered = failure(err);
+			return protectedResponse(failure(err));
 		}
-		return protectedResponse(answered.status === 401 ? challenge(auth.config, request) : answered);
 	};
 	router.on("GET", "/mcp", route);
 	router.on("POST", "/mcp", route);
