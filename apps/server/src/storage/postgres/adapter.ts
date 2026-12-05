@@ -789,6 +789,11 @@ export class PostgresStorage implements StorageAdapter {
 				SELECT ${this.#sql.unsafe(SESSION_COLUMNS)}
 				FROM web_sessions
 				WHERE expires_at > ${now} AND credential_ciphertext IS NOT NULL
+					-- GitHub refused this person since they last signed in: none of theirs comes back.
+					AND NOT EXISTS (
+						SELECT 1 FROM github_refusals refusal
+						WHERE refusal.user_id = web_sessions.user_id AND refusal.refused_at IS NOT NULL
+					)
 				ORDER BY created_at DESC, id
 			`;
 				return rows.map(session);

@@ -390,13 +390,16 @@ export class MemoryStorage implements StorageAdapter {
 			let found = this.#sessions.get(id);
 			return Promise.resolve(found && found.expiresAt > now ? session(found) : undefined);
 		},
-		sealed: now =>
-			Promise.resolve(
-				[...this.#sessions.values()]
-					.filter(value => value.credentials && value.expiresAt > now)
-					.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-					.map(session),
-			),
+		sealed: async now => {
+			let found: StoredWebSession[] = [];
+			for (let value of this.#sessions.values()) {
+				if (!value.credentials || value.expiresAt <= now) continue;
+				// GitHub refused this person since they last signed in: none of theirs comes back.
+				if (await this.githubRefusals.refusedAt(value.userId)) continue;
+				found.push(value);
+			}
+			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(session);
+		},
 		rotate: (id, expectedRevision, credentials) => {
 			let current = this.#sessions.get(id);
 			if (current?.credentials?.revision !== expectedRevision) return Promise.resolve(false);
