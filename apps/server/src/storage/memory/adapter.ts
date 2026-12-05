@@ -422,13 +422,20 @@ export class MemoryStorage implements StorageAdapter {
 			this.#sessions.set(id, session({ ...current, credentials }));
 			return Promise.resolve(true);
 		},
-		delete: id => {
+		delete: async (id, lease) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("a sign-out needs the writer lease", err);
+				}
+			}
 			let deleted = this.#sessions.delete(id);
 			if (deleted) {
 				this.#expireOwners(new Set([id]), new Date());
 				this.#plannerHolds.deleteSessions([id]);
 			}
-			return Promise.resolve(deleted);
+			return deleted;
 		},
 		deleteExpired: now => {
 			let expired = new Set<string>();

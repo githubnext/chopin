@@ -409,10 +409,122 @@ describe("encrypted hosted sessions", () => {
 		advance(grant.accessExpiresIn * 1_000);
 		checks = 0;
 		// A background use of the login runs while the sign-out reads it, after the lease ran out.
-		let signingOut = leaving.revoke(request);
-		expect(await leaving.resolve(issued.id)).toBeUndefined();
-		await expect(signingOut).rejects.toMatchObject({ failure: "unavailable" });
+		let [signedOut, used] = await Promise.allSettled([
+			leaving.revoke(request),
+			leaving.resolve(issued.id),
+		]);
+		expect(signedOut).toMatchObject({ status: "rejected", reason: { failure: "unavailable" } });
+		expect(used).toEqual({ status: "fulfilled", value: undefined });
 		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+
+	it("answers a sign-out unavailable when the writer lease passes while its end is recorded, and the next writer, which restored the login meanwhile, ends it on the retry", async () => {
+		// Whether this process's own clock sees the lease pass, or only storage does.
+		for (let noticed of [true, false]) {
+			let { storage, issued, request, clock } = await fixture();
+			let first = (await storage.leases.acquire("writer", "leaving", 60_000))!;
+			let writer = true;
+			let taking: Sessions | undefined;
+			let leaving = new Sessions(storage, true, clock, {
+				persistence,
+				writer: () => writer,
+				lease: () => first,
+				// Recording the sign-out takes long enough that the next writer takes the lease and
+				// restores what storage keeps.
+				onRevoked: async () => {
+					writer = !noticed;
+					expect(await storage.leases.release(first)).toBe(true);
+					let next = (await storage.leases.acquire("writer", "taking", 60_000))!;
+					taking = new Sessions(storage, true, clock, { persistence, lease: () => next });
+					expect(await taking.restoreSealed()).toBe(1);
+				},
+			});
+			await expect(leaving.revoke(request)).rejects.toMatchObject({ failure: "unavailable" });
+			expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+			expect(taking!.signedIn("U_test")).toBe(true);
+			// The browser keeps its cookie and asks again, which reaches the next writer.
+			expect(await taking!.revoke(request)).toBe(issued.id);
+			expect(taking!.signedIn("U_test")).toBe(false);
+			expect(await taking!.forUser("U_test")).toBeUndefined();
+			expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		}
+	});
+
+	it("signs out a stored login this process can't open: deleted all the same, so no process restores it", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		// This process serves another origin, which doesn't list the one the login was stored under.
+		let elsewhere = new Sessions(storage, true, clock, {
+			persistence: { ...persistence, origin: "https://preview.test" },
+		});
+		expect(await elsewhere.revoke(request)).toBe(issued.id);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		expect(await new Sessions(storage, true, clock, { persistence }).restoreSealed()).toBe(0);
+		// A cookie with another secret signs nothing out.
+		let other = await fixture();
+		let foreign = new Request(other.request.url, {
+			headers: {
+				cookie: other.request.headers.get("cookie")!.replace(/\.[^.]+$/, `.${"A".repeat(43)}`),
+			},
+		});
+		expect(await new Sessions(other.storage, true, other.clock, { persistence }).revoke(foreign))
+			.toBeUndefined();
+		expect(await other.storage.sessions.get(other.issued.id, other.clock())).toBeDefined();
+	});
+
+	it("finishes a delete begun while a sign-out read the login before it answers", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		let sessions = new Sessions(storage, true, clock, { persistence });
+		let reading = Promise.withResolvers<void>();
+		let read = Promise.withResolvers<void>();
+		let get = storage.sessions.get.bind(storage.sessions);
+		storage.sessions.get = async (id, now) => {
+			reading.resolve();
+			await read.promise;
+			return get(id, now);
+		};
+		let signingOut = sessions.revoke(request);
+		await reading.promise;
+		storage.sessions.get = get;
+		// Meanwhile the login ends here another way, and its delete fails.
+		expect(await sessions.restoreSealed()).toBe(1);
+		let remove = storage.sessions.delete.bind(storage.sessions);
+		storage.sessions.delete = async () => {
+			throw new Error("database unavailable");
+		};
+		await expect(sessions.end(issued.id)).rejects.toThrow("database unavailable");
+		storage.sessions.delete = remove;
+		read.resolve();
+		// The sign-out deletes it again rather than answering while storage keeps it.
+		expect(await signingOut).toBe(issued.id);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+	});
+
+	it("answers a sign-out only once a delete another use of the login began has lasted", async () => {
+		let { storage, issued, request, clock, advance } = await fixture({
+			...grant,
+			refreshExpiresIn: 60 * 60,
+		});
+		let sessions = new Sessions(storage, true, clock, { persistence, writer: () => true });
+		expect(await sessions.restoreSealed()).toBe(1);
+		advance(grant.accessExpiresIn * 1_000);
+		let remove = storage.sessions.delete.bind(storage.sessions);
+		storage.sessions.delete = async () => {
+			throw new Error("database unavailable");
+		};
+		// A background use ends the login while the sign-out reads it, and that delete fails.
+		let [signedOut, used] = await Promise.allSettled([
+			sessions.revoke(request),
+			sessions.resolve(issued.id),
+		]);
+		expect(signedOut).toMatchObject({
+			status: "rejected",
+			reason: { message: "database unavailable" },
+		});
+		expect(used).toMatchObject({ status: "rejected", reason: { message: "database unavailable" } });
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		storage.sessions.delete = remove;
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {

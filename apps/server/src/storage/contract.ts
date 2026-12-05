@@ -271,6 +271,44 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("deletes a login under a lease only while that lease is held, so the process that took it over keeps what it restored", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId } = await userAndChannel(storage);
+				let now = new Date();
+				let login = async (sessionId: string) => {
+					await storage.sessions.create({
+						id: sessionId,
+						userId,
+						createdAt: now,
+						expiresAt: new Date(now.getTime() + 60_000),
+						credentials: {
+							secretHash: new Uint8Array(32).fill(1),
+							ciphertext: new Uint8Array(64).fill(2),
+							revision: 1,
+						},
+					});
+					return sessionId;
+				};
+				let name = id("writer");
+				let first = (await storage.leases.acquire(name, "leaving", 60_000))!;
+				let signedOut = await login(id("signed-out-session"));
+				let kept = await login(id("kept-session"));
+				expect(await storage.sessions.delete(signedOut, first)).toBe(true);
+				expect(await storage.sessions.get(signedOut, now)).toBeUndefined();
+				expect(await storage.leases.release(first)).toBe(true);
+				let next = (await storage.leases.acquire(name, "taking", 60_000))!;
+				await expect(storage.sessions.delete(kept, first)).rejects.toMatchObject({
+					failure: "unavailable",
+				});
+				expect(await storage.sessions.get(kept, now)).toBeDefined();
+				expect(await storage.sessions.delete(kept, next)).toBe(true);
+				expect(await storage.sessions.get(kept, now)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("reports whether adding a project changed navigation and keeps its original order", async () => {
 			let storage = await opened(factory);
 			try {
