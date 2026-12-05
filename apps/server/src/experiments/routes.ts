@@ -4406,8 +4406,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A person Chopin no longer vouches for, as GitHub refused their authorization or they are no
-	 * longer admitted: the App tokens minted on their word are revoked at once, and their launches'
-	 * next MCP call or token asks again.
+	 * longer admitted: the App tokens minted on their word are revoked at once, those minted by
+	 * `before` where it is given, and their launches' next MCP call or token asks again.
 	 */
 	function userEnded(userId: string, before?: Date) {
 		endings.set(userId, (endings.get(userId) ?? 0) + 1);

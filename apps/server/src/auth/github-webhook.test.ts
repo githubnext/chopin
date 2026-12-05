@@ -1,0 +1,758 @@
+import { describe, expect, it } from "bun:test";
+import { createHmac } from "node:crypto";
+
+import { GitHubError, GitHubTokenError } from "../github/client";
+import { Router } from "../http/router";
+import { StorageError } from "../storage/errors";
+import { MemoryStorage } from "../storage/memory/adapter";
+import {
+	registerGitHubWebhook,
+	signedBy,
+	WEBHOOK_MAX_BYTES,
+	WEBHOOK_READS_AT_ONCE,
+} from "./github-webhook";
+import { registerAuthRoutes } from "./routes";
+import { Sessions } from "./session";
+
+import type { AuthConfig } from "./config";
+import type { SessionEnd } from "./session";
+import type { GitHub, GitHubTokenGrant, GitHubUser } from "../github/client";
+
+const ORIGIN = "https://chopin.test";
+const SECRET = "a-webhook-secret-of-at-least-32-characters";
+const CONFIG: AuthConfig = {
+	origin: ORIGIN,
+	appSlug: "chopin-test",
+	clientId: "client-id",
+	clientSecret: "client-secret",
+	encryptionKey: new Uint8Array(32).fill(7),
+	webhookSecret: SECRET,
+};
+const DELIVERY = "72d3162e-cc78-11e3-81ab-4c9367dc0958";
+const ANOTHER = "0b5c3a5e-8f6e-11f1-9b1e-1f2c3d4e5f60";
+
+function cookies(response: Response): string[] {
+	return (response.headers as Headers & { getSetCookie(): string[] }).getSetCookie()
+		.map(cookie => cookie.split(";", 1)[0]!);
+}
+
+function signature(body: string, secret = SECRET): string {
+	return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+}
+
+/** The payload of `login` revoking the App, as GitHub sends it. */
+function revocation(login: string, action = "revoked") {
+	return {
+		action,
+		sender: { login, id: 583231, node_id: `U_${login}`, type: "User", site_admin: false },
+	};
+}
+
+/**
+ * GitHub as sign-in sees it: `account` signs in next, each token names its account, and revoking a
+ * person's authorization ends every token and refresh token they hold.
+ */
+function fakeGitHub() {
+	let issued = 0;
+	let revoked = new Set<string>();
+	let github = {
+		account: "alice",
+		/** While set, GitHub can't say whether it takes a token. */
+		down: false,
+		/** The person revokes the App on GitHub: every token of theirs so far stops working. */
+		revoke(login: string) {
+			for (let n = 1; n <= issued; n++) {
+				revoked.add(`ghu_${login}_${n}`);
+				revoked.add(`ghr_${login}_${n}`);
+			}
+		},
+		authorize(input: Parameters<GitHub["authorize"]>[0]) {
+			let url = new URL("https://github.test/authorize");
+			url.searchParams.set("state", input.state);
+			return url.href;
+		},
+		async exchange(): Promise<GitHubTokenGrant> {
+			issued++;
+			return {
+				accessToken: `ghu_${github.account}_${issued}`,
+				accessExpiresIn: 28_800,
+				refreshToken: `ghr_${github.account}_${issued}`,
+				refreshExpiresIn: 15_897_600,
+			};
+		},
+		async refresh(input: { refreshToken: string }): Promise<GitHubTokenGrant> {
+			if (revoked.has(input.refreshToken)) {
+				throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+			}
+			return github.exchange();
+		},
+		async revokeToken() {},
+		async checkToken(input: { accessToken: string }): Promise<boolean> {
+			if (github.down) throw new GitHubError("GitHub token check is unavailable");
+			return !revoked.has(input.accessToken);
+		},
+		async user(token: string): Promise<GitHubUser> {
+			if (revoked.has(token)) throw new GitHubError("Bad credentials", 401);
+			let login = token.split("_")[1]!;
+			return { id: `U_${login}`, login, avatarUrl: "" };
+		},
+		invalidate() {},
+	};
+	return github;
+}
+
+/** One Chopin server process over `storage`, as it serves `/auth` and the webhook. */
+function server(
+	storage: MemoryStorage,
+	github: ReturnType<typeof fakeGitHub>,
+	clock: { now: Date },
+	config: AuthConfig = CONFIG,
+) {
+	let router = new Router();
+	let lease = { writing: true };
+	let ended: (SessionEnd & { id: string })[] = [];
+	/** Each ended sign-in waits on this before its end is done, as Planner work winds down. */
+	let ending = { wait: Promise.resolve() };
+	let revoked: { userId: string; before: Date }[] = [];
+	let auth = registerAuthRoutes(router, {
+		config,
+		storage,
+		github: github as Partial<GitHub> as GitHub,
+		clock: () => clock.now,
+		writer: () => lease.writing,
+		onSessionRevoked: async (id, end) => {
+			if (end) ended.push({ id, ...end });
+			await ending.wait;
+		},
+		onGitHubRevoked: (userId, before) => revoked.push({ userId, before }),
+	});
+	let handle = async (path: string, init: RequestInit = {}) =>
+		(await router.handle(new Request(new URL(path, ORIGIN), init)))!;
+
+	/** `login` signs in through GitHub: their new login's cookie. */
+	async function signIn(login: string): Promise<string> {
+		github.account = login;
+		let started = await handle("/auth/github");
+		let state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+		let back = await handle(`/auth/github/callback?code=code&state=${state}`, {
+			headers: { cookie: cookies(started)[0]! },
+		});
+		expect(back.status).toBe(303);
+		return cookies(back).find(value => value.startsWith("__Host-chopin_session="))!;
+	}
+
+	/** Posts a delivery GitHub signed with `secret`. */
+	async function deliver(
+		event: string,
+		payload: unknown,
+		{ delivery = DELIVERY, secret = SECRET }: { delivery?: string; secret?: string } = {},
+	): Promise<Response> {
+		let body = JSON.stringify(payload);
+		return handle("/api/github/webhook", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				// As GitHub sends every delivery.
+				"content-length": String(Buffer.byteLength(body)),
+				"x-github-event": event,
+				"x-github-delivery": delivery,
+				"x-hub-signature-256": signature(body, secret),
+			},
+			body,
+		});
+	}
+
+	return { auth, lease, ended, ending, revoked, handle, signIn, deliver };
+}
+
+/** The login id `cookie` names. */
+function idOf(cookie: string): string {
+	return cookie.split("=")[1]!.split(".")[0]!;
+}
+
+function setup(config: AuthConfig = CONFIG) {
+	let storage = new MemoryStorage();
+	let github = fakeGitHub();
+	let clock = { now: new Date("2026-09-01T09:00:00.000Z") };
+	let one = server(storage, github, clock, config);
+	let advance = (ms = 60_000) => {
+		clock.now = new Date(clock.now.getTime() + ms);
+	};
+	return {
+		...one,
+		storage,
+		github,
+		clock,
+		advance,
+		another: () => server(storage, github, clock, config),
+	};
+}
+
+/** A body that arrives a chunk at a time and never ends; `pulled` counts what was read of it. */
+function endless() {
+	let pulled = { chunks: 0 };
+	let chunk = new Uint8Array(1024).fill(32);
+	let stream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			pulled.chunks++;
+			if (pulled.chunks > 1) await Bun.sleep(10);
+			controller.enqueue(chunk);
+		},
+	}, { highWaterMark: 0 });
+	return { stream, pulled };
+}
+
+describe("the GitHub App's webhook", () => {
+	it("checks a signature as GitHub computes it", () => {
+		// GitHub's published example: secret "It's a Secret to Everybody", body "Hello, World!".
+		let secret = "It's a Secret to Everybody";
+		let body = new TextEncoder().encode("Hello, World!");
+		let header = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+		expect(signedBy(secret, body, header)).toBe(true);
+		expect(signedBy(secret, body, header.toUpperCase().replace("SHA256=", "sha256="))).toBe(true);
+		expect(signedBy(secret, new TextEncoder().encode("Hello, World?"), header)).toBe(false);
+		expect(signedBy("another secret", body, header)).toBe(false);
+		expect(signedBy(secret, body, header.slice(0, -1))).toBe(false);
+		expect(signedBy(secret, body, header.replace("sha256=", "sha1="))).toBe(false);
+		expect(signedBy(secret, body, null)).toBe(false);
+	});
+
+	it("ends every sign-in of a person who revoked the App, and records their refusal", async () => {
+		let { storage, github, ended, revoked, signIn, deliver, auth } = setup();
+		let laptop = await signIn("alice");
+		let phone = await signIn("alice");
+		await signIn("bob");
+		github.revoke("alice");
+
+		let response = await deliver("github_app_authorization", revocation("alice"));
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ result: "refused" });
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+		expect(auth.sessions.signedIn("U_bob")).toBe(true);
+		let at = new Date("2026-09-01T09:00:00.000Z");
+		expect(ended).toEqual([
+			{ id: idOf(laptop), userId: "U_alice", because: "refused", before: at },
+			{ id: idOf(phone), userId: "U_alice", because: "refused", before: at },
+		]);
+		expect(revoked).toEqual([{ userId: "U_alice", before: at }]);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toEqual(
+			new Date("2026-09-01T09:00:00.000Z"),
+		);
+		expect(await storage.githubRefusals.refusedAt("U_bob")).toBeUndefined();
+		// Nothing a later process restores is left of either login.
+		for (let cookie of [laptop, phone]) {
+			expect(await storage.sessions.get(idOf(cookie), new Date("2026-09-01T09:00:00.000Z")))
+				.toBeUndefined();
+		}
+	});
+
+	it("changes nothing, reading nothing, for a delivery without a well-formed signature", async () => {
+		let { storage, github, handle, signIn, deliver, auth } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		expect(
+			(await deliver("github_app_authorization", revocation("alice"), { secret: "a guess" }))
+				.status,
+		).toBe(401);
+		for (
+			let header of [
+				undefined,
+				"sha1=7d38cdd689735b008b3c702edd92eea23791c5f6",
+				"sha256=1234",
+				`sha256=${"g".repeat(64)}`,
+			]
+		) {
+			let { stream, pulled } = endless();
+			let response = await handle("/api/github/webhook", {
+				method: "POST",
+				headers: {
+					"x-github-event": "github_app_authorization",
+					"x-github-delivery": DELIVERY,
+					...(header ? { "x-hub-signature-256": header } : {}),
+				},
+				body: stream,
+			});
+			expect(response.status).toBe(401);
+			expect(pulled.chunks).toBe(0);
+		}
+		let body = JSON.stringify(revocation("alice"));
+		for (
+			let headers of [
+				{ "x-github-delivery": DELIVERY },
+				{ "x-github-event": "github_app_authorization" },
+				{ "x-github-event": "github_app_authorization", "x-github-delivery": "../../x" },
+			] as Record<string, string>[]
+		) {
+			let response = await handle("/api/github/webhook", {
+				method: "POST",
+				headers: { ...headers, "x-hub-signature-256": signature(body) },
+				body,
+			});
+			expect(response.status).toBe(400);
+		}
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		// None of it counts as the delivery: GitHub's own, sent later, does.
+		expect((await deliver("github_app_authorization", revocation("alice"))).status).toBe(200);
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+	});
+
+	it("refuses a body larger than it reads, by its stated length or as it streams", async () => {
+		let { storage, handle } = setup();
+		let headers = {
+			"x-github-event": "github_app_authorization",
+			"x-github-delivery": DELIVERY,
+			"x-hub-signature-256": signature(""),
+		};
+		let declared = endless();
+		let refused = await handle("/api/github/webhook", {
+			method: "POST",
+			headers: { ...headers, "content-length": String(WEBHOOK_MAX_BYTES + 1) },
+			body: declared.stream,
+		});
+		expect(refused.status).toBe(413);
+		// Refused on its stated length, before any of it was read.
+		expect(declared.pulled.chunks).toBeLessThanOrEqual(1);
+		let chunk = new Uint8Array(64 * 1024).fill(32);
+		let sent = 0;
+		let streamed = await handle("/api/github/webhook", {
+			method: "POST",
+			headers,
+			body: new ReadableStream<Uint8Array>({
+				pull(controller) {
+					if (sent > WEBHOOK_MAX_BYTES) return controller.close();
+					sent += chunk.byteLength;
+					controller.enqueue(chunk);
+				},
+			}),
+		});
+		expect(streamed.status).toBe(413);
+		// It stopped reading once the stream passed the limit.
+		expect(sent).toBeLessThanOrEqual(WEBHOOK_MAX_BYTES + 2 * chunk.byteLength);
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+	});
+
+	it("stops reading a body that takes too long, and reads only so many at once", async () => {
+		let storage = new MemoryStorage();
+		let router = new Router();
+		registerGitHubWebhook(router, {
+			secret: SECRET,
+			storage,
+			sessions: new Sessions(storage, true),
+			clock: () => new Date(),
+			readMs: 300,
+		});
+		let post = (stream: ReadableStream<Uint8Array>) =>
+			router.handle(
+				new Request(`${ORIGIN}/api/github/webhook`, {
+					method: "POST",
+					headers: {
+						"x-github-event": "github_app_authorization",
+						"x-github-delivery": DELIVERY,
+						"x-hub-signature-256": signature(""),
+					},
+					body: stream,
+				}),
+			) as Promise<Response>;
+		let slow = Array.from({ length: WEBHOOK_READS_AT_ONCE }, () => post(endless().stream));
+		await Bun.sleep(50);
+		let extra = endless();
+		let busy = await post(extra.stream);
+		expect(busy.status).toBe(503);
+		expect(busy.headers.get("retry-after")).toBe("1");
+		expect(extra.pulled.chunks).toBe(0);
+		for (let response of await Promise.all(slow)) expect(response.status).toBe(408);
+	});
+
+	it("reads a delivery of exactly the largest size it takes, by its stated length or streamed in pieces", async () => {
+		let payload = (pad: number) => JSON.stringify({ ...revocation("alice"), pad: "p".repeat(pad) });
+		let largest = payload(WEBHOOK_MAX_BYTES - payload(0).length);
+		expect(Buffer.byteLength(largest)).toBe(WEBHOOK_MAX_BYTES);
+		let headers = {
+			"content-type": "application/json",
+			"x-github-event": "github_app_authorization",
+			"x-hub-signature-256": signature(largest),
+		};
+		for (let how of ["stated", "streamed"] as const) {
+			let { github, signIn, handle, auth } = setup();
+			await signIn("alice");
+			github.revoke("alice");
+			let bytes = new TextEncoder().encode(largest);
+			let response = await handle("/api/github/webhook", {
+				method: "POST",
+				headers: how === "stated"
+					? { ...headers, "x-github-delivery": DELIVERY, "content-length": String(bytes.length) }
+					: { ...headers, "x-github-delivery": ANOTHER },
+				body: how === "stated" ? bytes : new ReadableStream<Uint8Array>({
+					start(controller) {
+						let third = Math.floor(bytes.length / 3);
+						controller.enqueue(bytes.slice(0, third));
+						controller.enqueue(bytes.slice(third, 2 * third));
+						controller.enqueue(bytes.slice(2 * third));
+						controller.close();
+					},
+				}),
+			});
+			expect([how, response.status, await response.json()]).toEqual([how, 200, {
+				result: "refused",
+			}]);
+			expect(auth.sessions.signedIn("U_alice")).toBe(false);
+		}
+	});
+
+	it("answers 503 to come back, taking nothing, while storage is unavailable, and 500 when it fails otherwise", async () => {
+		for (let [failure, status] of [["unavailable", 503], ["corrupt", 500]] as const) {
+			let { storage, github, signIn, deliver, auth } = setup();
+			await signIn("alice");
+			github.revoke("alice");
+			storage.githubRefusals.revocation = async () => {
+				throw new StorageError(failure, "storage failed");
+			};
+			let response = await deliver("github_app_authorization", revocation("alice"));
+			expect([failure, response.status, response.headers.get("retry-after")]).toEqual([
+				failure,
+				status,
+				status === 503 ? "1" : null,
+			]);
+			expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		}
+	});
+
+	it("answers within GitHub's wait whatever is slow, saying how far it got, and a redelivery confirms it", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		await storage.users.put({ id: "U_alice", login: "alice", avatarUrl: "", now });
+		let ending = Promise.withResolvers<void>();
+		let sessions = new Sessions(storage, true, () => now, { onRevoked: () => ending.promise });
+		await sessions.issue("U_alice", {
+			accessToken: "ghu_alice",
+			accessExpiresIn: 28_800,
+			refreshToken: "ghr_alice",
+			refreshExpiresIn: 15_897_600,
+		});
+		let router = new Router();
+		registerGitHubWebhook(router, {
+			secret: SECRET,
+			storage,
+			sessions,
+			clock: () => now,
+			answerMs: 50,
+		});
+		let post = async () => {
+			let body = JSON.stringify(revocation("alice"));
+			let response = (await router.handle(
+				new Request(`${ORIGIN}/api/github/webhook`, {
+					method: "POST",
+					headers: {
+						"x-github-event": "github_app_authorization",
+						"x-github-delivery": DELIVERY,
+						"x-hub-signature-256": signature(body),
+					},
+					body,
+				}),
+			))!;
+			return { status: response.status, body: await response.json() };
+		};
+		// Taking the delivery is slow: nothing is confirmed yet.
+		let take = storage.githubRefusals.revoked.bind(storage.githubRefusals);
+		let taking = Promise.withResolvers<void>();
+		storage.githubRefusals.revoked = async (...taken) => {
+			await taking.promise;
+			return take(...taken);
+		};
+		expect(await post()).toEqual({
+			status: 503,
+			body: { error: "the delivery is still being taken" },
+		});
+		taking.resolve();
+		await Bun.sleep(10);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toEqual(now);
+		// Taken; its sign-ins' end is slow.
+		expect(await post()).toEqual({
+			status: 503,
+			body: { error: "the refusal is recorded, and its sign-ins are still ending" },
+		});
+		ending.resolve();
+		expect(await post()).toEqual({ status: 200, body: { result: "already handled" } });
+		expect(sessions.signedIn("U_alice")).toBe(false);
+	});
+
+	it("takes a delivery once: redelivered after they signed in again, it ends nothing", async () => {
+		let { storage, github, ended, revoked, signIn, deliver, advance, auth } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		expect((await deliver("github_app_authorization", revocation("alice"))).status).toBe(200);
+		advance();
+		await signIn("alice");
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+
+		let redelivered = await deliver("github_app_authorization", revocation("alice"));
+		expect(redelivered.status).toBe(200);
+		expect(await redelivered.json()).toEqual({ result: "already handled" });
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(ended).toHaveLength(1);
+		expect(revoked.map(each => each.userId)).toEqual(["U_alice"]);
+
+		// A revocation GitHub makes later is another delivery, and ends the new sign-in.
+		github.revoke("alice");
+		let next = await deliver("github_app_authorization", revocation("alice"), {
+			delivery: ANOTHER,
+		});
+		expect(await next.json()).toEqual({ result: "refused" });
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+	});
+
+	it("refuses nothing while GitHub still takes a token of theirs: a stale or replayed delivery", async () => {
+		let { storage, ended, revoked, signIn, deliver, auth } = setup();
+		await signIn("alice");
+		// GitHub never revoked alice: a captured body sent again, under any delivery ID.
+		for (let delivery of [DELIVERY, ANOTHER]) {
+			let response = await deliver("github_app_authorization", revocation("alice"), { delivery });
+			expect(response.status).toBe(202);
+			expect(await response.json()).toEqual({ result: "stale" });
+		}
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(ended).toEqual([]);
+		expect(revoked).toEqual([]);
+	});
+
+	it("takes nothing where a sign-in of theirs begins or is refreshed between GitHub's answer and the take", async () => {
+		let { storage, github, signIn, deliver, advance, auth, ended } = setup();
+		let first = await signIn("alice");
+		github.revoke("alice");
+		let take = storage.githubRefusals.revoked.bind(storage.githubRefusals);
+		let again: string | undefined;
+		storage.githubRefusals.revoked = async (...taking) => {
+			// alice authorizes the App again and signs in between the check and the write.
+			advance(1_000);
+			again = await signIn("alice");
+			return take(...taking);
+		};
+		let response = await deliver("github_app_authorization", revocation("alice"));
+		expect(response.status).toBe(503);
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(again).toBeDefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(ended).toEqual([]);
+
+		// Refreshed instead: its stored revision moves on before the take.
+		let other = setup();
+		let login = await other.signIn("alice");
+		other.github.revoke("alice");
+		let otherTake = other.storage.githubRefusals.revoked.bind(other.storage.githubRefusals);
+		other.storage.githubRefusals.revoked = async (...taking) => {
+			let stored = (await other.storage.sessions.get(idOf(login), other.clock.now))!;
+			await other.storage.sessions.rotate(stored.id, stored.credentials!.revision, {
+				...stored.credentials!,
+				revision: stored.credentials!.revision + 1,
+			});
+			return otherTake(...taking);
+		};
+		let refreshed = await other.deliver("github_app_authorization", revocation("alice"));
+		expect(refreshed.status).toBe(503);
+		expect(await other.storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(await other.storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(first).toBeDefined();
+	});
+
+	it("ends launch tokens only as of the refusal: a sign-in while its sign-ins end keeps what it mints", async () => {
+		let { github, signIn, deliver, advance, auth, ending, revoked, clock } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		let held = Promise.withResolvers<void>();
+		ending.wait = held.promise;
+		let delivered = deliver("github_app_authorization", revocation("alice"));
+		while (!revoked.length) await Bun.sleep(1);
+		// Launch tokens minted on her word by now end; she authorizes the App again meanwhile.
+		expect(revoked).toEqual([{ userId: "U_alice", before: new Date("2026-09-01T09:00:00.000Z") }]);
+		advance(1_000);
+		await signIn("alice");
+		let signedInAgain = clock.now;
+		held.resolve();
+		expect(await (await delivered).json()).toEqual({ result: "refused" });
+		expect(revoked).toHaveLength(1);
+		expect(revoked[0]!.before.getTime()).toBeLessThan(signedInAgain.getTime());
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+	});
+
+	it("asks GitHub about the sign-ins storage keeps, which a process past its lease doesn't hold", async () => {
+		let { storage, github, signIn, another, auth } = setup();
+		await signIn("alice");
+		let past = another();
+		past.lease.writing = false;
+		// GitHub still takes alice's token, which only storage and the writer hold.
+		let stale = await past.deliver("github_app_authorization", revocation("alice"));
+		expect(await stale.json()).toEqual({ result: "stale" });
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		// Unreadable storage is no answer: nothing is taken, and the delivery can come again.
+		let sealedOf = storage.sessions.sealedOf;
+		storage.sessions.sealedOf = async () => {
+			throw new StorageError("unavailable", "storage is unavailable");
+		};
+		let unread = await past.deliver("github_app_authorization", revocation("alice"), {
+			delivery: ANOTHER,
+		});
+		expect(unread.status).toBe(503);
+		expect(await storage.githubRefusals.revocation(ANOTHER)).toBeUndefined();
+		storage.sessions.sealedOf = sealedOf;
+		github.revoke("alice");
+		let refused = await past.deliver("github_app_authorization", revocation("alice"), {
+			delivery: ANOTHER,
+		});
+		expect(refused.status).toBe(503);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeDefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+	});
+
+	it("ends, for an older delivery redelivered while a newer refusal stands, only what came by its own time", async () => {
+		let { github, signIn, deliver, advance, revoked, clock } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
+			.toEqual({ result: "refused" });
+		let older = clock.now;
+		// She authorizes the App again, a launch of hers is minted a token, and she revokes it again.
+		advance();
+		await signIn("alice");
+		advance();
+		github.revoke("alice");
+		expect(
+			await (await deliver("github_app_authorization", revocation("alice"), {
+				delivery: ANOTHER,
+			})).json(),
+		).toEqual({ result: "refused" });
+		let newer = clock.now;
+		advance();
+		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
+			.toEqual({ result: "already handled" });
+		expect(revoked).toEqual([
+			{ userId: "U_alice", before: older },
+			{ userId: "U_alice", before: newer },
+			// The older delivery ends what was minted by its time, never what the newer refusal covers.
+			{ userId: "U_alice", before: older },
+		]);
+	});
+
+	it("ignores a delivery ID it took for another person's revocation", async () => {
+		let { storage, github, signIn, deliver, auth } = setup();
+		await signIn("alice");
+		await signIn("bob");
+		github.revoke("alice");
+		github.revoke("bob");
+		expect((await deliver("github_app_authorization", revocation("alice"))).status).toBe(200);
+		let reused = await deliver("github_app_authorization", revocation("bob"));
+		expect(reused.status).toBe(202);
+		expect(await reused.json()).toEqual({ result: "ignored" });
+		expect(auth.sessions.signedIn("U_bob")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_bob")).toBeUndefined();
+	});
+
+	it("ends nothing of a sign-in made while GitHub is asked about their tokens", async () => {
+		let { storage, github, signIn, deliver, advance, auth, ended } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		let check = github.checkToken.bind(github);
+		let asked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		github.checkToken = async input => {
+			asked.resolve();
+			await answer.promise;
+			return check(input);
+		};
+		let delivered = deliver("github_app_authorization", revocation("alice"));
+		await asked.promise;
+		// alice authorizes the App again and signs in while GitHub answers about her old token.
+		advance(1_000);
+		let again = await signIn("alice");
+		answer.resolve();
+		// Her sign-ins changed while GitHub was asked: its no says nothing of them, and nothing is
+		// taken. Redelivered, the delivery finds her new token taken.
+		let response = await delivered;
+		expect(response.status).toBe(503);
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		let redelivered = await deliver("github_app_authorization", revocation("alice"));
+		expect(await redelivered.json()).toEqual({ result: "stale" });
+		expect(again).toBeDefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(ended).toEqual([]);
+	});
+
+	it("answers 503 and takes nothing while GitHub can't say whether it takes their token", async () => {
+		let { storage, github, signIn, deliver, auth } = setup();
+		await signIn("alice");
+		github.revoke("alice");
+		github.down = true;
+		let response = await deliver("github_app_authorization", revocation("alice"));
+		expect(response.status).toBe(503);
+		expect(response.headers.get("retry-after")).toBe("1");
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		github.down = false;
+		expect(await (await deliver("github_app_authorization", revocation("alice"))).json())
+			.toEqual({ result: "refused" });
+	});
+
+	it("answers and ignores other events, other actions and people it doesn't know", async () => {
+		let { storage, ended, signIn, deliver, auth } = setup();
+		await signIn("alice");
+		for (
+			let [event, payload] of [
+				["ping", { zen: "Design for failure.", hook_id: 1 }],
+				["installation", { action: "created", sender: revocation("alice").sender }],
+				["installation", revocation("alice")],
+				["github_app_authorization", null],
+				["github_app_authorization", "revoked"],
+				["github_app_authorization", { ...revocation("alice"), sender: "U_alice" }],
+				["github_app_authorization", { ...revocation("alice"), sender: { node_id: 7 } }],
+				["github_app_authorization", { ...revocation("alice"), sender: { node_id: "" } }],
+				["github_app_authorization", revocation("alice", "suspended")],
+				["github_app_authorization", { action: "revoked" }],
+				["github_app_authorization", revocation("mallory")],
+			] as const
+		) {
+			let response = await deliver(event, payload);
+			expect(response.status).toBe(202);
+			expect(await response.json()).toEqual({ result: "ignored" });
+		}
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeUndefined();
+		expect(await storage.githubRefusals.revocation(DELIVERY)).toBeUndefined();
+		expect(ended).toEqual([]);
+	});
+
+	it("records the refusal past its writer lease, and the redelivery ends the writer's sign-ins", async () => {
+		let { storage, github, signIn, deliver, auth, ended, another, advance } = setup();
+		let held = await signIn("alice");
+		github.revoke("alice");
+		let past = another();
+		past.lease.writing = false;
+
+		let response = await past.deliver("github_app_authorization", revocation("alice"));
+		expect(response.status).toBe(503);
+		expect(response.headers.get("retry-after")).toBe("1");
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toBeDefined();
+		expect(auth.sessions.signedIn("U_alice")).toBe(true);
+
+		// bob's sign-in, made after the refusal, is never the redelivery's to end.
+		advance();
+		await signIn("bob");
+		let redelivered = await deliver("github_app_authorization", revocation("alice"));
+		expect(redelivered.status).toBe(200);
+		expect(await redelivered.json()).toEqual({ result: "already handled" });
+		expect(auth.sessions.signedIn("U_alice")).toBe(false);
+		expect(auth.sessions.signedIn("U_bob")).toBe(true);
+		expect(ended.map(end => end.id)).toEqual([idOf(held)]);
+	});
+
+	it("isn't there without a webhook secret", async () => {
+		let { webhookSecret: _secret, ...config } = CONFIG;
+		let { deliver } = setup(config);
+		let response = await deliver("github_app_authorization", revocation("alice"));
+		expect(response.status).toBe(404);
+	});
+});

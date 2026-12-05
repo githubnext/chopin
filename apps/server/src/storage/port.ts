@@ -160,6 +160,11 @@ export interface SessionStore {
 	 */
 	sealed(now: Date): Promise<StoredWebSession[]>;
 	/**
+	 * The newest `limit` logins of `userId` unexpired at `now` whose credentials storage keeps
+	 * sealed, newest first, refused or not.
+	 */
+	sealedOf(userId: string, now: Date, limit: number): Promise<StoredWebSession[]>;
+	/**
 	 * Replaces a login's credentials if storage still keeps `expectedRevision` of them. With `lease`, it
 	 * does so only while that lease is held, checked in the same transaction; once the lease has passed,
 	 * it rotates nothing and throws unavailable.
@@ -927,7 +932,8 @@ export interface GitHubRefusalStore {
 	 * recorded refusal ends a pending one. With `lease`, only while that lease is held, checked in the
 	 * same transaction; past it, nothing is recorded and it throws unavailable. A refusal recorded
 	 * ends every OAuth grant of theirs, and refuses app approvals in every login they have, in the
-	 * same write, so signing in again later never brings one back.
+	 * same write, so signing in again later never brings one back. A refusal standing
+	 * already keeps the later of the two times.
 	 */
 	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
@@ -979,7 +985,43 @@ export interface GitHubRefusalStore {
 	 * write.
 	 */
 	refusePending(userId: string, since: Date, at: Date, lease?: Lease): Promise<boolean>;
+	/**
+	 * Takes the GitHub webhook delivery `delivery`, GitHub saying `userId` revoked the App, once. The
+	 * first time it is kept as taken at `at`, with the refusal in the same write (which ends their
+	 * grants), unless it is `stale`: GitHub still takes an authorization of theirs. Again, nothing
+	 * changes. Returns the delivery as it was taken, by this call (`first`) or before, or undefined
+	 * for a person Chopin doesn't know. With `kept`, the revisions of their newest
+	 * `REVOCATION_LOGINS` sealed logins as GitHub was asked about them: where those aren't still so
+	 * when it would be taken (one refreshed, or begun), nothing is taken, and it answers `changed`.
+	 */
+	revoked(
+		userId: string,
+		delivery: string,
+		at: Date,
+		stale: boolean,
+		kept?: ReadonlyMap<string, number>,
+	): Promise<(GitHubRevocation & { first: boolean }) | "changed" | undefined>;
+	/** The webhook delivery `delivery` as it was taken, if it was. */
+	revocation(delivery: string): Promise<GitHubRevocation | undefined>;
+	/** Forgets the webhook deliveries taken before `before`; how many. */
+	forgetRevocations(before: Date): Promise<number>;
 }
+
+/** How many of a person's newest sealed logins a revocation is checked against. */
+export const REVOCATION_LOGINS = 10;
+
+/** A GitHub webhook delivery of a person revoking the App, as Chopin took it. */
+export type GitHubRevocation = {
+	userId: string;
+	/** When it was taken: the sign-ins it ends began no later. */
+	at: Date;
+	/**
+	 * Whether taking it recorded the refusal. Not where it was stale, or the person signed in after
+	 * `at`; then it ends nothing.
+	 */
+	refused: boolean;
+};
+
 
 /** A branch, or a staging ref, by GitHub's repository ID and the full ref name. */
 export type RepositoryRef = { repositoryId: string; ref: string };

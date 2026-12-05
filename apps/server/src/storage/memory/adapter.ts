@@ -26,6 +26,7 @@ import { MemoryGitHubRefusalStore } from "./github-refusals";
 import { MemoryOAuthStore } from "./oauth";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
+import { REVOCATION_LOGINS } from "../port";
 import { MemoryChatThreadStore } from "./chat-threads";
 import { MemoryPlannerLinkHoldStore } from "./planner-holds";
 import { MemoryPlannerCatalogStore } from "./planner-catalogs";
@@ -361,6 +362,16 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
 		endGrants: (userId, at) => this.#oauth.endFor(userId, at),
+		sealedRevisions: (userId, at) =>
+			new Map(
+				[...this.#sessions.values()]
+					.filter(value => value.userId === userId && value.credentials && value.expiresAt > at)
+					.toSorted((a, b) =>
+						b.createdAt.getTime() - a.createdAt.getTime() || a.id.localeCompare(b.id)
+					)
+					.slice(0, REVOCATION_LOGINS)
+					.map(value => [value.id, value.credentials!.revision]),
+			),
 	});
 	readonly githubRefusals: GitHubRefusalStore = this.#githubRefusals;
 	readonly #documentRefs = new MemoryDocumentRefStore({
@@ -442,6 +453,12 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return found.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map(session);
 		},
+		sealedOf: async (userId, now, limit) =>
+			[...this.#sessions.values()]
+				.filter(value => value.userId === userId && value.credentials && value.expiresAt > now)
+				.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+				.slice(0, limit)
+				.map(session),
 		rotate: async (id, expectedRevision, credentials, lease) => {
 			if (lease) {
 				try {

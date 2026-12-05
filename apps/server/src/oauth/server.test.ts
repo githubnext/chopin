@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { createHmac } from "node:crypto";
 
 import { registerAuthRoutes } from "../auth/routes";
 import { Router } from "../http/router";
@@ -657,6 +658,39 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		expect(revoked.status).toBe(200);
 		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
 		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(400);
+	});
+
+	it("disconnects every app of a person GitHub says revoked the App, signed in again or not", async () => {
+		let secret = "webhook-secret";
+		let { register, connect, handle, mcp, refresh, clock } = setup({
+			...CONFIG,
+			webhookSecret: secret,
+		});
+		let clientId = await register();
+		let first = await connect(clientId);
+		let second = await connect(clientId);
+		let body = JSON.stringify({
+			action: "revoked",
+			sender: { login: "alice", node_id: "U_alice" },
+		});
+		let delivered = await handle("/api/github/webhook", {
+			method: "POST",
+			headers: {
+				"x-github-event": "github_app_authorization",
+				"x-github-delivery": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+				"x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+			},
+			body,
+		});
+		expect(delivered.status).toBe(200);
+		// Signing in again authorizes the App anew, and brings back no app it disconnected.
+		clock.advance(60_000);
+		let again = await connect(clientId);
+		expect((await mcp(again.access_token, LIST)).status).toBe(200);
+		for (let tokens of [first, second]) {
+			expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+			expect((await refresh(clientId, tokens.refresh_token)).status).toBe(400);
+		}
 	});
 
 	it("disconnects the apps a browser login approved when it signs out, and only those", async () => {

@@ -58,6 +58,7 @@ The migration runner records content checksums in `chopin_migrations`; editing a
 | `oauth_clients` / `oauth_grants`                                      | Apps registered with Chopin's OAuth authorization server, and people's grants to them (`078`): codes as SHA-256 digests, no tokens.                                         |
 | `document_refs` / `document_pull_request_branches`                    | Git proxy ref ownership (`087`): each branch's owning document, its confirmed commit and creation epoch, and each document's pull requests by branch.                       |
 | `document_ref_holds` / `git_staging_refs`                             | The one push or pull-request write in flight per branch (`087`, settled as unknown if its process stops) and staging refs recorded before each pack upload.                 |
+| `github_revocations`                                                  | GitHub App webhook revocations taken, by delivery ID, each with its time and refusal, kept 7 days so a redelivery refuses nothing anew (`082`).                             |
 | `workflow_run_stages` / `planner_deferred_turns`                      | Legacy compatibility tables (no longer written; old deferred turns retire at startup).                                                                                      |
 
 Keep these additional schema details in mind:

@@ -11,6 +11,7 @@ import { LocalCredentials } from "./local-store";
 import { AllowedTeams } from "./teams";
 import { problem } from "../oauth/page";
 import { registerOAuthRoutes } from "../oauth/server";
+import { registerGitHubWebhook } from "./github-webhook";
 
 import type { AuthConfig } from "./config";
 import type { SessionEnd } from "./session";
@@ -52,6 +53,11 @@ type Dependencies = {
 	onMachineRevoked?: (machineId: string) => Promise<void>;
 	/** A person signed in in this process: work that waited for their sign-in can go on. */
 	onSignedIn?: (userId: string) => void;
+	/**
+	 * GitHub's webhook said a person revoked the App, a refusal found standing at `before`: what was
+	 * minted on their word by then ends, signed in here or not.
+	 */
+	onGitHubRevoked?: (userId: string, before: Date) => void;
 };
 
 export type HostedAuth = {
@@ -373,6 +379,16 @@ export function registerAuthRoutes(
 			});
 			return redirected(location, 302, [issued.cookie]);
 		});
+		if (config.webhookSecret) {
+			registerGitHubWebhook(router, {
+				secret: config.webhookSecret,
+				storage,
+				sessions,
+				clock,
+				...(dependencies.writer ? { writer: dependencies.writer } : {}),
+				...(dependencies.onGitHubRevoked ? { onRevoked: dependencies.onGitHubRevoked } : {}),
+			});
+		}
 	}
 
 	router.on("GET", "/auth/github/install", () =>

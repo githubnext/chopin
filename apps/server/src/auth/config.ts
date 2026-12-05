@@ -57,6 +57,12 @@ export type AuthConfig = {
 	 * Chopin issued for it work. Unset or `allow`: still accepted, and logged as deprecated.
 	 */
 	refuseGitHubBearer?: true;
+	/**
+	 * GITHUB_APP_WEBHOOK_SECRET: the secret the App signs its webhook deliveries with. Set, GitHub's
+	 * word that a person revoked the App ends their sign-ins and connected apps at once, at
+	 * `/api/github/webhook`. None: that route doesn't exist, and Chopin learns it at their next refresh.
+	 */
+	webhookSecret?: string;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -275,6 +281,20 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	if (bearer !== "allow" && bearer !== "deny") {
 		throw new Error("MCP_GITHUB_BEARER must be allow or deny");
 	}
+	let webhookSecret = process.env.GITHUB_APP_WEBHOOK_SECRET || undefined;
+	if (webhookSecret && mode === "local") {
+		throw new Error(
+			"GITHUB_APP_WEBHOOK_SECRET needs AUTH_MODE=hosted: GitHub can't deliver to a loopback server",
+		);
+	}
+	// Its value is never part of an error.
+	if (webhookSecret && (webhookSecret.length < 32 || /[\s\p{Cc}]/u.test(webhookSecret))) {
+		throw new Error(
+			"GITHUB_APP_WEBHOOK_SECRET must be at least 32 characters, with no spaces or control "
+				+ "characters: generate one with `openssl rand -hex 32`, and give the App the same value "
+				+ "as its Webhook secret",
+		);
+	}
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
 	let allowedTeams = teams(process.env.GITHUB_ALLOWED_TEAMS);
@@ -331,6 +351,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			process.env.GITHUB_APP_WORKFLOW_REPOSITORIES,
 		),
 		...(bearer === "deny" ? { refuseGitHubBearer: true as const } : {}),
+		...(webhookSecret ? { webhookSecret } : {}),
 	};
 }
 

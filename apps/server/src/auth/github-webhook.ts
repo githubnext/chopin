@@ -1,0 +1,256 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+import { GitHubError } from "../github/client";
+import { StorageError } from "../storage/errors";
+
+import type { Router } from "../http/router";
+import type { GitHubRevocation, StorageAdapter } from "../storage/port";
+import type { Sessions } from "./session";
+
+/**
+ * The largest delivery read. A revocation is a few KiB; a larger delivery is one Chopin doesn't act
+ * on, such as an installation event listing thousands of repositories.
+ */
+export const WEBHOOK_MAX_BYTES = 1024 * 1024;
+/**
+ * How long a delivery's body may take to arrive, and how long its answer may take in all: GitHub
+ * gives up on an answer after 10 seconds, and a revocation is sent at once.
+ */
+export const WEBHOOK_READ_MS = 3_000;
+export const WEBHOOK_ANSWER_MS = 9_000;
+/** How many deliveries' bodies are read at once; one more is answered 503 unread. */
+export const WEBHOOK_READS_AT_ONCE = 8;
+/** How long a delivery taken is remembered: longer than the 3 days GitHub redelivers within. */
+export const WEBHOOK_DELIVERY_KEPT_MS = 7 * 24 * 60 * 60 * 1_000;
+
+const SIGNATURE = /^sha256=([0-9a-f]{64})$/i;
+const EVENT = /^[a-z_]{1,64}$/;
+const DELIVERY = /^[A-Za-z0-9-]{1,100}$/;
+
+type Dependencies = {
+	/** GITHUB_APP_WEBHOOK_SECRET, which GitHub signs each delivery's body with. */
+	secret: string;
+	storage: StorageAdapter;
+	sessions: Sessions;
+	clock: () => Date;
+	/** Whether this process holds the writer lease now (`Sessions`' `writer`). */
+	writer?: () => boolean;
+	/**
+	 * A delivery GitHub's webhook recorded refused the person at `before`, and the refusal still
+	 * stands: what was minted on their word by then ends too.
+	 */
+	onRevoked?: (userId: string, before: Date) => void;
+	/** `WEBHOOK_READ_MS` and `WEBHOOK_ANSWER_MS`, unless given. */
+	readMs?: number;
+	answerMs?: number;
+};
+
+function json(value: unknown, status: number, headers: Record<string, string> = {}): Response {
+	return Response.json(value, {
+		status,
+		headers: { "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers },
+	});
+}
+
+/**
+ * The request's body; `too-large` once it is longer than `WEBHOOK_MAX_BYTES`, by its stated length
+ * or as it streams, and `too-slow` when all of it hasn't arrived within `readMs`.
+ */
+async function bounded(
+	request: Request,
+	readMs: number,
+): Promise<Uint8Array | "too-large" | "too-slow"> {
+	let declared = request.headers.get("content-length");
+	if (declared !== null && Number(declared) > WEBHOOK_MAX_BYTES) return "too-large";
+	if (!request.body) return new Uint8Array();
+	let reader = request.body.getReader();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let late = new Promise<"too-slow">(resolve => {
+		timer = setTimeout(() => resolve("too-slow"), readMs);
+	});
+	let chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			let read = await Promise.race([reader.read(), late]);
+			if (read === "too-slow") return read;
+			if (read.done || !read.value) break;
+			total += read.value.byteLength;
+			if (total > WEBHOOK_MAX_BYTES) return "too-large";
+			chunks.push(read.value);
+		}
+	} finally {
+		clearTimeout(timer);
+		// Whatever is left of it is never read, nor waited for.
+		void reader.cancel().catch(() => {});
+	}
+	let body = new Uint8Array(total);
+	let offset = 0;
+	for (let chunk of chunks) {
+		body.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return body;
+}
+
+/** Whether `header` is GitHub's `X-Hub-Signature-256` of `body` under `secret`. */
+export function signedBy(secret: string, body: Uint8Array, header: string | null): boolean {
+	let presented = header && SIGNATURE.exec(header)?.[1];
+	if (!presented) return false;
+	let expected = createHmac("sha256", secret).update(body).digest();
+	return timingSafeEqual(expected, Buffer.from(presented, "hex"));
+}
+
+/** The GitHub user ID (`node_id`) of the person a `github_app_authorization` revocation names. */
+function revokedBy(body: Uint8Array): string | undefined {
+	let payload: unknown;
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body));
+	} catch {
+		return undefined;
+	}
+	if (!payload || typeof payload !== "object") return undefined;
+	let { action, sender } = payload as { action?: unknown; sender?: unknown };
+	if (action !== "revoked" || !sender || typeof sender !== "object") return undefined;
+	let id = (sender as { node_id?: unknown }).node_id;
+	return typeof id === "string" && id ? id : undefined;
+}
+
+/**
+ * `POST /api/github/webhook`: the GitHub App's webhook. Every delivery's signature is checked
+ * before anything in it is read. GitHub saying a person revoked the App (`github_app_authorization`,
+ * `revoked`) is taken once per delivery, with the refusal it records in the same write, which ends
+ * their connected apps' grants; then every sign-in of theirs here that began by then ends. The body
+ * GitHub signs carries no time, and the delivery's ID isn't signed, so a delivery is taken as stale,
+ * refusing nothing, while GitHub still takes a token of theirs this process holds: they authorized
+ * the App again since, or the delivery was replayed. Any other event or action is answered and
+ * ignored.
+ */
+export function registerGitHubWebhook(router: Router, dependencies: Dependencies): void {
+	let { secret, storage, sessions, clock } = dependencies;
+	let readMs = dependencies.readMs ?? WEBHOOK_READ_MS;
+	let answerMs = dependencies.answerMs ?? WEBHOOK_ANSWER_MS;
+	let reading = 0;
+
+	/** Acts on a verified revocation of `person`, as delivery `delivery`, to its answer. */
+	async function act(
+		person: string,
+		delivery: string,
+		taking: { recorded: boolean },
+	): Promise<Response> {
+		try {
+			if (!await storage.users.get(person)) return json({ result: "ignored" }, 202);
+			let first = false;
+			let taken: GitHubRevocation | undefined = await storage.githubRefusals.revocation(delivery);
+			if (!taken) {
+				// Taken as of now, before GitHub is asked: a sign-in while it answers began after it.
+				let now = clock();
+				let { stands, kept } = await sessions.authorization(person);
+				let revoked = await storage.githubRefusals.revoked(person, delivery, now, stands, kept);
+				if (!revoked) return json({ result: "ignored" }, 202);
+				// A sign-in of theirs was refreshed, or begun, after GitHub was asked: its no says
+				// nothing of that, and a redelivery asks again.
+				if (revoked === "changed") {
+					return json({ error: "their sign-ins changed while this was checked" }, 503, {
+						"retry-after": "1",
+					});
+				}
+				first = revoked.first;
+				taken = revoked;
+			}
+			// An ID GitHub gave another person's revocation: not this delivery.
+			if (taken.userId !== person) return json({ result: "ignored" }, 202);
+			if (!taken.refused) return json({ result: "stale" }, 202);
+			taking.recorded = true;
+			// A sign-in since the refusal rests on a new authorization: nothing of theirs is ended.
+			if (!await storage.githubRefusals.refusedAt(person)) {
+				return json({ result: "already handled" }, 200);
+			}
+			// What this delivery ends stops at its own time, even while a newer refusal stands: what
+			// came after is that refusal's to end (Sessions' recheck), not this delivery's.
+			dependencies.onRevoked?.(person, taken.at);
+			await sessions.revokedAtGitHub(person, taken.at, taken.at);
+			// Past its lease, a process only let go of what it held; the writer may hold sign-ins of
+			// theirs, which a redelivery of this delivery ends.
+			if (dependencies.writer?.() === false) {
+				return json({ error: "this process no longer holds the writer lease" }, 503, {
+					"retry-after": "1",
+				});
+			}
+			if (first) {
+				console.info(
+					"[github] a person revoked the GitHub App: their refusal is recorded and their sign-ins here ended",
+				);
+			}
+			return json({ result: first ? "refused" : "already handled" }, 200);
+		} catch (err) {
+			let unavailable = (err instanceof StorageError && err.failure === "unavailable")
+				|| err instanceof GitHubError;
+			console.error(
+				`[github] could not act on a webhook delivery - ${
+					err instanceof GitHubError
+						? "GitHub couldn't check a token"
+						: unavailable
+						? "storage is unavailable"
+						: "it failed"
+				}`,
+			);
+			return json(
+				{ error: unavailable ? "unavailable" : "delivery failed" },
+				unavailable ? 503 : 500,
+				unavailable ? { "retry-after": "1" } : {},
+			);
+		}
+	}
+
+	router.on("POST", "/api/github/webhook", async request => {
+		let answerBy = performance.now() + answerMs;
+		let signature = request.headers.get("x-hub-signature-256");
+		if (!signature || !SIGNATURE.test(signature)) {
+			return json({ error: "signature does not match" }, 401);
+		}
+		let event = request.headers.get("x-github-event");
+		let delivery = request.headers.get("x-github-delivery");
+		if (!event || !EVENT.test(event) || !delivery || !DELIVERY.test(delivery)) {
+			return json({ error: "delivery is missing its event or ID" }, 400);
+		}
+		if (reading >= WEBHOOK_READS_AT_ONCE) {
+			return json({ error: "too many deliveries at once" }, 503, { "retry-after": "1" });
+		}
+		reading++;
+		let body: Awaited<ReturnType<typeof bounded>>;
+		try {
+			body = await bounded(request, readMs);
+		} finally {
+			reading--;
+		}
+		if (body === "too-large") return json({ error: "delivery is too large" }, 413);
+		if (body === "too-slow") return json({ error: "delivery took too long to arrive" }, 408);
+		if (!signedBy(secret, body, signature)) {
+			return json({ error: "signature does not match" }, 401);
+		}
+		let person = event === "github_app_authorization" ? revokedBy(body) : undefined;
+		if (!person) return json({ result: "ignored" }, 202);
+		// What it has come to once the delivery is taken, which the answer then says.
+		let taking = { recorded: false };
+		let acting = act(person, delivery, taking);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let answer = await Promise.race([
+			acting,
+			new Promise<undefined>(resolve => {
+				timer = setTimeout(() => resolve(undefined), Math.max(0, answerBy - performance.now()));
+			}),
+		]).finally(() => clearTimeout(timer));
+		if (answer) return answer;
+		// GitHub's wait is nearly over: what is under way goes on, and a redelivery confirms it.
+		return json(
+			{
+				error: taking.recorded
+					? "the refusal is recorded, and its sign-ins are still ending"
+					: "the delivery is still being taken",
+			},
+			503,
+			{ "retry-after": "1" },
+		);
+	});
+}

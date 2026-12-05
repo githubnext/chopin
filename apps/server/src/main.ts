@@ -62,6 +62,7 @@ import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
+import { WEBHOOK_DELIVERY_KEPT_MS } from "./auth/github-webhook";
 import { registerExperimentRoutes, SWEEP_MS } from "./experiments/routes";
 import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
@@ -3215,6 +3216,9 @@ function cleanSessions(): void {
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);
 		await hostedAuth.oauth?.sweep();
+		await storage.githubRefusals.forgetRevocations(
+			new Date(now.getTime() - WEBHOOK_DELIVERY_KEPT_MS),
+		);
 		await storage.plannerCredentials.deleteExpired(
 			new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
 		);
@@ -4179,6 +4183,7 @@ let hostedAuth = registerAuthRoutes(router, {
 			await repositoryStores?.machineEnded(id);
 		}
 	},
+	onGitHubRevoked: (userId, before) => experiments?.userEnded(userId, before),
 	// Background work that waited for its payer to sign in goes on.
 	onSignedIn: userId => {
 		let channels = signedOutWork.get(userId);

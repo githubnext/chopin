@@ -15,6 +15,7 @@ import { plannerModelChoiceContract } from "./planner-model-choice-contract";
 import { plannerCatalogContract } from "./planner-catalog-contract";
 import { allowedTeamContract } from "./allowed-team-contract";
 import { documentRefContract } from "./document-ref-contract";
+import { githubRevocationContract } from "./github-revocation-contract";
 import { githubRefusalContract } from "./github-refusal-contract";
 import { oauthContract } from "./oauth-contract";
 import { copilotAnswerContract } from "./copilot-answer-contract";
@@ -86,6 +87,7 @@ export function storageContract(name: string, factory: Factory): void {
 	allowedTeamContract(name, factory);
 	githubRefusalContract(name, factory);
 	documentRefContract(name, factory);
+	githubRevocationContract(name, factory);
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
 	waitingChatContract(name, factory);

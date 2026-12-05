@@ -1,8 +1,15 @@
 import { unavailable } from "../errors";
+import { REVOCATION_LOGINS } from "../port";
 
 import type { SQL, TransactionSQL } from "bun";
 import type { Lease } from "../model";
-import type { GitHubRefusalStore } from "../port";
+import type { GitHubRefusalStore, GitHubRevocation } from "../port";
+
+type RevocationRow = { userId: string; at: Date | string; refused: boolean };
+
+function revocation(row: RevocationRow): GitHubRevocation {
+	return { userId: row.userId, at: new Date(row.at), refused: row.refused };
+}
 
 export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 	constructor(
@@ -22,36 +29,108 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 					}
 					// The person's row orders this with an approval of an app for them (OAuthStore.approve).
 					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
-					let refused = await transaction<{ userId: string }[]>`
-					WITH refused AS (
-						INSERT INTO github_refusals (user_id, refused_at, last_refused_at)
-						SELECT id, ${at}, ${at} FROM users WHERE id = ${userId}
-						ON CONFLICT (user_id) DO UPDATE SET
-							refused_at = EXCLUDED.refused_at,
-							last_refused_at = GREATEST(
-								COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
-								EXCLUDED.last_refused_at
-							),
-							pending_since = NULL,
-							pending_cause = NULL
-						WHERE github_refusals.signed_in_at IS NULL
-							OR github_refusals.signed_in_at <= ${signedInAt}
-						RETURNING user_id
-					), ended AS (
-						UPDATE oauth_grants SET ended_at = ${at}
-						WHERE user_id IN (SELECT user_id FROM refused) AND ended_at IS NULL
-					), signed_out AS (
-						-- Every login the person has now: none of them approves an app again, whatever
-						-- a later sign-in lifts.
-						INSERT INTO oauth_sign_outs (session_id, signed_out_at)
-						SELECT id, ${at} FROM web_sessions WHERE user_id IN (SELECT user_id FROM refused)
-						ON CONFLICT (session_id) DO NOTHING
-					)
-					SELECT user_id AS "userId" FROM refused
-				`;
-					return refused.length > 0;
+					return this.#refuse(transaction, userId, at, signedInAt);
 				}),
 		);
+	}
+	/** `refuse`, in a transaction holding the person's row. */
+	async #refuse(sql: SQL, userId: string, at: Date, signedInAt: Date) {
+		let refused = await sql<{ userId: string }[]>`
+			WITH refused AS (
+				INSERT INTO github_refusals (user_id, refused_at, last_refused_at)
+				SELECT id, ${at}, ${at} FROM users WHERE id = ${userId}
+				-- Never moved back: a refusal that took longer to record keeps the later one's time. A
+				-- recorded refusal ends a pending one.
+				ON CONFLICT (user_id) DO UPDATE SET
+					refused_at = GREATEST(github_refusals.refused_at, EXCLUDED.refused_at),
+					last_refused_at = GREATEST(
+						COALESCE(github_refusals.last_refused_at, github_refusals.refused_at),
+						EXCLUDED.last_refused_at
+					),
+					pending_since = NULL,
+					pending_cause = NULL
+				WHERE github_refusals.signed_in_at IS NULL
+					OR github_refusals.signed_in_at <= ${signedInAt}
+				RETURNING user_id
+			), ended AS (
+				UPDATE oauth_grants SET ended_at = ${at}
+				WHERE user_id IN (SELECT user_id FROM refused) AND ended_at IS NULL
+			), signed_out AS (
+				-- Every login the person has now: none of them approves an app again, whatever
+				-- a later sign-in lifts.
+				INSERT INTO oauth_sign_outs (session_id, signed_out_at)
+				SELECT id, ${at} FROM web_sessions WHERE user_id IN (SELECT user_id FROM refused)
+				ON CONFLICT (session_id) DO NOTHING
+			)
+			SELECT user_id AS "userId" FROM refused
+		`;
+		return refused.length > 0;
+	}
+	revoked(
+		userId: string,
+		delivery: string,
+		at: Date,
+		stale: boolean,
+		kept?: ReadonlyMap<string, number>,
+	) {
+		return this.run(
+			"record GitHub's word that a person revoked the App",
+			() =>
+				this.sql.begin(async sql => {
+					let [user] = await sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+					if (!user) return undefined;
+					if (kept && !stale) {
+						// Held until this commits, so none is refreshed meanwhile.
+						let logins = await sql<{ id: string; revision: number | string }[]>`
+							SELECT id, credential_revision AS revision FROM web_sessions
+							WHERE user_id = ${userId} AND expires_at > ${at}
+								AND credential_ciphertext IS NOT NULL
+							ORDER BY created_at DESC, id
+							LIMIT ${REVOCATION_LOGINS}
+							FOR SHARE
+						`;
+						if (logins.some(login => kept.get(login.id) !== Number(login.revision))) {
+							return "changed";
+						}
+					}
+					// A delivery taken at once elsewhere waits here for that to commit, and is then found.
+					let [taken] = await sql<{ id: string }[]>`
+						INSERT INTO github_revocations (delivery, user_id, taken_at, refused)
+						VALUES (${delivery}, ${userId}, ${at}, false)
+						ON CONFLICT (delivery) DO NOTHING
+						RETURNING delivery AS id
+					`;
+					if (!taken) {
+						let [row] = await sql<RevocationRow[]>`
+							SELECT user_id AS "userId", taken_at AS at, refused
+							FROM github_revocations WHERE delivery = ${delivery}
+						`;
+						return { ...revocation(row!), first: false };
+					}
+					let refused = !stale && await this.#refuse(sql, userId, at, at);
+					if (refused) {
+						await sql`UPDATE github_revocations SET refused = true WHERE delivery = ${delivery}`;
+					}
+					return { userId, at: new Date(at), refused, first: true };
+				}),
+		);
+	}
+	revocation(delivery: string) {
+		return this.run("read a GitHub webhook delivery taken", async () => {
+			let [row] = await this.sql<RevocationRow[]>`
+				SELECT user_id AS "userId", taken_at AS at, refused
+				FROM github_revocations WHERE delivery = ${delivery}
+			`;
+			return row && revocation(row);
+		});
+	}
+	forgetRevocations(before: Date) {
+		return this.run("forget old GitHub webhook deliveries", async () => {
+			let rows = await this.sql`
+				DELETE FROM github_revocations WHERE taken_at < ${before} RETURNING delivery
+			`;
+			return rows.length;
+		});
 	}
 	refusedAt(userId: string) {
 		return this.run("read whether GitHub refused an authorization", async () => {
