@@ -4,7 +4,12 @@ import { GitHubError, GitHubTokenError } from "../github/client";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
-import type { SessionCredentials, UserRecord, WebSession } from "../storage/model";
+import type {
+	SessionCredentials,
+	StoredWebSession,
+	UserRecord,
+	WebSession,
+} from "../storage/model";
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const ATTEMPT_TTL_MS = 10 * 60 * 1_000;
@@ -405,6 +410,43 @@ export class Sessions {
 	async #restore(id: string, proof: Uint8Array, retry = true): Promise<MemorySession | undefined> {
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || !equal(proof, stored.credentials.secretHash)) return undefined;
+		return this.#unseal(stored, proof, retry);
+	}
+
+	/**
+	 * Restore every login storage keeps sealed and unexpired, without its browser, as a process takes
+	 * the writer lease: its people's Planners and background work keep running on their own sign-ins
+	 * across a deploy, until each login is signed out of, expires or is refused, as a GitHub App's
+	 * user-to-server tokens are held server-side for work done while its user is away. Each is told
+	 * in the server's log. A browser request still needs its cookie's secret (`authenticate`).
+	 * Returns how many it restored.
+	 */
+	async restoreSealed(): Promise<number> {
+		if (!this.#key) return 0;
+		let restored = 0;
+		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
+		for (let stored of (await this.#storage.sessions.sealed(this.#clock())).toReversed()) {
+			if (!stored.credentials || this.#sessions.has(stored.id)) continue;
+			let current = await this.#unseal(stored, stored.credentials.secretHash);
+			if (!current) continue;
+			restored++;
+			console.info(
+				`[sessions] restored @${current.user.login}'s sign-in ${
+					stored.id.slice(0, 8)
+				}… from storage, without its browser, for their Planners and background work`,
+			);
+		}
+		return restored;
+	}
+
+	/** A stored login's credentials opened with `proof`, its browser secret's hash, and kept here. */
+	async #unseal(
+		stored: StoredWebSession,
+		proof: Uint8Array,
+		retry = true,
+	): Promise<MemorySession | undefined> {
+		let id = stored.id;
+		if (!stored.credentials) return undefined;
 		let { credentials, ...session } = stored;
 		let scope = this.#options.persistence!;
 		let payload: unknown;

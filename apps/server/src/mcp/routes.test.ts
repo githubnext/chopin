@@ -239,6 +239,56 @@ describe("the hosted MCP route", () => {
 		expect(memberResponse?.status).toBe(200);
 	});
 
+	it("answers a request it takes as nobody's with a Bearer challenge, saying where to sign in again", async () => {
+		let initialize = {
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+		};
+		let challenged = async (headers: Record<string, string>) => {
+			let { github, router } = setup();
+			github.failure = new GitHubError("Bad credentials", 401);
+			let response = await router.handle(
+				new Request("https://chopin.test/mcp", {
+					method: "POST",
+					body: initialize.body,
+					headers: { "content-type": "application/json", ...headers },
+				}),
+			);
+			expect(response?.status).toBe(401);
+			expectProtected(response);
+			expect(response?.headers.get("content-type")).toContain("application/json");
+			return {
+				header: response?.headers.get("www-authenticate"),
+				body: await response?.json(),
+			};
+		};
+		// A person's token GitHub no longer takes: their sign-in has ended.
+		expect(await challenged({ authorization: "Bearer gho_expired" })).toEqual({
+			header: 'Bearer realm="https://chopin.test", error="invalid_token", '
+				+ 'error_description="Your chopin.test session has expired. Sign in again at '
+				+ 'https://chopin.test."',
+			body: {
+				error: "invalid_token",
+				error_description:
+					"Your chopin.test session has expired. Sign in again at https://chopin.test.",
+			},
+		});
+		// A launch's token, which nobody at its machine signs in for.
+		expect(await challenged({ authorization: "Bearer chopin_mcp_gone" })).toEqual({
+			header: 'Bearer realm="https://chopin.test", error="invalid_token", '
+				+ `error_description="This launch's Chopin token is no longer valid."`,
+			body: {
+				error: "invalid_token",
+				error_description: "This launch's Chopin token is no longer valid.",
+			},
+		});
+		// No token at all: the challenge alone, with no error.
+		expect(await challenged({})).toEqual({
+			header: 'Bearer realm="https://chopin.test"',
+			body: { error_description: "Sign in at https://chopin.test to use these tools." },
+		});
+	});
+
 	it("returns repository-forbidden for direct repository denials", async () => {
 		for (let status of [403, 404]) {
 			let { github, router } = setup();
@@ -261,7 +311,15 @@ describe("the hosted MCP route", () => {
 	it("maps direct repository authentication and provider failures", async () => {
 		for (
 			let [provider, expected, message] of [
-				[401, 401, "unauthorized"],
+				[
+					401,
+					401,
+					JSON.stringify({
+						error: "invalid_token",
+						error_description:
+							"Your chopin.test session has expired. Sign in again at https://chopin.test.",
+					}),
+				],
 				[429, 503, "GitHub access is temporarily unavailable"],
 				[502, 503, "GitHub access is temporarily unavailable"],
 			] as const

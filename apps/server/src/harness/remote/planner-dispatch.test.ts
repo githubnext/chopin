@@ -1558,7 +1558,8 @@ describe("a pool machine running a person's Planner", () => {
 		expect(refused.status).toBe(409);
 		expect(await refused.json()).toEqual({
 			error: "requester-sign-in-required",
-			message: "@member isn't signed in to Chopin now, so their Planner can't run on this machine.",
+			message: "@member isn't signed in to Chopin now, so their Planner can't run on this machine. "
+				+ "They can sign in again at https://chopin.test.",
 		});
 	});
 

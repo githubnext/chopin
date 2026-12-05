@@ -209,7 +209,11 @@ export class MachinePlanners {
 		let live = await this.#auth.sessions.forUser(userId);
 		if (!live) {
 			let user = await this.#auth.storage.users.get(userId);
-			throw new GitHubTokenError(signedOut(user?.login ?? userId), 401, true);
+			throw new GitHubTokenError(
+				signedOut(user?.login ?? userId, this.#auth.config.origin),
+				401,
+				true,
+			);
 		}
 		if (live.access.token !== rejected) return live.access;
 		let renewed = await this.#auth.sessions.use(live, async token => {
@@ -225,7 +229,11 @@ export class MachinePlanners {
 		let live = await this.#auth.sessions.forUser(person);
 		if (!live) {
 			let user = await this.#auth.storage.users.get(person);
-			throw new GitHubTokenError(signedOut(user?.login ?? person), 401, true);
+			throw new GitHubTokenError(
+				signedOut(user?.login ?? person, this.#auth.config.origin),
+				401,
+				true,
+			);
 		}
 		return (await this.#auth.sessions.use(live, operation)).value;
 	}
@@ -350,7 +358,11 @@ export class MachinePlanners {
 	}
 }
 
-/** Why a Planner can't be held now: its requester has no live sign-in here. */
-export function signedOut(login: string): string {
-	return `@${login} isn't signed in to Chopin now, so their Planner can't run on this machine.`;
+/**
+ * Why a Planner can't be held now: its requester has no live sign-in here, and where they sign in
+ * again (`origin`, the server's configured one).
+ */
+export function signedOut(login: string, origin: string): string {
+	return `@${login} isn't signed in to Chopin now, so their Planner can't run on this machine. `
+		+ `They can sign in again at ${origin}.`;
 }

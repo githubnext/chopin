@@ -228,11 +228,11 @@ export const NOTICES = {
 		"Chopin moved this session off its machine. Its next reply starts on another one.",
 	/**
 	 * Its runner let it go after waiting, as for an idle one, for `login`, whose sign-in it runs on,
-	 * to sign in to Chopin again.
+	 * to sign in to Chopin again, at `origin`, the server's configured one.
 	 */
-	"signed-out": (login: string) =>
+	"signed-out": (login: string, origin: string) =>
 		`This session let its machine go because @${login} isn't signed in to Chopin, and it runs on `
-		+ "their sign-in. Send a message to start it again.",
+		+ `their sign-in. Once they sign in again at ${origin}, a message starts it again.`,
 } satisfies Record<string, (...values: never[]) => string>;
 
 export type NoticeCode = keyof typeof NOTICES;

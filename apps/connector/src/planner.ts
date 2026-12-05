@@ -471,9 +471,16 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				return;
 			}
 			let wait = backoff(attempt++);
+			// Where its person must sign in again, Chopin's own words say so and where: nothing on this
+			// machine fixes it.
+			let signIn = error instanceof ConnectorError && error.code === "requester-sign-in-required"
+				? shownText(error.said ?? "", { masked: text => redacted(text, values) })
+				: "";
 			output.say(
 				output.style.dim(
-					`… Can't get a Planner credential for ${shownText(document)}; retrying in `,
+					signIn
+						? `… ${signIn} Asking again in `
+						: `… Can't get a Planner credential for ${shownText(document)}; retrying in `,
 				)
 					+ output.style.dim(`${Math.ceil(wait / 1000)}s.`),
 			);

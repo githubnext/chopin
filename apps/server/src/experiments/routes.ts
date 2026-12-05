@@ -1013,7 +1013,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						let user = person === undefined ? undefined : await auth.storage.users.get(person);
 						options.plannerNotice?.(
 							effect.document,
-							NOTICES["signed-out"](user?.login ?? person ?? "someone"),
+							NOTICES["signed-out"](user?.login ?? person ?? "someone", auth.config.origin),
 						);
 					} else if (effect.why === "gone" && effect.notice === "unsaved-dropped") {
 						lostUnsaved(effect.document, true);
@@ -3456,7 +3456,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let session = await auth.sessions.forUser(requester);
 		if (!session) {
 			let user = await auth.storage.users.get(requester);
-			fail("requester-sign-in-required", signedOut(user?.login ?? requester));
+			fail(
+				"requester-sign-in-required",
+				signedOut(user?.login ?? requester, auth.config.origin),
+			);
 		}
 		await documentAccess(browser(session), channel.id, true);
 		await auth.machines.seen(machine);
