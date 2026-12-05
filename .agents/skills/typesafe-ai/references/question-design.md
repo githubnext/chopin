@@ -72,7 +72,7 @@ request shape, not evaluated question wording or thresholds:
 	"questions": {
 		"intent": {
 			"type": "choice",
-			"instructions": "What stance does `conversation.latest` take on `proposal`?",
+			"instructions": "What stance does `conversation.latest.text` take on `proposal`, given `conversation.previous.text`?",
 			"criteria": {
 				"accept": "Accepts the proposal as written, without changing its scope.",
 				"amend": "Proposes a condition or scope change to the proposal.",
@@ -82,7 +82,7 @@ request shape, not evaluated question wording or thresholds:
 		},
 		"filtered_scope": {
 			"type": "noul",
-			"instructions": "Does the latest message limit CSV export to filtered rows?"
+			"instructions": "Does `conversation.latest.text` limit the CSV export in `proposal` to filtered rows?"
 		}
 	}
 }
