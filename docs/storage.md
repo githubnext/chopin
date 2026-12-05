@@ -56,8 +56,8 @@ The migration runner records content checksums in `chopin_migrations`; editing a
 | `pool_caps` / `pool_size`                                             | Per-user pool concurrency overrides (`065`) and operator-configured per-OS runner core counts (`075`, seeded at 8 cores each).                                              |
 | `allowed_teams` / `github_refusals`                                   | Bound GitHub organization and team IDs for `GITHUB_ALLOWED_TEAMS` (`072`) and recorded GitHub token revocations (`073`).                                                    |
 | `oauth_clients` / `oauth_grants`                                      | Apps registered with Chopin's OAuth authorization server, and people's grants to them (`078`): codes as SHA-256 digests, no tokens.                                         |
-| `document_refs` / `document_pull_request_branches`                    | The git proxy's ref policy (`087`): the document that owns each branch it pushed, with the commit and epoch GitHub confirmed, and each document's pull requests by branch.  |
-| `document_ref_locks` / `git_staging_refs`                             | The git proxy's per-branch hold for one push or pull-request write (`087`), and staging refs recorded before each push so a sweep deletes any a crash left.                 |
+| `document_refs` / `document_pull_request_branches`                    | Git proxy ref ownership (`087`): each branch's owning document, its confirmed commit and creation epoch, and each document's pull requests by branch.                       |
+| `document_ref_holds` / `git_staging_refs`                             | The one push or pull-request write in flight per branch (`087`, settled as unknown if its process stops) and staging refs recorded before each pack upload.                 |
 | `workflow_run_stages` / `planner_deferred_turns`                      | Legacy compatibility tables (no longer written; old deferred turns retire at startup).                                                                                      |
 
 Keep these additional schema details in mind:
