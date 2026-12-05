@@ -1089,6 +1089,18 @@ export class Sessions {
 	}
 
 	/**
+	 * Each of `logins` still held here as it was takes the revision its reservation moved storage to
+	 * (`#reserve`), so its next refresh stores what GitHub answers.
+	 */
+	#caughtUp(logins: readonly MemorySession[]): void {
+		for (let kept of logins) {
+			if (this.#sessions.get(kept.session.id) === kept) {
+				this.#sessions.set(kept.session.id, { ...kept, revision: kept.revision + 1 });
+			}
+		}
+	}
+
+	/**
 	 * Ends a login whose refresh token GitHub refused, as GitHub refusing its person where it is
 	 * (`#refusesPerson`), unless the writer before this one stored a newer revision of it meanwhile,
 	 * which is the login now (`#reserve`). A person's are decided one at a time, each once the one before has left
@@ -1105,15 +1117,19 @@ export class Sessions {
 		await before;
 		let ending: Promise<Rejection> | undefined;
 		let pinned: MemorySession[] = [];
+		// Reserved, and not yet ending: on the way out, they take the revision storage now keeps.
+		let reserved: MemorySession[] = [];
 		try {
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			let refused = await this.#refusesPerson(current);
 			if (!await this.#reserve(current)) return this.#sessions.get(id);
+			reserved.push(current);
 			// The refusal rests on GitHub refusing the others too: each is kept as it was asked about, or
 			// a later revision landed meanwhile, as the writer before this one's late refresh of it, and
 			// GitHub refusing it said nothing about the person.
 			for (let other of refused?.evidence ?? []) {
 				if (await this.#reserve(other)) {
+					reserved.push(other);
 					pinned.push(other);
 					continue;
 				}
@@ -1124,11 +1140,7 @@ export class Sessions {
 				);
 				refused = undefined;
 				// Those kept so far stay signed in, as storage now keeps them.
-				for (let kept of pinned) {
-					if (this.#sessions.get(kept.session.id) === kept) {
-						this.#sessions.set(kept.session.id, { ...kept, revision: kept.revision + 1 });
-					}
-				}
+				this.#caughtUp(pinned);
 				pinned = [];
 				break;
 			}
@@ -1147,11 +1159,20 @@ export class Sessions {
 			}
 			// Ending takes it out of memory before its first wait.
 			ending = this.#revokeExact(current, refusedSince ? "refused" : undefined);
+			reserved = [];
+		} catch (error) {
+			this.#caughtUp(reserved);
+			throw error;
 		} finally {
 			decided.resolve();
 			if (this.#deciding.get(userId) === turn) this.#deciding.delete(userId);
 		}
-		await ending;
+		try {
+			await ending;
+		} catch (error) {
+			this.#caughtUp(pinned);
+			throw error;
+		}
 		// Those GitHub refused, and the person-wide refusal didn't end, as they signed in since: their
 		// tokens are spent all the same.
 		for (let other of pinned) {

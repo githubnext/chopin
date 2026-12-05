@@ -521,6 +521,77 @@ describe("encrypted hosted sessions", () => {
 		expect((await taking.resolve(phone.id))?.access.token).toBe("ghu_rotated_4");
 	});
 
+	it("keeps the sign-ins it reserved at the revision storage keeps where reserving a later one fails, so their next refresh lands", async () => {
+		let { storage, clock, advance, github, laptop, phone } = await laptopAndPhone();
+		let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		advance(60_000);
+		let tablet = await leaving.issue("U_test", github.grant("tablet"));
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			// GitHub answers that it doesn't know the tablet's and the phone's tokens, wrongly for the tablet.
+			checkToken: async () => false,
+		});
+		expect(await taking.restoreSealed()).toBe(3);
+		await github.refresh("ghr_laptop");
+		// Storage takes the laptop's and the tablet's reservations, then fails.
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let reserved = 0;
+		storage.sessions.rotate = async (...args) => {
+			if (++reserved === 3) throw new StorageError("unavailable", "database unavailable");
+			return rotate(...args);
+		};
+		advance(62 * 60_000);
+		await expect(taking.resolve(laptop.id)).rejects.toBeInstanceOf(StorageError);
+		storage.sessions.rotate = rotate;
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		// The tablet's tokens are good: its next refresh lands at the revision after its reservation.
+		let used = await taking.use((await taking.resolve(tablet.id))!, async token => {
+			if (token === "ghu_tablet") throw new GitHubError("Bad credentials", 401);
+			return token;
+		});
+		expect(used.value).toBe("ghu_rotated_3");
+		expect((await storage.sessions.get(tablet.id, clock()))?.credentials?.revision).toBe(3);
+		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+	});
+
+	it("keeps the other sign-ins it reserved at the revision storage keeps where the lease passes before the refusal is recorded", async () => {
+		let { storage, clock, advance, github, laptop, phone } = await laptopAndPhone();
+		let first = (await storage.leases.acquire("writer", "deciding", 60_000))!;
+		let taking: Sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			// GitHub answers that it doesn't know the phone's token, wrongly.
+			checkToken: async () => false,
+			writer: () => true,
+			lease: () => first,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		await github.refresh("ghr_laptop");
+		// The lease passes to the next writer just after the phone is reserved.
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let reserved = 0;
+		storage.sessions.rotate = async (...args) => {
+			let moved = await rotate(...args);
+			if (args[3] && ++reserved === 2) {
+				expect(await storage.leases.release(first)).toBe(true);
+				await storage.leases.acquire("writer", "taking", 60_000);
+			}
+			return moved;
+		};
+		advance(63 * 60_000);
+		await expect(taking.resolve(laptop.id)).rejects.toMatchObject({ failure: "unavailable" });
+		storage.sessions.rotate = rotate;
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		// The phone's tokens are good: its next refresh lands at the revision after its reservation.
+		let used = await taking.use((await taking.resolve(phone.id))!, async token => {
+			if (token === "ghu_rotated_1") throw new GitHubError("Bad credentials", 401);
+			return token;
+		});
+		expect(used.value).toBe("ghu_rotated_3");
+		expect((await storage.sessions.get(phone.id, clock()))?.credentials?.revision).toBe(4);
+	});
+
 	it("a refresh the leaving writer stores after the next writer decided to end the login doesn't land, rather than being stored and then deleted", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
