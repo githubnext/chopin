@@ -210,11 +210,18 @@ export interface GitHub {
 
 export class GitHubError extends Error {
 	readonly status: number;
+	/** GitHub refused for its rate limit (a Retry-After, or no requests left), not for who asked. */
+	readonly rateLimited: boolean;
 
-	constructor(message: string, status = 502) {
-		super(message);
+	constructor(
+		message: string,
+		status = 502,
+		options: { rateLimited?: boolean; cause?: unknown } = {},
+	) {
+		super(message, options.cause === undefined ? undefined : { cause: options.cause });
 		this.name = "GitHubError";
 		this.status = status;
+		this.rateLimited = options.rateLimited ?? false;
 	}
 }
 
