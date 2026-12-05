@@ -4,10 +4,12 @@ import { poolServer } from "../testing/pool-runners";
 
 const RELEASE_MS = 5 * 60_000;
 
-for (let restart of [false, true]) {
+for (let scenario of ["link", "restart", "machine"] as const) {
 	test(
-		restart
+		scenario === "restart"
 			? "a restart after the first unsent turn still knows nothing was left unsaved"
+			: scenario === "machine"
+			? "losing the runner before sending a turn doesn't report files lost"
 			: "a turn that never reaches its machine doesn't prevent idle release or report lost files",
 		async () => {
 			let env = await poolServer({ poolRunnerReleaseMs: RELEASE_MS });
@@ -15,7 +17,7 @@ for (let restart of [false, true]) {
 				let doc = env.channel.id;
 				let machine = await env.connectPool("pool-1");
 				let record = env.storage.machines.plannerRecord.bind(env.storage.machines);
-				if (restart) env.storage.machines.plannerRecord = async () => false;
+				if (scenario === "restart") env.storage.machines.plannerRecord = async () => false;
 				await env.runtime.plannerUsed(doc, true, "U_member");
 				expect((await machine.poll([])).planners).toHaveLength(1);
 				env.storage.machines.plannerRecord = record;
@@ -45,12 +47,20 @@ for (let restart of [false, true]) {
 					emit: () => {},
 				})).then(handle => handle.done).catch((error: Error) => error.message);
 				await reached.promise;
-				link.socket.close();
+				if (scenario === "machine") {
+					await machine.disconnect();
+					await env.req("GET", "/api/pool/demand", { login: "member" });
+				} else link.socket.close();
 				await link.closed;
 				release.resolve();
 				expect(await outcome).toMatch(/closed|connection/);
 				expect(link.messages.some(message => message.type === "turn")).toBe(false);
-				if (restart) {
+				if (scenario === "machine") {
+					expect(env.runtime.runnerState(machine.id).closeWhy).toBe("gone");
+					expect(env.notices).toEqual([]);
+					return;
+				}
+				if (scenario === "restart") {
 					await env.restart("crash");
 					await env.runtime.runnersRead();
 					expect(env.runtime.runnerState(machine.id)).toMatchObject({ saved: true });

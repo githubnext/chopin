@@ -171,6 +171,7 @@ export type RunnerEvent =
 	 */
 	| { type: "turn-begin"; turn?: string }
 	| { type: "turn-unsent"; turn: string }
+	| { type: "turn-sent" }
 	| { type: "turn-started" }
 	| { type: "turn-ended" }
 	| { type: "saved"; flushed: boolean }
@@ -446,6 +447,15 @@ export function admits(state: RunnerState): boolean {
 	return state.vm === "open" && !state.draining && !state.gone;
 }
 
+export function canTransmitTurn(state: RunnerState): boolean {
+	return live(state) && !state.gone && !state.stopping && state.planner === "running-turn";
+}
+
+export function savedBeforeUnsentTurn(state: RunnerState, turn: string): boolean | undefined {
+	let prior = state.unsentTurn;
+	return prior?.id === turn && !prior.savedUnknown ? prior.saved : undefined;
+}
+
 /** Whether a VM's spend is owed: it is spent once storage says so, and adopts nothing meanwhile. */
 export function spending(state: RunnerState): boolean {
 	return state.pending.some(effect => effect.type === "persist-spend");
@@ -627,7 +637,10 @@ function observe(
 	}
 	if (busy && state.planner === "idle") hear({ type: "turn-started" });
 	// One starting is running from its `turn-begin` on, until it is sent or fails to be.
-	if (!busy && !(facts.here && facts.turnStarting) && state.planner === "running-turn") {
+	if (
+		!busy && !(facts.here && facts.turnStarting) && state.planner === "running-turn"
+		&& !state.unsentTurn
+	) {
 		hear({ type: "turn-ended" });
 	}
 	if (facts.here && state.planner === "idle" && !state.saved && facts.portable) {
@@ -686,12 +699,14 @@ export function step(
 	let stop = (dropped: boolean, unsavedBound = false) => {
 		if (state.planner === "none" || stopping()) return;
 		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
-		if (dropped || !state.saved || state.savedUnknown) {
+		let saved = state.unsentTurn?.saved ?? state.saved;
+		let unknown = state.unsentTurn ? state.unsentTurn.savedUnknown : state.savedUnknown;
+		if (dropped || !saved || unknown) {
 			effects.push({
 				type: "notice",
 				// One its caller didn't say was dropped, that never attached here, is one Chopin couldn't
 				// confirm, whatever closed its runner.
-				notice: state.savedUnknown || !dropped && state.planner === "starting"
+				notice: unknown || !dropped && state.planner === "starting"
 					? "unconfirmed-dropped"
 					: "unsaved-dropped",
 				...(state.closeWhy ? { why: state.closeWhy } : {}),
@@ -868,6 +883,9 @@ export function step(
 			state.idleSince = state.unsentTurn.idleSince;
 			delete state.unsentTurn;
 			break;
+		case "turn-sent":
+			delete state.unsentTurn;
+			break;
 		case "turn-started":
 			// A closing runner starts no turn (g).
 			if (state.vm !== "open" || state.gone || state.planner !== "idle") break;
@@ -1030,7 +1048,7 @@ export function step(
 			effects.push({ type: "requeue-or-report" });
 			// What its Planner hadn't saved goes with it, said, as its record here knows it, read back
 			// after a restart included.
-			stop(state.planner !== "none" && !state.saved);
+			stop(state.planner !== "none" && !(state.unsentTurn?.saved ?? state.saved));
 			for (; state.runs > 0; state.runs--) owe({ type: "end-run-copy", withdraw: RUN_COPY });
 			effects.push({ type: "announce" });
 			spend();
