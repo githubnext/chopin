@@ -17,8 +17,9 @@ export const FRESH_DEFAULT_MS = 5 * 60_000;
 /** Anyone can name a URL, so the fetches a process starts for them are bounded. */
 export const FETCHES_PER_MINUTE = 60;
 /**
- * No fetch starts while this many DNS lookups and connections are still open. A lookup can't be
- * cancelled, so one that outlives its fetch's deadline still counts until it ends.
+ * At most this many DNS lookups and connections are open at once. A lookup can't be cancelled, so
+ * one that outlives its fetch's deadline counts until it ends, and a connection counts until its
+ * body has been read or let go of.
  */
 export const OPEN_MAX = 8;
 const CACHED_DOCUMENTS = 500;
@@ -213,12 +214,27 @@ function described(clientId: string, value: unknown): DescribedClient | string {
 	return { id: clientId, name, redirectUris: usable };
 }
 
+/** An HTTP date in the one form servers send (RFC 9110 5.6.7), or undefined for any other text. */
+function httpDate(value: string): number | undefined {
+	if (
+		!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+			value,
+		)
+	) {
+		return undefined;
+	}
+	let time = Date.parse(value);
+	// A date that doesn't exist, such as 31 February, comes back as another one.
+	return !Number.isNaN(time) && new Date(time).toUTCString() === value ? time : undefined;
+}
+
 /**
- * How long a document answered with `headers` at `now` may be used without fetching it again, as
- * RFC 9111 reads them for a shared cache: 0 when they forbid keeping it or it has already expired,
- * a day at most, and five minutes when they say nothing.
+ * How long a document may be used without fetching it again, as RFC 9111 4.2 reads its headers for
+ * a shared cache: asked for at `sent` and answered with `headers` at `received`. 0 when they forbid
+ * keeping it, it has already expired, or a date or age among them can't be read; a day at most; and
+ * five minutes when they say nothing about it.
  */
-export function freshFor(headers: Headers, now: number): number {
+export function freshFor(headers: Headers, received: number, sent = received): number {
 	let directives = new Map<string, string | undefined>();
 	for (let part of (headers.get("cache-control") ?? "").toLowerCase().split(",")) {
 		let [name, value] = part.split("=", 2).map(each => each.trim());
@@ -227,6 +243,9 @@ export function freshFor(headers: Headers, now: number): number {
 	if (directives.has("no-store") || directives.has("no-cache") || directives.has("private")) {
 		return 0;
 	}
+	let date = headers.get("date");
+	let dated = date === null ? undefined : httpDate(date);
+	if (date !== null && dated === undefined) return 0;
 	let lifetime: number;
 	if (directives.has("s-maxage") || directives.has("max-age")) {
 		let seconds = directives.has("s-maxage")
@@ -235,15 +254,16 @@ export function freshFor(headers: Headers, now: number): number {
 		lifetime = seconds && /^\d{1,9}$/.test(seconds) ? Number(seconds) * 1_000 : 0;
 	} else if (headers.has("expires")) {
 		// An Expires that isn't a date, such as "0", means already expired (RFC 9111 5.3).
-		let expires = Date.parse(headers.get("expires")!);
-		let date = Date.parse(headers.get("date") ?? "");
-		lifetime = Number.isNaN(expires) ? 0 : expires - (Number.isNaN(date) ? now : date);
+		let expires = httpDate(headers.get("expires")!);
+		lifetime = expires === undefined ? 0 : expires - (dated ?? received);
 	} else {
 		lifetime = FRESH_DEFAULT_MS;
 	}
-	let age = headers.get("age")?.trim();
-	if (age && /^\d{1,9}$/.test(age)) lifetime -= Number(age) * 1_000;
-	return Math.max(0, Math.min(FRESH_MAX_MS, lifetime));
+	let given = headers.get("age");
+	if (given !== null && !/^\d{1,9}$/.test(given)) return 0;
+	let apparent = dated === undefined ? 0 : Math.max(0, received - dated);
+	let age = Math.max(apparent, Number(given ?? 0) * 1_000 + Math.max(0, received - sent));
+	return Math.max(0, Math.min(FRESH_MAX_MS, lifetime - age));
 }
 
 /** `promise`, or the signal's reason once it aborts first. */
@@ -259,23 +279,25 @@ function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
-/** The body, or undefined once it passes `DOCUMENT_MAX_BYTES`; it stops reading there. */
-async function bounded(response: Response, signal: AbortSignal): Promise<Uint8Array | undefined> {
-	let reader = response.body?.getReader();
-	if (!reader) return new Uint8Array();
+/** What `reader` reads, or undefined once that passes `DOCUMENT_MAX_BYTES`; it stops reading there. */
+async function bounded(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	signal: AbortSignal,
+): Promise<Uint8Array | undefined> {
 	let chunks: Uint8Array[] = [];
 	let size = 0;
-	try {
-		for (;;) {
-			let { done, value } = await until(reader.read(), signal);
-			if (done || !value) return Buffer.concat(chunks);
-			size += value.byteLength;
-			if (size > DOCUMENT_MAX_BYTES) return undefined;
-			chunks.push(value);
-		}
-	} finally {
-		reader.cancel().catch(() => undefined);
+	for (;;) {
+		let { done, value } = await until(reader.read(), signal);
+		if (done || !value) return Buffer.concat(chunks);
+		size += value.byteLength;
+		if (size > DOCUMENT_MAX_BYTES) return undefined;
+		chunks.push(value);
 	}
+}
+
+/** Settles once `stream` has been let go of, without failing. */
+function letGo(stream: { cancel(): Promise<void> } | null | undefined): Promise<void> {
+	return (stream?.cancel() ?? Promise.resolve()).then(() => undefined, () => undefined);
 }
 
 /**
@@ -381,7 +403,7 @@ export class ClientDocuments {
 		let pending = this.#pending.get(clientId);
 		if (pending) return pending;
 		this.#fetches = this.#fetches.filter(at => at > now - 60_000);
-		if (this.#fetches.length >= FETCHES_PER_MINUTE || this.#open >= OPEN_MAX) {
+		if (this.#fetches.length >= FETCHES_PER_MINUTE) {
 			return { kind: "unavailable", why: "Chopin is reading too many app descriptions right now." };
 		}
 		this.#fetches.push(now);
@@ -390,22 +412,28 @@ export class ClientDocuments {
 		return fetching;
 	}
 
-	/** `work`, counted as open until it settles, whether or not anyone still waits for it. */
-	#held<T>(work: Promise<T>): Promise<T> {
+	/** A place for one lookup or connection, and how to give it back; undefined while all are taken. */
+	#place(): (() => void) | undefined {
+		if (this.#open >= OPEN_MAX) return undefined;
 		this.#open++;
-		let settled = () => {
+		let held = true;
+		return () => {
+			if (!held) return;
+			held = false;
 			this.#open--;
 		};
-		work.then(settled, settled);
-		return work;
 	}
 
-	#lookup(host: string): Promise<string[]> {
+	/** The open lookup of `host`, or a new one in a place of its own; undefined when none is free. */
+	#lookup(host: string): Promise<string[]> | undefined {
 		let open = this.#lookups.get(host);
 		if (open) return open;
-		let started = this.#held(this.#resolveHost(host));
+		let place = this.#place();
+		if (!place) return undefined;
+		let started = this.#resolveHost(host);
 		this.#lookups.set(host, started);
 		let ended = () => {
+			place();
 			if (this.#lookups.get(host) === started) this.#lookups.delete(host);
 		};
 		started.then(ended, ended);
@@ -413,11 +441,17 @@ export class ClientDocuments {
 	}
 
 	async #fetch(url: URL): Promise<Resolved> {
+		let busy: Resolved = {
+			kind: "unavailable",
+			why: "Chopin is reading too many app descriptions right now.",
+		};
 		let signal = AbortSignal.timeout(this.#timeoutMs);
 		let host = url.hostname;
+		let lookup = this.#lookup(host);
+		if (!lookup) return busy;
 		let addresses: string[];
 		try {
-			addresses = await until(this.#lookup(host), signal);
+			addresses = await until(lookup, signal);
 		} catch {
 			return { kind: "unavailable", why: `Chopin couldn't look up ${host}.` };
 		}
@@ -431,32 +465,46 @@ export class ClientDocuments {
 			...addresses.filter(address => !address.includes(":")),
 			...addresses.filter(address => address.includes(":")),
 		];
-		let response: Response | undefined;
 		for (let address of ordered) {
 			if (signal.aborted) break;
+			let place = this.#place();
+			if (!place) return busy;
+			let sent = this.#clock().getTime();
+			let connecting = this.#connect(url, address, signal);
+			let response: Response;
 			try {
-				response = await until(this.#held(this.#connect(url, address, signal)), signal);
-				break;
+				response = await until(connecting, signal);
 			} catch {
-				// Not reachable at this address: the next one may be.
+				// Not reachable at this address: the next one may be. One that answers after the
+				// deadline is let go of, and keeps its place until then.
+				connecting.then(late => void letGo(late.body).then(place), place);
+				continue;
 			}
+			let { resolved, ended } = await this.#read(url, response, signal, sent);
+			void ended.then(place);
+			return resolved;
 		}
-		if (!response) return { kind: "unavailable", why: `Chopin couldn't reach ${host}.` };
-		return this.#read(url, response, signal);
+		return { kind: "unavailable", why: `Chopin couldn't reach ${host}.` };
 	}
 
-	async #read(url: URL, response: Response, signal: AbortSignal): Promise<Resolved> {
-		// The body is let go of without waiting: ending it never holds up the answer.
-		let release = () => void response.body?.cancel().catch(() => undefined);
-		let refused = (why: string): Resolved => {
-			release();
-			return { kind: "refused", why: `The app's description at ${url.href} ${why}.` };
-		};
+	/**
+	 * What `response` says about `url`, and when its body has been read or let go of. The answer
+	 * never waits for that: a body that won't end keeps only its connection's place.
+	 */
+	async #read(
+		url: URL,
+		response: Response,
+		signal: AbortSignal,
+		sent: number,
+	): Promise<{ resolved: Resolved; ended: Promise<void> }> {
+		let ended: Promise<void> | undefined;
+		let answer = (resolved: Resolved) => ({ resolved, ended: ended ?? letGo(response.body) });
+		let refused = (why: string) =>
+			answer({ kind: "refused", why: `The app's description at ${url.href} ${why}.` });
 		let { status } = response;
 		if (status !== 200) {
 			if (status >= 500 || status === 429 || status === 408) {
-				release();
-				return { kind: "unavailable", why: `${url.host} answered ${status}.` };
+				return answer({ kind: "unavailable", why: `${url.host} answered ${status}.` });
 			}
 			return refused(
 				status >= 300 && status < 400
@@ -476,12 +524,18 @@ export class ClientDocuments {
 		if (Number(response.headers.get("content-length") ?? 0) > DOCUMENT_MAX_BYTES) {
 			return refused("is larger than 5 KiB");
 		}
+		let reader = response.body?.getReader();
 		let bytes: Uint8Array | undefined;
 		try {
-			bytes = await bounded(response, signal);
+			bytes = reader ? await bounded(reader, signal) : new Uint8Array();
 		} catch {
-			return { kind: "unavailable", why: `${url.host} didn't send the whole description in time.` };
+			ended = letGo(reader);
+			return answer({
+				kind: "unavailable",
+				why: `${url.host} didn't send the whole description in time.`,
+			});
 		}
+		ended = letGo(reader);
 		if (!bytes) return refused("is larger than 5 KiB");
 		let value: unknown;
 		try {
@@ -492,10 +546,10 @@ export class ClientDocuments {
 		let client = described(url.href, value);
 		if (typeof client === "string") return refused(client);
 		let now = this.#clock().getTime();
-		let fresh = freshFor(response.headers, now);
+		let fresh = freshFor(response.headers, now, sent);
 		this.#cache.delete(url.href);
 		if (fresh > 0) this.#cache.set(url.href, { client, until: now + fresh });
 		if (this.#cache.size > CACHED_DOCUMENTS) this.#cache.delete(this.#cache.keys().next().value!);
-		return { kind: "client", client };
+		return answer({ kind: "client", client });
 	}
 }
