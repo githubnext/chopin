@@ -232,6 +232,40 @@ describe("the GitHub client", () => {
 		}
 	});
 
+	it("revokes a user's token at GitHub with the App's own credentials, and takes one GitHub no longer knows as revoked", async () => {
+		let asked: Array<{ url: string; method: string; authorization: string | null; body: unknown }> =
+			[];
+		let answer = new Response(null, { status: 204 });
+		let client = new GitHubClient({
+			fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+				asked.push({
+					url: String(input),
+					method: init?.method ?? "GET",
+					authorization: new Headers(init?.headers).get("authorization"),
+					body: JSON.parse(String(init?.body)),
+				});
+				return answer.clone();
+			}) as typeof fetch,
+			endpoints: { api: "https://api.github.test" },
+		});
+		let input = { clientId: "Iv1.client", clientSecret: "secret", accessToken: "ghu_ended" };
+		await client.revokeToken(input);
+		expect(asked).toEqual([{
+			url: "https://api.github.test/applications/Iv1.client/token",
+			method: "DELETE",
+			authorization: `Basic ${Buffer.from("Iv1.client:secret").toString("base64")}`,
+			body: { access_token: "ghu_ended" },
+		}]);
+		// GitHub no longer knows it, as after an earlier revocation or its expiry: nothing is left.
+		answer = new Response(null, { status: 404 });
+		await client.revokeToken(input);
+		answer = new Response(null, { status: 422 });
+		await client.revokeToken(input);
+		// GitHub couldn't answer: its caller tries again.
+		answer = new Response(null, { status: 502 });
+		await expect(client.revokeToken(input)).rejects.toBeInstanceOf(GitHubError);
+	});
+
 	it("normalizes the user, installations and installation repositories", async () => {
 		let requests: Array<{ url: URL; authorization: string | null }> = [];
 		let client = new GitHubClient({

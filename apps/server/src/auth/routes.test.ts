@@ -69,6 +69,12 @@ class FakeGitHub implements GitHub {
 		return this.grant("ghu_route_refreshed", "ghr_route_refreshed");
 	}
 
+	revokedTokens: Array<Parameters<NonNullable<GitHub["revokeToken"]>>[0]> = [];
+
+	async revokeToken(input: Parameters<NonNullable<GitHub["revokeToken"]>>[0]): Promise<void> {
+		this.revokedTokens.push(input);
+	}
+
 	async user(_token: string): Promise<GitHubUser> {
 		return { id: "U_octocat", login: "octocat", avatarUrl: "https://avatars.test/octocat" };
 	}
@@ -300,7 +306,7 @@ describe("hosted authentication routes", () => {
 		let github = new FakeGitHub();
 		let router = new Router();
 		let revoked: string[] = [];
-		registerAuthRoutes(router, {
+		let auth = registerAuthRoutes(router, {
 			config: CONFIG,
 			storage,
 			github,
@@ -423,6 +429,13 @@ describe("hosted authentication routes", () => {
 		expect(logout!.status).toBe(204);
 		expect(revoked).toEqual([sessionId]);
 		expect(cookies(logout!)[0]).toContain("Max-Age=0");
+		// Its token is revoked at GitHub too, with the App's own credentials.
+		await auth.sessions.revocations();
+		expect(github.revokedTokens).toEqual([{
+			clientId: CONFIG.clientId,
+			clientSecret: "client-secret",
+			accessToken: "ghu_route_secret",
+		}]);
 		let gone = await router.handle(
 			new Request("https://chopin.test/api/session", {
 				headers: { cookie: sessionCookie },

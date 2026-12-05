@@ -139,6 +139,13 @@ export interface GitHub {
 		clientSecret?: string;
 		refreshToken: string;
 	}): Promise<GitHubTokenGrant>;
+	/**
+	 * Revokes a user's token at GitHub with the App's own credentials, so nobody can use it again;
+	 * one GitHub no longer knows is taken as revoked.
+	 */
+	revokeToken?(
+		input: { clientId: string; clientSecret: string; accessToken: string },
+	): Promise<void>;
 	user(token: string): Promise<GitHubUser>;
 	organizationMembership(
 		token: string,
@@ -585,6 +592,40 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 			grant_type: "refresh_token",
 			refresh_token: input.refreshToken,
 		}, true);
+	}
+
+	async revokeToken(input: {
+		clientId: string;
+		clientSecret: string;
+		accessToken: string;
+	}): Promise<void> {
+		let response: Response;
+		try {
+			response = await this.#fetch(
+				new URL(`/applications/${encodeURIComponent(input.clientId)}/token`, this.#endpoints.api),
+				{
+					method: "DELETE",
+					headers: {
+						accept: "application/vnd.github+json",
+						authorization: `Basic ${
+							Buffer.from(`${input.clientId}:${input.clientSecret}`).toString("base64")
+						}`,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({ access_token: input.accessToken }),
+					redirect: "error",
+					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+				},
+			);
+		} catch {
+			throw new GitHubError("GitHub token revocation is unavailable");
+		}
+		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
+		if (response.ok || response.status === 404 || response.status === 422) return;
+		throw new GitHubError(
+			"GitHub didn't revoke the token",
+			response.status >= 500 ? 502 : response.status,
+		);
 	}
 
 	async #token(parameters: Record<string, string>, refreshing: boolean): Promise<GitHubTokenGrant> {
