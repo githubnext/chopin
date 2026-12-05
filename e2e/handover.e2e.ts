@@ -1074,7 +1074,35 @@ async function arrange(
 	let machine = await pair(page, MACHINE);
 	await page.reload();
 	await ready(page);
-	// The line places the Planner on the pool machine as it polls.
+	await page.evaluate(async channel => {
+		let url = new URL(`/ws?channel=${encodeURIComponent(channel)}`, location.href);
+		url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+		let socket = new WebSocket(url);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				socket.addEventListener("open", () => resolve(), { once: true });
+				socket.addEventListener("error", reject, { once: true });
+			});
+			let ask = (kind: string) =>
+				new Promise<{ asked?: boolean }>((resolve, reject) => {
+					let rid = crypto.randomUUID();
+					let timeout = setTimeout(() => reject(new Error(`No response to ${kind}`)), 5_000);
+					let read = (event: MessageEvent<string>) => {
+						let frame = JSON.parse(event.data);
+						if (frame.rid !== rid) return;
+						clearTimeout(timeout);
+						socket.removeEventListener("message", read);
+						resolve(frame);
+					};
+					socket.addEventListener("message", read);
+					socket.send(JSON.stringify({ kind, rid, ts: 0 }));
+				});
+			await ask("plan:open");
+			if (!(await ask("chat:wake")).asked) throw new Error("Planner wasn't requested");
+		} finally {
+			socket.close();
+		}
+	}, room);
 	expect((await machine.poll([])).planners).toEqual([
 		{ id: room, url: expect.stringContaining(ORIGIN) },
 	]);
