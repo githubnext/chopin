@@ -26,7 +26,8 @@
 		"design:behavior": "bun node_modules/@playwright/test/cli.js test --config e2e/design/behavior.config.ts",
 		"diagrams:test": "bun node_modules/@playwright/test/cli.js test --config e2e/diagram-gallery/playwright.config.ts",
 		"design:browser": "bun scripts/design-browser.ts",
-		"verify:agents": "bun scripts/verify-agents.ts"
+		"verify:agents": "bun scripts/verify-agents.ts",
+		"verify:imds-pins": "bun scripts/verify-imds-pins.ts"
 	},
 	"devDependencies": {
 		"@axe-core/playwright": "4.13.0",
