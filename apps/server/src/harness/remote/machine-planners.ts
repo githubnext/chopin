@@ -182,13 +182,18 @@ export class MachinePlanners {
 	 * `MachineError`, or a terminal `GitHubTokenError` (401) when its person has no sign-in.
 	 */
 	async current(holder: MachineGrant): Promise<StoredMachine> {
-		let stored = await this.#auth.machines.current(holder.machine.id);
-		if (!sameToken(stored, holder.machine.tokenHash)) throw new MachineError("machine-revoked");
+		let stored = await this.#currentMachine(holder.machine);
 		let person = holder.requester;
 		if (!await this.#machineMay(stored, "planner-link", holder.channelId, person)) {
 			throw new MachineError("machine-revoked");
 		}
 		await this.#signIn(person);
+		return stored;
+	}
+
+	async #currentMachine(machine: StoredMachine): Promise<StoredMachine> {
+		let stored = await this.#auth.machines.current(machine.id);
+		if (!sameToken(stored, machine.tokenHash)) throw new MachineError("machine-revoked");
 		return stored;
 	}
 
@@ -308,6 +313,7 @@ export class MachinePlanners {
 	async login(holder: Holder): Promise<string | undefined> {
 		if (!this.#auth.machines.durable) return undefined;
 		let { machine, requester } = holder;
+		await this.#currentMachine(machine);
 		let key = delegationKey(machine.id, machine.tokenHash);
 		let group = this.#delegations.get(key);
 		if (!group) {
@@ -324,7 +330,17 @@ export class MachinePlanners {
 			if (id) void this.#end(group, id);
 			break;
 		}
-		let created = this.#delegate(group, requester);
+		let scope = group;
+		let created = this.#delegate(scope, requester).then(async id => {
+			try {
+				await this.#currentMachine(machine);
+				if (this.#delegations.get(key) !== scope) throw new MachineError("machine-revoked");
+				return id;
+			} catch (error) {
+				await this.#end(scope, id);
+				throw error;
+			}
+		});
 		logins.set(requester, created);
 		void created.catch(() => {
 			if (logins.get(requester) === created) logins.delete(requester);

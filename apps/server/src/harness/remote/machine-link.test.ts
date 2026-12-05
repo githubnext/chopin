@@ -671,6 +671,36 @@ describe("a pool machine's Planner", () => {
 		}
 	});
 
+	it("does not hand out a Planner login after its machine token was replaced", async () => {
+		let { machines, sessions, planners, pair } = await machineServer({ persistent: true });
+		let { machine } = await pair("member", "U_member");
+		let holder = { machine, requester: "U_member" };
+		let delegate = sessions.delegate.bind(sessions);
+		let reached = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		sessions.delegate = async (...args) => {
+			sessions.delegate = delegate;
+			reached.resolve();
+			await release.promise;
+			return delegate(...args);
+		};
+		try {
+			let old = planners.login(holder).then(id => id, error => error);
+			await reached.promise;
+			let replacement = await machines.issueToken({ ...machine, tokenIssuedAt: new Date(0) });
+			if (!("token" in replacement)) throw new Error("the replacement token was not issued");
+			let next = await machines.authenticate(replacement.token);
+			let fresh = await planners.login({ machine: next, requester: "U_member" });
+			release.resolve();
+			expect(await old).toMatchObject({ code: "machine-revoked" });
+			await expect(planners.login(holder)).rejects.toMatchObject({ code: "machine-revoked" });
+			expect(sessions.isLive(fresh!)).toBe(true);
+		} finally {
+			release.resolve();
+			sessions.delegate = delegate;
+		}
+	});
+
 	it("refuses, in a new process too, a credential that expired, was withdrawn, or whose machine ended", async () => {
 		let { pair, credential, channel, machines, sessions, storage, auth, planners, time, lease } =
 			await machineServer();
