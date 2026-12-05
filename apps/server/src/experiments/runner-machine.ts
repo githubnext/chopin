@@ -878,7 +878,8 @@ export function step(
 				break;
 			}
 			// A Planner read back that hasn't attached again by the deadline: its copy is ended again,
-			// so its document's next turn may start here.
+			// so its document's next turn may start here. Its people are told if its last turn wasn't
+			// known saved, as for a machine lost, since what it hadn't saved goes with the copy.
 			if (
 				state.planner === "starting" && state.restoredAt !== undefined
 				&& now - state.restoredAt
@@ -886,7 +887,7 @@ export function step(
 			) {
 				delete state.restoredAt;
 				delete state.reported;
-				stop(false);
+				stop(!state.saved);
 			}
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
 				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined
