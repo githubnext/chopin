@@ -22,8 +22,8 @@ test.skipIf(!url)(
 				instruction: { userId, handle: "octocat", text: "Review the notes." },
 			};
 			let store = storage.systemInstructions;
-			expect(await store.keep(lease, row, 10)).toBe("kept");
-			expect(await store.keep(lease, row, 10)).toBe("kept");
+			expect(await store.keep(lease, row, 10)).toEqual({ result: "kept", expired: false });
+			expect(await store.keep(lease, row, 10)).toEqual({ result: "kept", expired: false });
 			let claim = {
 				channelId,
 				before: new Date(now + 1),
@@ -39,8 +39,21 @@ test.skipIf(!url)(
 			await store.settle(successor, channelId, row.id, "new-claim", true);
 			expect(await store.claim(successor, claim)).toBeUndefined();
 			expect(await store.seen(channelId, row.id, claim.now)).toBe(true);
+			await store.keep(successor, row, 10);
+			expect(await store.claim(successor, claim)).toBeUndefined();
+			let repeated = { ...row, id: "review-again", queuedAt: new Date(now + 2) };
+			expect(await store.keep(successor, repeated, 10)).toEqual({ result: "kept", expired: false });
+			expect(
+				await store.claim(successor, {
+					...claim,
+					before: new Date(now + 3),
+					now: new Date(now + 3),
+				}),
+			).toEqual(
+				repeated,
+			);
 			await storage.channels.archive({ id: channelId, now: claim.now, lease: successor });
-			expect(await store.seen(channelId, row.id, claim.now)).toBe(false);
+			expect(await store.seen(channelId, repeated.id, claim.now)).toBe(false);
 		} finally {
 			await storage.close();
 		}

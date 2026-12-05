@@ -83,6 +83,14 @@ export class SystemTurns {
 	}
 }
 
+export function mayInvokeSystem(
+	creator: string,
+	holder: string | undefined,
+	requester: string,
+): boolean {
+	return requester === creator || requester === holder;
+}
+
 export async function invokeRouted(
 	route: InvocationRoute,
 	input: PlannerInvocation,
@@ -102,8 +110,7 @@ export async function invokeRouted(
 			focus = { channelId: child.id, title: child.title };
 		}
 		if (
-			input.system && input.user.id !== root.createdBy
-			&& input.user.id !== route.plannerAccount(rootId)
+			input.system && !mayInvokeSystem(root.createdBy, route.plannerAccount(rootId), input.user.id)
 		) {
 			console.warn(`[mcp] @${input.user.login} may not start a system turn on ${rootId}`);
 			return "system-turn-forbidden";

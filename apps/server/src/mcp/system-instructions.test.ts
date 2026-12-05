@@ -45,6 +45,11 @@ test("a sleeping Planner keeps automatic instructions and delivers only those be
 		expect(delivered).toEqual(["First instruction"]);
 		await next.requested(id, new Date(++time));
 		expect(delivered).toEqual(["First instruction", "Later instruction"]);
+		available = false;
+		expect(await keep("First instruction")).toBe("kept");
+		available = true;
+		await next.requested(id, new Date(++time));
+		expect(delivered).toEqual(["First instruction", "Later instruction", "First instruction"]);
 	} finally {
 		await Service.close(room.plan);
 	}

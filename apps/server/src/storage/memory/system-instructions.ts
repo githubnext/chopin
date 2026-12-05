@@ -19,16 +19,24 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 
 	async keep(lease: Lease, input: PendingSystemInstruction, limit: number) {
 		this.deps.assertLease(lease);
-		if (!this.deps.live(input.channelId)) return "closed" as const;
+		if (!this.deps.live(input.channelId)) return { result: "closed" as const, expired: false };
 		let rows = this.#rooms.get(input.channelId) ?? new Map<string, Row>();
 		this.#rooms.set(input.channelId, rows);
+		let expired = false;
 		for (let [key, row] of rows) {
-			if (row.input.expiresAt <= input.queuedAt) rows.delete(key);
+			if (row.input.expiresAt > input.queuedAt) continue;
+			if (!row.delivered) expired = true;
+			rows.delete(key);
 		}
-		if (rows.has(input.key)) return "kept" as const;
-		if ([...rows.values()].filter(row => !row.delivered).length >= limit) return "full" as const;
+		let same = rows.get(input.key);
+		if (same && (!same.delivered || same.input.id === input.id)) {
+			return { result: "kept" as const, expired };
+		}
+		if ([...rows.values()].filter(row => !row.delivered).length >= limit) {
+			return { result: "full" as const, expired };
+		}
 		rows.set(input.key, { input: structuredClone(input) });
-		return "kept" as const;
+		return { result: "kept" as const, expired };
 	}
 
 	async seen(channelId: string, id: string, now: Date) {
@@ -65,12 +73,16 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 
 	async expire(lease: Lease, now: Date) {
 		this.deps.assertLease(lease);
+		let expired = new Set<string>();
 		for (let [channelId, rows] of this.#rooms) {
 			for (let [key, row] of rows) {
-				if (row.input.expiresAt <= now) rows.delete(key);
+				if (row.input.expiresAt > now) continue;
+				if (!row.delivered) expired.add(channelId);
+				rows.delete(key);
 			}
 			if (!rows.size) this.#rooms.delete(channelId);
 		}
+		return [...expired];
 	}
 
 	forget(channelId: string) {

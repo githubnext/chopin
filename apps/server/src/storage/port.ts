@@ -1392,7 +1392,7 @@ export interface SystemInstructionStore {
 		lease: Lease,
 		input: PendingSystemInstruction,
 		limit: number,
-	): Promise<"kept" | "full" | "closed">;
+	): Promise<{ result: "kept" | "full" | "closed"; expired: boolean }>;
 	seen(channelId: string, id: string, now: Date): Promise<boolean>;
 	claim(lease: Lease, input: {
 		channelId: string;
@@ -1408,7 +1408,7 @@ export interface SystemInstructionStore {
 		token: string,
 		delivered: boolean,
 	): Promise<void>;
-	expire(lease: Lease, now: Date): Promise<void>;
+	expire(lease: Lease, now: Date): Promise<readonly string[]>;
 }
 
 /** The complete durable boundary. No provider-specific primitive crosses it. */

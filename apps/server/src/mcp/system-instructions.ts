@@ -26,17 +26,24 @@ export class PendingSystemInstructions {
 		return this.deps.store.seen(channelId, entryId, this.deps.now());
 	}
 
-	keep(input: Pick<PendingSystemInstruction, "channelId" | "id" | "instruction">, keyed: boolean) {
+	async keep(
+		input: Pick<PendingSystemInstruction, "channelId" | "id" | "instruction">,
+		keyed: boolean,
+	) {
 		let queuedAt = this.deps.now();
 		let key = keyed
 			? input.id
 			: createHash("sha256").update(JSON.stringify(input.instruction)).digest("hex");
-		return this.deps.store.keep(this.deps.lease(), {
+		let { result, expired } = await this.deps.store.keep(this.deps.lease(), {
 			...input,
 			key,
 			queuedAt,
 			expiresAt: new Date(queuedAt.getTime() + TTL_MS),
 		}, CAPACITY);
+		if (expired) {
+			console.info(`chopin: automatic Planner instructions expired document=${input.channelId}`);
+		}
+		return result;
 	}
 
 	requested(channelId: string, at: Date): Promise<void> {
@@ -96,6 +103,8 @@ export class PendingSystemInstructions {
 		for (let [channelId, at] of this.#after) {
 			if (at.getTime() + TTL_MS <= now.getTime()) this.#after.delete(channelId);
 		}
-		await this.deps.store.expire(this.deps.lease(), now);
+		for (let channelId of await this.deps.store.expire(this.deps.lease(), now)) {
+			console.info(`chopin: automatic Planner instructions expired document=${channelId}`);
+		}
 	}
 }
