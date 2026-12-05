@@ -4354,7 +4354,12 @@ test("a build's credential gets a token for Chopin's tools only on the machine i
 		"implementation",
 	);
 	let ask = (server: typeof before) =>
-		server.request("/api/connector/mcp-token", { run: runToken }, undefined, connection.machineToken);
+		server.request(
+			"/api/connector/mcp-token",
+			{ run: runToken },
+			undefined,
+			connection.machineToken,
+		);
 	builds.set(key, { repository: "org/repo", starter: "bob", machineId: connection.machine });
 	expect((await ask(before)).status).toBe(200);
 	// Taken back from its machine, the build waits in the line again, though the connection it was
