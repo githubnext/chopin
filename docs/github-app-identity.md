@@ -84,7 +84,7 @@ You need the following:
 
 GitHub recommends storing the App's private key in a key vault and making it sign-only ([best practices for creating a GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app)). With `GITHUB_APP_KEY_VAULT_KEY` set, Chopin sends Key Vault the SHA-256 of each App token it signs, and Key Vault signs it. The key never leaves the vault, so someone who takes over the server can act as the App only while they hold the server, and can't carry the key away.
 
-You need a Key Vault that uses Azure role-based access control, and a managed identity on the host that runs Chopin (an Azure VM, App Service or Container Apps).
+You need a Key Vault that uses Azure role-based access control, and a managed identity on the host that runs Chopin (an Azure VM, App Service, or Container Apps).
 
 1. Generate and check the private key (steps 1 to 4 above).
 2. Import it into the vault as a key that can only sign, then delete every local copy:
