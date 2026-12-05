@@ -2446,17 +2446,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let now = auth.clock().getTime();
 		let attached = () => options.attachments?.();
 		// Someone uses the document again: it is open, its Planner waits on a question, works, or starts
-		// a turn, or someone asked for it since it was judged unused.
+		// a turn, or someone asked for it since it was judged unused. Or a turn it ran meanwhile left
+		// files it hasn't saved, which keep it as they would have at the first check.
 		let usedAgain = (documentId: string) =>
 			inUse.has(documentId) || !!options.documentOpen?.(documentId)
 			|| !!attached()?.waiting(documentId) || !!attached()?.busy(documentId)
-			|| !!attached()?.starting(documentId);
-		for (let [documentId, seen] of inUse) {
+			|| !!attached()?.starting(documentId) || unsavedOnRunner(documentId);
+		// The documents in use as the sweep starts, each judged on when it was last used as it is reached:
+		// one kept and put back in use meanwhile isn't judged again in this sweep.
+		for (let documentId of Array.from(inUse.keys())) {
+			let seen = inUse.get(documentId);
+			if (seen === undefined) continue;
 			if (
 				options.documentOpen?.(documentId) || attached()?.waiting(documentId)
 				|| attached()?.busy(documentId) || attached()?.starting(documentId)
 			) {
-				inUse.set(documentId, now);
+				inUse.set(documentId, auth.clock().getTime());
 				continue;
 			}
 			// One first used while those were read waits for the next sweep.
@@ -2470,7 +2475,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A document used again before its stop is decided is kept, and judged again only after
 			// another idle time: a turn asked of its attached Planner doesn't put it back in use itself.
 			let keep = () => {
-				if (!inUse.has(documentId)) inUse.set(documentId, now);
+				if (!inUse.has(documentId)) inUse.set(documentId, auth.clock().getTime());
 			};
 			// Its runner is released once nothing of it is left to do there, without waiting out the
 			// release time: nobody uses it. A turn begins only under the pool lock, so a document used

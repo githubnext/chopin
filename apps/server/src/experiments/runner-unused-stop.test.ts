@@ -199,6 +199,9 @@ describe("an unused document's Planner stop, racing a turn", () => {
 					(error: Error) => error.message,
 				);
 				let { turn: id } = await link.next("turn");
+				// The machine's label takes a minute to read, so the Planner is kept a minute after the
+				// sweep began.
+				env.advance(60_000);
 				read.release();
 				await sweep;
 				link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
@@ -220,13 +223,58 @@ describe("an unused document's Planner stop, racing a turn", () => {
 					if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
 					return withdraw(machineId, channelId);
 				}) as never;
-				// Not stopped before another idle time has passed since the sweep kept it.
+				// Not stopped before another idle time has passed since the sweep kept it, not since it began.
 				env.advance(IDLE_MS - 2_000);
 				await env.runtime.sweep();
 				expect(withdrawn).toBe(0);
 				env.advance(3_000);
 				await env.runtime.sweep();
 				expect(withdrawn).toBeGreaterThan(0);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"keeps a Planner whose turn ran and ended unsaved while the sweep judged its document",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { machine, link } = await plannerAndBuild(env);
+				let started = link.next("start").then(start =>
+					link.send({ type: "started", session: start.session })
+				);
+				let session = await env.server.links.at(-1)!.startSession("s1", {
+					channelId: env.channel.id,
+					isolated: false,
+				});
+				await started;
+				env.advance(IDLE_MS + 1_000);
+				let read = holdMachineRead(env, machine.id, "stopPlanners");
+				let sweep = env.runtime.sweep();
+				await read.held;
+				let handle = await session.doPromptTurn({
+					prompt: "work",
+					skills: [],
+					tools: [],
+					emit: () => {},
+				});
+				let { turn: id } = await link.next("turn");
+				link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
+				await handle.done;
+				// The turn is over and its files aren't saved yet when the stop would be decided.
+				let withdrawn = 0;
+				let credentials = env.storage.plannerCredentials;
+				let withdraw = credentials.deleteForMachine.bind(credentials);
+				credentials.deleteForMachine = (async (machineId: string, channelId: string) => {
+					if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
+					return withdraw(machineId, channelId);
+				}) as never;
+				read.release();
+				await sweep;
+				expect(withdrawn).toBe(0);
 			} finally {
 				await env.cleanup();
 			}
