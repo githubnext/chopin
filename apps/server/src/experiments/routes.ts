@@ -5343,7 +5343,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function runnerTurnStart(
 		documentId: string,
 		start: TurnStart,
-	): Promise<"held" | "unrecorded" | undefined> {
+	): Promise<"held" | "unrecorded" | { unsent: () => Promise<void> } | undefined> {
 		// Its OS is fixed before any turn of it starts, wherever it runs, and before its runner's step
 		// reads what the document needs (`turn-begin` observes it): a runner of an OS chosen just
 		// before closes, and the turn waits for one of the OS it keeps. One whose OS can't be fixed
@@ -5357,26 +5357,50 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let begun = await connections.locked("pool", async () => {
 			let machineId = attachedRunner(documentId);
 			if (machineId === undefined) return undefined;
-			return { machineId, effects: await runnerEvent(machineId, { type: "turn-begin" }) };
+			let effects = await runnerEvent(machineId, { type: "turn-begin", turn: start.turn });
+			return { machineId, effects };
 		});
 		if (!begun) return undefined;
 		if (!begun.effects) return "unrecorded";
 		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
 		let { machineId } = begun;
-		let recorded = await plannerRecord(
-			machineId,
-			start.kind === "planner"
-				? from => ({ n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} })
-				// A job's files are unsaved from its start: the Planner is, until the job says they are saved.
-				: from => ({
-					...from ?? { n: 0 },
-					jobs: { ...from?.jobs, [start.session]: start.turn },
-				}),
-		).catch(error => {
+		let before: PlannerTurnRecord | undefined;
+		let rollback = () =>
+			connections.locked("pool", async () => {
+				if (runnerDocument(runnerOf(machineId)) === documentId) {
+					await runnerEvent(machineId, { type: "turn-unsent", turn: start.turn });
+				}
+			});
+		let recorded = await plannerRecord(machineId, from => {
+			before = from;
+			return start.kind === "planner"
+				? { n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} }
+				: { ...from ?? { n: 0 }, jobs: { ...from?.jobs, [start.session]: start.turn } };
+		}).catch(error => {
 			console.error("chopin: could not record a pool runner's turn starting -", error);
 			return false;
 		});
-		return recorded ? undefined : "unrecorded";
+		if (!recorded) {
+			await rollback();
+			return "unrecorded";
+		}
+		return {
+			async unsent() {
+				let restored = await plannerRecord(machineId, from => {
+					if (start.kind === "planner") {
+						if (from?.turn !== start.turn) return undefined;
+						return { n: from.n, turn: before?.turn, saved: before?.saved, jobs: from.jobs };
+					}
+					if (from?.jobs[start.session] !== start.turn) return undefined;
+					let jobs = { ...from.jobs };
+					let previous = before?.jobs[start.session];
+					if (previous === undefined) delete jobs[start.session];
+					else jobs[start.session] = previous;
+					return { ...from, jobs };
+				});
+				if (restored) await rollback();
+			},
+		};
 	}
 	/**
 	 * A document's attached Planner's client said whether its last turn, `turn`, is saved

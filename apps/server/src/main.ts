@@ -2875,7 +2875,7 @@ function listen(): Server<SocketData> {
 								? refusalWords("runner-moving")
 								: said === "unrecorded"
 								? refusalWords("turn-unrecorded")
-								: undefined;
+								: said;
 						},
 						flushed: (channelId, turn, flushed) =>
 							void experiments?.runnerFlushed(channelId, turn, flushed),

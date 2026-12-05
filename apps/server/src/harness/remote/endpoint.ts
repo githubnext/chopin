@@ -49,6 +49,7 @@ import type {
 	LinkSocket,
 	PlannerSaving,
 	PlannerTurnId,
+	TurnAdmission,
 	TurnStart,
 } from "./link";
 import type { MachineGrant } from "./machine-planners";
@@ -125,7 +126,7 @@ export type AgentHooks = {
 	 * Why a document's attached Planner doesn't start turn `turn` now (its pool runner closes);
 	 * nothing when it may (`LinkOptions.turnHeld`).
 	 */
-	turnHeld?: (channelId: string, start: TurnStart) => Promise<string | undefined>;
+	turnHeld?: (channelId: string, start: TurnStart) => Promise<TurnAdmission>;
 	/**
 	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
 	 * (`LinkOptions.flushed`).

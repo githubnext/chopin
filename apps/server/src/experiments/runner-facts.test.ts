@@ -142,6 +142,7 @@ const STATE_FIELDS: Record<keyof RunnerState, true> = {
 	turnAsked: true,
 	turnEndedAt: true,
 	idleSince: true,
+	unsentTurn: true,
 	pending: true,
 	copies: true,
 	stopping: true,
