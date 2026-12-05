@@ -38,6 +38,12 @@ function fakeApp(): GitHubApp {
 			expiresAt: Date.now() + 3_600_000,
 			permissions,
 		}),
+		writeToken: async (_i, _r, permissions) => ({
+			token: `ghs_${++n}`,
+			expiresAt: Date.now() + 3_600_000,
+			permissions,
+		}),
+		repositoryNumber: async () => 4321,
 		revoke: async () => {},
 		account: async (_t, login) => ({ login, id: 1, nodeId: `U_${login}` }),
 		canPush: async () => true,

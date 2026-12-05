@@ -2,7 +2,7 @@
 
 This guide explains how to configure Chopin's GitHub App identity (`GITHUB_APP_ID` and its key) so pool runners authenticate to GitHub as Chopin's bot instead of personal accounts. It is for deployment operators who have already registered a GitHub App. To create the App first, see [Register the GitHub App](self-hosting.md#register-the-github-app); for browser user sign-in, see [Authentication and authorization](authentication.md).
 
-Builds, investigations, and remote Planners on pool runners connect to GitHub as `APP_SLUG[bot]`. Before each launch, Chopin verifies that the requester is admitted and can push to the repository, mints a 1-hour GitHub App installation token scoped to that single repository, and revokes it at GitHub when the run ends, its Planner leaves, or its runner is retired. Pull requests (PRs) and commits credit the requester.
+Builds, investigations, and remote Planners on pool runners connect to GitHub as `APP_SLUG[bot]`. Before each launch, Chopin verifies that the requester is admitted and can push to the repository, mints a 1-hour GitHub App installation token scoped to that single repository, and revokes it at GitHub when the run ends, its Planner leaves, or its runner is retired. The token names the repository by the GitHub ID Chopin recorded for the document, never by a name the machine sends, and holds only what a launch needs (see [Permissions](#permissions)). Pull requests (PRs) and commits credit the requester.
 
 ## Permissions
 
@@ -166,13 +166,13 @@ Every Planner, build, and investigation on a pool VM runs as an isolated **guest
 
 If Chopin can't mint an App token, the launch never starts and never falls back to a personal token. The following table lists the refusal codes:
 
-| Code                   | Cause                                                                                         | Fix                                                                                                                           |
-| ---------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `no-grant`             | `GITHUB_APP_ID` or the App's key is missing on the server.                                    | Complete [Set it up](#set-it-up).                                                                                             |
-| `app-cannot-push`      | The App isn't installed on the repo, is suspended, lacks permissions, or has a wrong slug.    | Install the App, approve permission updates, or fix `GITHUB_APP_SLUG`.                                                        |
-| `starter-cannot-push`  | The requester lacks write access, changed GitHub accounts, or failed admission.               | Grant repository write access and retry.                                                                                      |
-| `repository-forbidden` | A legacy non-pool machine requested a repository check (`purpose: "check"`).                  | Use a server-owned pool VM instead.                                                                                           |
-| `run-unknown`          | The run ended, waits in the line, moved to another runner, or targets a different repository. | If the run waits in the line, nothing: Chopin places it on a machine, which then gets its token. If it ended, start it again. |
+| Code                   | Cause                                                                                                                                                        | Fix                                                                                                                                           |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no-grant`             | `GITHUB_APP_ID` or the App's key is missing on the server.                                                                                                   | Complete [Set it up](#set-it-up).                                                                                                             |
+| `app-cannot-push`      | The App isn't installed on the repo, is suspended, lacks permissions, or has a wrong slug. Or the repo was deleted, or its name now belongs to another repo. | Install the App, approve permission updates, or fix `GITHUB_APP_SLUG`. For a deleted or replaced repo, start a document in the repo you mean. |
+| `starter-cannot-push`  | The requester lacks write access, changed GitHub accounts, or failed admission.                                                                              | Grant repository write access and retry.                                                                                                      |
+| `repository-forbidden` | A legacy non-pool machine requested a repository check (`purpose: "check"`).                                                                                 | Use a server-owned pool VM instead.                                                                                                           |
+| `run-unknown`          | The run ended, waits in the line, moved to another runner, or targets a different repository.                                                                | If the run waits in the line, nothing: Chopin places it on a machine, which then gets its token. If it ended, start it again.                 |
 
 Under `AUTH_MODE=local`, Chopin never mints machine GitHub tokens.
 

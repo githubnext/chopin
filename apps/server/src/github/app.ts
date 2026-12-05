@@ -12,6 +12,12 @@ import type { GitHubTeamIds, Repository } from "./client";
 /** GitHub's permission names and levels, as its installation endpoints use them. */
 export type AppPermissions = Record<string, "read" | "write">;
 
+/**
+ * Permissions that only read. Any part of Chopin may mint a token with these for itself; a token
+ * that can write is minted by the signer alone (`AppSigner`), for one launch's repository.
+ */
+export type ReadPermissions = Record<string, "read">;
+
 export type AppInstallation = {
 	id: string;
 	suspended: boolean;
@@ -31,12 +37,28 @@ export type GitHubAccount = { login: string; id: number; nodeId: string; name?: 
 export interface GitHubApp {
 	/** The App's installation that covers `owner/name`, or none. */
 	installation(owner: string, name: string): Promise<AppInstallation | undefined>;
-	/** A token of `installation` for the one repository `name` with exactly `permissions`. */
+	/** A token of `installation` for the one repository `name` with exactly `permissions`, all reads. */
 	token(
 		installation: string,
 		name: string,
+		permissions: ReadPermissions,
+	): Promise<InstallationToken>;
+	/**
+	 * A token of `installation` for the one repository GitHub numbers `repository`, with exactly
+	 * `permissions`, which may write. Only the signer (`AppSigner`) asks for one.
+	 */
+	writeToken(
+		installation: string,
+		repository: number,
 		permissions: AppPermissions,
 	): Promise<InstallationToken>;
+	/** GitHub's number for `owner/name` while its node ID is still `nodeId`. */
+	repositoryNumber(
+		installation: string,
+		owner: string,
+		name: string,
+		nodeId: string,
+	): Promise<number | undefined>;
 	/** Gives an installation token back before it expires. */
 	revoke(token: string): Promise<void>;
 	/** A GitHub account by login, read with `token`; none when there is no such account. */
@@ -234,14 +256,74 @@ export class GitHubAppClient implements GitHubApp {
 	async token(
 		installation: string,
 		name: string,
+		permissions: ReadPermissions,
+	): Promise<InstallationToken> {
+		if (Object.values(permissions).some(level => level !== "read")) {
+			throw new TypeError("A token that can write is minted by the signer alone");
+		}
+		return (await this.#mint(installation, { repositories: [name], permissions })).minted;
+	}
+
+	/**
+	 * A token of `installation` for the one repository GitHub numbers `repository`, with exactly
+	 * `permissions`: what `AppSigner` alone asks for. GitHub's answer must name that repository and
+	 * no other; a token that names any other is given back and refused.
+	 */
+	async writeToken(
+		installation: string,
+		repository: number,
 		permissions: AppPermissions,
 	): Promise<InstallationToken> {
+		let { minted, repositories } = await this.#mint(installation, {
+			repository_ids: [repository],
+			permissions,
+		});
+		if (repositories.length !== 1 || repositories[0] !== repository) {
+			await this.revoke(minted.token).catch(() => {});
+			throw new GitHubError("GitHub returned a token for another repository");
+		}
+		return minted;
+	}
+
+	/**
+	 * GitHub's number for `owner/name`, read with a token of `installation` that only reads metadata,
+	 * given back at once, while its node ID is still `nodeId`: undefined where it isn't, as when the
+	 * name now belongs to another repository, or where there's no such repository.
+	 */
+	async repositoryNumber(
+		installation: string,
+		owner: string,
+		name: string,
+		nodeId: string,
+	): Promise<number | undefined> {
+		let reader = await this.token(installation, name, { metadata: "read" });
+		try {
+			let response = await this.#request(
+				`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+				reader.token,
+				{ missing: true },
+			);
+			if (!response) return undefined;
+			let item = record(await response.json().catch(() => undefined));
+			if (!item || !isId(item.id) || typeof item.node_id !== "string") {
+				throw new GitHubError("GitHub returned an invalid repository");
+			}
+			return item.node_id === nodeId ? item.id : undefined;
+		} finally {
+			await this.revoke(reader.token).catch(() => {});
+		}
+	}
+
+	async #mint(
+		installation: string,
+		body: Record<string, unknown>,
+	): Promise<{ minted: InstallationToken; repositories: number[] }> {
 		let response;
 		try {
 			response = await this.#request(
 				`/app/installations/${encodeURIComponent(installation)}/access_tokens`,
 				await this.jwt(),
-				{ body: { repositories: [name], permissions } },
+				{ body },
 			);
 		} catch (error) {
 			// The installation is gone, or no longer the App's: it is asked for again next time.
@@ -261,7 +343,13 @@ export class GitHubAppClient implements GitHubApp {
 		if (!item || typeof item.token !== "string" || !item.token || Number.isNaN(expiresAt)) {
 			throw new GitHubError("GitHub returned an invalid installation token");
 		}
-		return { token: item.token, expiresAt, permissions: levels(item.permissions) };
+		let repositories = Array.isArray(item.repositories)
+			? item.repositories.map(entry => record(entry)?.id).filter(isId)
+			: [];
+		return {
+			minted: { token: item.token, expiresAt, permissions: levels(item.permissions) },
+			repositories,
+		};
 	}
 
 	/**

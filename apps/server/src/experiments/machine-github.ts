@@ -10,7 +10,9 @@ import { MachineError, sameToken } from "../auth/machines";
 import type { Machines } from "../auth/machines";
 import type { IssuedTokens } from "./issued-tokens";
 import type { MachineMay } from "./machine-may";
+import { SignerRefusal } from "../github/app-signer";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
+import type { AppSigner, SignerRepository } from "../github/app-signer";
 import { machineUser } from "../storage/model";
 import type { StoredMachine } from "../storage/model";
 
@@ -53,6 +55,10 @@ export type LaunchGitHub = {
 	machines: Pick<Machines, "current">;
 	/** The App acting as itself; without it no installation token can be minted. */
 	app?: GitHubApp;
+	/** What mints the token a machine is handed, with the App: given wherever `app` is. */
+	signer?: Pick<AppSigner, "mint">;
+	/** The repository a document works in, as Chopin recorded it. */
+	repository?: (documentId: string) => Promise<SignerRepository | undefined>;
 	/** The App's slug, whose bot `<slug>[bot]` the tokens act as. */
 	slug: string;
 	run(id: string, document: string | undefined): Promise<LaunchRun | undefined>;
@@ -259,8 +265,14 @@ export async function launchGitHubToken(
 	}
 	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : undefined);
 	if (starterId === undefined) fail("invalid-request");
-	let documentId = run ? run.documentId : request.document;
-	if (!await deps.machineMay(machine.id, "github-token", documentId, starterId)) {
+	if (
+		!await deps.machineMay(
+			machine.id,
+			"github-token",
+			run ? run.documentId : request.document,
+			starterId,
+		)
+	) {
 		if (!run) notPlaced();
 		fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}
@@ -280,11 +292,30 @@ export async function launchGitHubToken(
 	if (deps.admitted) {
 		refuseUnadmitted(await deps.admitted(starter), login, `a token for ${repository}`);
 	}
-	let minted = await app.token(
-		installation.id,
-		name,
+	let documentId = run ? run.documentId : request.document;
+	let recorded = documentId ? await deps.repository?.(documentId) : undefined;
+	if (
+		!recorded || `${recorded.owner}/${recorded.name}`.toLowerCase() !== repository.toLowerCase()
+	) {
+		fail(
+			"run-unknown",
+			`Chopin has no document of this machine's work in ${repository}, so it gets no token there.`,
+		);
+	}
+	let signer = deps.signer;
+	if (!signer) {
+		fail(
+			"no-grant",
+			`This Chopin has no GitHub App key, so it gives no machine a token for ${repository}.`,
+		);
+	}
+	let minted = await signer.mint(
+		{ kind: "machine", repository: recorded },
 		launchPermissions(wanted, installation.permissions, !!deps.workflowEdits?.(repository)),
-	);
+	).catch((error: unknown) => {
+		if (error instanceof SignerRefusal) fail("app-cannot-push", error.message);
+		throw error;
+	});
 	// Kept before anything else is awaited, so the end of its run, whenever it comes, finds it.
 	deps.issued?.add({
 		token: minted.token,
