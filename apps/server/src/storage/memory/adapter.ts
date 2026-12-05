@@ -21,6 +21,7 @@ import { MemoryRepositoryLoginStore } from "./repository-logins";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
 import { MemoryAllowedTeamStore } from "./allowed-teams";
+import { MemoryDocumentRefStore } from "./document-refs";
 import { MemoryGitHubRefusalStore } from "./github-refusals";
 import { MemoryOAuthStore } from "./oauth";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
@@ -93,6 +94,7 @@ import type {
 	DecisionAnswerStore,
 	DecisionInboxStore,
 	DeferredTurnStore,
+	DocumentRefStore,
 	DocumentVersionStore,
 	GitHubRefusalStore,
 	ImageStore,
@@ -359,6 +361,11 @@ export class MemoryStorage implements StorageAdapter {
 		endGrants: (userId, at) => this.#oauth.endFor(userId, at),
 	});
 	readonly githubRefusals: GitHubRefusalStore = this.#githubRefusals;
+	readonly #documentRefs = new MemoryDocumentRefStore({
+		channelExists: id => this.#channels.has(id),
+		assertLease: held => this.#assertLease(held),
+	});
+	readonly documentRefs: DocumentRefStore = this.#documentRefs;
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
@@ -979,6 +986,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#plannerCredentials.deleteChannel(id);
 			this.#aiPlaceholders.deleteChannel(id);
 			this.#mcpInvocations.deleteChannel(id);
+			this.#documentRefs.deleteChannel(id);
 			this.#archiveGenerations.delete(id);
 			this.#snapshots.delete(id);
 			this.#sequences.delete(id);
