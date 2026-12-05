@@ -21,8 +21,10 @@ import {
  * - `keyId` names the public key that verifies it (see `signingKeyId`).
  *
  * A verifier checks the signature over the payload's exact bytes before it reads any field, then
- * the purpose and the expiry. It accepts only the canonical encoding of the payload and of the
- * signature, so each object has one payload and one signature that verify. It trusts a set of public keys, so a key can be rotated: objects
+ * the purpose and the expiry. It accepts only the canonical encoding of the payload's bytes and of
+ * the signature's bytes. That makes each byte string one text, not each message one signature: a
+ * key's holder can sign the same payload again with other valid bytes. It trusts a set of public
+ * keys, so a key can be rotated: objects
  * signed with the old key verify until they expire, while the verifier still trusts it.
  * `docs/pool-signed-objects.md` describes the format for other implementations, and
  * `pool-signed.vectors.json` holds test vectors for them.
@@ -139,12 +141,15 @@ const SMALL_ORDER = [
 ].map(hex => Buffer.from(hex, "hex"));
 
 /**
- * An Ed25519 public key from its 32 raw bytes, as base64url. Throws for an encoding that isn't
- * canonical and for a point of small order, which no key pair has.
+ * An Ed25519 public key from its 32 raw bytes, as canonical base64url without padding. Throws for
+ * other text, for a point encoding that isn't canonical, and for a point of small order, which no
+ * key pair has.
  */
 export function publicKeyFromRaw(raw: string): KeyObject {
-	let bytes = Buffer.from(raw, "base64url");
-	if (bytes.length !== 32) throw new TypeError("An Ed25519 public key is 32 bytes");
+	let bytes = canonicalBase64url(raw);
+	if (!bytes || bytes.length !== 32) {
+		throw new TypeError("An Ed25519 public key is 32 bytes, in canonical base64url");
+	}
 	let y = Buffer.from(bytes);
 	y[31] = y[31]! & 0x7f;
 	if (BigInt(`0x${Buffer.from(y).reverse().toString("hex")}`) >= ED25519_P) {

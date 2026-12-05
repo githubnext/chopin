@@ -298,7 +298,21 @@ describe("signed objects", () => {
 				expect(() => trustedKeys([raw.toString("base64url")])).toThrow(TypeError);
 			}
 		}
-		expect(trustedKeys([signer(freshPem()).publicKey]).size).toBe(1);
+		let good = signer(freshPem()).publicKey;
+		expect(trustedKeys([good]).size).toBe(1);
+		// The same 32 bytes in other text: padded, with an extra character, or in plain base64.
+		let unusedBits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+		for (
+			let text of [
+				`${good}=`,
+				`${good}A`,
+				good.slice(0, -1) + unusedBits[unusedBits.indexOf(good.at(-1) ?? "A") ^ 1],
+				Buffer.from(good, "base64url").toString("base64"),
+			]
+		) {
+			if (text === good) continue;
+			expect(() => trustedKeys([text])).toThrow(TypeError);
+		}
 	});
 
 	test("refuses as expired at a clock that isn't a finite number", () => {

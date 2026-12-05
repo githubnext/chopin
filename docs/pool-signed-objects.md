@@ -90,8 +90,9 @@ Stop at the first step that fails, and refuse the object for the reason in brack
 
 The object's fields are then the payload's fields other than `purpose` and `expiresAt`.
 
-Steps 3 and 6 give each object one `payload` string and one `signature` string that verify. The envelope's own JSON
-text can still differ, in spaces or field order, so never recognize an object by that text.
+Steps 3 and 6 make each payload's bytes, and each signature's bytes, one string. They don't make a signature unique:
+whoever holds a key can sign the same payload again and get other valid signature bytes. The envelope's own JSON text
+can also differ, in spaces or field order. So never recognize an object by its envelope or its signature.
 
 A verified object can be presented again until it expires: verification doesn't remember what it accepted. An
 operation that must happen once, such as a pairing challenge, puts its own nonce or lease ID in the signed fields,
@@ -105,7 +106,8 @@ A verifier trusts only the keys allowed to sign the purpose it checks:
 - **`checkpoint` and `base`:** the one helper key registered for the machine the object must come from. Never a set
   shared with other machines, and never Chopin's keys.
 
-A verifier also refuses to trust a key that no key pair can have: a public key whose encoding isn't canonical (its
+A trusted key is given as its 32 raw bytes in canonical base64url without padding; other text is refused. A verifier
+also refuses to trust a key that no key pair can have: a public key whose encoding isn't canonical (its
 y coordinate is at least the field prime, 2^255 − 19) or whose point has small order. A signature check with such a
 key can accept a signature made without a private key. A helper key is trusted only after its machine signs a
 challenge with it, and the whole key is kept, not only its ID.
