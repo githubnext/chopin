@@ -99,6 +99,50 @@
 				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
 				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
 			}
+		},
+		{
+			"why": "malformed",
+			"note": "a character added to the payload, which a lenient decoder drops",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9A",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "the signature's last character changed in bits its 64 bytes don't use",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACh"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload with a space, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiAiZG9jLTEiLCJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsImdlbmVyYXRpb24iOjMsImhlbHBlcktleUlkIjoiMWEyYjNjNGQ1ZTZmN2E4YiIsInB1cnBvc2UiOiJyZWNvcmQifQ",
+				"signature": "sGUPm-UUlpEniPRMw7oOsgo3Qncl-OZnm-hypWkO9QDYhbJocC9iNbSzbBPOcAF05sI07DfsMdCssU3pbwjuCg"
+			}
+		},
+		{
+			"why": "malformed",
+			"note": "a payload with a key twice, signed by the signing key",
+			"purpose": "record",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkb2N1bWVudCI6ImRvYy0yIiwiZGlnZXN0IjoiMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZiIsImRvY3VtZW50IjoiZG9jLTEiLCJleHBpcmVzQXQiOjE3OTg3NjE2MDAwMDAsImdlbmVyYXRpb24iOjMsImhlbHBlcktleUlkIjoiMWEyYjNjNGQ1ZTZmN2E4YiIsInB1cnBvc2UiOiJyZWNvcmQifQ",
+				"signature": "0poOzoz5T-FGDSKRl-jfyoUWPUKn4xjDMI2Sw_2cRkLXQpkxxPsgEGFgG-o8tR6XAmjLs_Zux5-eeLQMGkmzCw"
+			}
 		}
 	]
 }

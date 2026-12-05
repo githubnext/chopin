@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { generateKeyPairSync } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import {
 	canonicalJson,
+	SIGNED_OBJECT_DOMAIN,
 	type SignedEnvelope,
 	SignedObjectRefused,
 	type SignedPurpose,
@@ -125,6 +126,64 @@ describe("signed objects", () => {
 			expect(refusal(bad, trusted, "record", 1_000)).toBe("malformed");
 		}
 		expect(refusal("x".repeat(20_000), trusted, "record", 1_000)).toBe("too-large");
+	});
+
+	test("an object has one accepted envelope: any other encoding of the same bytes is refused as malformed", () => {
+		let key = signer(freshPem());
+		let trusted = trustedKeys([key.publicKey]);
+		let envelope = key.sign("pair", 2_000, { nonce: "n1" });
+		expect(refusal(envelope, trusted, "pair", 1_000)).toBeUndefined();
+		let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+		let lastSwapped = (text: string) =>
+			text.slice(0, -1) + alphabet[alphabet.indexOf(text.at(-1) ?? "A") ^ 1];
+		for (
+			let other of [
+				{ ...envelope, payload: `${envelope.payload}A` },
+				{ ...envelope, signature: `${envelope.signature}Q` },
+				{ ...envelope, signature: lastSwapped(envelope.signature) },
+				{ ...envelope, payload: `${envelope.payload}==` },
+				{ ...envelope, signature: envelope.signature.slice(0, -4) },
+			]
+		) {
+			expect(refusal(other, trusted, "pair", 1_000)).toBe("malformed");
+		}
+	});
+
+	test("a payload that isn't canonical JSON is refused as malformed, even when a trusted key signed it", () => {
+		let pem = freshPem();
+		let key = signer(pem);
+		let trusted = trustedKeys([key.publicKey]);
+		let signRaw = (text: string): SignedEnvelope => {
+			let payload = Buffer.from(text, "utf8");
+			let signature = sign(
+				null,
+				Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), payload]),
+				createPrivateKey(pem),
+			);
+			return {
+				v: 1,
+				keyId: key.keyId,
+				payload: payload.toString("base64url"),
+				signature: signature.toString("base64url"),
+			};
+		};
+		expect(
+			refusal(signRaw('{"expiresAt":2000,"nonce":"n1","purpose":"pair"}'), trusted, "pair", 1_000),
+		).toBeUndefined();
+		for (
+			let text of [
+				'{"expiresAt":2000, "nonce":"n1","purpose":"pair"}',
+				'{"nonce":"n1","expiresAt":2000,"purpose":"pair"}',
+				'{"expiresAt":2000,"nonce":"n2","nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":2000.0,"nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":2e3,"nonce":"n1","purpose":"pair"}',
+				' {"expiresAt":2000,"nonce":"n1","purpose":"pair"}',
+				'{"expiresAt":2000,"nonce":"\\u006e1","purpose":"pair"}',
+				'{"expiresAt":2000,"n":1.5,"nonce":"n1","purpose":"pair"}',
+			]
+		) {
+			expect(refusal(signRaw(text), trusted, "pair", 1_000)).toBe("malformed");
+		}
 	});
 
 	test("purpose and expiry belong to the envelope, so a field can't set them", () => {
