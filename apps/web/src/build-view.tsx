@@ -47,7 +47,7 @@ import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
 import { MachineGlyph } from "./machine-glyph";
 import { MachineLightEdge } from "./machine-light-edge";
-import { machineLight, useMachineLight } from "./machine-light";
+import { buildCardLight, useMachineLight } from "./machine-light";
 import { SessionStatusView } from "./session-status-view";
 import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
@@ -176,7 +176,7 @@ export function BuildView(
 		onPlanExplain,
 		onShowDocument,
 		placement,
-		runnerPhase,
+		runner,
 		room,
 		userId,
 	}: {
@@ -185,10 +185,11 @@ export function BuildView(
 		/** Where the document's session stands while a build waits for a machine. */
 		placement?: SessionStatus;
 		/**
-		 * How far the document's machine has come (`session:runner`), which the light on a queued
-		 * build's card follows. The card names no OS: the document's machine is its Planner's.
+		 * How far the document's machine has come (`session:runner`, as the room said since the
+		 * socket last connected) and whether the room is connected now, which the light on a queued
+		 * build's card follows. The light adds no OS mark: the document's machine is its Planner's.
 		 */
-		runnerPhase?: Session.Runner["phase"];
+		runner?: { phase: Session.Runner["phase"]; connected: boolean };
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
@@ -219,16 +220,17 @@ export function BuildView(
 		item && ["queued", "starting", "running"].includes(item.state)
 	);
 	// A queued build's card takes the composer's light while the machine is on its way; its
-	// placement line, or Queued, says it in words. It goes out as ready only once the build starts
-	// there: a build can stay queued on a ready machine, waiting for room on it.
-	let queued = look.kind === "building" && activeBuild?.state === "queued";
-	let started = activeBuild?.state === "starting" || activeBuild?.state === "running";
-	let cardLight = machineLight(
-		runnerPhase,
-		queued ? placement?.tone ?? "neutral" : undefined,
-		started,
+	// placement line, or Queued, says it in words.
+	let light = useMachineLight(
+		buildCardLight({
+			phase: runner?.phase,
+			build: activeBuild?.state === "queued" && look.kind !== "building"
+				? undefined
+				: activeBuild?.state,
+			tone: placement?.tone,
+			connected: !!runner?.connected,
+		}),
 	);
-	let light = useMachineLight({ ...cardLight, ready: started && cardLight.ready });
 
 	let pending = phase.kind === "building" || phase.kind === "live";
 	useEffect(() => {
@@ -373,6 +375,7 @@ export function BuildView(
 			: undefined;
 		let base = { count, segments: states, activity: activeBuild?.activity?.text };
 		if (look.kind === "building") {
+			let queued = activeBuild?.state === "queued";
 			return {
 				...base,
 				...(queued && placement ? { placement } : {}),
