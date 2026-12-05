@@ -76,7 +76,7 @@ import { launchIssuers, registerIssuers } from "../machine-issuers";
 import { repositoryStoreName } from "../machine-store/names";
 import { RepositoryStores } from "../machine-store/repositories";
 import { fakeAzure, fakeSnapshotStore } from "../snapshot-store/fake-azure.test-fixtures";
-import type { SnapshotStore } from "../snapshot-store/store";
+import { SnapshotStore } from "../snapshot-store/store";
 import { storedMachineMay } from "../testing/machine-may";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -2317,6 +2317,612 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 		}),
 );
 
+/** When Azure answers a request for a user delegation key: told it's asked, then held to `gate`. */
+type KeyGate = { asked?: () => void; gate?: Promise<void> };
+
+/**
+ * A snapshot store on a fake Azure that holds files under `written`'s prefixes alone: a managed
+ * identity's token, a user delegation key (answered as `keys` says), and listings.
+ */
+function baseStore(written: Set<string>, keys: KeyGate = {}) {
+	return new SnapshotStore({
+		url: "https://chopinsnap.blob.core.windows.net/snapshots",
+		account: "chopinsnap",
+		container: "snapshots",
+	}, {
+		fetch: async (url: string, init?: RequestInit) => {
+			if (url.startsWith("http://169.254.169.254/")) {
+				return Response.json({ access_token: "token" });
+			}
+			let prefix = new URL(url).searchParams.get("prefix");
+			if (prefix !== null) {
+				let blobs = [...written].filter(value => `${value}/`.startsWith(prefix)).map(value =>
+					`<Blob><Name>${value}/base.img</Name><Properties><Last-Modified>${
+						new Date().toUTCString()
+					}</Last-Modified><Etag>"0x1"</Etag></Properties></Blob>`
+				);
+				return new Response(
+					`<?xml version="1.0"?><EnumerationResults><Blobs>${blobs.join("")}</Blobs><NextMarker/>`
+						+ `</EnumerationResults>`,
+				);
+			}
+			let expiry = /<Expiry>([^<]*)</.exec(String(init?.body))![1];
+			keys.asked?.();
+			await keys.gate;
+			return new Response(
+				`<?xml version="1.0" encoding="utf-8"?><UserDelegationKey><SignedOid>oid</SignedOid>`
+					+ `<SignedTid>tid</SignedTid><SignedStart>2026-01-01T00:00:00Z</SignedStart>`
+					+ `<SignedExpiry>${expiry}</SignedExpiry><SignedService>b</SignedService>`
+					+ `<SignedVersion>2025-01-05</SignedVersion><Value>AAAA</Value></UserDelegationKey>`,
+			);
+		},
+	});
+}
+
+/** The pool image the builder tests' machines report. */
+const IMAGE = "2026.1205.1345";
+
+/**
+ * A pool of snapshot images, with a store holding `written`'s prefixes: an attested machine named
+ * `name`, its helper key registered, connected from pool image `IMAGE` (or `image`).
+ */
+async function builderPool(
+	fixture: ReturnType<typeof imdsFixture>,
+	options: {
+		shared?: { storage: StorageAdapter; lease: unknown };
+		notices?: Array<[string, string]>;
+		keys?: KeyGate;
+	} = {},
+) {
+	let written = new Set<string>();
+	let keys = await snapshotPairing(fixture);
+	let github = fakeApp();
+	let context = await setup(options.shared, {
+		...keys.config,
+		app: github.app,
+		snapshotStore: baseStore(written, options.keys),
+		plannerNotice: (document, text) => options.notices?.push([document, text]),
+	});
+	/** The scaler's token, which registers each machine's VM, revoked by `close`. */
+	let controller: { id: string; token: string } | undefined;
+	/** A machine, connected as made at `cores`, the pool's Linux size unless said. */
+	let builder = async (name: string, vmId: string, image = IMAGE, cores = 8) => {
+		controller ??= await scaler(context);
+		let { machine, token } = await snapshotMachine(
+			context,
+			fixture,
+			keys,
+			name,
+			vmId,
+			controller.token,
+		);
+		let helper = snapshotSigningKey();
+		let registered = await context.request(
+			"/api/connector/register-key",
+			await keyRegistration(context, helper, keys.signing, fixture, token, vmId),
+			undefined,
+			token,
+		);
+		expect(registered.status).toBe(204);
+		let opened = await context.request(
+			"/api/connector/connections",
+			{ label: name, checkouts: [] },
+			undefined,
+			token,
+			{
+				...CURRENT,
+				[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:${cores},image:${image}`,
+			},
+		);
+		expect(opened.status).toBe(200);
+		let ask = (path: string, body: unknown = {}) => context.request(path, body, undefined, token);
+		return { machine, token, helper, ask };
+	};
+	let close = async () => {
+		if (controller) await context.storage.pool.revokeScalerToken(controller.id, new Date());
+	};
+	return { context, keys, written, builder, close, github };
+}
+
+/**
+ * The base attestation a builder's helper signs for what its job names: of its lease's second
+ * checkpoint, after setup, unless said.
+ */
+function attestation(
+	helper: ReturnType<typeof snapshotSigningKey>,
+	job: { baseId: string; repository: { id: string }; os: string; image: string },
+	overrides: Record<string, string | number> = {},
+) {
+	return helper.sign("base", Date.now() + 400 * 24 * 60 * 60_000, {
+		repository: job.repository.id,
+		os: job.os,
+		environment: job.image,
+		baseId: job.baseId,
+		digest: "0f".repeat(32),
+		position: 2,
+		...overrides,
+	});
+}
+
+/** The id the snapshot engine gives a base from its content. */
+const CONTENT = `base-${"e".repeat(32)}`;
+/** What the engine says of a published base: its id and its two files' SHA-256. */
+const PUBLISHED = { contentId: CONTENT, rawSha256: "1".repeat(64), compactSha256: "2".repeat(64) };
+
+test("a pool machine with a helper key is leased as a builder for a waiting base build, and handed its signed lease and its base's prefix alone", () =>
+	withImds(async fixture => {
+		let { context, keys, builder, github } = await builderPool(fixture);
+		// A connector learns that this server builds bases.
+		expect(await (await context.request("/api/connector/version")).json()).toMatchObject({
+			snapshotImages: true,
+			baseBuilds: true,
+		});
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		// Nothing waits: nothing is leased.
+		expect((await ask("/api/connector/base-build")).status).toBe(204);
+		let asked = await context.runtime.requestBase(machine.id, context.documentId);
+		expect(asked).toEqual({ building: true });
+		let answer = await ask("/api/connector/base-build");
+		expect(answer.status).toBe(200);
+		let job = await answer.json();
+		expect(job).toMatchObject({
+			repository: { id: "repo", owner: "org", name: "repo" },
+			// The default branch's head as the App read it, the same for as long as the lease lasts.
+			commit: "c".repeat(40),
+			os: "linux",
+			image: IMAGE,
+			store: {
+				url: `https://chopinsnap.blob.core.windows.net/snapshots/repo/_bases/${job.baseId}`,
+			},
+		});
+		// Its clone's credential reads that one repository, and lasts no longer than its lease.
+		expect(job.github.token).toBe(`ghs_${github.minted.length}`);
+		expect(github.minted.at(-1)).toEqual({ contents: "read", metadata: "read" });
+		expect(Date.parse(job.github.expiresAt)).toBeLessThanOrEqual(Date.parse(job.expiresAt));
+		let sas = new URLSearchParams(job.store.credential.sas);
+		expect([sas.get("sp"), sas.get("sdd")]).toEqual(["rcw", "3"]);
+		let { fields, expiresAt } = verifySigned(
+			job.lease,
+			trustedKeys([keys.signing.publicKey]),
+			"builder-lease",
+			Date.now(),
+		);
+		expect(fields).toEqual({
+			helperKeyId: helper.keyId,
+			leaseId: job.leaseId,
+			baseId: job.baseId,
+			repository: "repo",
+			os: "linux",
+			environment: IMAGE,
+		});
+		expect(expiresAt).toBe(Date.parse(job.expiresAt));
+		// Asked again, the same job and commit, its credentials renewed.
+		let renewed = await (await ask("/api/connector/base-build")).json();
+		expect([renewed.leaseId, renewed.commit]).toEqual([job.leaseId, job.commit]);
+		expect(renewed.github.token).not.toBe(job.github.token);
+		// No document's credential, ever.
+		for (let purpose of ["planner-credential", "github-token", "mcp-token"] as const) {
+			expect(await context.runtime.machineMay(machine.id, purpose, context.documentId, "alice"))
+				.toBe(false);
+		}
+		let demand = await send(context, "GET", "/api/pool/demand", { cookie: context.alice.cookie });
+		expect((await demand.json()).machines.find((value: { id: string }) => value.id === machine.id))
+			.toMatchObject({ leased: true, builder: true, closing: false, spent: false });
+		// A second machine finds nothing to build: one build per repository, OS and image.
+		let other = await builder("vm-builder-2", crypto.randomUUID());
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		// A machine of another pool image builds nothing of this one's.
+		expect(await context.runtime.requestBase(machine.id, await context.document("repo-2")))
+			.toEqual({ building: true });
+		let older = await builder("vm-older", crypto.randomUUID(), "2026.1101.0000");
+		expect((await older.ask("/api/connector/base-build")).status).toBe(204);
+	}));
+
+test("a builder's base is recorded once, as its own helper key signed it for what its lease builds, and the builder is spent", () =>
+	withImds(async fixture => {
+		let { context, written, builder, github } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		let report = (body: unknown) => ask("/api/connector/base-build/result", body);
+		let ok = { setup: { ok: true }, ...PUBLISHED };
+		// Another key's, another repository's or another base's attestation is refused.
+		for (
+			let refused of [
+				attestation(snapshotSigningKey(), job),
+				attestation(helper, job, { repository: "repo-2" }),
+				attestation(helper, job, { baseId: crypto.randomUUID() }),
+				attestation(helper, job, { environment: "2026.1101.0000" }),
+				// The clean clone, said to have its setup done.
+				attestation(helper, job, { position: 1 }),
+				attestation(helper, job, { position: 3 }),
+			]
+		) {
+			expect((await report({ lease: job.leaseId, attestation: refused, ...ok })).status).toBe(403);
+		}
+		// The prepared copy, said to have failed its setup.
+		expect(
+			(await report({
+				lease: job.leaseId,
+				attestation: attestation(helper, job),
+				setup: { ok: false, step: 1, exitCode: 1 },
+				...PUBLISHED,
+			})).status,
+		).toBe(403);
+		// A content id that isn't the engine's.
+		expect(
+			(await report({
+				lease: job.leaseId,
+				attestation: attestation(helper, job),
+				...ok,
+				contentId: "base-1",
+			})).status,
+		).toBe(400);
+		// Not before its files are in the store.
+		let signed = attestation(helper, job);
+		expect((await report({ lease: job.leaseId, attestation: signed, ...ok })).status).toBe(409);
+		written.add(`repo/_bases/${job.baseId}`);
+		let recorded = await report({ lease: job.leaseId, attestation: signed, ...ok });
+		expect(recorded.status).toBe(200);
+		expect(await recorded.json()).toEqual({
+			base: { id: job.baseId, kind: "blueprint", ...PUBLISHED },
+		});
+		expect(await context.storage.machines.currentBase("repo", "linux", IMAGE)).toMatchObject({
+			id: job.baseId,
+			builderLease: job.leaseId,
+			kind: "blueprint",
+			digest: "0f".repeat(32),
+			...PUBLISHED,
+			machineId: machine.id,
+			keyId: helper.keyId,
+		});
+		// Its clone's credential is revoked with its builder.
+		await Bun.sleep(10);
+		expect(github.revoked).toContain(job.github.token);
+		// Its builder is spent, and holds its lease no more.
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({
+			vm: "spent",
+			closeWhy: "built",
+		});
+		// The same report again is answered with what was recorded; another isn't.
+		let again = await report({ lease: job.leaseId, attestation: signed, ...ok });
+		expect([again.status, await again.json()]).toEqual([200, {
+			base: { id: job.baseId, kind: "blueprint", ...PUBLISHED },
+		}]);
+		expect(
+			(await report({
+				lease: job.leaseId,
+				attestation: signed,
+				...ok,
+				contentId: `base-${"f".repeat(32)}`,
+			}))
+				.status,
+		).toBe(409);
+		expect((await ask("/api/connector/base-build")).status).toBe(204);
+		// A base current and fresh needs no build.
+		expect(await context.runtime.requestBase(machine.id, context.documentId)).toMatchObject({
+			base: { id: job.baseId },
+			building: false,
+		});
+	}));
+
+test("a base built without its setup is a plain clone, and each document that waited is told once", () =>
+	withImds(async fixture => {
+		let notices: Array<[string, string]> = [];
+		let { context, written, builder } = await builderPool(fixture, { notices });
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		let second = await context.document();
+		await context.runtime.requestBase(machine.id, context.documentId);
+		await context.runtime.requestBase(machine.id, second);
+		let job = await (await ask("/api/connector/base-build")).json();
+		written.add(`repo/_bases/${job.baseId}`);
+		let failedSetup = { ok: false, step: 2, exitCode: 1 };
+		let clean = attestation(helper, job, { position: 1 });
+		// A step is a number: never words from the machine, which would reach people's Chat.
+		for (let step of ["npm ci", 0, 101, 1.5]) {
+			expect(
+				(await ask("/api/connector/base-build/result", {
+					lease: job.leaseId,
+					attestation: clean,
+					setup: { ...failedSetup, step },
+					...PUBLISHED,
+				})).status,
+				String(step),
+			).toBe(400);
+		}
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: clean,
+			setup: failedSetup,
+			...PUBLISHED,
+		});
+		expect(await answer.json()).toEqual({
+			base: { id: job.baseId, kind: "clone-only", ...PUBLISHED },
+		});
+		let line = "Chopin couldn't prepare this repository: step 2 of its setup failed (exit 1). "
+			+ "New sessions start from a plain clone of the repository until its setup is fixed.";
+		expect(notices).toEqual([[context.documentId, line], [second, line]]);
+	}));
+
+test("a setup that doesn't finish in time leaves a plain clone, and its documents are told so", () =>
+	withImds(async fixture => {
+		let notices: Array<[string, string]> = [];
+		let { context, written, builder } = await builderPool(fixture, { notices });
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		written.add(`repo/_bases/${job.baseId}`);
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: attestation(helper, job, { position: 1 }),
+			setup: { ok: false, timedOut: true },
+			...PUBLISHED,
+		});
+		expect((await answer.json()).base.kind).toBe("clone-only");
+		expect(notices).toEqual([[
+			context.documentId,
+			"Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions "
+			+ "start from a plain clone of the repository until its setup is fixed.",
+		]]);
+	}));
+
+test("a base build of a repository the App can't read takes no builder, and isn't asked for again within the hour", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		// The App is installed on org/repo alone.
+		let unread = await context.document("elsewhere");
+		expect(await context.runtime.requestBase(machine.id, unread)).toEqual({ building: true });
+		expect((await ask("/api/connector/base-build")).status).toBe(204);
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({ vm: "spare" });
+		expect(await context.runtime.requestBase(machine.id, unread)).toEqual({ building: false });
+	}));
+
+test("a builder whose lease ends before it reports is let go, its build left no base, and its late report is refused", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		written.add(`repo/_bases/${job.baseId}`);
+		let report = {
+			lease: job.leaseId,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		};
+		// Past its lease's end, before anything ticks: no credential and no base.
+		context.clock.offset = Date.parse(job.expiresAt) - Date.now() + 1;
+		expect((await ask("/api/connector/base-build")).status).toBe(204);
+		expect((await ask("/api/connector/base-build/result", report)).status).toBe(409);
+		// The next settle lets the builder go.
+		await send(context, "GET", "/api/pool/demand", { cookie: context.alice.cookie });
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({
+			vm: "spent",
+			closeWhy: "max-life",
+		});
+		expect((await ask("/api/connector/base-build/result", report)).status).toBe(409);
+		expect(await context.storage.machines.currentBase("repo", "linux", IMAGE)).toBeUndefined();
+		// Its build left no base: another isn't asked for within the hour.
+		expect(await context.runtime.requestBase(machine.id, context.documentId)).toEqual({
+			building: false,
+		});
+	}));
+
+test("a builder's first credential isn't handed out if its base was recorded while Azure answered", () =>
+	withImds(async fixture => {
+		let asked = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let { context, written, builder } = await builderPool(fixture, {
+			keys: { asked: () => asked.resolve(), gate: gate.promise },
+		});
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		// Leased, its job waits on Azure for its credential; meanwhile its base is reported.
+		let claim = ask("/api/connector/base-build");
+		await asked.promise;
+		let leased = (await context.storage.machines.get(machine.id))!.builder!;
+		let lease = (await context.storage.machines.builderLease(leased.id))!;
+		written.add(`repo/_bases/${lease.baseId}`);
+		let job = {
+			baseId: lease.baseId,
+			repository: { id: lease.repositoryId },
+			os: lease.os,
+			image: lease.image,
+		};
+		let reported = ask("/api/connector/base-build/result", {
+			lease: lease.id,
+			attestation: attestation(helper, job),
+			setup: { ok: true },
+			...PUBLISHED,
+		});
+		expect((await reported).status).toBe(200);
+		gate.resolve();
+		let answer = await claim;
+		expect(answer.status).toBe(409);
+		expect(await answer.json()).not.toHaveProperty("store");
+	}));
+
+test("a builder's credential isn't handed out again once another server recorded its base", () =>
+	withImds(async fixture => {
+		let storage = new MemoryStorage();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let a = await builderPool(fixture, { shared: { storage, lease } });
+		let { machine, token, helper, ask } = await a.builder("vm-builder", crypto.randomUUID());
+		await a.context.runtime.requestBase(machine.id, a.context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		// Another server reads the builder back before the base is recorded.
+		let b = await builderPool(fixture, { shared: { storage, lease } });
+		await b.context.runtime.runnersRead();
+		a.written.add(`repo/_bases/${job.baseId}`);
+		expect(
+			(await ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				attestation: attestation(helper, job),
+				setup: { ok: true },
+				...PUBLISHED,
+			})).status,
+		).toBe(200);
+		// That server still counts the builder as building, but hands it nothing more.
+		expect(b.context.runtime.runnerState(machine.id)).toMatchObject({ vm: "open" });
+		let again = await b.context.request("/api/connector/base-build", {}, undefined, token);
+		expect(again.status).toBe(204);
+		expect(await again.text()).toBe("");
+	}));
+
+test("a builder whose build couldn't start leaves no base, closes as a start that failed, and its build waits an hour", () =>
+	withImds(async fixture => {
+		let { context, builder } = await builderPool(fixture);
+		let { machine, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		expect(
+			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
+		)
+			.toBe(204);
+		expect(context.runtime.runnerState(machine.id)).toMatchObject({
+			vm: "spent",
+			closeWhy: "start-deadline",
+		});
+		expect(await context.storage.machines.currentBase("repo", "linux", IMAGE)).toBeUndefined();
+		expect(await context.runtime.requestBase(machine.id, context.documentId)).toEqual({
+			building: false,
+		});
+	}));
+
+test("base builds are off without snapshot images, and for a pool machine with no helper key", async () => {
+	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore() });
+	expect(await (await context.request("/api/connector/version")).json()).not.toHaveProperty(
+		"baseBuilds",
+	);
+	let { machineToken } = await context.pairPool();
+	let ask = (path: string, body: unknown) => context.request(path, body, undefined, machineToken);
+	expect((await ask("/api/connector/base-build", {})).status).toBe(404);
+	expect(
+		(await ask("/api/connector/base-build/result", { lease: crypto.randomUUID(), failed: true }))
+			.status,
+	).toBe(404);
+	expect(await context.runtime.requestBase("machine", context.documentId)).toBeUndefined();
+	await withImds(async () => {
+		let keys = await snapshotPairing();
+		let keyed = await setup(undefined, { ...keys.config, snapshotStore: fakeSnapshotStore() });
+		let { machineToken: keyless } = await keyed.pairPool();
+		expect((await keyed.request("/api/connector/base-build", {}, undefined, keyless)).status)
+			.toBe(403);
+	});
+});
+
+test("a builder read back after a restart is still a builder, holding its lease", () =>
+	withImds(async fixture => {
+		let storage = new MemoryStorage();
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let { context, builder } = await builderPool(fixture, { shared: { storage, lease } });
+		let { machine, token } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await context.request("/api/connector/base-build", {}, undefined, token))
+			.json();
+		let restarted = await builderPool(fixture, { shared: { storage, lease } });
+		await restarted.context.runtime.runnersRead();
+		expect(restarted.context.runtime.runnerState(machine.id)).toMatchObject({
+			vm: "open",
+			builder: { id: job.leaseId },
+			planner: "none",
+		});
+		// It isn't a spare, so nothing else is built there, and the build it holds isn't asked again.
+		expect(await restarted.context.runtime.requestBase(machine.id, context.documentId)).toEqual({
+			building: true,
+		});
+		expect(
+			await restarted.context.runtime.machineMay(
+				machine.id,
+				"planner-credential",
+				context.documentId,
+			),
+		)
+			.toBe(false);
+	}));
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"two servers sharing PostgreSQL record one base for a builder lease that reports to both",
+	() =>
+		withImds(async fixture => {
+			let aStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+			let bStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+			try {
+				await aStorage.migrate();
+				let lease = await aStorage.leases.acquire("writer", crypto.randomUUID(), 60_000);
+				expect(lease).toBeDefined();
+				// Made at the pool's Linux size, which other tests of this database may have set.
+				let cores = (await aStorage.pool.sizes()).linux.cores;
+				let pools: Array<Awaited<ReturnType<typeof builderPool>>> = [];
+				try {
+					let a = await builderPool(fixture, { shared: { storage: aStorage, lease } });
+					pools.push(a);
+					// A pool image of its own, so no base this database already holds is current for it.
+					let image = `image-${crypto.randomUUID()}`;
+					let { machine, token, helper, ask } = await a.builder(
+						crypto.randomUUID(),
+						crypto.randomUUID(),
+						image,
+						cores,
+					);
+					let repository = "repo";
+					let document = await a.context.document(repository);
+					await a.context.runtime.requestBase(machine.id, document);
+					let job = await (await ask("/api/connector/base-build")).json();
+					let b = await builderPool(fixture, { shared: { storage: bStorage, lease } });
+					pools.push(b);
+					await b.context.runtime.runnersRead();
+					for (let pool of [a, b]) pool.written.add(`${repository}/_bases/${job.baseId}`);
+					let body = {
+						lease: job.leaseId,
+						attestation: attestation(helper, job),
+						setup: { ok: true },
+						...PUBLISHED,
+					};
+					// The two say different things of its setup: only one is recorded, and every answer says
+					// what was.
+					let answers = await Promise.all([
+						ask("/api/connector/base-build/result", body),
+						b.context.request(
+							"/api/connector/base-build/result",
+							{
+								...body,
+								attestation: attestation(helper, job, { position: 1 }),
+								setup: { ok: false, step: 1, exitCode: 2 },
+							},
+							undefined,
+							token,
+						),
+					]);
+					expect(answers.some(answer => answer.status === 200)).toBe(true);
+					expect(answers.every(answer => [200, 409].includes(answer.status))).toBe(true);
+					let stored = await bStorage.machines.base(job.baseId);
+					for (let answer of answers.filter(value => value.status === 200)) {
+						expect((await answer.json()).base.kind).toBe(stored!.kind);
+					}
+					let sql = new SQL(process.env.TEST_DATABASE_URL!);
+					try {
+						expect(
+							await sql`SELECT id FROM snapshot_bases WHERE builder_lease_id = ${job.leaseId}`,
+						).toHaveLength(1);
+					} finally {
+						await sql.close();
+					}
+					expect((await bStorage.machines.currentBase(repository, "linux", image))?.id).toBe(
+						job.baseId,
+					);
+				} finally {
+					for (let pool of pools) await pool.close();
+					if (lease) await aStorage.leases.release(lease);
+				}
+			} finally {
+				await Promise.all([aStorage.close(), bStorage.close()]);
+			}
+		}),
+	30_000,
+);
+
 test("a pool machine pairs with its Azure VM's attestation once, ever, even after it was revoked", async () => {
 	let tenant = "11111111-2222-3333-4444-555555555555";
 	let audience = "https://management.azure.com/";
@@ -4233,6 +4839,10 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/repository-store/end": "only ends a login",
 	"POST /api/connector/snapshot-store": "probe",
 	"POST /api/connector/snapshot-probe": "probe",
+	"POST /api/connector/base-build":
+		"leases only the asking machine as a builder, and hands its job back only while the token is current (`route`)",
+	"POST /api/connector/base-build/result":
+		"records a base only as the machine's own helper key signed it while it holds the lease; answers only while the token is current (`route`)",
 	"GET /api/connector/machines": "no machine token: a person's browser",
 } as const;
 

@@ -82,3 +82,13 @@ export function poolLimits(capabilities: readonly string[] | undefined): Limits 
 	let { cores } = found.labels;
 	return defaultLimits({ processors: cores, memoryMib: cores * GB_PER_CORE * MIB_PER_GIB });
 }
+
+/**
+ * The pool image a pool machine was made from, as its one `image:<name>` label says, such as
+ * `image:2026.1205.1345`: a repository's bases are built and used per OS and image. None where it
+ * says none, or more than one. A machine label only: no document needs it.
+ */
+export function poolImage(capabilities: readonly string[] | undefined): string | undefined {
+	let images = (capabilities ?? []).filter(value => value.startsWith("image:"));
+	return images.length === 1 ? images[0]!.slice("image:".length) : undefined;
+}

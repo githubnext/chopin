@@ -8,7 +8,13 @@ import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
 import { machineUser } from "../storage/model";
-import type { ChannelRecord, RepositoryLoginSlot, StoredMachine } from "../storage/model";
+import type {
+	BuilderLeaseRecord,
+	ChannelRecord,
+	RepositoryLoginSlot,
+	SnapshotBase,
+	StoredMachine,
+} from "../storage/model";
 import { signedOutSince } from "../auth/session";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Router } from "../http/router";
@@ -112,7 +118,17 @@ import {
 	registerPoolImageKey,
 } from "./pool-image-challenges";
 import { type ImdsVerifier, verifyImdsDocument } from "./pool-imds";
-import { publicKeyFromRaw, verifyPoolKeyProof } from "./pool-signed";
+import { publicKeyFromRaw, SignedObjectRefused, verifyPoolKeyProof } from "./pool-signed";
+import {
+	attestedBase,
+	BaseBuilds,
+	BaseRefused,
+	builderLeaseFor,
+	CONTENT_ID,
+	SHA256,
+	signBuilderLease,
+} from "./pool-bases";
+import type { BaseKey, BaseWait } from "./pool-bases";
 import {
 	lacking,
 	osOf as documentOs,
@@ -122,7 +138,7 @@ import {
 	withOs,
 } from "./needs";
 import { RUNNER_CORES } from "@chopin/protocol/pool-size";
-import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
+import { madeAt, poolImage, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
 import {
 	CLOSED as CLOSED_BREAKER,
 	leasable as breakerLeasable,
@@ -142,6 +158,8 @@ import {
 	admits,
 	awaitsConnection,
 	awake,
+	builderOf,
+	builds,
 	canTransmitTurn,
 	closingAt,
 	holds,
@@ -910,6 +928,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let runnerStates: Map<string, RunnerState> | undefined;
 	let poolRunnersRead: Promise<void> | undefined;
+	/**
+	 * The base builds this process wants (`pool-bases.ts`), with snapshot images on and a snapshot
+	 * store to keep bases in: none otherwise, and no machine is leased as a builder.
+	 */
+	let baseBuilds = auth.config.snapshotImages && options.snapshotStore
+		? new BaseBuilds(
+			key => auth.storage.machines.currentBase(key.repositoryId, key.os, key.image),
+			() => auth.clock().getTime(),
+		)
+		: undefined;
+	/**
+	 * Each builder lease being written to storage as its machine is leased (`persist-lease`), with
+	 * the token its machine asked with, which must still be its own as it is written.
+	 */
+	let leasingBuilders = new Map<string, { builder: BuilderLeaseRecord; tokenHash: Uint8Array }>();
 	function readPoolRunners() {
 		poolRunnersRead ??= (async () => {
 			let [machines, sizes, scaled] = await Promise.all([
@@ -934,26 +967,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						...(machine.plannerUnsaved ? { unsaved: machine.plannerUnsaved } : {}),
 					});
 				}
-				read.set(
-					machine.id,
-					restore({
-						...(machine.lease
-							? {
-								lease: {
-									key: machine.lease.key,
-									document: machine.lease.document,
-									userId: machine.lease.userId,
-									at: machine.lease.at.getTime(),
-								},
-							}
-							: {}),
-						spent: !!machine.spentAt,
-						draining: !!machine.drainingAt,
-						connected: connections.machine(machine.id).length > 0,
-						...plannerSavedOf(machine),
-						plannerKnown: machine.plannerTurn !== undefined,
-					}, auth.clock().getTime()),
-				);
+				let state = restore({
+					...(machine.lease
+						? {
+							lease: {
+								key: machine.lease.key,
+								document: machine.lease.document,
+								userId: machine.lease.userId,
+								at: machine.lease.at.getTime(),
+							},
+						}
+						: {}),
+					...(machine.builder
+						? { builder: { id: machine.builder.id, at: machine.builder.at.getTime() } }
+						: {}),
+					spent: !!machine.spentAt,
+					draining: !!machine.drainingAt,
+					connected: connections.machine(machine.id).length > 0,
+					...plannerSavedOf(machine),
+					plannerKnown: machine.plannerTurn !== undefined,
+				}, auth.clock().getTime());
+				read.set(machine.id, state);
+				// A builder still building holds its base build: no other is leased for it meanwhile.
+				let building = builderOf(state);
+				if (building !== undefined && baseBuilds) {
+					let held = await auth.storage.machines.builderLease(building);
+					if (held) baseBuilds.restore(held);
+				}
 			}
 			runnerStates = read;
 		})().catch(error => {
@@ -1098,7 +1138,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { state, effects } = step(from, event, now.getTime(), options.poolRunnerReleaseMs);
 		// What storage must hold first: the step is committed only once it does.
 		for (let effect of effects) {
-			if (effect.type === "persist-lease") {
+			if (effect.type === "persist-lease" && effect.builder !== undefined) {
+				let leasing = leasingBuilders.get(effect.builder);
+				let ok = !!leasing && leasing.builder.machineId === machineId
+					&& await auth.storage.machines.leaseBuilder(
+						options.lease(),
+						leasing.builder,
+						now,
+						leasing.tokenHash,
+					).catch(error => {
+						console.error("chopin: could not lease a pool machine as a builder -", error);
+						return false;
+					});
+				if (!ok) return false;
+			} else if (effect.type === "persist-lease") {
 				let lease = effect.lease;
 				let ok = !!lease && await auth.storage.machines.lease(options.lease(), machineId, {
 					key: lease.key,
@@ -1179,6 +1232,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					plannerStartedOnPool();
 					break;
 				case "closed":
+					if (effect.builder !== undefined) {
+						console.info(
+							`chopin: pool builder closed machine=${machineId} lease=${effect.builder} `
+								+ `reason=${effect.why} leased=${seconds(effect.leasedMs)}`,
+						);
+						// A build that ended any way but with its base recorded left none.
+						baseBuilds?.ended(effect.builder, effect.why === "gone" ? "lost" : "none");
+						break;
+					}
 					console.info(
 						`chopin: pool runner closed machine=${machineId} document=${effect.document} `
 							+ `reason=${effect.why} leased=${seconds(effect.leasedMs)} attached=${
@@ -3120,8 +3182,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function settleRunners() {
 		for (let [machineId, state] of Array.from(runners())) {
-			if (runnerDocument(state) !== undefined) await runnerEvent(machineId, { type: "tick" });
-			else await carryOut(machineId);
+			if (runnerDocument(state) !== undefined || builderOf(state) !== undefined) {
+				await runnerEvent(machineId, { type: "tick" });
+			} else await carryOut(machineId);
 		}
 	}
 	/**
@@ -3190,10 +3253,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string, why: "lost" | "revoked" = "lost") {
 		await connections.locked("pool", async () => {
 			await readPoolRunners();
-			if (runnerDocument(runnerOf(machineId)) !== undefined) {
+			let state = runnerOf(machineId);
+			if (runnerDocument(state) !== undefined || builderOf(state) !== undefined) {
 				// A runner gone, once it has observed what of its document is there: what ran there goes
 				// back in line or is reported once its copy there ends, and it is spent only then
-				// (`runner-machine.ts`).
+				// (`runner-machine.ts`). A builder's build goes with it.
 				await runnerEvent(machineId, { type: "gone", why });
 				return;
 			}
@@ -3666,6 +3730,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...versions,
 			...(options.ai?.() && options.planners && auth.machines.durable ? { ai: "chopin" } : {}),
 			...(auth.config.snapshotImages ? { snapshotImages: true, snapshotImagesOs: ["linux"] } : {}),
+			// Pool machines build repositories' bases (`/api/connector/base-build`).
+			...(baseBuilds ? { baseBuilds: true } : {}),
 		}));
 	let imageAdmission = new PoolImageAdmission();
 	if (auth.config.snapshotImages) {
@@ -5576,6 +5642,384 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json(grant);
 	});
 	/**
+	 * A Planner on pool machine `machineId` asks for its document's repository's base, for the OS and
+	 * pool image that machine runs (`BaseBuilds.request`): the current one, if one was recorded, and
+	 * whether one is being built. Nothing where snapshot images are off, the document is gone, or the
+	 * machine names no pool image.
+	 */
+	async function requestBase(machineId: string, documentId: string) {
+		if (!baseBuilds) return undefined;
+		let [machine, channel] = await Promise.all([
+			auth.storage.machines.get(machineId),
+			auth.storage.channels.get(documentId),
+		]);
+		let labels = poolLabels(machine?.capabilities);
+		let image = poolImage(machine?.capabilities);
+		if (!channel || !labels.ok || image === undefined) return undefined;
+		let asked = await baseBuilds.request(
+			{ repositoryId: channel.repositoryId, os: labels.labels.os, image },
+			{ owner: channel.repositoryOwner, name: channel.repositoryName },
+			documentId,
+		);
+		connections.wakePool();
+		return asked;
+	}
+	/**
+	 * Whether a pool machine may be leased as a builder for `key`'s base now: a spare whose helper
+	 * key is registered, connected and taking guest launches, not draining, made at its OS's size, and
+	 * from `key`'s OS and pool image.
+	 */
+	function buildsFor(machine: StoredMachine, key: BaseKey) {
+		let connection = connections.newest(machine.id);
+		if (
+			!machine.helperPublicKey || !spare(runnerOf(machine.id)) || !connection || !isPool(connection)
+			|| !takesGuests(connection) || connection.about?.draining || connections.drained(machine.id)
+		) return false;
+		let capabilities = connection.about?.capabilities;
+		return madeAt(capabilities, key.os, poolCores[key.os]) && poolImage(capabilities) === key.image;
+	}
+	/**
+	 * Whether a machine holds builder lease `lease` now, as the runners and storage both say: its
+	 * builder, not gone or being spent, the lease unexpired, and no base recorded for it yet.
+	 */
+	async function holdsBuilder(machineId: string, lease: BuilderLeaseRecord) {
+		await readPoolRunners();
+		return builds(runnerOf(machineId), lease.id) && lease.expiresAt > auth.clock()
+			&& !await auth.storage.machines.base(lease.baseId);
+	}
+	/**
+	 * A builder's job as its connector is handed it, with a fresh credential to its base's prefix:
+	 * checked again once the credential is minted, so none goes out for a lease that ended meanwhile.
+	 */
+	async function builderJob(machine: StoredMachine, lease: BuilderLeaseRecord) {
+		let machineId = machine.id;
+		let signing = auth.config.snapshotImages!.signing;
+		let grant = await options.snapshotStore!.grant(
+			[lease.repositoryId, "_bases", lease.baseId],
+			lease.expiresAt.getTime(),
+			snapshotCorrelation(machineId, lease.baseId),
+		).catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error("chopin: could not mint a base build credential -", error.message);
+			return undefined;
+		});
+		if (!grant) {
+			return json({
+				error: "snapshot-store-unavailable",
+				message: "Chopin can't reach its snapshot store just now",
+			}, 503);
+		}
+		let github = await cloneToken(machine, lease);
+		if (!github) fail("repository-forbidden", "Chopin can't read this repository with its App.");
+		if (!await connections.locked("pool", () => holdsBuilder(machineId, lease))) {
+			appTokens?.revoke(github.token);
+			fail("run-unknown", "This machine holds no such builder lease now.");
+		}
+		return json({
+			lease: signBuilderLease(signing, lease),
+			leaseId: lease.id,
+			baseId: lease.baseId,
+			repository: {
+				id: lease.repositoryId,
+				owner: lease.repositoryOwner,
+				name: lease.repositoryName,
+			},
+			commit: lease.commit,
+			os: lease.os,
+			image: lease.image,
+			expiresAt: lease.expiresAt.toISOString(),
+			store: grant,
+			github: { token: github.token, expiresAt: github.expiresAt },
+		});
+	}
+	/**
+	 * The commit a waiting base build builds: its repository's default branch head, as the App's
+	 * server-held reader reads it, and only while that repository is still the one the build is for.
+	 * None where the App can't read it.
+	 */
+	async function baseCommit(wait: BaseWait): Promise<string | undefined> {
+		let app = options.app;
+		let github = auth.github;
+		if (!app || !github.branchHead) return undefined;
+		let { owner, name } = wait.repository;
+		try {
+			return await withRepositoryReader(app, owner, name, async token => {
+				let found = await github.repository(token, owner, name);
+				if (found.id !== wait.key.repositoryId) return undefined;
+				let head = await github.branchHead!(token, owner, name, found.defaultBranch);
+				return /^[0-9a-f]{40}$/.test(head) ? head : undefined;
+			});
+		} catch (error) {
+			console.error(`chopin: could not read the commit a base of ${owner}/${name} builds -`, error);
+			return undefined;
+		}
+	}
+	/**
+	 * A builder's credential to clone its one repository: a token of the App for that repository
+	 * alone, to read its contents, handed while it holds its lease, never past its lease's end as
+	 * Chopin tells it, and revoked as its machine is spent or its token replaced. A builder holds no
+	 * document, so `machineMay` never says yes for it: its lease is its gate (`holdsBuilder`). None
+	 * where the App can't read the repository, or it is no longer the one the lease names.
+	 */
+	async function cloneToken(machine: StoredMachine, lease: BuilderLeaseRecord) {
+		let app = options.app;
+		if (!app) return undefined;
+		let owner = lease.repositoryOwner;
+		let name = lease.repositoryName;
+		let same = await withRepositoryReader(
+			app,
+			owner,
+			name,
+			async token => (await auth.github.repository(token, owner, name)).id === lease.repositoryId,
+		).catch(() => false);
+		let installation = same ? await app.installation(owner, name) : undefined;
+		if (!installation || installation.suspended) return undefined;
+		let minted = await app.token(installation.id, name, { contents: "read", metadata: "read" });
+		appTokens?.add({
+			token: minted.token,
+			expiresAt: minted.expiresAt,
+			machineId: machine.id,
+			tokenHash: machine.tokenHash,
+		});
+		return {
+			token: minted.token,
+			expiresAt: new Date(Math.min(minted.expiresAt, lease.expiresAt.getTime())).toISOString(),
+		};
+	}
+	/** The pool machine asking, as a builder: with snapshot images on, a store, and its helper key. */
+	async function builderMachine(request: Request) {
+		if (!baseBuilds) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineOf(request);
+		if (machine.owner.kind !== "pool" || !machine.helperPublicKey) fail("attestation-required");
+		return { machine, helperPublicKey: machine.helperPublicKey };
+	}
+	/**
+	 * A pool machine asks for a base build: leased as a builder, in storage first, for the oldest
+	 * base build waiting that it can take (`buildsFor`), and handed its job. A builder asking again
+	 * while it still holds its lease is handed the same job, with a fresh credential, as a credential
+	 * lasts 15 minutes at most and a build may take longer. 204 where there's nothing for it.
+	 */
+	route("POST", "/api/connector/base-build", async request => {
+		let { machine, helperPublicKey } = await builderMachine(request);
+		z.object({}).strict().parse(await body(request));
+		// The build it may take, and the commit it builds, read before it is leased: GitHub isn't
+		// asked under the pool's lock.
+		let offered = await connections.locked("pool", async () => {
+			await readPoolRunners();
+			if (builderOf(runnerOf(machine.id)) !== undefined) return undefined;
+			return baseBuilds!.waiting().find(value => buildsFor(machine, value.key));
+		});
+		let commit = offered && await baseCommit(offered);
+		if (offered && !commit) baseBuilds!.unbuildable(offered);
+		let lease = await connections.locked("pool", async () => {
+			await readPoolRunners();
+			let held = builderOf(runnerOf(machine.id));
+			if (held !== undefined) {
+				let found = await auth.storage.machines.builderLease(held);
+				return found && await holdsBuilder(machine.id, found) ? found : undefined;
+			}
+			// Taken still only where it still waits and this machine may still take it.
+			let wait = baseBuilds!.waiting().find(value => value === offered);
+			if (!wait || !commit || !buildsFor(machine, wait.key)) return undefined;
+			let record = builderLeaseFor(
+				machine.id,
+				helperPublicKey,
+				wait,
+				commit,
+				auth.clock().getTime(),
+			);
+			leasingBuilders.set(record.id, { builder: record, tokenHash: machine.tokenHash });
+			try {
+				await runnerEvent(machine.id, { type: "lease", kind: "builder", builder: record.id });
+			} finally {
+				leasingBuilders.delete(record.id);
+			}
+			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
+			baseBuilds!.take(wait, record.id);
+			await runnerEvent(machine.id, { type: "run-started" });
+			console.info(
+				`chopin: pool builder leased machine=${machine.id} lease=${record.id} `
+					+ `repository=${record.repositoryId} commit=${record.commit} os=${record.os} `
+					+ `image=${record.image}`,
+			);
+			return record;
+		});
+		if (!lease) return new Response(null, { status: 204 });
+		await auth.machines.seen(machine);
+		return await builderJob(machine, lease);
+	});
+	/** A builder's report, as `/api/connector/base-build/result` takes it. */
+	const builderReport = z.union([
+		z.strictObject({
+			lease: z.uuid(),
+			attestation: z.unknown(),
+			setup: z.union([
+				z.strictObject({ ok: z.literal(true) }),
+				z.strictObject({
+					ok: z.literal(false),
+					// Which step failed, by its number: never words from the machine.
+					step: z.int().min(1).max(100),
+					exitCode: z.int().min(1).max(255),
+				}),
+				z.strictObject({ ok: z.literal(false), timedOut: z.literal(true) }),
+			]),
+			contentId: z.string().regex(CONTENT_ID),
+			rawSha256: z.string().regex(SHA256),
+			compactSha256: z.string().regex(SHA256),
+		}),
+		z.strictObject({ lease: z.uuid(), failed: z.literal(true) }),
+	]);
+	/** A recorded base as a builder's report is answered with it. */
+	let baseAnswer = (base: SnapshotBase) =>
+		json({
+			base: {
+				id: base.id,
+				kind: base.kind,
+				contentId: base.contentId,
+				rawSha256: base.rawSha256,
+				compactSha256: base.compactSha256,
+			},
+		});
+	/**
+	 * A builder reports how its build ended: with its base, as its helper signed it (`base`), or
+	 * having failed to make one (`failed`). A base is recorded once per builder lease, only while the
+	 * builder still holds that lease with its machine's current token, only as its own registered
+	 * helper key signed it for exactly what the lease builds, and only once its files are in the
+	 * store. Its kind is the one the helper signed: the lease's first checkpoint, before setup, is a
+	 * plain clone; its second, after, has the setup. Either way, the builder is spent. Where the
+	 * repository's setup failed, and no base with its setup is current, each document that waited on
+	 * the build is told so once. The same report again, after its base was recorded, is answered with
+	 * that base.
+	 */
+	route("POST", "/api/connector/base-build/result", async request => {
+		let { machine, helperPublicKey } = await builderMachine(request);
+		let report = builderReport.parse(await body(request, 32 * 1024));
+		let found = await auth.storage.machines.builderLease(report.lease);
+		let ended = () => fail("run-unknown", "This machine holds no such builder lease now.");
+		if (!found || found.machineId !== machine.id) return ended();
+		let lease = found;
+		let refused = (why: string) => {
+			console.error(
+				`chopin: pool builder report refused machine=${machine.id} lease=${lease.id} reason=${why}`,
+			);
+			return fail("attestation-invalid", "Chopin couldn't accept this base.");
+		};
+		/** What its helper signed, and the kind its connector says, which must be the one signed. */
+		let attested = (attestation: unknown, setup: { ok: boolean }) => {
+			let signed;
+			try {
+				signed = attestedBase(attestation, helperPublicKey, lease, auth.clock().getTime());
+			} catch (error) {
+				if (error instanceof SignedObjectRefused || error instanceof BaseRefused) {
+					return refused(error.message);
+				}
+				throw error;
+			}
+			if (signed.kind !== (setup.ok ? "blueprint" : "clone-only")) {
+				return refused("its setup's outcome isn't the checkpoint its helper signed");
+			}
+			return signed;
+		};
+		if (!("failed" in report)) {
+			// The same report again, once its base is recorded: answered with what was.
+			let recorded = await auth.storage.machines.base(lease.baseId);
+			if (recorded) {
+				let again = attested(report.attestation, report.setup);
+				if (
+					again.digest !== recorded.digest || again.kind !== recorded.kind
+					|| report.contentId !== recorded.contentId || report.rawSha256 !== recorded.rawSha256
+					|| report.compactSha256 !== recorded.compactSha256
+				) return ended();
+				return baseAnswer(recorded);
+			}
+		}
+		if (!await holdsBuilder(machine.id, lease)) return ended();
+		await auth.machines.seen(machine);
+		if ("failed" in report) {
+			await connections.locked("pool", async () => {
+				// Only as the machine's own token now says: one replaced meanwhile ends nothing.
+				let current = await machineRefusal(() => auth.machines.current(machine.id));
+				if (sameToken(current, machine.tokenHash) && await holdsBuilder(machine.id, lease)) {
+					await runnerEvent(machine.id, { type: "build-failed" });
+				}
+			});
+			return new Response(null, { status: 204 });
+		}
+		let { digest, kind } = attested(report.attestation, report.setup);
+		let written = await options.snapshotStore!.written([lease.repositoryId, "_bases", lease.baseId])
+			.catch((error: unknown) => {
+				if (!(error instanceof SnapshotStoreError)) throw error;
+				console.error("chopin: could not read a base's files -", error.message);
+				return undefined;
+			});
+		if (written === undefined) {
+			return json({
+				error: "snapshot-store-unavailable",
+				message: "Chopin can't reach its snapshot store just now",
+			}, 503);
+		}
+		if (!written) fail("base-missing", "This base's files aren't in the snapshot store.");
+		let { recorded, documents } = await connections.locked("pool", async () => {
+			if (!await holdsBuilder(machine.id, lease)) return ended();
+			let now = auth.clock();
+			let recorded = await auth.storage.machines.recordBase(
+				options.lease(),
+				{
+					id: lease.baseId,
+					builderLease: lease.id,
+					repositoryId: lease.repositoryId,
+					os: lease.os,
+					image: lease.image,
+					kind,
+					digest,
+					contentId: report.contentId,
+					rawSha256: report.rawSha256,
+					compactSha256: report.compactSha256,
+					machineId: machine.id,
+					keyId: lease.keyId,
+					recordedAt: now,
+				},
+				now,
+				machine.tokenHash,
+			);
+			if (recorded === "refused") return { recorded, documents: [] };
+			let documents = baseBuilds!.ended(lease.id, "recorded");
+			await runnerEvent(machine.id, { type: "run-ended" });
+			// Only the report that recorded it tells anyone; another for the same lease says what was.
+			return { recorded, documents: recorded === "recorded" ? documents : [] };
+		});
+		if (recorded === "refused") {
+			console.error(
+				`chopin: pool builder report refused machine=${machine.id} lease=${lease.id} `
+					+ "reason=its builder lease ended",
+			);
+			return ended();
+		}
+		// What storage holds is the answer, whichever report recorded it.
+		let stored = await auth.storage.machines.base(lease.baseId);
+		if (!stored) return ended();
+		console.info(
+			`chopin: pool base ${recorded === "recorded" ? "recorded" : "already recorded"} `
+				+ `machine=${machine.id} lease=${lease.id} base=${lease.baseId} `
+				+ `content=${stored.contentId} kind=${stored.kind} repository=${lease.repositoryId} `
+				+ `os=${lease.os} image=${lease.image}`,
+		);
+		let current = await auth.storage.machines.currentBase(
+			lease.repositoryId,
+			lease.os,
+			lease.image,
+		);
+		if (!report.setup.ok && current?.kind === "clone-only") {
+			let line = "timedOut" in report.setup
+				? NOTICES["base-setup-timed-out"]()
+				: NOTICES["base-setup-failed"](report.setup.step, report.setup.exitCode);
+			for (let documentId of documents) options.plannerNotice?.(documentId, line);
+		}
+		return baseAnswer(stored);
+	});
+	/**
 	 * The server's pool as the Runners page shows it to a signed-in person: nothing more, as no
 	 * person has a machine of their own here.
 	 */
@@ -5992,7 +6436,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let count = counts.get(poolOs(machine))!;
 			let connected = connections.machine(machine.id).length > 0;
 			if (machine.spentAt || spentMachine(machine.id)) count.spent++;
-			else if (machine.lease || runnerDocument(runnerOf(machine.id))) count.runners++;
+			else if (
+				machine.lease || machine.builder || runnerDocument(runnerOf(machine.id))
+				|| builderOf(runnerOf(machine.id)) !== undefined
+			) count.runners++;
 			else if (connected) {
 				// One that reports no OS or no size stands under `none`, where the deploy sees it.
 				if (count.os === "none" || spareNow(machine)) count.spares++;
@@ -6211,7 +6658,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			let running = await poolHeld(machine.id);
 			let spent = spentMachine(machine.id) || !!machine.spentAt;
-			let leased = !!runnerDocument(runnerOf(machine.id)) || !!machine.lease;
+			// A builder is leased too, for its one base build, and never a spare again.
+			let builder = builderOf(runnerOf(machine.id)) !== undefined || !!machine.builder;
+			let leased = !!runnerDocument(runnerOf(machine.id)) || !!machine.lease || builder;
 			// Why its runner closed (`runnerCloseWhy`): a Planner that never attached is "start-deadline",
 			// which the pool's scaler waits out before it adds a VM.
 			let closeWhy = runnerCloseWhy(runnerOf(machine.id));
@@ -6222,6 +6671,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				connected,
 				draining,
 				leased,
+				...builder ? { builder: true } : {},
 				closing: leased && !spent && closing(machine.id),
 				spent,
 				...(closeWhy ? { closeWhy } : {}),
@@ -6265,6 +6715,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let group = groups.get(key) ?? { needs, count: 0, oldestWaitMs: 0, reason };
 			group.count++;
 			group.oldestWaitMs = Math.max(group.oldestWaitMs, now - item.at);
+			groups.set(key, group);
+		}
+		// Each base build waiting for a builder of its OS and pool image, while a machine of that
+		// image is still in the pool, as a document waits for a runner: one a spare takes now needs no
+		// VM. One of an image the pool no longer runs waits for none it could get.
+		for (let wait of baseBuilds?.waiting() ?? []) {
+			let { os, image } = wait.key;
+			if (
+				!machines.some(machine =>
+					unspent(machine) && poolOs(machine) === os && poolImage(machine.capabilities) === image
+				)
+			) continue;
+			let needs = [...needsOnPool([`os:${os}`]), sizeLabel(poolCores[os])].toSorted();
+			let capable = shown.filter(machine =>
+				machine.spare && !taken.has(machine.id) && !lacking(machine.capabilities, needs).length
+			);
+			let builder = machines.find(machine =>
+				capable.some(value => value.id === machine.id) && buildsFor(machine, wait.key)
+			);
+			if (builder) {
+				taken.add(builder.id);
+				continue;
+			}
+			let reason = capable.length ? "no-room" as const : "no-capable-connected" as const;
+			let key = `${needs.join(",")}\n${reason}`;
+			let group = groups.get(key) ?? { needs, count: 0, oldestWaitMs: 0, reason };
+			group.count++;
+			group.oldestWaitMs = Math.max(group.oldestWaitMs, now - wait.at);
 			groups.set(key, group);
 		}
 		return json({
@@ -8093,6 +8571,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),
+		/**
+		 * A Planner on a pool machine asks for its repository's base (`requestBase`): the current one,
+		 * and whether one is being built.
+		 */
+		requestBase,
 		machineMay,
 		/**
 		 * A build of a document ended: that build's (`buildId`) run logins and GitHub tokens end at

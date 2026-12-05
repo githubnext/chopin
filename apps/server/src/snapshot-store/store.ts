@@ -210,9 +210,15 @@ export class SnapshotStore {
 
 	/**
 	 * A credential for `segments` (a repository's node id, then a document's id), ending by `endsAt`,
-	 * that storage's logs name by `correlationId` (see `snapshotCorrelation`).
+	 * that storage's logs name by `correlationId` (see `snapshotCorrelation`): to read, create and
+	 * write (`rcw`), or with `r` to read alone.
 	 */
-	async grant(segments: string[], endsAt: number, correlationId?: string): Promise<SnapshotGrant> {
+	async grant(
+		segments: string[],
+		endsAt: number,
+		correlationId?: string,
+		permissions: "r" | "rcw" = "rcw",
+	): Promise<SnapshotGrant> {
 		if (!segments.length || !segments.every(segment => SEGMENT.test(segment))) {
 			throw new SnapshotStoreError("A snapshot prefix is made of plain ids only.");
 		}
@@ -228,7 +234,7 @@ export class SnapshotStore {
 			account: this.config.account,
 			container: this.config.container,
 			prefix,
-			permissions: "rcw",
+			permissions,
 			start: new Date(now - SKEW_MS),
 			expiry: new Date(expiry),
 			key,
@@ -407,6 +413,19 @@ export class SnapshotStore {
 		return `chopin: could not sweep the snapshot store: ${
 			error instanceof Error ? error.message : String(error)
 		}`;
+	}
+
+	/** Whether anything is written under `segments`, as Chopin's own identity lists it. */
+	async written(segments: string[]): Promise<boolean> {
+		if (!segments.length || !segments.every(segment => SEGMENT.test(segment))) {
+			throw new SnapshotStoreError("A snapshot prefix is made of plain ids only.");
+		}
+		let token = await managedIdentityToken(
+			this.options.fetch ?? globalThis.fetch,
+			this.config.clientId,
+		);
+		let { blobs, sound } = await this.#list(token, `${segments.join("/")}/`);
+		return sound && blobs.length > 0;
 	}
 
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */

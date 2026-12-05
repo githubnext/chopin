@@ -32,6 +32,10 @@ const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
 /** Where a read or a call needn't pass `machineMay`, each with why. */
 const EXCUSED = new Map([
 	[
+		"experiments/routes.ts, cloneToken(): app.token",
+		"a builder's clone token, for one repository and no document: its live builder lease is its gate (`holdsBuilder`), as `machineMay` says yes only for a document's launch",
+	],
+	[
 		"ai/credentials.ts, AiCredentials.endHeld(): this.#storage.aiPlaceholders.findLaunch",
 		"ends a launch, which hands nothing out",
 	],

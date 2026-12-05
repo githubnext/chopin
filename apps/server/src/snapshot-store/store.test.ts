@@ -109,6 +109,25 @@ describe("a document's snapshot credential", () => {
 		expect(sas.get("se")).toBe("2026-12-05T12:10:00Z");
 	});
 
+	test("reads a repository's base alone where it is asked to read", async () => {
+		let { fetch } = azure();
+		let store = new SnapshotStore(config, { fetch, now: () => start });
+		let base = "0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d";
+		let grant = await store.grant(
+			["R_kgDOabc", "_bases", base],
+			start + 10 * 60_000,
+			undefined,
+			"r",
+		);
+		expect(grant.url).toBe(
+			`https://chopinsnap.blob.core.windows.net/snapshots/R_kgDOabc/_bases/${base}`,
+		);
+		let sas = new URLSearchParams(grant.credential.sas);
+		expect(sas.get("sp")).toBe("r");
+		expect(sas.get("sr")).toBe("d");
+		expect(sas.get("sdd")).toBe("3");
+	});
+
 	test("lasts no more than 15 minutes, however long its launch credential does", async () => {
 		let { fetch } = azure();
 		let store = new SnapshotStore(config, { fetch, now: () => start });
@@ -638,6 +657,23 @@ function unreadable(xml: string): string[] {
 		),
 	];
 }
+
+describe("what the snapshot store holds", () => {
+	test("says whether anything is written under a prefix, as Chopin's identity lists it", async () => {
+		let store = new SnapshotStore(config, {
+			fetch: container({ "repo/_bases/b1/base.img": 0, "repo/_bases/b10/base.img": 0 }).fetch,
+		});
+		expect(await store.written(["repo", "_bases", "b1"])).toBe(true);
+		expect(await store.written(["repo", "_bases", "b2"])).toBe(false);
+		// A listing it can't fully read says nothing is there.
+		let unsound = new SnapshotStore(config, {
+			fetch: container({ "repo/_bases/b3/base.img": 0 }, { badListing: "repo/_bases/b3/base.img" })
+				.fetch,
+		});
+		expect(await unsound.written(["repo", "_bases", "b3"])).toBe(false);
+		await expect(store.written(["repo", ".."])).rejects.toThrow("plain ids");
+	});
+});
 
 /** Every document is gone, as far as a sweep asks. */
 async function everythingGone() {

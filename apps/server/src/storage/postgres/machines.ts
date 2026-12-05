@@ -9,6 +9,8 @@ import {
 	POOL_IMAGE_NONCE_QUARANTINE_MS,
 } from "../model";
 import type {
+	BaseRecorded,
+	BuilderLeaseRecord,
 	CreateMachine,
 	Lease,
 	MachineRepository,
@@ -20,6 +22,8 @@ import type {
 	PoolImageChallengeUse,
 	PoolImageReservation,
 	PoolKeyChallenge,
+	PoolOs,
+	SnapshotBase,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -130,6 +134,9 @@ function machine(row: MachineRow): StoredMachine {
 				},
 			}
 			: {}),
+		...(row.runnerKey?.startsWith(BUILDER_KEY) && row.leasedAt
+			? { builder: { id: row.runnerKey.slice(BUILDER_KEY.length), at: new Date(row.leasedAt) } }
+			: {}),
 		...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
 		...(row.plannerSaved === null ? {} : { plannerSaved: row.plannerSaved }),
 		...(row.plannerTurn === null ? {} : { plannerTurn: row.plannerTurn }),
@@ -141,6 +148,48 @@ function machine(row: MachineRow): StoredMachine {
 			? {}
 			: { plannerUnsaved: parsed(row.plannerUnsaved) }),
 	};
+}
+
+/** What a builder's `runner_key` starts with, before its builder lease's id. */
+const BUILDER_KEY = "builder:";
+
+type BuilderLeaseRow = {
+	id: string;
+	machineId: string;
+	baseId: string;
+	repositoryId: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	commit: string;
+	os: PoolOs;
+	image: string;
+	keyId: string;
+	leasedAt: Date | string;
+	expiresAt: Date | string;
+};
+
+const BUILDER_COLUMNS = `id, machine_id AS "machineId", base_id AS "baseId",
+	repository_id AS "repositoryId", repository_owner AS "repositoryOwner",
+	repository_name AS "repositoryName", commit_sha AS "commit", os, image, key_id AS "keyId",
+	leased_at AS "leasedAt", expires_at AS "expiresAt"`;
+
+function builderLease(row: BuilderLeaseRow): BuilderLeaseRecord {
+	return {
+		...row,
+		leasedAt: new Date(row.leasedAt),
+		expiresAt: new Date(row.expiresAt),
+	};
+}
+
+type BaseRow = Omit<SnapshotBase, "recordedAt"> & { recordedAt: Date | string };
+
+const BASE_COLUMNS = `id, builder_lease_id AS "builderLease", repository_id AS "repositoryId", os,
+	image, kind, digest, content_id AS "contentId", raw_sha256 AS "rawSha256",
+	compact_sha256 AS "compactSha256", machine_id AS "machineId", key_id AS "keyId",
+	recorded_at AS "recordedAt"`;
+
+function base(row: BaseRow): SnapshotBase {
+	return { ...row, recordedAt: new Date(row.recordedAt) };
 }
 
 /** Whether `error` is PostgreSQL's unique violation. */
@@ -636,6 +685,124 @@ export class PostgresMachineStore implements MachineStore {
 				if (unique(error)) return false;
 				throw error;
 			}
+		});
+	}
+	leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, now: Date, tokenHash: Uint8Array) {
+		return this.run("lease pool machine as a builder", async () => {
+			try {
+				return await this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let updated = await transaction<{ id: string }[]>`
+						UPDATE machines SET runner_key = ${BUILDER_KEY + builder.id}, leased_at = ${now}
+						WHERE id = ${builder.machineId} AND kind = 'pool' AND revoked_at IS NULL
+							AND runner_key IS NULL AND spent_at IS NULL AND draining_at IS NULL
+							AND helper_public_key IS NOT NULL AND token_hash = ${tokenHash}
+						RETURNING id
+					`;
+					if (!updated.length) return false;
+					await transaction`
+						INSERT INTO builder_leases (
+							id, machine_id, base_id, repository_id, repository_owner, repository_name, commit_sha,
+							os, image, key_id, leased_at, expires_at
+						) VALUES (
+							${builder.id}, ${builder.machineId}, ${builder.baseId}, ${builder.repositoryId},
+							${builder.repositoryOwner}, ${builder.repositoryName}, ${builder.commit}, ${builder.os},
+							${builder.image}, ${builder.keyId}, ${now}, ${builder.expiresAt}
+						)
+					`;
+					return true;
+				});
+			} catch (error) {
+				// The lease or its base id was written before.
+				if (unique(error)) return false;
+				throw error;
+			}
+		});
+	}
+	builderLease(id: string) {
+		return this.run("read a builder lease", async () => {
+			let [row] = await this.sql<BuilderLeaseRow[]>`
+				SELECT ${this.sql.unsafe(BUILDER_COLUMNS)} FROM builder_leases WHERE id = ${id}
+			`;
+			return row && builderLease(row);
+		});
+	}
+	recordBase(lease: Lease, recorded: SnapshotBase, now: Date, tokenHash: Uint8Array) {
+		return this.run(
+			"record a repository's base",
+			() =>
+				this.sql.begin(async (transaction): Promise<BaseRecorded> => {
+					await this.fence(transaction, lease);
+					// One base per builder lease, written only while its lease holds: unexpired by the
+					// caller's clock and storage's own as it writes, and its machine still its live
+					// builder, with the token that asked.
+					let [inserted] = await transaction<{ id: string }[]>`
+					INSERT INTO snapshot_bases (
+						id, builder_lease_id, repository_id, os, image, kind, digest, content_id, raw_sha256,
+						compact_sha256, machine_id, key_id, recorded_at
+					)
+					SELECT b.base_id, b.id, b.repository_id, b.os, b.image, ${recorded.kind},
+						${recorded.digest}, ${recorded.contentId}, ${recorded.rawSha256},
+						${recorded.compactSha256}, b.machine_id, b.key_id, ${now}
+					FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+					WHERE b.id = ${recorded.builderLease} AND b.base_id = ${recorded.id}
+						AND b.repository_id = ${recorded.repositoryId} AND b.os = ${recorded.os}
+						AND b.image = ${recorded.image} AND b.machine_id = ${recorded.machineId}
+						AND b.key_id = ${recorded.keyId} AND b.expires_at > greatest(${now}::timestamptz, clock_timestamp())
+						AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
+						AND m.revoked_at IS NULL AND m.token_hash = ${tokenHash}
+					ON CONFLICT (builder_lease_id) DO NOTHING
+					RETURNING id
+				`;
+					if (inserted) return "recorded";
+					let [found] = await transaction<{ id: string }[]>`
+					SELECT id FROM snapshot_bases WHERE builder_lease_id = ${recorded.builderLease}
+				`;
+					return found ? "already" : "refused";
+				}),
+		);
+	}
+	baseBuilds(now: Date) {
+		return this.run("read the base builds", async () => {
+			let leases = await this.sql<Array<BuilderLeaseRow & { open: boolean }>>`
+				SELECT ${this.sql.unsafe(BUILDER_COLUMNS)}, (
+					expires_at > ${now} AND EXISTS (
+						SELECT 1 FROM machines m
+						WHERE m.id = builder_leases.machine_id
+							AND m.runner_key = ${BUILDER_KEY} || builder_leases.id::text
+							AND m.spent_at IS NULL AND m.revoked_at IS NULL
+					)
+				) AS open
+				FROM builder_leases ORDER BY leased_at, id
+			`;
+			let bases = await this.sql<BaseRow[]>`
+				SELECT ${this.sql.unsafe(BASE_COLUMNS)} FROM snapshot_bases
+			`;
+			let recorded = new Map(bases.map(row => [row.builderLease, base(row)]));
+			return leases.map(({ open, ...row }) => {
+				let found = recorded.get(row.id);
+				return { lease: builderLease(row), ...found ? { base: found } : {}, open };
+			});
+		});
+	}
+	currentBase(repositoryId: string, os: PoolOs, image: string) {
+		return this.run("read a repository's base", async () => {
+			// The last recorded with its repository's setup, else the last plain clone.
+			let [row] = await this.sql<BaseRow[]>`
+				SELECT ${this.sql.unsafe(BASE_COLUMNS)} FROM snapshot_bases
+				WHERE repository_id = ${repositoryId} AND os = ${os} AND image = ${image}
+				ORDER BY kind = 'blueprint' DESC, seq DESC
+				LIMIT 1
+			`;
+			return row && base(row);
+		});
+	}
+	base(id: string) {
+		return this.run("read a base", async () => {
+			let [row] = await this.sql<BaseRow[]>`
+				SELECT ${this.sql.unsafe(BASE_COLUMNS)} FROM snapshot_bases WHERE id = ${id}
+			`;
+			return row && base(row);
 		});
 	}
 	spend(lease: Lease, id: string, now: Date) {

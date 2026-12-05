@@ -132,6 +132,7 @@ test(
 const STATE_FIELDS: Record<keyof RunnerState, true> = {
 	vm: true,
 	lease: true,
+	builder: true,
 	closeWhy: true,
 	gone: true,
 	connected: true,
@@ -163,13 +164,17 @@ const STATE_FIELDS: Record<keyof RunnerState, true> = {
 };
 const RUNNER_FIELDS = new Set(Object.keys(STATE_FIELDS));
 
-/** What carries out a pool effect: a copy's end, a Planner's move, and storage's spend, lease and drain. */
+/**
+ * What carries out a pool effect: a copy's end, a Planner's move, and storage's spend, lease (a
+ * runner's or a builder's) and drain.
+ */
 const EFFECTS = new Set([
 	"endLaunchCopy",
 	"endPoolCopy",
 	"movePoolPlanner",
 	"machines.spend",
 	"machines.lease",
+	"machines.leaseBuilder",
 	"machines.drain",
 	"connections.drain",
 ]);

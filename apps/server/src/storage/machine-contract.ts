@@ -907,6 +907,263 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("leases a pool machine with a helper key as a builder once, and records one base per builder lease while it holds", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				// PostgreSQL's own clock also decides whether a builder lease has ended.
+				let at = new Date();
+				let lease = await testLease(storage);
+				/** Each machine's token, which a base is recorded with. */
+				let tokens = new Map<string, Uint8Array>();
+				/** A pool machine paired with its VM's id, and its helper's key bound unless `keyless`. */
+				let helped = async (keyless = false) => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+						vmId: crypto.randomUUID(),
+					});
+					delete input.credentials;
+					await storage.machines.create(input);
+					tokens.set(input.id, input.tokenHash);
+					if (keyless) return input;
+					let now = new Date();
+					// A key challenge's nonce, in the upper half of its range.
+					let nonce = String(5_000_000_000 + Math.floor(Math.random() * 5e9));
+					let challenge = {
+						nonce,
+						purpose: "register-key" as const,
+						machineId: input.id,
+						payload: id("payload"),
+						issuedAt: now,
+						expiresAt: new Date(now.getTime() + 60_000),
+					};
+					expect(await storage.machines.reservePoolImageChallenge(challenge, now)).toBe("reserved");
+					expect(
+						await storage.machines.bindPoolImageKey(input, input.vmId!, "k".repeat(43), {
+							nonce,
+							purpose: "register-key",
+							payload: challenge.payload,
+							expiresAt: challenge.expiresAt,
+							documentExpiresAt: challenge.expiresAt,
+						}, now),
+					).toBe(true);
+					return input;
+				};
+				let builderOf = (machineId: string) => ({
+					id: crypto.randomUUID(),
+					machineId,
+					baseId: crypto.randomUUID(),
+					repositoryId: id("repository"),
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					commit: "a".repeat(40),
+					os: "linux" as const,
+					image: "2026.1205.1345",
+					keyId: "0123456789abcdef",
+					leasedAt: at,
+					expiresAt: new Date(at.getTime() + 60 * 60_000),
+				});
+				let first = await helped();
+				let keyless = await helped(true);
+				let runner = await helped();
+				let built = builderOf(first.id);
+				// Only a pool machine whose helper key is bound, and only once, as a builder or a runner.
+				expect(
+					await storage.machines.leaseBuilder(
+						lease,
+						builderOf(keyless.id),
+						at,
+						tokens.get(keyless.id)!,
+					),
+				).toBe(false);
+				// Only with the token its machine has now.
+				expect(await storage.machines.leaseBuilder(lease, built, at, tokens.get(runner.id)!)).toBe(
+					false,
+				);
+				expect(await storage.machines.leaseBuilder(lease, built, at, tokens.get(first.id)!)).toBe(
+					true,
+				);
+				expect((await storage.machines.get(first.id))?.builder).toEqual({ id: built.id, at });
+				expect((await storage.machines.pool()).find(value => value.id === first.id)?.builder)
+					.toEqual({ id: built.id, at });
+				expect((await storage.machines.get(first.id))?.lease).toBeUndefined();
+				expect(await storage.machines.builderLease(built.id)).toEqual(built);
+				expect(
+					await storage.machines.leaseBuilder(
+						lease,
+						builderOf(first.id),
+						at,
+						tokens.get(first.id)!,
+					),
+				).toBe(false);
+				let key = `document:${id("runner")}`;
+				let document = { key, document: id("runner-document"), userId };
+				expect(await storage.machines.lease(lease, first.id, document, at)).toBe(false);
+				expect(await storage.machines.lease(lease, runner.id, document, at)).toBe(true);
+				expect(
+					await storage.machines.leaseBuilder(
+						lease,
+						builderOf(runner.id),
+						at,
+						tokens.get(runner.id)!,
+					),
+				).toBe(false);
+				// A builder's helper key is never replaced.
+				expect(await storage.machines.get(first.id)).toMatchObject({
+					helperPublicKey: "k".repeat(43),
+				});
+
+				let base = {
+					id: built.baseId,
+					builderLease: built.id,
+					repositoryId: built.repositoryId,
+					os: built.os,
+					image: built.image,
+					kind: "blueprint" as const,
+					digest: "d".repeat(64),
+					contentId: `base-${"c".repeat(32)}`,
+					rawSha256: "1".repeat(64),
+					compactSha256: "2".repeat(64),
+					machineId: first.id,
+					keyId: built.keyId,
+					recordedAt: at,
+				};
+				let later = new Date(at.getTime() + 60_000);
+				// Only what its lease names.
+				for (
+					let wrong of [
+						{ repositoryId: id("repository") },
+						{ os: "windows" as const },
+						{ image: "2026.1206.0000" },
+						{ keyId: "fedcba9876543210" },
+						{ machineId: runner.id },
+						{ id: crypto.randomUUID() },
+					]
+				) {
+					expect(
+						await storage.machines.recordBase(
+							lease,
+							{ ...base, ...wrong },
+							later,
+							tokens.get(first.id)!,
+						),
+						JSON.stringify(wrong),
+					)
+						.toBe("refused");
+				}
+				// Not once its lease has ended.
+				expect(
+					await storage.machines.recordBase(lease, base, built.expiresAt, tokens.get(first.id)!),
+				).toBe("refused");
+				// Not with a token that isn't its machine's own now.
+				expect(await storage.machines.recordBase(lease, base, later, tokens.get(runner.id)!)).toBe(
+					"refused",
+				);
+				expect(await storage.machines.recordBase(lease, base, later, tokens.get(first.id)!)).toBe(
+					"recorded",
+				);
+				expect(
+					await storage.machines.recordBase(
+						lease,
+						{ ...base, kind: "clone-only" },
+						later,
+						tokens.get(first.id)!,
+					),
+				)
+					.toBe("already");
+				expect(await storage.machines.base(base.id)).toEqual({ ...base, recordedAt: later });
+				expect(await storage.machines.currentBase(base.repositoryId, "linux", base.image))
+					.toEqual({ ...base, recordedAt: later });
+				expect(await storage.machines.currentBase(base.repositoryId, "windows", base.image))
+					.toBeUndefined();
+				expect(await storage.machines.currentBase(base.repositoryId, "linux", "2026.1206.0000"))
+					.toBeUndefined();
+
+				// A plain clone recorded after a base with setup doesn't replace it; a later setup does.
+				let cloneOnly = builderOf((await helped()).id);
+				cloneOnly.repositoryId = base.repositoryId;
+				let newer = builderOf((await helped()).id);
+				newer.repositoryId = base.repositoryId;
+				for (let value of [cloneOnly, newer]) {
+					expect(
+						await storage.machines.leaseBuilder(lease, value, at, tokens.get(value.machineId)!),
+					).toBe(true);
+				}
+				let recordOf = (value: typeof built, kind: "blueprint" | "clone-only") => ({
+					...base,
+					id: value.baseId,
+					builderLease: value.id,
+					machineId: value.machineId,
+					kind,
+				});
+				expect(
+					await storage.machines.recordBase(
+						lease,
+						recordOf(cloneOnly, "clone-only"),
+						later,
+						tokens.get(cloneOnly.machineId)!,
+					),
+				)
+					.toBe("recorded");
+				expect((await storage.machines.currentBase(base.repositoryId, "linux", base.image))?.id)
+					.toBe(base.id);
+				expect(
+					await storage.machines.recordBase(
+						lease,
+						recordOf(newer, "blueprint"),
+						later,
+						tokens.get(newer.machineId)!,
+					),
+				)
+					.toBe("recorded");
+				expect((await storage.machines.currentBase(base.repositoryId, "linux", base.image))?.id)
+					.toBe(newer.baseId);
+
+				// A spent or revoked builder records nothing.
+				let spentBuilder = builderOf((await helped()).id);
+				let revokedBuilder = builderOf((await helped()).id);
+				for (let value of [spentBuilder, revokedBuilder]) {
+					expect(
+						await storage.machines.leaseBuilder(lease, value, at, tokens.get(value.machineId)!),
+					).toBe(true);
+				}
+				expect(await storage.machines.spend(lease, spentBuilder.machineId, later)).toBe(true);
+				expect(await storage.machines.revokePool(lease, revokedBuilder.machineId, later)).toBe(
+					true,
+				);
+				for (let value of [spentBuilder, revokedBuilder]) {
+					expect(
+						await storage.machines.recordBase(
+							lease,
+							recordOf(value, "blueprint"),
+							later,
+							tokens.get(value.machineId)!,
+						),
+					)
+						.toBe("refused");
+				}
+				// Every builder lease, with how its build came out.
+				let builds = await storage.machines.baseBuilds(later);
+				let of = (id: string) => builds.find(value => value.lease.id === id);
+				expect(of(built.id)).toEqual({
+					lease: built,
+					base: { ...base, recordedAt: later },
+					open: true,
+				});
+				expect(of(spentBuilder.id)).toEqual({ lease: spentBuilder, open: false });
+				expect(of(revokedBuilder.id)).toEqual({ lease: revokedBuilder, open: false });
+				expect(
+					(await storage.machines.baseBuilds(built.expiresAt)).find(value =>
+						value.lease.id === newer.id
+					),
+				).toMatchObject({ open: false, base: { id: newer.baseId } });
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps the pool's size for each OS, 8 cores until an operator sets another", async () => {
 			let storage = await openedStorage(factory);
 			try {

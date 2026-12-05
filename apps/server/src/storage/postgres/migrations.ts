@@ -274,6 +274,9 @@ const MIGRATIONS = [{
 	id: "083_oauth_dpop",
 	path: join(import.meta.dir, "migrations/083_oauth_dpop.sql"),
 }, {
+	id: "084_snapshot_builders",
+	path: join(import.meta.dir, "migrations/084_snapshot_builders.sql"),
+}, {
 	id: "085_github_refusal_pending",
 	path: join(import.meta.dir, "migrations/085_github_refusal_pending.sql"),
 }, {

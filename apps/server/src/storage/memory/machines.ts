@@ -8,6 +8,8 @@ import {
 	POOL_IMAGE_NONCE_QUARANTINE_MS,
 } from "../model";
 import type {
+	BaseRecorded,
+	BuilderLeaseRecord,
 	CreateMachine,
 	Lease,
 	MachineTokens,
@@ -18,6 +20,8 @@ import type {
 	PoolImageChallengeUse,
 	PoolImageReservation,
 	PoolKeyChallenge,
+	PoolOs,
+	SnapshotBase,
 	StoredMachine,
 } from "../model";
 import type { MachineStore, MachineWithRefusal } from "../port";
@@ -59,6 +63,9 @@ export class MemoryMachineStore implements MachineStore {
 	#usedPairNonces = new Map<string, Date>();
 	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
 	#poolVmTombstones = new Set<string>();
+	#builderLeases = new Map<string, BuilderLeaseRecord>();
+	/** Each base recorded, by id, in the order recorded. */
+	#bases = new Map<string, SnapshotBase>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -229,7 +236,7 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(machine.id);
 		if (
 			!found || found.owner.kind !== "pool" || found.vmId !== vmId || found.revokedAt
-			|| found.lease || found.spentAt
+			|| found.lease || found.builder || found.spentAt
 			|| (found.helperPublicKey !== undefined && found.helperPublicKey !== publicKey)
 			|| hex(found.tokenHash) !== hex(machine.tokenHash)
 		) {
@@ -344,8 +351,8 @@ export class MemoryMachineStore implements MachineStore {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
 		if (
-			!found || found.revokedAt || found.owner.kind !== "pool" || found.lease || found.spentAt
-			|| found.drainingAt
+			!found || found.revokedAt || found.owner.kind !== "pool" || found.lease || found.builder
+			|| found.spentAt || found.drainingAt
 		) return false;
 		for (let other of this.#machines.values()) {
 			// A revoked one is no live runner: nothing it ran there may run on.
@@ -353,6 +360,72 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		found.lease = { ...runner, at: new Date(now) };
 		return true;
+	}
+	async leaseBuilder(lease: Lease, builder: BuilderLeaseRecord, now: Date, tokenHash: Uint8Array) {
+		this.assertLease(lease);
+		let found = this.#machines.get(builder.machineId);
+		if (
+			!found || found.revokedAt || found.owner.kind !== "pool" || found.lease || found.builder
+			|| found.spentAt || found.drainingAt || !found.helperPublicKey
+			|| hex(found.tokenHash) !== hex(tokenHash)
+			|| this.#builderLeases.has(builder.id)
+			|| [...this.#builderLeases.values()].some(value => value.baseId === builder.baseId)
+		) return false;
+		found.builder = { id: builder.id, at: new Date(now) };
+		this.#builderLeases.set(builder.id, { ...structuredClone(builder), leasedAt: new Date(now) });
+		return true;
+	}
+	async builderLease(id: string) {
+		let found = this.#builderLeases.get(id);
+		return found && structuredClone(found);
+	}
+	async recordBase(
+		lease: Lease,
+		base: SnapshotBase,
+		now: Date,
+		tokenHash: Uint8Array,
+	): Promise<BaseRecorded> {
+		this.assertLease(lease);
+		if ([...this.#bases.values()].some(value => value.builderLease === base.builderLease)) {
+			return "already";
+		}
+		let builder = this.#builderLeases.get(base.builderLease);
+		let machine = builder && this.#machines.get(builder.machineId);
+		if (
+			!builder || !machine || machine.builder?.id !== builder.id || machine.spentAt
+			|| machine.revokedAt || hex(machine.tokenHash) !== hex(tokenHash)
+			|| builder.expiresAt <= now || base.id !== builder.baseId
+			|| base.repositoryId !== builder.repositoryId || base.os !== builder.os
+			|| base.image !== builder.image || base.machineId !== builder.machineId
+			|| base.keyId !== builder.keyId || this.#bases.has(base.id)
+		) return "refused";
+		this.#bases.set(base.id, { ...structuredClone(base), recordedAt: new Date(now) });
+		return "recorded";
+	}
+	async currentBase(repositoryId: string, os: PoolOs, image: string) {
+		let recorded = [...this.#bases.values()].filter(value =>
+			value.repositoryId === repositoryId && value.os === os && value.image === image
+		);
+		// In the order they were recorded: the last with its setup, else the last plain clone.
+		let found = recorded.findLast(value => value.kind === "blueprint") ?? recorded.at(-1);
+		return found && structuredClone(found);
+	}
+	async base(id: string) {
+		let found = this.#bases.get(id);
+		return found && structuredClone(found);
+	}
+	async baseBuilds(now: Date) {
+		let bases = [...this.#bases.values()];
+		return [...this.#builderLeases.values()].map(lease => {
+			let machine = this.#machines.get(lease.machineId);
+			let base = bases.find(value => value.builderLease === lease.id);
+			return {
+				lease: structuredClone(lease),
+				...base ? { base: structuredClone(base) } : {},
+				open: lease.expiresAt > now && machine?.builder?.id === lease.id && !machine.spentAt
+					&& !machine.revokedAt,
+			};
+		});
 	}
 	async spend(lease: Lease, id: string, now: Date) {
 		this.assertLease(lease);
