@@ -148,7 +148,10 @@ test("chopin commands and options are the connector's, and its guide names every
 
 test("the MCP guide names every tool, and nothing else as one", () => {
 	let problems = checkMcp(
-		docs(["docs/local-agent-mcp.md", "Call `list_documents`, then `read_documents`."]),
+		docs([
+			"docs/local-agent-mcp.md",
+			"Call `list_documents`, then `read_documents`. A missing scope answers `insufficient_scope`.",
+		]),
 		facts(),
 	);
 	expect(messages(problems)).toEqual([
@@ -170,6 +173,7 @@ test("variables the code reads are documented, a table's short names included", 
 			["CHOPIN_TOKEN_FILE", "apps/server/src/a.ts:2"],
 			["SESSION_KEY", "apps/server/src/a.ts:3"],
 			["HOME", "apps/server/src/home.ts:13"],
+			["PROXY_PORT", "apps/server/src/git-proxy/main.ts:71"],
 		]),
 	});
 	let problems = checkEnvironment(
@@ -184,6 +188,7 @@ test("variables the code reads are documented, a table's short names included", 
 				].join("\n"),
 			],
 			["docs/chopin-cli.md", "Set `CHOPIN_URL`."],
+			["docs/git-proxy.md", "| `PROXY_PORT` | `8788` | Where the proxy listens. |"],
 		),
 		read,
 	);
