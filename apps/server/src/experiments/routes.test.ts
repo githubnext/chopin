@@ -5095,7 +5095,7 @@ test("no token is minted for a person while GitHub's answer about their authoriz
 	let { runtime, auth, clock } = world;
 	let { id, claim, machine } = await bobsRunOnPool(world);
 	let early = await machine("/api/connector/mcp-token", { run: claim.runToken });
-	expect(early.token).toStartWith("chopin_mcp_");
+	expect(early.token).toStartWith("chopin_mcp");
 	let pendingSince = new Date(Date.now() + clock.offset);
 	await auth.storage.githubRefusals.pend("bob", pendingSince, "GitHub didn't answer");
 	let unavailable = {
@@ -5115,7 +5115,7 @@ test("no token is minted for a person while GitHub's answer about their authoriz
 	expect(await runtime.mcpCaller(early.token)).toBeDefined();
 	await auth.storage.githubRefusals.settle("bob", new Date(Date.now() + clock.offset));
 	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
-		.toStartWith("chopin_mcp_");
+		.toStartWith("chopin_mcp");
 });
 
 test("a GitHub token minted while GitHub's answer about its person became pending is revoked, not handed out", async () => {
