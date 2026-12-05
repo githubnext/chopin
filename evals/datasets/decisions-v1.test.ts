@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import manifest from "./decisions-v1/manifest.json";
 
 let root = new URL("./decisions-v1/", import.meta.url);
@@ -8,7 +9,7 @@ let root = new URL("./decisions-v1/", import.meta.url);
 // The leak check needs the collector's git-ignored raw cache, so CI runs the
 // structural checks only.
 function validate(script: string) {
-	let run = Bun.spawnSync(["python3", "-I", new URL(script, root).pathname, "--no-leaks"]);
+	let run = Bun.spawnSync(["python3", "-I", fileURLToPath(new URL(script, root)), "--no-leaks"]);
 	return { code: run.exitCode, output: run.stdout.toString() + run.stderr.toString() };
 }
 

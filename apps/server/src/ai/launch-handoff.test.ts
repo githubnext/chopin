@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 
 import { endMachineAiLaunch, machineAiLaunch } from "../../../connector/src/machine";
+import { shellWord } from "../../../connector/src/images";
 import { createOutput } from "../../../connector/src/output";
 import { runWork } from "../../../connector/src/run";
 import { hostSandbox } from "../../../connector/src/testing/host-sandbox";
@@ -122,9 +123,9 @@ test.skipIf(!usable)(
 		let agent = join(bin, "atomic-acp");
 		writeFileSync(
 			agent,
-			`#!/bin/sh\nexec '${process.execPath}' '${
-				join(import.meta.dir, "../../../connector/src/testing/ai-agent.ts")
-			}'\n`,
+			`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+				shellWord(join(import.meta.dir, "../../../connector/src/testing/ai-agent.ts"))
+			}\n`,
 		);
 		chmodSync(agent, 0o755);
 

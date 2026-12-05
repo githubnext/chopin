@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveWork } from "./connection";
 import { createOutput } from "./output";
+import { shellWord } from "./images";
 import { processesIn } from "./processes";
 import { localCheckouts } from "./testing/local-checkouts";
 import { RUN_AI } from "./testing/run-ai";
@@ -2079,9 +2080,9 @@ test("a run on people's AI accounts keeps its agent's sessions in a login of its
 	let atomic = join(folder, "atomic-acp");
 	await writeFile(
 		atomic,
-		`#!/bin/sh\nexec '${process.execPath}' '${
-			fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))
-		}'\n`,
+		`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+			shellWord(fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)))
+		}\n`,
 	);
 	await chmod(atomic, 0o755);
 	try {
@@ -2241,9 +2242,9 @@ test("an agent that reads no provider's variables lists each granted provider's 
 	let atomic = join(folder, "atomic-acp");
 	await writeFile(
 		atomic,
-		`#!/bin/sh\nexec '${process.execPath}' '${
-			fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url))
-		}'\n`,
+		`#!/bin/sh\nexec ${shellWord(process.execPath)} ${
+			shellWord(fileURLToPath(new URL("./testing/ai-agent.ts", import.meta.url)))
+		}\n`,
 	);
 	await chmod(atomic, 0o755);
 	let seen: Array<{ path: string; key: string | null; launch: string | null }> = [];
