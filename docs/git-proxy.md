@@ -16,6 +16,12 @@ For each request, the proxy does the following:
 4. Fetches from GitHub with a read-only installation token for that repository, at the name GitHub gives that node ID now. The request carries only `Git-Protocol`, `User-Agent`, `Accept`, and the body's content type. It never carries the client's `Authorization` header, and the proxy never follows a redirect.
 5. Streams GitHub's answer back to the client without buffering it.
 
+Each check reads Chopin's records as they are at that moment, within these bounds:
+
+- A fetch that already streams when its launch ends finishes. The launch's next request is refused.
+- A person removed from Chopin's admission is refused within 30 seconds, as at `/mcp`.
+- A person who can no longer push to the repository on GitHub, but is still admitted to Chopin, keeps fetching until the proxy renews its installation token for them, at most 55 minutes later. A launch's own GitHub token lasts an hour on its machine.
+
 The proxy holds the git audience's public keys and the installation tokens it fetches with. It doesn't hold `SESSION_ENCRYPTION_KEY`, the database URL, the GitHub App's private key, or any key that signs tokens. It refuses to start if any of these is in its environment.
 
 ## Before you begin
