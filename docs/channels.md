@@ -6,7 +6,7 @@ In Chopin's API and storage layer, a **channel** is the durable container for on
 
 ## Authorization
 
-Every caller must pass the server's allowlist if configured. Repository access then depends on how the caller connects, as shown in the following table:
+Every caller must pass the server's allowlist if configured. Repository access then depends on how the caller connects—through the browser, the hosted Planner, or the Model Context Protocol (MCP) endpoint `/mcp`—as shown in the following table:
 
 | Access path                  | Credential                     | How repository access is checked                                          |
 | ---------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
@@ -22,7 +22,7 @@ Permissions follow GitHub repository roles and enforce these rules:
 - **Public repositories:** Public GitHub repositories don't make Chopin documents public; every viewer still needs an allowed Chopin sign-in and App installation access.
 - **Child depth limit:** Only top-level documents can start research; child documents can't create grandchildren.
 
-Documents created over Model Context Protocol (`/mcp`) in a repository without the GitHub App stay hidden in the browser and hosted Planner until an owner installs the App there.
+Documents created over `/mcp` in a repository without the GitHub App stay hidden in the browser and hosted Planner until an owner installs the App there.
 
 ## HTTP API overview
 
