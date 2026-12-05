@@ -743,6 +743,68 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.sealed(clock())).toEqual([]);
 	});
 
+	it("a refusal another process records ends every login of that person this process holds at its next recheck, recording nothing again", async () => {
+		let { storage, clock, advance, github, laptop, phone } = await laptopAndPhone();
+		let ended: unknown[] = [];
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		// Another process learns that GitHub refused mona, and records it.
+		let refusedAt = clock();
+		expect(await storage.githubRefusals.refuse("U_test", refusedAt, refusedAt)).toBe(true);
+		advance(10_000);
+		// Until this process reads it, it holds what it held.
+		expect(taking.signedIn("U_test")).toBe(true);
+		await taking.recheckRefusals();
+		expect(taking.signedIn("U_test")).toBe(false);
+		expect(await taking.forUser("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(refusedAt);
+		let foundAt = clock();
+		expect(
+			ended.toSorted((a, b) =>
+				String((a as { id: string }).id).localeCompare((b as { id: string }).id)
+			),
+		)
+			.toEqual(
+				[laptop.id, phone.id].toSorted().map(id => ({
+					id,
+					userId: "U_test",
+					because: "refused",
+					before: foundAt,
+				})),
+			);
+	});
+
+	it("ends nothing where the person signs in again between reading their refusal and ending their logins", async () => {
+		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		let taking: Sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		// The refusal is read; then the person's sign-in, begun no later, is GitHub authorizing them anew.
+		let read = storage.githubRefusals.refusedAmong.bind(storage.githubRefusals);
+		let again: { id: string } | undefined;
+		storage.githubRefusals.refusedAmong = async userIds => {
+			let refused = await read(userIds);
+			again = await taking.issue("U_test", github.grant("again"));
+			return refused;
+		};
+		await taking.recheckRefusals();
+		expect((await taking.resolve(again!.id))?.access.token).toBe("ghu_again");
+		// The sign-ins from before stay too: GitHub refuses them at their next use.
+		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
+		expect(await storage.sessions.get(phone.id, clock())).toBeDefined();
+	});
+
 	it("ends the login alone, recording no refusal, where GitHub can't say whether the person's authorization stands", async () => {
 		for (let unsure of ["GitHub can't answer", "the phone's token is near its end"] as const) {
 			let down = async (): Promise<boolean> => {

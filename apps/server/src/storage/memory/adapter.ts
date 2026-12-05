@@ -470,6 +470,23 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return deleted;
 		},
+		deleteRefused: async (id, userId, createdAt, lease) => {
+			if (lease) {
+				try {
+					this.#assertLease(lease);
+				} catch (err) {
+					throw unavailable("ending a refused login needs the writer lease", err);
+				}
+			}
+			let refusedAt = await this.githubRefusals.refusedAt(userId);
+			if (!refusedAt || refusedAt < createdAt || this.#sessions.get(id)?.userId !== userId) {
+				return false;
+			}
+			this.#sessions.delete(id);
+			this.#expireOwners(new Set([id]), new Date());
+			this.#plannerHolds.deleteSessions([id]);
+			return true;
+		},
 		deleteExpired: now => {
 			let expired = new Set<string>();
 			for (let [id, value] of this.#sessions) {

@@ -172,6 +172,13 @@ export interface SessionStore {
 	 * deleted; once the lease has passed, it deletes nothing and throws unavailable.
 	 */
 	delete(id: string, lease?: Lease): Promise<boolean>;
+	/**
+	 * Deletes `userId`'s login `id`, which began at `createdAt`, only where GitHub's refusal of them
+	 * still stands and was recorded no earlier, checked in the same transaction, so a sign-in that ends
+	 * the refusal meanwhile keeps every login: true where it deleted it. With `lease`, only while that
+	 * lease is held; past it, it deletes nothing and throws unavailable.
+	 */
+	deleteRefused(id: string, userId: string, createdAt: Date, lease?: Lease): Promise<boolean>;
 	deleteExpired(now: Date): Promise<number>;
 	/**
 	 * Release all Planner owners; retain only unexpired sessions with encrypted credentials. A
@@ -879,6 +886,8 @@ export interface GitHubRefusalStore {
 	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
 	refusedAt(userId: string): Promise<Date | undefined>;
+	/** `refusedAt` for many people at once: those of `userIds` GitHub refused, and when. */
+	refusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
 	/** They signed in at `at`: GitHub authorized them anew. */
 	signedIn(userId: string, at: Date): Promise<void>;
 }
