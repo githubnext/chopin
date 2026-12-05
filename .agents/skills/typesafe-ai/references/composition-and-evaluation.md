@@ -1,10 +1,13 @@
-# Composing and evaluating Jev judgments
+# Combine and evaluate Jev judgments
 
-## Batch by shared evidence
+Use this reference to combine several questions or test the policy that uses their answers. To
+write individual questions, see [Design Jev questions](question-design.md).
 
-Questions in one request see the same state and are evaluated independently. Batch
-independent questions, including branch-specific questions whose premise can already
-be stated. Code ignores irrelevant answers. A question about bug severity can say
+## Batch questions that share evidence
+
+Chopin sends one `state` with a map of `questions` in each request. Batch questions
+that don't need the answer to another question, including questions whose premise
+can already be stated. Code ignores irrelevant answers. A question about bug severity can say
 “Assuming this describes a bug…” without waiting for the category answer. Another
 request is justified when the first result determines new evidence or candidates.
 See [fan-out](https://docs.typesafe.ai/patterns/fan-out) and
@@ -50,13 +53,10 @@ disagreements or uncertainty. Keep exact checks in code. See
 
 ## Uncertainty is not correctness
 
-Choice `confidence` is a normalized top probability; Score confidence additionally
-accounts for distance between ordered levels. For three Choice options with
-probabilities `(0.6, 0.3, 0.1)`, confidence is `0.4`, not `0.6`.
-Noul returns no separate confidence. Neither confidence nor schema validity certifies
-an action. Several acceptable options may produce a diffuse distribution even when
-any choice would be harmless. Gate only answers the selected branch actually uses.
-See the current [confidence definitions](https://docs.typesafe.ai/confidence).
+Chopin validates `confidence` from Choice and Score as a number in `[0, 1]`. It doesn't compute
+it from the top probability. A Noul answer contains the probability of yes and no separate
+confidence field. Neither confidence nor a valid response proves that an action is correct.
+Apply thresholds only to the answers the selected branch uses.
 
 Calibrated probabilities describe frequencies over comparable cases; calibration can
 vary by task, input distribution, and version. Distinguish calibration from whether
@@ -74,9 +74,8 @@ inputs. Include missing candidates and context-dependent cases where applicable.
 Tune definitions and thresholds on development data; reserve held-out cases for the
 decision to deploy. Compare with a simple baseline and the existing application.
 
-Record the resolved model, question/policy version, exact evidence or a recoverable
-reference, raw distributions, chosen action, timing, usage, and eventual outcome,
-within the application's privacy constraints. Report:
+Within the application's privacy constraints, record the configured model, question and policy
+versions, evidence, returned probabilities, action, timing, usage, and outcome. Report:
 
 - Errors and coverage at the proposed automation threshold, including false actions
   and missed useful actions; report important categories separately.
@@ -85,9 +84,9 @@ within the application's privacy constraints. Report:
 - Final behavior, including fallback and review load, latency tails, service failures,
   stale results, and cost per successfully handled item.
 
-Pin the model behind evaluated thresholds; log its resolved identity and re-evaluate
-before changing it. Aliases can move. Check the current [model guidance](https://docs.typesafe.ai/models).
-Cookbook cached outputs illustrate a run, not fresh proof of current performance.
+Select the evaluated model ID rather than a moving alias when thresholds depend on it. Re-evaluate
+before changing it. The TypeSafe adapter reports the requested model ID, so don't treat a returned
+alias as proof of the underlying provider version. Cached cookbook outputs illustrate a past run.
 Turn observed failures into retained regression cases. Evaluate meaningful paraphrases
 and option-order changes when robustness affects the action.
 
