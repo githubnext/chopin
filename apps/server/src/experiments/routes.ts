@@ -3388,7 +3388,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let config = auth.config.poolAttestation;
 			if (
 				!vm || !config || !allowedPoolVm(config, vm) || windowsPoolVm(config, vm)
-				|| !await store.poolVmCanPair(vm.resourceId)
+				|| !await imageAdmission.lookup(() => store.poolVmCanPair(vm.resourceId))
 			) {
 				throw new PoolVmMappingMissing();
 			}
