@@ -55,7 +55,7 @@ Operators and scalers manage the pool through these HTTP endpoints:
 
 **Azure VM attestation:** Give pool VMs a user-assigned managed identity with **no Azure role**. Chopin verifies the IMDS JSON Web Token (JWT) (`RS256`, Entra v1 issuer, audience, `oid`, `xms_mirid`, and Flexible VM `xms_az_rid`—never Uniform scale sets). Each VM pairs by attestation at most once (`409 attestation-in-use` afterward, preventing retired VMs from returning).
 
-**Capability labels:** Every pool VM must report one OS (`os:linux` or `os:windows`, added automatically) and one `size:CORES` label on that OS's ladder (`422 pool-labels-invalid` otherwise).
+**Capability labels:** Every pool VM must report exactly one OS (`os:linux` or `os:windows`, added automatically) and exactly one `size:CORES` label on that OS's ladder (`422 pool-labels-invalid` otherwise).
 
 ## Built-in coding agents
 
@@ -81,6 +81,8 @@ Make sure you have the following:
 - A Linux x86_64 VM or Windows 11 26H2+ x64 VM dedicated to the Chopin runner pool.
 - Your Chopin server origin (`CHOPIN_URL`) and either Azure managed-identity attestation settings or an operator-minted `CHOPIN_POOL_KEY`.
 - `curl` (Linux) or PowerShell (Windows) to run the verified installer.
+
+### Install `chopin`
 
 Install a specific version with the verified installer scripts (`install.sh` on Linux, `install.ps1` on Windows; both verify `checksums.txt` and `gh attestation verify` when `gh` is present, skippable with `CHOPIN_VERIFY_ATTESTATION=0`).
 
@@ -136,7 +138,7 @@ Replace `CLIENT_ID` with the user-assigned managed identity client ID and `PAIRI
 Boot registration follows these rules:
 
 - `--install-service` checks that the agent answers within 30 seconds, pairs the VM, connects once asking for no work (so no runner is leased to a run that would leave with it), and installs and starts the background service (delegated `systemd` user service on Linux; Task Scheduler sign-in task on Windows), which takes the work.
-- `--pool` (on `connect`) and `--block-ntlm` (on `windows setup`) are always on by default and accepted as no-ops for compatibility.
+- `--pool` (on `connect`) and `--block-ntlm` (on `windows setup`) are always on by default and accepted as silent no-ops for one release while existing image scripts drop them.
 - A revoked or retired pool VM stops its service and never re-pairs itself.
 
 ## Sandbox
