@@ -179,7 +179,10 @@ export class MemoryOAuthStore implements OAuthStore {
 			if (same(found.userCode, request.userCode)) throw conflict("user code already issued");
 			if (same(found.deviceHash, request.deviceHash)) throw conflict("device code already issued");
 		}
-		let waiting = this.#devices.filter(found => found.expiresAt > request.createdAt).length;
+		let waiting =
+			this.#devices.filter(found =>
+				found.createdAt <= request.createdAt && found.expiresAt > request.createdAt
+			).length;
 		if (waiting >= limit) return false;
 		this.#devices.push(device(request));
 		return true;

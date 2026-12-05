@@ -73,6 +73,8 @@ const GATED = new Set<ClientMessage["type"]>(["host-tool-call", "input-request",
 /** The most frames, and bytes of them, that wait behind one such check before the link ends. */
 const GATED_MAX_FRAMES = 256;
 const GATED_MAX_BYTES = 8 * 1024 * 1024;
+/** How long one such check may take before the link ends as unavailable. */
+const GATE_TIMEOUT_MS = 10_000;
 const MAX_OPEN_INPUTS = 16;
 /** How many settled `input-request` ids a link remembers to refuse their reuse. */
 const REMEMBERED_INPUTS = 1_024;
@@ -255,6 +257,8 @@ export type LinkOptions = {
 	 * is the order they take effect in.
 	 */
 	gate?(): Promise<boolean>;
+	/** How long one `gate` check may take before the link ends as unavailable (`GATE_TIMEOUT_MS`). */
+	gateTimeoutMs?: number;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
 	 * pool runner closes); nothing when it may. Asked before every turn starts, with what it is: one of
@@ -2686,11 +2690,21 @@ export class AgentLink {
 			let next = this.#gated[0]!;
 			if (GATED.has(next.type)) {
 				let allowed: boolean | "unchecked";
+				let timer: ReturnType<typeof setTimeout> | undefined;
 				try {
-					allowed = await this.#options.gate!();
+					// A check storage doesn't answer in time lets nothing through either.
+					let late = new Promise<"unchecked">(resolve => {
+						timer = setTimeout(
+							() => resolve("unchecked"),
+							this.#options.gateTimeoutMs ?? GATE_TIMEOUT_MS,
+						);
+					});
+					allowed = await Promise.race([this.#options.gate!(), late]);
 				} catch (error) {
 					console.error("[agent] checking a caller's grant failed:", error);
 					allowed = "unchecked";
+				} finally {
+					clearTimeout(timer);
 				}
 				if (this.#state !== "attached") {
 					this.#gated = undefined;

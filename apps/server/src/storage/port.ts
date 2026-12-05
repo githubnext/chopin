@@ -1409,8 +1409,8 @@ export interface OAuthStore {
 	/** `userId`'s grants that are redeemed and haven't ended, newest first. */
 	list(userId: string): Promise<OAuthGrantRecord[]>;
 	/**
-	 * Stores a new device authorization, unless `limit` that haven't expired are stored already
-	 * (returns false then). A user code already in use, which a retry with another one avoids,
+	 * Stores a new device authorization, unless `limit` are waiting already at its `createdAt`
+	 * (started by then and not expired; returns false then). A user code already in use, which a retry with another one avoids,
 	 * throws a conflict.
 	 */
 	startDevice(request: OAuthDeviceRecord, limit: number): Promise<boolean>;

@@ -79,6 +79,7 @@ async function setup(
 		deny?: boolean;
 		checkMs?: number;
 		catalogChanged?: () => void;
+		gateTimeoutMs?: number;
 	} = {},
 ) {
 	let base = await linkAuth();
@@ -91,6 +92,7 @@ async function setup(
 	let server = linkServer(auth, 2_000, options.revalidateEveryMs, 2_000, undefined, undefined, {
 		granted,
 		...(options.catalogChanged ? { catalogChanged: options.catalogChanged } : {}),
+		...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
 	});
 	stops.push(() => server.stop());
 	return { ...base, ...issued, server, granted };
@@ -315,6 +317,24 @@ describe("the agent link as a protected resource", () => {
 		expect(await raw.next("refused")).toMatchObject({ code: "unavailable" });
 		await raw.closed;
 		expect(server.links).toEqual([]);
+	});
+
+	it("lets nothing through when a check of the grant takes too long", async () => {
+		let { server, channel } = await setup({
+			revalidateEveryMs: 60 * 60_000,
+			checkMs: 1_000,
+			gateTimeoutMs: 50,
+		});
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		raw.send({
+			type: "input-request",
+			request: "ask-1",
+			session: "no-session",
+			input: { method: "confirm", title: "Trust the toolchain?", message: "Its checks pass." },
+		});
+		expect(await raw.next("refused")).toMatchObject({ code: "unavailable" });
+		await raw.closed;
+		expect(raw.messages.filter(message => message.type === "input-result")).toEqual([]);
 	});
 
 	it("takes nothing a client sent after its detach while a check was pending", async () => {

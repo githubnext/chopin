@@ -192,6 +192,8 @@ export type AgentHooks = {
 	aiRetryMs?: number;
 	/** Where links resting on a grant are kept, so an ending login rechecks them at once. */
 	granted?: GrantedLinks;
+	/** How long a check of a frame's grant may take (`LinkOptions.gateTimeoutMs`); tests shorten it. */
+	gateTimeoutMs?: number;
 };
 
 /**
@@ -524,6 +526,9 @@ export function agentLink(
 			};
 		}
 		let login = machine ? await machine.planners.login(machine) : undefined;
+		// Read again just before the document's Planner changes, after the reads above waited.
+		let lapsed = await ended();
+		if (lapsed) return lapsed;
 		let granted = await hooks.attachments.attach({
 			channelId: channel.id,
 			repository: { id: repository.id, owner: repository.owner, name: repository.name },
@@ -605,6 +610,7 @@ export function agentLink(
 		// Each frame that acts for the person reads their grant first: a grant ended mid-turn stops
 		// the next tool call or question, not only the next turn.
 		...(grant ? { gate: () => granted(false) } : {}),
+		...(hooks.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: hooks.gateTimeoutMs }),
 		turnHeld: async start =>
 			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, start),
 		flushed: (turn, flushed) => {
