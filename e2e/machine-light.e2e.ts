@@ -7,10 +7,12 @@
  * goes out the moment the machine is ready, the session can't start or the room loses its socket.
  */
 
+import { failedBuild } from "./build-seed";
 import { chatInput, fillChat } from "./chat-input";
 import { content, expect, test } from "./room";
 
 import type { Page, WebSocketRoute } from "@playwright/test";
+import type { Graph } from "../apps/server/src/tasks/graphs";
 
 function chatPane(page: Page) {
 	return page.getByRole("complementary", { name: "Chat", exact: true });
@@ -294,4 +296,85 @@ test("a refused message is no ask: a start the person didn't get stays dark", as
 	await page.waitForTimeout(1_000);
 	await expect(light(page)).toHaveCount(0);
 	expect(await lightSeen(page)).toEqual([]);
+});
+
+/** One approved task, so the document has a build to show. */
+function graph(): Graph {
+	return {
+		versions: [{
+			number: 1,
+			revision: 1,
+			planRevision: 0,
+			state: "approved",
+			definition: {
+				tasks: [{
+					id: "sync",
+					title: "Bring the sync setting",
+					context: "The plan.",
+					goal: "The desktop app has the sync interval setting.",
+					acceptance: ["The setting is read and written."],
+					dependsOn: [],
+				}],
+			},
+		}],
+	};
+}
+
+test("a queued build this page didn't start stays dark, even after the person sends chopin a message", async ({ join, seed }) => {
+	let tasks = graph();
+	let { error: _error, ...build } = failedBuild(tasks);
+	await seed("# Sync\nThe sync interval is five minutes.\n", { graph: tasks, builds: [build] });
+	let page = await join("ana");
+	// The build was queued from somewhere else (another tab, or before this page opened).
+	await page.route("**/api/channels/*/implementation", async route => {
+		if (route.request().method() !== "GET") return route.fallback();
+		let response = await route.fetch();
+		let snapshot = await response.json();
+		await route.fulfill({
+			response,
+			json: { ...snapshot, build: { ...snapshot.build, state: "queued" } },
+		});
+	});
+	let server = await poolServer(page);
+	await page.reload();
+	await page.getByRole("group", { name: "Document view", exact: true })
+		.getByRole("button", { name: "Build", exact: true })
+		.click();
+	let card = page.getByRole("region", { name: "Build", exact: true }).locator(".build-card")
+		.first();
+	await expect(card).toContainText("Queued");
+	await ask(page);
+	await server.tell(STARTING);
+	await server.tell(runner("starting"));
+	await expect(light(page)).toHaveAttribute("data-light", "starting");
+	await page.waitForTimeout(1_000);
+	await expect(card.locator(".machine-light")).toHaveCount(0);
+});
+
+test("Retry on a session that couldn't start is the person's ask: the light follows the new start", async ({ join }) => {
+	let page = await join("ana");
+	let server = await poolServer(page);
+	await page.reload();
+	await expect(chatPane(page)).toBeVisible();
+	await server.tell({
+		kind: "session:planner",
+		planner: {
+			state: "starting",
+			login: "ana",
+			pool: true,
+			failure: {
+				attempts: 2,
+				reason: "It didn't start on 2 machines in a row",
+				at: new Date().toISOString(),
+				code: "start-stalled",
+			},
+		},
+	});
+	let strip = chatPane(page).locator("[data-session-status]");
+	await expect(strip).toHaveAttribute("data-tone", "danger");
+	await strip.getByRole("button", { name: "Retry", exact: true }).click();
+	await server.tell(STARTING);
+	await server.tell(runner("starting"));
+	await expect(strip).toContainText("Every Linux machine is busy");
+	await expect(light(page)).toHaveAttribute("data-light", "starting");
 });

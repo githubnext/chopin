@@ -67,6 +67,8 @@ export type BuildPlan = {
 	rebuildError?: string;
 	rebuilding: boolean;
 	reload: () => void;
+	/** The build this page last started, by Build plan or building the changes: its id. */
+	requested?: string;
 };
 
 /**
@@ -85,6 +87,7 @@ export function useBuildPlan(
 		room,
 		userId,
 		wire,
+		onRefused,
 	}: {
 		canEdit: boolean;
 		connected: boolean;
@@ -100,6 +103,8 @@ export function useBuildPlan(
 		room: string;
 		userId?: string;
 		wire?: Wire;
+		/** Told when a press in this page ends without a build: its tasks or its start were refused. */
+		onRefused?: () => void;
 	},
 ): BuildPlan {
 	let { snapshot, loadError, refresh: reload, read } = useImplementationSnapshot({
@@ -111,11 +116,24 @@ export function useBuildPlan(
 	let [state, dispatch] = useReducer(advanceFirstBuild, { stage: "idle" } as FirstBuild);
 	let [rebuilding, setRebuilding] = useState(false);
 	let [rebuildError, setRebuildError] = useState<string>();
+	let [requested, setRequested] = useState<string>();
+	// Build plan was pressed in this page, so the build its press starts is this page's to light.
+	let pressed = useRef(false);
 	let draftId = useRef<string>(undefined);
 
 	useEffect(() => {
 		dispatch({ type: "reset" });
+		setRequested(undefined);
+		pressed.current = false;
 	}, [room]);
+
+	// A press that ends without a build ends what it asked for.
+	let refused = state.stage === "failed";
+	useEffect(() => {
+		if (!refused) return;
+		pressed.current = false;
+		onRefused?.();
+	}, [refused]);
 
 	// A built document counts its edits since the build, so edits reload it, throttled.
 	let built = !!snapshot && hasBuilt(snapshot);
@@ -201,7 +219,10 @@ export function useBuildPlan(
 		if (!snapshot) return;
 		dispatch({ type: "start" });
 		startBuild(room, snapshot).then(result => {
-			if (result === "started") {
+			if (result !== "no-machine") {
+				// Only a start this page's press led to is this page's: a reload's resume isn't.
+				if (pressed.current) setRequested(result.started);
+				pressed.current = false;
 				dispatch({ type: "started" });
 				reload();
 				return;
@@ -243,6 +264,7 @@ export function useBuildPlan(
 		tabReady: enabled && buildTabReady(snapshot, look),
 		busy: state.stage === "drafting" || state.stage === "starting",
 		press() {
+			pressed.current = true;
 			// The press drafts or starts against the latest revision, never a stale read.
 			void read().catch(() => {}).finally(() => dispatch({ type: "press" }));
 		},
@@ -250,7 +272,11 @@ export function useBuildPlan(
 			if (rebuilding) return;
 			setRebuilding(true);
 			setRebuildError(undefined);
-			rebuildChanges(room).then(reload, error => {
+			rebuildChanges(room).then(id => {
+				setRequested(id);
+				reload();
+			}, error => {
+				onRefused?.();
 				setRebuildError(
 					error instanceof Error
 						? buildRefusalCopy(error.message)
@@ -262,6 +288,7 @@ export function useBuildPlan(
 		rebuildError,
 		rebuilding,
 		reload,
+		...(requested ? { requested } : {}),
 	};
 }
 
