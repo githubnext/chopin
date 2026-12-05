@@ -187,7 +187,7 @@ describe("the reference configuration", () => {
 			}>;
 		};
 
-	it("sets the unready window to the proxy's health interval plus a margin, on both slots", async () => {
+	it("leaves time for readiness checks and shutdown diagnostics on both slots", async () => {
 		let caddyfile = await read("../deploy/overlap/Caddyfile");
 		let interval = Number(/health_interval (\d+)ms/.exec(caddyfile)?.[1]);
 		expect(interval).toBe(250);
@@ -196,7 +196,7 @@ describe("the reference configuration", () => {
 			let environment = services[slot]!.environment!;
 			expect(environment.HANDOVER).toBe("wait");
 			expect(Number(environment.HANDOVER_UNREADY_MS)).toBeGreaterThanOrEqual(interval + 50);
-			expect(services[slot]!.stop_grace_period).toBe("30s");
+			expect(services[slot]!.stop_grace_period).toBe("60s");
 		}
 	});
 
