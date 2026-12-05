@@ -21,7 +21,7 @@
  */
 
 import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { codeWraps } from "@chopin/dialect";
+import { codeScrolls } from "@chopin/dialect";
 
 import { fileNameOf, repaired, titled } from "./code";
 import { accessibleTheme, CODE_THEMES } from "./code-theme";
@@ -129,7 +129,7 @@ export type CodeViewProps = {
 	/** The fence's contents, as the document holds them. */
 	source: string;
 	language: string;
-	/** The rest of the info string, which is where a title and the wrap flag live. */
+	/** The rest of the info string, which is where a title and the `nowrap` flag live. */
 	meta: string;
 };
 
@@ -147,8 +147,8 @@ function View({ kind, source, language, meta }: CodeViewProps) {
 	let [resolved, setResolved] = useState<string>();
 	/** Unknown until the view is laid out, so the renderer is never handed a guess. */
 	let [measured, setOverflow] = useState<Overflow>();
-	// A block whose fence says `wrap` wraps at any width; the others wrap where the stylesheet says.
-	let overflow = measured && (codeWraps(meta) ? "wrap" : measured);
+	// Code wraps at any width; a block whose fence says `nowrap` wraps where the stylesheet says.
+	let overflow = measured && (codeScrolls(meta) ? measured : "wrap");
 	let view = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {

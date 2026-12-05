@@ -65,10 +65,7 @@
 	display: inline;
 }
 
-/*
- * Phones read Chat at the document's prose size. A code block keeps its lines and scrolls sideways
- * under a finger, as on a desktop: a wrapped line of code reads as two.
- */
+/* Phones read Chat at the document's prose size. */
 :root[data-phone] .chat-markdown {
 	font-size: var(--text-base);
 	line-height: var(--text-base--line-height);
@@ -115,6 +112,22 @@
 	font-size: var(--text-sm);
 	line-height: var(--text-sm--line-height);
 	tab-size: 2;
+}
+
+/*
+ * Code wraps; plain text keeps its layout. A long line of code wraps inside the message, as it does
+ * in a document. A block named as plain text holds an ASCII drawing or a terminal transcript, whose
+ * meaning is its layout, so it keeps its lines and scrolls sideways.
+ */
+:is(.chat-markdown, [data-question-markdown]) .aui-md-pre {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+:is(.chat-markdown, [data-question-markdown])
+	.aui-md-pre:has(> code:is([class~="language-text" i], [class~="language-txt" i], [class~="language-plaintext" i], [class~="language-plain" i])) {
+	white-space: pre;
+	overflow-wrap: normal;
 }
 
 /*

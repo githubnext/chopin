@@ -330,8 +330,8 @@ let markdownGallery = ({ children }: ComponentProps<"figure">) => {
 let DefaultPre = defaultComponents.pre!;
 
 /**
- * Upstream's code block, reachable by the keyboard: its lines scroll sideways inside it once they are
- * longer than the message is wide.
+ * Upstream's code block, reachable by the keyboard: code wraps, and a block named as plain text keeps
+ * its lines and scrolls sideways inside it once they are longer than the message is wide.
  */
 function CodeBlock(props: ComponentProps<typeof DefaultPre>) {
 	return <DefaultPre {...props} tabIndex={0} />;

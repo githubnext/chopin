@@ -372,7 +372,7 @@ function framing(region: Locator) {
 	});
 }
 
-test("a wide diagram on a card opens fitted to the card, while the document's still scrolls", async ({ join, seed }) => {
+test("a wide diagram opens fitted, on a card as in the document, and shows its actual size on request", async ({ join, seed }) => {
 	test.setTimeout(90_000);
 	let fixture = wide();
 	await seed(fixture.source, fixture.state);
@@ -395,16 +395,14 @@ test("a wide diagram on a card opens fitted to the card, while the document's st
 	await expect(inline.getByRole("button", { name: "Fit diagram to width" })).toBeVisible();
 	await expect.poll(() => framing(drawing)).toEqual({ scrolls: true, inside: false });
 
-	// The same drawing in the document, above the card, still opens at its drawn size.
-	let document = page.locator('[data-document-view="plan"] .plan-diagram').first();
+	// The same drawing in the document, above the card, opens fitted too, whatever the card shows.
+	let view = page.locator('[data-document-view="plan"]');
+	let document = view.locator(".plan-diagram").first();
 	await expect(document.locator("svg")).toBeVisible({ timeout: 15_000 });
 	expect(await document.evaluate(element => element.closest(".question-diagram"))).toBeNull();
-	expect(await framing(document)).toEqual({ scrolls: true, inside: false });
-	await expect(
-		page.locator('[data-document-view="plan"]').getByRole("button", {
-			name: "Fit diagram to width",
-		}),
-	).toHaveCount(2);
+	expect(await framing(document)).toEqual({ scrolls: false, inside: true });
+	await expect(view.getByRole("button", { name: "Actual size" })).toHaveCount(1);
+	await expect(view.getByRole("button", { name: "Fit diagram to width" })).toHaveCount(1);
 });
 
 test("phone: a wide diagram on a card opens fitted and still expands full screen", async ({ join, seed }) => {

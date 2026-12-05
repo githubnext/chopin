@@ -5,7 +5,7 @@ import { $createLinkNode } from "@lexical/link";
 import { $createParagraphNode, $createTextNode, $getRoot, $isElementNode } from "lexical";
 
 import { $createPlanNodes, exportPlan, importPlan } from "./convert";
-import { $isCodeBlockNode, codeWraps, withCodeWrap } from "./nodes/content";
+import { $isCodeBlockNode, codeScrolls, withCodeScroll } from "./nodes/content";
 import { cardStatus, toElement } from "./nodes/questionnaire";
 import { parse } from "./parse";
 import { registry } from "./registry";
@@ -97,45 +97,117 @@ describe("conversion", () => {
 		for (let source of cases) expect(through(source)).toBe(source);
 	});
 
-	/** Wrap lines is the word `wrap` in the info string, and it reaches every reader as written. */
-	it("keeps a fence's wrap flag, and turns it on and off without touching other words", () => {
+	/**
+	 * Code wraps unless its fence says `nowrap`, which reaches every reader as written. The word
+	 * `wrap` once turned wrapping on; a document that still has it keeps it until the block is next
+	 * written, so opening and saving it rewrites nothing.
+	 */
+	it("keeps a fence's nowrap flag, and turns it on and off without touching other words", () => {
 		let cases = [
+			"```ts nowrap\nlet x = 1;\n```\n",
+			'```ts title="a.ts" nowrap\nlet x = 1;\n```\n',
+			"```diff nowrap\n--- a\n+++ b\n```\n",
 			"```ts wrap\nlet x = 1;\n```\n",
-			'```ts title="a.ts" wrap\nlet x = 1;\n```\n',
-			"```diff wrap\n--- a\n+++ b\n```\n",
 			"```text wrap\nhello\n```\n",
 		];
 		for (let source of cases) expect(through(source)).toBe(source);
 
 		let instance = editor();
-		importPlan(instance, '```ts title="a.ts"\nlet x = 1;\n```\n', { registry: REGISTRY });
-		let set = (wrap: boolean) =>
+		importPlan(instance, '```ts wrap title="a.ts" {1}\nlet x = 1;\n```\n', {
+			registry: REGISTRY,
+		});
+		let set = (scroll: boolean) =>
 			instance.update(() => {
 				let code = $getRoot().getFirstChild();
-				if ($isCodeBlockNode(code)) code.setMeta(withCodeWrap(code.getMeta(), wrap));
+				if ($isCodeBlockNode(code)) code.setMeta(withCodeScroll(code.getMeta(), scroll));
 			}, { discrete: true });
 		set(true);
 		expect(exportPlan(instance, { registry: REGISTRY })).toBe(
-			'```ts title="a.ts" wrap\nlet x = 1;\n```\n',
+			'```ts title="a.ts" {1} nowrap\nlet x = 1;\n```\n',
 		);
 		set(false);
 		expect(exportPlan(instance, { registry: REGISTRY })).toBe(
-			'```ts title="a.ts"\nlet x = 1;\n```\n',
+			'```ts title="a.ts" {1}\nlet x = 1;\n```\n',
 		);
 	});
 
-	it("reads the wrap flag only as a word of its own", () => {
-		expect(codeWraps("wrap")).toBe(true);
-		expect(codeWraps('title="a.ts" wrap')).toBe(true);
-		expect(codeWraps('wrap title="a.ts"')).toBe(true);
-		expect(codeWraps("")).toBe(false);
-		expect(codeWraps("wrapped")).toBe(false);
-		expect(codeWraps('title="how to wrap"')).toBe(false);
-		expect(codeWraps("title='wrap'")).toBe(false);
-		expect(withCodeWrap("", true)).toBe("wrap");
-		expect(withCodeWrap("wrap", false)).toBe("");
-		expect(withCodeWrap('wrap title="how to wrap"', false)).toBe('title="how to wrap"');
-		expect(withCodeWrap('title="a"', false)).toBe('title="a"');
+	/**
+	 * A block named after it was made, the way the language menu names one, has to say its name and
+	 * its `nowrap` on its element as one made with them does, or the stylesheet lays it out as a
+	 * fence nobody named until the page is opened again.
+	 */
+	it("puts a block's language and nowrap on its element when either changes", () => {
+		let instance = editor();
+		importPlan(instance, "```\nlet x = 1;\n```\n", { registry: REGISTRY });
+		let previous = instance.getEditorState().read(() => $getRoot().getFirstChild());
+		let dom = { dataset: {} as DOMStringMap } as HTMLElement;
+		let change = (language: string, meta: string) => {
+			instance.update(() => {
+				let code = $getRoot().getFirstChild();
+				if ($isCodeBlockNode(code)) code.setLanguage(language).setMeta(meta);
+			}, { discrete: true });
+			instance.getEditorState().read(() => {
+				let code = $getRoot().getFirstChild();
+				if ($isCodeBlockNode(code) && $isCodeBlockNode(previous)) code.updateDOM(previous, dom);
+				previous = code;
+			});
+		};
+
+		change("ts", "nowrap");
+		expect({ ...dom.dataset }).toEqual({ planLanguage: "ts", planNowrap: "" });
+		change("ts", "");
+		expect({ ...dom.dataset }).toEqual({ planLanguage: "ts" });
+		change("", "");
+		expect({ ...dom.dataset }).toEqual({});
+	});
+
+	it("reads the nowrap flag only as a word of its own, and the retired wrap as nothing", () => {
+		expect(codeScrolls("nowrap")).toBe(true);
+		expect(codeScrolls('title="a.ts" nowrap')).toBe(true);
+		expect(codeScrolls('nowrap title="a.ts"')).toBe(true);
+		expect(codeScrolls("wrap nowrap")).toBe(true);
+		expect(codeScrolls("nowrap wrap")).toBe(true);
+		expect(codeScrolls("")).toBe(false);
+		expect(codeScrolls("wrap")).toBe(false);
+		expect(codeScrolls("nowrapped")).toBe(false);
+		expect(codeScrolls('title="nowrap"')).toBe(false);
+		expect(codeScrolls("title='how to nowrap'")).toBe(false);
+		expect(withCodeScroll("", true)).toBe("nowrap");
+		expect(withCodeScroll("nowrap", false)).toBe("");
+		expect(withCodeScroll("wrap", true)).toBe("nowrap");
+		expect(withCodeScroll("wrap", false)).toBe("");
+		expect(withCodeScroll("wrap nowrap", false)).toBe("");
+		expect(withCodeScroll('nowrap title="how to nowrap"', false)).toBe('title="how to nowrap"');
+		expect(withCodeScroll('title="a" wrap {1}', true)).toBe('title="a" {1} nowrap');
+		expect(withCodeScroll('title="a"', false)).toBe('title="a"');
+	});
+
+	/**
+	 * Wrap lines writes only its own word: whatever else a fence says, its spacing and any stray quote
+	 * included, reads the same after the switch is turned off and on again.
+	 */
+	it("turns scrolling on and off without changing any other character of the info string", () => {
+		let cases = [
+			"sh don't run",
+			"ts title=it's",
+			'ts title="a.ts',
+			'ts  {1,3}\ttitle="a"',
+			"{1}",
+			"",
+		];
+		for (let meta of cases) {
+			let on = withCodeScroll(meta, true);
+			expect(on).toBe(meta ? `${meta} nowrap` : "nowrap");
+			expect(codeScrolls(on)).toBe(true);
+			expect(withCodeScroll(on, true)).toBe(on);
+			expect(withCodeScroll(on, false)).toBe(meta);
+			expect(withCodeScroll(meta, false)).toBe(meta);
+		}
+		expect(withCodeScroll('wrap  title="a"\t{1}', false)).toBe('title="a"\t{1}');
+		expect(withCodeScroll("ts  wrap\t{1}", true)).toBe("ts\t{1} nowrap");
+		// A quote left open quotes nothing, so a flag after it still counts.
+		expect(codeScrolls('title="a nowrap')).toBe(true);
+		expect(codeScrolls("'nowrap")).toBe(true);
 	});
 
 	it("keeps a block formula's info string, which inline math cannot carry", () => {
