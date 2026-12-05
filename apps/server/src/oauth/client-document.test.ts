@@ -72,6 +72,10 @@ function network(
 	};
 }
 
+function hostId(host: string): string {
+	return `https://${host}.example/client.json`;
+}
+
 function numbered(index: number): string {
 	return `https://editor.example/clients/${index}.json`;
 }
@@ -526,11 +530,31 @@ describe("keeping client documents", () => {
 			],
 			[{ expires: "Tue, 01 Sep 2026 08:00:00 GMT" }, 0],
 			[{ expires: "0" }, 0],
+			[{ expires: "2099" }, 0],
+			[{ expires: "Tuesday, 01-Sep-26 09:10:00 GMT" }, 0],
+			[{ expires: "Wed, 31 Feb 2027 09:00:00 GMT" }, 0],
 			[{ "cache-control": "max-age=60", expires: "0" }, MINUTE],
+			[{ "cache-control": "max-age=600", date: "Tue, 01 Sep 2026 08:50:00 GMT" }, 0],
+			[{ "cache-control": "max-age=600", date: "Tue, 01 Sep 2026 08:55:00 GMT" }, 5 * MINUTE],
+			[
+				{ "cache-control": "max-age=600", date: "Tue, 01 Sep 2026 08:55:00 GMT", age: "100" },
+				5 * MINUTE,
+			],
+			[
+				{ expires: "Tue, 01 Sep 2026 08:50:00 GMT", date: "Tue, 01 Sep 2026 08:30:00 GMT" },
+				0,
+			],
+			[{ "cache-control": "max-age=600", date: "yesterday" }, 0],
+			[{ "cache-control": "max-age=600", age: "a while" }, 0],
 		];
 		for (let [headers, fresh] of cases) {
 			expect([headers, freshFor(new Headers(headers), now)]).toEqual([headers, fresh]);
 		}
+		// The time the answer took counts as age too.
+		expect(
+			freshFor(new Headers({ "cache-control": "max-age=600", age: "100" }), now, now - 2 * SECOND),
+		)
+			.toBe(498 * SECOND);
 	});
 
 	test("fetches a document its headers forbid keeping every time it is asked for", async () => {
@@ -766,16 +790,15 @@ describe("the work fetching documents leaves open", () => {
 					? new Promise<Response>(() => {})
 					: json({ ...DOCUMENT, client_id: url.href }),
 		});
-		let id = (host: string) => `https://${host}.example/client.json`;
 		let started = await Promise.all(
-			[...["slow-1", "slow-2", "slow-3", "slow-4"], ...["stuck-1", "stuck-2", "stuck-3", "stuck-4"]]
-				.map(host => documents.resolve(id(host))),
+			["slow-1", "slow-2", "slow-3", "slow-4", "stuck-1", "stuck-2", "stuck-3", "stuck-4"]
+				.map(host => documents.resolve(hostId(host))),
 		);
 		expect(started.map(each => each.kind)).toEqual(Array(8).fill("unavailable"));
 		expect(lookups).toHaveLength(8);
 		expect(connections).toHaveLength(4);
 
-		expect(await documents.resolve(id("next"))).toEqual({
+		expect(await documents.resolve(hostId("next"))).toEqual({
 			kind: "unavailable",
 			why: "Chopin is reading too many app descriptions right now.",
 		});
@@ -784,7 +807,7 @@ describe("the work fetching documents leaves open", () => {
 		let first = hung.get("slow-1.example")!;
 		first.settle(["10.0.0.1"]);
 		await Bun.sleep(1);
-		expect(await documents.resolve(id("next"))).toMatchObject({ kind: "client" });
+		expect(await documents.resolve(hostId("next"))).toMatchObject({ kind: "client" });
 	});
 
 	test("answers without waiting for a refused body to be let go", async () => {
@@ -800,5 +823,55 @@ describe("the work fetching documents leaves open", () => {
 		let started = performance.now();
 		expect((await documents.resolve(ID)).kind).toBe("refused");
 		expect(performance.now() - started).toBeLessThan(150);
+	});
+
+	test("shares one host's lookup among many URLs, and opens no more than 8 connections", async () => {
+		let answer = deferred<string[]>();
+		let { documents, lookups, connections } = network({
+			lookup: () => answer.promise,
+			serve: () => new Promise<Response>(() => {}),
+		});
+		let asked = Array.from({ length: 10 }, (_, index) => documents.resolve(numbered(index)));
+		await Bun.sleep(1);
+		answer.settle([PUBLIC]);
+		let resolved = await Promise.all(asked);
+		expect(lookups).toEqual(["editor.example"]);
+		expect(connections).toHaveLength(8);
+		expect(resolved.map(each => each.kind === "unavailable" && each.why).toSorted()).toEqual([
+			...Array(8).fill("Chopin couldn't reach editor.example."),
+			...Array(2).fill("Chopin is reading too many app descriptions right now."),
+		]);
+		// The hung connections keep their places.
+		expect(await documents.resolve(numbered(10))).toMatchObject({ kind: "unavailable" });
+		expect(connections).toHaveLength(8);
+	});
+
+	test("keeps a connection's place until its body has been let go of", async () => {
+		let release = deferred<void>();
+		let { documents, connections } = network({
+			serve: () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode("{"));
+						},
+						cancel: () => release.promise,
+					}),
+					{ headers: { "content-type": "application/json" } },
+				),
+		});
+		let stalled = await Promise.all(
+			Array.from({ length: 8 }, (_, index) => documents.resolve(numbered(index))),
+		);
+		expect(stalled.map(each => each.kind)).toEqual(Array(8).fill("unavailable"));
+		expect(await documents.resolve(numbered(8))).toEqual({
+			kind: "unavailable",
+			why: "Chopin is reading too many app descriptions right now.",
+		});
+		expect(connections).toHaveLength(8);
+		release.settle();
+		await Bun.sleep(1);
+		expect((await documents.resolve(numbered(8))).kind).toBe("unavailable");
+		expect(connections).toHaveLength(9);
 	});
 });
