@@ -637,9 +637,18 @@
 	color: var(--color-text-primary);
 }
 /*
- * The OS chip's menu: two rows, Linux and Windows, on the shared menu panel, the chosen one's check
- * at its end.
+ * The OS chip's menu, on the shared menu panel: until the document's first message, two rows, Linux
+ * and Windows, the chosen one's check at its end; from then on, one row, a new document on the
+ * other. Above the rows, one plain sentence of which of the two it is (`.composer-os-note`), in the
+ * secondary ink at the rows' inset, wrapping within the panel.
  */
+.composer-os-note {
+	max-width: 16rem;
+	padding: var(--menu-item-padding-block-normal) var(--menu-item-padding-inline-normal);
+	font-size: var(--text-xs);
+	line-height: var(--text-xs--line-height);
+	color: var(--color-text-secondary);
+}
 .composer-os-positioner {
 	z-index: 60;
 }

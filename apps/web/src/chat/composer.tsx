@@ -143,9 +143,16 @@ export type ChatComposerProps = {
 	model?: ComposerModel;
 	/**
 	 * Present where the server runs a pool: the OS the document's runner runs, beside the model
-	 * pill, and the choice of the other.
+	 * pill, and the choice of the other until it is `fixed` (from the document's first message on),
+	 * then a new document on the other.
 	 */
-	os?: { os: RunnerOs; disabled: boolean; onChoose: (os: RunnerOs) => void };
+	os?: {
+		os: RunnerOs;
+		fixed: boolean;
+		disabled: boolean;
+		onChoose: (os: RunnerOs) => void;
+		onNewDocument: (os: RunnerOs) => void;
+	};
 	/** Present when `#` references are on: the instructions and the Mention docs button. */
 	references?: { disabled: boolean; onMentionDocs: () => void };
 	/** The formatting toolbar above the draft, which `shown` says is on, and the Aa button that turns it off. */
@@ -641,7 +648,15 @@ export function ChatComposer(
 											title={dictation.tooltip}
 										/>
 									)}
-									{os && <OsChip disabled={os.disabled} onChoose={os.onChoose} os={os.os} />}
+									{os && (
+										<OsChip
+											disabled={os.disabled}
+											fixed={os.fixed}
+											onChoose={os.onChoose}
+											onNewDocument={os.onNewDocument}
+											os={os.os}
+										/>
+									)}
 									{model && ("pending" in model
 										? <ModelPillPending model={model} />
 										: "unavailable" in model

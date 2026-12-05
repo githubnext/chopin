@@ -130,6 +130,7 @@ import { newestDocumentMetadata, onlyTimeChanged } from "./document-actions";
 import { DocumentActionsMenu } from "./document-actions-menu";
 import { useDocumentWidth } from "./document-width";
 import { setDocumentFullWidth } from "./api";
+import { requestNewDocument } from "./new-document-request";
 import { MenuSwitchItem } from "./menu-switch";
 import { DocumentContents } from "./document-contents";
 import { documentCache } from "./document-cache";
@@ -2235,7 +2236,12 @@ export function RoomWorkspace(
 									: undefined}
 								plannerPlace={plannerPlace}
 								runner={runner.wire === wire && runner.runner
-									? { os: runner.runner.os, onChooseOs: chooseOs }
+									? {
+										os: runner.runner.os,
+										fixed: !!runner.runner.fixed,
+										onChooseOs: chooseOs,
+										onNewDocument: os => requestNewDocument({ repositoryId: repository.id, os }),
+									}
 									: undefined}
 								onTranscript={setTranscriptFacts}
 								focus={presentation.type === "parent-with-child" ? presentation.childId : undefined}

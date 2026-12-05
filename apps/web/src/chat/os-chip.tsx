@@ -1,8 +1,10 @@
 /**
  * The composer's OS chip, beside the model pill, where the server runs a pool: the OS the
- * document's runner runs, with its mark, opening a menu of the two, the chosen one checked as the
- * model pill's chosen model is. Choosing one sets the document's OS for everyone in it; the room
- * hears it back (`session:runner`), so the chip shows what the server holds.
+ * document's runner runs, with its mark, opening a menu. Until the document's first message the
+ * menu offers the two, the chosen one checked as the model pill's chosen model is, and choosing one
+ * sets the document's OS for everyone in it; the room hears it back (`session:runner`), so the chip
+ * shows what the server holds. From the first message on the OS is fixed (`fixed`), and the menu
+ * says so and offers a new document on the other OS instead.
  */
 
 import { Menu } from "@base-ui/react/menu";
@@ -21,11 +23,27 @@ export function osName(os: RunnerOs) {
 	return os === "windows" ? "Windows" : "Linux";
 }
 
+/** The OS other than `os`, the one a new document is offered on once `os` is fixed. */
+export function otherOs(os: RunnerOs): RunnerOs {
+	return os === "windows" ? "linux" : "windows";
+}
+
+/** What the chip says of the document's OS: that it may still change, or how to use the other. */
+export function osNote(os: RunnerOs, fixed: boolean) {
+	return fixed
+		? `Runs on ${osName(os)}. To use ${osName(otherOs(os))}, start a new document.`
+		: `Runs on ${osName(os)}. You can change this until you send the first message.`;
+}
+
 export function OsChip(
-	{ os, disabled, onChoose }: {
+	{ os, fixed, disabled, onChoose, onNewDocument }: {
 		os: RunnerOs;
+		/** The document's first message has gone: its OS never changes again. */
+		fixed: boolean;
 		disabled: boolean;
 		onChoose: (os: RunnerOs) => void;
+		/** Starts a new document in the same project, on `os`, and opens it. */
+		onNewDocument: (os: RunnerOs) => void;
 	},
 ) {
 	let { name, Icon } = SYSTEMS.find(system => system.os === os)!;
@@ -34,9 +52,10 @@ export function OsChip(
 			<Menu.Trigger
 				aria-label={`Runs on ${name}`}
 				className="btn btn-sm btn-ghost composer-os-chip"
+				data-fixed={fixed ? "" : undefined}
 				data-press="none"
 				disabled={disabled}
-				title={`Runs on ${name}`}
+				title={osNote(os, fixed)}
 			>
 				<Icon size={14} />
 				<span>{name}</span>
@@ -45,7 +64,9 @@ export function OsChip(
 			<Menu.Portal>
 				<Menu.Positioner align="start" className="composer-os-positioner" side="top" sideOffset={4}>
 					<Menu.Popup className="composer-os-menu">
-						<OsChoices onChoose={onChoose} os={os} />
+						{fixed
+							? <NewDocumentChoice onNewDocument={onNewDocument} os={os} />
+							: <OsChoices onChoose={onChoose} os={os} />}
 					</Menu.Popup>
 				</Menu.Positioner>
 			</Menu.Portal>
@@ -55,26 +76,48 @@ export function OsChip(
 
 export function OsChoices({ os, onChoose }: { os: RunnerOs; onChoose: (os: RunnerOs) => void }) {
 	return (
-		<Menu.RadioGroup
-			onValueChange={value => {
-				if (value !== os) onChoose(value as RunnerOs);
-			}}
-			value={os}
-		>
-			{SYSTEMS.map(system => (
-				<Menu.RadioItem
-					className="app-menu-item composer-os-item"
-					closeOnClick
-					key={system.os}
-					value={system.os}
-				>
-					<system.Icon size={16} />
-					<span>{system.name}</span>
-					<Menu.RadioItemIndicator className="composer-os-check">
-						<MenuCheck />
-					</Menu.RadioItemIndicator>
-				</Menu.RadioItem>
-			))}
-		</Menu.RadioGroup>
+		<Menu.Group>
+			<Menu.GroupLabel className="composer-os-note">{osNote(os, false)}</Menu.GroupLabel>
+			<Menu.RadioGroup
+				onValueChange={value => {
+					if (value !== os) onChoose(value as RunnerOs);
+				}}
+				value={os}
+			>
+				{SYSTEMS.map(system => (
+					<Menu.RadioItem
+						className="app-menu-item composer-os-item"
+						closeOnClick
+						key={system.os}
+						value={system.os}
+					>
+						<system.Icon size={16} />
+						<span>{system.name}</span>
+						<Menu.RadioItemIndicator className="composer-os-check">
+							<MenuCheck />
+						</Menu.RadioItemIndicator>
+					</Menu.RadioItem>
+				))}
+			</Menu.RadioGroup>
+		</Menu.Group>
+	);
+}
+
+/** The fixed OS said, and the one way to the other: a new document on it. */
+export function NewDocumentChoice(
+	{ os, onNewDocument }: { os: RunnerOs; onNewDocument: (os: RunnerOs) => void },
+) {
+	let other = SYSTEMS.find(system => system.os === otherOs(os))!;
+	return (
+		<Menu.Group>
+			<Menu.GroupLabel className="composer-os-note">{osNote(os, true)}</Menu.GroupLabel>
+			<Menu.Item
+				className="app-menu-item composer-os-item"
+				onClick={() => onNewDocument(other.os)}
+			>
+				<other.Icon size={16} />
+				<span>New document on {other.name}</span>
+			</Menu.Item>
+		</Menu.Group>
 	);
 }

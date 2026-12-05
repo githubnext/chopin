@@ -6,6 +6,8 @@ import { documentRouteIdentity } from "./document-route-swap";
 import { canManageProject } from "./navigation-model";
 import { holdTyping, requestTitleEdit } from "./title-edit";
 
+import type { RunnerOs } from "./chat/os-chip";
+
 export type DocumentCreationPhase = "creating" | "opening";
 
 type Attempt = {
@@ -24,7 +26,10 @@ export function useDocumentCreation(
 ) {
 	let attempts = useRef(new Map<string, Attempt>());
 	let [pending, setPending] = useState<ReadonlyMap<string, DocumentCreationPhase>>(() => new Map());
-	let [error, setError] = useState<{ project: Api.NavigationProject; message: string }>();
+	/** The creation that failed, with the OS it asked for, so trying it again asks for the same. */
+	let [error, setError] = useState<
+		{ project: Api.NavigationProject; os?: RunnerOs; message: string }
+	>();
 	let latest = useRef<Attempt | undefined>(undefined);
 	// Canonicalizing the same document changes its route key without a navigation.
 	let location = useRef({ routeKey, navigationRevision });
@@ -62,7 +67,8 @@ export function useDocumentCreation(
 		}
 	}, [finish]);
 
-	let create = async (project: Api.NavigationProject) => {
+	/** Makes a document in `project`, its machine on `os` where one is asked for, and opens it. */
+	let create = async (project: Api.NavigationProject, os?: RunnerOs) => {
 		let id = project.repositoryId;
 		if (!project.available || !canManageProject(project) || attempts.current.has(id)) return;
 		let attempt: Attempt = { phase: "creating" };
@@ -73,7 +79,12 @@ export function useDocumentCreation(
 		setError(undefined);
 		publish();
 		try {
-			let created = await Api.createChannel(project.repositoryOwner, project.repositoryName);
+			let created = await Api.createChannel(
+				project.repositoryOwner,
+				project.repositoryName,
+				undefined,
+				os,
+			);
 			onCreated(created.channel);
 			// A successful POST still belongs in the catalogue after the user moves on.
 			if (location.current !== origin || latest.current !== attempt) {
@@ -104,6 +115,7 @@ export function useDocumentCreation(
 			if (location.current === origin && latest.current === attempt) {
 				setError({
 					project,
+					os,
 					message: reason instanceof Error ? reason.message : "Could not create document.",
 				});
 			}
