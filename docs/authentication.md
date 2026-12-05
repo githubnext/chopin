@@ -130,7 +130,7 @@ The following rules govern token lifetime, origin checks, and revocation:
 
 - **Browser cache:** Opening a document caches Yjs state and a top-screen snapshot in IndexedDB (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Sign-out, account switches, and server refusals clear cached copies immediately.
 - **Pool runner `/mcp` tokens:** Pool launches receive short-lived `chopin_mcp2_…` tokens in `CHOPIN_MCP_TOKEN_FILE`. Planner tokens reach the document, direct children, and direct same-repository `createdFrom` documents; build and investigation tokens reach their own document for 1 hour. Neither can create documents.
-- **Launch token format:** Each `chopin_mcp2_…` token is signed with Ed25519 for exactly one audience, `<APP_ORIGIN>/mcp`, and names the key that signed it. `/mcp` refuses a token signed for another audience, such as the git proxy (`chopin_git_…`) or the model relay (`chopin_ai2_…`). It also accepts the earlier `chopin_mcp_…` format until each token expires. See [Rotate launch token keys](#rotate-launch-token-keys).
+- **Launch token format:** Each `chopin_mcp2_…` token is signed with Ed25519 for exactly one audience, `APP_ORIGIN/mcp`, and names the key that signed it. `/mcp` refuses a token signed for another audience, such as the git proxy (`chopin_git_…`) or the model relay (`chopin_ai2_…`). It also accepts the earlier `chopin_mcp_…` format until each token expires. See [Rotate launch token keys](#rotate-launch-token-keys).
 - **Uploaded images:** `/images/HASH.EXT` requires browser read access to a document containing the image (`404` otherwise).
 - **Deep links and SAML SSO:** Signed-out document links redirect back after sign-in (external and API paths fall back to `/`). Organizations using Security Assertion Markup Language (SAML) single sign-on (SSO) require an active SAML session before authorizing.
 
@@ -140,8 +140,8 @@ Each audience's launch tokens are signed with a numbered key. `LAUNCH_KEYS` in `
 
 To move signing from key 1 to key 2 without refusing any token in use, follow these steps:
 
-1. Deploy with `LAUNCH_KEYS = { sign: 1, verify: [1, 2] }`. Every server now reads tokens signed with either key, so a rollback from step 2 refuses none.
-2. Deploy with `{ sign: 2, verify: [1, 2] }`. New tokens are signed with key 2.
+1. Deploy with `LAUNCH_KEYS = { sign: 1, verify: [1, 2] }`. Every server reads tokens signed with either key, so a rollback from step 2 refuses none.
+2. Deploy with `{ sign: 2, verify: [1, 2] }`. Tokens minted after this deploy are signed with key 2.
 3. Wait an hour, until every token key 1 signed has expired, then deploy with `{ sign: 2, verify: [2] }`.
 
 ## Local device-flow sign-in
