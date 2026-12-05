@@ -1,3 +1,4 @@
+import * as Presence from "../plan/presence";
 import type { ChatQueueRow } from "../storage/model";
 import * as Chat from "./service";
 import { jobStream } from "./job-stream.test-fixtures";
@@ -38,7 +39,7 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 	let repository = { id: "repo", owner: "owner", name: "repo", defaultBranch: "main" };
 	let context = {
 		chat,
-		plan: { chat, records: new Map() },
+		plan: { chat, records: new Map(), presence: Presence.create() },
 		server: {
 			publish(_topic: string, body: string) {
 				let frame = JSON.parse(body) as Record<string, unknown>;
