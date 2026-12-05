@@ -10,6 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { ReactNode } from "react";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ChevronIcon, CodeIcon, LinkPlusIcon, ListIcon, MessagePlusIcon } from "@chopin/icons";
+import { $isFigureCaptionNode } from "@chopin/dialect";
 
 import { insertList } from "./block-target";
 import { $linkAt, OPEN_LINK_EDITOR_COMMAND } from "./link";
@@ -249,6 +250,8 @@ export function SelectionBubble(
 	let [position, setPosition] = useState<SurfacePlacement>();
 	let [active, setActive] = useState<Set<TextFormatType>>(new Set());
 	let [block, setBlock] = useState<Block>("paragraph");
+	/** A caption is a line of its figure, never a heading, list or quote of its own. */
+	let [caption, setCaption] = useState(false);
 	let [linked, setLinked] = useState(false);
 	/** Whether the bubble is showing block types instead of its marks. */
 	let [choosing, setChoosing] = useState(false);
@@ -274,6 +277,7 @@ export function SelectionBubble(
 			}
 			setActive(marks);
 			setBlock($block(selection.anchor.getNode()));
+			setCaption($isFigureCaptionNode(owner(selection.anchor.getNode())));
 			setLinked(!!$linkAt(selection));
 
 			// Position against the live DOM selection: Lexical offsets do not
@@ -506,21 +510,25 @@ export function SelectionBubble(
 								<span aria-hidden="true" className={`${SEAM} plan-bubble-seam`} />
 							</>
 						)}
-						<button
-							type="button"
-							aria-label={`Block type: ${describe(block).label}`}
-							aria-expanded={false}
-							data-tooltip="Block type"
-							title={`${describe(block).label} — change block type`}
-							onClick={() => setChoosing(true)}
-							className={`plan-menu-cell plan-bubble-trigger inline-flex h-7 shrink-0 items-center gap-0.5 rounded-sm pl-2 pr-1 text-sm font-semibold ${CELL_OFF}`}
-							data-press="small"
-						>
-							<span aria-hidden="true">{describe(block).short}</span>
-							<ChevronIcon aria-hidden="true" className="size-4 rotate-90" />
-						</button>
+						{!caption && (
+							<>
+								<button
+									type="button"
+									aria-label={`Block type: ${describe(block).label}`}
+									aria-expanded={false}
+									data-tooltip="Block type"
+									title={`${describe(block).label} — change block type`}
+									onClick={() => setChoosing(true)}
+									className={`plan-menu-cell plan-bubble-trigger inline-flex h-7 shrink-0 items-center gap-0.5 rounded-sm pl-2 pr-1 text-sm font-semibold ${CELL_OFF}`}
+									data-press="small"
+								>
+									<span aria-hidden="true">{describe(block).short}</span>
+									<ChevronIcon aria-hidden="true" className="size-4 rotate-90" />
+								</button>
 
-						<span aria-hidden="true" className={`${SEAM} plan-bubble-seam`} />
+								<span aria-hidden="true" className={`${SEAM} plan-bubble-seam`} />
+							</>
+						)}
 
 						{MARKS.filter(mark => !coarse || PHONE_ROW.has(mark.format)).map(mark => (
 							<button

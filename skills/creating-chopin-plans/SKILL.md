@@ -94,6 +94,30 @@ row flush h=xl
 If a wireframe is invalid, Chopin refuses the write and names the failing line number counted
 inside the fence.
 
+#### Captioned figures
+
+To say what an image or a diagram shows, put it in a `<Figure>` with its `<Caption>`, so the two
+stay one block. Write the image alone on its line (or one fence), a blank line, then the caption
+on one line as the figure's last paragraph:
+
+````mdx
+<Figure>
+
+```mermaid
+graph LR
+  Request --> Check --> Save
+```
+
+<Caption>Every request is checked before anything is saved.</Caption>
+
+</Figure>
+````
+
+The caption is inline Markdown (code spans, emphasis, links) and never empty; write `\<` for a
+literal `<`. Neither `Figure` nor `Caption` takes an ID. A figure sits at the top level or inside a
+callout, column or tab, never in a list, quote or table. Chopin stores it indented two spaces, as
+it stores a callout's content.
+
 ### 3. Submit with an idempotency key
 
 Generate one unique `idempotencyKey` for the creation attempt and call `create_document` with the

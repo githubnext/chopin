@@ -492,4 +492,15 @@ describe("round trip proof", () => {
 	it("rejects source the dialect does not allow", () => {
 		expect(() => room.validate('<Unknown id="x" />\n')).toThrow();
 	});
+
+	it("accepts captioned figures as agents write them", () => {
+		expect(() =>
+			room.validate(
+				"<Figure>\n\n![The cart](https://example.com/cart.png)\n\n"
+					+ "<Caption>The cart keeps one line per product.</Caption>\n\n</Figure>\n\n"
+					+ "<Figure>\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n"
+					+ "<Caption>A to B.</Caption>\n\n</Figure>\n",
+			)
+		).not.toThrow();
+	});
 });

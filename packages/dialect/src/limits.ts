@@ -30,6 +30,8 @@ export const MAX_IMAGES = 100;
 export const MAX_IMAGE_WIDTH = 4096;
 
 export const MAX_TAB_LABEL = 60;
+/** A figure's caption, in characters of its text: a sentence or two, not a section. */
+export const MAX_CAPTION = 1_000;
 export const MAX_CALLOUT_TITLE = 100;
 /** A folded callout keeps at most this many leading blocks visible. */
 export const MAX_CALLOUT_FOLD = 3;

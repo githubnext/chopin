@@ -31,9 +31,9 @@ representation that answers it:
 
 Ground each node, message, arrow, and label in the source. Keep proposals
 conditional and explain unknown links in prose. Diagram the engineering
-relationship, not the order people commented. Put one sentence beside the
-diagram explaining its takeaway. Use a \`${SEECODE_LANGUAGE}\` fence only when the
-visual makes that takeaway easier to understand.
+relationship, not the order people commented. Put the diagram in a \`Figure\`
+whose one-sentence \`Caption\` states its takeaway. Use a \`${SEECODE_LANGUAGE}\`
+fence only when the visual makes that takeaway easier to understand.
 
 Available native SeeCode types
 
@@ -83,7 +83,8 @@ Native document composition
 Choose a format for the shape of the source-backed information, then use prose to
 qualify it:
 - Process or dependency: when the source names ordered stages or directed links,
-  use one small \`seecode\` diagram with a one-sentence takeaway. The examples
+  use one small \`seecode\` diagram in a \`Figure\` whose \`Caption\` gives its
+  one-sentence takeaway. The examples
   below give its syntax. If order or direction is uncertain, explain in prose.
 - Comparable alternatives: when the same supported criteria apply to each,
   use a compact Markdown table with one row per alternative and columns for

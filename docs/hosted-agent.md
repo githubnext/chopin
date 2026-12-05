@@ -129,6 +129,7 @@ Idle Planners start immediately; steerable active turns (`atomic`, or `remote` w
 ### Layouts, build status, and background jobs
 
 - **Visual fences & `<Columns>`:** Supports `seecode`, `mermaid`, `wireframe`, and borderless two-column `<Columns>` blocks containing two ULID-keyed `<Column>` blocks (standard Markdown/images only; no nested `<Columns>`, `Tabs`, `Callout`, or record-owned components).
+- **Captioned figures (`<Figure>`):** A `<Figure>` holds one image alone on its line (or a sized `<Image />`, or one fence) and then `<Caption>…</Caption>` on its own line as its last paragraph. The caption is inline Markdown and never empty; neither element takes an `id`. A figure sits at the top level or in a `Callout`, `Column` or `Tab`, never in a list, quote, table or footnote. The editor shows it as `<figure>` and `<figcaption>`; a figure whose caption is cleared is saved as what it captioned.
 - **Task graphs & plan sources:** The Planner drafts task graphs and marks `set_plan_state` ([Draft or ready to build](implementation-lifecycle.md#draft-or-ready-to-build)); remote backends commit spec/proof files and call MCP `record_plan_source` ([Plan sources](agent-connection.md#plan-sources)).
 - **Background jobs:** Run in fresh isolated workers outside the Planner session ([Background jobs and workers](background-jobs.md)).
 

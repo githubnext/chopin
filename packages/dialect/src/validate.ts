@@ -10,6 +10,7 @@
  */
 
 import * as dialect from "./dialect";
+import { captionOf, holdsCaption, isFigureBody, phrasingText } from "./figure";
 import * as limits from "./limits";
 import { ULID } from "./ulid";
 
@@ -136,17 +137,22 @@ class Validator {
 
 	#descend(node: Nodes, path: string, depth: number, ancestors: string[]): void {
 		let counts = new Map<string, number>();
+		let hostsFigures = node.type === "root"
+			|| (isJsx(node) && dialect.FIGURE_HOSTS.includes(node.name ?? ""));
 		for (let child of children(node)) {
 			let name = label(child);
 			let index = counts.get(name) ?? 0;
 			counts.set(name, index + 1);
-			this.#walk(
-				child,
-				`${path} > ${name}[${index}]`,
-				depth + 1,
-				ancestors,
-				isJsx(node) ? node : undefined,
-			);
+			let here = `${path} > ${name}[${index}]`;
+			if (!hostsFigures && isJsx(child) && child.name === "Figure") {
+				this.add(
+					"bad-figure-placement",
+					"`Figure` must sit in the document, a Callout, a Column or a Tab, not in a list, quote, table or footnote",
+					here,
+					child,
+				);
+			}
+			this.#walk(child, here, depth + 1, ancestors, isJsx(node) ? node : undefined);
 		}
 	}
 
@@ -166,7 +172,10 @@ class Validator {
 		}
 
 		let expected = node.type === "mdxJsxFlowElement" ? "flow" : "text";
-		if (spec.kind !== "both" && spec.kind !== expected) {
+		let parent = ancestors.at(-1);
+		// Its figure says how a caption is written, in words about captions.
+		let figureSays = spec.name === "Caption" && parent === "Figure";
+		if (spec.kind !== "both" && spec.kind !== expected && !figureSays) {
 			this.add(
 				"wrong-kind",
 				`\`${spec.name}\` is a ${spec.kind} component but was used as ${expected}`,
@@ -175,11 +184,12 @@ class Validator {
 			);
 		}
 
-		let parent = ancestors.at(-1);
 		if (spec.parent && (!parent || !spec.parent.includes(parent))) {
 			this.add(
 				"bad-parent",
-				`\`${spec.name}\` must be a direct child of ${spec.parent.join(" or ")}`,
+				spec.name === "Caption"
+					? "`Caption` belongs inside a `Figure`, as its last paragraph"
+					: `\`${spec.name}\` must be a direct child of ${spec.parent.join(" or ")}`,
 				path,
 				node,
 			);
@@ -202,6 +212,7 @@ class Validator {
 		this.#content(node, spec, path, parentNode);
 		if (spec.name === "Question") this.#questionChoices(node, path);
 		if (spec.name === "Image") this.#image(stringAttribute(node, "src") ?? "", path, node);
+		if (spec.name === "Figure") this.#figure(node, path);
 
 		this.#descend(node, path, depth, [...ancestors, spec.name]);
 	}
@@ -512,6 +523,80 @@ class Validator {
 			case "blocks":
 			case "phrasing":
 				break;
+		}
+	}
+
+	/** One image or fenced block, then its caption alone as the last paragraph. */
+	#figure(node: Jsx, path: string): void {
+		let kids = children(node).filter(child => child.type !== "text" || child.value.trim() !== "");
+		let last = kids.at(-1);
+		let caption = last ? captionOf(last) : undefined;
+		let misplaced = kids.some(child =>
+			child !== last ? holdsCaption(child) : !caption && holdsCaption(child)
+		);
+		let written = last?.type === "mdxJsxFlowElement" && last.name === "Caption" ? last : undefined;
+		if (written && !phrasingText(written).trim()) {
+			this.add("empty-caption", "`Caption` cannot be empty", path, written);
+			return;
+		}
+		if (misplaced) {
+			this.add(
+				"caption-not-alone",
+				written
+					? "Write the caption on one line, as `<Caption>…</Caption>`"
+					: "Write `<Caption>…</Caption>` on its own line, after a blank line, as the last paragraph of its `Figure`",
+				path,
+				node,
+			);
+			return;
+		}
+		if (!caption) {
+			this.add(
+				"missing-caption",
+				"`Figure` needs `<Caption>…</Caption>` on its own line as its last paragraph",
+				path,
+				node,
+			);
+		}
+
+		let bodies = caption ? kids.slice(0, -1) : kids.filter(child => !holdsCaption(child));
+		if (bodies.length === 0) {
+			this.add(
+				"missing-figure",
+				"`Figure` needs one image or fenced block before its caption",
+				path,
+				node,
+			);
+		} else if (bodies.length > 1) {
+			this.add(
+				"extra-figure-content",
+				"`Figure` holds one image or fenced block; put anything else outside it",
+				path,
+				node,
+			);
+		} else if (!isFigureBody(bodies[0]!)) {
+			this.add(
+				"bad-figure-content",
+				"`Figure` holds an image alone in its paragraph, a sized `<Image />`, or one fenced block",
+				path,
+				bodies[0],
+			);
+		}
+
+		if (!caption) return;
+		let text = phrasingText(caption);
+		let blank = children(caption).every(child =>
+			child.type === "break" || (child.type === "text" && !child.value.trim())
+		);
+		if (blank) {
+			this.add("empty-caption", "`Caption` cannot be empty", path, caption);
+		} else if (text.length > limits.MAX_CAPTION) {
+			this.add(
+				"caption-too-long",
+				`\`Caption\` exceeds ${limits.MAX_CAPTION} characters`,
+				path,
+				caption,
+			);
 		}
 	}
 

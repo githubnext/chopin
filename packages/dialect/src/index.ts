@@ -13,6 +13,7 @@ export {
 	COMPONENT_NAMES,
 	COMPONENTS,
 	DIFF_LANGUAGE,
+	FIGURE_HOSTS,
 	HIDDEN_URL_CHARACTERS,
 	HOSTED_IMAGE_PATH,
 	IMAGE_PROTOCOLS,
@@ -47,6 +48,8 @@ export {
 export type { ConvertOptions } from "./convert";
 export { plugins, registry, tablePlugin } from "./registry";
 export type { Registry } from "./registry";
+
+export { CAPTION, captionOf, FIGURE, holdsCaption, isFigureBody } from "./figure";
 
 export { calloutFoldState } from "./nodes/callout-fold";
 export {
@@ -90,6 +93,17 @@ export {
 	withCodeWrap,
 } from "./nodes/content";
 export { $createExperimentNode, $isExperimentNode, ExperimentNode } from "./nodes/experiment";
+export {
+	$createFigureCaptionNode,
+	$createFigureNode,
+	$figureParts,
+	$isBlankCaption,
+	$isFigureBody,
+	$isFigureCaptionNode,
+	$isFigureNode,
+	FigureCaptionNode,
+	FigureNode,
+} from "./nodes/figure";
 export {
 	$createInvestigationNode,
 	$isInvestigationNode,

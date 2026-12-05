@@ -25,7 +25,16 @@ import {
 	$isRangeSelection,
 	$isRootNode,
 } from "lexical";
-import { CalloutNode, ColumnNode, ColumnsNode, lookup, TabNode, TabsNode } from "@chopin/dialect";
+import {
+	$isFigureNode,
+	CalloutNode,
+	ColumnNode,
+	ColumnsNode,
+	FigureNode,
+	lookup,
+	TabNode,
+	TabsNode,
+} from "@chopin/dialect";
 
 import type { ListType } from "@lexical/list";
 import type { ElementNode, LexicalEditor, LexicalNode } from "lexical";
@@ -54,6 +63,7 @@ export const CONTAINER_COMPONENTS: Readonly<Record<string, string>> = {
 	[CalloutNode.getType()]: "Callout",
 	[ColumnsNode.getType()]: "Columns",
 	[ColumnNode.getType()]: "Column",
+	[FigureNode.getType()]: "Figure",
 	[TabsNode.getType()]: "Tabs",
 	[TabNode.getType()]: "Tab",
 };
@@ -62,6 +72,12 @@ export const CONTAINER_COMPONENTS: Readonly<Record<string, string>> = {
 function $host(node: LexicalNode | null): ElementNode | undefined {
 	while (node && !($isElementNode(node) && !node.isInline())) node = node.getParent();
 	return node ?? undefined;
+}
+
+/** A figure's caption and the image or fence it captions take blocks after the figure, not inside it. */
+function $outsideFigure(host: ElementNode | undefined): ElementNode | undefined {
+	let parent = host?.getParent();
+	return $isFigureNode(parent) ? parent : host;
 }
 
 /** Whether a block sits directly in a callout, column or tab, rather than the root. */
@@ -90,7 +106,7 @@ function $openAfterTopLevel(): void {
 export function $openBlock(): void {
 	let selection = $getSelection();
 	if (!$isRangeSelection(selection)) return;
-	let host = $host(selection.anchor.getNode());
+	let host = $outsideFigure($host(selection.anchor.getNode()));
 	if (!host || host.getTextContentSize() === 0) return;
 	if (!$isRootNode(host.getParent()) && !$inContainer(host)) {
 		$openAfterTopLevel();
@@ -131,7 +147,13 @@ export function $leaveForBlock(component?: string): void {
  */
 export function $insertBlock(block: LexicalNode): void {
 	let selection = $getSelection();
-	let host = $isRangeSelection(selection) ? $host(selection.anchor.getNode()) : undefined;
+	let inner = $isRangeSelection(selection) ? $host(selection.anchor.getNode()) : undefined;
+	let host = $outsideFigure(inner);
+	if (host && host !== inner) {
+		host.insertAfter(block);
+		block.selectEnd();
+		return;
+	}
 	if (!host || !$inContainer(host)) {
 		$insertNodes([block]);
 		return;

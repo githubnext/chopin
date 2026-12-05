@@ -32,7 +32,7 @@ import { DIAGRAM_AUTHORING } from "./visual-authoring";
 export { DIAGRAM_AUTHORING };
 
 /** Components the agent writes itself. The rest are created for it. */
-const AUTHORABLE = ["Callout", "Tabs", "Tab", "Underline", "Image"];
+const AUTHORABLE = ["Callout", "Tabs", "Tab", "Underline", "Image", "Figure", "Caption"];
 
 /**
  * Describe the dialect from the dialect.
@@ -60,7 +60,9 @@ function reference(): string {
 				return `${key}${value.required ? "" : "?"}=${detail}`;
 			});
 
-		let holds = spec.content.type === "components"
+		let holds = name === "Figure"
+			? "one image or fenced block, then its Caption"
+			: spec.content.type === "components"
 			? spec.content.names.join(", ")
 			: spec.content.type === "blocks"
 			? "any blocks"
@@ -350,6 +352,14 @@ A resized image uses \`<Image src="…" alt="" width="320" />\`; width is a quot
 integer in pixels, and its height follows the intrinsic aspect ratio. Preserve
 an existing image's width when editing its surrounding content. Ordinary
 Markdown images keep their automatic size.
+
+To caption an image or a fenced block, put it in a \`Figure\` with its
+\`Caption\`: \`<Figure>\`, a blank line, the image alone on its line (or a sized
+\`<Image />\`, or one fence), a blank line, \`<Caption>…</Caption>\` on one line,
+a blank line, \`</Figure>\`. The caption says in plain words what the figure
+shows and what to notice in it, in inline Markdown, and is never empty. A
+figure sits in the plan or in a Callout, Column or Tab, never in a list, quote
+or table. Keep an existing figure's caption when you edit what it captions.
 
 ${DIAGRAM_INTRO}
 quantitative — a cost model, a bound, a threshold — rather than spelling the

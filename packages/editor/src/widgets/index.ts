@@ -45,6 +45,7 @@ export { DecisionDeletionPlugin } from "./decision-deletion";
 export { DecoratorSelectionPlugin } from "./decorator-selection";
 export { DiscardedNavigationPlugin } from "./discarded-navigation";
 export { EnterPlugin } from "./enter";
+export { FigurePlugin } from "./figure";
 export { InvestigationCard } from "./investigation";
 export type { InvestigationCardProps } from "./investigation";
 export { QuestionnaireCard } from "./questionnaire";

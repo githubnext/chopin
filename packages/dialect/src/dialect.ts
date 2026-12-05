@@ -329,6 +329,46 @@ export const COMPONENTS: Readonly<Record<string, Component>> = Object.freeze({
 		},
 	}),
 
+	/**
+	 * One figure and the caption that says what it shows.
+	 *
+	 * The figure is an image alone in its paragraph or one fenced block, and the caption is the
+	 * figure's last paragraph, so the two travel together as one block instead of being read as
+	 * neighbours. Like an image it carries no state, so it has no id.
+	 */
+	Figure: plain({
+		name: "Figure",
+		kind: "flow",
+		content: { type: "blocks" },
+		forbids: [
+			"Figure",
+			"Callout",
+			"Tabs",
+			"Tab",
+			"Columns",
+			"Column",
+			"Questionnaire",
+			"Question",
+			"Option",
+			"Criterion",
+			"Answer",
+			"Previous",
+			"Decision",
+			"Note",
+			"Research",
+			"Investigation",
+			"Experiment",
+		],
+	}),
+
+	/** A figure's caption: inline Markdown, written on one line as the figure's last paragraph. */
+	Caption: plain({
+		name: "Caption",
+		kind: "text",
+		content: { type: "phrasing" },
+		parent: ["Figure"],
+	}),
+
 	/** Markdown has no underline; this keeps it out of raw HTML. */
 	Underline: plain({
 		name: "Underline",
@@ -481,3 +521,11 @@ export const WIREFRAME_LANGUAGE = "wireframe";
  * the plan is written by an agent that will copy whichever one it last read.
  */
 export const DIFF_LANGUAGE = "diff";
+
+/**
+ * Components a `Figure` may sit in, besides the document itself.
+ *
+ * Each holds blocks side by side. A list item, a quote, a table cell or a footnote holds
+ * lines of text in the editor, where a figure and its caption would have nowhere to go.
+ */
+export const FIGURE_HOSTS: readonly string[] = Object.freeze(["Callout", "Column", "Tab"]);

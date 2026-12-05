@@ -4617,6 +4617,52 @@
 	pointer-events: none;
 }
 
+/* Figures ---------------------------------------------------------------- */
+
+/*
+ * A figure is what it shows and the caption under it, read as one block: the caption sits close
+ * to its image or drawing and quieter than prose, the way a gallery's captions do.
+ */
+.plan-content .planFigure {
+	margin-block: 1.5em;
+	margin-inline: 0;
+}
+
+.plan-content .planFigure > :first-child {
+	margin-block: 0;
+}
+
+.plan-content
+	.planFigure
+	> .planCode:is([data-plan-presentation="diagram"], [data-plan-language="mermaid"][data-plan-collapsed]) {
+	margin-block-end: 0;
+}
+
+.plan-content .planFigureCaption {
+	margin-block: 0.5rem 0;
+	color: var(--color-text-secondary);
+	font-size: var(--text-sm);
+	line-height: 1.5;
+}
+
+.plan-content[contenteditable="true"] .planFigureCaption:has(> br:only-child) {
+	position: relative;
+}
+
+/* Said to the eye only: a placeholder is no name for the figure. */
+.plan-content[contenteditable="true"] .planFigureCaption:has(> br:only-child)::before {
+	content: "Write a caption…" / "";
+	position: absolute;
+	inset-inline-start: 0;
+	color: var(--color-text-quaternary);
+	pointer-events: none;
+}
+
+/* A caption nobody has written yet is not shown to a reader. */
+.plan-content:not([contenteditable="true"]) .planFigureCaption:has(> br:only-child) {
+	display: none;
+}
+
 /* Tabs ------------------------------------------------------------------- */
 
 .plan-content [data-plan-chrome="tabs"] {

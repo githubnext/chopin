@@ -2,8 +2,9 @@
  * The handle beside a block, as Notion has it: ⋮⋮ appears beside the block under the pointer (and,
  * on a touch screen, beside blocks selected as blocks). Dragged, it moves the block, or every
  * selected block if it is one of them, to where a line shows it will land. Clicked, it selects the
- * block and opens its menu: Turn into, Duplicate and Delete. Mod+/ opens the same menu from the
- * keyboard, for the selected blocks or the block holding the caret.
+ * block and opens its menu: Turn into, Add or Remove caption for an image or a fenced block,
+ * Duplicate and Delete. Mod+/ opens the same menu from the keyboard, for the selected blocks or the
+ * block holding the caret.
  *
  * The handle and the line are drawn on `body`, outside the editor's clipped and scrolled content,
  * at the block's place on screen. Nothing is written into the document until a drop.
@@ -31,13 +32,14 @@ import {
 	KEY_DOWN_COMMAND,
 } from "lexical";
 import { GripIcon } from "@chopin/icons";
-import { $isCalloutNode, $isColumnNode, $isTabNode } from "@chopin/dialect";
+import { $isCalloutNode, $isColumnNode, $isFigureNode, $isTabNode } from "@chopin/dialect";
 
 import { usePopoverDismissal } from "../popover-dismissal";
 import { useTransitionPresence } from "../transition-presence";
 import { $block, convertBlock } from "../toolbar/bubble";
 import { isApplePlatform, shortcut } from "../toolbar/shortcut";
 import { $plainBlock } from "./block-keys";
+import { $addCaption, $captionable, $removeCaption } from "./figure";
 import { $liveRangeSelection } from "../live-selection";
 import {
 	$blockOf,
@@ -311,6 +313,23 @@ export function BlockHandlePlugin() {
 						disabled: id === current,
 						run: turn(id),
 					})),
+				});
+			}
+			let only = found.blocks.length === 1 ? found.blocks[0] : undefined;
+			if ($captionable(only) || $isFigureNode(only)) {
+				let figure = $isFigureNode(only);
+				groups.push({
+					items: [{
+						label: figure ? "Remove caption" : "Add caption",
+						run: () => {
+							back();
+							editor.update(() => {
+								let [node] = blocks();
+								if ($isFigureNode(node)) $removeCaption(node);
+								else if (node) $addCaption(node);
+							});
+						},
+					}],
 				});
 			}
 			groups.push({

@@ -101,6 +101,27 @@ let images = [
 	"![](https://avatars.githubusercontent.com/u/9919?s=80&v=4)",
 ].join("\n") + "\n";
 
+let figures = [
+	"<Figure>",
+	"",
+	"![A loaded image](https://avatars.githubusercontent.com/u/9919?s=160&v=4)",
+	"",
+	"<Caption>An image's caption, with `code` and a [link](https://github.com).</Caption>",
+	"",
+	"</Figure>",
+	"",
+	"<Figure>",
+	"",
+	"```mermaid",
+	"flowchart LR",
+	"  Draft --> Review --> Saved",
+	"```",
+	"",
+	"<Caption>A diagram's caption says what to notice in it.</Caption>",
+	"",
+	"</Figure>",
+].join("\n") + "\n";
+
 let table = [
 	"| Component | Default | Active |",
 	"| :-- | :-- | :-- |",
@@ -296,6 +317,12 @@ export function AuthoredContent() {
 				item="image"
 				source={images}
 				title="Images"
+			/>
+			<EditorPlate
+				description="An image and a diagram, each with the caption under it as its figcaption."
+				item="figure"
+				source={figures}
+				title="Figures"
 			/>
 			<TableSpecimens />
 		</>
