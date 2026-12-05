@@ -40,6 +40,28 @@ test("wide table retains its own scroll lane", async ({ page }) => {
 	expect(metrics.scroll).toBeGreaterThan(metrics.client);
 });
 
+test(
+	"a reader reaches a wide table's hidden columns from the keyboard, and a table that fits is no tab stop",
+	async ({ page }, info) => {
+		let table = plate(page, "table");
+		await table.scrollIntoViewIfNeeded();
+		// The audit's documents are read-only: no caret can carry a reader into a cell.
+		let lane = table.locator(".design-audit-phone-table .plan-content table");
+		await expect(lane).toHaveAttribute("tabindex", "0");
+		await lane.focus();
+		await page.keyboard.press("ArrowRight");
+		await expect.poll(() => lane.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+		if (info.project.name === "wide") {
+			let fits = table.locator(".design-audit-table-states > div").first().locator(
+				".plan-content table",
+			);
+			await expect.poll(() => fits.evaluate(element => element.scrollWidth <= element.clientWidth))
+				.toBe(true);
+			await expect(fits).not.toHaveAttribute("tabindex");
+		}
+	},
+);
+
 test("code keeps a keyboard-reachable scroll lane", async ({ page }, info) => {
 	let preview = plate(page, "code").getByRole("group", { name: "Code", exact: true }).first();
 	await expect(preview).toHaveAttribute("tabindex", "0");
