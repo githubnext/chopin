@@ -2,7 +2,7 @@
 
 This guide explains how to deploy Chopin updates with zero downtime on a single server so editors and active Planners see no reload, banner, lost keystroke, or duplicate reply. It is for operators running Chopin behind a reverse proxy. It covers Stage 1 (overlapping two-slot restarts on one host), not multi-host active-active scaling.
 
-To achieve zero downtime, run two container slots (`chopin-a` and `chopin-b`) behind a reverse proxy sharing one PostgreSQL database. Start the idle slot in standby (`HANDOVER=wait`), then stop the active slot so it drains cleanly and hands the `chopin:writer` lease over in under a second. See [`deploy/overlap`](../deploy/overlap) for a reference Caddy and Docker Compose configuration.
+To achieve zero downtime, run two container slots (`chopin-a` and `chopin-b`) behind a reverse proxy sharing one PostgreSQL database. Start the idle slot in standby (`HANDOVER=wait`), then stop the active slot so it finishes draining before handing over the `chopin:writer` lease. See [`deploy/overlap`](../deploy/overlap) for a reference Caddy and Docker Compose configuration.
 
 ## Handover lifecycle
 
@@ -14,7 +14,7 @@ Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:w
 
 Sending `SIGTERM` to the active slot drains it in four phases:
 
-1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`).
+1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`). Stops the periodic experiment sweep timer and waits for the running sweep, if any. A slow sweep delays the cut.
 2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
 3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
 4. **Runs the cut in strict order:**
@@ -59,13 +59,13 @@ Confirm the following prerequisites:
 - Every new database migration is **expand-only** so old and new slots can share PostgreSQL during handover.
 - Both slots use the handover settings listed in the following table:
 
-| Setting                                      | Reference value            | Notes                                                       |
-| -------------------------------------------- | -------------------------- | ----------------------------------------------------------- |
-| `HANDOVER`                                   | `wait`                     | Required on both slots.                                     |
-| `HANDOVER_UNREADY_MS`                        | `300`                      | Proxy `health_interval` plus 50 ms.                         |
-| `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | Defaults; ensure the sum plus 3 s fits `stop_grace_period`. |
-| `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | Remote Planner reconnect window and standby hold cap.       |
-| `stop_grace_period` / `HEALTHCHECK`          | `30s` / `/api/health/live` | Never point container `HEALTHCHECK` at `/api/session`.      |
+| Setting                                      | Reference value            | Notes                                                                                                                         |
+| -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `HANDOVER`                                   | `wait`                     | Required on both slots.                                                                                                       |
+| `HANDOVER_UNREADY_MS`                        | `300`                      | Proxy `health_interval` plus 50 ms.                                                                                           |
+| `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | Defaults; ensure the sum plus 3 s fits `stop_grace_period`.                                                                   |
+| `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | Remote Planner reconnect window and standby hold cap.                                                                         |
+| `stop_grace_period` / `HEALTHCHECK`          | `30s` / `/api/health/live` | Allow time for an active experiment sweep before Docker forces a stop. Never point container `HEALTHCHECK` at `/api/session`. |
 
 ### Run the two-slot deploy
 

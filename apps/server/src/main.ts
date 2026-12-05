@@ -63,6 +63,7 @@ import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
 import { registerExperimentRoutes, SWEEP_MS } from "./experiments/routes";
+import { startExperimentSweeps } from "./experiments/sweep";
 import { PostgresMachineStoreServer } from "./machine-store/server";
 import { RepositoryStores } from "./machine-store/repositories";
 import { MachineStores } from "./machine-store/service";
@@ -327,7 +328,7 @@ let experiments: ExperimentRuntime | undefined;
 let machineMay: MachineMay = async (machine, purpose, documentId, requester) =>
 	await experiments?.machineMay(machine, purpose, documentId, requester) ?? false;
 let implementations: ReturnType<typeof registerImplementationRoutes> | undefined;
-let experimentTimer: ReturnType<typeof setInterval> | undefined;
+let stopExperimentSweeps: ReturnType<typeof startExperimentSweeps> | undefined;
 let sessionCleanup: ReturnType<typeof setInterval> | undefined;
 let cleaningSessions: Promise<void> | undefined;
 let aiCredentials: AiCredentials | undefined;
@@ -3012,10 +3013,10 @@ function drain(graceful: boolean): Promise<void> {
 		hostedAuth.sessions.stopRefreshing();
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
-		if (experimentTimer) clearInterval(experimentTimer);
-		if (recoveringResearch) await attempt(() => recoveringResearch!);
+		let sweeping = stopExperimentSweeps?.();
 		if (sessionCleanup) clearInterval(sessionCleanup);
-		for (let result of await Promise.allSettled([cleaningSessions])) {
+		if (recoveringResearch) await attempt(() => recoveringResearch!);
+		for (let result of await Promise.allSettled([cleaningSessions, sweeping])) {
 			if (result.status === "rejected") record(result.reason);
 		}
 		if (serving) {
@@ -4980,12 +4981,7 @@ try {
 	// asked for meanwhile waits in line, and those found join it by when they were asked for.
 	experiments!.connections.recovering();
 	server = listening ??= listen();
-	experimentTimer = setInterval(() => {
-		void experiments!.sweep().catch(error =>
-			console.error("chopin: experiment recovery failed", error)
-		);
-	}, SWEEP_MS);
-	experimentTimer.unref();
+	if (!draining) stopExperimentSweeps = startExperimentSweeps(() => experiments!.sweep(), SWEEP_MS);
 	jobRunner.start();
 	// Ready is decided here, once, from state the process already holds, so a check never
 	// runs a query: the lease, a finished start, a transaction that completes and the client.
@@ -5055,9 +5051,11 @@ try {
 		recoveringResearch = recovering;
 	}
 } catch (err) {
+	let sweeping = stopExperimentSweeps?.();
 	if (listening) await listening.stop(true).catch(() => {});
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
+	await sweeping;
 	let stoppingLease = writerLease.stop();
 	await cleaningSessions;
 	await stoppingLease;
