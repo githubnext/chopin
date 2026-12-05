@@ -2,7 +2,6 @@ import { afterEach, beforeEach, spyOn } from "bun:test";
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
 import * as Document from "../plan/room";
-import * as Chat from "./service";
 import * as Judge from "./initiative-judge";
 import * as Schedule from "./initiative-schedule";
 import { harness as jobHarness } from "./job-harness.test-fixtures";
@@ -47,7 +46,7 @@ export async function flush() {
 }
 
 export function installInitiativeCleanup() {
-	let chats: Chat.Chat[] = [];
+	let open: Array<{ close(): Promise<void> }> = [];
 	let documents: Document.Document[] = [];
 	let clock: ManualClock;
 	let judge: ReturnType<typeof spyOn<typeof Judge, "judgeInitiative">>;
@@ -62,9 +61,9 @@ export function installInitiativeCleanup() {
 		errors = spyOn(console, "error").mockImplementation(() => {});
 	});
 	afterEach(async () => {
-		for (let chat of chats) await Chat.close(chat);
+		for (let made of open) await made.close();
 		for (let document of documents) document.doc.destroy();
-		chats = [];
+		open = [];
 		documents = [];
 		judge.mockRestore();
 		schedule.mockRestore();
@@ -72,7 +71,7 @@ export function installInitiativeCleanup() {
 	});
 	return {
 		async harness() {
-			let h = jobHarness(true, chats);
+			let h = jobHarness(true, open);
 			let document = await Document.create("# Discussion\n\nDecisions record shared choices.\n");
 			documents.push(document);
 			Object.assign(h.context.plan, { document, builds: [], records: new Map() });

@@ -23,9 +23,13 @@ export function queueRows() {
 	};
 }
 
-export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
+/**
+ * A Chat with a stand-in for its room, and `close`, which closes the Chat, then its plan's presence,
+ * in the order a document's close does. Each harness is added to `open`, for the caller to close.
+ */
+export function harness(agent = true, open: Array<{ close(): Promise<void> }>, line = queueRows()) {
 	let chat = Chat.create();
-	chats.push(chat);
+	let presence = Presence.create();
 	let stream = jobStream();
 	let frames: Array<Record<string, unknown>> = [];
 	let brokenFrame: string | undefined;
@@ -39,7 +43,7 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 	let repository = { id: "repo", owner: "owner", name: "repo", defaultBranch: "main" };
 	let context = {
 		chat,
-		plan: { chat, records: new Map(), presence: Presence.create() },
+		plan: { chat, records: new Map(), presence },
 		server: {
 			publish(_topic: string, body: string) {
 				let frame = JSON.parse(body) as Record<string, unknown>;
@@ -95,7 +99,7 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 			},
 		},
 	} as unknown as Chat.Room;
-	return {
+	let made = {
 		chat,
 		context,
 		frames,
@@ -103,5 +107,14 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 		...stream,
 		breakFrame: (kind: string) => brokenFrame = kind,
 		setOwnerAvailable: (value: boolean) => ownerAvailable = value,
+		async close() {
+			try {
+				await Chat.close(chat);
+			} finally {
+				Presence.destroy(presence);
+			}
+		},
 	};
+	open.push(made);
+	return made;
 }

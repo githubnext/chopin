@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, spyOn } from "bun:test";
 import * as Chat from "./service";
-import * as Presence from "../plan/presence";
 import { harness as currentHarness, queueRows } from "./job-harness.test-fixtures";
 import type { Chat as Wire, ConversationPlan, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -15,8 +14,7 @@ export const JOB: ConversationPlan.Job = {
 	at: "2026-09-25T10:00:00.000Z",
 };
 
-let chats: Chat.Chat[] = [];
-let presences: Presence.Presence[] = [];
+let open: Array<{ close(): Promise<void> }> = [];
 let errors: ReturnType<typeof spyOn> | undefined;
 
 export function installJobCleanup(): void {
@@ -25,10 +23,8 @@ export function installJobCleanup(): void {
 	});
 
 	afterEach(async () => {
-		for (let chat of chats) await Chat.close(chat);
-		chats = [];
-		for (let presence of presences) Presence.destroy(presence);
-		presences = [];
+		for (let made of open) await made.close();
+		open = [];
 		errors?.mockRestore();
 		errors = undefined;
 	});
@@ -58,9 +54,7 @@ export function socket(): Socket {
 }
 
 export function harness(agent = true, line?: ReturnType<typeof queueRows>) {
-	let made = currentHarness(agent, chats, line);
-	presences.push(made.context.plan.presence);
-	return made;
+	return currentHarness(agent, open, line);
 }
 
 /**
