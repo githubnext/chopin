@@ -69,6 +69,16 @@ describe("hosted login sessions", () => {
 		// Both have: nothing it holds reaches GitHub, though the login itself hasn't expired.
 		now = new Date(now.getTime() + 60_000);
 		expect(sessions.signedIn("U_test")).toBe(false);
+		// A token GitHub gave with no expiry never runs out by the clock.
+		await storage.users.put({ id: "U_lasting", login: "lasting", avatarUrl: "", now });
+		await sessions.issue("U_lasting", {
+			accessToken: "gho_lasting",
+			accessExpiresIn: undefined as unknown as number,
+			refreshToken: "ghr_lasting",
+			refreshExpiresIn: undefined as unknown as number,
+		});
+		now = new Date(now.getTime() + 20 * 24 * 60 * 60_000);
+		expect(sessions.signedIn("U_lasting")).toBe(true);
 	});
 
 	it("stores only registry metadata while credentials remain process-local", async () => {

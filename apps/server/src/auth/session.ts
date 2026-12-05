@@ -490,10 +490,12 @@ export class Sessions {
 	 */
 	signedIn(userId: string): boolean {
 		let now = this.#clock();
+		// A token with no expiry it can read is usable: only a known expiry runs out.
+		let usable = (at: Date) => !Number.isFinite(at.getTime()) || at > now;
 		for (let current of this.#sessions.values()) {
 			if (
 				current.session.userId === userId && !current.source && this.isLive(current.session.id)
-				&& (current.accessExpiresAt > now || current.refreshExpiresAt > now)
+				&& (usable(current.accessExpiresAt) || usable(current.refreshExpiresAt))
 			) return true;
 		}
 		return false;
