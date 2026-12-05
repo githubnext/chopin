@@ -11,6 +11,15 @@ test("one slot refuses new issuance after its cold burst and admits at the refil
 	expect(() => admission.issue(new Date(now.getTime() + 50))).toThrow("Pool image pairing is busy");
 });
 
+test("a public pairing source can exhaust only its own allowance", () => {
+	let admission = new PoolImageAdmission();
+	let now = new Date("2026-01-01T00:00:00Z");
+	for (let issued = 0; issued < 1_000; issued++) admission.pair("192.0.2.1", now);
+	expect(() => admission.pair("192.0.2.1", now)).toThrow("Pool image pairing is busy");
+	admission.pair("192.0.2.2", now);
+	admission.issue(now);
+});
+
 test("one slot caps concurrent Azure verification and releases a slot on error", async () => {
 	let admission = new PoolImageAdmission();
 	let pending = Promise.withResolvers<void>();

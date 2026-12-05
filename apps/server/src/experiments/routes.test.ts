@@ -90,6 +90,11 @@ const CURRENT = {
 
 /** What a current Linux pool machine of the pool's size says as it pairs and connects. */
 const POOL_LINUX = { ...CURRENT, [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
+const POOL_WINDOWS = {
+	...CURRENT,
+	...WINDOWS_SESSIONS,
+	[CONNECTOR_CAPABILITIES_HEADER]: "os:windows,arch:x64,size:8",
+};
 
 /** The build connector of a server with no builds anywhere, for tests of the polls alone. */
 function noBuilds(): ImplementationConnector {
@@ -714,55 +719,95 @@ test("only a snapshot-enabled server advertises and issues signed pairing challe
 		expect((await disabled.request(`/api/connector/${route}`, {})).status).toBe(404);
 	}
 
-	let key = signer(
-		generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }),
-	);
-	let enabled = await setup(undefined, {
-		snapshotImages: { signing: key, openssl: Bun.which("openssl")! },
+	let keys = await snapshotPairing();
+	let enabled = await setup(undefined, keys.config);
+	expect(await (await enabled.request("/api/connector/version")).json()).toMatchObject({
+		snapshotImages: true,
+		snapshotImagesOs: ["linux"],
 	});
-	expect((await (await enabled.request("/api/connector/version")).json()).snapshotImages)
-		.toBe(true);
+	let resourceId = keys.resource("prepared-vm");
+	expect((await vmMapping(enabled, (await scaler(enabled)).token, resourceId, azureVm)).status)
+		.toBe(204);
 	let before = Date.now();
-	let issued = await enabled.request(
-		"/api/connector/pair-challenges",
-		{},
-		undefined,
-		undefined,
-		POOL_LINUX,
-	);
+	let issued = await pairChallenge(enabled, resourceId);
 	expect(issued.status).toBe(200);
 	let { challenge } = await issued.json();
-	let verified = verifySigned(challenge, trustedKeys([key.publicKey]), "pair", before);
-	expect(verified.fields).toEqual({ nonce: expect.stringMatching(/^[0-9]{10}$/) });
+	let verified = verifySigned(challenge, trustedKeys([keys.signing.publicKey]), "pair", before);
+	expect(verified.fields).toEqual({ resourceId, nonce: expect.stringMatching(/^[0-4][0-9]{9}$/) });
+	expect(
+		await enabled.storage.machines.poolImageChallenge(verified.fields.nonce as string, new Date()),
+	).toBeUndefined();
 	expect(verified.expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
 });
 
 test(
-	"snapshot challenge issuance backs off before exceeding either slot or shared capacity",
-	async () => {
-		let keys = await snapshotPairing();
-		let at = Date.now();
-		let now = spyOn(Date, "now").mockImplementation(() => at);
-		try {
-			let a = await setup(undefined, keys.config);
-			let service = await setup({ storage: a.storage, lease: a.lease }, keys.config);
-			let issue = (slot: typeof a) =>
-				slot.request("/api/connector/pair-challenges", {}, undefined, undefined, POOL_LINUX);
-			for (let count = 0; count < 2_000; count++) expect((await issue(a)).status).toBe(200);
-			let slotLimit = await issue(a);
-			expect(slotLimit.status).toBe(429);
-			expect(slotLimit.headers.get("retry-after")).toBe("1");
-			let sharedLimit = await issue(service);
-			expect(sharedLimit.status).toBe(429);
-			expect(sharedLimit.headers.get("retry-after")).toBe("5");
-			at += 300_001;
-			expect((await issue(service)).status).toBe(200);
-		} finally {
-			now.mockRestore();
-		}
-	},
+	"public pairing lookups have a separate budget from authenticated key enrollment",
+	() =>
+		withImds(async fixture => {
+			let keys = await snapshotPairing();
+			let context = await setup(undefined, keys.config);
+			let { token } = await snapshotMachine(context, fixture, keys, "already-paired");
+			let resourceId = keys.resource("prepared-vm");
+			expect(
+				(await vmMapping(context, (await scaler(context)).token, resourceId, crypto.randomUUID()))
+					.status,
+			).toBe(204);
+			let at = Date.now() + 60_000;
+			let now = spyOn(Date, "now").mockImplementation(() => at);
+			try {
+				for (let count = 0; count < 1_000; count++) {
+					expect((await pairChallenge(context, resourceId)).status).toBe(200);
+				}
+				let refused = await pairChallenge(context, resourceId);
+				expect(refused.status).toBe(429);
+				expect(refused.headers.get("retry-after")).toBe("1");
+				let enrollment = await context.request(
+					"/api/connector/register-key-challenges",
+					{ publicKey: snapshotSigningKey().publicKey },
+					undefined,
+					token,
+				);
+				expect(enrollment.status).toBe(200);
+			} finally {
+				now.mockRestore();
+			}
+		}),
 	10_000,
 );
+
+test("a Windows pool machine pairs without a helper and cannot register an image key when Linux snapshots are on", async () => {
+	let keys = await snapshotPairing();
+	let context = await setup(undefined, keys.config);
+	let attestation = await keys.jwt("windows-legacy");
+	let paired = await context.request(
+		"/api/connector/pairings",
+		{ pool: true, attestation },
+		undefined,
+		undefined,
+		POOL_WINDOWS,
+	);
+	expect(paired.status).toBe(200);
+	let { token } = await paired.json();
+	let machine = await context.auth.machines.authenticate(token);
+	expect(machine.vmId).toBeUndefined();
+	expect(machine.helperPublicKey).toBeUndefined();
+	let forbidden = await context.request(
+		"/api/connector/register-key-challenges",
+		{ publicKey: snapshotSigningKey().publicKey },
+		undefined,
+		token,
+		POOL_WINDOWS,
+	);
+	expect(await forbidden.json()).toMatchObject({ error: "snapshot-os-unsupported" });
+});
+
+test("a public pair-challenge request for an unprepared resource grants no challenge", async () => {
+	let keys = await snapshotPairing();
+	let context = await setup(undefined, keys.config);
+	let response = await pairChallenge(context, keys.resource("no-scaler-registration"));
+	expect(response.status).toBe(503);
+	expect(await response.json()).toMatchObject({ error: "attestation-not-registered" });
+});
 
 async function snapshotPairing() {
 	let pairKey = generateKeyPairSync("ed25519");
@@ -793,7 +838,7 @@ async function snapshotPairing() {
 			tid: tenant,
 			oid: principal,
 			iat: now - 1,
-			nbf: now - 1,
+			nbf: now - 60,
 			exp: now + 3600,
 			xms_mirid: identity,
 			xms_az_rid: resource(name),
@@ -837,6 +882,16 @@ function vmMapping(
 	});
 }
 
+function pairChallenge(context: Awaited<ReturnType<typeof setup>>, resourceId: string) {
+	return context.request(
+		"/api/connector/pair-challenges",
+		{ resourceId },
+		undefined,
+		undefined,
+		POOL_LINUX,
+	);
+}
+
 test("snapshot pairing requires Azure proof, records its VM ID, and accepts the nonce only once", async () => {
 	let fixture = imdsFixture();
 	let previous = process.env.SSL_CERT_FILE;
@@ -857,14 +912,13 @@ test("snapshot pairing requires Azure proof, records its VM ID, and accepts the 
 				POOL_LINUX,
 			);
 		expect((await pair("vm-a")).status).toBe(403);
-		let response = await context.request(
-			"/api/connector/pair-challenges",
-			{},
-			undefined,
-			undefined,
-			POOL_LINUX,
-		);
-		let { challenge } = await response.json();
+		let resourceId = resource("vm-a");
+		let pending = await pairChallenge(context, resourceId);
+		expect(pending.status).toBe(503);
+		expect(pending.headers.get("retry-after")).toBe("60");
+		expect((await vmMapping(context, (await scaler(context)).token, resourceId, azureVm)).status)
+			.toBe(204);
+		let { challenge } = await (await pairChallenge(context, resourceId)).json();
 		let { fields: { nonce } } = verifySigned(
 			challenge,
 			trustedKeys([signing.publicKey]),
@@ -872,19 +926,13 @@ test("snapshot pairing requires Azure proof, records its VM ID, and accepts the 
 			Date.now(),
 		);
 		let document = fixture.document(nonce as string, new Date());
-		let pending = await pair("vm-a", { challenge, document });
-		expect(pending.status).toBe(503);
-		expect(pending.headers.get("retry-after")).toBe("60");
-		expect(
-			(await vmMapping(context, (await scaler(context)).token, resource("vm-a"), azureVm)).status,
-		)
-			.toBe(204);
 		let paired = await pair("vm-a", { challenge, document });
 		expect(paired.status).toBe(200);
 		let { token } = await paired.json();
 		let machine = await context.auth.machines.authenticate(token);
 		expect(machine.vmId).toBe(azureVm);
 		expect((await pair("vm-b", { challenge, document })).status).toBe(403);
+		expect((await pairChallenge(context, resourceId)).status).toBe(503);
 		expect(await context.storage.machines.pool()).toHaveLength(1);
 	} finally {
 		if (previous === undefined) delete process.env.SSL_CERT_FILE;
@@ -912,13 +960,11 @@ test("the trusted scaler's exact VM mapping must still be available when pairing
 		let otherVm = "abcddcba-74ef-476e-8182-f6d2ba4166a6";
 		expect((await vmMapping(context, controller, resource, otherVm)).status).toBe(409);
 		let pair = async (name: string, attestedVm: string, challenge?: SignedEnvelope) => {
-			challenge ??= (await (await context.request(
-				"/api/connector/pair-challenges",
-				{},
-				undefined,
-				undefined,
-				POOL_LINUX,
-			)).json()).challenge;
+			if (!challenge) {
+				let issued = await pairChallenge(context, keys.resource(name));
+				if (!issued.ok) return issued;
+				challenge = (await issued.json()).challenge as SignedEnvelope;
+			}
 			let { fields } = verifySigned(
 				challenge,
 				trustedKeys([keys.signing.publicKey]),
@@ -938,13 +984,7 @@ test("the trusted scaler's exact VM mapping must still be available when pairing
 				POOL_LINUX,
 			);
 		};
-		let { challenge } = await (await context.request(
-			"/api/connector/pair-challenges",
-			{},
-			undefined,
-			undefined,
-			POOL_LINUX,
-		)).json();
+		let { challenge } = await (await pairChallenge(context, resource)).json();
 		expect((await pair(name, otherVm, challenge)).status).toBe(503);
 		expect(await context.storage.machines.pool()).toHaveLength(0);
 		expect((await pair(name, azureVm, challenge)).status).toBe(200);
@@ -952,7 +992,7 @@ test("the trusted scaler's exact VM mapping must still be available when pairing
 		expect((await vmMapping(context, controller, keys.resource("replayed-vm"), azureVm)).status)
 			.toBe(409);
 		expect((await vmMapping(context, controller, resource, azureVm, "DELETE")).status).toBe(409);
-		expect((await pair(name, azureVm)).status).toBe(409);
+		expect((await pair(name, azureVm, challenge)).status).toBe(409);
 		let removed = "removed-vm";
 		expect(
 			(await vmMapping(context, controller, keys.resource(removed).toUpperCase(), otherVm)).status,
@@ -992,19 +1032,13 @@ async function snapshotMachine(
 	keys: Awaited<ReturnType<typeof snapshotPairing>>,
 	name: string,
 	vmId = azureVm,
+	controller?: string,
 ) {
-	expect(
-		(await vmMapping(context, (await scaler(context)).token, keys.resource(name), vmId)).status,
-	).toBe(
-		204,
-	);
-	let issued = await context.request(
-		"/api/connector/pair-challenges",
-		{},
-		undefined,
-		undefined,
-		POOL_LINUX,
-	);
+	let resourceId = keys.resource(name);
+	let scalerToken = controller ?? (await scaler(context)).token;
+	expect((await vmMapping(context, scalerToken, resourceId, vmId)).status).toBe(204);
+	let issued = await pairChallenge(context, resourceId);
+	expect(issued.status).toBe(200);
 	let { challenge } = await issued.json();
 	let { fields: { nonce } } = verifySigned(
 		challenge,
@@ -1102,7 +1136,31 @@ test("an attested pool machine binds exactly one helper key with proof of posses
 		let retry = await keyRegistration(context, snapshotSigningKey(), keys.signing, fixture, token);
 		let register = (body: unknown) =>
 			context.request("/api/connector/register-key", body, undefined, token);
-		expect((await register(answer)).status).toBe(204);
+		let { fields } = verifySigned(
+			answer.challenge,
+			trustedKeys([keys.signing.publicKey]),
+			"register-key",
+			Date.now(),
+		);
+		let at = Date.now();
+		let signedAt = (offset: number) => ({
+			...answer,
+			document: fixture.document(fields.nonce as string, new Date(at + offset)),
+		});
+		let outside = await register(signedAt(180_000));
+		expect(outside.status).toBe(503);
+		expect(outside.headers.get("retry-after")).toBe("5");
+		expect((await register(signedAt(1_000))).status).toBe(204);
+		let resumed = await keyRegistration(context, key, keys.signing, fixture, token);
+		let resumedNonce = verifySigned(
+			resumed.challenge,
+			trustedKeys([keys.signing.publicKey]),
+			"register-key",
+			Date.now(),
+		).fields.nonce as string;
+		resumed.document = fixture.document(resumedNonce, new Date(Date.now() - 61_000));
+		expect((await register(resumed)).status).toBe(204);
+		expect((await register(resumed)).status).toBe(403);
 		expect((await register(retry)).status).toBe(409);
 		expect((await context.storage.machines.get(machine.id))?.helperPublicKey).toBe(key.publicKey);
 	} finally {
@@ -1112,17 +1170,59 @@ test("an attested pool machine binds exactly one helper key with proof of posses
 	}
 });
 
+test("a fresh-looking proof cannot reissue a quarantined key nonce", () =>
+	withImds(async fixture => {
+		let keys = await snapshotPairing();
+		let context = await setup(undefined, keys.config);
+		let { token, machine } = await snapshotMachine(context, fixture, keys, "vm-quarantine");
+		let key = snapshotSigningKey();
+		let nonce = "5123456789";
+		let fields = { nonce, machineId: machine.id, publicKey: key.publicKey };
+		let now = new Date();
+		let issue = (issuedAt: Date) => {
+			let expiresAt = new Date(issuedAt.getTime() + 300_000);
+			let challenge = keys.signing.sign("register-key", expiresAt.getTime(), fields);
+			return {
+				challenge,
+				stored: {
+					nonce,
+					purpose: "register-key" as const,
+					payload: challenge.payload,
+					issuedAt,
+					expiresAt,
+				},
+			};
+		};
+		let old = issue(new Date(now.getTime() - 3_600_000)).stored;
+		expect(await context.storage.machines.reservePoolImageChallenge(old, old.issuedAt)).toBe(
+			"reserved",
+		);
+		let fresh = issue(now);
+		expect(await context.storage.machines.reservePoolImageChallenge(fresh.stored, now)).toBe(
+			"collision",
+		);
+		let refused = await context.request(
+			"/api/connector/register-key",
+			{
+				challenge: fresh.challenge,
+				document: fixture.document(nonce, now),
+				proof: key.proof(fresh.challenge.payload),
+			},
+			undefined,
+			token,
+		);
+		expect(refused.status).toBe(403);
+		expect((await context.storage.machines.get(machine.id))?.helperPublicKey).toBeUndefined();
+	}));
+
 test("snapshot pairing refuses an unusable Azure document or challenge without consuming it", () =>
 	withImds(async fixture => {
 		let keys = await snapshotPairing();
 		let context = await setup(undefined, keys.config);
-		let issued = await context.request(
-			"/api/connector/pair-challenges",
-			{},
-			undefined,
-			undefined,
-			POOL_LINUX,
-		);
+		let resourceId = keys.resource("vm-evidence");
+		expect((await vmMapping(context, (await scaler(context)).token, resourceId, azureVm)).status)
+			.toBe(204);
+		let issued = await pairChallenge(context, resourceId);
 		let { challenge }: { challenge: SignedEnvelope } = await issued.json();
 		let { fields, expiresAt } = verifySigned(
 			challenge,
@@ -1132,18 +1232,8 @@ test("snapshot pairing refuses an unusable Azure document or challenge without c
 		);
 		let nonce = fields.nonce as string;
 		let now = new Date();
-		let old = new Date(now.getTime() - 10_000);
 		let valid = fixture.document(nonce, now);
 		let token = await keys.jwt("vm-evidence");
-		expect(
-			(await vmMapping(
-				context,
-				(await scaler(context)).token,
-				keys.resource("vm-evidence"),
-				azureVm,
-			))
-				.status,
-		).toBe(204);
 		let pair = (challenge: SignedEnvelope, document: typeof valid) =>
 			context.request(
 				"/api/connector/pairings",
@@ -1153,22 +1243,27 @@ test("snapshot pairing refuses an unusable Azure document or challenge without c
 				POOL_LINUX,
 			);
 		let invalid = [
-			[
-				"nonce",
-				challenge,
-				fixture.document(nonce === "0123456789" ? "9876543210" : "0123456789", now),
-			],
-			["document predates issue", challenge, fixture.document(nonce, old)],
-			["document expired", challenge, fixture.document(nonce, new Date(now.getTime() - 120_000))],
+			["document has register nonce", challenge, fixture.document("9123456789", now)],
 			["other subscription", challenge, fixture.document(nonce, now, { subscriptionId: azureVm })],
-			["unknown signing key", snapshotSigningKey().sign("pair", expiresAt, { nonce }), valid],
+			[
+				"unknown signing key",
+				snapshotSigningKey().sign("pair", expiresAt, { nonce, resourceId }),
+				valid,
+			],
 			["wrong purpose", keys.signing.sign("register-key", expiresAt, { nonce }), valid],
-			["not its issued payload", keys.signing.sign("pair", expiresAt - 1, { nonce }), valid],
-			["overlong lifetime", keys.signing.sign("pair", now.getTime() + 300_001, { nonce }), valid],
+			["missing resource", keys.signing.sign("pair", expiresAt, { nonce }), valid],
+			[
+				"overlong lifetime",
+				keys.signing.sign("pair", now.getTime() + 600_000, { nonce, resourceId }),
+				valid,
+			],
 		] as const;
 		for (let [why, envelope, document] of invalid) {
 			expect((await pair(envelope, document)).status, why).toBe(403);
 		}
+		let tooOld = await pair(challenge, fixture.document(nonce, new Date(now.getTime() - 180_000)));
+		expect(tooOld.status).toBe(503);
+		expect(await tooOld.json()).toMatchObject({ error: "attestation-clock" });
 		expect(await context.storage.machines.pool()).toHaveLength(0);
 		context.clock.offset = 300_001;
 		expect((await pair(challenge, valid)).status).toBe(403);
@@ -1237,6 +1332,9 @@ test("key registration refuses another machine, VM, proof, or purpose", () =>
 			context.request("/api/connector/register-key", body, undefined, token);
 		expect((await register(answer, b.token)).status).toBe(403);
 		expect((await register(wrongVm)).status).toBe(403);
+		expect(
+			(await register({ ...answer, document: fixture.document("0123456789", new Date()) })).status,
+		).toBe(403);
 		expect((await register({ ...answer, proof: otherProof })).status).toBe(403);
 		expect((await register({ ...answer, challenge: wrongChallenge })).status).toBe(403);
 		expect((await context.storage.machines.get(a.machine.id))?.helperPublicKey).toBeUndefined();
@@ -1259,7 +1357,7 @@ test("a leased pool machine whose image helper comes back with a different key i
 			true,
 		);
 		expect(
-			await before.storage.machines.plannerRecord(machine.id, {
+			await before.storage.machines.plannerRecord(before.lease, machine.id, {
 				plannerTurn: 1,
 				plannerSaved: false,
 			}, undefined),
@@ -1308,7 +1406,7 @@ test("registration refuses a legacy machine and one that took a lease after chal
 		let runner = { key: "runner", document: context.documentId, userId: "alice" };
 		expect(await context.storage.machines.lease(context.lease, machine.id, runner, new Date()))
 			.toBe(true);
-		expect(await context.storage.machines.spend(machine.id, new Date())).toBe(true);
+		expect(await context.storage.machines.spend(context.lease, machine.id, new Date())).toBe(true);
 		expect((await context.request("/api/connector/register-key", answer, undefined, token)).status)
 			.toBe(401);
 		expect((await context.storage.machines.get(machine.id))?.helperPublicKey).toBeUndefined();
@@ -1316,47 +1414,65 @@ test("registration refuses a legacy machine and one that took a lease after chal
 	}));
 
 test.skipIf(!process.env.TEST_DATABASE_URL)(
-	"two PostgreSQL slots share the last pairing challenge reservation",
-	async () => {
-		let url = process.env.TEST_DATABASE_URL!;
-		let aStorage = new PostgresStorage(url), bStorage = new PostgresStorage(url);
-		let sql = new SQL(url);
-		let fixture = `capacity-${crypto.randomUUID()}`;
-		try {
-			await aStorage.migrate();
-			await sql`DELETE FROM pool_image_challenges WHERE expires_at <= now()`;
-			await sql`
-			INSERT INTO pool_image_challenges (nonce, purpose, payload, issued_at, expires_at)
-			SELECT nonce, 'pair', ${fixture}, now(), now() + interval '5 minutes'
-			FROM (
-				SELECT sequence::text AS nonce FROM generate_series(8000000000, 8000002000) AS sequence
-			) candidate
-			WHERE NOT EXISTS (SELECT 1 FROM pool_image_challenges WHERE nonce = candidate.nonce)
-			LIMIT (SELECT 1999 - count(*) FROM pool_image_challenges)
-		`;
-			let keys = await snapshotPairing();
-			let lease = await aStorage.leases.acquire(
-				"snapshot-capacity-test",
-				crypto.randomUUID(),
-				60_000,
-			);
+	"two PostgreSQL slots share the last helper-key challenge reservation",
+	() =>
+		withImds(async fixture => {
+			let url = process.env.TEST_DATABASE_URL!;
+			let aStorage = new PostgresStorage(url), bStorage = new PostgresStorage(url);
+			let sql = new SQL(url);
+			let marker = `capacity-${crypto.randomUUID()}`;
 			try {
-				let a = await setup({ storage: aStorage, lease }, keys.config);
-				let b = await setup({ storage: bStorage, lease }, keys.config);
-				let issue = (slot: typeof a) =>
-					slot.request("/api/connector/pair-challenges", {}, undefined, undefined, POOL_LINUX);
-				let results = await Promise.all([issue(a), issue(b)]);
-				expect(results.map(answer => answer.status).sort()).toEqual([200, 429]);
-				expect(results.find(answer => answer.status === 429)?.headers.get("retry-after")).toBe("5");
-				expect((await issue(b)).status).toBe(429);
+				await aStorage.migrate();
+				let keys = await snapshotPairing();
+				let lease = await aStorage.leases.acquire(
+					"snapshot-capacity-test",
+					crypto.randomUUID(),
+					60_000,
+				);
+				let scalerId: string | undefined;
+				try {
+					let a = await setup({ storage: aStorage, lease }, keys.config);
+					let b = await setup({ storage: bStorage, lease }, keys.config);
+					let controller = await scaler(a);
+					scalerId = controller.id;
+					let { token } = await snapshotMachine(
+						a,
+						fixture,
+						keys,
+						crypto.randomUUID(),
+						crypto.randomUUID(),
+						controller.token,
+					);
+					await sql`
+				INSERT INTO pool_image_challenges (nonce, purpose, payload, issued_at, expires_at)
+				SELECT nonce, 'register-key', ${marker}, now(), now() + interval '5 minutes'
+				FROM (SELECT sequence::text AS nonce FROM generate_series(8000000000, 8000002000) AS sequence) candidate
+				WHERE NOT EXISTS (SELECT 1 FROM pool_image_challenges WHERE nonce = candidate.nonce)
+				LIMIT (SELECT 1999 - count(*) FROM pool_image_challenges WHERE expires_at > now())
+			`;
+					let key = snapshotSigningKey();
+					let issue = (slot: typeof a) =>
+						slot.request(
+							"/api/connector/register-key-challenges",
+							{ publicKey: key.publicKey },
+							undefined,
+							token,
+						);
+					let results = await Promise.all([issue(a), issue(b)]);
+					expect(results.map(answer => answer.status).sort()).toEqual([200, 429]);
+					expect(results.find(answer => answer.status === 429)?.headers.get("retry-after")).toBe(
+						"5",
+					);
+					expect((await issue(b)).status).toBe(429);
+				} finally {
+					if (scalerId) await aStorage.pool.revokeScalerToken(scalerId, new Date());
+					if (lease) await aStorage.leases.release(lease);
+				}
 			} finally {
-				if (lease) await aStorage.leases.release(lease);
+				await sql`DELETE FROM pool_image_challenges WHERE payload = ${marker}`;
+				await Promise.all([aStorage.close(), bStorage.close(), sql.close()]);
 			}
-		} finally {
-			await sql`DELETE FROM pool_image_challenges WHERE payload = ${fixture}`;
-			await Promise.all([aStorage.close(), bStorage.close(), sql.close()]);
-		}
-	},
+		}),
 	15_000,
 );
 
@@ -1375,25 +1491,19 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					let keys = await snapshotPairing();
 					let a = await setup({ storage: aStorage, lease }, keys.config);
 					let b = await setup({ storage: bStorage, lease }, keys.config);
-					let { challenge } = await (await a.request(
-						"/api/connector/pair-challenges",
-						{},
-						undefined,
-						undefined,
-						POOL_LINUX,
-					)).json();
-					let { fields } = verifySigned(
-						challenge,
-						trustedKeys([keys.signing.publicKey]),
-						"pair",
-						Date.now(),
-					);
 					let nameA = crypto.randomUUID(), nameB = crypto.randomUUID();
 					let uuidA = crypto.randomUUID(), uuidB = crypto.randomUUID();
 					let { token: controller, id } = await scaler(a);
 					scalerId = id;
 					expect((await vmMapping(a, controller, keys.resource(nameA), uuidA)).status).toBe(204);
 					expect((await vmMapping(b, controller, keys.resource(nameB), uuidB)).status).toBe(204);
+					let { challenge } = await (await pairChallenge(a, keys.resource(nameA))).json();
+					let { fields } = verifySigned(
+						challenge,
+						trustedKeys([keys.signing.publicKey]),
+						"pair",
+						Date.now(),
+					);
 					let pair = async (slot: typeof a, name: string, vmId: string) =>
 						slot.request(
 							"/api/connector/pairings",
@@ -1407,10 +1517,27 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 							undefined,
 							POOL_LINUX,
 						);
-					let responses = await Promise.all([pair(a, nameA, uuidA), pair(b, nameB, uuidB)]);
+					let responses = await Promise.all([pair(a, nameA, uuidA), pair(b, nameA, uuidA)]);
 					expect(responses.filter(response => response.status === 200)).toHaveLength(1);
 					expect(responses.every(response => [200, 403, 409].includes(response.status))).toBe(true);
 					expect((await pair(b, nameB, uuidB)).status).toBe(403);
+					let matchingCookie = keys.signing.sign("pair", Date.now() + 60_000, {
+						resourceId: keys.resource(nameB),
+						nonce: fields.nonce as string,
+					});
+					let conflicting = await b.request(
+						"/api/connector/pairings",
+						{
+							pool: true,
+							attestation: await keys.jwt(nameB),
+							challenge: matchingCookie,
+							document: fixture.document(fields.nonce as string, new Date(), { vmId: uuidB }),
+						},
+						undefined,
+						undefined,
+						POOL_LINUX,
+					);
+					expect(conflicting.status).toBe(409);
 					let { token } = await responses.find(response => response.ok)!.json();
 					let machine = await a.auth.machines.authenticate(token);
 					let firstKey = snapshotSigningKey(), secondKey = snapshotSigningKey();
@@ -1435,20 +1562,26 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 						b.request("/api/connector/register-key", second, undefined, token),
 					]);
 					expect([registered.status, competing.status].sort()).toEqual([204, 409]);
+					let boundKey = registered.ok ? firstKey : secondKey;
 					expect((await bStorage.machines.get(machine.id))?.helperPublicKey).toBe(
-						registered.ok ? firstKey.publicKey : secondKey.publicKey,
+						boundKey.publicKey,
 					);
+					let recovery = await keyRegistration(
+						b,
+						boundKey,
+						keys.signing,
+						fixture,
+						token,
+						machine.vmId,
+					);
+					expect(
+						(await b.request("/api/connector/register-key", recovery, undefined, token)).status,
+					).toBe(204);
 
 					let name = crypto.randomUUID(), vmId = crypto.randomUUID();
 					let resource = keys.resource(name);
 					expect((await vmMapping(a, controller, resource, vmId)).status).toBe(204);
-					let race = await (await a.request(
-						"/api/connector/pair-challenges",
-						{},
-						undefined,
-						undefined,
-						POOL_LINUX,
-					)).json();
+					let race = await (await pairChallenge(a, resource)).json();
 					let claims = verifySigned(
 						race.challenge,
 						trustedKeys([keys.signing.publicKey]),
@@ -1482,35 +1615,19 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 							token: controller,
 							body: { resourceId: legacyResource },
 						});
-					expect((await fence(a)).status).toBe(404);
+					let linuxFence = await fence(a);
+					expect(linuxFence.status).toBe(409);
+					expect(await linuxFence.json()).toMatchObject({
+						error: "snapshot-uuid-required",
+						message: expect.stringContaining("UUID"),
+					});
 					expect((await fence(legacy)).status).toBe(204);
-					let legacyIssue = await (await a.request(
-						"/api/connector/pair-challenges",
-						{},
-						undefined,
-						undefined,
-						POOL_LINUX,
-					)).json();
-					let legacyNonce = verifySigned(
-						legacyIssue.challenge,
-						trustedKeys([keys.signing.publicKey]),
-						"pair",
-						Date.now(),
-					).fields.nonce as string;
-					let withMapping = {
-						pool: true,
-						attestation: await keys.jwt(legacyName),
-						challenge: legacyIssue.challenge,
-						document: fixture.document(legacyNonce, new Date(), { vmId: newVm }),
-					};
-					let join = () =>
-						a.request("/api/connector/pairings", withMapping, undefined, undefined, POOL_LINUX);
-					expect((await join()).status).toBe(409);
+					expect((await pairChallenge(a, legacyResource)).status).toBe(503);
 					expect((await vmMapping(b, controller, legacyResource, newVm)).status).toBe(409);
 					let earlier = new Date(Date.now() - 60_000).toISOString();
 					expect((await vmMapping(b, controller, legacyResource, newVm, "PUT", earlier)).status)
 						.toBe(409);
-					expect((await join()).status).toBe(409);
+					expect((await pairChallenge(a, legacyResource)).status).toBe(503);
 					for (
 						let invalid of [
 							"yesterday",
@@ -1525,8 +1642,55 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					expect((await vmMapping(b, controller, legacyResource, newVm, "PUT", later)).status).toBe(
 						204,
 					);
+					let legacyIssue = await (await pairChallenge(a, legacyResource)).json();
+					let legacyNonce = verifySigned(
+						legacyIssue.challenge,
+						trustedKeys([keys.signing.publicKey]),
+						"pair",
+						Date.now(),
+					).fields.nonce as string;
+					let withMapping = {
+						pool: true,
+						attestation: await keys.jwt(legacyName),
+						challenge: legacyIssue.challenge,
+						document: fixture.document(legacyNonce, new Date(), { vmId: newVm }),
+					};
+					let join = () =>
+						a.request("/api/connector/pairings", withMapping, undefined, undefined, POOL_LINUX);
 					expect((await join()).status).toBe(200);
 					expect((await vmMapping(b, controller, legacyResource, newVm)).status).toBe(409);
+
+					let fenceWindows = (slot: typeof a, resourceId: string) =>
+						send(slot, "POST", "/api/pool/attestations/fence", {
+							token: controller,
+							body: { resourceId, os: "windows" },
+						});
+					let pairWindows = async (slot: typeof a, name: string) =>
+						slot.request(
+							"/api/connector/pairings",
+							{ pool: true, attestation: await keys.jwt(name) },
+							undefined,
+							undefined,
+							POOL_WINDOWS,
+						);
+					expect(await (await fenceWindows(a, keys.resource(nameB))).json()).toMatchObject({
+						error: "snapshot-uuid-required",
+					});
+					let windowsRace = crypto.randomUUID();
+					let [joined, fenced] = await Promise.all([
+						pairWindows(a, windowsRace),
+						fenceWindows(b, keys.resource(windowsRace)),
+					]);
+					expect([joined.status, fenced.status]).toEqual(joined.ok ? [200, 409] : [409, 204]);
+					let windowsName = crypto.randomUUID();
+					let windowsResource = keys.resource(windowsName), windowsVm = crypto.randomUUID();
+					expect((await fenceWindows(a, windowsResource)).status).toBe(204);
+					expect((await pairWindows(a, windowsName)).status).toBe(409);
+					let createdAt = new Date(Date.now() + 1_000).toISOString();
+					expect(
+						(await vmMapping(b, controller, windowsResource, windowsVm, "PUT", createdAt)).status,
+					).toBe(409);
+					expect((await pairWindows(b, windowsName)).status).toBe(409);
 				} finally {
 					if (scalerId) await aStorage.pool.revokeScalerToken(scalerId, new Date());
 					if (lease) await aStorage.leases.release(lease);

@@ -14,9 +14,13 @@ import {
 } from "./pool-signed";
 
 const LIFETIME_MS = 5 * 60_000;
+const IMDS_SKEW_MS = 2 * 60_000;
 const ISSUE_BURST = 2_000;
 const ISSUE_PER_SECOND = 20;
 const VERIFY_CONCURRENCY = 16;
+const NONCES_PER_PURPOSE = 5_000_000_000;
+const PAIR_SOURCE_BURST = 1_000;
+const MAX_PAIR_SOURCES = 1_024;
 
 export class PoolImageBusy extends Error {
 	constructor(readonly status: 429 | 503, readonly retryAfter: number) {
@@ -24,10 +28,36 @@ export class PoolImageBusy extends Error {
 	}
 }
 
+export class PoolImageTimingRefused extends Error {
+	constructor(readonly differenceMs: number) {
+		super("Azure attestation time outside tolerance");
+	}
+}
+
 export class PoolImageAdmission {
 	#tokens = ISSUE_BURST;
 	#last?: number;
 	#verifying = 0;
+	#pairSources = new Map<string, { tokens: number; at: number }>();
+
+	pair(source: string, now: Date) {
+		let at = now.getTime();
+		let previous = this.#pairSources.get(source);
+		if (!previous && this.#pairSources.size >= MAX_PAIR_SOURCES) {
+			let oldest = this.#pairSources.entries().next().value;
+			if (!oldest || oldest[1].at > at - LIFETIME_MS) throw new PoolImageBusy(429, 5);
+			this.#pairSources.delete(oldest[0]);
+		}
+		let tokens = previous
+			? Math.min(
+				PAIR_SOURCE_BURST,
+				previous.tokens + Math.max(0, at - previous.at) * ISSUE_PER_SECOND / 1000,
+			)
+			: PAIR_SOURCE_BURST;
+		if (tokens < 1) throw new PoolImageBusy(429, 1);
+		this.#pairSources.delete(source);
+		this.#pairSources.set(source, { tokens: tokens - 1, at: Math.max(at, previous?.at ?? at) });
+	}
 
 	issue(now: Date) {
 		let at = now.getTime();
@@ -52,7 +82,8 @@ export class PoolImageAdmission {
 		}
 	}
 }
-const nonceValue = z.string().regex(/^[0-9]{10}$/);
+const pairNonce = z.string().regex(/^[0-4][0-9]{9}$/);
+const keyNonce = z.string().regex(/^[5-9][0-9]{9}$/);
 
 const envelope = z.strictObject({
 	v: z.literal(1),
@@ -79,10 +110,11 @@ function invalid(check: string): never {
 export async function readPoolImageChallenge(
 	store: MachineStore,
 	serverKey: string,
-	purpose: PoolImageChallenge["purpose"],
+	scope: { purpose: "pair"; resourceId: string } | { purpose: "register-key" },
 	envelope: SignedEnvelope,
 	now: Date,
 ) {
+	let { purpose } = scope;
 	let verified;
 	try {
 		verified = verifySigned(envelope, trustedKeys([serverKey]), purpose, now.getTime());
@@ -92,9 +124,22 @@ export async function readPoolImageChallenge(
 		}
 		throw error;
 	}
-	let nonce = nonceValue.safeParse(verified.fields.nonce);
+	let nonce = (purpose === "pair" ? pairNonce : keyNonce).safeParse(verified.fields.nonce);
 	if (!nonce.success || verified.expiresAt > now.getTime() + LIFETIME_MS) {
 		return invalid("image challenge fields");
+	}
+	if (scope.purpose === "pair") {
+		if (verified.fields.resourceId !== scope.resourceId) return invalid("pair challenge resource");
+		return {
+			issued: {
+				nonce: nonce.data,
+				purpose: scope.purpose,
+				payload: envelope.payload,
+				issuedAt: new Date(verified.expiresAt - LIFETIME_MS),
+				expiresAt: new Date(verified.expiresAt),
+			},
+			fields: verified.fields,
+		};
 	}
 	let issued = await store.poolImageChallenge(nonce.data, now);
 	if (
@@ -118,33 +163,48 @@ export async function attestPoolImageChallenge(
 	let vm = await admission.verify(() => verifyImdsDocument(document, openssl));
 	let now = clock();
 	if (
-		vm.nonce !== issued.nonce || vm.subscriptionId !== subscriptionId
-		|| vm.createdAt < issued.issuedAt.getTime() || vm.createdAt > now.getTime()
-		|| vm.expiresAt <= now.getTime() || issued.expiresAt <= now
-	) return invalid("IMDS nonce, subscription or time");
+		vm.nonce !== issued.nonce || vm.subscriptionId !== subscriptionId || issued.expiresAt <= now
+	) {
+		return invalid("IMDS nonce, subscription or challenge expiry");
+	}
+	let differenceFromIssue = vm.createdAt - issued.issuedAt.getTime();
+	let differenceFromNow = vm.createdAt - now.getTime();
+	let documentExpiry = vm.expiresAt + IMDS_SKEW_MS;
+	if (differenceFromIssue < -IMDS_SKEW_MS) throw new PoolImageTimingRefused(differenceFromIssue);
+	if (differenceFromNow > IMDS_SKEW_MS) throw new PoolImageTimingRefused(differenceFromNow);
+	if (documentExpiry <= now.getTime()) {
+		throw new PoolImageTimingRefused(vm.expiresAt - now.getTime());
+	}
 	return {
 		vmId: vm.vmId,
 		challenge: {
 			nonce: issued.nonce,
 			purpose: issued.purpose,
 			payload: issued.payload,
-			documentExpiresAt: new Date(vm.expiresAt),
+			expiresAt: issued.expiresAt,
+			documentExpiresAt: new Date(documentExpiry),
 		},
 	};
 }
 
-export async function issuePoolImageChallenge(
+export function issuePairChallenge(signer: Signer, resourceId: string, now: Date): SignedEnvelope {
+	let expiresAt = Math.floor(now.getTime() / 1000) * 1000 + LIFETIME_MS;
+	let nonce = randomInt(NONCES_PER_PURPOSE).toString().padStart(10, "0");
+	return signer.sign("pair", expiresAt, { resourceId, nonce });
+}
+
+export async function issuePoolKeyChallenge(
 	store: MachineStore,
 	signer: Signer,
 	clock: () => Date,
-	scope: { purpose: "pair" } | { purpose: "register-key"; machineId: string; publicKey: string },
+	fields: { machineId: string; publicKey: string },
 ): Promise<SignedEnvelope> {
-	let { purpose, ...fields } = scope;
+	let purpose = "register-key" as const;
 	for (let attempt = 0; attempt < 4; attempt++) {
 		let now = clock();
 		let issuedAt = new Date(Math.floor(now.getTime() / 1000) * 1000);
 		let expiresAt = new Date(issuedAt.getTime() + LIFETIME_MS);
-		let nonce = randomInt(10_000_000_000).toString().padStart(10, "0");
+		let nonce = (NONCES_PER_PURPOSE + randomInt(NONCES_PER_PURPOSE)).toString();
 		let envelope = signer.sign(purpose, expiresAt.getTime(), { ...fields, nonce });
 		let issued: PoolImageChallenge = {
 			nonce,
