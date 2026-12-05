@@ -199,6 +199,8 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `chopin init [OPTIONS]`                                                                                                         | Stages a pool image during the image build: installs MXC, runs the sandbox checks, builds the agents' tools, and saves the settings. It pairs nothing.                             |
 | `chopin connect --attest AUDIENCE [--attest-client-id CLIENT_ID] --name MACHINE_NAME --capability size:CORES --install-service` | At an Azure VM's first boot: pairs it by managed identity, connects, and installs the background service.                                                                          |
+| `chopin connect … --pool-resource-id RESOURCE_ID` | At an Azure VM's first boot, when the server pairs Linux VMs through the image helper: sets the VM's full resource ID from provisioning. Overrides `CHOPIN_POOL_RESOURCE_ID`. |
+| `chopin connect … --image-helper PATH` | At an Azure VM's first boot, when the server pairs Linux VMs through the image helper: sets the Unix socket of the image's privileged helper. Overrides `CHOPIN_IMAGE_HELPER`. |
 | `CHOPIN_POOL_KEY=PAIRING_KEY chopin connect --name MACHINE_NAME --capability size:CORES --install-service`                      | At another VM's first boot: pairs it with an operator's one-time key, connects, and installs the background service.                                                               |
 | `chopin status [--json]`                                                                                                        | Shows the server, pairing, connector, service, sandbox, capabilities, and log path.                                                                                                |
 | `chopin windows setup --for LOCAL_USER`                                                                                         | On Windows, once, from an elevated shell: installs the session helper and checkout projection for `LOCAL_USER`, turns on HNS and ProjFS, and refuses NTLM sign-ins to file shares. |
@@ -217,7 +219,7 @@ All Git pushes and pull requests use Chopin's GitHub App bot (`APP_SLUG[bot]`, w
 | `--install-from DIRECTORY`                       | Lets the install commands read `DIRECTORY` (at `/install-from` on Linux).                                                                                                           |
 | `--sandbox-host HOST`                            | Lets launches reach `HOST`, `*.HOST`, or `HOST:PORT` through the proxy. Repeatable.                                                                                                 |
 
-A machine that `chopin init` staged runs on the settings it saved. At boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--capability size:CORES`, and `--install-service`.
+A machine that `chopin init` staged runs on the settings it saved. At boot, give `chopin connect` only `--name`, `--attest`, `--attest-client-id`, `--pool-resource-id`, `--image-helper`, `--capability size:CORES`, and `--install-service`.
 
 ### Exit codes
 
@@ -238,6 +240,8 @@ These environment variables configure the `chopin` CLI:
 - **`CHOPIN_URL`:** Server origin without path (`https://chopin.example`; `http://` only for loopback). Saved to `config.json` on `connect` and copied into the service on `--install-service`.
 - **`CHOPIN_HOME`:** Overrides the default state directory (`$XDG_STATE_HOME/chopin/connector` or `~/.local/state/chopin/connector`). On Windows, keep `CHOPIN_HOME` inside the pool user's `%USERPROFILE%`.
 - **`CHOPIN_POOL_KEY`:** One-time `chopin_pk_…` pairing key (read from the environment only, never saved).
+- **`CHOPIN_POOL_RESOURCE_ID`:** Full Azure VM resource ID for snapshot pairing when you omit `--pool-resource-id`. No default.
+- **`CHOPIN_IMAGE_HELPER`:** Unix socket path for the privileged helper when you omit `--image-helper`. No default.
 
 Key files in `CHOPIN_HOME` include `machine.json` (`0600` machine token), `config.json` (`0600` saved connect and prepared settings), `chopin.log`, `*.lock`, `mxc/` (pinned MXC, Linux tools, and launch folders), `guests/` (`0700` per-launch clones, tokens, and state, swept at exit and startup), `git/`, and `agent-store/`.
 
