@@ -39,6 +39,11 @@ type Dependencies = {
 	 * written under.
 	 */
 	lease?: () => Lease;
+	/**
+	 * Whether this process holds the writer lease now: one that doesn't records no refusal, deletes
+	 * no login and revokes nothing at GitHub as a login ends (`Sessions`' `writer`).
+	 */
+	writer?: () => boolean;
 	/** The GitHub App acting as itself, which reads the teams GITHUB_ALLOWED_TEAMS names. */
 	app?: GitHubApp;
 	onMachineRevoked?: (machineId: string) => Promise<void>;
@@ -197,6 +202,7 @@ export function registerAuthRoutes(
 				refreshToken,
 			}),
 		beforeRefresh: dependencies.onCredentialsWillRotate,
+		...(dependencies.writer ? { writer: dependencies.writer } : {}),
 		// An ended login's token is revoked at GitHub, with the App's own credentials, so it can't be
 		// used again wherever a copy of it went.
 		...(github.revokeToken && config.clientSecret && !config.local

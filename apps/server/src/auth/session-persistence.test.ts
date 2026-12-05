@@ -223,6 +223,97 @@ describe("encrypted hosted sessions", () => {
 		expect(revoked).toEqual([grant.accessToken, "ghu_last", grant.accessToken]);
 	});
 
+	it("restores each login whole or not at all: one it can't open leaves the others restored, checked and told", async () => {
+		let { storage, clock } = await fixture();
+		let issuer = new Sessions(storage, true, clock, { persistence });
+		await storage.users.put({ id: "U_removed", login: "removed", avatarUrl: "", now: clock() });
+		await storage.users.put({ id: "U_broken", login: "broken", avatarUrl: "", now: clock() });
+		for (let index = 0; index < 3; index++) await issuer.issue("U_removed", grant);
+		await issuer.issue("U_broken", grant);
+		let get = storage.users.get.bind(storage.users);
+		storage.users.get = async id => {
+			if (id === "U_broken") throw new Error("storage is unavailable");
+			return get(id);
+		};
+		let checked: string[] = [];
+		let logged: unknown[][] = [];
+		let info = console.info;
+		console.info = (...values: unknown[]) => logged.push(values);
+		let restarted = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async user => {
+				checked.push(user.id);
+				return user.id !== "U_removed";
+			},
+		});
+		try {
+			// U_test's own login, and U_removed's three: U_broken's can't be opened.
+			expect(await restarted.restoreSealed()).toBe(4);
+			await restarted.vetted();
+		} finally {
+			console.info = info;
+		}
+		expect(JSON.stringify(logged).match(/restored @removed's sign-in/g)).toHaveLength(3);
+		expect(checked.filter(id => id === "U_removed")).not.toHaveLength(0);
+		expect(restarted.signedIn("U_removed")).toBe(false);
+		expect(restarted.signedIn("U_broken")).toBe(false);
+		expect(restarted.signedIn("U_test")).toBe(true);
+	});
+
+	it("checks a restored login's admission again only after a growing wait where GitHub couldn't answer, never counting it meanwhile", async () => {
+		let { storage, clock, advance } = await fixture();
+		let asked = 0;
+		let answering = false;
+		let restarted = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async () => {
+				asked++;
+				if (!answering) throw new GitHubError("GitHub is unavailable", 502);
+				return true;
+			},
+		});
+		expect(await restarted.restoreSealed()).toBe(1);
+		await restarted.vetted();
+		expect(asked).toBe(1);
+		// Every pool poll asks: none asks GitHub again before its wait is up.
+		for (let index = 0; index < 10; index++) expect(restarted.signedIn("U_test")).toBe(false);
+		await Bun.sleep(10);
+		expect(asked).toBe(1);
+		// Past the longest first wait, the next ask checks again, once.
+		answering = true;
+		advance(60_000);
+		expect(restarted.signedIn("U_test")).toBe(false);
+		expect(restarted.signedIn("U_test")).toBe(false);
+		await Bun.sleep(10);
+		expect(asked).toBe(2);
+		expect(restarted.signedIn("U_test")).toBe(true);
+	});
+
+	it("records no refusal, deletes nothing and revokes nothing at GitHub from a process that no longer holds the writer lease", async () => {
+		let { storage, issued, clock, advance } = await fixture();
+		let revoked: string[] = [];
+		let writer = true;
+		let restarted = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => writer,
+			refresh: async () => {
+				throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+			},
+			revokeToken: async token => {
+				revoked.push(token);
+			},
+		});
+		expect(await restarted.restoreSealed()).toBe(1);
+		// Its lease is gone, and its refresh is refused: what that means is the next writer's to say.
+		writer = false;
+		advance(grant.accessExpiresIn * 1_000);
+		expect(await restarted.forUser("U_test")).toBeUndefined();
+		await restarted.revocations();
+		expect(revoked).toEqual([]);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+	});
+
 	it("restores no login signed out of, expired, or refused by GitHub", async () => {
 		let signedOut = await fixture();
 		await signedOut.sessions.revoke(signedOut.request);
