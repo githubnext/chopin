@@ -578,17 +578,64 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 		}
 	});
 
-	test("the places a program's path leads through are each link and its end, with their folders' real names", () => {
-		let root = mkdtempSync(join(scratch, "hops-"));
-		mkdirSync(join(root, "a"));
+	test("the places a program's path leads through are each link, file or folder, and its real end, with .. taken after the links before it", () => {
+		let root = realpathSync(mkdtempSync(join(scratch, "hops-")));
+		mkdirSync(join(root, "a", "deep"), { recursive: true });
 		mkdirSync(join(root, "b"));
 		writeFileSync(join(root, "b", "x"), "");
 		symlinkSync("../b/x", join(root, "a", "y"));
 		symlinkSync(join(root, "a"), join(root, "c"));
-		let real = realpathSync(root);
-		expect(linkHops(join(root, "c", "y"))).toEqual([join(real, "a", "y"), join(real, "b", "x")]);
+		expect(linkHops(join(root, "c", "y"))).toEqual([
+			join(root, "c"),
+			join(root, "a", "y"),
+			join(root, "b", "x"),
+		]);
+		// `d` leads into a/deep, so d/.. is a, not root, as Linux looks it up.
+		symlinkSync(join(root, "a", "deep"), join(root, "d"));
+		expect(linkHops(`${root}/d/../y`)).toEqual([
+			join(root, "d"),
+			join(root, "a", "y"),
+			join(root, "b", "x"),
+		]);
 		symlinkSync("loop", join(root, "loop"));
 		expect(() => linkHops(join(root, "loop"))).toThrow("more than 40 links");
+	});
+
+	test("a program whose folder is a link that passes through a folder its sandbox doesn't read is refused, though the program is in one it reads", async () => {
+		let base = mkdtempSync(join(scratch, "folder-hop-"));
+		let tools = realpathSync(mkdtempSync(join(scratch, "tools-")));
+		let elsewhere = realpathSync(mkdtempSync(join(scratch, "elsewhere-")));
+		mkdirSync(join(tools, "bin"));
+		mkdirSync(join(tools, "real-share"));
+		writeFileSync(join(tools, "real-share", "x"), "#!/bin/sh\n", { mode: 0o755 });
+		// tools/share leads out to elsewhere/share, which leads back to tools/real-share.
+		symlinkSync(join(tools, "real-share"), join(elsewhere, "share"));
+		symlinkSync(join(elsewhere, "share"), join(tools, "share"));
+		symlinkSync("../share/x", join(tools, "bin", "npm"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandboxWith(base, {
+			path: [join(tools, "bin")],
+			reads: [tools],
+			keys: [],
+		}, seen);
+		try {
+			expect(() =>
+				made.spawn({
+					command: ["npm", "--version"],
+					cwd: "/",
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+				})
+			).toThrow(
+				`Not run: npm leads through ${
+					join(elsewhere, "share")
+				}, which isn't in a folder its sandbox reads.`,
+			);
+			expect(seen).toEqual([]);
+		} finally {
+			await made.close();
+		}
 	});
 
 	test("a program in the tools' folder, linked within it as npm links an install, runs", async () => {
@@ -600,6 +647,39 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			mode: 0o755,
 		});
 		symlinkSync("../lib/node_modules/agent/cli.js", join(tools, "bin", "agent"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made, end } = await sandboxWith(base, {
+			path: [join(tools, "bin")],
+			reads: [tools],
+			keys: ["k1"],
+		}, seen);
+		try {
+			let child = made.spawn({
+				command: ["agent"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "build",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			await new Promise(resolve => child.once("workload", resolve));
+			expect(seen).toHaveLength(1);
+			end();
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a program reached through a linked folder and .. within the tools' folder runs, found as Linux finds it", async () => {
+		let base = mkdtempSync(join(scratch, "tools-parent-"));
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		mkdirSync(join(tools, "lib", "inner", "deeper"), { recursive: true });
+		writeFileSync(join(tools, "lib", "inner", "agent"), "#!/bin/sh\n", { mode: 0o755 });
+		// lib/link is lib/inner/deeper, so lib/link/.. is lib/inner, which holds the program; read
+		// lexically, the path would be lib/agent, which doesn't exist.
+		symlinkSync("inner/deeper", join(tools, "lib", "link"));
+		symlinkSync("../lib/link/../agent", join(tools, "bin", "agent"));
 		let seen: Array<{ request: MxcRequest }> = [];
 		let { made, end } = await sandboxWith(base, {
 			path: [join(tools, "bin")],
