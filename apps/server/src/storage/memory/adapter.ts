@@ -470,7 +470,7 @@ export class MemoryStorage implements StorageAdapter {
 			}
 			return deleted;
 		},
-		deleteRefused: async (id, userId, createdAt, lease) => {
+		deleteRefused: async (id, userId, lease) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -478,10 +478,10 @@ export class MemoryStorage implements StorageAdapter {
 					throw unavailable("ending a refused login needs the writer lease", err);
 				}
 			}
-			let refusedAt = await this.githubRefusals.refusedAt(userId);
-			if (!refusedAt || refusedAt < createdAt || this.#sessions.get(id)?.userId !== userId) {
-				return false;
-			}
+			// Read and deleted in one step, as the transaction Postgres runs.
+			let refusedAt = this.#githubRefusals.refusedAtNow(userId);
+			let stored = this.#sessions.get(id);
+			if (!refusedAt || stored?.userId !== userId || refusedAt < stored.createdAt) return false;
 			this.#sessions.delete(id);
 			this.#expireOwners(new Set([id]), new Date());
 			this.#plannerHolds.deleteSessions([id]);

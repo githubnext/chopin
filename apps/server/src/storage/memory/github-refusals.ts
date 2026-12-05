@@ -32,6 +32,11 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	refusedNow(userId: string): boolean {
 		return !!this.#people.get(userId)?.refusedAt;
 	}
+	/** `refusedAt`, read at once, for a check and a change made in one step. */
+	refusedAtNow(userId: string): Date | undefined {
+		let at = this.#people.get(userId)?.refusedAt;
+		return at && new Date(at);
+	}
 	async refusedAt(userId: string) {
 		let at = this.#people.get(userId)?.refusedAt;
 		return at && new Date(at);

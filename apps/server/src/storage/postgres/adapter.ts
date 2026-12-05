@@ -866,7 +866,7 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 					return deleted.length > 0;
 				})),
-		deleteRefused: (id, userId, createdAt, lease) =>
+		deleteRefused: (id, userId, lease) =>
 			this.#run("delete a login GitHub refused", () =>
 				this.#sql.begin(async transaction => {
 					if (lease) {
@@ -880,16 +880,23 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE user_id = ${userId}
 						FOR SHARE
 					`;
-					if (!refusal?.refusedAt || new Date(refusal.refusedAt) < createdAt) return false;
+					if (!refusal?.refusedAt) return false;
+					// The login as stored, held too: it ends only if the refusal covers it.
+					let [covered] = await transaction<{ id: string }[]>`
+						SELECT id FROM web_sessions
+						WHERE id = ${id} AND user_id = ${userId} AND created_at <= ${new Date(
+						refusal.refusedAt,
+					)}
+						FOR UPDATE
+					`;
+					if (!covered) return false;
 					await transaction`
 						UPDATE agent_state
 						SET owner_session_id = NULL, status = 'unavailable', updated_at = now()
 						WHERE owner_session_id = ${id}
 					`;
-					let deleted = await transaction<{ id: string }[]>`
-						DELETE FROM web_sessions WHERE id = ${id} AND user_id = ${userId} RETURNING id
-					`;
-					return deleted.length > 0;
+					await transaction`DELETE FROM web_sessions WHERE id = ${id}`;
+					return true;
 				})),
 		deleteExpired: now =>
 			this.#run("delete expired login sessions", () =>
