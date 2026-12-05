@@ -56,10 +56,10 @@ You need the following:
 
 ## Patching a copy
 
-Edit a copied file only through a **recorded patch** (`FILE_PATH.patch`, where `FILE_PATH` is the path of the copied file) when Chopin needs a hook, prop, slot, or `data-` attribute upstream lacks. Each hunk header requires a `Reason:` line explaining why the change is required:
+Edit a copied file only through a **recorded patch** (`FILE_PATH.patch`, where `FILE_PATH` is the path of the copied file) when Chopin needs a hook, prop, slot, or `data-` attribute upstream lacks. Each hunk header carries a one-line reason, at least 8 characters, after its closing `@@`:
 
 ```diff
-@@ -125,6 +125,8 @@ Reason: an owner prop so a row can say whose choice it is
+@@ -125,6 +125,8 @@ an owner prop so a row can say whose choice it is
 ```
 
 [The design contract](design-contract.md#copied-registry-source) verifies that reversing `FILE_PATH.patch` reproduces exact upstream bytes. Patches must never change visual styling or sizing (no spaces in added strings, and no `className`, `class`, `style`, `cn(`, `cva(`, `clsx(`, or `twMerge(`).

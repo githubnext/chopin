@@ -1,6 +1,6 @@
 # Building from a plan
 
-This guide explains how Chopin turns an approved technical document into a tracked implementation build on the hosted runner pool or through an external coding agent over Model Context Protocol (`/mcp`). It is for Chopin writers starting builds, external agent authors calling task lifecycle tools, and contributors working on `apps/server/src/tasks` or `apps/connector`. For coding-agent build instructions, see the [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md).
+This guide explains how Chopin turns an approved technical document into a tracked implementation build on the hosted runner pool or through an external coding agent over the Model Context Protocol (MCP) endpoint `/mcp`. It is for Chopin writers starting builds, external agent authors calling task lifecycle tools, and contributors working on `apps/server/src/tasks` or `apps/connector`. For coding-agent build instructions, see the [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md).
 
 ## Actors
 
@@ -27,10 +27,13 @@ Task drafting and build queueing behave as follows:
 
 Verify that accepted comments are resolved, required investigations are complete, and the plan isn't marked **Draft**, then start the build:
 
-1. Click **Build plan** (or call MCP `build_plan`). Chopin drafts tasks if needed and queues the build on the hosted runner pool (see [Hosted runner pool](chopin-cli.md#the-pool)).
-2. The pool runner clones from GitHub—the plan's recorded commit from `record_plan_source`, or else the default branch head. If the recorded commit is missing on GitHub, Chopin refuses with `"Push it, or rebuild the plan."`
-3. A document's builds run on its leased pool runner within that VM's capacity. Extra builds wait in line (`"Starts when a machine has room (N ahead)"`, where `N` is the queue depth; MCP returns `queued` with `position` and `machine: "Chopin pool"`) and start in turn by person.
-4. Inside the sandbox, the coding agent receives a run-scoped MCP server exposing only `read_implementation` and the task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, and `request_revision`). It implements ready tasks, opens reviewable PRs crediting the starter, and submits whole-graph verification.
+- Click **Build plan** (or call MCP `build_plan`). Chopin drafts tasks if needed and queues the build on the hosted runner pool (see [Hosted runner pool](chopin-cli.md#the-pool)).
+
+After you start a build, Chopin runs it in this order:
+
+1. The pool runner clones from GitHub—the plan's recorded commit from `record_plan_source`, or else the default branch head. If the recorded commit is missing on GitHub, Chopin refuses with `"Push it, or rebuild the plan."`
+2. A document's builds run on its leased pool runner within that VM's capacity. Extra builds wait in line (`"Starts when a machine has room (N ahead)"`, where `N` is the queue depth; MCP returns `queued` with `position` and `machine: "Chopin pool"`) and start in turn by person.
+3. Inside the sandbox, the coding agent receives a run-scoped MCP server exposing only `read_implementation` and the task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, and `request_revision`). It implements ready tasks, opens reviewable PRs crediting the starter, and submits whole-graph verification.
 
 The starter can click **Stop build** at any time, including while queued. `#task-TASK_ID` links (where `TASK_ID` is a task identifier) open the **Build** tab with that task expanded.
 
