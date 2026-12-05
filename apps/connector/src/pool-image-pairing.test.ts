@@ -65,9 +65,11 @@ afterEach(async () => {
 async function poolImage(options: {
 	reply?: (request: { op: string; challenge?: unknown }) => string | undefined;
 	version?: () => Response;
-	pair?: (call: Call) => Response;
+	challenge?: () => Response | undefined;
+	pair?: (call: Call, setIdleTimeout: (seconds: number) => void) => Response;
 	register?: (call: Call) => Response;
 	lifetimeMs?: number;
+	connectTimeoutMs?: number;
 } = {}) {
 	let home = await mkdtemp(join(tmpdir(), "chopin-pair-"));
 	cleanup.push(() => rm(home, { recursive: true, force: true }));
@@ -96,7 +98,7 @@ async function poolImage(options: {
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(request) {
+		async fetch(request, host) {
 			let path = new URL(request.url).pathname;
 			if (path === "/connector/mcp") {
 				let server = new Server({ name: "test-server", version: "1" }, {
@@ -126,6 +128,8 @@ async function poolImage(options: {
 					?? Response.json({ snapshotImages: true, snapshotImagesOs: ["linux"] });
 			}
 			if (path === CHALLENGE_PATH) {
+				let refusal = options.challenge?.();
+				if (refusal) return refusal;
 				pairChallenge = envelope(
 					{ purpose: "pair", nonce: "0123456789", resourceId: RESOURCE_ID },
 					Date.now() + (options.lifetimeMs ?? 5 * 60_000),
@@ -133,7 +137,8 @@ async function poolImage(options: {
 				return Response.json({ challenge: pairChallenge });
 			}
 			if (path === PAIR_PATH) {
-				return options.pair?.(call) ?? Response.json({ token: MACHINE_TOKEN });
+				return options.pair?.(call, seconds => host.timeout(request, seconds))
+					?? Response.json({ token: MACHINE_TOKEN });
 			}
 			if (path === KEY_CHALLENGE_PATH) {
 				let challenge = envelope({
@@ -186,7 +191,7 @@ async function poolImage(options: {
 				},
 				stdout: "pipe",
 				stderr: "pipe",
-				timeout: 7_000,
+				timeout: options.connectTimeoutMs ?? 7_000,
 				killSignal: "SIGKILL",
 			});
 			cleanup.push(() => child.kill("SIGKILL"));
@@ -393,6 +398,56 @@ test.skipIf(process.platform !== "linux").each(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"the first boot waits for its challenge when the scaler is late or Chopin is busy",
+	async () => {
+		let refusals = [
+			{ status: 503, error: "attestation-not-registered" },
+			{ status: 429, error: "attestation-busy" },
+		];
+		let helperCallsAtIssuance: number[] = [];
+		let image = await poolImage({
+			challenge: () => {
+				helperCallsAtIssuance.push(image.helperRequests.length);
+				let refusal = refusals.shift();
+				if (refusal) {
+					return Response.json({ error: refusal.error }, {
+						status: refusal.status,
+						headers: { "Retry-After": "1" },
+					});
+				}
+			},
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(0);
+		expect(helperCallsAtIssuance).toEqual([0, 0, 0]);
+		let issues = image.calls.filter(call => call.path === CHALLENGE_PATH);
+		expect(issues).toHaveLength(3);
+		for (let issue of issues) expect(JSON.parse(issue.body)).toEqual({ resourceId: RESOURCE_ID });
+		expect(issues[1]!.at - issues[0]!.at).toBeGreaterThanOrEqual(990);
+		expect(issues[2]!.at - issues[1]!.at).toBeGreaterThanOrEqual(990);
+	},
+	10_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a challenge wait beyond the first-boot budget stops without contacting the helper",
+	async () => {
+		let image = await poolImage({
+			challenge: () =>
+				Response.json({ error: "attestation-not-registered" }, {
+					status: 503,
+					headers: { "Retry-After": "180" },
+				}),
+		});
+		let result = await image.connect();
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("didn't issue a pairing challenge in time");
+		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH]);
+		expect(image.helperRequests).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"timed refusals wait and replay the same proof without calling the helper again",
 	async () => {
 		let refusals = ["attestation-not-registered", "attestation-clock"];
@@ -458,27 +513,117 @@ test.skipIf(process.platform !== "linux")(
 		expect(result.code, result.stderr).toBe(1);
 		expect(result.stderr).toContain("Chopin didn't answer the pool pairing request in time");
 		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
+		await expect(image.stored()).rejects.toMatchObject({ code: "ENOENT" });
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
 		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
 	},
 	10_000,
 );
 
-test.skipIf(process.platform !== "linux")(
-	"an unconfirmed pairing never saves a bearer or asks the helper for another token",
-	async () => {
+test.skipIf(process.platform !== "linux").each([502, 503, 504, 429])(
+	"a transient HTTP %i during pairing replays the proof without asking the helper again",
+	async status => {
+		let attempts = 0;
 		let image = await poolImage({
 			pair: () =>
-				Response.json({ message: `${AZURE_TOKEN} ${DOCUMENT.signature}` }, { status: 502 }),
+				++attempts === 1
+					? new Response(`${AZURE_TOKEN} ${DOCUMENT.signature}`, { status })
+					: Response.json({ token: MACHINE_TOKEN }),
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(0);
+		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
+		expect(result.stdout + result.stderr).not.toContain(DOCUMENT.signature);
+		let posts = image.calls.filter(call => call.path === PAIR_PATH);
+		expect(posts).toHaveLength(2);
+		expect(posts[1]!.body).toBe(posts[0]!.body);
+		expect(image.helperRequests.map(request => request.op)).toEqual([
+			"identity-token",
+			"public-key",
+			"register-key",
+		]);
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a server redirect does not resend the pairing proof",
+	async () => {
+		let image = await poolImage({
+			pair: () => new Response(null, { status: 307, headers: { Location: "/other" } }),
 		});
 		let result = await image.connect();
 		expect(result.code).toBe(1);
-		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
-		expect(result.stdout + result.stderr).not.toContain(DOCUMENT.signature);
-		await expect(image.stored()).rejects.toMatchObject({ code: "ENOENT" });
 		expect(image.calls.map(call => call.path)).toEqual([VERSION_PATH, CHALLENGE_PATH, PAIR_PATH]);
 		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
 	},
+);
+
+test.skipIf(process.platform !== "linux").each(
+	[
+		["connection reset", 1, 14_000],
+		["request timeout", 0, 40_000],
+	] as const,
+)(
+	"pairing recovers from a %s with the same proof",
+	async (_name, idleSeconds, connectTimeoutMs) => {
+		let attempts = 0;
+		let image = await poolImage({
+			connectTimeoutMs,
+			pair: (_call, setIdleTimeout) => {
+				if (++attempts > 1) return Response.json({ token: MACHINE_TOKEN });
+				setIdleTimeout(idleSeconds);
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(`{"token":"${AZURE_TOKEN}`));
+						},
+					}),
+				);
+			},
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(0);
+		let posts = image.calls.filter(call => call.path === PAIR_PATH);
+		expect(posts).toHaveLength(2);
+		expect(posts[1]!.body).toBe(posts[0]!.body);
+		if (!idleSeconds) expect(posts[1]!.at - posts[0]!.at).toBeGreaterThanOrEqual(30_000);
+		expect(image.helperRequests.filter(request => request.op === "identity-token")).toHaveLength(1);
+		expect(result.stdout + result.stderr).not.toContain(AZURE_TOKEN);
+	},
+	45_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"key registration replays the same proof on a clock or busy refusal before connecting",
+	async () => {
+		let refusals = ["attestation-clock", "attestation-busy"];
+		let image = await poolImage({
+			register: () => {
+				let error = refusals.shift();
+				return error
+					? Response.json({ error }, { status: 503, headers: { "Retry-After": "1" } })
+					: new Response(null, { status: 204 });
+			},
+		});
+		let result = await image.connect();
+		expect(result.code, result.stderr).toBe(0);
+		let posts = image.calls.filter(call => call.path === KEY_PATH);
+		expect(posts).toHaveLength(3);
+		expect(posts[1]!.body).toBe(posts[0]!.body);
+		expect(posts[2]!.body).toBe(posts[0]!.body);
+		expect(posts[1]!.at - posts[0]!.at).toBeGreaterThanOrEqual(990);
+		expect(posts[2]!.at - posts[1]!.at).toBeGreaterThanOrEqual(990);
+		expect(image.calls.find(call => call.path === CONNECTION_PATH)!.at).toBeGreaterThan(
+			posts[2]!.at,
+		);
+		expect(image.keyChallenges).toHaveLength(1);
+		expect(image.helperRequests.map(request => request.op)).toEqual([
+			"identity-token",
+			"public-key",
+			"register-key",
+		]);
+	},
+	10_000,
 );
 
 test.skipIf(process.platform !== "linux")(
