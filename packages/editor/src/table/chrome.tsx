@@ -36,7 +36,7 @@ export function TableChrome() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
 	let tables = useTableSupport(editor);
-	useTableEdges(editor, tables);
+	useTableEdges(editor, tables, disabled);
 	let [mode, setMode] = useState<TableChromeMode>(() =>
 		readMode(
 			matchMedia(COMPACT_VIEWPORT_QUERY),
