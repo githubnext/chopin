@@ -13,14 +13,23 @@ for (let theme of ["light", "dark"] as const) {
 				: `[data-audit-item="${specimen.id}"]`;
 			let section = page.locator(selector);
 			await section.scrollIntoViewIfNeeded();
-			if (specimen.id === "code") {
+			if (specimen.id === "diff") {
 				await expect(section.locator("diffs-container")).toHaveCount(2);
 				await expect(section.locator("diffs-container").first().locator("pre")).toBeVisible();
 			}
+			// A plate taller than the viewport is captured by the part its coverage names.
+			let narrow = info.project.name === "narrow";
+			let part = narrow && "narrow" in specimen
+				? specimen.narrow
+				: "part" in specimen
+				? specimen.part
+				: undefined;
 			// The seven-rung type plate is taller than a narrow viewport.
-			if (specimen.id === "typography" && info.project.name === "narrow") {
+			if (specimen.id === "typography" && narrow) {
 				await capture(page, section.locator("header"), `typography-header${suffix}.png`);
 				await capture(page, section.locator(".design-audit-type-stack"), `typography${suffix}.png`);
+			} else if (part) {
+				await capture(page, section.locator(part), `${specimen.id}${suffix}.png`, 0);
 			} else {
 				// Full plates contain their own spacing; only isolated button rows need ring padding.
 				await capture(page, section, `${specimen.id}${suffix}.png`, "sample" in specimen ? 6 : 0);
