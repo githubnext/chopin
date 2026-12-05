@@ -879,7 +879,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			command: launch.command.map((word, index) =>
 				index === at ? guestProgram(word, "win32") : relocate(word, moves)
 			),
-			cwd: relocate(launch.cwd, moves),
+			cwd: runsIn(launch) === "work" ? held.work : relocate(launch.cwd, moves),
 			env: launchEnvironment(launch, made, {
 				moves,
 				temp: join(held.folder, "tmp"),
@@ -961,6 +961,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			if (!tools.has(program)) {
 				throw new SandboxRefused(
 					`Not run: chopin has no tools for ${program || "this command"} here.`,
+				);
+			}
+			if (!runsIn(launch)) {
+				throw new SandboxRefused(
+					`Not run: ${launch.cwd} is no folder its session may open. A launch runs in its work folder, a folder of the person's it reads, or one of its own.`,
 				);
 			}
 			let { pool } = options;
@@ -1108,6 +1113,41 @@ export const UNENDED_RETRY_MS = 60_000;
 
 /** How often a running launch's helper is asked whether it found a launch must end. */
 export const ENDED_EVERY_MS = 2_000;
+
+/** Whether `path` is `folder` or inside it, as Windows names them. */
+function under(path: string, folder: string) {
+	let between = win32.relative(folder, path);
+	return between === "" || !between.startsWith("..") && !win32.isAbsolute(between);
+}
+
+/**
+ * How a launch's account may open the folder it runs in (its `cwd`), without which Windows starts
+ * no program there:
+ * - `moved`: it is under the launch's work folder (`C:\chopin-work`) or a folder of the person's it
+ *   reads, which its session has in folders of its own (`movesOf`);
+ * - `lent`: it is under one of the launch's own paths, which chopin lends its account;
+ * - `work`: the launch, with no repository and no disk, runs in its own work folder instead, as an
+ *   agent's start check does, whose empty folder of chopin's (`checkFolder`) is none of these. No
+ *   folder of the connector's own is lent to a launch to run in.
+ * Undefined for any other: its session couldn't start a program there.
+ */
+export function runsIn(
+	launch: Pick<
+		Launch,
+		"cwd" | "reads" | "own" | "writable" | "agentHome" | "repository" | "disk"
+	>,
+): "moved" | "lent" | "work" | undefined {
+	let at = (folder: string) => under(launch.cwd, folder);
+	if ([WINDOWS_WORK, ...launch.reads ?? []].some(at)) return "moved";
+	let own = [
+		...launch.own ?? [],
+		...launch.writable ?? [],
+		...launch.agentHome ? [launch.agentHome] : [],
+	];
+	if (own.some(at)) return "lent";
+	if (!launch.repository && !launch.disk) return "work";
+	return undefined;
+}
 
 /** The folders `launch`'s command and environment name, and where the launch has each. */
 function movesOf(launch: Pick<Launch, "reads">, held: Pick<Held, "folder" | "work">): Move[] {

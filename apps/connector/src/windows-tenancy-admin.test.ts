@@ -126,6 +126,16 @@ test.skipIf(!run)(
 		]);
 		expect(others.filter(check => check.ok)).toEqual([]);
 		for (let check of others) expect(check.error, check.path).toBe("UnauthorizedAccessException");
+		// A launch's program starts in a folder its account opens: its own work folder, lent to it, but
+		// never chopin's empty `check` folder in the state folder, which an agent's start check names
+		// and the Windows sandbox runs in the work folder instead (`runsIn`).
+		let check = join(state, "check");
+		mkdirSync(check);
+		let work = join(mine.folder, "work");
+		mkdirSync(work);
+		await folders.lend(work, a.sid, "change");
+		let started = await reach([{ kind: "start", path: work }, { kind: "start", path: check }]);
+		expect(started.map(start => [start.path, start.ok])).toEqual([[work, true], [check, false]]);
 		// The other way round too.
 		let back = await reachAs(b.name, b.password, [
 			{ kind: "read", path: join(mine.tokens, "github") },
