@@ -389,7 +389,6 @@ export function composeSlots(options: Options, extraFiles: string[] = []): {
 				if (result.code !== 0) throw new Error(`could not start chopin-${slot}:\n${result.out}`);
 			},
 			stop: async slot => {
-				// Uses the service's stop_grace_period, which the file sets to 30 s.
 				let result = await command("stop", `chopin-${slot}`);
 				if (result.code !== 0) throw new Error(`could not stop chopin-${slot}:\n${result.out}`);
 				let inspected = await run("docker", [

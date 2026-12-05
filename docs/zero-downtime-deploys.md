@@ -14,7 +14,7 @@ Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:w
 
 Sending `SIGTERM` to the active slot drains it in four phases:
 
-1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`). Stops the periodic experiment sweep timer and waits for the running sweep, including any cleanup it started for expired machine connections. A slow sweep delays the cut. While it waits, the server logs `experiment_sweep_drain_ms` every 30 seconds and logs the final wait when the sweep finishes.
+1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns (`invoke_planner` returns `planner-unavailable`). Stops starting experiment sweeps and cleanup for expired machine connections. Waits for any of that work already running, including cleanup a connecting machine started. A slow sweep delays the cut. While it waits, the server logs pending work and `experiment_sweep_drain_ms` every 30 seconds, then logs the final wait.
 2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
 3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
 4. **Runs the cut in strict order:**
@@ -65,7 +65,9 @@ Confirm the following prerequisites:
 | `HANDOVER_UNREADY_MS`                        | `300`                      | Proxy `health_interval` plus 50 ms.                                                                                           |
 | `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | Defaults; ensure the sum plus 3 s fits `stop_grace_period`.                                                                   |
 | `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | Remote Planner reconnect window and standby hold cap.                                                                         |
-| `stop_grace_period` / `HEALTHCHECK`          | `30s` / `/api/health/live` | Allow time for an active experiment sweep before Docker forces a stop. Never point container `HEALTHCHECK` at `/api/session`. |
+| `stop_grace_period` / `HEALTHCHECK`          | `60s` / `/api/health/live` | Allow time for an active experiment sweep before Docker forces a stop. Never point container `HEALTHCHECK` at `/api/session`. |
+
+The Docker grace period covers the full stop: background work, the Planner turn wait, and the readiness and request windows. It also covers document saves and storage shutdown. The reference 60-second grace period leaves time to report an unfinished sweep at 30 seconds. If Docker forces a stop, check the outgoing slot's logs for `experiment_sweep_drain_ms` and extend the grace period before retrying a deploy.
 
 ### Run the two-slot deploy
 

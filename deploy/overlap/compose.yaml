@@ -35,7 +35,7 @@ x-chopin: &chopin
     - chopin-state:/var/lib/chopin
   restart: unless-stopped
   # Longer than the turn wait, the unready window, the request wait and the commit of a cut.
-  stop_grace_period: 30s
+  stop_grace_period: 60s
 
 services:
   db:

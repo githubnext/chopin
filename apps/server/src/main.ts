@@ -3013,7 +3013,8 @@ function drain(graceful: boolean): Promise<void> {
 		hostedAuth.sessions.stopRefreshing();
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
-		let sweeping = stopExperimentSweeps?.();
+		let expiring = experiments?.connections.stopExpiring();
+		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 		if (sessionCleanup) clearInterval(sessionCleanup);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
 		for (let result of await Promise.allSettled([cleaningSessions, sweeping])) {
@@ -5051,7 +5052,8 @@ try {
 		recoveringResearch = recovering;
 	}
 } catch (err) {
-	let sweeping = stopExperimentSweeps?.();
+	let expiring = experiments?.connections.stopExpiring();
+	let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 	if (listening) await listening.stop(true).catch(() => {});
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
