@@ -717,7 +717,8 @@ describe("encrypted hosted sessions", () => {
 		await restarted.revocations();
 		expect(revoked).toEqual([]);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
-		expect(await storage.sessions.get(issued.id, clock())).toBeDefined();
+		// Nor does it write the login again.
+		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(1);
 	});
 
 	it("answers a sign-out a process past its writer lease can't make last as unavailable, so the browser keeps its cookie and asks the next writer", async () => {
