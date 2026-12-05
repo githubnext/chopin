@@ -389,14 +389,26 @@ export class LocalAuth {
 				if (old && old.id !== record.bindingId) {
 					this.#revoked.add(old.id);
 					let previous = this.#bindings.get(old.id);
+					// The new sign-in stands either way; each step that fails is told, with what is left.
 					if (previous) {
 						await this.#sessions.revoke(
 							new Request(this.#config.origin, {
 								headers: { cookie: previous.sessionCookie.split(";", 1)[0]! },
 							}),
-						).catch(() => {});
+						).catch(() =>
+							console.warn(
+								"[auth] could not sign out the local sign-in this one replaced; it can no longer"
+									+ " refresh, so it ends when its access token expires",
+							)
+						);
 					}
-					await this.#credentials.delete(this.#scope(old.id)).catch(() => {});
+					let saved = this.#scope(old.id);
+					await this.#credentials.delete(saved).catch(() =>
+						console.warn(
+							"[auth] could not delete the saved credentials of the local sign-in this one"
+								+ ` replaced; delete ${this.#credentials.path(saved)} by hand`,
+						)
+					);
 				}
 				return {
 					status: "complete",
