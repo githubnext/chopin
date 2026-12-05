@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { failureWords } from "./acp";
 import { mxcError, mxcWords } from "./mxc-error";
 
 test("MXC's error is told in full: what failed, the call and Windows' code with its Win32 error, then what to do", () => {
@@ -43,8 +44,28 @@ test("a line that isn't MXC's error is not taken for one", () => {
 			'{"error":"plain"}',
 			'{"error":{"code":"backend_error"}}',
 			'{"error":{"code":"backend_error","message":""}}',
+			// Every MXC error has a code: an agent's own JSON error with none isn't one.
+			'{"error":{"message":"Model not found.","remediation":"Pick another."}}',
 		]
 	) {
 		expect([line, mxcError(line)]).toEqual([line, undefined]);
 	}
+});
+
+test("a failed agent's stderr line shows MXC's error whole, up to 2,000 characters, and anything else cut to 200", () => {
+	let shown = (line: string) => failureWords(line, text => text);
+	let envelope = (remediation: string) =>
+		JSON.stringify({ error: { code: "backend_error", message: "Failed.", remediation } });
+	let long = "Then try again. ".repeat(20).trim();
+	expect(shown(envelope(long))).toBe(`Failed. ${long}`);
+	// Only its first line is read.
+	expect(shown(`${envelope(long)}\nmore`)).toBe(`Failed. ${long}`);
+	// Past 2,000 characters even MXC's is cut.
+	let endless = "x".repeat(3000);
+	expect([...shown(envelope(endless))]).toHaveLength(2000);
+	expect(shown(envelope(endless)).endsWith("…")).toBe(true);
+	// An agent's own JSON error, with no code, is a line like any other.
+	let own = JSON.stringify({ error: { message: long } });
+	expect([...shown(own)]).toHaveLength(200);
+	expect(shown(own)).toBe(`${own.slice(0, 199)}…`);
 });

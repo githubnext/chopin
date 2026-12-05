@@ -131,13 +131,14 @@ export type AgentFailure = { how: string; stderr?: string; heard?: LaunchLines }
 
 /**
  * A failed agent's stderr line as a message shows it: where its sandbox couldn't start it, MXC's
- * error in full (`mxcWords`), else the line, cut to 200 characters.
+ * error in full (`mxcWords`, up to 2,000 characters), else the line, cut to 200.
  */
 export function failureWords(line: string, masked: (text: string) => string) {
-	let error = mxcError(line);
+	let first = line.split("\n")[0]!;
+	let error = mxcError(first);
 	return error
-		? shownText(mxcWords(error), { limit: Number.POSITIVE_INFINITY, masked })
-		: shownText(line.split("\n")[0]!, { limit: 200, masked });
+		? shownText(mxcWords(error), { limit: 2000, masked })
+		: shownText(first, { limit: 200, masked });
 }
 
 /**
