@@ -352,6 +352,7 @@ export class MemoryStorage implements StorageAdapter {
 	});
 	readonly githubRefusals: GitHubRefusalStore = new MemoryGitHubRefusalStore({
 		userExists: id => this.#users.has(id),
+		assertLease: held => this.#assertLease(held),
 	});
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),

@@ -1123,6 +1123,13 @@ export class Sessions {
 					}…, which ends alone: another sign-in of theirs changed while GitHub was asked`,
 				);
 				refused = undefined;
+				// Those kept so far stay signed in, as storage now keeps them.
+				for (let kept of pinned) {
+					if (this.#sessions.get(kept.session.id) === kept) {
+						this.#sessions.set(kept.session.id, { ...kept, revision: kept.revision + 1 });
+					}
+				}
+				pinned = [];
 				break;
 			}
 			let refusedSince = refused?.since;
@@ -1351,14 +1358,11 @@ export class Sessions {
 		// nothing of theirs is vouched for through until they sign in again; unless they signed in
 		// after GitHub last took this one, as a tab left open elsewhere is refused after they did. A
 		// delegated login's token is a machine's, refused for that machine alone.
-		let unrecorded: unknown;
+		// Recorded as the writer, in the same transaction as the lease is checked: past it, or where
+		// storage can't record it, nothing more happens here, and the next writer decides.
 		if (because === "refused") {
 			let refused = !current.source && await this.#storage.githubRefusals
-				.refuse(userId, this.#clock(), current.validAt)
-				.catch(err => {
-					unrecorded = err ?? new Error("GitHub's refusal couldn't be recorded");
-					return true;
-				});
+				.refuse(userId, this.#clock(), current.validAt, this.#fence());
 			if (!refused) because = undefined;
 		}
 		await this.#deleteRegistry(id, { userId, ...(because ? { because } : {}) });
@@ -1369,8 +1373,6 @@ export class Sessions {
 				if (other.session.userId === userId && !other.source) await this.#revokeExact(other);
 			}
 		}
-		// The login is gone either way; what asked about it fails rather than going on unrecorded.
-		if (unrecorded) throw unrecorded;
 		return "revoked";
 	}
 
