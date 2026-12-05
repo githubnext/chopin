@@ -19,6 +19,7 @@ import { MICROVMS } from "./microvms";
 import { testLease } from "../storage/contract-support";
 import { storedMachineMay } from "./machine-may";
 import type { GitHubApp } from "../github/app";
+import type { GitHubTokenGrant } from "../github/client";
 import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
 
 function fakeApp(): GitHubApp {
@@ -80,10 +81,15 @@ export async function poolServer(opts: {
 	onMachineEndedAi?: (id: string) => void;
 	/** POOL_RUNNER_RELEASE_MINUTES, in milliseconds. */
 	poolRunnerReleaseMs?: number;
+	/** What GitHub answers a browser login's refresh with. */
+	refresh?: (refreshToken: string) => Promise<GitHubTokenGrant>;
 } = {}) {
 	// Browser logins kept as a hosted server keeps them, so a new process restores one only from
 	// its browser's cookie (`restart`'s `logins`).
-	let linked = await linkAuth(undefined, { persistent: true });
+	let linked = await linkAuth(undefined, {
+		persistent: true,
+		...opts.refresh ? { refresh: opts.refresh } : {},
+	});
 	let { auth, storage, sessions, cookies, channel } = linked;
 	let origSpend = storage.machines.spend.bind(storage.machines);
 	storage.machines.spend = async (id, at) => {
@@ -466,6 +472,8 @@ export async function poolServer(opts: {
 		},
 		/** `login` signs out of Chopin in their browser. */
 		signOut: (login: string) => linked.signOut(login),
+		/** Moves the browser logins' clock, so their GitHub tokens expire without the pool's moving. */
+		logins: linked.clock,
 		advance: (ms: number) => {
 			nowMs += ms;
 		},
