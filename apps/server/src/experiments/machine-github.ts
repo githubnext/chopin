@@ -205,9 +205,10 @@ export async function launchGitHubToken(
 	if (request.purpose === "run") {
 		if (!request.run) fail("invalid-request");
 		run = await deps.run(request.run, request.document);
+		// The run's record must name this machine now: being its document's runner isn't enough.
 		if (
 			!run || run.repository.toLowerCase() !== repository.toLowerCase()
-			|| (run.machineId !== undefined && run.machineId !== machine.id)
+			|| run.machineId !== machine.id
 		) fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}
 	// A Planner's token is for whoever Chopin runs it for on this machine now, and for nobody once
@@ -298,7 +299,7 @@ export async function launchGitHubToken(
 		}
 		// A run that ended, or a machine disconnected from Chopin, while its token was minted gets none;
 		// nor does a Planner Chopin withdrew from the machine meanwhile, or placed there for another.
-		if (run && !await deps.run(request.run!, request.document)) {
+		if (run && (await deps.run(request.run!, request.document))?.machineId !== machine.id) {
 			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 		}
 		if (holder) {
