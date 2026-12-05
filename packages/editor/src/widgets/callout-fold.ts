@@ -1,7 +1,14 @@
-import { $setState } from "lexical";
+import { $setState, createCommand } from "lexical";
 import { calloutFoldState } from "@chopin/dialect";
 
 import type { CalloutNode } from "@chopin/dialect";
+import type { LexicalCommand, NodeKey } from "lexical";
+
+/**
+ * Close a callout in this reader's view, as Show less does: a person who has just chosen how it
+ * folds sees it folded that way.
+ */
+export const CLOSE_CALLOUT_COMMAND: LexicalCommand<NodeKey> = createCommand("CLOSE_CALLOUT");
 
 /**
  * Whether a callout shows only its leading blocks, or none, its title alone.
@@ -29,12 +36,10 @@ export function foldOf(
 	return "folded";
 }
 
-/** Fold a callout to its title: closed, it shows its title and nothing of its body. */
-export function $foldToTitle(callout: CalloutNode): void {
-	$setState(callout, calloutFoldState, 0);
-}
-
-/** Unfold a callout: it shows every block, for every reader. */
-export function $unfold(callout: CalloutNode): void {
-	$setState(callout, calloutFoldState, null);
+/**
+ * Set how many of a callout's leading blocks stay in view when it is closed, for every reader: 0
+ * for its title alone, and null to unfold it, so it shows every block.
+ */
+export function $setFold(callout: CalloutNode, fold: number | null): void {
+	$setState(callout, calloutFoldState, fold);
 }

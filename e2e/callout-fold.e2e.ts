@@ -1,7 +1,7 @@
 /**
  * A callout folded to its title, as a plan writes each invariant it proves: closed it shows its
  * title and Show more, opened every block, a disclosure and a figure among them; a caret in its
- * body opens it and Show less closes it; and the block menu folds it to its title and unfolds it.
+ * body opens it and Show less closes it; and the block menu chooses how much stays in view.
  */
 
 import { content, expect, test, written } from "./room";
@@ -125,33 +125,95 @@ test("a caret entering a callout folded to its title opens it, and Show less clo
 	await expect(body(page)).toBeHidden();
 });
 
-test("the block menu folds a callout to its title and unfolds it, for every reader, a step of undo each", async ({ join, page, room, seed }) => {
+test("the block menu chooses how much of a callout stays in view when closed, for every reader, a step of undo each", async ({ join, page, room, seed }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });
 	await seed(CARD.replace(' fold="0"', ""));
 	let writer = await join("ana");
 	let reader = await join("bo");
+	let lead = (page: Page) => callout(page).getByText("The handler checks the caller's role");
+	let summary = (page: Page) => callout(page).locator(".planDetails");
 	await expect(callout(reader)).not.toHaveAttribute("data-fold-state");
 
-	let menu = async (item: string) => {
+	let open = async () => {
 		await callout(writer).locator(".plan-callout-heading").hover();
 		let handle = writer.locator("[data-block-handle]");
 		await expect(handle).toBeVisible();
 		await handle.click();
-		await writer.getByRole("menuitem", { name: item }).click();
+		return writer.getByRole("group", { name: "Fold" });
+	};
+	let choose = async (item: string) => {
+		await (await open()).getByRole("menuitem", { name: item }).click();
 	};
 
-	await menu("Fold to title");
-	await written(writer, room, new RegExp(`title="${TITLE}" fold="0">`));
-	await expect(callout(reader)).toHaveAttribute("data-fold-state", "folded");
-	await expect(body(reader)).toBeHidden();
+	// Every choice the attribute takes, with the callout's own unavailable.
+	let choices = await open();
+	await expect(choices.getByRole("menuitem")).toHaveText([
+		"Title only",
+		"Title and 1 block",
+		"Title and 2 blocks",
+		"Title and 3 blocks",
+		"Unfold",
+	]);
+	await expect(choices.getByRole("menuitem", { name: "Unfold" })).toHaveAttribute(
+		"aria-disabled",
+		"true",
+	);
+	await writer.keyboard.press("Escape");
 
-	await menu("Unfold");
+	await choose("Title and 1 block");
+	await written(writer, room, new RegExp(`title="${TITLE}" fold="1">`));
+	await expect(callout(reader)).toHaveAttribute("data-fold-state", "folded");
+	await expect(lead(reader)).toBeVisible();
+	await expect(summary(reader)).toBeHidden();
+
+	await choose("Title only");
+	await written(writer, room, new RegExp(`title="${TITLE}" fold="0">`));
+	await expect(body(reader)).toBeHidden();
+	await expect((await open()).getByRole("menuitem", { name: "Title only" })).toHaveAttribute(
+		"aria-disabled",
+		"true",
+	);
+	await writer.keyboard.press("Escape");
+
+	await choose("Unfold");
 	await written(writer, room, new RegExp(`title="${TITLE}">`));
 	await expect(callout(reader)).not.toHaveAttribute("data-fold-state");
-	await expect(body(reader)).toBeVisible();
+	await expect(summary(reader)).toBeVisible();
 
 	await content(writer).getByText("After the card.").click();
 	await writer.keyboard.press("ControlOrMeta+z");
 	await written(writer, room, new RegExp(`title="${TITLE}" fold="0">`));
-	await expect(callout(reader)).toHaveAttribute("data-fold-state", "folded");
+	await expect(body(reader)).toBeHidden();
+	await writer.keyboard.press("ControlOrMeta+z");
+	await written(writer, room, new RegExp(`title="${TITLE}" fold="1">`));
+	await expect(lead(reader)).toBeVisible();
+	await expect(summary(reader)).toBeHidden();
+});
+
+test("a fold chosen from the block menu closes a callout its writer had opened", async ({ join, page, room, seed }) => {
+	await page.setViewportSize({ width: 1280, height: 900 });
+	await seed(CARD.replace(' fold="0"', ' fold="1"'));
+	let writer = await join("ana");
+	let card = callout(writer);
+	let choose = async (item: string) => {
+		await card.locator(".plan-callout-heading").hover();
+		await writer.locator("[data-block-handle]").click();
+		await writer.getByRole("group", { name: "Fold" }).getByRole("menuitem", { name: item }).click();
+	};
+
+	await card.getByRole("button", { name: "Show more" }).click();
+	await expect(card).toHaveAttribute("data-fold-state", "open");
+	await choose("Title only");
+	await written(writer, room, new RegExp(`title="${TITLE}" fold="0">`));
+	await expect(card).toHaveAttribute("data-fold-state", "folded");
+	await expect(body(writer)).toBeHidden();
+
+	// Opened, unfolded, then folded again: closed all the same.
+	await card.getByRole("button", { name: "Show more" }).click();
+	await choose("Unfold");
+	await expect(card).not.toHaveAttribute("data-fold-state");
+	await choose("Title and 1 block");
+	await written(writer, room, new RegExp(`title="${TITLE}" fold="1">`));
+	await expect(card).toHaveAttribute("data-fold-state", "folded");
+	await expect(card.locator(".planDetails")).toBeHidden();
 });

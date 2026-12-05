@@ -27,12 +27,13 @@ import {
 	$getState,
 	$isRangeSelection,
 	$setSelection,
+	COMMAND_PRIORITY_EDITOR,
 	setDOMUnmanaged,
 } from "lexical";
 import { $isCalloutNode, CALLOUT_TYPES, calloutFoldState, limits } from "@chopin/dialect";
 
 import { useElements, useNodeList } from "../node-list";
-import { foldOf } from "./callout-fold";
+import { CLOSE_CALLOUT_COMMAND, foldOf } from "./callout-fold";
 import { pastePlainTitle, plainTitle } from "./plain-title";
 import { registerCalloutNormalization } from "./callout-shape";
 
@@ -403,6 +404,16 @@ export function CalloutPlugin() {
 	};
 
 	useEffect(() => registerCalloutNormalization(editor), [editor]);
+	useEffect(() =>
+		editor.registerCommand(CLOSE_CALLOUT_COMMAND, key => {
+			setOpened(previous => {
+				if (!previous.has(key)) return previous;
+				let next = new Set(previous);
+				next.delete(key);
+				return next;
+			});
+			return true;
+		}, COMMAND_PRIORITY_EDITOR), [editor]);
 
 	// The caret is the one thing a fold reads from outside its callout, so it is followed on its own.
 	useEffect(() => {
