@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { sign } from "node:crypto";
 import { ExperimentError } from "@chopin/experiment";
+
+import { derivedSigningKey } from "../auth/signing-keys";
 
 import {
 	claimsMcpToken,
@@ -203,6 +206,15 @@ const RUN_V1 =
 const RUN_V2 =
 	"chopin_mcp2_8f913a49a02da436RXSrpNWMAJI4gvix8tzvZdR3Hnfuzl_RrpH0Gi6RxIdUDSm2T3f5rSgeKnGG_cnJ__00PyZleNvVea3Z7j2jDweyJhdWQiOiJodHRwczovL2Nob3Bpbi50ZXN0L21jcCIsImtpbmQiOiJydW4iLCJtYWNoaW5lSWQiOiJNXzEiLCJkb2N1bWVudElkIjoiRF8xIiwicnVuSWQiOiJCXzEiLCJ1c2VySWQiOiJVX2FsaWNlIiwiZXhwaXJlc0F0IjoxNzk0NDg4NDAwMDAwLCJtYWNoaW5lVG9rZW4iOiJBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNIn0";
 
+/** A v2 token for `/mcp` with `KEY`'s first key over `claims` as given, as no mint would make it. */
+function signed(claims: Record<string, unknown>) {
+	let key = derivedSigningKey(KEY, "chopin:launch-token:v2:mcp:key-1");
+	let payload = Buffer.from(JSON.stringify(claims));
+	let tagged = Buffer.concat([Buffer.from("chopin-launch-token/v2/mcp\n"), payload]);
+	let signature = sign(null, tagged, key.privateKey).toString("base64url");
+	return `chopin_mcp2_${key.keyId}${signature}${payload.toString("base64url")}`;
+}
+
 /** `token` with its prefix `from` replaced by `to`. */
 function relabelled(token: string, from: string, to: string) {
 	expect(token).toStartWith(from);
@@ -228,6 +240,36 @@ describe("a launch's v2 token", () => {
 	it("is the token another implementation of its format makes, so a deploy reads what the last one minted", () => {
 		expect(tokens.mint(RUN, "mcp")).toBe(RUN_V2);
 		expect(tokens.read(RUN_V2, NOW, "mcp")).toEqual(RUN);
+	});
+
+	it("reads the claims of one signed for it as its format says, and nothing that lacks one", () => {
+		let { machineToken: _, ...unbound } = RUN;
+		let { runId: __, ...nameless } = RUN;
+		expect(signed({ aud: "https://chopin.test/mcp", ...RUN })).toBe(RUN_V2);
+		// A claim it doesn't know is left aside.
+		expect(
+			tokens.read(signed({ aud: "https://chopin.test/mcp", ...RUN, note: "later" }), NOW, "mcp"),
+		)
+			.toEqual(RUN);
+		for (
+			let claims of [
+				{ aud: "https://chopin.test/mcp", ...unbound },
+				{ aud: "https://chopin.test/mcp", ...nameless },
+				{ aud: "https://chopin.test/mcp", ...RUN, kind: "build" },
+				{ aud: "https://chopin.test/mcp", ...RUN, expiresAt: String(RUN.expiresAt) },
+				{ aud: ["https://chopin.test/mcp"], ...RUN },
+				{ ...RUN },
+			]
+		) {
+			expect(tokens.read(signed(claims), NOW, "mcp")).toBeUndefined();
+		}
+	});
+
+	it("is refused, as a v1 token is, by a clock that reads no time", () => {
+		for (let now of [Number.NaN, Number.NEGATIVE_INFINITY]) {
+			expect(tokens.read(RUN_V2, now, "mcp")).toBeUndefined();
+			expect(tokens.read(RUN_V1, now, "mcp")).toBeUndefined();
+		}
 	});
 
 	it("for another audience is refused at /mcp, whatever its prefix says", () => {
