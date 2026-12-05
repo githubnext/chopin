@@ -378,6 +378,29 @@ describe("signed objects", () => {
 				1_000,
 			),
 		).toBe("malformed");
+		// As deep as an envelope's size allows, it's refused the same way, however deep it goes.
+		let deepest5000 = `{"expiresAt":2000,"n":${"[".repeat(5_000)}${
+			"]".repeat(5_000)
+		},"purpose":"record"}`;
+		let bytes = Buffer.from(deepest5000, "utf8");
+		let signed = sign(
+			null,
+			Buffer.concat([Buffer.from(SIGNED_OBJECT_DOMAIN, "utf8"), bytes]),
+			createPrivateKey(pem),
+		);
+		expect(
+			refusal(
+				{
+					v: 1,
+					keyId: key.keyId,
+					payload: bytes.toString("base64url"),
+					signature: signed.toString("base64url"),
+				},
+				trusted,
+				"record",
+				1_000,
+			),
+		).toBe("malformed");
 	});
 
 	test("purpose and expiry belong to the envelope, so a field can't set them", () => {
