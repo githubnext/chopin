@@ -495,7 +495,13 @@ test("a message of only files is sent by the round button, which stops Chopin on
 });
 
 test("where the server runs a pool, the OS chip sits in the bottom row before the model pill, naming the runner's OS", () => {
-	let os = { os: "windows" as const, disabled: false, onChoose: () => {} };
+	let os = {
+		os: "windows" as const,
+		fixed: false,
+		disabled: false,
+		onChoose: () => {},
+		onNewDocument: () => {},
+	};
 	let markup = render({
 		os,
 		model: { pending: true, name: "Claude Opus 4.5", level: "high" } as never,
@@ -510,6 +516,12 @@ test("where the server runs a pool, the OS chip sits in the bottom row before th
 	expect(render({ os: { ...os, os: "linux" } })).toContain('aria-label="Runs on Linux"');
 	expect(render({ os: { ...os, disabled: true } }).match(/<button[^>]*composer-os-chip[^>]*>/)![0])
 		.toContain('disabled=""');
+	// Fixed from the first message on, it stays where it is, still naming the OS.
+	let fixed =
+		render({ os: { ...os, fixed: true } }).match(/<button[^>]*composer-os-chip[^>]*>/)![0];
+	expect(fixed).toContain('aria-label="Runs on Windows"');
+	expect(fixed).toContain('data-fixed=""');
+	expect(fixed).not.toContain("disabled");
 	// No pool, no chip.
 	expect(render()).not.toContain("composer-os-chip");
 });

@@ -22,6 +22,7 @@ import "../../chat/presence-dot.css";
 import type { Chat, Session } from "@chopin/protocol";
 import type { FileView } from "../../chat/attachments/files";
 import type { ChatComposerProps } from "../../chat/composer";
+import type { RunnerOs } from "../../chat/os-chip";
 
 const HANDLE = "maggieappleton";
 
@@ -69,6 +70,8 @@ type Specimen =
 		files?: FileView[];
 		/** Speech can be turned into words: the microphone, and the voice while it listens. */
 		dictation?: "idle" | "listening";
+		/** The server runs a pool: the OS chip, choosing until the first message, then `fixed`. */
+		os?: { os: RunnerOs; fixed: boolean };
 	};
 
 /** The files staged for the specimen's message: a picture, one uploading and one refused. */
@@ -113,6 +116,7 @@ export function ComposerSpecimen(
 		dictation,
 		files,
 		notice,
+		os,
 		run,
 		sending = false,
 		text = "",
@@ -153,6 +157,9 @@ export function ComposerSpecimen(
 				}
 				: undefined}
 			notice={notice}
+			os={os
+				? { ...os, disabled: false, onChoose: () => {}, onNewDocument: () => {} }
+				: undefined}
 			onSubmit={() => {}}
 			references={{ disabled: false, onMentionDocs: () => setDraft(value => `${value}#`) }}
 			format={{ shown: true, disabled: !draftable, onToggle: () => {} }}
@@ -347,6 +354,14 @@ export function ConversationPlate() {
 				<div>
 					<StateLabel>Dictating</StateLabel>
 					<ComposerSpecimen dictation="listening" text="Ship the cap" />
+				</div>
+				<div>
+					<StateLabel>Its OS, until the first message</StateLabel>
+					<ComposerSpecimen os={{ os: "linux", fixed: false }} text="Plan the build server" />
+				</div>
+				<div>
+					<StateLabel>Its OS, fixed</StateLabel>
+					<ComposerSpecimen os={{ os: "windows", fixed: true }} text="Plan the desktop installer" />
 				</div>
 				<div>
 					<StateLabel>chopin working</StateLabel>

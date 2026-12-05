@@ -220,17 +220,23 @@ export function channels(
 	);
 }
 
+/**
+ * Makes a document in a repository, named `title` or a generated name, its machine on `os` or the
+ * pool's default; its OS can change until its first message.
+ */
 export function createChannel(
 	owner: string,
 	repository: string,
 	title?: string,
+	os?: "linux" | "windows",
 ): Promise<ChannelDetail> {
 	return response(
 		`/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/channels`,
 		{
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify(title === undefined ? {} : { title }),
+			// What is undefined is left out.
+			body: JSON.stringify({ title, os }),
 		},
 	);
 }

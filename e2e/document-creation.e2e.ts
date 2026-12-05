@@ -281,6 +281,38 @@ test("compact creation restores focus on dismissal and shows progress after the 
 	);
 });
 
+test("a new document on the other OS, once a document's OS is fixed, keeps that OS when tried again", async ({ join, page }) => {
+	// This suite's server runs no pool, so the room is told what a pool's is: Linux, fixed.
+	await page.routeWebSocket("**/ws?**", route => {
+		let server = route.connectToServer();
+		route.onMessage(message => server.send(message));
+		server.onMessage(message => {
+			route.send(message);
+			if (typeof message === "string" && message.includes('"kind":"session:hello"')) {
+				route.send(JSON.stringify({ kind: "session:runner", ts: 0, os: "linux", fixed: true }));
+			}
+		});
+	});
+	let asked: unknown[] = [];
+	let fail = true;
+	await page.route("**/api/repositories/octo-org/score/channels", async route => {
+		if (route.request().method() !== "POST") return route.fallback();
+		asked.push(route.request().postDataJSON());
+		if (fail) {
+			fail = false;
+			return route.fulfill({ status: 503, json: { error: "Creation temporarily unavailable" } });
+		}
+		await route.continue();
+	});
+	await join("ana");
+	await page.getByRole("button", { name: "Runs on Linux", exact: true }).click();
+	await page.getByRole("menuitem", { name: "New document on Windows", exact: true }).click();
+	await expect(page.getByText("Creation temporarily unavailable")).toBeVisible();
+	await page.getByRole("button", { name: "Try again", exact: true }).click();
+	await expect(page).toHaveURL(/\/documents\/octo-org\/score\/[a-z]+-[a-z]+$/);
+	expect(asked).toEqual([{ os: "windows" }, { os: "windows" }]);
+});
+
 test("a failed opening retries the created document without another POST", async ({ join }) => {
 	let page = await join("ana");
 	let posts = creationRequests(page);

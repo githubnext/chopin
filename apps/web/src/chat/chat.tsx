@@ -281,9 +281,15 @@ export type ChatProps = {
 	plannerPlace?: PlannerPlace;
 	/**
 	 * Where the server runs a pool, the document's runner as the room last said (`session:runner`):
-	 * its OS, which the composer's OS chip shows and `onChooseOs` changes.
+	 * its OS, which the composer's OS chip shows and `onChooseOs` changes until it is `fixed`, from
+	 * the document's first message on, and `onNewDocument` starts a document on the other.
 	 */
-	runner?: { os: RunnerOs; onChooseOs: (os: RunnerOs) => void };
+	runner?: {
+		os: RunnerOs;
+		fixed: boolean;
+		onChooseOs: (os: RunnerOs) => void;
+		onNewDocument: (os: RunnerOs) => void;
+	};
 	/** What the transcript tells the banner: a reply running, its size, and whether it is current. */
 	onTranscript?: (facts: TranscriptFacts) => void;
 };
@@ -1844,7 +1850,13 @@ export function Chat(
 				// A choice is sent over HTTP and heard back on the socket, so the chip waits only while the
 				// page says the connection is gone, never through a deploy's hand-over.
 				os={runner && !readonly && !archived
-					? { os: runner.os, disabled: connectionNotice !== "none", onChoose: runner.onChooseOs }
+					? {
+						os: runner.os,
+						fixed: runner.fixed,
+						disabled: connectionNotice !== "none",
+						onChoose: runner.onChooseOs,
+						onNewDocument: runner.onNewDocument,
+					}
 					: undefined}
 				chopin={agent ? { disabled: !draftable || sending, onAsk: askChopin } : undefined}
 				banner={leadNode

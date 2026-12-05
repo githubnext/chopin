@@ -61,6 +61,8 @@ import type { NavigationFailure } from "./navigation-failure";
 import { useProjectDocuments } from "./use-project-documents";
 import { useDocumentCreation } from "./use-document-creation";
 import { requestTitleEdit } from "./title-edit";
+import { onNewDocumentRequest } from "./new-document-request";
+import type { RunnerOs } from "./chat/os-chip";
 
 import type { Research } from "@chopin/protocol";
 import type { ResearchOpener } from "@chopin/editor";
@@ -611,16 +613,29 @@ export function NavigationShell(
 		let destination = landingDocument(projects, navigation.lastDocumentId);
 		if (destination) navigate(documentDestination(projects, destination), { replace: true });
 	}, [creation.error, creation.pending.size, navigate, navigation, projects, route.page]);
-	let createDocument = (project: Api.NavigationProject) => {
+	let createDocument = (project: Pick<Api.NavigationProject, "repositoryId">, os?: RunnerOs) => {
 		let current = navigationRef.current?.projects.find(value =>
 			value.repositoryId === project.repositoryId
 		);
-		if (current) void creation.create(current);
+		if (current) void creation.create(current, os);
 	};
+	// A document whose OS is fixed asks for a new one on the other, made as New document makes one.
+	let createDocumentRef = useRef(createDocument);
+	createDocumentRef.current = createDocument;
+	useEffect(
+		() =>
+			onNewDocumentRequest(({ repositoryId, os }) =>
+				createDocumentRef.current({ repositoryId }, os)
+			),
+		[],
+	);
 	let retryProject = navigation?.projects.find(project =>
 		project.repositoryId === creation.error?.project.repositoryId
 		&& project.available && canManageProject(project)
 	);
+	// Trying a failed creation again asks for what it asked for, its OS included.
+	let retryCreation = retryProject
+		&& (() => void createDocument(retryProject, creation.error?.os));
 	let documentRouteSettled = useCallback((key: DocumentRouteIdentity) => {
 		if (currentRouteKey.current !== key) return;
 		setSettledRouteKey(key);
@@ -1130,7 +1145,7 @@ export function NavigationShell(
 			{creation.error && presentedDialog !== "new" && (
 				<NavigationError
 					message={creation.error.message}
-					onRetry={retryProject ? () => void createDocument(retryProject) : undefined}
+					onRetry={retryCreation}
 				/>
 			)}
 			{shownError !== undefined && (
@@ -1331,7 +1346,7 @@ export function NavigationShell(
 											requestAnimationFrame(() => drawerOpener.current?.focus());
 										}
 									}}
-									onRetry={retryProject ? () => createDocument(retryProject) : undefined}
+									onRetry={retryCreation}
 									pending={creation.pending}
 									projects={navigation?.projects ?? []}
 								/>

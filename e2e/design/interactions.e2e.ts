@@ -94,6 +94,34 @@ test("reduced motion also applies to pointer-opened overlays", async ({ page }) 
 	await expect(dialog).toHaveCount(0);
 });
 
+test("OS chip: both systems until the first message, then only a new document on the other, by keyboard", async ({ page }) => {
+	let chat = plate(page, "chat");
+	// Other plates hold menus drawn open; the chip's is the one saying what its document runs on.
+	let menuOf = (note: string) => page.getByRole("menu").filter({ hasText: note });
+	let choosing = chat.getByRole("button", { name: "Runs on Linux", exact: true });
+	await choosing.focus();
+	await page.keyboard.press("ArrowDown");
+	let choices = menuOf("Runs on Linux. You can change this until you send the first message.");
+	await expect(choices).toBeVisible();
+	await expect(choices.getByRole("menuitemradio")).toHaveCount(2);
+	await expect(choices.getByRole("menuitemradio", { name: "Linux", exact: true }))
+		.toHaveAttribute("aria-checked", "true");
+	await page.keyboard.press("Escape");
+	await expect(choices).toHaveCount(0);
+	await expect(choosing).toBeFocused();
+	let fixed = chat.getByRole("button", { name: "Runs on Windows", exact: true });
+	await fixed.focus();
+	await page.keyboard.press("ArrowDown");
+	let other = menuOf("Runs on Windows. To use Linux, start a new document.");
+	await expect(other).toBeVisible();
+	await expect(other.getByRole("menuitemradio")).toHaveCount(0);
+	await expect(other.getByRole("menuitem", { name: "New document on Linux", exact: true }))
+		.toBeFocused();
+	await page.keyboard.press("Escape");
+	await expect(other).toHaveCount(0);
+	await expect(fixed).toBeFocused();
+});
+
 test("account menu: the chosen theme reads as chosen under the pointer that chose it, at rest and under the keyboard", async ({ page }) => {
 	let menu = plate(page, "dropdowns").getByRole("menu");
 	let row = menu.getByRole("group", { name: "Theme", exact: true });
