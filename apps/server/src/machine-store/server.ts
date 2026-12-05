@@ -414,8 +414,8 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		validUntil: Date,
 		revision: number,
 	): Promise<void> {
-		let made = await this.#roleWork(login, () =>
-			this.#admin.begin(async transaction => {
+		let made = await this.#roleWork(login, session =>
+			session.begin(async transaction => {
 				let kept = await this.#locked(transaction, database, login);
 				if (kept && !kept.mark) {
 					throw new MachineStoreRefusal(
@@ -477,13 +477,18 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		}
 	}
 
-	async #roleWork<T>(login: string, action: () => Promise<T>): Promise<T> {
-		let session = this.#session(this.#base.href);
+	async #roleWork<T>(login: string, action: (session: SQL) => Promise<T>): Promise<T> {
+		let connection = this.#session(this.#base.href);
 		try {
-			await session`SELECT pg_advisory_lock(hashtextextended(${`${LOGIN_LOCK}change:${login}`}, 0))`;
-			return await action();
+			let session = await connection.reserve();
+			try {
+				await session`SELECT pg_advisory_lock(hashtextextended(${`${LOGIN_LOCK}change:${login}`}, 0))`;
+				return await action(session);
+			} finally {
+				await session.release();
+			}
 		} finally {
-			await session.close().catch(() => {});
+			await connection.close().catch(() => {});
 		}
 	}
 
@@ -517,8 +522,8 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		let database = databaseOfLogin(login);
 		if (!database) return;
 		await this.#refusing(() =>
-			this.#roleWork(login, async () => {
-				let suspended = await this.#admin.begin(async transaction => {
+			this.#roleWork(login, async session => {
+				let suspended = await session.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
 					if (onlyIfLapsed && !kept?.lapsed) return false;
 					if (kept) {
@@ -541,13 +546,13 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 					await this.#markLogin(transaction, login, "suspended", revision);
 					return true;
 				});
-				if (suspended) await this.#closeLoginSessions(login);
+				if (suspended) await this.#closeLoginSessions(session, login);
 			})
 		);
 	}
 
-	async #closeLoginSessions(login: string) {
-		let results = await this.#admin<{ closed: boolean }[]>`
+	async #closeLoginSessions(session: SQL, login: string) {
+		let results = await session<{ closed: boolean }[]>`
 			SELECT pg_terminate_backend(pid, 5000) AS closed FROM pg_stat_activity WHERE usename = ${login}
 		`;
 		if (results.some(result => !result.closed)) {
@@ -571,8 +576,8 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		let database = databaseOfLogin(login);
 		if (!database) return;
 		await this.#refusing(() =>
-			this.#roleWork(login, async () => {
-				let until = await this.#admin.begin(async transaction => {
+			this.#roleWork(login, async session => {
+				let until = await session.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
 					if (!kept) {
 						await this.#keepRetired(transaction, login, revision, validUntil);
@@ -591,8 +596,8 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				if (!until) return;
 				for (let attempt = 0;; attempt++) {
 					try {
-						await this.#closeLoginSessions(login);
-						await this.#admin.begin(async transaction => {
+						await this.#closeLoginSessions(session, login);
+						await session.begin(async transaction => {
 							await this.#locked(transaction, database, login);
 							let [ours] = await transaction`
 							SELECT 1 FROM pg_database d
@@ -606,7 +611,7 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 							}
 						});
 						await this.#dropOwned(login);
-						await this.#admin.begin(async transaction => {
+						await session.begin(async transaction => {
 							await this.#locked(transaction, database, login);
 							await transaction.unsafe(`DROP ROLE ${id(login)}`);
 							await this.#keepRetired(transaction, login, revision, until);
@@ -625,8 +630,8 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		let database = databaseOfLogin(login);
 		if (!database) return;
 		await this.#refusing(() =>
-			this.#roleWork(login, () =>
-				this.#admin.begin(async transaction => {
+			this.#roleWork(login, session =>
+				session.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
 					if (kept?.mark?.state === "retired" && kept.lapsed) {
 						await transaction.unsafe(`DROP ROLE ${id(login)}`);

@@ -133,6 +133,38 @@ async function cuttingProxy(target: string, cut: string) {
 	return { url: url.href, close: () => new Promise<void>(done => server.close(() => done())) };
 }
 
+async function holdQuery(target: string, query: string) {
+	let destination = new URL(target);
+	let held = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	let proxy = createServer(client => {
+		let upstream = connect(Number(destination.port || 5432), destination.hostname);
+		client.on("error", () => upstream.destroy());
+		client.on("close", () => upstream.destroy());
+		upstream.on("error", () => client.destroy());
+		upstream.on("close", () => client.destroy());
+		upstream.on("data", chunk => client.write(chunk));
+		client.on("data", chunk => {
+			if (chunk.includes(query)) {
+				held.resolve();
+				void release.promise.then(() => {
+					if (!upstream.destroyed) upstream.write(chunk);
+				});
+			} else upstream.write(chunk);
+		});
+	});
+	await new Promise<void>(done => proxy.listen(0, "127.0.0.1", done));
+	let url = new URL(target);
+	url.hostname = "127.0.0.1";
+	url.port = String((proxy.address() as AddressInfo).port);
+	return {
+		url,
+		held: held.promise,
+		release: release.resolve,
+		close: () => new Promise<void>(done => proxy.close(() => done())),
+	};
+}
+
 function refusedCode(promise: Promise<unknown>) {
 	return promise.then(
 		() => "connected",
@@ -297,6 +329,50 @@ if (!database) {
 				await successor.close();
 			}
 		});
+
+		test("losing the role lock cannot close a session a later login opens", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			let deadline = inAWhile();
+			await server.ensureLogin(repository, login, password, deadline, 1);
+			let proxy = await holdQuery(database!, "pg_terminate_backend");
+			let outgoing = new PostgresMachineStoreServer(administrator(proxy.url.href));
+			let fresh = asRole(login, password, repository);
+			try {
+				let stopping = outgoing.suspendLogin(login, 2, deadline).then(
+					() => undefined,
+					error => error,
+				);
+				await within(
+					Promise.race([
+						proxy.held,
+						stopping.then(error => {
+							throw error ?? new Error("suspension finished before the termination arrived");
+						}),
+					]),
+					8_000,
+				);
+				let [guard] = await sql<{ pid: number }[]>`
+					SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
+						AND ((classid::bigint << 32) | objid::bigint) =
+							hashtextextended(${`chopin:repository-login:change:${login}`}, 0)
+				`;
+				expect(guard).toBeDefined();
+				await sql`SELECT pg_terminate_backend(${guard!.pid}, 5000)`;
+				await server.ensureLogin(repository, login, password, deadline, 3);
+				let connected = await fresh`SELECT pg_backend_pid() AS pid`;
+				proxy.release();
+				await within(stopping);
+				expect(await fresh`SELECT pg_backend_pid() AS pid`).toEqual(connected);
+			} finally {
+				proxy.release();
+				await fresh.close().catch(() => {});
+				await outgoing.close();
+				await proxy.close();
+			}
+		}, 20_000);
 
 		test("lets a later launch of the repository resume an Atomic session an earlier one kept", async () => {
 			let repository = newRepository();
