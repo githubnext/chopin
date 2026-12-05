@@ -40,5 +40,25 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("records a refusal with a lease only while that lease is held", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let id = `U_${crypto.randomUUID()}`;
+				await storage.users.put({ id, login: id, avatarUrl: "", now: SIGNED_IN });
+				let lease = (await storage.leases.acquire(`writer-${id}`, "refusals", 60_000))!;
+				await expect(
+					storage.githubRefusals.refuse(id, AT, SIGNED_IN, {
+						...lease,
+						fencing: lease.fencing + 1,
+					}),
+				).rejects.toMatchObject({ failure: "unavailable" });
+				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+				expect(await storage.githubRefusals.refuse(id, AT, SIGNED_IN, lease)).toBe(true);
+				expect(await storage.githubRefusals.refusedAt(id)).toEqual(AT);
+			} finally {
+				await storage.close();
+			}
+		});
 	});
 }

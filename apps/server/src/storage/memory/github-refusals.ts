@@ -1,9 +1,21 @@
+import { unavailable } from "../errors";
+
+import type { Lease } from "../model";
 import type { GitHubRefusalStore } from "../port";
 
 export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	#people = new Map<string, { refusedAt?: Date; signedInAt?: Date }>();
-	constructor(private deps: { userExists: (id: string) => boolean }) {}
-	async refuse(userId: string, at: Date, signedInAt: Date) {
+	constructor(
+		private deps: { userExists: (id: string) => boolean; assertLease: (held: Lease) => void },
+	) {}
+	async refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease) {
+		if (lease) {
+			try {
+				this.deps.assertLease(lease);
+			} catch (err) {
+				throw unavailable("recording a refusal needs the writer lease", err);
+			}
+		}
 		if (!this.deps.userExists(userId)) return false;
 		let person = this.#people.get(userId) ?? {};
 		if (person.signedInAt && person.signedInAt > signedInAt) return false;

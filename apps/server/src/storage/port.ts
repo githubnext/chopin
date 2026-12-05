@@ -866,9 +866,11 @@ export interface AiCredentialStore {
 export interface GitHubRefusalStore {
 	/**
 	 * GitHub refused the sign-in of theirs that began at `signedInAt`: recorded, and true, unless
-	 * they signed in after it began, which a refusal of an older sign-in says nothing about.
+	 * they signed in after it began, which a refusal of an older sign-in says nothing about. With
+	 * `lease`, only while that lease is held, checked in the same transaction; past it, nothing is
+	 * recorded and it throws unavailable.
 	 */
-	refuse(userId: string, at: Date, signedInAt: Date): Promise<boolean>;
+	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
 	refusedAt(userId: string): Promise<Date | undefined>;
 	/** They signed in at `at`: GitHub authorized them anew. */

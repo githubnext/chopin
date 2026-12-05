@@ -696,6 +696,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.githubRefusals = new PostgresGitHubRefusalStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
 		this.aiUsage = new PostgresAiUsageStore(
 			this.#sql,

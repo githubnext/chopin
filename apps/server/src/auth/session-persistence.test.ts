@@ -488,6 +488,39 @@ describe("encrypted hosted sessions", () => {
 		expect((await taking.resolve(phone.id))?.access.token).toBe("ghu_rotated_3");
 	});
 
+	it("keeps another sign-in GitHub refused as it was where a later one changed while GitHub was asked, ending only the refused login", async () => {
+		let leaving: Sessions | undefined;
+		let { storage, clock, advance, github, laptop, phone } = await laptopAndPhone();
+		leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
+		advance(60_000);
+		let tablet = await leaving.issue("U_test", github.grant("tablet"));
+		expect(await leaving.restoreSealed()).toBe(2);
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			// GitHub refuses the tablet's token; while it is asked about the phone's, the last writer
+			// refreshes the phone and stores it.
+			checkToken: async token => {
+				if (token === "ghu_rotated_1") {
+					await leaving!.use((await leaving!.resolve(phone.id))!, async current => {
+						if (current === "ghu_rotated_1") throw new GitHubError("Bad credentials", 401);
+						return current;
+					});
+				}
+				return github.checkToken(token);
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(3);
+		for (let name of ["laptop", "tablet"]) await github.refresh(`ghr_${name}`);
+		advance(62 * 60_000);
+		expect(await taking.resolve(laptop.id)).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		// The tablet, kept as GitHub was asked about it, isn't ended with the laptop.
+		expect((await storage.sessions.get(tablet.id, clock()))?.credentials?.revision).toBe(2);
+		expect(await taking.resolve(tablet.id)).toBeDefined();
+		expect((await taking.resolve(phone.id))?.access.token).toBe("ghu_rotated_4");
+	});
+
 	it("a refresh the leaving writer stores after the next writer decided to end the login doesn't land, rather than being stored and then deleted", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");
@@ -569,6 +602,38 @@ describe("encrypted hosted sessions", () => {
 		expect((await takingUse)?.access.token).toBe("ghu_rotated_1");
 		expect((await storage.sessions.get(laptop.id, clock()))?.credentials?.revision).toBe(2);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+	});
+
+	it("records no refusal, and ends nothing person-wide, where the writer lease passes before the refusal is recorded", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let first = (await storage.leases.acquire("writer", "deciding", 60_000))!;
+		let deciding = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+			writer: () => true,
+			lease: () => first,
+		});
+		let laptop = await deciding.issue("U_test", github.grant("laptop"));
+		github.revokeAuthorization();
+		// The lease passes to the next writer just after the refused login is reserved.
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		storage.sessions.rotate = async (...args) => {
+			let moved = await rotate(...args);
+			if (args[3]) {
+				expect(await storage.leases.release(first)).toBe(true);
+				await storage.leases.acquire("writer", "taking", 60_000);
+			}
+			return moved;
+		};
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		await expect(deciding.resolve(laptop.id)).rejects.toMatchObject({ failure: "unavailable" });
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
 	});
 
 	it("asks GitHub about at most three other logins of a person, newest first, and with one left unasked ends the refused login alone", async () => {
