@@ -358,6 +358,8 @@ export class Sessions {
 	 * refresh token (`#endRefused`): a refusal recorded for them later covers that login too.
 	 */
 	readonly #refusedAlone = new Map<string, Date>();
+	/** Each person's end, after another process recorded GitHub refusing them, under way (`recheckRefusals`). */
+	readonly #endingRefused = new Map<string, Promise<void>>();
 	#refreshing = true;
 	#migrated = false;
 	readonly cookieName: string;
@@ -1479,36 +1481,41 @@ export class Sessions {
 			...(fence ? { lease: fence } : {}),
 			...(notAfter ? { notAfter } : {}),
 		});
-		// One storage keeps no more, as another writer ended it, ends here too.
-		for (let id of [...deleted, ...absent]) {
-			await this.#endDeleted(id, before).catch(error =>
+		// Every one is out of memory before any end is told, one storage keeps no more, as another
+		// writer ended it, too.
+		let retired = [...deleted, ...absent].flatMap(id => this.#retire(id) ?? []);
+		await Promise.all(retired.map(async held => {
+			let id = held.session.id;
+			try {
+				await this.#options.onRevoked?.(id, {
+					userId: held.session.userId,
+					because: "refused",
+					before,
+				});
+			} catch (error) {
 				console.warn(
 					`[sessions] could not tell that refused sign-in ${id.slice(0, 8)}… ended -`,
 					error instanceof Error ? error.message : String(error),
-				)
-			);
-		}
+				);
+			}
+		}));
 	}
 
 	/**
-	 * Ends here the login `id` storage has deleted as GitHub refused its person, or keeps no more
-	 * (`revokedAtGitHub`): nothing is left in storage for the next writer, so all of it happens,
-	 * whatever the lease. It is out of memory before `onRevoked` is told, which can fail as for any
-	 * ended login (`#deleteRegistry`).
+	 * Takes the login `id` storage has deleted as GitHub refused its person, or keeps no more
+	 * (`revokedAtGitHub`), out of this process at once: nothing here hands out its tokens any more, and
+	 * its token is revoked at GitHub. Nothing is left in storage for the next writer, so it happens
+	 * whatever the lease. The held login, if this process held it.
 	 */
-	async #endDeleted(id: string, before: Date): Promise<void> {
+	#retire(id: string): MemorySession | undefined {
 		let held = this.#sessions.get(id);
-		if (!held) return;
+		if (!held) return undefined;
 		this.#sessions.delete(id);
 		this.#unvetted.delete(id);
 		this.#vetWaits.delete(id);
 		this.#revokeAtGitHub(held, "refused");
 		this.#options.invalidate?.(held.accessToken);
-		await this.#options.onRevoked?.(id, {
-			userId: held.session.userId,
-			because: "refused",
-			before,
-		});
+		return held;
 	}
 
 	/**
@@ -1525,14 +1532,25 @@ export class Sessions {
 		if (people.size === 0) return;
 		let foundAt = this.#clock();
 		for (let userId of (await this.#storage.githubRefusals.refusedAmong([...people])).keys()) {
-			// Where storage couldn't end theirs, the next recheck asks again; the others end meanwhile.
-			await this.revokedAtGitHub(userId, foundAt).catch(error =>
+			// Each person's end runs on its own, so one stalled holds up no other, nor the next recheck,
+			// which leaves a person whose end is still under way to it. Where storage couldn't end theirs,
+			// the next recheck asks again.
+			if (this.#endingRefused.has(userId)) continue;
+			let ending = this.revokedAtGitHub(userId, foundAt).catch(error =>
 				console.warn(
 					"[sessions] could not end the sign-ins of a person GitHub refused -",
 					error instanceof Error ? error.message : String(error),
 				)
-			);
+			).finally(() => {
+				if (this.#endingRefused.get(userId) === ending) this.#endingRefused.delete(userId);
+			});
+			this.#endingRefused.set(userId, ending);
 		}
+	}
+
+	/** Resolves once every end `recheckRefusals` began so far has finished, told or given up. */
+	async refusalEnds(): Promise<void> {
+		while (this.#endingRefused.size) await Promise.all(this.#endingRefused.values());
 	}
 
 	/** Resolves once every revocation at GitHub begun so far has ended, done or given up. */
