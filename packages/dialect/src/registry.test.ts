@@ -15,6 +15,7 @@ import { plugins, registry } from "./registry";
 import { extensions } from "./serialize";
 import { validate } from "./validate";
 import { $isImageNode } from "./nodes/content";
+import { $isDetailsNode } from "./nodes/details";
 
 import type { Nodes } from "mdast";
 import type { Provider } from "@lexical/yjs";
@@ -163,6 +164,15 @@ graph LR
 
 </Figure>
 
+<Details summary="Scenario: a disclosure holds a test">
+
+\`\`\`gherkin
+Scenario: a disclosure holds a test
+  Given a summary
+\`\`\`
+
+</Details>
+
 <Research id="8f4d193b-2018-4977-b404-0092bb911676" />
 
 <Investigation id="2b7e0c4a-5f1d-4e2a-9c3b-7d8e9f0a1b2c" />
@@ -210,6 +220,7 @@ describe("markdown extensions", () => {
 		let output = exportPlan(editor, { registry: reg });
 		expect(output).toContain("<Columns");
 		expect(output).toContain("<Caption>A diagram's caption.</Caption>");
+		expect(output).toContain('<Details summary="Scenario: a disclosure holds a test">');
 		expect(output).toContain("<Questionnaire");
 		expect(output).toContain('<Investigation id="2b7e0c4a-5f1d-4e2a-9c3b-7d8e9f0a1b2c" />');
 		expect(validate(parse(output))).toEqual({ ok: true });
@@ -293,6 +304,9 @@ describe("markdown extensions", () => {
 				);
 				expect(caption).toBeDefined();
 				caption!.setTextContent("An edited caption.");
+				let details = $getRoot().getChildren().find($isDetailsNode);
+				expect(details).toBeDefined();
+				details!.setSummary("An edited summary");
 				let image = $getRoot().getChildren().flatMap(node =>
 					$isElementNode(node) ? node.getChildren() : []
 				).find(node => $isImageNode(node) && node.getWidth() === 320);
@@ -305,6 +319,7 @@ describe("markdown extensions", () => {
 			let edited = exportPlan(source.editor, { registry: reg });
 			expect(edited).toContain("Edited left side.");
 			expect(edited).toContain("<Caption>An edited caption.</Caption>");
+			expect(edited).toContain('<Details summary="An edited summary">');
 			expect(edited).toContain('alt="Sized" width="640"');
 			expect(exportPlan(target.editor, { registry: reg })).toBe(edited);
 

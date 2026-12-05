@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { parseWireframe } from "../../packages/diagrams/src/wireframe";
-import { parse } from "../../packages/dialect/src/parse";
-import { validate } from "../../packages/dialect/src/validate";
+import { canonical } from "../../apps/server/src/mcp/create";
 
 import { handler } from "../../apps/server/src/mcp";
 
@@ -63,12 +62,14 @@ test.each([false, true])(
 				"Chopin's MCP contract and current tool descriptions are authoritative.",
 				"create_document: Create a Chopin document from a structured brief and canonical plan. "
 				+ "Caption an image or fence by putting it in a <Figure> that ends with "
-				+ "<Caption>…</Caption> on its own line.",
+				+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
+				+ '<Details summary="…">…</Details>.',
 				...(updating
 					? [
 						"update_document: Replace a Chopin document's canonical plan against the revision "
 						+ "last read. Caption an image or fence by putting it in a <Figure> that ends with "
-						+ "<Caption>…</Caption> on its own line.",
+						+ "<Caption>…</Caption> on its own line. Fold blocks under a one-line summary with "
+						+ '<Details summary="…">…</Details>.',
 					]
 					: []),
 			].join("\n"),
@@ -84,11 +85,12 @@ test("the skill's wireframe example parses", async () => {
 	expect(parsed.ok, JSON.stringify(parsed)).toBe(true);
 });
 
-test("the skill's figure example is a valid captioned figure", async () => {
+test("the skill's figure and disclosure examples are valid", async () => {
 	let skill = await Bun.file(new URL("SKILL.md", import.meta.url)).text();
-	let examples = [...skill.matchAll(/````mdx\n([\s\S]+?)\n````/g)];
-	expect(examples).toHaveLength(1);
-	let source = examples[0]![1]!;
-	expect(source).toContain("<Caption>");
-	expect(validate(parse(source))).toEqual({ ok: true });
+	let examples = [...skill.matchAll(/````mdx\n([\s\S]+?)\n````/g)].map(match => match[1]!);
+	expect(examples).toHaveLength(2);
+	expect(examples[0]).toContain("<Caption>");
+	expect(examples[1]).toContain("<Details summary=");
+	// As create_document reads them: Chopin assigns the IDs the skill tells agents to leave out.
+	for (let source of examples) expect(canonical(source)).not.toHaveProperty("issues");
 });

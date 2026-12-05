@@ -12,6 +12,7 @@ export {
 	climbsOutOfRepository,
 	COMPONENT_NAMES,
 	COMPONENTS,
+	DETAILS_HOSTS,
 	DIFF_LANGUAGE,
 	FIGURE_HOSTS,
 	HIDDEN_URL_CHARACTERS,
@@ -92,6 +93,7 @@ export {
 	MathNode,
 	withCodeWrap,
 } from "./nodes/content";
+export { $createDetailsNode, $isDetailsNode, DETAILS, DetailsNode } from "./nodes/details";
 export { $createExperimentNode, $isExperimentNode, ExperimentNode } from "./nodes/experiment";
 export {
 	$createFigureCaptionNode,

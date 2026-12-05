@@ -165,6 +165,35 @@ describe("applying a batch", () => {
 		);
 	});
 
+	it("writes a disclosure of a test inside a callout, its summary kept as written", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: '<Callout type="note" title="Invariant: only an admin lists promotions" fold="1">\n\n'
+				+ '<Details summary="Scenario: a customer gets 403 & no SQL runs">\n\n'
+				+ "```gherkin\nScenario: a customer gets 403\n```\n\n</Details>\n\n</Callout>\n",
+		}]);
+
+		expect(outcome.ok).toBe(true);
+		expect(room.project(subject.document)).toContain(
+			'  <Details summary="Scenario: a customer gets 403 &#38; no SQL runs">\n'
+				+ "    ```gherkin\n    Scenario: a customer gets 403\n    ```\n  </Details>\n",
+		);
+	});
+
+	it("refuses a disclosure inside another, and says where one may sit", () => {
+		let outcome = edit.apply(subject, 1, [{
+			op: "insert",
+			index: 0,
+			source: '<Details summary="a">\n\n<Details summary="b">\n\nx\n\n</Details>\n\n</Details>\n',
+		}]);
+
+		expect(outcome.ok).toBe(false);
+		expect(JSON.stringify(outcome)).toContain(
+			"must sit in the document, a Callout, a Column or a Tab",
+		);
+	});
+
 	it("refuses a figure without its caption, and says how to write one", () => {
 		let outcome = edit.apply(subject, 1, [{
 			op: "insert",

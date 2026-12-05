@@ -79,7 +79,8 @@ export function extensions() {
 		let element = node.type === "mdxJsxTextElement" || node.type === "mdxJsxFlowElement"
 			? node
 			: undefined;
-		let component = element?.name === "Image" ? element : undefined;
+		// Attributes that hold a person's own text, where `&amp;` must stay those five characters.
+		let component = element?.name === "Image" || element?.name === "Details" ? element : undefined;
 		let escaped = node;
 		if (element) {
 			// The parser drops a value's indentation after a line break, which would flatten a

@@ -13,7 +13,7 @@
  * into another selects the blocks it crosses rather than the text.
  *
  * A block is a node whose parent holds blocks side by side: the document, a callout, a column, a
- * tab or a list (an item). The title is never one. Blocks are walked in document order, so the
+ * tab, a disclosure or a list (an item). The title is never one. Blocks are walked in document order, so the
  * arrows step into a callout's blocks and out again.
  *
  * Identity: a copy is made only of a block that is its own text (`$plainBlock`). A decision, a
@@ -65,6 +65,7 @@ import {
 	$isColumnNode,
 	$isColumnsNode,
 	$isDecisionNode,
+	$isDetailsNode,
 	$isExperimentNode,
 	$isInvestigationNode,
 	$isQuestionnaireNode,
@@ -92,7 +93,7 @@ function $isWrapper(node: LexicalNode): boolean {
 
 function $holdsBlocks(node: LexicalNode | null): boolean {
 	return $isRootNode(node) || $isCalloutNode(node) || $isColumnNode(node) || $isTabNode(node)
-		|| $isListNode(node);
+		|| $isDetailsNode(node) || $isListNode(node);
 }
 
 /** Whether a node is a block that can be selected as one. */
@@ -116,7 +117,7 @@ export function $blocks(): LexicalNode[] {
 		if (!$isRootNode(node) && $isBlock(node)) found.push(node);
 		let inside = $isRootNode(node) || $isListNode(node) || $isListItemNode(node)
 			|| $isCalloutNode(node) || $isColumnsNode(node) || $isColumnNode(node) || $isTabsNode(node)
-			|| $isTabNode(node);
+			|| $isTabNode(node) || $isDetailsNode(node);
 		if (inside && $isElementNode(node)) { for (let child of node.getChildren()) walk(child); }
 	};
 	walk($getRoot());
@@ -196,7 +197,10 @@ export function $removeBlocks(blocks: readonly LexicalNode[]): boolean {
 	}
 	for (let parent of parents) {
 		if (!parent.isAttached() || parent.getChildrenSize() > 0) continue;
-		if ($isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)) {
+		if (
+			$isCalloutNode(parent) || $isColumnNode(parent) || $isTabNode(parent)
+			|| $isDetailsNode(parent)
+		) {
 			parent.append($createParagraphNode());
 		}
 	}

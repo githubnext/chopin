@@ -360,6 +360,12 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				states: ["image", "diagram", "empty caption"],
 			},
 			{
+				id: "details",
+				label: "Disclosures",
+				source: "packages/editor/src/widgets/details.tsx",
+				states: ["closed", "open", "no summary"],
+			},
+			{
 				id: "table",
 				label: "Tables",
 				source: "packages/editor/src/table/chrome.tsx",

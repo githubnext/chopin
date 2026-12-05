@@ -493,6 +493,16 @@ describe("round trip proof", () => {
 		expect(() => room.validate('<Unknown id="x" />\n')).toThrow();
 	});
 
+	it("accepts disclosures as agents write them", () => {
+		expect(() =>
+			room.validate(
+				'<Details summary="Scenario: a customer gets 403">\n\n```gherkin\nScenario: x\n```\n\n'
+					+ "<Figure>\n\n![a](https://example.com/a.png)\n\n<Caption>c</Caption>\n\n</Figure>\n\n"
+					+ "</Details>\n",
+			)
+		).not.toThrow();
+	});
+
 	it("accepts captioned figures as agents write them", () => {
 		expect(() =>
 			room.validate(
