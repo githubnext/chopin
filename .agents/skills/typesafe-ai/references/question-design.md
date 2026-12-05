@@ -1,6 +1,9 @@
-# Designing Jev questions
+# Design Jev questions
 
-## State is evidence
+Use this reference to write or fix one question at a time. For combining several answers, see
+[Combine and evaluate Jev judgments](composition-and-evaluation.md).
+
+## Use state as evidence
 
 Supply the records, identities, relationships, policy, and current facts needed for
 the judgment. Keep relevant context together; remove unrelated history. Named fields
@@ -26,21 +29,17 @@ is not a new authorization grant. This is an engineering boundary, not a Jev cap
 
 ## Instructions and criteria
 
-Question IDs label the returned answers but never reach the underlying model. A key
-named `requests_refund` does not explain the question. State the complete judgment in
-`instructions`. Choice option names and descriptions do reach the model. Describe
-what distinguishes neighboring options, including boundaries and representative
-examples where useful. See [Choice](https://docs.typesafe.ai/primitives/choice).
+Question IDs match questions to returned answers. Don't rely on a key named
+`requests_refund` to explain the question. State the complete judgment in `instructions`.
+Include Choice option descriptions in `criteria`. Describe what distinguishes neighboring
+options, including boundaries and representative examples.
 
-Use paths that actually exist in the submitted state. For example, ask “Does
-`conversation.latest.text` ask to change `proposal`?” rather than “Does this want that?”
-Backticks aid readability; they are not a special reference-resolution mechanism.
+Refer to fields that exist in `state`. For example, ask “Does `conversation.latest.text` ask
+to change `proposal`?” rather than “Does this want that?”
 
-Use a string for a short, clear question. Structured instructions and criteria can
-carry a question, focus, examples, contrasts, or dynamically supplied records in named
-fields. Keep the same field names across Choice options so definitions are comparable.
-Check the chosen SDK or local wrapper supports this shape before using it. See
-[Advanced structure](https://docs.typesafe.ai/primitives/advanced).
+Chopin accepts a string for `instructions`, a map from option keys to strings for Choice criteria,
+and a string list for Score criteria. For Noul, omit `criteria` for Yes and No or provide the
+`true` and `false` descriptions. Put supporting examples or records in `state`.
 
 ## Match the primitive to the semantics
 
@@ -52,20 +51,17 @@ Check the chosen SDK or local wrapper supports this shape before using it. See
   [Noul](https://docs.typesafe.ai/primitives/noul).
 - **Score:** intensity or degree on ordered levels. Describe observable situations,
   not just “poor / good / great.” Each level must be interpretable on its own. With
-  three levels, the score runs from 0 to 2 and may be fractional: it is an expected
-  level, not a percentage or a discrete class. Keep comparable rubrics when ranking
-  items. Use the levels you can meaningfully distinguish, rather than stretching a
-  rubric to an arbitrary count. See [Score](https://docs.typesafe.ai/primitives/score)
-  and [Allie's explanation at 1:57:14](https://thursdai.news/ep/sep-17-2026).
+  three levels, Chopin accepts a score from `0` to `2`, including fractional values.
+  Use comparable criteria when ranking items. Choose as many levels as you can
+  distinguish in your evidence.
 
-## Request sketch: interpreting a shared document discussion
+## Example: Interpret a document discussion
 
-This original example shows question shape, not evaluated prompts or recommended
-thresholds. It uses strings supported by a simple transport wrapper.
+The following JSON object is a `JevRequest` for Chopin's `Decide` function. The example illustrates
+request shape, not evaluated question wording or thresholds:
 
 ```json
 {
-	"model": "jev-latest",
 	"state": {
 		"proposal": { "id": "p7", "text": "Export reports as CSV." },
 		"conversation": {
@@ -92,8 +88,8 @@ thresholds. It uses strings supported by a simple transport wrapper.
 }
 ```
 
-Both questions use the supplied context independently. Code can use `filtered_scope`
-on the amendment branch, check authority and freshness, and decide the next step.
+The result contains `answers.intent` and `answers.filtered_scope`. Code can use `filtered_scope`
+when `intent` selects `amend`, then check authority and freshness before acting.
 
 ## Debug the question before adding complexity
 

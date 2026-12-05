@@ -10,19 +10,23 @@ description: >
 
 # Build with TypeSafe (Jev)
 
-Jev adds small, typed semantic judgments to ordinary software: your code supplies structured state
-and questions, and Jev returns structured answers with probabilities. Keep control flow,
-permissions, arithmetic, and side effects in code, and reserve generative LLMs for open-ended prose
-or reasoning.
+Use this guide to add or refine a typed judgment in Chopin. Supply structured state and questions,
+then consume the answers in code. Keep control flow, permissions, arithmetic, and side effects in
+code. Use a text model, not this classifier workflow, for open-ended prose.
 
-## 1. Check live docs and load the right reference
+## Check the installed classifier
 
-Treat the [live documentation index](https://docs.typesafe.ai/llms.txt) as the source of truth for
-API contracts, SDKs, model IDs, limits, and cookbooks (append `.md` to links for Markdown, falling
-back to the normal HTML page if needed). Before writing integration code, read the current
-[API](https://docs.typesafe.ai/api), target [SDK](https://docs.typesafe.ai/sdk/javascript), and
-closest cookbook while preserving the repo's existing stack and transport layer. If network access
-fails, fall back to installed types and local files and note which details remain unverified.
+Chopin uses the installed Atomic classifier adapter. Before changing an integration, read
+[`decisions.ts`](../../../apps/server/src/conversation-plan/decisions.ts),
+[`jev.ts`](../../../apps/server/src/conversation-plan/jev.ts), and the
+[request tests](../../../apps/server/src/conversation-plan/decisions.test.ts). Check the installed
+adapter for provider request and response shapes. Use [TypeSafe's cookbooks](https://docs.typesafe.ai/llms.txt)
+for ideas, not to infer which fields Chopin accepts.
+
+Chopin's `Decide` boundary uses `noul` for yes/no questions. It passes `bool` to Atomic, whose
+TypeSafe adapter sends `noul` on the wire and maps the answer back. In Chopin, `DECISIONS_MODEL`
+selects a classifier by `provider/id`. If you set `JEV_API_KEY` or `TYPESAFE_API_KEY` without a model
+selection, Chopin defaults to `typesafe/jev-latest`. Keep provider keys in the server environment.
 
 Read only the local reference that matches your current task:
 
@@ -32,7 +36,7 @@ Read only the local reference that matches your current task:
   shared state, extraction/retrieval/routing patterns, interpreting confidence, designing held-out
   evaluations, and agent cache economics.
 
-## 2. Pick the right integration shape
+## Choose the integration pattern
 
 Start from the user-facing behavior. Put semantic judgment in Jev and leave deterministic lookups,
 math, authorization checks, and actions in code. When the user is exploring options, propose 2–3
@@ -47,44 +51,42 @@ concrete patterns tailored to their goal.
 | Check another model's work | Verify specific claims against supplied evidence; escalate low-confidence or conflicting items | [Citation checks](https://docs.typesafe.ai/cookbooks/citation_check), [extraction cascade](https://docs.typesafe.ai/cookbooks/sde_cascade)                       |
 | Guide an app or agent      | Choose bounded actions from explicit current state, goals, and stop conditions                 | [Skill suggestion](https://docs.typesafe.ai/cookbooks/skill_suggestion)                                                                                          |
 
-## 3. Design clean judgments
+## Design the questions
 
 | What the answer means     | Primitive                                            | How to interpret the output                                          |
 | ------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------- |
 | One of a closed set       | [Choice](https://docs.typesafe.ai/primitives/choice) | Selected option plus probability distribution over competing options |
-| Whether a condition holds | [Noul](https://docs.typesafe.ai/primitives/noul)     | Probability of yes; values near `0.5` mean uncertainty, not "medium" |
-| Degree along a scale      | [Score](https://docs.typesafe.ai/primitives/score)   | Probability-weighted position across ordered, concrete level rubrics |
+| Whether a condition holds | [Noul](https://docs.typesafe.ai/primitives/noul)     | Probability of yes; `0.5` is not a middle category                   |
+| Degree along a scale      | [Score](https://docs.typesafe.ai/primitives/score)   | Numeric position on an ordered scale, which can be fractional        |
 
 Follow these design rules so the model sees everything it needs without hidden assumptions:
 
-- **Carry the full meaning in `instructions` and `criteria`.** Question keys (IDs) only label the
-  response JSON—they are never sent to the model, so a key like `requests_refund` tells the model
-  nothing.
-- **Supply concrete, connected evidence in named JSON fields.** Reference real paths from `state`
-  (such as `ticket.messages[0].text`) when they disambiguate the target. Use plain strings for
-  simple questions, and structured objects/arrays when definitions or contrasting examples help.
+- **Carry the full meaning in `instructions` and `criteria`.** Question keys match answers to
+  questions. Don't rely on a key like `requests_refund` to explain the question.
+- **Supply concrete evidence in `state`.** Refer to fields such as `ticket.messages[0].text` when
+  they identify the target. In Chopin, write `instructions` as a string. Put supporting definitions
+  and examples in `state` when useful.
 - **Ask one coherent semantic judgment per question.** Split dimensions you may threshold or reuse
   independently, while keeping the surrounding context needed to interpret meaning (single-purpose
   does not mean context-free—bounded action selection and contextual intent are valid). Include a
   `none` or no-match option whenever inputs may not fit, check candidate coverage, and describe
   each `Score` level with observable criteria that stand on their own.
 
-## 4. Compose, threshold, and verify
+## Combine and verify judgments
 
-- **Batch independent questions over shared state.** Questions in one request cannot see one
-  another's answers, so include speculative branch questions with explicit premises (for example,
-  "Assuming this describes a bug…") and let code read only the applicable branch. Send a second
-  request only when an earlier answer changes the retrieved evidence or candidate set. Measure
-  token cost and latency.
+- **Batch questions that can use the same state.** Ask each question without relying on another
+  answer in the batch. If an earlier answer changes the evidence or candidate set, send a second
+  request. Measure token use and latency.
 - **Keep raw judgments separate from policy.** Store raw probabilities and scores so thresholds or
   weights can change without re-running inference. Remember what each signal means:
-  - `Choice`/`Score` confidence summarizes distribution sharpness, not workflow correctness.
+  - `Choice` and `Score` return `confidence` in `[0, 1]`. Don't use it as a probability that the
+    workflow is correct.
   - A weighted preference score cannot replace an explicit veto rule.
   - Typed JSON guarantees schema shape, never factual truth or user authorization.
 - **Evaluate and pin before shipping.** Tune definitions and thresholds on representative labeled
   examples (including ambiguous, no-match, and paraphrased cases), then validate on held-out data.
-  Pin an evaluated model version whenever thresholds matter, log the resolved model ID, and treat
-  cookbook thresholds or benchmarks as dated examples. Keep API keys server-side in web apps.
+  Use an evaluated model ID when thresholds matter. Record the configured model ID, and don't
+  present a moving alias as a resolved provider version. Treat cookbook thresholds as examples.
 - **Debug systematically.** When a judgment misses, inspect the exact submitted `state`,
   `instructions`, `criteria`, candidates, probability distribution, downstream policy, and actual
   outcome to separate missing evidence, question ambiguity, model error, composition bugs, and
