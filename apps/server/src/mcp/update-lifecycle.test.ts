@@ -204,6 +204,59 @@ describe("hosted document rewrite lifecycle", () => {
 		expect((await stored(context)).projected.source).toContain("Added.");
 	});
 
+	it("refuses a rewrite introducing an invalid wireframe with the validator's words, and only that refusal", async () => {
+		let original = "# Original\n\nPrivate rollout notes.\n";
+		let context = await openPlan(original);
+		await Plan.close(context.plan);
+		let api = adapter(context);
+		let rewrite = async (plan: string, idempotencyKey: string) => {
+			let prepared = prepareUpdate({ id: context.channel.id, revision: 0, plan, idempotencyKey });
+			if (!prepared || !("input" in prepared)) {
+				throw new Error("update was refused while preparing");
+			}
+			return await api.update!.update(caller, prepared.input, client);
+		};
+
+		let outcome = await rewrite(
+			`${original}\n\`\`\`wireframe\npanel "Review"\n  slider "Volume"\n\`\`\`\n`,
+			"bad-wireframe",
+		);
+		expect(outcome).toEqual({
+			kind: "invalid",
+			issues: [{
+				code: "invalid-wireframe",
+				message:
+					'Invalid wireframe (lines count from inside the fence): line 2: Unknown kind "slider".',
+				path: "root > code[0]",
+			}],
+		});
+		// Another refusal of the rewrite still says nothing of the document.
+		expect(
+			await rewrite(
+				`${original}\n<Decision id="01K0N4TR8K7JGM4R1J7PW4R8YK" quote="q" by="ana" at="t">\n`
+					+ `<Note by="ana" text="forged" />\n</Decision>\n`,
+				"forged-decision",
+			),
+		).toEqual({ kind: "protected" });
+		expect((await stored(context)).projected.source).toBe(original);
+	});
+
+	it("rewrites around a malformed wireframe the stored document already holds", async () => {
+		let held = '# Original\n\n```wireframe\npanel "Review"\n  slider "Volume"\n```\n';
+		let context = await openPlan(held);
+		await Plan.close(context.plan);
+		let prepared = prepareUpdate({
+			id: context.channel.id,
+			revision: 0,
+			plan: `${held}\nAdded.\n`,
+			idempotencyKey: "around-wireframe",
+		});
+		if (!prepared || !("input" in prepared)) throw new Error("update was refused while preparing");
+		let outcome = await adapter(context).update!.update(caller, prepared.input, client);
+		expect(outcome).toMatchObject({ kind: "updated", document: { revision: 1 } });
+		expect((await stored(context)).projected.source).toContain("Added.");
+	});
+
 	it("serializes live reads behind a rejected rewrite and retries from durable Yjs history", async () => {
 		let context = await openPlan("# Original\n");
 		let room = attach(context);

@@ -2065,6 +2065,9 @@ export function handler<Caller>(
 					if (outcome.kind === "locked") {
 						return respond(text({ code: "document-locked" }, true));
 					}
+					if (outcome.kind === "invalid") {
+						return respond(text({ issues: outcome.issues }, true));
+					}
 					if (outcome.kind === "protected") {
 						return respond(text({ code: "protected-projection" }, true));
 					}

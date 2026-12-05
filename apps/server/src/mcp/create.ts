@@ -13,6 +13,7 @@ import {
 	validate,
 } from "@chopin/dialect";
 
+import { introducedFenceIssue } from "../plan/edit";
 import * as room from "../plan/room";
 
 import type { Issue } from "@chopin/dialect";
@@ -222,14 +223,17 @@ export function prepare(
 	if (!input) return undefined;
 	let prepared = canonical(input.plan);
 	if ("issues" in prepared) return prepared;
-	// A new document has no stored links to spare from the newer URL rules.
-	// Updates go through `edit.replace`, which judges against what is stored.
+	// A new document has no stored links or fences to spare from the newer URL rules and the fence
+	// validators. Updates go through `edit.replace`, which judges against what is stored.
+	let children = parse(prepared.source).children;
 	try {
-		assertIntroducedUrls([], parse(prepared.source).children);
+		assertIntroducedUrls([], children);
 	} catch (err) {
 		if (err instanceof PlanValidationError) return { issues: err.issues };
 		throw err;
 	}
+	let fence = introducedFenceIssue([], children);
+	if (fence) return { issues: [fence] };
 	return {
 		input: {
 			...input,

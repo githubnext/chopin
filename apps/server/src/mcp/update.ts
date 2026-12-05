@@ -85,6 +85,8 @@ export type UpdateDocument<Caller> = {
 		| { kind: "revision-conflict"; revision: number }
 		| { kind: "locked" }
 		| { kind: "protected" }
+		/** A fence the rewrite introduced that its language's validator refused. */
+		| { kind: "invalid"; issues: Issue[] }
 		| { kind: "archived" }
 		| { kind: "forbidden" }
 		| { kind: "unavailable" }
