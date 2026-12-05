@@ -1026,7 +1026,7 @@ ${
 	 */
 	async function spend(proof: DPoPProof | undefined): Promise<Response | undefined> {
 		if (!proof) return undefined;
-		let stale = () => clock() > proof.validUntil;
+		let stale = () => clock() >= proof.validUntil;
 		if (stale()) return oauthError("invalid_dpop_proof", STALE);
 		if (!await storage.oauth.spendProof(proof.digest, proof.rememberUntil)) {
 			return oauthError("invalid_dpop_proof", "This DPoP proof was used before; make a new one");

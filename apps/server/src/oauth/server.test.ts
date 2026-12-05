@@ -3131,11 +3131,14 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 			["htm", proof(key, now, { htm: "GET" })],
 			["htu path", proof(key, now, { htu: `${ORIGIN}/oauth/authorize` })],
 			["htu origin", proof(key, now, { htu: "https://elsewhere.test/oauth/token" })],
-			["iat old", proof(key, now, { iat: seconds - 301 })],
+			["iat old", proof(key, now, { iat: seconds - 300 })],
 			["iat ahead", proof(key, now, { iat: seconds + 301 })],
 			["iat missing", proof(key, now, { iat: undefined })],
 			["jti missing", proof(key, now, { jti: undefined })],
 			["jti long", proof(key, now, { jti: "j".repeat(257) })],
+			["jti empty", proof(key, now, { jti: "" })],
+			["htu not a URL", proof(key, now, { htu: "::" })],
+			["over 4 KB", proof(key, now, { note: "n".repeat(4_096) })],
 			["typ", proof(key, now, {}, { typ: "JWT" })],
 			["jwk missing", proof(key, now, {}, { jwk: undefined })],
 			["private jwk", proof(key, now, {}, { jwk: privateJwk })],
@@ -3195,6 +3198,19 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 			}),
 		);
 		expect(fine.status).toBe(200);
+		// The edges themselves: just under five minutes old, five minutes ahead, and a jti of 256
+		// characters. Five minutes old is too old: the window ends before it.
+		let latest = ((await fine.json()) as { refresh_token: string }).refresh_token;
+		for (let claims of [{ iat: seconds - 299 }, { iat: seconds + 300 }, { jti: "j".repeat(256) }]) {
+			let edge = await handle(
+				"/oauth/token",
+				form({ grant_type: "refresh_token", client_id: clientId, refresh_token: latest }, {
+					dpop: await proof(key, now, claims),
+				}),
+			);
+			expect([claims, edge.status]).toEqual([claims, 200]);
+			latest = ((await edge.json()) as { refresh_token: string }).refresh_token;
+		}
 	});
 
 	it("binds Ed25519 keys under either algorithm name", async () => {
@@ -3369,5 +3385,72 @@ describe("refresh tokens bound to a client's key with DPoP", () => {
 		);
 		expect(await again.json()).toMatchObject({ error: "invalid_grant" });
 		expect((await mcp(tokens.access_token, LIST)).status).toBe(401);
+	});
+
+	it("refuses an Ed25519 key anyone can sign for: a point of small order, or one not encoded canonically", async () => {
+		let { register, connect, refresh, clock } = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		let encoded = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+		// The identity point: a zero signature over any message checks against it.
+		let identity = "0100000000000000000000000000000000000000000000000000000000000000";
+		for (
+			let x of [
+				identity,
+				"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+				"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+			]
+		) {
+			let forged = [
+				encoded({
+					alg: "Ed25519",
+					typ: "dpop+jwt",
+					jwk: { kty: "OKP", crv: "Ed25519", x: Buffer.from(x, "hex").toString("base64url") },
+				}),
+				encoded({
+					jti: crypto.randomUUID(),
+					htm: "POST",
+					htu: `${ORIGIN}/oauth/token`,
+					iat: Math.floor(clock.now.getTime() / 1_000),
+				}),
+				Buffer.concat([Buffer.from(identity, "hex"), Buffer.alloc(32)]).toString("base64url"),
+			].join(".");
+			let refused = await refresh(clientId, tokens.refresh_token, { dpop: forged });
+			expect([x, await refused.json()]).toMatchObject([x, { error: "invalid_dpop_proof" }]);
+		}
+	});
+
+	it("refuses a proof from the moment its window closes, before the store forgets it", async () => {
+		let { register, connect, refresh, storage, clock } = setup();
+		let clientId = await register();
+		let key = await proofKey();
+		let tokens = await connect(clientId, undefined, { dpop: await proof(key, clock.now) });
+		let made = Math.floor(clock.now.getTime() / 1_000);
+		clock.advance(made * 1_000 + 5 * 60_000 - clock.now.getTime() - 1);
+		let last = await refresh(clientId, tokens.refresh_token, {
+			dpop: await proof(key, clock.now, { iat: made }),
+		});
+		expect(last.status).toBe(200);
+		clock.advance(1);
+		let closed = await refresh(clientId, tokens.refresh_token, {
+			dpop: await proof(key, clock.now, { iat: made }),
+		});
+		expect(await closed.json()).toMatchObject({ error: "invalid_dpop_proof" });
+		// The store forgets a used proof a minute after its window closes, so a server whose clock is
+		// up to a minute behind the one that sweeps still refuses it, right up to the boundary.
+		let used = await proof(key, clock.now);
+		let rotated =
+			(await (await refresh(clientId, tokens.refresh_token, { dpop: used })).json()) as {
+				refresh_token: string;
+			};
+		let closes = Math.floor(clock.now.getTime() / 1_000) * 1_000 + 5 * 60_000;
+		for (let [swept, at] of [[closes + 60_000 - 1, closes - 1], [closes + 60_000, closes]]) {
+			await storage.oauth.sweep(new Date(swept!));
+			clock.advance(at! - clock.now.getTime());
+			let again = await refresh(clientId, rotated.refresh_token, { dpop: used });
+			expect([at! - closes, await again.json()]).toMatchObject([at! - closes, {
+				error: "invalid_dpop_proof",
+			}]);
+		}
 	});
 });
