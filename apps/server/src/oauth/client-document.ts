@@ -238,7 +238,10 @@ export function freshFor(headers: Headers, received: number, sent = received): n
 	let directives = new Map<string, string | undefined>();
 	for (let part of (headers.get("cache-control") ?? "").toLowerCase().split(",")) {
 		let [name, value] = part.split("=", 2).map(each => each.trim());
-		if (name) directives.set(name, value?.replace(/^"(.*)"$/, "$1"));
+		if (!name) continue;
+		// A lifetime given twice can't be trusted either way: stale (RFC 9111 4.2.1).
+		if ((name === "max-age" || name === "s-maxage") && directives.has(name)) return 0;
+		directives.set(name, value?.replace(/^"(.*)"$/, "$1"));
 	}
 	if (directives.has("no-store") || directives.has("no-cache") || directives.has("private")) {
 		return 0;
