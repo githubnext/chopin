@@ -69,6 +69,8 @@ import { MachinePlanners } from "../harness/remote/machine-planners";
 import { launchIssuers, registerIssuers } from "../machine-issuers";
 import { repositoryStoreName } from "../machine-store/names";
 import { RepositoryStores } from "../machine-store/repositories";
+import { fakeSnapshotStore } from "../snapshot-store/fake-azure.test-fixtures";
+import type { SnapshotStore } from "../snapshot-store/store";
 import { storedMachineMay } from "../testing/machine-may";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -146,6 +148,10 @@ async function setup(
 		/** Whether Chopin's OAuth authorization server is served, with token exchange. */
 		oauth?: boolean;
 		plannerNotice?: (documentId: string, text: string) => void;
+		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
+		snapshotStore?: SnapshotStore;
+		/** Posts an operator's line in a document's Chat (`POST /api/pool/notices`). */
+		operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -2458,6 +2464,81 @@ test("a pool status token reads the pool's machines and nothing else, until revo
 	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
 });
 
+test("a pool machine's probe credential reaches only its own scratch prefix, and a person's machine gets none", async () => {
+	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore() });
+	let paired = await context.pairPool();
+	let answer = await context.request(
+		"/api/connector/snapshot-probe",
+		{},
+		undefined,
+		paired.machineToken,
+		POOL_LINUX,
+	);
+	expect(answer.status).toBe(200);
+	let grant = await answer.json() as { url: string; credential: { type: string; sas: string } };
+	expect(grant.url).toBe(
+		`https://chopinsnap.blob.core.windows.net/snapshots/_probe/${paired.machine}`,
+	);
+	let sas = new URLSearchParams(grant.credential.sas);
+	expect([grant.credential.type, sas.get("sp"), sas.get("sr"), sas.get("sdd")]).toEqual([
+		"azure-sas",
+		"rcw",
+		"d",
+		"2",
+	]);
+	let laptop = await context.personal();
+	expect(
+		(await context.request("/api/connector/snapshot-probe", {}, undefined, laptop.machineToken))
+			.status,
+	).not.toBe(200);
+	let without = await setup();
+	let pool = await without.pairPool();
+	expect(
+		(await without.request("/api/connector/snapshot-probe", {}, undefined, pool.machineToken))
+			.status,
+	).toBe(404);
+});
+
+test("an operator's notice is posted once in each listed document that is still there, and nobody else may post one", async () => {
+	let posted: Array<[string, { id: string; text: string }]> = [];
+	let seen = new Set<string>();
+	let context = await setup(undefined, {
+		operators: ["alice"],
+		operatorNotice: async (documentId, notice) => {
+			if (seen.has(notice.id)) return;
+			seen.add(notice.id);
+			posted.push([documentId, notice]);
+		},
+	});
+	let kept = await context.document();
+	let archived = await context.document();
+	await context.storage.channels.archive({
+		id: archived,
+		now: new Date(),
+		lease: await testLease(context.storage),
+	});
+	let body = {
+		id: "machines-2026-12",
+		text: "Chopin updates its machines on 12 December 2026, 06:00 UTC.",
+		documents: [kept, archived, "gone"],
+	};
+	let notice = () =>
+		send(context, "POST", "/api/pool/notices", { body, cookie: context.alice.cookie });
+	let first = await notice();
+	expect(first.status).toBe(200);
+	expect(await first.json()).toEqual({
+		documents: { [kept]: "posted", [archived]: "skipped", gone: "skipped" },
+	});
+	expect((await notice()).status).toBe(200);
+	expect(posted).toEqual([[kept, { id: `operator:machines-2026-12:${kept}`, text: body.text }]]);
+	let refused = await send(context, "POST", "/api/pool/notices", {
+		body,
+		cookie: context.bob.cookie,
+	});
+	expect(refused.status).toBe(403);
+	expect(posted).toHaveLength(1);
+});
+
 test("an operator revokes a pool machine and sets a person's caps; its token is refused after", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
@@ -3737,6 +3818,8 @@ const CONNECTOR_ROUTES = {
 	"POST /api/connector/machine-store": "probe",
 	"POST /api/connector/repository-store": "probe",
 	"POST /api/connector/repository-store/end": "only ends a login",
+	"POST /api/connector/snapshot-store": "probe",
+	"POST /api/connector/snapshot-probe": "probe",
 	"GET /api/connector/machines": "no machine token: a person's browser",
 } as const;
 
@@ -3782,6 +3865,7 @@ test("every connector route writes or hands back what a machine's token asks for
 			app,
 			machineStores,
 			implementations: () => noBuilds(),
+			snapshotStore: fakeSnapshotStore(),
 			repositoryStores: {
 				// As the store does, a run's login goes out only once its last check passes, and ends if
 				// that check doesn't.
@@ -4042,6 +4126,18 @@ test("every connector route writes or hands back what a machine's token asks for
 				)
 					.toBe(200);
 				await refused("/api/connector/machine-store", {}, paired);
+			},
+		},
+		"POST /api/connector/snapshot-probe": {
+			"{}": async () => {
+				await refused("/api/connector/snapshot-probe", {});
+			},
+		},
+		"POST /api/connector/snapshot-store": {
+			"{planner}": async () => {
+				let paired = await fresh();
+				let { token: planner } = await plannerCredential(paired);
+				await refused("/api/connector/snapshot-store", { planner }, paired);
 			},
 		},
 		"POST /api/connector/repository-store": {

@@ -11,6 +11,8 @@ import { delimiter, join } from "node:path";
 
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
+import { snapshotStoreConfig } from "./snapshot-store/store";
+import type { SnapshotStoreConfig } from "./snapshot-store/store";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
 import { POOL_RUNNER_RELEASE_MINUTES, POOL_RUNNER_RELEASE_MS } from "./experiments/runner-machine";
@@ -140,6 +142,8 @@ export type Config = {
 	/** Durable service storage. */
 	storage: StorageConfig;
 	machineStore?: MachineStoreConfig;
+	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
+	snapshotStore?: SnapshotStoreConfig;
 	/** GitHub identity and short-lived OAuth attempt encryption. */
 	auth: AuthConfig;
 };
@@ -400,6 +404,20 @@ function connectorVersion() {
 	return version;
 }
 
+/**
+ * Where pool Planners save their files (`SNAPSHOT_STORE_URL`), or nowhere: a setting Chopin can't use
+ * turns snapshots off with one log line saying why, and Chopin starts all the same.
+ */
+function snapshotStore(): { snapshotStore?: SnapshotStoreConfig } {
+	try {
+		let store = snapshotStoreConfig(process.env);
+		return store ? { snapshotStore: store } : {};
+	} catch (error) {
+		console.error(`chopin: snapshots are off: ${(error as Error).message}`);
+		return {};
+	}
+}
+
 export function load(): Config {
 	let agent = process.env.AGENT !== "off";
 	let backgroundJobs = process.env.BACKGROUND_JOBS !== "off";
@@ -509,6 +527,7 @@ export function load(): Config {
 		handover: handover(),
 		storage: storage(),
 		machineStore: machineStoreConfig(process.env),
+		...snapshotStore(),
 		auth: loadAuth(serverPort, selection.host),
 	};
 }
@@ -554,6 +573,9 @@ export function describe(config: Config): string {
 		config.machineStore
 			? `machine store: ${new URL(config.machineStore.url).host}`
 			: "machine store: off",
+		config.snapshotStore
+			? `snapshot store: ${new URL(config.snapshotStore.url).host}`
+			: "snapshot store: off",
 	];
 	// One setting per line, so the log never needs a separator glyph.
 	return [`chopin http://${config.host}:${config.port}`, ...parts.map(part => `  ${part}`)]
