@@ -1083,8 +1083,9 @@ ${
 			if (asked?.some(value => !grant.scopes.includes(value))) {
 				return oauthError("invalid_scope", "A refresh can't add scopes the person didn't approve");
 			}
-			// Scopes named, but none Chopin knows: the least a grant holds, as at authorization.
-			let scopes = scope === undefined ? grant.scopes : granted(asked!.join(" "));
+			// Scopes named, but none Chopin knows: the least a grant holds at its resource, as at
+			// authorization. The agent link's grants hold their one scope whatever is named.
+			let scopes = scope === undefined ? grant.scopes : scopesAt(grant.resource, asked!.join(" "));
 			if (!standing(grant, now)) {
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The grant has expired; sign in again");
@@ -1249,21 +1250,35 @@ ${
 		return new Response(response.body, { status: response.status, headers });
 	}
 
-	/** Each browser login's user codes that matched nothing waiting, by when. */
-	let wrongCodes = new Map<string, number[]>();
-	function wrongCodesOf(sessionId: string): number[] {
+	/**
+	 * Each browser login's user code lookups in the last ten minutes, by when, less those that matched
+	 * a sign-in waiting. A lookup takes its place before it reads storage and gives it back once it
+	 * matched, so lookups made at once can't pass the bound together.
+	 */
+	let codeLookups = new Map<string, number[]>();
+	function lookupsOf(sessionId: string): number[] {
 		let since = clock().getTime() - WRONG_CODES_WINDOW_MS;
-		let recent = (wrongCodes.get(sessionId) ?? []).filter(time => time > since);
-		if (recent.length) wrongCodes.set(sessionId, recent);
-		else wrongCodes.delete(sessionId);
+		let recent = (codeLookups.get(sessionId) ?? []).filter(time => time > since);
+		if (recent.length) codeLookups.set(sessionId, recent);
+		else codeLookups.delete(sessionId);
 		return recent;
 	}
-	function wrongCode(sessionId: string): void {
-		// Keeps the map bounded: logins with no recent wrong code are dropped first.
-		if (wrongCodes.size > 10_000) {
-			for (let id of wrongCodes.keys()) wrongCodesOf(id);
+	/** A place for one more lookup by `sessionId`, or undefined once its five are taken. */
+	function reserveLookup(sessionId: string): { at: number } | undefined {
+		// Keeps the map bounded: logins with no recent lookup are dropped first.
+		if (codeLookups.size > 10_000) {
+			for (let id of codeLookups.keys()) lookupsOf(id);
 		}
-		wrongCodes.set(sessionId, [...wrongCodesOf(sessionId), clock().getTime()]);
+		let recent = lookupsOf(sessionId);
+		if (recent.length >= WRONG_CODES_ALLOWED) return undefined;
+		let place = { at: clock().getTime() };
+		codeLookups.set(sessionId, [...recent, place.at]);
+		return place;
+	}
+	function giveBackLookup(sessionId: string, place: { at: number }): void {
+		let recent = codeLookups.get(sessionId) ?? [];
+		let index = recent.indexOf(place.at);
+		if (index >= 0) recent.splice(index, 1);
 	}
 
 	function codeEntryPage(typed: string | undefined, problemText?: string, status = 200): Response {
@@ -1280,8 +1295,21 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 		return page("Connect a device to Chopin", body, status, [origin]);
 	}
 
-	/** The consent token of a device approval: this login, this request, exactly as it was asked. */
-	function deviceConsentToken(sessionId: string, waiting: OAuthDeviceRecord): string {
+	/**
+	 * What a device consent page carries. `consent` ties this login to the code it looked up and is
+	 * checked before anything is read, so a decision can't look up codes its login never entered;
+	 * `request` ties it to exactly the request the page showed, checked once that is read.
+	 */
+	function deviceConsentToken(sessionId: string, code: string): string {
+		return createHmac("sha256", consentKey).update(JSON.stringify(["device-code", sessionId, code]))
+			.digest("base64url");
+	}
+	function tokenMatches(expected: string, presented: string | undefined): boolean {
+		let wanted = Buffer.from(expected);
+		let actual = Buffer.from(presented ?? "");
+		return actual.length === wanted.length && timingSafeEqual(actual, wanted);
+	}
+	function deviceRequestToken(sessionId: string, waiting: OAuthDeviceRecord): string {
 		return createHmac("sha256", consentKey).update(JSON.stringify([
 			"device",
 			sessionId,
@@ -1311,7 +1339,10 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 <form method="post" action="/oauth/device/decide">
 <input type="hidden" name="user_code" value="${escaped(code)}">
 <input type="hidden" name="consent" value="${
-			escaped(deviceConsentToken(authenticated.session.id, waiting))
+			escaped(deviceConsentToken(authenticated.session.id, code))
+		}">
+<input type="hidden" name="request" value="${
+			escaped(deviceRequestToken(authenticated.session.id, waiting))
 		}">
 <button type="submit" name="decision" value="deny">Cancel</button>
 <button type="submit" name="decision" value="approve" class="primary">Approve</button>
@@ -1415,7 +1446,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			if (posted instanceof Response) return posted;
 			let { authenticated, form } = posted;
 			let sessionId = authenticated.session.id;
-			if (wrongCodesOf(sessionId).length >= WRONG_CODES_ALLOWED) {
+			let place = reserveLookup(sessionId);
+			if (!place) {
 				return problem(
 					"Too many codes didn't match",
 					"Wait ten minutes, then enter the code your device shows now.",
@@ -1424,8 +1456,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			}
 			let typed = single(form, "user_code");
 			let found = await waitingFor(typed);
-			if (!found) {
-				wrongCode(sessionId);
+			if (found) giveBackLookup(sessionId, place);
+			else {
 				return codeEntryPage(
 					typed,
 					"That code doesn't match a sign-in waiting here, or it has expired. Check it, or start again on your device for a new one.",
@@ -1440,27 +1472,34 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			let posted = await devicePoster(request);
 			if (posted instanceof Response) return posted;
 			let { authenticated, form } = posted;
-			let found = await waitingFor(single(form, "user_code"));
-			let consent = single(form, "consent");
+			let sessionId = authenticated.session.id;
+			let notShown = () =>
+				problem(
+					"This approval has expired",
+					"Approving needs the page Chopin showed this browser. Open the address your device shows again.",
+					403,
+				);
 			let stale = () =>
 				problem(
 					"This sign-in can't be decided any more",
 					"It expired, or it was already approved or cancelled. Start again on your device.",
 				);
+			// Before anything is read: only a code this login looked up through the bounded page is
+			// decided here, and any other is answered the same whether or not such a code is waiting.
+			let code = normalUserCode(single(form, "user_code") ?? "");
+			if (!code || !tokenMatches(deviceConsentToken(sessionId, code), single(form, "consent"))) {
+				return notShown();
+			}
+			let found = await waitingFor(code);
 			if (!found) return stale();
 			let { waiting } = found;
-			let expected = Buffer.from(deviceConsentToken(authenticated.session.id, waiting));
-			let actual = Buffer.from(consent ?? "");
-			if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
-				return problem(
-					"This approval has expired",
-					"Approving needs the page Chopin showed this browser. Open the address your device shows again.",
-					403,
-				);
+			if (!tokenMatches(deviceRequestToken(sessionId, waiting), single(form, "request"))) {
+				return notShown();
 			}
 			let now = clock();
 			if (single(form, "decision") !== "approve") {
-				await storage.oauth.denyDevice(waiting.deviceHash, now);
+				// A cancel that came after another decision, or after the expiry, changed nothing.
+				if (!await storage.oauth.denyDevice(waiting.deviceHash, now)) return stale();
 				return page(
 					"Cancelled",
 					`<h1>Cancelled</h1><p>${

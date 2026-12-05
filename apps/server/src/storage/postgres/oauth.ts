@@ -37,6 +37,9 @@ type GrantRow = {
 	endedAt: Date | string | null;
 };
 
+/** The advisory lock device sign-ins start under, so the waiting cap holds across processes. */
+const DEVICE_START_LOCK = 2_043_237_435;
+
 type DeviceRow = {
 	deviceHash: Uint8Array;
 	userCode: Uint8Array;
@@ -342,24 +345,28 @@ export class PostgresOAuthStore implements OAuthStore {
 	}
 
 	startDevice(request: OAuthDeviceRecord, limit: number) {
-		return this.run("store a device authorization", async () => {
-			// One statement: the count and the insert see the same rows, so this process can't pass
-			// the limit by itself. Two processes at once may each add one past it.
-			let rows = await this.sql<{ deviceHash: Uint8Array }[]>`
-				INSERT INTO oauth_device_requests (
-					device_hash, user_code, client_id, client_name, resource, scopes, created_at,
-					expires_at, interval_seconds
-				)
-				SELECT ${request.deviceHash}, ${request.userCode}, ${request.clientId},
-					${request.clientName}, ${request.resource}, ${request.scopes}::text[],
-					${request.createdAt}, ${request.expiresAt}, ${request.intervalSeconds}
-				WHERE (
-					SELECT count(*) FROM oauth_device_requests WHERE expires_at > ${request.createdAt}
-				) < ${limit}
-				RETURNING device_hash AS "deviceHash"
-			`;
-			return rows.length > 0;
-		});
+		return this.run("store a device authorization", () =>
+			this.sql.begin(async sql => {
+				// Device sign-ins start one at a time across every process on this database, so `limit`
+				// holds exactly: the count and the insert see the same rows.
+				await sql`SELECT pg_advisory_xact_lock(${DEVICE_START_LOCK})`;
+				let [waiting] = await sql<{ count: number }[]>`
+					SELECT count(*)::int AS count FROM oauth_device_requests
+					WHERE expires_at > ${request.createdAt}
+				`;
+				if (waiting!.count >= limit) return false;
+				await sql`
+					INSERT INTO oauth_device_requests (
+						device_hash, user_code, client_id, client_name, resource, scopes, created_at,
+						expires_at, interval_seconds
+					) VALUES (
+						${request.deviceHash}, ${request.userCode}, ${request.clientId}, ${request.clientName},
+						${request.resource}, ${request.scopes}::text[], ${request.createdAt},
+						${request.expiresAt}, ${request.intervalSeconds}
+					)
+				`;
+				return true;
+			}));
 	}
 
 	device(deviceHash: Uint8Array) {

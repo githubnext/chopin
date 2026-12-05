@@ -2340,7 +2340,7 @@ describe("the device authorization grant and the agent link resource", () => {
 		// The code the address brought fills the form; the page itself carries it in no address.
 		expect(await page.text()).toContain(`value="${started.user_code}"`);
 		let fields = await device.lookUp(cookie, started.user_code.toLowerCase().replace("-", " "));
-		expect(Object.keys(fields).toSorted()).toEqual(["consent", "user_code"]);
+		expect(Object.keys(fields).toSorted()).toEqual(["consent", "request", "user_code"]);
 		expect((await device.decide(cookie, fields, "approve")).status).toBe(200);
 
 		harness.clock.advance(10_000);
@@ -2380,6 +2380,98 @@ describe("the device authorization grant and the agent link resource", () => {
 		expect(late.status).toBe(400);
 		expect(await (await device.poll(clientId, started.device_code)).json())
 			.toMatchObject({ error: "access_denied" });
+	});
+
+	it("tells a person their cancel changed nothing when another browser decided first", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let alice = await device.signInAt(started.verification_uri_complete);
+		let aliceFields = await device.lookUp(alice.cookie, started.user_code);
+		let other = await device.signInAt(started.verification_uri_complete);
+		let otherFields = await device.lookUp(other.cookie, started.user_code);
+		expect((await device.decide(other.cookie, otherFields, "approve")).status).toBe(200);
+		let late = await device.decide(alice.cookie, aliceFields, "deny");
+		expect(late.status).toBe(400);
+		expect(await late.text()).toContain("can&#39;t be decided any more");
+		harness.clock.advance(5_000);
+		expect((await device.poll(clientId, started.device_code)).status).toBe(200);
+	});
+
+	it("answers a decision without this login's consent the same, whether or not its code is waiting", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let answers: string[] = [];
+		for (let userCode of [started.user_code, "BBBB-BBBB"]) {
+			let response = await device.decide(cookie, {
+				user_code: userCode,
+				consent: "made-up",
+				request: "made-up",
+			}, "approve");
+			answers.push(`${response.status} ${await response.text()}`);
+		}
+		expect(answers[0]).toStartWith("403 ");
+		expect(answers[1]).toBe(answers[0]!);
+		expect(await (await device.poll(clientId, started.device_code)).json())
+			.toMatchObject({ error: "authorization_pending" });
+	});
+
+	it("counts code lookups made at once against the same five", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let started = await device.start(await device.registerDevice());
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let statuses = await Promise.all(
+			Array.from(
+				{ length: 12 },
+				() =>
+					harness.handle(
+						"/oauth/device",
+						form({ user_code: "BBBB-BBBB" }, { cookie, origin: ORIGIN }),
+					).then(
+						response => response.status,
+					),
+			),
+		);
+		expect(statuses.filter(status => status === 400)).toHaveLength(5);
+		expect(statuses.filter(status => status === 429)).toHaveLength(7);
+	});
+
+	it("keeps an agent link grant's scope through a refresh that names it, or names nothing", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		let first = await device.connected(clientId);
+		let named = await harness.handle(
+			"/oauth/token",
+			form({
+				grant_type: "refresh_token",
+				client_id: clientId,
+				refresh_token: first.refresh_token,
+				scope: "planner:attach",
+			}),
+		);
+		expect(named.status).toBe(200);
+		let narrowed = (await named.json()) as {
+			access_token: string;
+			refresh_token: string;
+			scope: string;
+		};
+		expect(narrowed.scope).toBe("planner:attach");
+		expect((await harness.auth.oauth!.accept(narrowed.access_token, AGENT))?.scopes).toEqual([
+			"planner:attach",
+		]);
+		expect((await harness.mcp(narrowed.access_token, LIST)).status).toBe(401);
+		let plain = await harness.refresh(clientId, narrowed.refresh_token);
+		let kept = (await plain.json()) as { access_token: string; scope: string };
+		expect(kept.scope).toBe("planner:attach");
+		expect((await harness.auth.oauth!.accept(kept.access_token, AGENT))?.scopes).toEqual([
+			"planner:attach",
+		]);
 	});
 
 	it("expires a code after ten minutes: nobody can approve it, and polling says so", async () => {

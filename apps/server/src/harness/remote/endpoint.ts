@@ -450,7 +450,38 @@ export function agentLink(
 			? await machine.planners.granted(machine, document)
 				?? await machine.planners.locate(machine, document)
 			: await locateDocument(auth, caller, document);
+	let agentResource = auth.oauth?.agent.resource;
+	/**
+	 * Whether the grant a Chopin-issued token rests on still stands, for the same person and with its
+	 * scope, read from storage now; the person's held login's current GitHub token becomes the
+	 * caller's. `admitted` also checks the person's admission, as attaching does.
+	 */
+	async function granted(admitted: boolean): Promise<boolean> {
+		if (!grant) return true;
+		let person = agentResource ? await auth.oauth?.current(grant.id, agentResource) : undefined;
+		if (!person || person.user.id !== caller.user.id || !person.scopes.includes(ATTACH)) {
+			return false;
+		}
+		caller.oauthToken = person.githubToken;
+		if (admitted) await auth.admission.user(caller.oauthToken);
+		return true;
+	}
+	/** An attach, or a takeover, by a caller whose grant ended: refused, nothing taken. */
+	async function ended(): Promise<AttachOutcome | undefined> {
+		try {
+			if (await granted(true)) return undefined;
+		} catch (err) {
+			if (!revoked(err)) throw err;
+		}
+		return {
+			ok: false,
+			code: "access-revoked",
+			message: "This app's sign-in to Chopin has ended. Sign in again.",
+		};
+	}
 	async function attach(message: { document: string }): Promise<AttachOutcome> {
+		let refused = await ended();
+		if (refused) return refused;
 		let located = await locate(message.document);
 		if (located === "forbidden") {
 			return {
@@ -512,6 +543,8 @@ export function agentLink(
 				document,
 				...saving,
 				takeover: async names => {
+					let refusal = await ended();
+					if (refusal) return refusal;
 					let taken = await takeover(names);
 					if (!taken.ok) return taken;
 					channelId = channel.id;
@@ -539,15 +572,10 @@ export function agentLink(
 		if (!channelId) return false;
 		try {
 			if (machine) await machine.planners.current(machine);
+			// The grant as stored now, for the same person and still with its scope: an ended grant, a
+			// login gone or refused, ends the link. The login's token may have been renewed since.
 			else if (grant) {
-				// The grant as stored now, for the same person and still with its scope: an ended grant,
-				// a login gone or refused, ends the link. The login's token may have been renewed since.
-				let person = await auth.oauth?.current(grant.id, auth.oauth.agent.resource);
-				if (!person || person.user.id !== caller.user.id || !person.scopes.includes(ATTACH)) {
-					return false;
-				}
-				caller.oauthToken = person.githubToken;
-				await auth.admission.user(caller.oauthToken);
+				if (!await granted(true)) return false;
 			} else await auth.admission.user(caller.oauthToken);
 			let located = await locate(channelId);
 			return typeof located === "object" && located.channel.id === channelId
@@ -574,6 +602,9 @@ export function agentLink(
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
+		// Each frame that acts for the person reads their grant first: a grant ended mid-turn stops
+		// the next tool call or question, not only the next turn.
+		...(grant ? { gate: () => granted(false) } : {}),
 		turnHeld: async start =>
 			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, start),
 		flushed: (turn, flushed) => {
