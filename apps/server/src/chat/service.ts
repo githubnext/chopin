@@ -566,6 +566,7 @@ export function armedChat(chat: Chat, turn: string): HandedChat | undefined {
 		...(chat.answering ? { answering: chat.answering } : {}),
 		...(chat.payer ? { payer: chat.payer } : {}),
 		captured: [...chat.captured ?? []],
+		...(chat.givenTaken?.size ? { given: [...chat.givenTaken] } : {}),
 		entries: [],
 		guard: guard([], []),
 		rebuild: { afterSeq: chat.armed.afterSeq },
@@ -613,6 +614,7 @@ export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat
 			...(chat.answering ? { answering: chat.answering } : {}),
 			...(chat.payer ? { payer: chat.payer } : {}),
 			captured: [...chat.captured ?? []],
+			...(chat.givenTaken?.size ? { given: [...chat.givenTaken] } : {}),
 		};
 		chat.handingOver = { held: true };
 		controller.abort();
@@ -751,10 +753,13 @@ export function adopt(
 			if (chat.adopting !== adopting) return;
 			chat.adopting = undefined;
 			chat.taking = adopting;
-			// What was given to the turn goes on with it: its end says how it ended for them.
-			chat.givenTaken = new Set(
-				chat.entries.filter(entry => (entry as MemberEntry).turnGiven).map(entry => entry.id),
-			);
+			// What the turn took goes on with it: its end says how it ended for them. What was given to
+			// it and not known to have reached it may never have: said to be one that may not have been
+			// read, saved with what the turn saves next.
+			let took = new Set(half.given);
+			let given = chat.entries.filter(entry => (entry as MemberEntry).turnGiven);
+			chat.givenTaken = new Set(given.filter(entry => took.has(entry.id)).map(entry => entry.id));
+			unreadGiven(context, given.filter(entry => !took.has(entry.id)));
 			let rebuild = half.rebuild;
 			if (rebuild) {
 				// Its reply is written again from its first frame, each write answered as it came to: the
@@ -1590,6 +1595,7 @@ export function restore(
 	let since: string | undefined;
 	let wrote = false;
 	let cut = false;
+	let rowed = new Set(rows.filter(row => row.thread === thread).map(row => row.entryId));
 	let restored = entries.map(entry => {
 		// A message an earlier release kept for a machine reads as an ordinary one: nothing is kept.
 		let {
@@ -1604,8 +1610,12 @@ export function restore(
 		// Given to a turn the process that died never saw end with it: that turn may or may not have
 		// read it, so it is said to be one that may not have been read, as a steer its machine didn't
 		// confirm is (`unconfirmed`), never run again by itself, and its sender may send it again. A
-		// turn handed to this process goes on, with what it was given still marked so (`adopt`).
-		if (turnGiven && (thread !== "" || entry.fromThread === undefined)) {
+		// turn handed to this process goes on, with what it was given still marked so (`adopt`). One
+		// that fell back to the line, its row saved, waits there instead.
+		if (
+			turnGiven && (thread !== "" || entry.fromThread === undefined)
+			&& !(waitsInLine(entry, thread) && rowed.has(entry.id))
+		) {
 			if (adopting) (rest as MemberEntry).turnGiven = true;
 			else rest.unconfirmed = true;
 		}
@@ -3681,7 +3691,8 @@ export async function invoke(
 					author: { kind: "member", handle: user.login },
 					text,
 					ts: now(),
-					...(steer && !source ? { turnGiven: true as const } : {}),
+					// Given to the running turn, it is saved so until that turn has it and ends (`turnGiven`).
+					...(steer ? { turnGiven: true as const } : {}),
 				};
 				if (item) lineUp(context, fresh, item);
 				let row = idle && !source && lineStore(context)

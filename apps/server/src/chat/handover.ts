@@ -25,6 +25,11 @@ export type HandedChat = {
 	/** Who caused the turn, whose AI accounts it goes on running on in the next process. */
 	payer?: Payer;
 	captured: string[];
+	/**
+	 * The messages given to the turn that it took (`givenTaken`), by id, as Chat knew when this was
+	 * written. One still marked given that is not here may never have reached the turn.
+	 */
+	given?: string[];
 	/** The entries the turn wrote, by id. */
 	entries: string[];
 	/** What those entries held when the process that handed the turn over committed them (`guard`). */
@@ -63,6 +68,7 @@ export function handedChat(value: unknown): HandedChat | undefined {
 		typeof chat.guard !== "string" || !Array.isArray(chat.entries) || !chat.turn
 		|| typeof chat.turn.id !== "string" || !Array.isArray(chat.messageIds)
 		|| !Array.isArray(chat.toolEntries) || !Array.isArray(chat.captured)
+		|| (chat.given !== undefined && !Array.isArray(chat.given))
 	) return undefined;
 	return chat as HandedChat;
 }
