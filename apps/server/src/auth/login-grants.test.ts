@@ -161,6 +161,39 @@ describe("the apps a sign-in approved", () => {
 		expect(await ended(second)).toBe(false);
 	});
 
+	it("end with it when its browser signs out just before its expiry of a sign-in this server can't open, however long the sign-out takes", async () => {
+		let { storage, first, second, ended, advance, clock } = await world();
+		// A server under another origin can't open the sign-in, and finds it in storage alone.
+		let elsewhere = new Sessions(storage, true, clock, {
+			persistence: { ...persistence, origin: "https://elsewhere.test" },
+		});
+		advance(30 * 24 * 60 * 60_000 - 1_000);
+		let read = storage.sessions.get.bind(storage.sessions);
+		let entered = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let reads = 0;
+		// Its second read, which finds what storage keeps under the cookie's secret, answers slowly.
+		storage.sessions.get = async (...args) => {
+			let found = await read(...args);
+			if (++reads === 2) {
+				entered.resolve();
+				await gate.promise;
+			}
+			return found;
+		};
+		let signingOut = elsewhere.revoke(first.request);
+		await entered.promise;
+		// Its expiry passes while that answer comes.
+		advance(2_000);
+		storage.sessions.get = read;
+		gate.resolve();
+		expect(await signingOut).toBe(first.id);
+		expect(await storage.sessions.get(first.id, new Date(0))).toBeUndefined();
+		expect(await ended(first)).toBe(true);
+		expect(await ended(second)).toBe(false);
+		expect(first.expiresAt <= clock()).toBe(true);
+	});
+
 	it("outlive its own expiry, which isn't its person's doing", async () => {
 		let { storage, first, second, ended } = await world();
 		let afterExpiry = new Date(Date.parse("2026-08-13T12:00:00.000Z") + 31 * 24 * 60 * 60_000);
