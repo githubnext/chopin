@@ -1899,6 +1899,75 @@ describe("a thread's messages waiting in line", () => {
 		hold.resolve();
 	});
 
+	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin which one is faster?",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => w.prompts.length === 1 && !thread.busy && thread.entries.length === 2);
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.map(entry => entry.text)).toEqual([
+			"which one is faster?",
+			"Answer to: @alice: which one is faster?",
+		]);
+		for (let key of ["recovery", "turnRunning", "turnWrote"]) {
+			expect(saved!.entries.some(entry => key in entry), key).toBe(false);
+		}
+	});
+
+	test("a thread's load that has nothing to set right in Chat tells nobody anything and leaves Chat's sequence alone", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: crypto.randomUUID(),
+			to: "room",
+			thread: rootId,
+			alsoToChat: true,
+			text: "The faster one, I think.",
+			ts: 0,
+		});
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, []);
+		let before = snapshotSeq(fresh);
+		let told = w.broadcasts.length;
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		expect(
+			w.broadcasts.slice(told).filter(frame =>
+				frame.kind === "chat:removed" || frame.kind === "chat:message"
+			),
+		).toEqual([]);
+		expect(snapshotSeq(fresh)).toBe(before);
+		await Chat.close(fresh);
+	});
+
 	test("a person's reply also sent to Chat stays in Chat though the thread's saved record lost it", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
@@ -1988,10 +2057,9 @@ describe("a thread's messages waiting in line", () => {
 				entry.fromThread === rootId && entry.author.kind === "agent" && entry.streaming
 			)
 		);
-		return { w, rootId, askedId, thread, release: () => hold.resolve() };
+		return { w, alice, rootId, askedId, thread, release: () => hold.resolve() };
 	}
 
-	/** Opens what was saved, as the next process does, and lets it run. */
 	/**
 	 * Opens what was saved, as the next process does, and lets it run. `greeted` is the sequence a
 	 * client shown Chat's history before the threads loaded holds, which may be ahead of a thread's.
@@ -2105,6 +2173,29 @@ describe("a thread's messages waiting in line", () => {
 			)
 				.toEqual([notice.id]);
 			await Chat.close(again);
+		} finally {
+			release();
+		}
+	});
+
+	test("the Retry a thread's restore offered in Chat too, once taken in the thread, leaves Chat as well", async () => {
+		let { w, alice, rootId, askedId, thread: running, release } = await midAnswerAlsoInChat();
+		try {
+			await running.beforeWrite!();
+			await Plan.persist(w.plan);
+			let { fresh, thread } = await reopen(w, rootId);
+			let notice = thread.entries.at(-1)!;
+			expect(fresh.entries.map(entry => entry.id)).toContain(notice.id);
+			await Threads.retryMessage(Threads.bindTopLevel({ ...w.context, chat: fresh }), alice.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				message: askedId,
+				ts: 0,
+			});
+			await settle(() => !thread.entries.some(entry => entry.id === notice.id));
+			expect(fresh.entries.map(entry => entry.id)).not.toContain(notice.id);
+			await settle(() => !thread.busy);
+			await Chat.close(fresh);
 		} finally {
 			release();
 		}

@@ -788,3 +788,18 @@ test("a message sent while nothing ran, where nothing keeps rows, runs, but isn'
 	await until(() => h.prompts.length === 1);
 	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
 });
+
+test("a thread's reply copied into Chat with a call still running is the thread's to call cut off, not Chat's", () => {
+	let chat = Chat.restore([
+		{ id: "m", author: { kind: "member", handle: "ana" }, text: "plan it", ts: 1 },
+		{
+			id: "copy",
+			author: { kind: "agent" },
+			text: "",
+			ts: 2,
+			fromThread: "root",
+			tools: [{ id: "call", name: "read_plan", status: "running", args: "{}" }],
+		},
+	] as Wire.Entry[]);
+	expect(chat.entries.some(entry => entry.text === Chat.RESTART_INTERRUPTED)).toBe(false);
+});
