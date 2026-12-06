@@ -791,10 +791,10 @@ export class MemoryStorage implements StorageAdapter {
 					},
 					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
 				})),
-		present: async (sessionId, claim, lease) => {
+		present: async (sessionId, revision, claim, lease) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
-			if (!owed || owed.presented) return false;
+			if (!owed || owed.credentials.revision !== revision || owed.presented) return false;
 			owed.presented = bytes(claim);
 			return true;
 		},
@@ -821,9 +821,17 @@ export class MemoryStorage implements StorageAdapter {
 			owed.attempts++;
 			owed.nextAt = new Date(nextAt);
 		},
-		done: async (sessionId, lease) => {
+		done: async (sessionId, covered, lease) => {
 			this.#assertLease(lease);
-			this.#owed.delete(sessionId);
+			let owed = this.#owed.get(sessionId);
+			let claimed = owed?.presented && Buffer.from(owed.presented);
+			if (
+				!owed || owed.credentials.revision !== covered.revision
+				|| (claimed ? !covered.claim || !claimed.equals(covered.claim) : !!covered.claim)
+			) {
+				return false;
+			}
+			return this.#owed.delete(sessionId);
 		},
 		count: async () => {
 			let all = [...this.#owed.values()];
