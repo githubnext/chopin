@@ -17,6 +17,7 @@ import {
 	CopilotTokenRefused,
 	CopilotUnavailable,
 } from "./copilot";
+import { EndedLaunches } from "./ended-launches";
 import { catalogOnly } from "./launches";
 import { AI_UPSTREAMS } from "./proxy";
 import {
@@ -167,6 +168,8 @@ export type AiLaunchGrant = AiProviderGrant & { account: string };
 /** What a launch is handed: `launchToken` stays with its runner, `grants` go to its agent. */
 /** A Planner session's live launch, as `sessionLaunch` reads it. */
 export type SessionLaunch = {
+	/** The launch, so a check can ask whether it ended since (`AiCredentials.endedLaunches`). */
+	launchId: string;
 	userId: string;
 	sessionId: string;
 	machineId?: string;
@@ -632,6 +635,8 @@ export class AiCredentials {
 	 * asked, before storage has it, and one whose end storage refused stays here and is ended again.
 	 */
 	readonly #ending = new Set<string>();
+	/** Each launch whose end this process asked, marked at once, for checks made before a write. */
+	readonly endedLaunches = new EndedLaunches();
 	/** The ends storage refused, tried again on a backoff and with each sweep. */
 	readonly #unended = new Map<string, number>();
 	#retrying: ReturnType<typeof setTimeout> | undefined;
@@ -1352,6 +1357,7 @@ export class AiCredentials {
 	 */
 	async end(launchId: string): Promise<void> {
 		this.#ending.add(launchId);
+		this.endedLaunches.ended(launchId);
 		try {
 			await this.#storage.aiPlaceholders.deleteLaunch(this.#lease(), launchId);
 		} catch (err) {
@@ -1370,6 +1376,7 @@ export class AiCredentials {
 		let found = await this.#storage.aiPlaceholders.findLaunch(digest(launchToken), this.#clock());
 		if (!found || found.machineId !== machineId) return false;
 		this.#ending.add(found.launchId);
+		this.endedLaunches.ended(found.launchId);
 		let removed: number;
 		try {
 			removed = await this.#storage.aiPlaceholders.deleteHeldLaunch(
@@ -1486,6 +1493,7 @@ export class AiCredentials {
 		let live = await this.#launchLive(found);
 		if (!live || !this.#writer() || this.#ending.has(found.launchId)) return undefined;
 		return {
+			launchId: found.launchId,
 			userId: found.userId,
 			sessionId,
 			...(found.machineId ? { machineId: found.machineId } : {}),

@@ -63,6 +63,7 @@ import { testLease } from "../storage/contract-support";
 import type { ImplementationConnector } from "../tasks/connector";
 import type { RepositoryLaunch } from "../machine-store/repositories";
 import { AiCredentialError } from "../ai/credentials";
+import { EndedLaunches } from "../ai/ended-launches";
 import type { AiCredentials, AiLaunch, AiLaunchGrants, SessionLaunch } from "../ai/credentials";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { MachineStores } from "../machine-store/service";
@@ -6812,6 +6813,7 @@ test("a Planner's pull request write sends nothing once the turn whose person it
 	let sessions = new Map<string, SessionLaunch>();
 	let credentials = {
 		sessionLaunch: async (token: string) => sessions.get(token),
+		endedLaunches: new EndedLaunches(),
 	} as unknown as AiCredentials;
 	let { documentId, request, pairRunner, runtime, storage, lease } = await setup(undefined, {
 		ai: () => credentials,
@@ -6853,6 +6855,7 @@ test("a Planner's pull request write sends nothing once the turn whose person it
 	});
 	await storage.documentRefs.created(lease, { ...key, holder: "proxy", sha: "c1" });
 	sessions.set("chopin_launch_alice", {
+		launchId: "launch-alice",
 		userId: "alice",
 		sessionId: "session-1",
 		machineId: connection.machine,
@@ -6879,10 +6882,96 @@ test("a Planner's pull request write sends nothing once the turn whose person it
 	expect(await runtime.mcpCaller(minted.token)).toBeDefined();
 });
 
+test("a Planner's pull request write sends nothing when the turn's launch ends during the last read of the machine's token", async () => {
+	let { world: githubWorld } = await import("../github/as-app.test-fixtures");
+	let github = githubWorld();
+	github.named.nodeId = "repo";
+	github.outside.recreate("chopin/fix", "c1");
+	let sessions = new Map<string, SessionLaunch>();
+	let ended = new EndedLaunches();
+	let credentials = {
+		sessionLaunch: async (token: string) => sessions.get(token),
+		endedLaunches: ended,
+	} as unknown as AiCredentials;
+	let { documentId, request, pairRunner, runtime, storage, lease } = await setup(undefined, {
+		ai: () => credentials,
+		app: {
+			...github.app,
+			installation: async () => ({
+				id: "77",
+				suspended: false,
+				permissions: { pull_requests: "write", contents: "write", metadata: "read" },
+			}),
+		},
+		pullRequestApi: github.api,
+		githubTools: true,
+	});
+	let connection = await pairRunner(documentId);
+	let credential = "chopin_p_" + "e".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let key = { repositoryId: "repo", ref: "refs/heads/chopin/fix" };
+	await storage.documentRefs.take(lease, {
+		...key,
+		holder: "proxy",
+		documentId,
+		operation: "create",
+		now: new Date(),
+		until: new Date(Date.now() + 60_000),
+	});
+	await storage.documentRefs.created(lease, { ...key, holder: "proxy", sha: "c1" });
+	sessions.set("chopin_launch_alice", {
+		launchId: "launch-alice",
+		userId: "alice",
+		sessionId: "session-1",
+		machineId: connection.machine,
+		channelId: documentId,
+	});
+	github.nodeIds.set("alice", "alice");
+	github.pushers.add("alice");
+	let caller = await runtime.mcpCaller(minted.token, "chopin_launch_alice");
+	expect(caller?.user.id).toBe("alice");
+	// Before the write, the machine is read four times: its token, then the launch's gate and its
+	// machine with the turn, then its token again. The turn's launch ends as that last read runs:
+	// everything read before it said it was live, and the Planner stays live.
+	let read = storage.machines.get.bind(storage.machines);
+	let reads = 0;
+	let armed = false;
+	storage.machines.get = async id => {
+		if (armed && ++reads === 4) ended.ended("launch-alice");
+		return await read(id);
+	};
+	let tip = github.api.branchTip.bind(github.api);
+	github.api.branchTip = async (...args) => {
+		armed = true;
+		return tip(...args);
+	};
+	let outcome = await caller!.launch!.github!.openPullRequest({
+		head: "chopin/fix",
+		base: "main",
+		title: "Fix",
+	});
+	expect(reads).toBe(4);
+	expect(outcome).toMatchObject({ kind: "refused", code: "hold-lapsed" });
+	expect(github.writes).toEqual([]);
+});
+
 test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {
 	let sessions = new Map<string, SessionLaunch>();
 	let credentials = {
 		sessionLaunch: async (token: string) => sessions.get(token),
+		endedLaunches: new EndedLaunches(),
 	} as unknown as AiCredentials;
 	let { documentId, request, pairRunner, runtime, storage, auth } = await setup(undefined, {
 		ai: () => credentials,
@@ -6913,12 +7002,14 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 			}),
 		);
 	sessions.set("chopin_launch_bob", {
+		launchId: "launch-bob",
 		userId: "bob",
 		sessionId: "session-1",
 		machineId: connection.machine,
 		channelId: documentId,
 	});
 	sessions.set("chopin_launch_elsewhere", {
+		launchId: "launch-elsewhere",
 		userId: "bob",
 		sessionId: "session-2",
 		machineId: "another-machine",

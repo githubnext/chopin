@@ -512,6 +512,7 @@ test("a Planner session's live launch names its person and session, and no longe
 	let held = await launch({ owner: "session:session-1" });
 	sessions.add(held.launchId);
 	expect(await credentials.sessionLaunch(held.launchToken)).toEqual({
+		launchId: held.launchId,
 		userId: "U_mona",
 		sessionId: "session-1",
 		machineId: machine.id,
@@ -523,9 +524,13 @@ test("a Planner session's live launch names its person and session, and no longe
 	sessions.add(catalog.launchId);
 	expect(await credentials.sessionLaunch(catalog.launchToken)).toBeUndefined();
 	expect(await credentials.sessionLaunch("chopin_launch_unknown")).toBeUndefined();
-	// Another person's turn begins: the session no longer holds it, and its end is asked.
+	// Another person's turn begins: the session no longer holds it, and its end is asked. The end is
+	// marked the moment it is asked, before storage has it, for a check made before a write.
 	sessions.delete(held.launchId);
+	let mark = credentials.endedLaunches.mark();
 	endLaunch(credentials, held.launchId);
+	expect(credentials.endedLaunches.endedSince(held.launchId, mark)).toBe(true);
+	expect(credentials.endedLaunches.endedSince(run.launchId, mark)).toBe(false);
 	expect(await credentials.sessionLaunch(held.launchToken)).toBeUndefined();
 });
 
