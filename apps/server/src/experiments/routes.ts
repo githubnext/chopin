@@ -6369,7 +6369,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("credential-invalid", "That Planner credential has expired; ask with a new one.");
 		}
 		snapshotStartWaiters.delete(machine.id);
-		let baseWake = `${machine.id}:${wake.chain}`;
+		let baseWake = `${machine.id}:${wake.chain}:${wake.generation}`;
 		if (wake.generation === 0 && built !== undefined && !baseWakesTold.has(baseWake)) {
 			baseWakes.set(machine.id, { document: channel.id, baseCommit: built, wake: baseWake });
 		} else baseWakes.delete(machine.id);

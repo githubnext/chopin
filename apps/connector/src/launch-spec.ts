@@ -212,35 +212,44 @@ export const PREPARE = [
 ].join("\n");
 
 /**
- * The only settings a restored repository may hold for its fast-forward (`FAST_FORWARD`): what a
- * plain clone writes. Any other, in any scope Git reads, keeps it where it is.
- */
-const RESTORED_SETTINGS =
-	"^(core\\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase"
-	+ "|precomposeunicode|symlinks)|remote\\.origin\\.(url|fetch)|branch\\.[A-Za-z0-9_./-]+\\.(remote|merge))$";
-
-/**
  * What a Planner restored from its repository's base runs before its agent: its restored repository
  * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
  * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
- * The restored repository is untrusted. Git runs on it with none of the launch's variables (so none
- * of its credentials), no system or user settings, no hooks or file monitor, and only local fetches,
- * and only when its `.git` is a plain folder of its own and every setting Git reads for it, in every
- * scope, is one a plain clone writes.
+ *
+ * The restored repository is untrusted, and Git never reads its settings, hooks or info: every Git
+ * command runs on a git directory this script makes, holding only the settings it writes, with the
+ * restored objects, index and work tree named by `GIT_OBJECT_DIRECTORY`, `GIT_INDEX_FILE` and
+ * `GIT_WORK_TREE`, none of the launch's variables (so none of its credentials), no system or user
+ * settings, no hooks or file monitor, and only local fetches. The restored HEAD and branch are read
+ * and written as files, never through Git.
  */
 export const FAST_FORWARD = [
 	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
+	'W=$(pwd -P); D="$W/.git"; T=$(mktemp -d 2>/dev/null) || exec "$@"',
 	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null'
-	+ " GIT_TERMINAL_PROMPT=0 git -c safe.directory='*' -c core.hooksPath=/dev/null -c core.fsmonitor=false"
-	+ ' -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
-	'if [ -d .git ] && [ ! -L .git ] && [ ! -e .git/commondir ] && [ "$(g rev-parse --git-dir 2>/dev/null)" = .git ] \\',
-	// Every scope Git reads for the repository, but this script's own overrides on the command line.
-	" && settings=$(g config --list --name-only --includes --show-scope 2>/dev/null) \\",
-	` && ! printf '%s\\n' "$settings" | grep -v '^command\t' | cut -f2 | grep -Eqv '${RESTORED_SETTINGS}' \\`,
+	+ ' GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$W" GIT_OBJECT_DIRECTORY="$D/objects"'
+	+ " GIT_INDEX_FILE=\"$D/index\" git -c safe.directory='*' -c core.bare=false -c core.hooksPath=/dev/null"
+	+ ' -c core.fsmonitor=false -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
+	"c=; ref=",
+	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -e "$D/commondir" ] && [ ! -e "$D/reftable" ] \\',
+	' && [ -f "$D/HEAD" ] && [ ! -L "$D/HEAD" ]; then',
+	' head=$(cat "$D/HEAD")',
+	' case "$head" in',
+	'  "ref: refs/heads/"*) ref=${head#ref: }; case "$ref" in *..*|*//*) ref=;; esac',
+	'   [ -z "$ref" ] || c=$(cat "$D/$ref" 2>/dev/null || awk -v r="$ref" \'$2 == r { print $1 }\' "$D/packed-refs" 2>/dev/null);;',
+	"  *) c=$head;;",
+	" esac",
+	"fi",
+	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && mkdir "$T/refs" "$T/objects" \\`,
+	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
 	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
 	' && g fetch -q --no-tags --no-recurse-submodules "$S" "$H" >/dev/null 2>&1 \\',
-	' && g merge-base --is-ancestor HEAD "$H" 2>/dev/null',
-	'then g merge -q --ff-only "$H" >/dev/null 2>&1 || :; fi',
+	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null && g read-tree -u -m "$c" "$H" >/dev/null 2>&1',
+	"then",
+	' if [ -n "$ref" ]; then mkdir -p "$(dirname "$D/$ref")" && printf \'%s\\n\' "$H" > "$D/$ref"',
+	' else printf \'%s\\n\' "$H" > "$D/HEAD"; fi',
+	"fi",
+	'rm -rf "$T"',
 	'exec "$@"',
 ].join("\n");
 

@@ -696,7 +696,7 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 	for (
 		let [kind, key, value] of [
 			["a file monitor", "core.fsmonitor", "touch RAN"],
-			["a hooks folder", "core.hooksPath", "hooks"],
+			["a hooks folder", "core.hooksPath", "HOOKS"],
 			["a content filter", "filter.restored.smudge", "touch RAN; cat"],
 			["a long-running filter", "filter.restored.process", "touch RAN"],
 			["a diff driver", "diff.restored.textconv", "touch RAN; cat"],
@@ -711,11 +711,12 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 			["an upload program", "remote.SOURCE.uploadpack", "touch RAN; git-upload-pack"],
 			["a URL rewrite", "url.ext::sh -c touch% RAN% >&2.insteadOf", "SOURCE"],
 			["an included file", "include.path", "INCLUDED"],
+			["a conditionally included file", "includeIf.gitdir:/.path", "INCLUDED"],
 			["another work tree", "core.worktree", "ELSEWHERE"],
 			["a submodule", "submodule.lib.url", "SOURCE"],
 		] as const
 	) {
-		test(`with ${kind} is left where it is, and runs nothing`, () => {
+		test(`with ${kind} moves, and runs nothing it names`, () => {
 			let repo = restored();
 			let ran = repo.ran;
 			let included = join(repo.work, "..", "included.config");
@@ -725,44 +726,48 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 				repo.work,
 				"config",
 				key.replace("SOURCE", source),
-				value.replace("RAN", ran).replace("INCLUDED", included).replace(
+				value.replace("RAN", ran).replace("HOOKS", join(repo.work, "..", "hooks")).replace(
+					"INCLUDED",
+					included,
+				).replace(
 					"ELSEWHERE",
 					join(repo.work, "..", "elsewhere"),
 				).replace("SOURCE", source),
 			);
 			if (kind === "a hooks folder") {
-				mkdirSync(join(repo.work, "hooks"));
-				writeFileSync(join(repo.work, "hooks", "post-merge"), `#!/bin/sh\ntouch ${ran}\n`, {
-					mode: 0o755,
-				});
+				let hooks = join(repo.work, "..", "hooks");
+				mkdirSync(hooks);
+				for (let hook of ["post-merge", "post-checkout", "reference-transaction"]) {
+					writeFileSync(join(hooks, hook), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
+				}
 			}
 			let done = start(repo);
 			expect(done.status).toBe(0);
 			expect(existsSync(ran), `${key} ran`).toBe(false);
-			expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.base);
+			// Its settings are never read: it moves as a plain clone would.
+			expect(readFileSync(join(repo.work, ".git", "refs", "heads", "main"), "utf8").trim()).toBe(
+				repo.head,
+			);
+			expect(readFileSync(join(repo.work, "file.txt"), "utf8")).toBe("head\n");
 		});
 	}
 
-	test("with settings Git reads from elsewhere, or a git directory elsewhere, is left where it is", () => {
-		// Settings only this work tree reads.
-		let worktree = restored();
-		git(worktree.work, "config", "extensions.worktreeConfig", "true");
-		git(worktree.work, "config", "--worktree", "core.fsmonitor", `touch ${worktree.ran}`);
-		expect(start(worktree).status).toBe(0);
-		expect(existsSync(worktree.ran)).toBe(false);
-		expect(git(worktree.work, "rev-parse", "HEAD")).toBe(worktree.base);
-		// A setting a plain clone doesn't write, however harmless.
-		let other = restored();
-		git(other.work, "config", "user.name", "Mona");
-		expect(start(other).status).toBe(0);
-		expect(git(other.work, "rev-parse", "HEAD")).toBe(other.base);
-		// A git directory shared with another repository.
+	test("with settings only its work tree reads moves, and runs nothing they name", () => {
+		let repo = restored();
+		git(repo.work, "config", "extensions.worktreeConfig", "true");
+		git(repo.work, "config", "--worktree", "core.fsmonitor", `touch ${repo.ran}`);
+		git(repo.work, "config", "--worktree", "filter.restored.smudge", `touch ${repo.ran}; cat`);
+		expect(start(repo).status).toBe(0);
+		expect(existsSync(repo.ran)).toBe(false);
+		expect(readFileSync(join(repo.work, "file.txt"), "utf8")).toBe("head\n");
+	});
+
+	test("with a git directory shared with another, or kept elsewhere, is left where it is", () => {
 		let common = restored();
 		writeFileSync(join(common.work, ".git", "commondir"), "../elsewhere\n");
 		expect(start(common).status).toBe(0);
 		rmSync(join(common.work, ".git", "commondir"));
 		expect(git(common.work, "rev-parse", "HEAD")).toBe(common.base);
-		// A .git that is a file naming a git directory elsewhere.
 		let linked = restored();
 		let moved = join(linked.work, "..", "moved.git");
 		spawnSync("mv", [join(linked.work, ".git"), moved]);
