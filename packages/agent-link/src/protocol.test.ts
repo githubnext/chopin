@@ -338,6 +338,7 @@ describe("Agent connection messages", () => {
 			catalogLaunches: AGENT_FEATURES.catalogLaunches,
 			accountIds: AGENT_FEATURES.accountIds,
 			turnHandover: AGENT_FEATURES.turnHandover,
+			turnReattach: AGENT_FEATURES.turnReattach,
 			turnLaunches: AGENT_FEATURES.turnLaunches,
 			portableIdle: AGENT_FEATURES.portableIdle,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
@@ -710,6 +711,31 @@ describe("Agent connection messages", () => {
 				JSON.stringify({ ...resumed, turns: [{ session: "s", turn: "t", after: -1 }] }),
 			),
 		).toMatchObject({ ok: false });
+	});
+
+	it("arms a turn for a process that stops without warning, and says how far storage holds it, with turn-reattach", () => {
+		expect(AGENT_FEATURES.turnReattach).toBe("turn-reattach");
+		let armed: ServerMessage = {
+			type: "turn",
+			session: "s",
+			turn: "t",
+			prompt: "Go.",
+			tools: [],
+			reattachWithinMs: 120_000,
+		};
+		expect(parseServerMessage(encodeMessage(armed))).toEqual({ ok: true, message: armed });
+		for (let reattachWithinMs of [0, -1, 1.5, "120000"]) {
+			expect(parseServerMessage(JSON.stringify({ ...armed, reattachWithinMs }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let applied: ServerMessage = { type: "turn-applied", session: "s", turn: "t", after: 3 };
+		expect(parseServerMessage(encodeMessage(applied))).toEqual({ ok: true, message: applied });
+		for (let bad of [{ after: 0 }, { after: 1.5 }, { after: "3" }, { extra: true }]) {
+			expect(parseServerMessage(JSON.stringify({ ...applied, ...bad }))).toMatchObject({
+				ok: false,
+			});
+		}
 	});
 
 	it("derives the link URL from a Chopin origin", () => {

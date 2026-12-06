@@ -976,6 +976,11 @@ describe("Agent connection protocol", () => {
 				// Run reports are gone, so a client that still asks for their feature is not given it.
 				["run-stage-deltas", []],
 				["resumable-sessions, restart-notice", ["resumable-sessions", "restart-notice"]],
+				// This server arms no turn for a process that stops without warning, so it does not offer that.
+				[
+					"resumable-sessions, turn-handover, turn-reattach",
+					["resumable-sessions", "turn-handover"],
+				],
 			] as const
 		) {
 			let raw = await rawLink(server.url, undefined, header);

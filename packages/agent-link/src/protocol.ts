@@ -162,6 +162,22 @@ export const AGENT_FEATURES = {
 	 */
 	turnHandover: "turn-handover",
 	/**
+	 * With `turn-handover` (the server names it only beside that feature): a running turn can outlive
+	 * a server process that stops without warning, as one killed does. A `turn` that carries
+	 * `reattachWithinMs` is armed: the client keeps every frame of it, as if the server had handed
+	 * it over at the last cursor it acknowledged, and sends each one as it comes. The server
+	 * acknowledges with `turn-applied` once storage holds the turn's frames up to `after` and every
+	 * host call among them is decided; the client then keeps only the frames after it. If the link
+	 * closes without a handover, the client keeps the armed turn running as a handed-over one: its
+	 * pending host calls open, its frames after that cursor kept and the next ones held back, and it
+	 * names the turn in its next `resume`. A turn no `resumed` lists within `reattachWithinMs` of the
+	 * close is aborted. A `turn-handover` for an armed turn applies as it does for any other. A turn
+	 * whose kept frames pass the client's cap (32 MiB) is no longer armed and ends with its link. A
+	 * turn a link without the feature takes back is no longer armed. Without the feature no `turn`
+	 * carries `reattachWithinMs`, and a link that closes without a handover ends its turns as before.
+	 */
+	turnReattach: "turn-reattach",
+	/**
 	 * With `ai-credentials`: a session's grants are the person's who caused its turn, and change from
 	 * one turn to the next. Per session, the client applies each `start`, `fork` and `ai` that
 	 * arrived before a `turn` before it runs that turn: the grant taken, `models.json` written and
@@ -834,6 +850,11 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 		 * running it.
 		 */
 		retry: z.literal(true).optional(),
+		/**
+		 * With `turn-reattach`: keep this turn running for this many milliseconds if the link closes
+		 * without a `turn-handover`, for the next server process to take back.
+		 */
+		reattachWithinMs: z.number().int().min(1).optional(),
 		tools: z.array(toolSpec).max(MAX_TOOLS),
 		responseFormat: responseFormat.optional(),
 	}),
@@ -851,6 +872,17 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 		turn: id,
 		after: z.number().int().min(0).max(MAX_SEQ),
 		withinMs: z.number().int().min(1),
+	}),
+	/**
+	 * With `turn-reattach`: storage holds the armed turn's frames up to `after`, and every host call
+	 * among them is decided, so a server process that takes the turn over has them. Keep only the
+	 * frames after `after`.
+	 */
+	z.strictObject({
+		type: z.literal("turn-applied"),
+		session: id,
+		turn: id,
+		after: z.number().int().min(1).max(MAX_SEQ),
 	}),
 	/**
 	 * With `ai-credentials`: the session's grants changed, and `ai` replaces what `start`, `fork` or
