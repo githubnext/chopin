@@ -17,7 +17,7 @@ import type { AgentSize } from "@chopin/protocol/connector";
 import { type ResourcePool, resourcePool } from "./resources";
 import { type Launch, OutOfMemory, type Sandbox } from "./sandbox";
 import { HelperRefused, type SessionHelper } from "./windows-helper";
-import { createWindowsSandbox, relocate, runsIn } from "./windows-sandbox";
+import { createWindowsSandbox, ENDED_ASK_MS, relocate, runsIn } from "./windows-sandbox";
 import {
 	type AgentUser,
 	appIdFor,
@@ -1146,6 +1146,30 @@ describe("a build the helper ended because its pool's memory was full", () => {
 		expect(log.indexOf("answered what ended")).toBeLessThan(log.indexOf("detach A1-B1"));
 		expect(log.filter(line => line === "asked what ended")).toHaveLength(1);
 	});
+
+	test(
+		"a launch let go of is stopped at once, however long the helper takes to say how it ended",
+		async () => {
+			let log: Log = [];
+			let { sandbox } = await sandboxFor(log, {
+				running: true,
+				// A helper that never answers.
+				answering: () => new Promise(() => {}),
+			});
+			let spawned = sandbox.spawn(build);
+			let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+			await new Promise(resolve => spawned.once("workload", resolve));
+			let started = Date.now();
+			spawned.kill("SIGKILL");
+			while (!log.includes("stop A1-B1")) await Bun.sleep(5);
+			expect(Date.now() - started).toBeLessThan(1_000);
+			// Its record goes once the helper had its chance to say, within the bound.
+			await closed;
+			expect(Date.now() - started).toBeLessThan(ENDED_ASK_MS + 2_000);
+			expect(log.indexOf("stop A1-B1")).toBeLessThan(log.indexOf("detach A1-B1"));
+		},
+		10_000,
+	);
 
 	test("a launch that ended otherwise exits as before", async () => {
 		let log: Log = [];
