@@ -2086,27 +2086,128 @@ test("a build whose machine comes back without it after a restart ends as stoppe
 	}
 });
 
-test("a running build whose connector starts again without it, as after a crash, ends as stopped responding a heartbeat's allowance after its machine connects again, not after the whole window", async () => {
+/**
+ * This process's clocks, which only the test moves: the wall clock (`clockFor`) and the one that
+ * only moves forward (`performance.now`), together unless a test steps the wall clock alone.
+ */
+function clocksFor(context: Awaited<ReturnType<typeof setup>>) {
+	let wall = clockFor(context);
+	let base = performance.now();
+	let elapsed = 0;
+	let spy = spyOn(performance, "now").mockImplementation(() => base + elapsed);
+	return {
+		async advance(ms: number) {
+			elapsed += ms;
+			await wall.advance(ms);
+		},
+		/** The wall clock alone steps, as an operator's or NTP's correction does. */
+		async step(ms: number) {
+			await wall.advance(ms);
+		},
+		restore: () => spy.mockRestore(),
+	};
+}
+
+test("a running build whose connector starts again without it, as after a crash, ends once its old connection has gone quiet and its machine has been back a heartbeat's allowance, saying the machine running it stopped, not after the whole window", async () => {
 	let context = await setup();
-	let clock = clockFor(context);
+	let clocks = clocksFor(context);
 	try {
 		let { connection } = await running(context);
+		let second: Awaited<ReturnType<typeof reconnect>> | undefined;
+		context.experiments.connections.stopWaiting();
 		let after = async (ms: number) => {
-			await clock.advance(ms);
+			await clocks.advance(ms);
+			// The new process asks for work all along, on its own connection.
+			if (second) await tool(context, second.token, "wait_for_work");
 			await context.implementations.sweep();
 			return context.plan.builds.at(-1)!;
 		};
 		expect(await after(5_000)).toMatchObject({ state: "running" });
 		// Its connector was killed and its service started it again: a new process registers the
-		// machine on a connection of its own, and has no build to renew. Its old connection still
-		// counts until it is heard of no more.
-		await reconnect(context, connection.machineToken);
-		expect(await after(50_000)).toMatchObject({ state: "running" });
+		// machine on a connection of its own, and has no build to renew.
+		second = await reconnect(context, connection.machineToken);
+		// Its old connection still counts until it has gone unheard for 90 seconds.
+		expect(await after(80_000)).toMatchObject({ state: "running" });
 		expect(await after(10_000)).toMatchObject({
 			state: "failed",
-			error: "Your local agent stopped responding.",
+			error: MACHINE_LOST,
 		});
 	} finally {
+		clocks.restore();
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
+test.each([
+	["renews it just inside a heartbeat's allowance carries on", true],
+	["never renews it ends just past a heartbeat's allowance", false],
+])(
+	"a running build whose old connection has gone quiet, on a machine that reconnects and %s",
+	async (_name, renews) => {
+		let context = await setup();
+		let clocks = clocksFor(context);
+		try {
+			let { connection, built } = await running(context);
+			let hint = { id: built.id, documentId: context.plan.id };
+			await clocks.advance(40_000);
+			let second = await reconnect(context, connection.machineToken);
+			let after = async (ms: number) => {
+				await clocks.advance(ms);
+				await context.implementations.sweep();
+				return context.plan.builds.at(-1)!;
+			};
+			// Its old connection has gone unheard for 90 seconds 50 seconds after the machine connected
+			// again; the first renewal on the new one comes 59 seconds on, later than a connector's
+			// 10-second heartbeat and its retries ever leave it.
+			expect(await after(59_000)).toMatchObject({ state: "running" });
+			if (renews) {
+				expect(await tool(context, second.token, "renew_implementation_build", hint))
+					.toEqual({ accepted: true });
+				expect(await after(30_000)).toMatchObject({
+					state: "running",
+					connectionId: second.connection.id,
+				});
+			} else {
+				expect(await after(1_000)).toMatchObject({ state: "failed", error: MACHINE_LOST });
+			}
+		} finally {
+			clocks.restore();
+			setSystemTime();
+			await Plan.close(context.plan);
+		}
+	},
+);
+
+test("a step of the wall clock as a machine reconnects never ends a build its connector hasn't had a heartbeat's allowance to renew", async () => {
+	let context = await setup();
+	let clocks = clocksFor(context);
+	try {
+		let { connection } = await running(context);
+		await clocks.advance(5_000);
+		let second = await reconnect(context, connection.machineToken);
+		context.experiments.connections.stopWaiting();
+		let sweep = async () => {
+			// Its machine is heard from all along, on its new connection.
+			await tool(context, second.token, "wait_for_work");
+			await context.implementations.sweep();
+			return context.plan.builds.at(-1)!;
+		};
+		await clocks.advance(5_000);
+		expect(await sweep()).toMatchObject({ state: "running" });
+		// The wall clock alone steps 80 seconds on: by it, the build's own connection has gone
+		// unheard for 90 seconds, and the machine's new one has been open 85, past a heartbeat's
+		// allowance.
+		await clocks.step(80_000);
+		expect(await sweep()).toMatchObject({ state: "running" });
+		// The allowance is counted on the clock that only moves forward: 50 seconds more is still
+		// inside it, and the next 10 are past it.
+		await clocks.advance(50_000);
+		expect(await sweep()).toMatchObject({ state: "running" });
+		await clocks.advance(10_000);
+		expect(await sweep()).toMatchObject({ state: "failed", error: MACHINE_LOST });
+	} finally {
+		clocks.restore();
 		setSystemTime();
 		await Plan.close(context.plan);
 	}

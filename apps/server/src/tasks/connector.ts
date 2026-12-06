@@ -55,13 +55,13 @@ export const RESUMING =
  */
 export const RESUME_MS = 600_000;
 /**
- * How long a machine that came back may go without carrying on its build before the build ends as
- * stopped responding: a heartbeat's allowance, as a connector still running the build renews it
- * within seconds of registering again.
+ * How long a machine that came back may go without carrying on its build before the build ends: a
+ * heartbeat's allowance, as a connector still running the build renews it within seconds of
+ * registering again. Its runs renew every 10 seconds, and retry a failed renewal no more than 10
+ * seconds apart, on whatever connection is current (`renew_implementation_build`), so the first
+ * renewal on a new connection comes within about 10 seconds: six times inside this.
  */
 export const RECONNECTED_MS = 60_000;
-/** How long a heartbeat of a running build keeps it alive (`renew_implementation_build`). */
-const RENEWED_FOR_MS = 60_000;
 /** The states of a build that holds or waits for a slot on its machine. */
 const ACTIVE = new Set(["queued", "starting", "running"]);
 
@@ -604,22 +604,26 @@ export function implementationConnector(
 			}
 			// Its machine may still come back after the restart and carry on with it.
 			if (resuming(build)) return;
-			// Its machine is back on a newer connection, as when its connector stopped and its service
-			// started it again: a connector still running the build renews it there within seconds of
-			// registering, so one that hasn't, a heartbeat's allowance on, started without it.
-			let newest = build.machineId ? connections.newest(build.machineId) : undefined;
-			let since = newest && newest.id !== build.connectionId
-				? connections.openedAt(newest.id)
+			// Its own connection has gone quiet while its machine is back on a newer one, as when its
+			// connector stopped and its service started it again. A connector still running the build
+			// renews it on the new connection within seconds of registering, which moves the build
+			// there, so one that hasn't, a heartbeat's allowance on, started without it. The allowance
+			// is counted on the clock that only moves forward, so a step of the wall clock never cuts
+			// it short.
+			let back = !connected && connections.known(build.connectionId) && build.machineId
+				? connections.newestOpenFor(build.machineId)
 				: undefined;
-			let left = since !== undefined && Date.now() >= since + RECONNECTED_MS
-				&& build.expiresAt - RENEWED_FOR_MS < since;
+			let left = back !== undefined && back >= RECONNECTED_MS;
 			// Otherwise ended only once no heartbeat came for the whole window its connector waits out
 			// while Chopin is out of reach, whatever else its connection says: after a blip, the
 			// machine's first request may come before the heartbeat that renews the build.
 			if (!left && connections.known(build.connectionId) && reachable(build)) return;
 			// Say what happened: Chopin restarted since the build's connection opened, the machine is
 			// gone, or its agent went quiet while the machine stayed connected.
-			let error = connected
+			// One its machine's restarted connector came back without: the machine running it stopped.
+			let error = left
+				? MACHINE_LOST
+				: connected
 				? UNRESPONSIVE
 				: !connections.known(build.connectionId) && !build.resumable
 				? RESTARTED
@@ -1307,7 +1311,7 @@ export function implementationConnector(
 				if (name === "renew_implementation_build") {
 					await reportBuild(plan, connection.owner, connection.id, build.id, {
 						state: build.state as "running" | "starting",
-						expiresAt: Date.now() + RENEWED_FOR_MS,
+						expiresAt: Date.now() + 60_000,
 						progress: args.progress as string | undefined,
 					});
 				} else if (name === "report_implementation_build") {
