@@ -335,6 +335,57 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	expect(await readFile(machineFile(home), "utf8")).not.toContain(key);
 });
 
+test("a pairing follows no redirect, so its pool key or VM identity goes to the Chopin named and nowhere else", async () => {
+	let home = await scratch("chopin-home-");
+	let elsewhere: unknown[] = [];
+	let other = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			elsewhere.push(await request.text());
+			return Response.json({ token: MACHINE_TOKEN });
+		},
+	});
+	cleanup.push(() => other.stop(true));
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/version") return Response.json({ protocol: [] });
+			// A redirect that keeps the method and body, which would carry what pairs it on.
+			return new Response(null, {
+				status: 307,
+				headers: { location: `http://127.0.0.1:${other.port}${path}` },
+			});
+		},
+	});
+	cleanup.push(() => server.stop(true));
+	let url = `http://127.0.0.1:${server.port}`;
+	let sink = { write: () => true };
+	let pairing = (how: { pool: string } | { attestation: { legacy: () => Promise<string> } }) =>
+		pair({
+			url,
+			label: "pool-1",
+			directory: home,
+			output: createOutput(sink, sink, {}),
+			signal: new AbortController().signal,
+			...how,
+		}).then(() => undefined, (error: unknown) => error as Error);
+	for (
+		let how of [{ pool: `chopin_pk_${"K".repeat(43)}` }, {
+			attestation: { legacy: async () => "header.vm-identity.signature" },
+		}]
+	) {
+		let refused = await pairing(how);
+		expect(refused?.message, JSON.stringify(how)).toContain(
+			"Chopin answered this machine's pairing with a redirect",
+		);
+	}
+	expect(elsewhere).toEqual([]);
+	expect(await Bun.file(machineFile(home)).exists()).toBe(false);
+});
+
 test("a refusal chopin has no words of its own for says what Chopin said of it, as the terminal shows it, else names its code", async () => {
 	let home = await scratch("chopin-home-");
 	let answer: Response | undefined;

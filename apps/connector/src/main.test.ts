@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -1471,6 +1471,84 @@ test("a connect another connector's base dir is locked by opens no sandbox, so i
 			let [name, value] of [["CHOPIN_HOME", before.state], [
 				"CHOPIN_URL",
 				before.url,
+			]]
+		) {
+			if (value === undefined) delete process.env[name!];
+			else process.env[name!] = value;
+		}
+	}
+});
+
+test("a connect checks the Chopin it would connect to against the one this machine paired with again under its lock, before asking anything", async () => {
+	let directory = await mkdtemp(join(scratch, "state-"));
+	let before = {
+		state: process.env.CHOPIN_HOME,
+		url: process.env.CHOPIN_URL,
+		key: process.env.CHOPIN_POOL_KEY,
+	};
+	let asked: string[] = [];
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			asked.push(new URL(request.url).pathname);
+			return Response.json({ error: "not-found" }, { status: 404 });
+		},
+	});
+	process.env.CHOPIN_HOME = directory;
+	process.env.CHOPIN_URL = `http://127.0.0.1:${chopin.port}`;
+	process.env.CHOPIN_POOL_KEY = `chopin_pk_${"K".repeat(43)}`;
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	let opened = 0;
+	let { host } = recordingHost(await mkdtemp(join(scratch, "home-")));
+	// Another connect pairs this machine with another Chopin after this one's first look and before it
+	// takes the lock: as this one reads the machine's support, which it does just before.
+	let pairedMeanwhile = false;
+	let support = {
+		...SUPPORTED_HOST,
+		get platform() {
+			if (!pairedMeanwhile) {
+				pairedMeanwhile = true;
+				writeFileSync(
+					join(directory, "machine.json"),
+					JSON.stringify({
+						servers: { "https://production.example": { token: "chopin_m_other", label: "pool-1" } },
+					}),
+					{ mode: 0o600 },
+				);
+			}
+			return SUPPORTED_HOST.platform;
+		},
+	};
+	try {
+		await runCli(["connect", "--capability", "size:8", "--install", "true", "--", "agent"], {
+			host,
+			support,
+			recipes: hostRecipes,
+			openSandbox: async options => {
+				opened++;
+				return hostSandbox({ work: join(options.directory, "work") });
+			},
+		});
+		expect(pairedMeanwhile, said).toBe(true);
+		expect(process.exitCode).toBe(1);
+		expect(said).toContain(
+			"This machine is paired with https://production.example, and this connect would connect it to",
+		);
+		expect({ opened, asked }).toEqual({ opened: 0, asked: [] });
+	} finally {
+		process.stderr.write = write;
+		process.exitCode = 0;
+		chopin.stop(true);
+		for (
+			let [name, value] of [["CHOPIN_HOME", before.state], ["CHOPIN_URL", before.url], [
+				"CHOPIN_POOL_KEY",
+				before.key,
 			]]
 		) {
 			if (value === undefined) delete process.env[name!];

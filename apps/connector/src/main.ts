@@ -661,8 +661,10 @@ export async function connect(
 	// then the server saved, a prepared image's included, then Chopin's own: one image serves any server.
 	let url = saved?.server ?? await server();
 	// A pool machine stays with the Chopin it paired with: one that would connect it to another is
-	// refused, before anything is opened, rather than pair it a second time.
-	if (!preparing) {
+	// refused, before anything is opened, and again under the connector's lock, before any request,
+	// rather than pair it a second time.
+	let stayWithPaired = async () => {
+		if (preparing) return;
 		let paired = await pairedServers(directory);
 		if (paired.length && !paired.includes(url)) {
 			let named = !saved && !!process.env.CHOPIN_URL;
@@ -676,7 +678,8 @@ export async function connect(
 				}pair a new machine with ${url}.`,
 			);
 		}
-	}
+	};
+	await stayWithPaired();
 	// A pool machine names the one size it was made for, whatever ran it: a connect or its service.
 	// An image serves every size: `init` needs none, and its boot gives it.
 	if (!preparing) checkPoolSize(capabilities);
@@ -745,6 +748,7 @@ export async function connect(
 			service,
 			plannerCommand: plannerCommand.length > 0,
 		});
+		await stayWithPaired();
 		sweepGitFolders(directory);
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup where the machine can, or on Windows by the session

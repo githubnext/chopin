@@ -620,8 +620,18 @@ async function post(
 	token?: string,
 	signal?: AbortSignal,
 	headers?: Record<string, string>,
+	redirect?: "manual",
 ) {
-	let response = await postResponse(url, JSON.stringify(body), token, signal, headers);
+	let response = await postResponse(url, JSON.stringify(body), token, signal, headers, redirect);
+	if (redirect === "manual" && response.status >= 300 && response.status < 400) {
+		await response.body?.cancel().catch(() => {});
+		throw new ConnectorError(
+			"pairing-redirect",
+			"Chopin answered this machine's pairing with a redirect, which would carry its pairing key or "
+				+ "VM identity to another address. Set CHOPIN_URL to the server's final https:// address.",
+			response.status,
+		);
+	}
 	let refused = await refusal(response);
 	if (refused) throw refused;
 	let value = await jsonObject(response);
@@ -1173,20 +1183,26 @@ async function pairOnce(
 		}
 		token = await pairPoolImage(options.url, path, image.resourceId, options.signal);
 	} else if (attestation) {
+		// The VM's identity is in the body, which a redirect would send on: none is followed.
 		let paired = await post(
 			options.url + "/api/connector/pairings",
 			{ pool: true, attestation },
 			undefined,
 			options.signal,
+			undefined,
+			"manual",
 		);
 		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
 		token = paired.token;
 	} else if (options.pool) {
+		// The pool key is in the body, which a redirect would send on: none is followed.
 		let paired = await post(
 			options.url + "/api/connector/pairings",
 			{ label: options.label, pool: true, key: options.pool },
 			undefined,
 			options.signal,
+			undefined,
+			"manual",
 		);
 		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
 		token = paired.token;
