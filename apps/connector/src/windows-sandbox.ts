@@ -346,7 +346,15 @@ type Held = {
 	 * didn't end its session, which may still run (see `holdRoom`); until a later try ends it.
 	 */
 	unhold?: () => void;
+	/**
+	 * Asks the helper how it ended, once its session has stopped and before its record goes with its
+	 * network (`begin`): never holding up the stop itself, and for `ENDED_ASK_MS` at most.
+	 */
+	observe?: () => Promise<void>;
 };
+
+/** How long a launch's end waits for the helper to say whether it ended the launch for memory. */
+export const ENDED_ASK_MS = 3_000;
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
 const LAUNCH_ENV = "CHOPIN_LAUNCH";
@@ -618,6 +626,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	let endSession = (held: Held) =>
 		sessions.end(held.session, async () => {
 			if (!held.attached) return;
+			await held.observe?.();
 			await helper.detach(held.session.agentUserName);
 			held.attached = false;
 		});
@@ -912,15 +921,27 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		let outOfMemory: string | undefined;
 		/**
 		 * Whether the helper ended it for memory, asked once, unless `watching` heard it already: as it
-		 * exits, or as its session is let go of, whichever comes first, and always before, while the
-		 * helper still holds its record. The helper may end it between two of `watching`'s asks.
+		 * exits, or once its session has stopped, whichever comes first, and always before its record
+		 * goes, while the helper still holds it. The helper may end it between two of `watching`'s asks.
+		 * A helper that doesn't answer within `ENDED_ASK_MS` holds up neither.
 		 */
 		let observed: Promise<void> | undefined;
 		let observe = () =>
-			observed ??= outOfMemory !== undefined ? Promise.resolve() : helper.ended().then(ended => {
-				let end = ended.get(agent);
-				if (end?.outOfMemory) outOfMemory ??= end.reason;
-			}, () => {});
+			observed ??= outOfMemory !== undefined ? Promise.resolve() : new Promise<void>(resolve => {
+				let timer = later(
+					"stop waiting for the helper to say how a launch ended",
+					ENDED_ASK_MS,
+					resolve,
+				);
+				helper.ended().then(ended => {
+					let end = ended.get(agent);
+					if (end?.outOfMemory) outOfMemory ??= end.reason;
+				}, () => {}).finally(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+		held.observe = observe;
 		let stopping: Promise<void> | undefined;
 		let stop = (graceMs: number) =>
 			stopping ??= (async () => {
@@ -938,7 +959,6 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 						});
 					});
 				}
-				await observe();
 				await release(held, launch.what ?? "an agent").catch(() => {});
 			})();
 		// Its stderr, and what chopin says there of why it ended it.
