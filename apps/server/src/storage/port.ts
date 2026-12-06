@@ -1228,8 +1228,9 @@ export interface MachineStore {
 	 * and say how it ended. `recorded` keeps `head` as the fork's first generation, its fork ended,
 	 * only while the copy's time isn't up by storage's clock (else it ends `expired`) and the saved
 	 * point's signer is kept and unrevoked (else `failed`). `failed` and `expired` leave the fork
-	 * waiting for another copier. None where the copy isn't open, or `head` isn't the fork's next
-	 * generation, which ends nothing.
+	 * waiting for another copier. None where the copy isn't open, `head` isn't the fork's next
+	 * generation, or, with `tokenHash`, that isn't the copier's token, unrevoked, in the same write:
+	 * then nothing ends.
 	 */
 	endCopy(
 		lease: Lease,
@@ -1237,6 +1238,7 @@ export interface MachineStore {
 		machineId: string,
 		outcome: "recorded" | "failed" | "expired",
 		head?: SnapshotGeneration,
+		tokenHash?: Uint8Array,
 	): Promise<ForkCopy["outcome"]>;
 	/**
 	 * Every copy of fork `destination`, in the order they were leased, each with whether its
