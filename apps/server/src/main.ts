@@ -3232,6 +3232,10 @@ let leaseWait: AbortController | undefined;
  */
 const INTERRUPTED_REPLY = Chat.RESTART_INTERRUPTED;
 
+const fp8 = (...parts: unknown[]) => {
+	if (process.env.CHOPIN_FP8_TRACE === "1") console.log(`[fp8] ${new Date().toISOString()} drain`, ...parts);
+};
+
 /**
  * How long a client keeps a turn handed over (`turn-handover`) for the next process to take back,
  * after its link closes. The next process waits at least as long, and at least its hand-over window.
@@ -3249,12 +3253,18 @@ async function handOverTurn(chat: Chat.Chat): Promise<boolean> {
 	let attachments = plannerAttachments;
 	if (!room || !opened || !attachments || config.auth.local) return false;
 	let id = room.id;
-	return await Chat.handTurnOver(
+	fp8("handOverTurn start", id);
+	let done = await Chat.handTurnOver(
 		{ chat, server, room: id, persist: () => Service.persist(opened) },
-		() => attachments.keepHandedTurn(id),
+		() => {
+			fp8("keepHandedTurn start", id);
+			return attachments.keepHandedTurn(id).finally(() => fp8("keepHandedTurn end", id));
+		},
 		TURN_HANDOVER_WITHIN_MS,
 		INTERRUPTED_REPLY,
 	);
+	fp8("handOverTurn end", id, done);
+	return done;
 }
 
 /** The agent link a socket carries, if it carries one. */
@@ -3270,6 +3280,7 @@ function busyChats(): Chat.Chat[] {
 
 function drain(graceful: boolean): Promise<void> {
 	return draining ??= (async () => {
+		fp8("start", graceful);
 		let errors: Error[] = [];
 		let record = (reason: unknown) => {
 			errors.push(reason instanceof Error ? reason : new Error(String(reason)));
@@ -3301,6 +3312,10 @@ function drain(graceful: boolean): Promise<void> {
 		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (pendingSweep) clearInterval(pendingSweep);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
+		fp8("waiting sweeps");
+		void sweeping?.then(() => fp8("sweeping settled"));
+		void Promise.resolve(cleaningSessions).then(() => fp8("cleaningSessions settled"));
+		void Promise.resolve(settlingPending).then(() => fp8("settlingPending settled"));
 		for (
 			let result of await Promise.allSettled([
 				cleaningSessions,
@@ -3312,6 +3327,7 @@ function drain(graceful: boolean): Promise<void> {
 		) {
 			if (result.status === "rejected") record(result.reason);
 		}
+		fp8("sweeps done", serving);
 		if (serving) {
 			// Still serving, so no one notices: turns finish, and every document is committed and
 			// checkpointed while edits go on arriving, which leaves the cut little to write.
@@ -3325,9 +3341,11 @@ function drain(graceful: boolean): Promise<void> {
 					handOver: handOverTurn,
 				}, { waitMs: handover.turnWaitMs })
 			);
+			fp8("turns finished");
 			let settling = await Promise.allSettled(
 				Rooms.all().flatMap(room => room.plan ? [Service.settle(room.plan)] : []),
 			);
+			fp8("rooms settled");
 			for (let result of settling) {
 				if (result.status === "rejected") record(result.reason);
 			}
@@ -3335,6 +3353,7 @@ function drain(graceful: boolean): Promise<void> {
 			for (let result of await Promise.allSettled([stoppingJobs])) {
 				if (result.status === "rejected") record(result.reason);
 			}
+			fp8("jobs stopped");
 		}
 		let report = await cut({
 			unready: () => readiness.draining(),
@@ -3345,10 +3364,12 @@ function drain(graceful: boolean): Promise<void> {
 				if (server) void server.stop(false);
 			},
 			finishRequests: async bound => {
+				fp8("finishRequests");
 				experiments?.connections.stopWaiting();
 				return requests.finish(bound);
 			},
 			commit: async () => {
+				fp8("commit");
 				cutting = true;
 				// Before any link closes, so none withdraws a question it asked on its way out.
 				plannerAttachments?.shutdown();
@@ -3383,6 +3404,7 @@ function drain(graceful: boolean): Promise<void> {
 			},
 			// What a remote Planner's link holds is persisted here, ahead of the release.
 			persistLinkState: async () => {
+				fp8("persistLinkState");
 				await plannerAttachments?.persist(frozenHolds);
 			},
 			release: async () => {

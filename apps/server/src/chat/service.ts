@@ -581,7 +581,12 @@ export async function handTurnOver(
 	let waiting = chat.adopting;
 	let taking = chat.taking?.handedOn ? undefined : chat.taking;
 	let session = chat.agent;
+	let fp8 = (...parts: unknown[]) => {
+		if (process.env.CHOPIN_FP8_TRACE === "1") console.log(`[fp8] ${new Date().toISOString()} handTurnOver`, context.room, ...parts);
+	};
+	fp8("handOver start", !!waiting, !!taking);
 	let handed = await handOver(chat, withinMs);
+	fp8("handOver end", !!handed);
 	if (!handed) return false;
 	if (await keep()) return true;
 	if (waiting) {
