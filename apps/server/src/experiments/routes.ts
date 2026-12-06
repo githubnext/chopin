@@ -349,8 +349,8 @@ type Options = {
 	operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 	snapshotNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<boolean>;
 	/**
-	 * Queue an automatic instruction for the document's Planner's next turn, once per `id`: the
-	 * person `userId` (`handle`) asked for the work it follows from.
+	 * Keep an automatic instruction for the document's Planner, once per `id`, for work the person
+	 * `userId` (`handle`) already asked for: it may reach the Planner without a later request.
 	 */
 	plannerInstruction?: (
 		documentId: string,
@@ -1964,6 +1964,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let snapshotNeeds = new Map<string, string>();
 	let snapshotHelpers = new Set<string>();
 	let snapshotStartWaiters = new Set<string>();
+	/**
+	 * Each machine's last wake of a Planner from its repository's base, by machine, until its ready
+	 * report says how far the branch moved since: the base's commit, and the wake it was for.
+	 */
+	let baseWakes = new Map<string, { document: string; baseCommit: string; wake: string }>();
 	let snapshotRestoreStages = new Map<string, string>();
 	/**
 	 * The Planners a machine couldn't start for want of restoring their saved files, by item, and that
@@ -6361,6 +6366,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("credential-invalid", "That Planner credential has expired; ask with a new one.");
 		}
 		snapshotStartWaiters.delete(machine.id);
+		if (wake.generation === 0 && built !== undefined) {
+			baseWakes.set(machine.id, {
+				document: channel.id,
+				baseCommit: built,
+				wake: crypto.randomUUID(),
+			});
+		} else baseWakes.delete(machine.id);
 		return json({
 			...grant,
 			chain: wake.chain,
@@ -6422,7 +6434,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.owner.kind !== "pool" || !machine.helperPublicKey) fail("run-unknown");
 		let { channel, issued } = await snapshotPlanner(machine, planner);
 		let document = channel.id;
-		return await connections.locked("pool", async () => {
+		let note: { baseCommit: string; head: string; wake: string } | undefined;
+		let answer = await connections.locked("pool", async () => {
 			await readPoolRunners();
 			let runner = runnerOf(machine.id);
 			if (
@@ -6436,7 +6449,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (state === "ready") {
 				if (snapshotRestoreStages.delete(machine.id)) options.runnerChanged?.(document);
-				if (baseCommit && head) await baseMoved(document, issued.requester!, baseCommit, head);
+				// Only for the base this machine was granted for this wake, and once.
+				let granted = baseWakes.get(machine.id);
+				if (
+					baseCommit && head && granted?.document === document && granted.baseCommit === baseCommit
+				) {
+					baseWakes.delete(machine.id);
+					note = { baseCommit, head, wake: granted.wake };
+				}
 			} else if (startingDispatched(runner)) {
 				if (!snapshotRestoreStages.has(machine.id)) {
 					snapshotRestoreStages.set(machine.id, document);
@@ -6448,17 +6468,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			return new Response(null, { status: 204 });
 		});
+		// Its note is kept and handed on outside the pool's lock, which its delivery may wait for.
+		if (note) void baseMoved(document, issued.requester!, note);
+		return answer;
 	});
 
 	/**
 	 * A Planner woke from its repository's base, built at `baseCommit`, and its branch is at `head`
 	 * now: its next turn hears, once, that the repository's setup didn't run for the commits between.
 	 */
-	async function baseMoved(document: string, requester: string, baseCommit: string, head: string) {
-		let user = await auth.storage.users.get(requester);
+	async function baseMoved(
+		document: string,
+		requester: string,
+		{ baseCommit, head, wake }: { baseCommit: string; head: string; wake: string },
+	) {
+		let user = await auth.storage.users.get(requester).catch(() => undefined);
 		if (!user) return;
 		await options.plannerInstruction?.(document, {
-			id: `base-moved:${document}:${baseCommit}:${head}`,
+			id: `base-moved:${document}:${wake}`,
 			userId: user.id,
 			handle: user.login,
 			text: `This Planner started from the repository's base, built at ${baseCommit}. The branch `

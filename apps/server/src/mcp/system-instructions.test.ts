@@ -55,6 +55,48 @@ test("a sleeping Planner keeps automatic instructions and delivers only those be
 	}
 });
 
+test("an instruction kept for work a person already asked for reaches the Planner without a later request", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let available = false;
+		let delivered: string[] = [];
+		let pending = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(time),
+			available: async () => available,
+			deliver: async (value: { instruction: { text: string } }) => {
+				delivered.push(value.instruction.text);
+				return "done" as const;
+			},
+		});
+		let id = room.channel.id;
+		// The person's message woke the Planner; the note about it is kept after that request.
+		await pending.requested(id, new Date(++time));
+		time++;
+		let keep = (text: string, asked: boolean) =>
+			pending.keep(
+				{
+					channelId: id,
+					id: crypto.randomUUID(),
+					instruction: { userId: "U_member", handle: "member", text },
+				},
+				false,
+				asked,
+			);
+		expect(await keep("Waits for a request", false)).toBe("kept");
+		expect(await keep("Setup didn't run for newer commits", true)).toBe("kept");
+		await pending.resume(id);
+		expect(delivered).toEqual([]);
+		available = true;
+		await pending.resume(id);
+		expect(delivered).toEqual(["Setup didn't run for newer commits"]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
 test("the automatic instruction queue rejects an eleventh pending item and does not deliver expired work", async () => {
 	let room = await openPlan("# Notes\n");
 	try {

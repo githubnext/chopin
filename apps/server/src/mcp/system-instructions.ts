@@ -51,9 +51,14 @@ export class PendingSystemInstructions {
 		return this.deps.store.waiting(channelId, contentKey(instruction), this.deps.now());
 	}
 
+	/**
+	 * Keeps an instruction until its Planner can take it. `asked` is for one that follows from work a
+	 * person already asked for: it doesn't wait for a later request.
+	 */
 	async keep(
 		input: Pick<PendingSystemInstruction, "channelId" | "id" | "instruction">,
 		keyed: boolean,
+		asked = false,
 	) {
 		let queuedAt = this.deps.now();
 		let { result, expired } = await this.deps.store.keep(this.deps.lease(), {
@@ -61,6 +66,7 @@ export class PendingSystemInstructions {
 			key: keyed ? input.id : contentKey(input.instruction),
 			queuedAt,
 			expiresAt: new Date(queuedAt.getTime() + TTL_MS),
+			...(asked ? { eligible: true as const } : {}),
 		}, MAX_WAITING_SYSTEM_INSTRUCTIONS);
 		if (expired) {
 			console.info(`chopin: automatic Planner instructions expired document=${input.channelId}`);

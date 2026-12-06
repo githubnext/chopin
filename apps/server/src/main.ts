@@ -4648,8 +4648,11 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		await pendingSystemInstructions.keep(
 			{ channelId, id, instruction: { userId, handle, text } },
 			true,
+			true,
 		);
-		await pendingSystemInstructions.resume(channelId);
+		void pendingSystemInstructions.resume(channelId).catch(error =>
+			console.error("chopin: could not hand an automatic instruction to the Planner -", error)
+		);
 	},
 	plannerNotice: (id, text) =>
 		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
