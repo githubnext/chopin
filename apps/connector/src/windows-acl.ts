@@ -606,12 +606,13 @@ export function letEveryoneSee(path: string): boolean {
 /**
  * Whether `handle` opens the folder `path` names, by the way it names: Windows follows a link in any
  * folder on the way to the last, so what it opened is where its final path, as Windows resolves it,
- * is `path` in full (its long form, as an 8.3 name would differ).
+ * is `path` in full (its long form, as an 8.3 name would differ), letter for letter: in a folder
+ * whose names Windows tells apart by case, a name that differs only in case is another folder.
  */
 function opensAsNamed(handle: number, path: string) {
 	let k = api();
 	let text = (units: Uint16Array, length: number) =>
-		Buffer.from(units.buffer, 0, length * 2).toString("utf16le").toLowerCase();
+		Buffer.from(units.buffer, 0, length * 2).toString("utf16le");
 	let named = new Uint16Array(32_768);
 	let long = k.GetLongPathNameW(ptr(wide(path)), ptr(named), named.length);
 	if (!long || long >= named.length) return false;
