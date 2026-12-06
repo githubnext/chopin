@@ -247,6 +247,9 @@ export class Connections {
 	#opened = new Map<string, number>();
 	/** When each live connection opened on the clock that only moves forward (`elapsed`). */
 	#openedElapsed = new Map<string, number>();
+	/** The order this process opened each connection it knows (`known`) in, from 1. */
+	#openOrder = new Map<string, number>();
+	#opens = 0;
 	/**
 	 * When each pool machine opened its connections in the last `POOL_OPEN_WINDOW_MS`, oldest first,
 	 * on the clock that only moves forward (`elapsed`).
@@ -417,6 +420,7 @@ export class Connections {
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
 		this.#openedElapsed.set(connection.id, this.elapsed());
+		this.#openOrder.set(connection.id, ++this.#opens);
 		if (machine.owner === POOL_OWNER) {
 			this.#poolOpens.set(machine.id, [...this.#poolOpens.get(machine.id) ?? [], this.elapsed()]);
 		}
@@ -503,14 +507,16 @@ export class Connections {
 		return opened.length ? Math.min(...opened) : undefined;
 	}
 	/**
-	 * How long the newest of a machine's live connections has been open, on the clock that only
-	 * moves forward: a step of the wall clock neither ages it nor makes it younger. None while it
-	 * has no live connection.
+	 * How long a machine has been back on a live connection it opened after `since`, one of its
+	 * connections this process knows: the newest of them, on the clock that only moves forward, so a
+	 * step of the wall clock neither ages it nor makes it younger. None while it has none.
 	 */
-	newestOpenFor(machineId: string): number | undefined {
-		let ages = this.machine(machineId).map(value =>
-			this.elapsed() - (this.#openedElapsed.get(value.id) ?? this.elapsed())
-		);
+	backFor(machineId: string, since: string): number | undefined {
+		let after = this.#openOrder.get(since);
+		if (after === undefined) return undefined;
+		let ages = this.machine(machineId)
+			.filter(value => (this.#openOrder.get(value.id) ?? 0) > after)
+			.map(value => this.elapsed() - (this.#openedElapsed.get(value.id) ?? this.elapsed()));
 		return ages.length ? Math.min(...ages) : undefined;
 	}
 	/** What a machine last said about itself while this server ran, connected or not. */
@@ -925,7 +931,11 @@ export class Connections {
 			let forget = () => this.#expiring.delete(ended);
 			void ended.then(forget, forget);
 		}
-		for (let [id, at] of this.#ended) if (at <= this.now() - ENDED_MS) this.#ended.delete(id);
+		for (let [id, at] of this.#ended) {
+			if (at > this.now() - ENDED_MS) continue;
+			this.#ended.delete(id);
+			this.#openOrder.delete(id);
+		}
 		let elapsed = this.elapsed();
 		for (let [id, opens] of this.#poolOpens) {
 			if ((opens.at(-1) ?? -Infinity) <= elapsed - POOL_OPEN_WINDOW_MS) this.#poolOpens.delete(id);
