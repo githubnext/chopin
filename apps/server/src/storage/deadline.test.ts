@@ -109,8 +109,9 @@ describe("a hang's end", () => {
 				made.push(row);
 				return stuck ? new Promise<number>(() => {}) : Promise.resolve(row);
 			},
-			// A method that answers at once answers a promise here.
+			// A method that answers at once answers a promise here, an optional one too.
 			size: () => 3,
+			empty: (() => false) as (() => boolean) | undefined,
 		};
 		let told = spyOn(console, "error").mockImplementation(() => {});
 		let within = answeringWithin(10, "PostgreSQL didn't answer", 3)(store);
@@ -120,6 +121,8 @@ describe("a hang's end", () => {
 		stuck = false;
 		expect(await within.read(3)).toBe(3);
 		expect(await within.size()).toBe(3);
+		let empty: Promise<boolean> | undefined = within.empty?.();
+		expect(await empty).toBe(false);
 		expect(made).toEqual([1, 2, 3]);
 		told.mockRestore();
 	});
