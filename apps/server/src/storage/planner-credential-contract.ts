@@ -241,7 +241,7 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 		test("never reads again a credential handed out at or before its requester was signed out everywhere", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { channelId, machineId, credential, userId } = await paired(storage);
+				let { channelId, machineId, credential, userId, tokenHash } = await paired(storage);
 				let lease = await testLease(storage);
 				let before = credential(later(900), { requester: userId, createdAt: later(-1) });
 				let atTheTime = credential(later(900), { requester: userId, createdAt: AT });
@@ -258,6 +258,11 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				}
 				expect(await storage.plannerCredentials.find(after.digest, AT)).toEqual(after);
 				expect(await storage.plannerCredentials.find(own.digest, AT)).toEqual(own);
+				// Nor read with what it rests on, for handing out what can't be taken back.
+				expect(await storage.plannerCredentials.standing(before.digest, tokenHash, AT))
+					.toBeUndefined();
+				expect((await storage.plannerCredentials.standing(after.digest, tokenHash, AT))?.credential)
+					.toEqual(after);
 				let listed = await storage.plannerCredentials.forDocument(machineId, channelId, AT);
 				expect(listed.map(value => value.createdAt?.getTime()).toSorted()).toEqual(
 					[later(-1).getTime(), later(1).getTime()],
