@@ -50,6 +50,7 @@ import {
 	POOL_CHOICE,
 	runsAgentsApart,
 	SANDBOX_TEXT_LIMIT,
+	SNAPSHOT_FORK_CAPABILITY,
 } from "@chopin/protocol/connector";
 import type { Session } from "@chopin/protocol";
 import type {
@@ -3013,7 +3014,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				machineId,
 				({ chain, state, machine }) => {
 					let mode = machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined;
-					if (state?.chain === chain && (state.head || state.loss && !state.loss.settled)) {
+					// A Planner with saved files, or one a fork starts from another document's, waits for a
+					// machine that can restore them.
+					if (
+						state?.chain === chain
+						&& (state.head || state.fork || state.loss && !state.loss.settled)
+					) {
 						return {
 							result: {
 								chain,
@@ -7103,11 +7109,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					chain,
 					baseId: state?.chain === chain ? state.baseId : undefined,
 					mode: machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined,
+					// The document whose saved point a fork starts from, until this chain saves its own.
+					fork: state?.chain === chain && !state.head ? state.fork?.document : undefined,
 				},
 			}),
 		);
 		if (!selected) fail("run-unknown", "The Planner's document went away.");
 		if (selected.mode === "legacy") return snapshotLaunchLegacy();
+		if (selected.fork !== undefined) {
+			let refused = await forkWakeRefusal(machine, channel, selected.fork);
+			if (refused) {
+				snapshotStartWaiters.add(machine.id);
+				return refused === "unsupported"
+					? json({
+						error: "snapshot-fork-unsupported",
+						message:
+							"This pool machine's snapshot engine can't start a Planner from another document's saved point. The Planner waits for one that can.",
+					}, 409)
+					: snapshotStartBlocked(channel.id, selected.chain, "snapshot-fork-unavailable", refused);
+			}
+		}
 		let pinned = selected.baseId;
 		let image = poolImage(machine.capabilities);
 		// A machine that names no one pool image builds and gets no base: its Planner starts without
@@ -7168,6 +7189,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				correlation,
 				"r",
 			),
+			// A fork reads the saved point it starts from in its source document's files, and can't write
+			// there.
+			...(selected.fork === undefined ? [] : [
+				snapshots.grant(
+					[channel.repositoryId, selected.fork],
+					issued.expiresAt.getTime(),
+					correlation,
+					"r",
+				),
+			]),
 		]).catch((error: unknown) => {
 			if (!(error instanceof SnapshotStoreError)) throw error;
 			console.error(`chopin: could not hand out a snapshot store credential: ${error.message}`);
@@ -7326,7 +7357,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (wake?.kind === "revoked") return signerRevoked();
 		// The waking runner's own signature, revoked as its machine is: its files are good, so nothing is said of them.
 		if (wake?.kind === "runner-revoked") fail("machine-revoked");
-		if (wake?.kind !== "ready") {
+		if (wake?.kind !== "ready" || wake.fork?.document !== selected.fork) {
 			fail("run-unknown", "The files or machine changed while Chopin prepared the wake.");
 		}
 		// A runner that can save memory gets its lease's own memory key version, for its one sleep checkpoint.
@@ -7370,14 +7401,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			&& !holds(runnerOf(machine.id), runnerKey(channel.id, now.issued.requester!))
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		let time = auth.clock().getTime();
-		let [grant, baseGrant] = grants;
+		let [grant, baseGrant, sourceGrant] = grants;
 		// Nothing is awaited from here to the answer, so the Planner's credential, as storage's clock
 		// judged it, and the store's credentials this process minted for it, are live as the records
 		// are signed and sent.
-		let ends = Math.min(
-			Date.parse(grant.credential.expiresAt),
-			Date.parse(baseGrant.credential.expiresAt),
-		);
+		let ends = Math.min(...grants.map(minted => Date.parse(minted.credential.expiresAt)));
 		if (
 			credentialEnds === undefined || !(credentialEnds > performance.now())
 			|| !(ends > Math.max(time, Date.now()))
@@ -7395,6 +7423,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(wake.turn === undefined ? {} : { turn: wake.turn }),
 			// The saved point the record names is restored and published as the generation after `head`.
 			...(wake.rollback ? { rollback: wake.rollback } : {}),
+			// The saved point the record names, at this chain's generation 0, is read from another
+			// document's files: its disk only, which this chain's first save keeps as its generation 1.
+			...(wake.fork && sourceGrant
+				? {
+					fork: {
+						...sourceGrant,
+						chain: wake.fork.chain,
+						generation: wake.fork.generation,
+					},
+				}
+				: {}),
 			// The key the engine encrypts the document's saved files under, and its version.
 			...(disk
 				? {
@@ -9795,6 +9834,114 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		return json({ restoring: generation }, 202);
 	});
+	/** A fork this Chopin can't start now: why, and what changes it. */
+	function forkUnavailable(message: string) {
+		return json({ error: "fork-unavailable", message }, 409);
+	}
+	function savedPointNotFound(document: string, generation: number) {
+		return json({
+			error: "saved-point-not-found",
+			message:
+				`That document's Planner has no saved point ${generation}. List them with GET /api/channels/${document}/agent/saved-points.`,
+		}, 404);
+	}
+	/** Why a fork of another document's saved point can't start on this deployment, or none. */
+	async function forkBlocked(source: ChannelRecord): Promise<string | undefined> {
+		// No key of a document is ever opened for another: its saved files can't be read for a fork.
+		if (options.snapshotKeys) {
+			return "Chopin can't start a document from a saved point while snapshot encryption is on: forks of encrypted saved files aren't available yet.";
+		}
+		if (osOf(source.needs) === "windows") {
+			return "Chopin can't start a document from a Windows document's saved point yet.";
+		}
+		return undefined;
+	}
+	/**
+	 * Whether a writer may start a new document of `repositoryId` from saved point `generation` of
+	 * `source`, asked before the document is made: none where they may, else the answer. A fork
+	 * reads only its disk, so the new document's Planner starts its programs afresh; it is taken only
+	 * where it can run: snapshot images on and not encrypted, a Linux source, and a pool machine whose
+	 * engine forks.
+	 */
+	async function forkRefusal(
+		source: string,
+		generation: number,
+		repositoryId: string,
+	): Promise<Response | undefined> {
+		if (!options.snapshotStore || !auth.config.snapshotImages) {
+			return json({ error: "snapshot-images-off", message: SAVED_POINTS_OFF }, 404);
+		}
+		let from = await auth.storage.channels.get(source);
+		if (!from || from.repositoryId !== repositoryId) {
+			return json({
+				error: "fork-source-not-found",
+				message:
+					"No document of this repository has that ID. A fork starts from a document of its own repository.",
+			}, 404);
+		}
+		let blocked = await forkBlocked(from);
+		if (blocked) return forkUnavailable(blocked);
+		if (
+			!(await auth.storage.machines.pool()).some(machine =>
+				machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
+			)
+		) {
+			return forkUnavailable(
+				"This deployment's snapshot engine can't start a document from a saved point yet: no pool machine says it can. Its operator updates the pool machines' image.",
+			);
+		}
+		let found = await auth.storage.machines.snapshotGenerations(source);
+		if (!found?.generations.some(saved => saved.generation === generation)) {
+			return savedPointNotFound(source, generation);
+		}
+		return undefined;
+	}
+	/**
+	 * Keeps on new document `document`, which no Planner has started, that its Planner starts from
+	 * saved point `generation` of `source`: none once kept, else the answer.
+	 */
+	async function startFork(
+		document: string,
+		source: string,
+		generation: number,
+	): Promise<Response | undefined> {
+		let started = await auth.storage.machines.startFork(
+			options.lease(),
+			document,
+			source,
+			generation,
+		);
+		if (started === "forked") return undefined;
+		if (started === "busy") {
+			let busy = json({
+				error: "saved-points-busy",
+				message: "Chopin is settling that document's saved files. Ask again shortly.",
+			}, 409);
+			busy.headers.set("retry-after", "30");
+			return busy;
+		}
+		return savedPointNotFound(source, generation);
+	}
+	/**
+	 * Why a fork's first wake can't go ahead on `machine`: `unsupported` where its engine can't fork,
+	 * so the Planner waits for a machine that can; a reason where none can, which a Planner reset ends.
+	 * None where it may. The source is read again here: a fork waits on a document of its own
+	 * repository that still exists.
+	 */
+	async function forkWakeRefusal(
+		machine: StoredMachine,
+		channel: ChannelRecord,
+		source: string,
+	): Promise<string | undefined> {
+		let from = await auth.storage.channels.get(source);
+		if (!from || from.repositoryId !== channel.repositoryId) {
+			return "The document this one was started from is gone, so its Planner can't start from that saved point. Reset the Planner to start again from the repository's base.";
+		}
+		let blocked = await forkBlocked(from);
+		if (blocked) return `${blocked} Reset the Planner to start again from the repository's base.`;
+		if (!machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)) return "unsupported";
+		return undefined;
+	}
 	/**
 	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
 	 * pool launch of it, such as os:windows or tool:cuda; an empty list needs none. With `{ os }`
@@ -11720,6 +11867,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerFlushed,
 		runnerJobFlushed,
 		runnerSnapshotStart,
+		forkRefusal,
+		startFork,
 		runnerSnapshotFlushed,
 		runnerSaving,
 		runnerUnsaved,

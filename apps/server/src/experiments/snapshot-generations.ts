@@ -200,7 +200,7 @@ export function acknowledgeSnapshot(
 		...(next
 			? {
 				state: {
-					...state,
+					...withoutFork(state),
 					head: {
 						...record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
 						...savedMemory(checkpoint, machine, memoryKey, report.memory),
@@ -210,6 +210,16 @@ export function acknowledgeSnapshot(
 			}
 			: {}),
 	};
+}
+
+/**
+ * A state whose chain recorded its first generation: a fork it started from another document's saved
+ * point ends there, its objects now in this document's own prefix, and is kept only as what it was.
+ */
+function withoutFork(state: SnapshotState): SnapshotState {
+	if (!state.fork) return state;
+	let { fork, ...rest } = state;
+	return { ...rest, forkedFrom: { document: fork.document, generation: fork.record.generation } };
 }
 
 export function storeIssuedSnapshotTurn(
@@ -260,6 +270,12 @@ export type SnapshotWake =
 		memory?:
 			| { resume: "memory"; image: SnapshotMemory; issued: IssuedMemoryKey }
 			| { resume: "disk"; reason: DiskBootReason };
+		/**
+		 * The Planner starts from saved point `generation` of chain `chain` of another document,
+		 * `document`: its disk only, read from that document's files, whose digest the record names at
+		 * this chain's generation 0.
+		 */
+		fork?: { document: string; chain: string; generation: number };
 	}
 	/**
 	 * `revoked`: a machine that signed the files it would restore was revoked, so they aren't restored.
@@ -302,7 +318,10 @@ export function prepareSnapshotWake(
 	// A saved point a person asked to restore is what this wake restores, then publishes as the next
 	// generation.
 	let restore = state?.head && state.rollback?.record;
-	let decision = memory === undefined
+	// Another document's saved point a fork starts from, until this chain records its first generation:
+	// its disk, at this chain's generation 0.
+	let fork = !state?.head ? state?.fork : undefined;
+	let decision = memory === undefined || fork
 		? undefined
 		: restore
 		? { resume: "disk" as const, reason: { code: "rollback" as const } }
@@ -319,7 +338,7 @@ export function prepareSnapshotWake(
 		kind: "ready",
 		chain,
 		generation: restore?.generation ?? state?.head?.generation ?? 0,
-		digest: restore?.digest ?? state?.head?.digest ?? base.digest,
+		digest: restore?.digest ?? state?.head?.digest ?? fork?.record.digest ?? base.digest,
 		...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
 		helperKeyId: helperKeyId!,
 		signers: [
@@ -330,6 +349,11 @@ export function prepareSnapshotWake(
 			]),
 		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
+		...(fork
+			? {
+				fork: { document: fork.document, chain: fork.chain, generation: fork.record.generation },
+			}
+			: {}),
 		...(decision?.resume === "disk" ? { memory: decision } : {}),
 	};
 	return {
@@ -370,6 +394,8 @@ export function prepareSnapshotWake(
 				...(state?.aliasBlocked ? { aliasBlocked: true as const } : {}),
 				...(state?.head ? { head: state.head } : {}),
 				...(state?.rollback ? { rollback: state.rollback } : {}),
+				...(state?.fork ? { fork: state.fork } : {}),
+				...(state?.forkedFrom ? { forkedFrom: state.forkedFrom } : {}),
 			},
 		}),
 	};
