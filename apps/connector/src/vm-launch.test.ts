@@ -299,6 +299,46 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		expect(seen.stdout().equals(Buffer.concat(kept))).toBe(true);
 	});
 
+	test("a launch whose output nobody reads still says it exited once its process ended, and closes once its output is read", async () => {
+		let { session, root } = guest();
+		let child = spawnInGuest(session, "unread", {
+			...sh("seq 0 199999"),
+			files: { token: new TextEncoder().encode("unread") },
+		});
+		let closed = false;
+		child.on("close", () => (closed = true));
+		let exited = new Promise(resolve =>
+			child.once("exit", (code, signal) => resolve([code, signal]))
+		);
+		expect(await exited).toEqual([0, null]);
+		expect(child.exitCode).toBe(0);
+		expect(existsSync(join(root, "launches", "unread"))).toBe(false);
+		expect(closed).toBe(false);
+		let seen = watch(child);
+		expect(await seen.closed).toEqual({ code: 0, signal: null });
+		expect(seen.events).toEqual(["close 0 null"]);
+		let check = await session.connectLauncher();
+		for (let i = 0; i < 50 && (await check.list()).length; i++) {
+			await new Promise(resolve => setTimeout(resolve, 20));
+		}
+		expect(await check.list()).toEqual([]);
+	});
+
+	test("a launch whose output nobody reads ends with one error when its launcher no longer knows it", async () => {
+		let { session } = guest({
+			answer: (request, reply) => request.op === "list" ? { ...reply, launches: [] } : reply,
+		});
+		let child = spawnInGuest(session, "unknown", sh("seq 0 199999"));
+		let errors: string[] = [];
+		child.on("error", (error: Error) => errors.push(error.message));
+		let exited = new Promise(resolve =>
+			child.once("exit", (code, signal) => resolve([code, signal]))
+		);
+		expect(await exited).toEqual([null, null]);
+		expect(errors).toEqual(["The guest's launcher no longer knows launch unknown."]);
+		child.stdout.resume();
+	});
+
 	test("stdin written before the launch started reaches it once it starts", async () => {
 		let { session } = guest({ holdFirst: 300 });
 		let child = spawnInGuest(session, "early", { ...sh("cat"), stdin: "pipe" });
