@@ -94,7 +94,7 @@ The following rules apply to every app you connect:
 
 To disconnect an app:
 
-1. In Chopin, click your GitHub handle at the bottom of the sidebar. On a phone, tap **Documents**, then tap your handle.
+1. In Chopin, click your GitHub handle at the bottom of the sidebar. If the **Add project** picker is open over the sidebar, close it first. On a phone, tap **Documents**, then tap your handle.
 2. Click **Connected apps**.
 3. Next to the app, click **Disconnect**.
 4. In the dialog, click **Disconnect** to confirm.
