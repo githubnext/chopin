@@ -903,6 +903,77 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		}
 	});
 
+	/** A restored repository at `files`, behind a host head at `next`: path → content, or `{ link }`. */
+	let shaped = (
+		files: Record<string, string | { link: string }>,
+		next: Record<string, string | { link: string } | null>,
+	) => {
+		let folder = join(scratch, String(++count));
+		let host = join(folder, "host");
+		mkdirSync(host, { recursive: true });
+		git(host, "init", "-q", "-b", "main");
+		let write = (tree: Record<string, string | { link: string } | null>) => {
+			for (let [path, value] of Object.entries(tree)) {
+				let at = join(host, path);
+				rmSync(at, { recursive: true, force: true });
+				if (value === null) continue;
+				mkdirSync(join(at, ".."), { recursive: true });
+				if (typeof value === "string") writeFileSync(at, value);
+				else symlinkSync(value.link, at);
+			}
+			git(host, "add", "-A");
+		};
+		write(files);
+		git(host, "commit", "-q", "-m", "base");
+		let work = join(folder, "work");
+		git(folder, "clone", "-q", host, work);
+		write(next);
+		git(host, "commit", "-q", "-m", "head");
+		return {
+			host,
+			work,
+			folder,
+			base: git(work, "rev-parse", "HEAD"),
+			head: git(host, "rev-parse", "HEAD"),
+		};
+	};
+	let run = (repo: { host: string; work: string; head: string }) =>
+		spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+			cwd: repo.work,
+			env: { ...env, CHOPIN_GUEST_SOURCE: join(repo.host, ".git"), CHOPIN_GUEST_HEAD: repo.head },
+		});
+
+	test("whose ignored files are where the head adds files is left as it is, its files untouched", () => {
+		let repo = shaped({ ".gitignore": "build/\n", "file.txt": "base\n" }, {
+			".gitignore": null,
+			"build/out.txt": "head\n",
+		});
+		mkdirSync(join(repo.work, "build"));
+		writeFileSync(join(repo.work, "build", "out.txt"), "mine\n");
+		expect(run(repo).status).toBe(0);
+		expect(readFileSync(join(repo.work, "build", "out.txt"), "utf8")).toBe("mine\n");
+		expect(git(repo.work, "rev-parse", "HEAD")).toBe(repo.base);
+	});
+
+	test("whose head turns a linked folder into a real one, or changes a file's type, is left as it is", () => {
+		// A tracked link to a folder outside, which the head turns into a folder with a file in it.
+		let outside = join(scratch, `outside-${++count}`);
+		mkdirSync(outside);
+		writeFileSync(join(outside, "keep.txt"), "keep\n");
+		let linked = shaped({ "lib": { link: outside }, "file.txt": "base\n" }, {
+			"lib": null,
+			"lib/x.txt": "head\n",
+		});
+		expect(run(linked).status).toBe(0);
+		expect(readdirSync(outside)).toEqual(["keep.txt"]);
+		expect(git(linked.work, "rev-parse", "HEAD")).toBe(linked.base);
+		// A file the head turns into a link.
+		let typed = shaped({ "file.txt": "base\n" }, { "file.txt": { link: "elsewhere" } });
+		expect(run(typed).status).toBe(0);
+		expect(readFileSync(join(typed.work, "file.txt"), "utf8")).toBe("base\n");
+		expect(git(typed.work, "rev-parse", "HEAD")).toBe(typed.base);
+	});
+
 	test("with a hook in its own folder moves, and the hook doesn't run", () => {
 		let repo = restored();
 		writeFileSync(
