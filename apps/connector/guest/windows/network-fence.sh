@@ -77,10 +77,10 @@ grant_close() {
   ip addr flush dev "$tap" 2>/dev/null || true
   sysctl -qw net.ipv4.ip_forward="$forwarding" 2>/dev/null || true
   left="$(iptables -w -S FORWARD)" || { echo "convert-guest: couldn't list the FORWARD rules to check the activation's grant is gone." >&2; return 1; }
-  left="$(grant_left <<<"$left")"
+  left="$(grant_left <<<"$left")" || { echo "convert-guest: couldn't read the FORWARD rules to check the activation's grant is gone." >&2; return 1; }
   [[ -z "$left" ]] || { echo "convert-guest: the activation's firewall rules are still in place: $left" >&2; return 1; }
   left="$(iptables -w -t nat -S POSTROUTING)" || { echo "convert-guest: couldn't list the NAT rules to check the activation's grant is gone." >&2; return 1; }
-  left="$(grant_left <<<"$left")"
+  left="$(grant_left <<<"$left")" || { echo "convert-guest: couldn't read the NAT rules to check the activation's grant is gone." >&2; return 1; }
   [[ -z "$left" ]] || { echo "convert-guest: the activation's NAT rule is still in place: $left" >&2; return 1; }
   addresses="$(ip -o -4 addr show dev "$tap")" || { echo "convert-guest: couldn't list $tap's addresses." >&2; return 1; }
   [[ -z "$addresses" ]] || { echo "convert-guest: $tap still has an address: $addresses" >&2; return 1; }
@@ -89,12 +89,15 @@ grant_close() {
   granted=""
 }
 
-# Succeeds when the device is shown gone: deleted now, or absent from a listing of this machine's devices that worked.
+# Succeeds when the device is shown gone: deleted now, or absent from a listing of this machine's devices that worked and
+# was read.
 tap_gone() {
   ip link delete "$tap" 2>/dev/null && return 0
-  local links
+  local links listed
   links="$(ip -o link show)" || return 1
-  ! awk -F': ' -v tap="$tap" '{ sub(/@.*/, "", $2) } $2 == tap { found = 1 } END { exit !found }' <<<"$links"
+  listed="$(awk -F': ' -v tap="$tap" '{ sub(/@.*/, "", $2) } $2 == tap { found = 1 } END { print found ? "listed" : "absent" }' <<<"$links")" ||
+    return 1
+  [[ "$listed" == absent ]]
 }
 
 # Deletes the device and then its deny rules. The rules stay while the device can't be shown gone or a grant can't be
