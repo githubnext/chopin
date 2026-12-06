@@ -2348,7 +2348,7 @@ describe("the pool", () => {
 		expect(await first.poll([channel.id], 50)).toEqual({ waiting: true });
 		link.socket.close();
 		await link.closed;
-		await first.disconnect();
+		await first.lose();
 		expect(notices).toEqual([[
 			channel.id,
 			"This session's machine stopped before the last reply's file changes were saved. Its conversation is kept.",
@@ -2624,7 +2624,7 @@ describe("the pool", () => {
 		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(true);
 		link.socket.close();
 		await link.closed;
-		await first.disconnect();
+		await first.lose();
 		// Its machine is gone: the document's next message asks for its Planner again, elsewhere.
 		await visit();
 		return { grant, digest, snapshot, attestation, base, chain, turn: turn!, source };
@@ -2738,7 +2738,7 @@ describe("the pool", () => {
 			}
 			let receiver = second;
 			if (result === "interrupted before acknowledgement") {
-				await second.disconnect();
+				await second.lose();
 				world.skew.ms += POOL_RUNNER_RECOVERY_MS + 1000;
 				receiver = await machine("next-wake");
 				await world.visit();
@@ -3089,7 +3089,7 @@ describe("the pool", () => {
 			});
 			link.socket.close();
 			await link.closed;
-			await first.disconnect();
+			await first.lose();
 			expect(reads[0]).toBe(`heads/${chain}.json`);
 			expect(notices).toHaveLength(loss === "skipped" ? 1 : 0);
 			await visit();
@@ -3299,7 +3299,7 @@ describe("the pool", () => {
 				lost = true;
 				// Its machine went away and stays away past the recovery time: this server finds its
 				// runner gone, whatever storage said a moment ago.
-				await first.disconnect();
+				await first.lose();
 				skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
 				await second.poll([], 50);
 				expect(runtime.runnerState(first.id)).toMatchObject({ gone: "away" });
@@ -3705,8 +3705,8 @@ describe("the pool", () => {
 
 	it("puts a Planner in the pool's line while no pool machine is connected, so its demand shows", async () => {
 		let { first, second, visit, channel, runtime } = await pooled();
-		await first.disconnect();
-		await second.disconnect();
+		await first.lose();
+		await second.lose();
 		await visit();
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
 			login: "Chopin pool",
@@ -4204,7 +4204,7 @@ describe("the pool", () => {
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		await first.credential();
 		let second = await machine("pool-2", spare);
-		await first.disconnect();
+		await first.lose();
 		// Its Planner never attached there: it is waited for, as it may only be changing connections.
 		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "open", connected: false });
 		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
@@ -4294,7 +4294,7 @@ describe("the pool", () => {
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		expect((await runtime.runnerStatus(channel.id))?.phase).toBe("connecting");
-		await first.disconnect();
+		await first.lose();
 		// Its Planner never attached there: it is waited for, as it may only be changing connections,
 		// still its document's runner.
 		expect(await runtime.leasedRunner(first.id)).toMatchObject({ document: channel.id });
@@ -4318,7 +4318,7 @@ describe("the pool", () => {
 		let { first, second, visit, channel, url, runtime, skew } = await pooled();
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		await first.disconnect();
+		await first.lose();
 		// Its Planner never attached there: no other machine is given it while it is waited for.
 		expect(await second.poll([], 50)).toEqual({ waiting: true });
 		skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
