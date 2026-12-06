@@ -300,7 +300,7 @@ const CONNECTOR = [
 	String
 		.raw`The GitHub token for ${REPOSITORY} expired and Chopin couldn't renew it, so this stopped\.`,
 	String
-		.raw`Chopin stopped renewing this build's GitHub token for ${REPOSITORY}: whoever it is for can no longer push there, so it stopped\. Ask for write access, then select Retry\.`,
+		.raw`Chopin stopped renewing this build's GitHub token for ${REPOSITORY}: whoever it is for can no longer push there, so it stopped\. Ask for write access, then try again\.`,
 	// not copy: a past connector's words, which connectors not yet updated still send
 	String
 		.raw`Chopin stopped renewing this build's GitHub token for ${REPOSITORY}: whoever it is for can no longer push there, so it stopped\. Ask for write access, then build again\.`,

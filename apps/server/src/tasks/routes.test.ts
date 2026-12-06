@@ -1683,7 +1683,7 @@ test("disconnecting fails a running build at once and announces it after persist
 		id: built.id,
 		state: "failed",
 		error:
-			"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
+			"The machine running this build stopped. Its branch may have commits; try again to continue.",
 	});
 	expect(stored.length).toBeGreaterThan(0);
 	expect(((await stored[0]) as { sidecar: { builds: unknown[] } }).sidecar.builds.at(-1))
@@ -3704,7 +3704,7 @@ test("a connector that disconnects fails its running rebuild at once, without go
 			kind: "rebuild",
 			state: "failed",
 			error:
-				"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
+				"The machine running this build stopped. Its branch may have commits; try again to continue.",
 		});
 		expect(context.plan.live?.baseRevision).toBe(live?.baseRevision);
 	} finally {

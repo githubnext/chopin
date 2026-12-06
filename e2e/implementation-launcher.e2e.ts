@@ -327,10 +327,8 @@ for (let state of ["Build plan", "Build stopped"] as const) {
 		// A collaborator's view, with two people here.
 		let other = await enter("bea", { viewport: { width: 1440, height: 900 } });
 		for (let viewer of [page, other]) {
-			// The rightmost build control: Build plan, or the capsule's Retry.
-			let build = state === "Build plan"
-				? viewer.getByRole("button", { name: "Build plan", exact: true })
-				: viewer.getByRole("button", { name: "Retry", exact: true });
+			// The rightmost build control: Build plan, or the stopped capsule's own Build plan.
+			let build = viewer.getByRole("button", { name: "Build plan", exact: true });
 			await expect(
 				viewer.getByRole("group", { name: /^People here/ }).locator(":scope > [data-tooltip]"),
 			)
@@ -780,7 +778,7 @@ for (let mode of ["block", "complete", "startup-failure", "live"] as const) {
 					await openBuild();
 					await expect(view).toContainText("Build stopped");
 					let first = snapshot.build.id;
-					await page.getByRole("button", { name: "Retry", exact: true }).click();
+					await page.getByRole("button", { name: "Build plan", exact: true }).click();
 					await expect.poll(async () => {
 						let next = await (await page.request.get(`/api/channels/${room}/implementation`))
 							.json();
