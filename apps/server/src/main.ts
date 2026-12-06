@@ -79,7 +79,7 @@ import { openaiTranscriber } from "./transcription/openai";
 import { registerTranscriptionRoutes } from "./transcription/routes";
 import type { ExperimentRuntime } from "./experiments/routes";
 import type { MachineMay } from "./experiments/machine-may";
-import { signedOutSince, workDocument } from "./auth/session";
+import { workDocument } from "./auth/session";
 import type { SessionEnd } from "./auth/session";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
@@ -4987,11 +4987,15 @@ buildHoldService = plannerAttachments && config.agent
 		ask: (channelId, userId) =>
 			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
 		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
-		// Its caller signed in now, and not signed out everywhere since it was kept: a later sign-in
-		// never brings it back.
-		signedIn: async (userId, since) =>
-			!!await hostedAuth.sessions.forUser(userId)
-			&& !await signedOutSince(storage, userId, since),
+		// Its caller's live login and last sign-out everywhere, as stored, which a kept request compares
+		// as it is: a sign-out since, even followed by a new sign-in, refuses it.
+		signIn: async userId => {
+			let signedOutAt = await storage.sessions.signedOutEverywhereAt(userId);
+			return {
+				live: !!await hostedAuth.sessions.forUser(userId),
+				...(signedOutAt ? { signedOutAt } : {}),
+			};
+		},
 		channel: channelId => storage.channels.get(channelId),
 		start: input => implementations!.startPlanBuild(input),
 		built: hold =>

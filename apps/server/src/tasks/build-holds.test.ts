@@ -68,8 +68,10 @@ async function world() {
 			asks.push({ channelId: id, userId });
 		},
 		writes: async () => state.writes,
-		signedIn: async (_userId, since) =>
-			state.signedIn && !(state.signedOutAt && state.signedOutAt >= since),
+		signIn: async () => ({
+			live: state.signedIn,
+			...(state.signedOutAt ? { signedOutAt: state.signedOutAt } : {}),
+		}),
 		channel: async id =>
 			({
 				id,
@@ -750,6 +752,60 @@ describe("an agent's build request while the Planner sleeps", () => {
 		};
 		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual(notAttached());
 		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
+
+	test("refuses the second of two requests on different terms that arrive together", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		let start = w.deps.start;
+		// Both pass the first look before either is kept.
+		w.deps.start = async input => {
+			await Bun.sleep(5);
+			return start(input);
+		};
+		let [lenient, strict] = await Promise.all([
+			w.holds.startOrKeep(request(w), around(() => 4)),
+			w.holds.startOrKeep({ ...request(w), requireSettledDecisions: true }, around(() => 4)),
+		]);
+		expect(lenient).toMatchObject({ status: "held" });
+		expect(strict).toEqual({
+			status: "refused",
+			code: "implementation-active",
+			message: KEPT_OTHERWISE,
+		});
+	});
+
+	test("compares its caller's sign-out record, not times from two processes' clocks", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await settled();
+		// Another process, whose clock runs an hour behind, records a sign-out everywhere; then the
+		// caller signs in again.
+		w.state.signedOutAt = new Date("2026-03-01T09:00:00.000Z");
+		w.state.signedIn = true;
+		w.state.attached = true;
+		let before = w.starts.length;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(before);
+		expect(w.notices).toEqual([
+			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
+			+ "They can sign in again and ask again.",
+		]);
+	});
+
+	test("keeps a request whose caller signed out everywhere long before, and still is signed in", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		w.state.signedOutAt = new Date("2026-02-01T00:00:00.000Z");
+		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toMatchObject({
+			status: "held",
+		});
+		await settled();
+		w.state.answer = () => ({ status: "drafting", planRevision: 4 });
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect((await w.holds.view(w.channelId))?.state).toBe("drafting");
 	});
 
 	test("answers a request for a newer revision by starting it, not with the kept older one", async () => {

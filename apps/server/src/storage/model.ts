@@ -130,6 +130,11 @@ export type BuildHoldOptions = {
 	retry?: boolean;
 	/** An agent's request: it starts nothing once its person has no live Chopin sign-in here. */
 	signIn?: boolean;
+	/**
+	 * Its person's last sign-out everywhere when it was kept, as stored (an ISO time; none if they
+	 * had none): any other one since refuses it, whatever either process's clock said.
+	 */
+	signedOutAt?: string;
 };
 
 export type PutChatAttachment =

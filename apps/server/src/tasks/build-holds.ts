@@ -78,10 +78,11 @@ export type BuildHoldDeps = {
 	/** The document's hold changed: its people read its build again. */
 	changed: (channelId: string) => void;
 	/**
-	 * Whether the person has a live Chopin sign-in here now and wasn't signed out everywhere at or
-	 * after `since` (`signedOutSince`): a later sign-in never brings back what was asked before.
+	 * The person's sign-in here now: whether they have a live Chopin login, and their last sign-out
+	 * everywhere as stored (none if never). That record is compared as it is, never by its time, as
+	 * processes' clocks differ: any other one than when a request was kept means they signed out since.
 	 */
-	signedIn: (userId: string, since: Date) => Promise<boolean>;
+	signIn: (userId: string) => Promise<{ live: boolean; signedOutAt?: Date }>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -104,7 +105,8 @@ export type BuildPress = {
 
 /** How a Build plan press on a document whose Planner isn't attached was admitted (`admit`). */
 export type Admission =
-	| { kind: "held"; held: HeldBuild }
+	/** Kept: `hold` as stored, which is the press `pressed` unless it joined one kept before it. */
+	| { kind: "held"; held: HeldBuild; hold: BuildHold; pressed: string }
 	/** The page read the document before an edit: nothing was asked or kept. */
 	| { kind: "stale" }
 	/** Nothing would ever start its session: the session's own reason, and nothing kept. */
@@ -166,22 +168,26 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * agent's request, a live Chopin sign-in, without which nothing new starts for them.
 	 */
 	async function mayStart(hold: BuildHold): Promise<boolean | undefined> {
-		if (hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)) return false;
+		if (!await stillSignedIn(hold)) return false;
 		let writes = await deps.writes(hold);
 		// The App can still read write access after a sign-out: the sign-in is the last thing read.
-		if (
-			writes === true && hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)
-		) {
-			return false;
-		}
+		if (writes === true && !await stillSignedIn(hold)) return false;
 		return writes;
+	}
+
+	/**
+	 * For an agent's request: whether its caller has a live sign-in and the same last sign-out
+	 * everywhere as when it was kept, so one since, even followed by a new sign-in, refuses it.
+	 */
+	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
+		if (!hold.options?.signIn) return true;
+		let now = await deps.signIn(hold.userId);
+		return now.live && now.signedOutAt?.toISOString() === hold.options.signedOutAt;
 	}
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
 	async function notAllowed(hold: BuildHold): Promise<string> {
-		return hold.options?.signIn && !await deps.signedIn(hold.userId, hold.createdAt)
-			? signedOut(hold)
-			: lostAccess(hold);
+		return await stillSignedIn(hold) ? lostAccess(hold) : signedOut(hold);
 	}
 
 	function unwatch(channelId: string): void {
@@ -454,6 +460,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 		let hold = await pressHold(press);
 		return {
 			kind: "held",
+			hold,
+			pressed: press.id,
 			held: await view(press.channelId) ?? {
 				id: hold.id,
 				seq: hold.seq,
@@ -483,9 +491,10 @@ export function buildHolds(deps: BuildHoldDeps) {
 			},
 		): Promise<StartPlanBuildResult> {
 			let channelId = input.channel.id;
-			// When it was asked for, before anything waits: what it is kept on dates from then, so a
-			// sign-out everywhere while it is admitted, even one followed by a new sign-in, refuses it.
+			// Its caller's sign-in as it asks, read before anything waits: a sign-out everywhere while
+			// it is admitted, even one followed by a new sign-in, leaves it unkept.
 			let anchor = deps.now();
+			let signedIn = await deps.signIn(input.user.id);
 			let before = await around.read();
 			// Only a request kept for the revision this one asks for answers it.
 			let asked = input.planRevision ?? before.revision;
@@ -509,8 +518,13 @@ export function buildHolds(deps: BuildHoldDeps) {
 			) {
 				return result;
 			}
-			// What lets it run later is its caller's sign-in here: with none, nothing is kept.
-			if (!await deps.signedIn(input.user.id, anchor)) return result;
+			// What lets it run later is its caller's sign-in here: with none, or a sign-out since it
+			// asked, nothing is kept.
+			let cutoff = signedIn.signedOutAt?.toISOString();
+			let after = await deps.signIn(input.user.id);
+			if (!signedIn.live || !after.live || after.signedOutAt?.toISOString() !== cutoff) {
+				return result;
+			}
 			let admitted = await admit({
 				press: {
 					channelId,
@@ -528,6 +542,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 						...(input.idempotencyKey !== undefined ? { operationKey: input.idempotencyKey } : {}),
 						retry: input.retry ?? false,
 						signIn: true,
+						...(cutoff ? { signedOutAt: cutoff } : {}),
 					},
 				},
 				current: async () => (await around.read()).revision,
@@ -535,7 +550,18 @@ export function buildHolds(deps: BuildHoldDeps) {
 				ask: async () => {},
 				refusal: around.refusal,
 			});
-			if (admitted.kind === "held") return { status: "held", held: admitted.held };
+			if (admitted.kind === "held") {
+				// Another request may have been kept first, meanwhile: it answers this one only when it
+				// is for the same revision and builds as this one asks.
+				let won = admitted.hold;
+				if (
+					won.id !== admitted.pressed
+					&& (won.planRevision !== result.planRevision || !sameTerms(won.options, input))
+				) {
+					return { status: "refused", code: "implementation-active", message: KEPT_OTHERWISE };
+				}
+				return { status: "held", held: admitted.held };
+			}
 			if (admitted.kind === "stale") {
 				return {
 					status: "refused",
