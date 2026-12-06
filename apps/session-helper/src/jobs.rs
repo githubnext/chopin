@@ -149,6 +149,15 @@ pub fn launch_words(value: &str) -> Option<Vec<String>> {
 	words.first().is_some_and(|program| !program.is_empty()).then_some(words)
 }
 
+/// The line the launcher writes last on its stderr when its program exited with `code` and that code
+/// doesn't fit a byte, as a crash's NTSTATUS doesn't: `chopin-session-helper: exit <DWORD>`. The
+/// connector runs on Bun, which keeps only an exit code's low byte, and reads the rest from this
+/// line (apps/connector/src/windows-exit.ts); a code that fits a byte, which Bun keeps whole, has none.
+pub fn exit_marker(code: i32) -> Option<String> {
+	let whole = code as u32;
+	(whole > 255).then(|| format!("chopin-session-helper: exit {whole}"))
+}
+
 /// The extensions of the programs Windows starts: what `PATHEXT` may add, whatever else it names.
 pub const RUNNABLE: [&str; 4] = [".COM", ".EXE", ".BAT", ".CMD"];
 
@@ -333,5 +342,16 @@ mod tests {
 		assert_eq!(found("tool"), None);
 		assert_eq!(found("git"), None);
 		assert_eq!(resolve("node", "", pathext, |_| true), None);
+	}
+
+	#[test]
+	fn a_launchs_exit_code_past_a_byte_is_named_last_for_the_connector_and_one_that_fits_is_not() {
+		assert_eq!(exit_marker(0xC000_0005_u32 as i32).as_deref(), Some("chopin-session-helper: exit 3221225477"));
+		assert_eq!(exit_marker(0xC000_0409_u32 as i32).as_deref(), Some("chopin-session-helper: exit 3221226505"));
+		assert_eq!(exit_marker(256).as_deref(), Some("chopin-session-helper: exit 256"));
+		assert_eq!(exit_marker(-1).as_deref(), Some("chopin-session-helper: exit 4294967295"));
+		for code in [0, 1, 127, 255] {
+			assert_eq!(exit_marker(code), None, "{code}");
+		}
 	}
 }

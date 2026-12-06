@@ -65,6 +65,15 @@ export function launchLines() {
 				pending = "";
 			}
 		},
+		/** Tells `line` no longer, its last time heard: a line that was the connector's to read, not why. */
+		forget(line: string) {
+			if (pending.trim() === line.trim()) {
+				pending = "";
+				return;
+			}
+			let at = last.findLastIndex(heard => heard.trim() === line.trim());
+			if (at >= 0) last.splice(at, 1);
+		},
 		lines(masked: (text: string) => string = text => text): LaunchLine[] {
 			let told = (line: string) => {
 				let text = scrubbedLaunchLine(line, masked);
