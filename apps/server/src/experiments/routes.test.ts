@@ -4471,6 +4471,81 @@ test("a pool status token reads the pool's machines and nothing else, until revo
 	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
 });
 
+test("an operator or a pool status token reads what each document's saved files take, the largest first, and nobody else does", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let lease = await context.storage.leases.acquire("chopin:writer", "test", 60_000);
+	let channels = await Promise.all(["big", "small"].map(async title => {
+		let channel = { id: crypto.randomUUID(), repositoryId: "R_score" };
+		await context.storage.channels.create({
+			...channel,
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title,
+			createdBy: "alice",
+			now: new Date(),
+		});
+		return channel;
+	}));
+	await context.storage.machines.recordSnapshotUsage(lease!, 1, {
+		document: channels[1]!.id,
+		repositoryId: channels[1]!.repositoryId,
+		bytes: 2_048,
+		objects: 3,
+	});
+	await context.storage.machines.recordSnapshotUsage(lease!, 2, {
+		document: channels[0]!.id,
+		repositoryId: channels[0]!.repositoryId,
+		bytes: 5_000_000,
+		objects: 40,
+	});
+	let created = await send(context, "POST", "/api/pool/status-tokens", {
+		body: { name: "storage" },
+		cookie: context.alice.cookie,
+	});
+	let { token } = await created.json();
+	for (let asked of [{ token }, { cookie: context.alice.cookie }]) {
+		let read = await send(context, "GET", "/api/pool/snapshot-storage", asked);
+		expect([read.status, await read.json()]).toEqual([200, {
+			store: "off",
+			bytes: 5_002_048,
+			documents: [
+				{
+					document: channels[0]!.id,
+					repository: channels[0]!.repositoryId,
+					bytes: 5_000_000,
+					objects: 40,
+					measuredAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+				},
+				{
+					document: channels[1]!.id,
+					repository: channels[1]!.repositoryId,
+					bytes: 2_048,
+					objects: 3,
+					measuredAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+				},
+			],
+		}]);
+	}
+	let writer = await send(context, "GET", "/api/pool/snapshot-storage", {
+		cookie: context.bob.cookie,
+	});
+	expect([writer.status, await writer.json()]).toEqual([403, {
+		error: "operator-required",
+		message: "Only the pool's operators can do this: the people CHOPIN_OPERATORS names.",
+	}]);
+	let scaler = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	});
+	let refused = await send(context, "GET", "/api/pool/snapshot-storage", {
+		token: (await scaler.json()).token,
+	});
+	expect([refused.status, (await refused.json()).message]).toEqual([
+		403,
+		"A pool scaler token can't read this: use a pool status token, or an operator's GitHub token or sign-in.",
+	]);
+});
+
 test("a pool machine's probe credential reaches only its own scratch prefix, and a person's machine gets none", async () => {
 	let context = await setup(undefined, { snapshotStore: fakeSnapshotStore() });
 	let paired = await context.pairPool();

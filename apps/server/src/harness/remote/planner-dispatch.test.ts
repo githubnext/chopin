@@ -2837,6 +2837,28 @@ describe("the pool", () => {
 			.toMatchObject({ generation: 1, digest, helperKeyId: second.helper!.keyId });
 	});
 
+	it("holds a Planner's wake that arrives while its document's saved files are being cleaned, and hands it out once the cleanup ends", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, storage, channel } = world;
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let { grant } = await savePoolImage(world, store.objects);
+		let begun = await storage.machines.beginDocumentCollection(
+			lease,
+			channel.repositoryId,
+			channel.id,
+		);
+		if (begun === "busy") throw new Error("the cleanup didn't begin");
+		await second.poll([]);
+		let held = await grant(second);
+		expect([held.status, (await held.json()).error]).toEqual([503, "snapshot-settlement-pending"]);
+		await storage.machines.endCollection(lease, begun.epoch);
+		expect((await grant(second)).status).toBe(200);
+	});
+
 	it("blocks a wake after the operator revokes the helper that signed its saved files", async () => {
 		let signing = snapshotTestKey();
 		let store = fakeSnapshotStore();

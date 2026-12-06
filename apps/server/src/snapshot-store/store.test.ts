@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+
+import type {
+	CollectionItem,
+	KeptGeneration,
+	SnapshotUsage,
+	UnfinishedCollection,
+} from "../storage/model";
 
 import { fakeAzure as azure } from "./fake-azure.test-fixtures";
 import {
 	SNAPSHOT_SAS_MS,
 	SNAPSHOT_SWEEP_MS,
+	type SnapshotCollections,
 	snapshotCorrelation,
 	SnapshotProbeBusy,
 	SnapshotStore,
@@ -474,7 +483,7 @@ describe("a probe", () => {
 			"Chopin couldn't reach chopinsnap.blob.core.windows.net (no answer within 15 s).",
 		);
 		let sweeping = new SnapshotStore(config, { fetch: failing("read", "unresolved") });
-		await expect(sweeping.sweep(async () => true)).rejects.toThrow(SnapshotStoreError);
+		await expect(sweeping.sweep(...collections().args)).rejects.toThrow(SnapshotStoreError);
 	});
 });
 
@@ -521,7 +530,7 @@ describe("what Chopin logs of its snapshot store", () => {
 		let lines: string[] = [];
 		let sweep = async () => {
 			now += SNAPSHOT_SWEEP_MS;
-			await store.sweep(everythingGone).catch(error => {
+			await store.sweep(...collections().args).catch(error => {
 				let line = store.sweepFailed(error);
 				if (line) lines.push(line);
 			});
@@ -551,7 +560,7 @@ describe("what Chopin logs of its snapshot store", () => {
 				: azure().fetch(url, init);
 		let store = new SnapshotStore(config, { fetch });
 		let lines: string[] = [];
-		await store.sweep(everythingGone).catch(error => {
+		await store.sweep(...collections().args).catch(error => {
 			let line = store.sweepFailed(error);
 			if (line) lines.push(line);
 		});
@@ -574,7 +583,7 @@ describe("what Chopin logs of its snapshot store", () => {
 				: azure().fetch(url, init);
 		let store = new SnapshotStore(config, { fetch });
 		let lines = [(await store.check()).line!];
-		await store.sweep(everythingGone).catch(error => {
+		await store.sweep(...collections().args).catch(error => {
 			let line = store.sweepFailed(error);
 			if (line) lines.push(line);
 		});
@@ -586,29 +595,51 @@ describe("what Chopin logs of its snapshot store", () => {
 });
 
 /**
- * A container as Azure lists it, by name and last change, and answers a delete of one of them;
- * every other request is a managed identity's token.
+ * A container as Azure lists it, by name and last change, answers a read of a blob written with a
+ * body, and a delete of one of them only as it was listed (its ETag); every other request is a
+ * managed identity's token. `failing.deletes` answers each delete with that status instead.
  */
-function container(blobs: Record<string, number>, options: { badListing?: string } = {}) {
-	let left = new Map(Object.entries(blobs));
+function container(
+	blobs: Record<string, number | { at: number; body: string }>,
+	options: { badListing?: string } = {},
+) {
+	let left = new Map(
+		Object.entries(blobs).map(([name, blob]) => [name, typeof blob === "number" ? blob : blob.at]),
+	);
+	let bodies = new Map(
+		Object.entries(blobs).flatMap(([name, blob]) =>
+			typeof blob === "number" ? [] : [[name, blob.body] as const]
+		),
+	);
 	let versions = new Map([...left.keys()].map(name => [name, 1]));
 	let deleted: string[] = [];
+	let failing: { deletes: number | false } = { deletes: false };
 	let etag = (name: string) => `"0x${versions.get(name)}"`;
 	/** Writes `name` again, as a SAS still live would: its ETag and time change. */
-	let write = (name: string, at: number) => {
+	let write = (name: string, at: number, body?: string) => {
 		left.set(name, at);
+		if (body !== undefined) bodies.set(name, body);
 		versions.set(name, (versions.get(name) ?? 0) + 1);
 	};
 	let fetch = async (url: string, init?: RequestInit) => {
 		if (url.startsWith("http://169.254.169.254/")) return Response.json({ access_token: "token" });
 		let parsed = new URL(url);
+		let name = decodeURIComponent(parsed.pathname.split("/").slice(2).join("/"));
 		if (init?.method === "DELETE") {
-			let name = decodeURIComponent(parsed.pathname.split("/").slice(2).join("/"));
+			if (failing.deletes) return new Response(null, { status: failing.deletes });
 			let match = new Headers(init.headers).get("if-match");
+			if (!left.has(name)) return new Response(null, { status: 404 });
 			if (!match || match !== etag(name)) return new Response(null, { status: 412 });
 			deleted.push(name);
 			left.delete(name);
+			bodies.delete(name);
 			return new Response(null, { status: 202 });
+		}
+		if (parsed.searchParams.get("comp") !== "list") {
+			let body = left.has(name) ? bodies.get(name) : undefined;
+			return body === undefined
+				? new Response("<Error><Code>BlobNotFound</Code></Error>", { status: 404 })
+				: new Response(body);
 		}
 		let prefix = parsed.searchParams.get("prefix") ?? "";
 		let delimiter = parsed.searchParams.get("delimiter");
@@ -625,7 +656,9 @@ function container(blobs: Record<string, number>, options: { badListing?: string
 					? `<Blob><Name>${name}</Name><Properties></Properties></Blob>`
 					: `<Blob><Name>${name}</Name><Properties><Last-Modified>${
 						new Date(left.get(name)!).toUTCString()
-					}</Last-Modified><Etag>${etag(name)}</Etag></Properties></Blob>`
+					}</Last-Modified><Etag>${etag(name)}</Etag><Content-Length>${
+						Buffer.byteLength(bodies.get(name) ?? "x")
+					}</Content-Length></Properties></Blob>`
 			);
 		return new Response(
 			`<?xml version="1.0"?><EnumerationResults><Blobs>${prefixes.join("")}${
@@ -637,12 +670,89 @@ function container(blobs: Record<string, number>, options: { badListing?: string
 	let remove = (name: string) => {
 		left.delete(name);
 	};
-	return { fetch, deleted, write, remove };
+	return { fetch, deleted, write, remove, failing, has: (name: string) => left.has(name) };
 }
 
-/** Only `repo/gone` is gone, as far as a sweep asks. */
-async function onlyRepoGone(repository: string, document: string) {
-	return `${repository}/${document}` === "repo/gone";
+/**
+ * Storage as a sweep asks it. `documents` names each document that exists by `REPOSITORY/DOCUMENT`,
+ * with its current chain and its recorded generations; any other is deleted. `busy` documents (or
+ * `bases:REPOSITORY`) can't be collected now; `bases` names each repository's kept bases. What each
+ * collection planned and whether it ended is kept, in `plans` and `ended`, as is the usage each
+ * recorded.
+ */
+function collections(
+	options: {
+		documents?: Record<string, { chain: string; generations?: KeptGeneration[] }>;
+		busy?: string[];
+		bases?: Record<string, string[]>;
+		unfinished?: UnfinishedCollection[];
+	} = {},
+) {
+	let epoch = 100;
+	let scopes = new Map<number, string>();
+	let plans = new Map<string, CollectionItem[]>();
+	let ended: string[] = [];
+	let usage: SnapshotUsage[] = [];
+	let unfinished = [...options.unfinished ?? []];
+	let fake: SnapshotCollections = {
+		async beginDocumentCollection(_lease, repositoryId, document) {
+			let scope = `${repositoryId}/${document}`;
+			if (options.busy?.includes(scope)) return "busy";
+			let found = options.documents?.[scope];
+			scopes.set(++epoch, scope);
+			return {
+				epoch,
+				...(found ? { chain: found.chain } : {}),
+				generations: found?.generations ?? [],
+			};
+		},
+		async beginBasesCollection(_lease, repositoryId) {
+			let scope = `bases:${repositoryId}`;
+			if (options.busy?.includes(scope)) return "busy";
+			scopes.set(++epoch, scope);
+			return { epoch, bases: options.bases?.[repositoryId] ?? [] };
+		},
+		async planCollection(_lease, at, plan) {
+			let scope = scopes.get(at);
+			if (!scope || plans.has(scope)) return false;
+			plans.set(scope, plan);
+			return true;
+		},
+		async endCollection(_lease, at) {
+			let scope = scopes.get(at) ?? unfinished.find(found => found.epoch === at)?.epoch.toString();
+			ended.push(scope!);
+			unfinished = unfinished.filter(found => found.epoch !== at);
+		},
+		async unfinishedCollections() {
+			return unfinished;
+		},
+		async recordSnapshotUsage(_lease, _epoch, recorded) {
+			usage.push(recorded);
+		},
+	};
+	return { fake, plans, ended, usage, args: [fake, writer] as const };
+}
+
+/** The writer lease a sweep writes under. */
+function writer() {
+	return { name: "writer", owner: "test", fencing: 1, expiresAt: new Date(0) };
+}
+
+/** A manifest naming `blobs`, as the engine writes one, and the SHA-256 Chopin recorded of it. */
+function manifest(id: string, blobs: string[]) {
+	let body = JSON.stringify({
+		version: 3,
+		snapshotId: id,
+		blobs,
+		diff: { chunks: blobs.map(dataKey => ({ dataKey })) },
+	});
+	return { body, sha256: createHash("sha256").update(body).digest("hex") };
+}
+
+/** A data object's name, as the engine names it by its contents' SHA-256. */
+function data(seed: string) {
+	let sha = createHash("sha256").update(seed).digest("hex");
+	return `data/sha256/${sha.slice(0, 2)}/${sha}`;
 }
 
 /** A listed blob's XML without its name, its ETag or its time, or with a time nobody can read. */
@@ -727,68 +837,325 @@ describe("what the snapshot store holds", () => {
 	});
 });
 
-/** Every document is gone, as far as a sweep asks. */
-async function everythingGone() {
-	return true;
-}
-
 describe("the snapshot store's sweep", () => {
 	let now = Date.parse("2026-12-05T12:00:00Z");
 	let hour = 60 * 60_000;
 
-	test("deletes what documents that are gone left, once nothing can still write there, and day-old probes, and nothing else", async () => {
+	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
+		let kept = manifest("snap-1", [data("a"), data("b")]);
+		let unrecorded = manifest("snap-2", [data("a"), data("c")]);
+		let old = manifest("snap-0", [data("z")]);
 		let azure = container({
-			"repo/gone-quiet/manifests/a.json": now - 2 * hour,
-			"repo/gone-quiet/data/sha256/ab/abcd": now - 3 * hour,
-			"repo/gone-recent/manifests/b.json": now - 5 * 60_000,
-			"repo/kept/manifests/c.json": now - 48 * hour,
-			"repo/_bases/base-1/image.bdiff": now - 48 * hour,
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: "manifests/snap-1.json" }),
+			},
+			"repo/doc/manifests/snap-1.json": { at: now, body: kept.body },
+			[`repo/doc/${data("a")}`]: now,
+			[`repo/doc/${data("b")}`]: now,
+			// A save the runner made and Chopin never recorded, then a chain a reset left.
+			"repo/doc/manifests/snap-2.json": { at: now, body: unrecorded.body },
+			[`repo/doc/${data("c")}`]: now,
+			"repo/doc/heads/planner-0.json": { at: now, body: "{}" },
+			"repo/doc/manifests/snap-0.json": { at: now, body: old.body },
+			[`repo/doc/${data("z")}`]: now,
+			// Something the engine doesn't write stays in a document that exists.
+			"repo/doc/notes.txt": now,
 			"_probe/old-machine/.atomic-probe": now - 25 * hour,
 			"_probe/new-machine/.atomic-probe": now - hour,
 		});
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		let gone = new Set(["repo/gone-quiet", "repo/gone-recent"]);
-		let isGone = async (repository: string, document: string) =>
-			gone.has(`${repository}/${document}`);
-		// The first sweep to find a document gone waits out any SAS handed out before it went.
-		expect(await store.sweep(isGone)).toBe(1);
-		// A SAS still live writes to one of them shortly before the next sweep.
-		azure.write("repo/gone-recent/manifests/b.json", now + hour - 5 * 60_000);
-		clock = now + hour;
-		let deleted = await store.sweep(isGone);
-		expect(deleted).toBe(2);
+		let storage = collections({
+			documents: {
+				"repo/doc": {
+					chain: "planner-5",
+					generations: [{
+						chain: "planner-5",
+						generation: 1,
+						snapshotId: "snap-1",
+						manifestSha256: kept.sha256,
+					}],
+				},
+			},
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(6);
 		expect(azure.deleted.sort()).toEqual([
 			"_probe/old-machine/.atomic-probe",
-			"repo/gone-quiet/data/sha256/ab/abcd",
-			"repo/gone-quiet/manifests/a.json",
-		]);
-		// Within the hour, it doesn't look again.
-		expect(await store.sweep(async () => true)).toBe(0);
+			`repo/doc/${data("c")}`,
+			`repo/doc/${data("z")}`,
+			"repo/doc/heads/planner-0.json",
+			"repo/doc/manifests/snap-0.json",
+			"repo/doc/manifests/snap-2.json",
+		].sort());
+		// The plan is written whole before the first delete, and the collection ends.
+		expect(storage.plans.get("repo/doc")?.map(item => item.name).sort()).toEqual(
+			azure.deleted.filter(name => name.startsWith("repo/")).sort(),
+		);
+		expect(storage.ended).toEqual(["repo/doc"]);
+		expect(storage.usage).toEqual([{
+			document: "doc",
+			repositoryId: "repo",
+			bytes: Buffer.byteLength(kept.body)
+				+ Buffer.byteLength(JSON.stringify({ manifestKey: "manifests/snap-1.json" })) + 3,
+			objects: 5,
+		}]);
 	});
 
-	test("never deletes a top-level name of the store's own, whatever a sweep is told is gone", async () => {
-		let azure = container({ "_staging/doc/manifests/a.json": now - 48 * hour });
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		expect(await store.sweep(everythingGone)).toBe(0);
-		clock = now + hour;
-		expect(await store.sweep(everythingGone)).toBe(0);
-		expect(azure.deleted).toEqual([]);
-	});
-
-	test("keeps every blob of a gone document while any of them was written within the last 20 minutes", async () => {
+	test("deletes everything a deleted document's prefix holds", async () => {
 		let azure = container({
-			"repo/gone/manifests/old.json": now - 3 * hour,
-			"repo/gone/data/sha256/ab/abcd": now - 3 * hour,
+			"repo/gone/manifests/a.json": now,
+			[`repo/gone/${data("a")}`]: now,
+			"repo/gone/notes.txt": now,
 		});
+		let storage = collections();
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(3);
+		expect(storage.ended).toEqual(["repo/gone"]);
+		expect(storage.usage).toEqual([]);
+	});
+
+	test("deletes nothing of a document that can't be collected now, as while its runner lease lives", async () => {
+		let azure = container({ "repo/doc/manifests/a.json": now, [`repo/doc/${data("a")}`]: now });
+		let storage = collections({ busy: ["repo/doc"] });
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(0);
+		expect([azure.deleted, [...storage.plans.keys()], storage.ended]).toEqual([[], [], []]);
+	});
+
+	test("keeps everything when a kept generation's manifest is missing or isn't the one recorded", async () => {
+		for (let variant of ["missing", "changed"] as const) {
+			let recorded = manifest("snap-1", [data("a")]);
+			let azure = container({
+				...variant === "changed"
+					? { "repo/doc/manifests/snap-1.json": { at: now, body: manifest("snap-1", []).body } }
+					: {},
+				[`repo/doc/${data("a")}`]: now,
+				[`repo/doc/${data("b")}`]: now,
+			});
+			let storage = collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-0",
+						generations: [{
+							chain: "planner-0",
+							generation: 1,
+							snapshotId: "snap-1",
+							manifestSha256: recorded.sha256,
+						}],
+					},
+				},
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			expect([variant, await store.sweep(...storage.args), azure.deleted]).toEqual([
+				variant,
+				0,
+				[],
+			]);
+			expect([...storage.plans.keys()]).toEqual([]);
+			expect(storage.ended).toEqual(["repo/doc"]);
+		}
+	});
+
+	test("keeps a blob written again after it was listed, and still ends its collection", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now, "repo/gone/manifests/b.json": now });
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				// A credential still live writes b.json again after the sweep listed it, before its delete.
+				if (init?.method === "DELETE" && url.endsWith("b.json")) {
+					azure.write("repo/gone/manifests/b.json", now);
+				}
+				return azure.fetch(url, init);
+			},
+			now: () => now,
+		});
+		let storage = collections();
+		expect(await store.sweep(...storage.args)).toBe(1);
+		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json"]);
+		expect(storage.ended).toEqual(["repo/gone"]);
+	});
+
+	test("leaves a collection whose deletes Azure doesn't answer unfinished, and finishes it first a minute later", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now });
+		let clock = now;
+		let storage = collections();
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		azure.failing.deletes = 500;
+		await expect(store.sweep(...storage.args)).rejects.toThrow("didn't answer a delete");
+		expect(storage.plans.get("repo/gone")).toEqual([{
+			name: "repo/gone/manifests/a.json",
+			etag: '"0x1"',
+		}]);
+		expect(storage.ended).toEqual([]);
+		// Its plan is what the next sweep finishes, as any server process would after a restart.
+		let next = collections({
+			unfinished: [{
+				epoch: 7,
+				scope: { kind: "document", repositoryId: "repo", document: "gone" },
+				plan: storage.plans.get("repo/gone")!,
+			}],
+		});
+		azure.failing.deletes = false;
+		clock = now + 60_000;
+		expect(await store.sweep(...next.args)).toBe(1);
+		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json"]);
+		expect(next.ended[0]).toBe("7");
+	});
+
+	test("ends a collection whose deletes Azure refuses outright, so the document's writes go on, and tries again an hour later", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now, "repo/gone/manifests/b.json": now });
+		let clock = now;
+		let storage = collections();
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		azure.failing.deletes = 403;
+		await expect(store.sweep(...storage.args)).rejects.toThrow(
+			"Give Chopin's managed identity the Storage Blob Data Contributor role on the container snapshots",
+		);
+		expect(storage.ended).toEqual(["repo/gone"]);
+		expect(azure.deleted).toEqual([]);
+		// Not a minute later, as for a collection left unfinished: the next sweep is an hour on.
+		clock = now + 60_000;
+		expect(await store.sweep(...collections().args)).toBe(0);
+		azure.failing.deletes = false;
+		clock = now + SNAPSHOT_SWEEP_MS;
+		expect(await store.sweep(...collections().args)).toBe(2);
+	});
+
+	test("keeps a collection an earlier pass left unanswered, even when Azure refuses its deletes now", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now });
 		let clock = now;
 		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		expect(await store.sweep(everythingGone)).toBe(0);
-		clock = now + hour;
-		// Exactly 20 minutes ago still counts as recent.
-		azure.write("repo/gone/manifests/old.json", clock - SNAPSHOT_SAS_MS - 5 * 60_000);
-		expect(await store.sweep(everythingGone)).toBe(0);
+		let first = collections();
+		azure.failing.deletes = 500;
+		await expect(store.sweep(...first.args)).rejects.toThrow("didn't answer a delete");
+		// That pass's deletes may still land; a refusal of the next pass's says nothing of them.
+		let replay = collections({
+			unfinished: [{
+				epoch: 7,
+				scope: { kind: "document", repositoryId: "repo", document: "gone" },
+				plan: first.plans.get("repo/gone")!,
+			}],
+		});
+		azure.failing.deletes = 403;
+		clock = now + 60_000;
+		await expect(store.sweep(...replay.args)).rejects.toThrow("Storage Blob Data Contributor");
+		expect(replay.ended).toEqual([]);
+		// A minute later, once Azure deletes, it ends.
+		azure.failing.deletes = false;
+		clock = now + 120_000;
+		expect(await store.sweep(...replay.args)).toBe(1);
+		expect(replay.ended).toEqual(["7"]);
+	});
+
+	test("deletes at most 1,000 blobs in one collection, and the rest at the next sweep", async () => {
+		let blobs: Record<string, number> = {};
+		for (let i = 0; i < 1_001; i++) blobs[`repo/gone/manifests/${i}.json`] = now;
+		let azure = container(blobs);
+		let clock = now;
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
+		let storage = collections();
+		expect(await store.sweep(...storage.args)).toBe(1_000);
+		expect(storage.plans.get("repo/gone")).toHaveLength(1_000);
+		expect(storage.ended).toEqual(["repo/gone"]);
+		clock = now + SNAPSHOT_SWEEP_MS;
+		expect(await store.sweep(...collections().args)).toBe(1);
+	});
+
+	test("keeps a blob written after the listing, which no plan names", async () => {
+		let azure = container({ "repo/gone/manifests/a.json": now });
+		let store = new SnapshotStore(config, {
+			fetch: async (url, init) => {
+				if (init?.method === "DELETE") azure.write(`repo/gone/${data("late")}`, now);
+				return azure.fetch(url, init);
+			},
+			now: () => now,
+		});
+		expect(await store.sweep(...collections().args)).toBe(1);
+		expect(azure.has(`repo/gone/${data("late")}`)).toBe(true);
+	});
+
+	test("keeps everything when a kept manifest names an object outside the document's own prefix", async () => {
+		for (let outside of ["../other/data/sha256/ab/ab", "/repo/other/x", "data//x"]) {
+			let kept = manifest("snap-1", [data("a"), outside]);
+			let azure = container({
+				"repo/doc/manifests/snap-1.json": { at: now, body: kept.body },
+				[`repo/doc/${data("a")}`]: now,
+				[`repo/doc/${data("b")}`]: now,
+			});
+			let storage = collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-0",
+						generations: [{
+							chain: "planner-0",
+							generation: 1,
+							snapshotId: "snap-1",
+							manifestSha256: kept.sha256,
+						}],
+					},
+				},
+			});
+			let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+			expect([outside, await store.sweep(...storage.args), azure.deleted]).toEqual([
+				outside,
+				0,
+				[],
+			]);
+		}
+	});
+
+	test("finishes a plan whose blobs went or were written since, and keeps the ones written since", async () => {
+		let azure = container({ "repo/doc/manifests/a.json": now, "repo/doc/manifests/b.json": now });
+		azure.write("repo/doc/manifests/b.json", now);
+		let storage = collections({
+			busy: ["repo/doc"],
+			unfinished: [{
+				epoch: 3,
+				scope: { kind: "document", repositoryId: "repo", document: "doc" },
+				plan: [
+					{ name: "repo/doc/manifests/a.json", etag: '"0x1"' },
+					{ name: "repo/doc/manifests/b.json", etag: '"0x1"' },
+					{ name: "repo/doc/manifests/c.json", etag: '"0x1"' },
+				],
+			}],
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(1);
+		expect(azure.deleted).toEqual(["repo/doc/manifests/a.json"]);
+		expect(azure.has("repo/doc/manifests/b.json")).toBe(true);
+		expect(storage.ended).toEqual(["3"]);
+	});
+
+	test("deletes a repository's bases that it doesn't keep, and none while it can't collect them", async () => {
+		let kept = "11111111-1111-4111-8111-111111111111";
+		let old = "22222222-2222-4222-8222-222222222222";
+		let azure = container({
+			[`repo/_bases/${kept}/bases/base-a.json`]: now,
+			[`repo/_bases/${old}/bases/base-b.json`]: now,
+			[`repo/_bases/${old}/${data("b")}`]: now,
+			// Not a base's folder: the store's own name stays.
+			"repo/_bases/notes/x": now,
+		});
+		let busy = collections({ busy: ["bases:repo"] });
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...busy.args)).toBe(0);
+		let storage = collections({ bases: { repo: [kept] } });
+		store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...storage.args)).toBe(2);
+		expect(azure.deleted.sort()).toEqual([
+			`repo/_bases/${old}/${data("b")}`,
+			`repo/_bases/${old}/bases/base-b.json`,
+		].sort());
+		expect(storage.ended).toEqual(["bases:repo"]);
+	});
+
+	test("never deletes a top-level name of the store's own, or a prefix whose names aren't plain ids", async () => {
+		let azure = container({
+			"_staging/doc/manifests/a.json": now - 48 * hour,
+			"repo/doc.v2/manifests/a.json": now - 48 * hour,
+			"repo.v2/doc/manifests/b.json": now - 48 * hour,
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		expect(await store.sweep(...collections().args)).toBe(0);
 		expect(azure.deleted).toEqual([]);
 	});
 
@@ -802,67 +1169,49 @@ describe("the snapshot store's sweep", () => {
 			]
 		) {
 			let azure = container({
-				"repo/gone/manifests/a.json": now - 3 * hour,
-				"repo/kept/manifests/k.json": now - 3 * hour,
-				"other/doc/manifests/x.json": now - 3 * hour,
+				"repo/gone/manifests/a.json": now,
+				"repo/kept/manifests/k.json": now,
+				"other/doc/manifests/x.json": now,
 			});
 			let fetch = async (url: string, init?: RequestInit) => {
 				let response = await azure.fetch(url, init);
 				let parsed = new URL(url);
-				if (init?.method === "DELETE" || parsed.searchParams.get("prefix") !== "repo/gone/") {
+				if (
+					init?.method === "DELETE" || parsed.searchParams.get("prefix") !== "repo/gone/"
+					|| parsed.searchParams.get("delimiter")
+				) {
 					return response;
 				}
-				if (parsed.searchParams.get("delimiter")) return response;
 				let listed = (await response.text()).replace(
 					"</Blobs>",
 					`<Blob><Name>${odd}</Name><Properties><Last-Modified>${
-						new Date(now - 3 * hour).toUTCString()
+						new Date(now).toUTCString()
 					}</Last-Modified><Etag>"0x1"</Etag></Properties></Blob></Blobs>`,
 				);
 				return new Response(listed);
 			};
-			let clock = now;
-			let store = new SnapshotStore(config, { fetch, now: () => clock });
-			await store.sweep(onlyRepoGone);
-			clock = now + hour;
-			expect([odd, await store.sweep(onlyRepoGone), azure.deleted]).toEqual([odd, 0, []]);
+			let storage = collections({ busy: ["repo/kept", "other/doc"] });
+			let store = new SnapshotStore(config, { fetch, now: () => now });
+			expect([odd, await store.sweep(...storage.args), azure.deleted]).toEqual([odd, 0, []]);
 		}
 	});
 
-	test("never deletes a prefix whose names aren't plain ids, whatever a sweep is told is gone", async () => {
-		let azure = container({
-			"repo/doc.v2/manifests/a.json": now - 48 * hour,
-			"repo.v2/doc/manifests/b.json": now - 48 * hour,
-		});
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		await store.sweep(everythingGone);
-		clock = now + hour;
-		expect(await store.sweep(everythingGone)).toBe(0);
-		expect(azure.deleted).toEqual([]);
-	});
-
 	test("deletes nothing, and fails, when Azure refuses a listing", async () => {
-		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
-		let refusing = false;
+		let azure = container({ "repo/gone/manifests/a.json": now });
 		let fetch = async (url: string, init?: RequestInit) =>
-			refusing && init?.method !== "DELETE" && !url.startsWith("http://169.254.169.254/")
+			init?.method !== "DELETE" && !url.startsWith("http://169.254.169.254/")
 				? new Response("<Error><Code>AuthorizationFailure</Code></Error>", { status: 403 })
 				: azure.fetch(url, init);
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch, now: () => clock });
-		await store.sweep(everythingGone);
-		clock = now + hour;
-		refusing = true;
-		await expect(store.sweep(everythingGone)).rejects.toThrow("AuthorizationFailure");
+		let store = new SnapshotStore(config, { fetch, now: () => now });
+		await expect(store.sweep(...collections().args)).rejects.toThrow("AuthorizationFailure");
 		expect(azure.deleted).toEqual([]);
 	});
 
 	test("keeps everything under a prefix where one blob is listed without its name, its ETag, or a time it can read", async () => {
 		for (let variant of [0, 1, 2, 3]) {
 			let azure = container({
-				"repo/gone/manifests/a.json": now - 3 * hour,
-				"repo/gone/manifests/b.json": now - 3 * hour,
+				"repo/gone/manifests/a.json": now,
+				"repo/gone/manifests/b.json": now,
 			});
 			let fetch = async (url: string, init?: RequestInit) => {
 				let response = await azure.fetch(url, init);
@@ -878,11 +1227,14 @@ describe("the snapshot store's sweep", () => {
 					/<Blob><Name>repo\/gone\/manifests\/b\.json<\/Name>[\s\S]*?<\/Blob>/.exec(text)![0];
 				return new Response(text.replace(blob, unreadable(blob)[variant]!));
 			};
-			let clock = now;
-			let store = new SnapshotStore(config, { fetch, now: () => clock });
-			await store.sweep(everythingGone);
-			clock = now + hour;
-			expect([variant, await store.sweep(everythingGone), azure.deleted]).toEqual([variant, 0, []]);
+			let storage = collections();
+			let store = new SnapshotStore(config, { fetch, now: () => now });
+			expect([variant, await store.sweep(...storage.args), azure.deleted]).toEqual([
+				variant,
+				0,
+				[],
+			]);
+			expect(storage.ended).toEqual(["repo/gone"]);
 		}
 	});
 
@@ -892,15 +1244,12 @@ describe("the snapshot store's sweep", () => {
 			"_probe/b/.atomic-probe": now - 25 * hour,
 		}, { badListing: "_probe/b/.atomic-probe" });
 		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
-		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(await store.sweep(...collections().args)).toBe(0);
 		expect(azure.deleted).toEqual([]);
 	});
 
 	test("reads every page of a listing", async () => {
-		let azure = container({
-			"repo/gone/manifests/a.json": now - 3 * hour,
-			"repo/gone/manifests/b.json": now - 3 * hour,
-		});
+		let azure = container({ "repo/gone/manifests/a.json": now, "repo/gone/manifests/b.json": now });
 		let fetch = async (url: string, init?: RequestInit) => {
 			let parsed = new URL(url);
 			if (
@@ -918,11 +1267,8 @@ describe("the snapshot store's sweep", () => {
 					+ `<NextMarker>${page === 0 ? "next" : ""}</NextMarker></EnumerationResults>`,
 			);
 		};
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch, now: () => clock });
-		await store.sweep(everythingGone);
-		clock = now + hour;
-		expect(await store.sweep(everythingGone)).toBe(2);
+		let store = new SnapshotStore(config, { fetch, now: () => now });
+		expect(await store.sweep(...collections().args)).toBe(2);
 		expect(azure.deleted.sort()).toEqual([
 			"repo/gone/manifests/a.json",
 			"repo/gone/manifests/b.json",
@@ -930,7 +1276,7 @@ describe("the snapshot store's sweep", () => {
 	});
 
 	test("asks Azure nothing within an hour of its last sweep", async () => {
-		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
+		let azure = container({ "repo/gone/manifests/a.json": now });
 		let asked = 0;
 		let fetch = async (url: string, init?: RequestInit) => {
 			asked++;
@@ -938,59 +1284,10 @@ describe("the snapshot store's sweep", () => {
 		};
 		let clock = now;
 		let store = new SnapshotStore(config, { fetch, now: () => clock });
-		await store.sweep(everythingGone);
+		await store.sweep(...collections({ busy: ["repo/gone"] }).args);
 		let after = asked;
 		clock = now + hour - 1;
-		expect(await store.sweep(everythingGone)).toBe(0);
+		expect(await store.sweep(...collections().args)).toBe(0);
 		expect(asked).toBe(after);
-	});
-
-	test("starts a document's wait again when its prefix went and came back", async () => {
-		let azure = container({ "repo/gone/manifests/a.json": now - 3 * hour });
-		let clock = now;
-		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => clock });
-		expect(await store.sweep(everythingGone)).toBe(0);
-		// The prefix empties, so the next sweep no longer lists it.
-		azure.remove("repo/gone/manifests/a.json");
-		clock = now + hour;
-		expect(await store.sweep(everythingGone)).toBe(0);
-		// Written again by an old SAS's last write, then the document is gone again: its wait starts over.
-		azure.write("repo/gone/manifests/a.json", now - 3 * hour);
-		clock = now + 2 * hour;
-		expect(await store.sweep(everythingGone)).toBe(0);
-		clock = now + 3 * hour;
-		expect(await store.sweep(everythingGone)).toBe(1);
-	});
-
-	test("keeps a blob written after it was listed, everything under a prefix it can't fully read, and a repository's bases", async () => {
-		let azure = container({
-			"repo/gone/manifests/a.json": now - 3 * hour,
-			"repo/gone/manifests/b.json": now - 3 * hour,
-			"repo/odd/manifests/c.json": now - 3 * hour,
-			// A repository's bases are the store's own, not a document's, whoever asks.
-			"repo/_bases/base-1/image.bdiff": now - 3 * hour,
-		}, { badListing: "repo/odd/manifests/c.json" });
-		let clock = now;
-		let racing = false;
-		let store = new SnapshotStore(config, {
-			fetch: async (url, init) => {
-				// A SAS still live writes b.json again after the sweep listed it, before its delete.
-				if (racing && init?.method === "DELETE" && url.endsWith("b.json")) {
-					racing = false;
-					azure.write("repo/gone/manifests/b.json", clock);
-				}
-				return azure.fetch(url, init);
-			},
-			now: () => clock,
-		});
-		let gone = everythingGone;
-		expect(await store.sweep(gone)).toBe(0);
-		clock = now + hour;
-		racing = true;
-		expect(await store.sweep(gone)).toBe(1);
-		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json"]);
-		clock = now + 2 * hour;
-		expect(await store.sweep(gone)).toBe(1);
-		expect(azure.deleted).toEqual(["repo/gone/manifests/a.json", "repo/gone/manifests/b.json"]);
 	});
 });

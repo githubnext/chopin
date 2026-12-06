@@ -527,6 +527,14 @@ export type SnapshotView = {
 	 * change made is handed out: no server process's wall clock.
 	 */
 	credentialEnds?: number;
+	/** A collection of the document's prefix in the snapshot store is under way. */
+	collecting?: true;
+	/**
+	 * With `SnapshotAccess.pinBase`: whether the chain may be pinned to that base now. It may while it
+	 * is its repository's current base for its OS and image, and no collection of the repository's
+	 * bases is under way.
+	 */
+	basePinnable?: boolean;
 };
 
 export type SnapshotChange<T> = {
@@ -627,6 +635,49 @@ export type BaseAsk = {
 	repositoryOwner: string;
 	repositoryName: string;
 	askedAt: Date;
+};
+/**
+ * What a collection of the snapshot store deletes in: one document's prefix
+ * (`REPOSITORY/DOCUMENT/`), or a repository's bases (`REPOSITORY/_bases/`).
+ */
+export type CollectionScope =
+	| { kind: "document"; repositoryId: string; document: string }
+	| { kind: "bases"; repositoryId: string };
+/** A blob a collection deletes: its name in the container, and its ETag as it was listed. */
+export type CollectionItem = { name: string; etag: string };
+/** A recorded generation whose manifest names objects a collection keeps. */
+export type KeptGeneration = {
+	chain: string;
+	generation: number;
+	snapshotId: string;
+	manifestSha256: string;
+};
+/**
+ * A document collection begun: its `epoch`, and what it keeps. `chain` is the document's current
+ * chain (none for a deleted document), whose head file stays; `generations` are its current chain's
+ * recorded generations.
+ */
+export type DocumentCollection = {
+	epoch: number;
+	chain?: string;
+	generations: KeptGeneration[];
+};
+/** A bases collection begun: its `epoch`, and the ids of the bases it keeps. */
+export type BasesCollection = { epoch: number; bases: string[] };
+/** A collection a server process began and didn't finish: its plan, once it was written. */
+export type UnfinishedCollection = {
+	epoch: number;
+	scope: CollectionScope;
+	plan?: CollectionItem[];
+};
+/** What a document's prefix held when its last collection listed it, after that collection's deletes. */
+export type SnapshotUsage = {
+	document: string;
+	repositoryId: string;
+	bytes: number;
+	objects: number;
+	/** When storage's clock says it was measured, as read back; for operators, never judged. */
+	measuredAt?: Date;
 };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
@@ -1795,9 +1846,14 @@ export type StoredRepositoryLogin = {
 /** A paired machine's Planner credential, known by the digest of its token and never the token. */
 /**
  * What a snapshot edit checks in its own transaction: the machine that signed the document's base,
- * and the Planner credential the request came with, still live for this machine and document.
+ * the Planner credential the request came with, still live for this machine and document, and the
+ * base a new chain would be pinned to (`SnapshotView.basePinnable`).
  */
-export type SnapshotAccess = { baseSignerId?: string; credential?: PlannerCredential };
+export type SnapshotAccess = {
+	baseSignerId?: string;
+	credential?: PlannerCredential;
+	pinBase?: Pick<SnapshotBase, "id" | "os" | "image">;
+};
 
 export type PlannerCredential = {
 	/** SHA-256 of the credential. */

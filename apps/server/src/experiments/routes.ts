@@ -6297,8 +6297,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 			// Withdrawn between that check and this write: no wake is recorded or handed out. The write
 			// checks the credential under the machine's token as storage holds it, so `route`'s own check
-			// of the token finds nothing more to ask.
-			{ baseSignerId: base.machineId, credential: now.issued },
+			// of the token finds nothing more to ask. A new chain is pinned to the base only while it is
+			// its repository's current base and its bases aren't being collected.
+			{
+				baseSignerId: base.machineId,
+				credential: now.issued,
+				pinBase: { id: base.id, os: base.os, image: base.image },
+			},
 		);
 		askedAs.delete(request);
 		if (wake?.kind === "pending") return snapshotPending();
@@ -7267,7 +7272,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		}
 		let operators = await auth.storage.users.byLogins([...logins]);
-		if (!operators.some(user => user.id === who.id)) fail("operator-required");
+		if (!operators.some(user => user.id === who.id)) {
+			fail(
+				"operator-required",
+				"Only the pool's operators can do this: the people CHOPIN_OPERATORS names.",
+			);
+		}
 		return { id: who.id, login: who.login };
 	}
 	/**
@@ -7290,6 +7300,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A pool status token's or an operator's request: either may read the pool's status. */
 	async function poolReader(request: Request) {
 		let token = bearer(request);
+		if (token.startsWith(POOL_SCALER_PREFIX)) {
+			fail(
+				"operator-required",
+				"A pool scaler token can't read this: use a pool status token, or an operator's GitHub token or sign-in.",
+			);
+		}
 		if (token.startsWith(POOL_STATUS_PREFIX)) {
 			if (!auth.config.operators?.size) fail("pool-disabled");
 			if (!await auth.storage.pool.statusToken(sha256(token))) fail("authentication-required");
@@ -7461,6 +7477,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				};
 			})),
 		);
+	});
+	/**
+	 * What each document's saved Planner files take in the snapshot store, as its last collection
+	 * found them, the largest first, and their total: for operators to see what saved files cost.
+	 */
+	route("GET", "/api/pool/snapshot-storage", async request => {
+		await poolReader(request);
+		let documents = await auth.storage.machines.snapshotUsage();
+		return json({
+			store: options.snapshotStore ? "on" : "off",
+			bytes: documents.reduce((sum, usage) => sum + usage.bytes, 0),
+			documents: documents.map(({ document, repositoryId, bytes, objects, measuredAt }) => ({
+				document,
+				repository: repositoryId,
+				bytes,
+				objects,
+				...(measuredAt ? { measuredAt: measuredAt.toISOString() } : {}),
+			})),
+		});
 	});
 	/** An operator revokes a pool machine: its connection ends and its token is refused from then on. */
 	route("POST", "/api/pool/machines/:id/revoke", async (request, params) => {

@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { SnapshotStore } from "./store";
+import type { Lease } from "../storage/model";
+
+import { type SnapshotCollections, SnapshotStore } from "./store";
 
 /** A delimited listing's XML, as a hierarchical account writes it. */
 function listing(prefix: string, body: string) {
@@ -62,9 +64,17 @@ function hierarchicalAzure(
 	return { fetch, deleted };
 }
 
-/** Only the document `doc-gone` is gone. */
-async function docGone(_repository: string, document: string) {
-	return document === "doc-gone";
+/** Storage as a sweep asks it, where every document is deleted and no collection waits. */
+function deletedDocuments(): [SnapshotCollections, () => Lease] {
+	let epoch = 0;
+	return [{
+		beginDocumentCollection: async () => ({ epoch: ++epoch, generations: [] }),
+		beginBasesCollection: async () => ({ epoch: ++epoch, bases: [] }),
+		planCollection: async () => true,
+		endCollection: async () => {},
+		unfinishedCollections: async () => [],
+		recordSnapshotUsage: async () => {},
+	}, () => ({ name: "writer", owner: "test", fencing: 1, expiresAt: new Date(0) })];
 }
 
 test("the sweep deletes a gone document's saved files and then its folders on an account with a hierarchical namespace", async () => {
@@ -77,9 +87,7 @@ test("the sweep deletes a gone document's saved files and then its folders on an
 		account: "chopinsnap",
 		container: "snapshots",
 	}, { fetch: azure.fetch, now: () => now });
-	await store.sweep(docGone);
-	now = start + 2 * 60 * 60_000;
-	await store.sweep(docGone);
+	await store.sweep(...deletedDocuments());
 	// Files first, then folders deepest first, then the document's own folder.
 	expect(azure.deleted).toEqual([
 		"/snapshots/R_kgDOabc/doc-gone/1.bin",
@@ -99,8 +107,6 @@ test("the sweep deletes a gone document's folder that's already empty on an acco
 		account: "chopinsnap",
 		container: "snapshots",
 	}, { fetch: azure.fetch, now: () => now });
-	await store.sweep(docGone);
-	now = start + 2 * 60 * 60_000;
-	await store.sweep(docGone);
+	await store.sweep(...deletedDocuments());
 	expect(azure.deleted).toEqual(["/snapshots/R_kgDOabc/doc-gone"]);
 });

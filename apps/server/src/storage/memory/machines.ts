@@ -11,8 +11,13 @@ import type {
 	BaseAsk,
 	BasePush,
 	BaseRecorded,
+	BasesCollection,
 	BuilderLeaseRecord,
+	CollectionItem,
+	CollectionScope,
 	CreateMachine,
+	DocumentCollection,
+	KeptGeneration,
 	Lease,
 	MachineTokens,
 	MachineVmProblem,
@@ -26,9 +31,12 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
+	SnapshotGeneration,
 	SnapshotState,
+	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
+	UnfinishedCollection,
 	WantedBase,
 } from "../model";
 import type { MachineStore, MachineWithRefusal } from "../port";
@@ -58,6 +66,11 @@ function holds(found: StoredMachine, expected: MachineTokens) {
 			=== (expected.pendingHash && hex(expected.pendingHash));
 }
 
+/** The scope of a collection of a repository's bases. */
+function basesScope(repositoryId: string) {
+	return `bases:${repositoryId}`;
+}
+
 export class MemoryMachineStore implements MachineStore {
 	/** Each Azure VM that paired by its attestation, with its machine, or was fenced. */
 	#attestations = new Map<
@@ -71,6 +84,15 @@ export class MemoryMachineStore implements MachineStore {
 	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
 	#poolVmTombstones = new Set<string>();
 	#snapshotState = new Map<string, SnapshotState>();
+	/** Each document's recorded generations, by chain, in the order recorded. */
+	#generations = new Map<string, Array<SnapshotGeneration & { chain: string }>>();
+	/** The collections under way, by scope (a document's id, or `bases:` and a repository's id). */
+	#collections = new Map<
+		string,
+		{ epoch: number; scope: CollectionScope; plan?: CollectionItem[] }
+	>();
+	#collectionEpochs = 0;
+	#usage = new Map<string, SnapshotUsage & { epoch: number }>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
@@ -95,6 +117,9 @@ export class MemoryMachineStore implements MachineStore {
 			machine: StoredMachine,
 			document: string,
 		) => boolean = () => false,
+		/** A document that exists, archived or not: its repository and its Planner's current chain. */
+		private documentOf: (document: string) => { repositoryId: string; chain: string } | undefined =
+			() => undefined,
 	) {}
 	async create(
 		input: CreateMachine,
@@ -388,6 +413,8 @@ export class MemoryMachineStore implements MachineStore {
 		everyMs?: number,
 	) {
 		this.assertLease(lease);
+		// No builder is leased while the repository's bases are being collected.
+		if (this.#collections.has(basesScope(builder.repositoryId))) return false;
 		let found = this.#machines.get(builder.machineId);
 		let since = everyMs === undefined ? undefined : now.getTime() - everyMs;
 		if (
@@ -464,6 +491,8 @@ export class MemoryMachineStore implements MachineStore {
 		if ([...this.#bases.values()].some(value => value.builderLease === base.builderLease)) {
 			return "already";
 		}
+		// No base is recorded while the repository's bases are being collected.
+		if (this.#collections.has(basesScope(base.repositoryId))) return "refused";
 		let builder = this.#builderLeases.get(base.builderLease);
 		let machine = builder && this.#machines.get(builder.machineId);
 		if (
@@ -478,12 +507,15 @@ export class MemoryMachineStore implements MachineStore {
 		return "recorded";
 	}
 	async currentBase(repositoryId: string, os: PoolOs, image: string) {
+		let found = this.#currentBase(repositoryId, os, image);
+		return found && structuredClone(found);
+	}
+	#currentBase(repositoryId: string, os: PoolOs, image: string) {
 		let recorded = [...this.#bases.values()].filter(value =>
 			value.repositoryId === repositoryId && value.os === os && value.image === image
 		);
 		// In the order they were recorded: the last with its setup, else the last plain clone.
-		let found = recorded.findLast(value => value.kind === "blueprint") ?? recorded.at(-1);
-		return found && structuredClone(found);
+		return recorded.findLast(value => value.kind === "blueprint") ?? recorded.at(-1);
 	}
 	async currentBaseDue(
 		repositoryId: string,
@@ -644,12 +676,21 @@ export class MemoryMachineStore implements MachineStore {
 				let origin = this.#machines.get(originId);
 				return !origin || !!origin.snapshotSignerRevokedAt;
 			});
+		let repositoryId = this.documentOf(document)?.repositoryId;
+		let pin = access?.pinBase;
 		let next = change({
 			chain,
 			state: structuredClone(state),
 			machine: current && copy(current),
 			priorLeaseActive: !!prior && !prior.spentAt && !prior.revokedAt,
 			signerRevoked,
+			...(this.#collections.has(document) ? { collecting: true as const } : {}),
+			...(pin && repositoryId !== undefined
+				? {
+					basePinnable: !this.#collections.has(basesScope(repositoryId))
+						&& (this.#currentBase(repositoryId, pin.os, pin.image))?.id === pin.id,
+				}
+				: {}),
 			// This storage's clock is its one process's, as `credentialLive` reads it.
 			...(access?.credential
 				? {
@@ -657,7 +698,15 @@ export class MemoryMachineStore implements MachineStore {
 				}
 				: {}),
 		});
-		if (next.state) this.#snapshotState.set(document, structuredClone(next.state));
+		if (next.state) {
+			let head = next.state.head;
+			if (head && head.generation !== state?.head?.generation) {
+				let recorded = this.#generations.get(document) ?? [];
+				recorded.push({ ...structuredClone(head), chain: next.state.chain });
+				this.#generations.set(document, recorded);
+			}
+			this.#snapshotState.set(document, structuredClone(next.state));
+		}
 		if (current && next.mode && current.snapshotMode?.chain !== chain) {
 			current.snapshotMode = { chain, kind: next.mode };
 		}
@@ -693,6 +742,108 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	forgetSnapshotState(document: string) {
 		this.#snapshotState.delete(document);
+		this.#generations.delete(document);
+	}
+	async beginDocumentCollection(
+		lease: Lease,
+		repositoryId: string,
+		document: string,
+	): Promise<DocumentCollection | "busy"> {
+		this.assertLease(lease);
+		let found = this.documentOf(document);
+		// Another repository's document by this id isn't this prefix's to judge.
+		if (found && found.repositoryId !== repositoryId) return "busy";
+		let leased = [...this.#machines.values()].some(machine =>
+			machine.owner.kind === "pool" && machine.lease?.document === document && !machine.spentAt
+			&& !machine.revokedAt
+		);
+		let state = this.#snapshotState.get(document);
+		if (leased || this.#collections.has(document) || (state?.loss && !state.loss.settled)) {
+			return "busy";
+		}
+		let chain = found?.chain;
+		let generations: KeptGeneration[] = chain
+			? (this.#generations.get(document) ?? []).filter(recorded => recorded.chain === chain)
+				.map(({ chain, generation, snapshotId, manifestSha256 }) => ({
+					chain,
+					generation,
+					snapshotId,
+					manifestSha256,
+				}))
+			: [];
+		let epoch = ++this.#collectionEpochs;
+		this.#collections.set(document, {
+			epoch,
+			scope: { kind: "document", repositoryId, document },
+		});
+		return { epoch, ...(chain ? { chain } : {}), generations };
+	}
+	async beginBasesCollection(
+		lease: Lease,
+		repositoryId: string,
+	): Promise<BasesCollection | "busy"> {
+		this.assertLease(lease);
+		let recorded = new Set([...this.#bases.values()].map(base => base.builderLease));
+		let building = [...this.#builderLeases.values()].some(builder => {
+			let machine = this.#machines.get(builder.machineId);
+			return builder.repositoryId === repositoryId && machine?.builder?.id === builder.id
+				&& !machine.spentAt && !machine.revokedAt && !recorded.has(builder.id);
+		});
+		let scope = basesScope(repositoryId);
+		if (building || this.#collections.has(scope)) return "busy";
+		let kept = new Set<string>();
+		for (let base of this.#bases.values()) {
+			if (base.repositoryId !== repositoryId) continue;
+			let current = this.#currentBase(repositoryId, base.os, base.image);
+			if (current) kept.add(current.id);
+		}
+		for (let [document, state] of this.#snapshotState) {
+			if (this.documentOf(document)?.repositoryId === repositoryId) kept.add(state.baseId);
+		}
+		for (let [document, recordedGenerations] of this.#generations) {
+			let found = this.documentOf(document);
+			if (found?.repositoryId !== repositoryId) continue;
+			for (let generation of recordedGenerations) {
+				if (generation.chain === found.chain) kept.add(generation.baseId);
+			}
+		}
+		let epoch = ++this.#collectionEpochs;
+		this.#collections.set(scope, { epoch, scope: { kind: "bases", repositoryId } });
+		return { epoch, bases: [...kept] };
+	}
+	async planCollection(lease: Lease, epoch: number, plan: CollectionItem[]) {
+		this.assertLease(lease);
+		let found = [...this.#collections.values()].find(collection => collection.epoch === epoch);
+		if (!found || found.plan) return false;
+		found.plan = plan.map(item => ({ ...item }));
+		return true;
+	}
+	async endCollection(lease: Lease, epoch: number) {
+		this.assertLease(lease);
+		for (let [scope, collection] of this.#collections) {
+			if (collection.epoch === epoch) this.#collections.delete(scope);
+		}
+	}
+	async unfinishedCollections(): Promise<UnfinishedCollection[]> {
+		return [...this.#collections.values()].sort((a, b) => a.epoch - b.epoch).map(collection =>
+			structuredClone({
+				epoch: collection.epoch,
+				scope: collection.scope,
+				...(collection.plan ? { plan: collection.plan } : {}),
+			})
+		);
+	}
+	async recordSnapshotUsage(lease: Lease, epoch: number, usage: SnapshotUsage) {
+		this.assertLease(lease);
+		let found = this.#usage.get(usage.document);
+		if (found && found.epoch >= epoch) return;
+		this.#usage.set(usage.document, { ...usage, epoch, measuredAt: new Date() });
+	}
+	async snapshotUsage(): Promise<SnapshotUsage[]> {
+		return [...this.#usage.values()]
+			.filter(usage => this.documentOf(usage.document))
+			.sort((a, b) => b.bytes - a.bytes || a.document.localeCompare(b.document))
+			.map(({ epoch: _, ...usage }) => usage);
 	}
 	async reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);

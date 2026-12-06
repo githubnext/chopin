@@ -357,6 +357,13 @@ export class MemoryStorage implements StorageAdapter {
 				machine.tokenHash,
 				!!machine.tokenIssuedAt,
 			),
+		id => {
+			let channel = this.#channels.get(id);
+			return channel && {
+				repositoryId: channel.repositoryId,
+				chain: `planner-${this.#plannerResets.get(id)?.getTime() ?? 0}`,
+			};
+		},
 	);
 	readonly machines: MachineStore = this.#machines;
 	readonly #pool = new MemoryPoolStore(
