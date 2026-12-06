@@ -1,5 +1,6 @@
 import { connect as connectPipe, type Socket } from "node:net";
 import { dirname, join } from "node:path";
+import type { AgentKind } from "@chopin/protocol/connector";
 import { askPipe, PipeFailed } from "./windows-pipe";
 import { later } from "./background";
 
@@ -62,11 +63,12 @@ export type HelperAnswer =
 		launcher?: string;
 		memoryUsed?: number;
 		launches?: number;
+		sharedBudget?: boolean;
 		sid?: string;
 		removed?: string[];
 		records?: number;
 		version?: string;
-		ended?: Array<{ agentUserName: string; reason: string }>;
+		ended?: Array<{ agentUserName: string; reason: string; code?: string }>;
 	}
 	| { ok: false; code: string; message: string };
 
@@ -89,7 +91,9 @@ export type SessionHelper = {
 	/**
 	 * Gives the session of `agentUserName` a network of its own whose only way out is the proxy on
 	 * `proxyPort`, each connection opened with `secret`, and, given its `memoryMib` and `cpus`, a job
-	 * that holds the session to that share of the machine.
+	 * that holds the session to that share of the machine; `kind` says whether the launch is a Planner
+	 * or a build, for a pool that shares one budget. A helper older than one that takes `kind`
+	 * refuses it as `malformed`.
 	 */
 	attach(request: {
 		agentUserName: string;
@@ -98,14 +102,19 @@ export type SessionHelper = {
 		secret: string;
 		memoryMib?: number;
 		cpus?: number;
+		kind?: AgentKind;
 	}): Promise<Attached>;
 	/**
 	 * Holds the launches of the Chopin of `appId` to `memoryMib` and, where given, `cpus` together
-	 * from now on; answers what they commit together now, in bytes.
+	 * from now on; answers what they commit together now, in bytes. With `sharedBudget`, its launches
+	 * share the pool as one budget, a Planner kept and a build ended first when memory runs out, and
+	 * the answer's `sharedBudget` says whether the helper holds every launch that way now. A helper
+	 * older than one that shares a budget refuses `sharedBudget` as `malformed`.
 	 */
-	pool(request: { appId: string; memoryMib: number; cpus?: number }): Promise<{
+	pool(request: { appId: string; memoryMib: number; cpus?: number; sharedBudget?: true }): Promise<{
 		memoryUsed: number;
 		launches: number;
+		sharedBudget: boolean;
 	}>;
 	/**
 	 * Makes `agentUserName` a member of `group`, a group of this Chopin's for one Planner, made if it
@@ -128,9 +137,10 @@ export type SessionHelper = {
 	probe(): Promise<void>;
 	/**
 	 * The owner's launches the helper found must end, by agent account, with why: one that reached
-	 * the DNS Client in the moment after its restart, before it denied the launch again.
+	 * the DNS Client in the moment after its restart, before it denied the launch again; or a build it
+	 * ended because its pool's memory was full (`outOfMemory`).
 	 */
-	ended(): Promise<Map<string, string>>;
+	ended(): Promise<Map<string, { reason: string; outOfMemory: boolean }>>;
 };
 
 /**
@@ -256,14 +266,14 @@ export function sessionHelper(
 			return { compartment, job: { name: job, launcher } };
 		},
 		async pool(request) {
-			let { memoryUsed, launches } = await ask({ op: "pool", ...request });
+			let { memoryUsed, launches, sharedBudget } = await ask({ op: "pool", ...request });
 			if (typeof memoryUsed !== "number" || typeof launches !== "number") {
 				throw new HelperRefused(
 					"malformed",
 					"The session helper didn't say what the launches use.",
 				);
 			}
-			return { memoryUsed, launches };
+			return { memoryUsed, launches, sharedBudget: sharedBudget === true };
 		},
 		async join(request) {
 			let { sid } = await ask({ op: "join", ...request });
@@ -289,7 +299,12 @@ export function sessionHelper(
 		},
 		async ended() {
 			let { ended } = await ask({ op: "status" });
-			return new Map((ended ?? []).map(launch => [launch.agentUserName, launch.reason]));
+			return new Map(
+				(ended ?? []).map(launch => [
+					launch.agentUserName,
+					{ reason: launch.reason, outOfMemory: launch.code === "out-of-memory" },
+				]),
+			);
 		},
 	};
 }
