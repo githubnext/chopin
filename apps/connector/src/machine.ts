@@ -825,6 +825,12 @@ async function retryImagePost(
 				throw new PoolImageReplacement("pairing-conflict");
 			}
 			if (!retryImageReply(endpoint, response.status, response.value?.error)) return response;
+			// A gateway's error or timeout, not Chopin's own refusal, can follow a pairing Chopin made.
+			if (
+				endpoint === "pairings"
+				&& (response.status === 502 || response.status === 504
+					|| response.status === 503 && typeof response.value?.error !== "string")
+			) lostAnswer = true;
 			failure = undefined;
 			retryAfter = imageRetryAfter(response.retryAfter);
 		} catch (error) {
@@ -894,9 +900,12 @@ async function pairPoolImage(
 		);
 	}
 	if (!response.ok) {
+		// A refusal Chopin names gets its fixed words here; any other reply text is never shown.
 		throw new ConnectorError(
 			"pool-image-pairing-refused",
-			"Chopin refused this VM's pairing proof. Check the scaler registration and VM identity settings.",
+			response.value?.error === "attestation-issuer-unpinned"
+				? "Chopin doesn't pin the Microsoft certificate that signed this VM's Azure document. Compare the issuer in the server log with Azure's published certificate authorities, then rotate the server's IMDS certificate pins."
+				: "Chopin refused this VM's pairing proof. Check the scaler registration and VM identity settings.",
 			response.status,
 		);
 	}
