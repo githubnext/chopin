@@ -298,6 +298,72 @@ describe("which fields are named", () => {
 	});
 });
 
+describe("a field under what only wraps it is still the schema's own", () => {
+	const inner = z.object({ b: z.number() });
+	const cases: Array<[string, z.ZodType]> = [
+		["optional", inner.optional()],
+		["nullable", inner.nullable()],
+		["a default", inner.default({ b: 1 })],
+		["a prefault", inner.prefault({ b: 1 })],
+		["non-optional", inner.optional().nonoptional()],
+		["read-only", inner.readonly()],
+		["transformed", inner.transform(value => value.b)],
+		["lazy", z.lazy(() => inner)],
+	];
+	for (let [what, wrapped] of cases) {
+		test(
+			what,
+			() =>
+				expect(told(z.object({ a: wrapped }), { a: { b: "x" } })).toBe(
+					refused("`a.b` needs a number"),
+				),
+		);
+	}
+});
+
+describe("unions the schema reads", () => {
+	const forms = z.union([
+		z.object({ a: z.string() }).strict(),
+		z.object({ b: z.string() }).strict(),
+	]);
+	test("a union of one form, for a body that isn't an object", () => {
+		expect(told(z.union([z.object({ a: z.string() }).strict()]), 5)).toBe(
+			refused("the body needs an object"),
+		);
+	});
+	test("a union under a key the request chose: no field, no forms", () => {
+		expect(told(z.object({ m: z.record(z.string(), forms) }), { m: { mine: {} } })).toBe(
+			refused("a field doesn't fit any form it takes"),
+		);
+	});
+	test("a discriminator that names no form says the values that do", () => {
+		let kinds = z.discriminatedUnion("kind", [
+			z.object({ kind: z.literal("a"), x: z.string() }).strict(),
+			z.object({ kind: z.literal("b"), y: z.string() }).strict(),
+		]);
+		expect(told(kinds, { kind: "c" })).toBe(refused('`kind` takes one of "a", "b"'));
+		expect(told(kinds, { kind: "a" })).toBe(refused("`x` needs a string"));
+	});
+	test("forms said in up to 200 characters, and not in 201", () => {
+		// Two forms, each one field: "`{ NAME }` or `{ b }`" is 17 characters around NAME.
+		let named = (length: number) =>
+			z.union([
+				z.object({ ["k".repeat(length)]: z.string() }).strict(),
+				z.object({ b: z.string() }).strict(),
+			]);
+		expect(told(named(183), {})).toBe(
+			refused(`the body needs one of these forms: \`{ ${"k".repeat(183)} }\` or \`{ b }\``),
+		);
+		expect(told(named(184), {})).toBe(refused("the body doesn't fit any form it takes"));
+	});
+});
+
+test("a key the request chose beside an object's own fields is never named, one an object inherits included", () => {
+	let open = z.object({ a: z.number() }).catchall(z.number());
+	expect(told(open, { a: 1, constructor: "x" })).toBe(refused("a field needs a number"));
+	expect(told(open, { a: 1, toString: "x" })).toBe(refused("a field needs a number"));
+});
+
 test("at most three things are said, in the order the schema found them", () => {
 	let fields = z.object({
 		a: z.string(),

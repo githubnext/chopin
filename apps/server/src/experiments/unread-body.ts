@@ -16,6 +16,8 @@ const TYPE_WORDS: Partial<Record<string, string>> = {
 	int: "a whole number",
 	boolean: "true or false",
 	object: "an object",
+	// A record is an object whose keys the caller chooses.
+	record: "an object",
 	array: "an array",
 };
 
@@ -47,8 +49,13 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
 				: `needs the ${issue.format} format`;
 		case "not_multiple_of":
 			return `needs a multiple of ${Number(issue.divisor)}`;
-		case "invalid_union":
-			return "doesn't fit any form it takes";
+		case "invalid_union": {
+			// A discriminated union's discriminator that names no form: the values that do.
+			let named = (issue as { options?: readonly unknown[] }).options;
+			return named?.length
+				? `takes one of ${named.map(value => JSON.stringify(value)).join(", ")}`
+				: "doesn't fit any form it takes";
+		}
 		case "custom":
 			// A check of the schema's own says what it needs in fixed words of the schema's (`params.needs`).
 			return typeof issue.params?.needs === "string" ? issue.params.needs : "isn't accepted";
@@ -107,8 +114,7 @@ function found(
 						issue: { ...said.issue, path: [...issue.path, ...said.issue.path] },
 					}));
 			}
-			let forms = formsOf(options);
-			if (forms) return [{ issue, named: at !== undefined, forms }];
+			return [{ issue, named: true, forms: formsOf(options) }];
 		}
 	}
 	return [{ issue, named: at !== undefined }];
@@ -176,7 +182,6 @@ function unwrapped(schema: z.core.$ZodType | undefined): z.core.$ZodType | undef
 		case "prefault":
 		case "nonoptional":
 		case "readonly":
-		case "catch":
 			return unwrapped((def as z.core.$ZodOptionalDef).innerType);
 		case "pipe":
 			return unwrapped((def as z.core.$ZodPipeDef).in);
@@ -189,7 +194,7 @@ function unwrapped(schema: z.core.$ZodType | undefined): z.core.$ZodType | undef
 
 /** Whether `schema` is an object that takes no field it doesn't declare. */
 function strictObject(schema: z.core.$ZodType) {
-	let def = unwrapped(schema)?._zod.def;
-	return def?.type === "object"
+	let def = unwrapped(schema)!._zod.def;
+	return def.type === "object"
 		&& (def as z.core.$ZodObjectDef).catchall?._zod.def.type === "never";
 }
