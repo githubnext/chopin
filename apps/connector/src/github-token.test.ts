@@ -69,16 +69,9 @@ function git(cwd: string, global: string, env: Record<string, string>, ...args: 
 	});
 }
 
-/**
- * Waits for `done` until `ms` have passed, however slowly a starved runner gives this process the
- * CPU: a count of short sleeps would run out sooner there than the time it was meant to give.
- */
-async function until(done: () => boolean | Promise<boolean>, ms = 10_000) {
-	for (let deadline = Date.now() + ms; !await done() && Date.now() < deadline;) await Bun.sleep(10);
-}
-
 // gh and git each start as a process of their own, and a CI shard runs four test files at once on
-// four CPUs, so starting them can take seconds there: more than bun's 5-second default leaves.
+// four CPUs, so starting them can take seconds there: more than bun's 5-second default leaves. The
+// renewal gets 10 seconds and gh 10, so either failing says why well inside the test's 30.
 test(
 	"a launch's token is asked for with what it is for, and gh and git read it, renewed, from the launch's own files",
 	async () => {
@@ -106,8 +99,10 @@ test(
 			});
 			expect(github.identity).toEqual(BOT);
 			expect(github.starter).toEqual(STARTER);
-			await until(() => server.asked.length >= 2);
-			await until(async () => (await readFile(github.file, "utf8")).includes(second));
+			let renewal = Date.now() + 10_000;
+			let renewed = async () =>
+				server.asked.length >= 2 && (await readFile(github.file, "utf8")).includes(second);
+			while (!await renewed() && Date.now() < renewal) await Bun.sleep(10);
 			expect(await readFile(github.file, "utf8")).toBe(`${second}\n`);
 			expect((await Bun.file(github.file).stat()).mode & 0o777).toBe(0o600);
 			let env = githubEnvironment(github, "org/repo");
@@ -116,7 +111,7 @@ test(
 				let gh = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], {
 					encoding: "utf8",
 					env: { PATH: process.env.PATH, HOME: folder, ...env },
-					timeout: 20_000,
+					timeout: 10_000,
 				});
 				expect({ status: gh.status, error: gh.error?.message, stderr: gh.stderr })
 					.toMatchObject({ status: 0 });
