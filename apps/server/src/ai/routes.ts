@@ -6,6 +6,7 @@ import {
 
 import { ownOrigin } from "../auth/config";
 import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "../auth/sealing";
 import { AiCredentialError } from "./credentials";
 
 import type {
@@ -40,6 +41,12 @@ function empty(status: number): Response {
 function failed(err: unknown): Response {
 	if (err instanceof AiCredentialError) {
 		return json({ error: err.message, ...(err.restart ? { restart: true } : {}) }, err.status);
+	}
+	// Key Vault can't open a stored credential now: it is kept, and works again once Key Vault answers.
+	if (err instanceof CredentialKeyUnavailable) {
+		return json({
+			error: "Chopin can't open this account's stored credentials now. Try again in a moment.",
+		}, 503);
 	}
 	if (err instanceof StorageError && err.failure === "unavailable") {
 		return json({ error: "storage is unavailable" }, 503);

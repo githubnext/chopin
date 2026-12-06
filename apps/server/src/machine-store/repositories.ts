@@ -1,5 +1,6 @@
 import { CredentialSealer } from "../auth/sealing";
 import { StorageError } from "../storage/errors";
+import { SUPERSEDED, whileStill } from "../external-calls";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
 
@@ -278,6 +279,23 @@ export class RepositoryStores {
 		return JSON.stringify([CONTEXT, role]);
 	}
 
+	/** Whether storage still keeps `record`'s login live, for its machine, with its password. */
+	async #stillLive(record: StoredRepositoryLogin): Promise<boolean> {
+		let now = await this.#options.storage.repositoryLogins.get(record.role);
+		return !!now && now.state === "live" && now.machineId === record.machineId
+			&& Buffer.from(now.ciphertext).equals(record.ciphertext);
+	}
+
+	/** Whether this process still holds the writer lease. */
+	#holdsLease(): boolean {
+		try {
+			this.#options.lease();
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	async #password(record: StoredRepositoryLogin): Promise<string> {
 		let value: unknown;
 		try {
@@ -432,13 +450,22 @@ export class RepositoryStores {
 				await server.provisionRepository(record.database);
 				this.#provisioned.add(record.database);
 			}
-			await server.ensureLogin(
-				record.database,
-				record.role,
-				password,
-				record.expiresAt,
-				record.revision,
-			);
+			let set = await whileStill("repository-login", {
+				// Storage still keeps this login live, for this machine, with this password.
+				stored: () => this.#stillLive(record),
+				writer: () => this.#holdsLease(),
+				current: () => true,
+			}, () =>
+				server.ensureLogin(
+					record.database,
+					record.role,
+					password,
+					record.expiresAt,
+					record.revision,
+				));
+			if (set === SUPERSEDED) {
+				throw new MachineStoreRefusal("this launch's database login changed; try again");
+			}
 		} catch (error) {
 			this.#provisioned.delete(record.database);
 			let current = await this.#options.storage.repositoryLogins.get(record.role);
@@ -463,7 +490,19 @@ export class RepositoryStores {
 			// A later ask, answered meanwhile, moved the deadline on, and the role this one made after a
 			// drop may have only this ask's: the server gets the later one too, checked again after.
 			expiresAt = now.expiresAt;
-			await server.ensureLogin(record.database, record.role, password, expiresAt, now.revision);
+			let later = now;
+			let set = await whileStill(
+				"repository-login",
+				{
+					stored: () => this.#stillLive(record),
+					writer: () => this.#holdsLease(),
+					current: () => true,
+				},
+				() => server.ensureLogin(record.database, record.role, password, expiresAt, later.revision),
+			);
+			if (set === SUPERSEDED) {
+				throw new MachineStoreRefusal("this launch's database login changed; try again");
+			}
 		}
 		return {
 			url: server.repositoryLoginUrl(record.database, record.role),

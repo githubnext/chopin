@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
+import type { CredentialVault } from "./sealing";
+import { keyVaultKeyId } from "../azure/key-vault";
 import { Router } from "../http/router";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -244,6 +246,51 @@ async function complete(
 }
 
 describe("hosted authentication routes", () => {
+	it("answers a browser whose sign-in Key Vault can't open now with 503, and the same sign-in works again once it can", async () => {
+		let storage = new MemoryStorage();
+		let up = { now: true };
+		let kept = new Map<string, Uint8Array>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return {
+					keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",
+					value: handle,
+				};
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => {
+				if (!up.now) throw new Error("Key Vault refused");
+				return { keyId, value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+			},
+		};
+		let config = { ...CONFIG, credentialVault: { key, seal: "key-vault" as const } };
+		/** A server process on the same database. */
+		let process = () => {
+			let router = new Router();
+			registerAuthRoutes(router, { config, storage, github: new FakeGitHub() });
+			return router;
+		};
+		let signedIn = await callback(process());
+		let cookie = pair(cookies(signedIn).find(value => value.includes("chopin_session"))!);
+		let session = (router: Router) =>
+			router.handle(new Request("https://chopin.test/api/session", { headers: { cookie } }));
+		up.now = false;
+		let down = (await session(process()))!;
+		expect(down.status).toBe(503);
+		expect(down.headers.get("retry-after")).toBe("5");
+		expect(await down.json()).toEqual({
+			error: "Chopin can't open stored sign-ins now. Try again in a moment.",
+		});
+		up.now = true;
+		let back = (await session(process()))!;
+		expect(((await back.json()) as { user: { id: string } | null }).user?.id).toBeDefined();
+	});
+
 	it("says who signed in once their sign-in is issued, so work that waited for it can go on", async () => {
 		let signedIn: string[] = [];
 		let router = new Router();

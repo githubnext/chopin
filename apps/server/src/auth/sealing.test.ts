@@ -33,7 +33,7 @@ function vault() {
 	let versions = new Map(
 		[V1, V2].map(version => [version, generateKeyPairSync("rsa", { modulusLength: 2048 })]),
 	);
-	let state = { current: V1, up: true, short: false, calls: [] as string[] };
+	let state = { current: V1, up: true, short: false, elsewhere: false, calls: [] as string[] };
 	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 		let url = new URL(String(input));
 		let body = JSON.parse(String(init!.body)) as { alg: string; value: string };
@@ -49,6 +49,12 @@ function vault() {
 			: privateDecrypt({ key: pair.privateKey, ...padding }, value);
 		if (state.short && operation === "unwrapkey") answer = answer.subarray(0, 3);
 		if (state.short && !operation) answer = answer.subarray(0, 100);
+		if (state.elsewhere && !operation) {
+			return Response.json({
+				kid: `https://elsewhere.vault.azure.net/keys/credentials/${used}`,
+				value: answer.toString("base64url"),
+			});
+		}
 		return Response.json({
 			kid: `${KEY.replace("/credentials", `/${name}`)}/${used}`,
 			value: answer.toString("base64url"),
@@ -301,6 +307,17 @@ describe("stored credentials sealed under Key Vault", () => {
 		);
 		expect(unstorable).toBeInstanceOf(CredentialKeyUnavailable);
 		expect((unstorable as Error).message).toContain("100 bytes");
+		state.short = false;
+		// A wrap answered as another vault's key: nothing is sealed either.
+		state.elsewhere = true;
+		expect(
+			await failure(
+				new CredentialSealer(SECRET, CONTEXT, { key, seal: "key-vault" }).seal("row-9", {
+					secret: "nine",
+				}),
+			),
+		).toBeInstanceOf(CredentialKeyUnavailable);
+		state.elsewhere = false;
 		state.short = false;
 		state.up = false;
 		errors.mockClear();

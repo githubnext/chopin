@@ -1,5 +1,6 @@
 import { GitHubClient, GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
+import { CredentialKeyUnavailable } from "./sealing";
 import { demoRoster } from "../demo/roster";
 import { Admission, AdmissionDenied } from "./admission";
 import { ownOrigin } from "./config";
@@ -139,6 +140,15 @@ function failure(err: unknown): Response {
 	}
 	if (err instanceof GitHubError) {
 		return json({ error: err.message }, err.status);
+	}
+	// Key Vault can't open a stored sign-in now: it is kept, and works again once Key Vault answers.
+	if (err instanceof CredentialKeyUnavailable) {
+		let response = json(
+			{ error: "Chopin can't open stored sign-ins now. Try again in a moment." },
+			503,
+		);
+		response.headers.set("retry-after", "5");
+		return response;
 	}
 	if (err instanceof StorageError) {
 		let unavailable = err.failure === "unavailable";

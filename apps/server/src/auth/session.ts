@@ -11,6 +11,7 @@ import {
 	imported,
 } from "./sealing";
 import { REVOCATION_LOGINS } from "../storage/port";
+import { SUPERSEDED, whileStill } from "../external-calls";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
@@ -1623,7 +1624,26 @@ export class Sessions {
 			}
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			let askedAt = this.#clock();
-			let grant = await refresh(current.refreshToken);
+			let grant = await whileStill("github-refresh", {
+				// Storage still keeps the revision this login is at: no other process rotated it.
+				stored: async () =>
+					!this.#key
+					|| (await this.#storage.sessions.get(id, this.#clock()))?.credentials?.revision
+						=== current.revision,
+				writer: () => this.#refreshing && this.#options.writer?.() !== false,
+				current: () =>
+					this.#sessions.get(id) === current && !this.#agingOut.has(current.session.userId),
+			}, () => refresh(current.refreshToken));
+			if (grant === SUPERSEDED) {
+				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
+				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
+				// nothing with a refresh token that writer spent.
+				let since = await this.#storedSince(current);
+				if (since) return since;
+				// This process no longer renews it: its token serves until it expires, and then the
+				// writer that renews it now does.
+				return current.accessExpiresAt > this.#clock() ? current : undefined;
+			}
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			let refreshedAt = this.#clock();
 			if (current.session.expiresAt <= refreshedAt) {
@@ -2283,7 +2303,13 @@ export class Sessions {
 			if (current.accessExpiresAt <= now) {
 				let refresh = this.#refreshing ? this.#options.refresh : undefined;
 				if (because === "refused" || current.refreshExpiresAt <= now || !refresh) return;
-				token = (await refresh(current.refreshToken)).accessToken;
+				// The login has ended by design: only the writer that still refreshes spends its token.
+				let grant = await whileStill("github-refresh-to-revoke", {
+					writer: () => this.#refreshing && this.#options.writer?.() !== false,
+					current: () => true,
+				}, () => refresh(current.refreshToken));
+				if (grant === SUPERSEDED) return;
+				token = grant.accessToken;
 			}
 			for (let attempt = 1;; attempt++) {
 				try {

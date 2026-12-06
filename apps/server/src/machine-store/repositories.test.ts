@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { keyVaultKeyId } from "../azure/key-vault";
 import { machine, owner } from "../storage/machine-contract";
 import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -395,6 +396,10 @@ describe("repository database logins", () => {
 		let { storage, server, paired, launch, now, lease, advance } = await setup();
 		let state = { up: true, kept: new Map<string, Uint8Array>() };
 		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
 			wrap: async (_algorithm, dataKey) => {
 				if (!state.up) throw new Error("Key Vault refused");
 				let handle = crypto.getRandomValues(new Uint8Array(256));
@@ -439,6 +444,35 @@ describe("repository database logins", () => {
 		state.up = true;
 		let again = await process().open(planner);
 		expect([again.login, again.password]).toEqual([first.login, first.password]);
+	});
+
+	test("set nothing on the database server once this process lost the writer lease while the login was read again", async () => {
+		let { storage, server, paired, launch, now, lease } = await setup();
+		let held = { now: true };
+		let stores = new RepositoryStores({
+			storage,
+			lease: () => {
+				if (!held.now) throw new Error("storage writer lease is unavailable");
+				return lease;
+			},
+			machineMay: storedMachineMay(storage.machines),
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => true,
+		});
+		let laptop = await paired("doc-1");
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let logins = storage.repositoryLogins;
+		let get = logins.get.bind(logins);
+		logins.get = async role => {
+			let found = await get(role);
+			// The next writer takes over during the last read before the server would be asked.
+			if (server.calls.some(call => call.startsWith("repository"))) held.now = false;
+			return found;
+		};
+		await expect(stores.open(planner)).rejects.toThrow("changed; try again");
+		expect(server.calls.filter(call => call.startsWith("login"))).toEqual([]);
 	});
 
 	test("drop no login's role for its deadline alone until Chopin has run a while, as its launches ask again once it is back", async () => {
