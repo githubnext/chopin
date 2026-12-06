@@ -85,6 +85,30 @@ describe("WriterLease", () => {
 		}
 	});
 
+	it("counts a suspend while it reads its clocks toward the deadline, so it never holds a lease the database has let go", () => {
+		let writer = new WriterLease(
+			leases(async () => undefined),
+			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 5_000, retryMs: 60_000 },
+			() => {},
+		);
+		let acquired = lease();
+		// The machine is suspended for a minute while hold() reads its two clocks, after the database
+		// granted the lease: the wall clock moves on, the monotonic clock doesn't.
+		let suspended = spyOn(performance, "now");
+		let steady = performance.now();
+		suspended.mockImplementationOnce(() => {
+			setSystemTime(new Date(Date.now() + 60_000));
+			return steady;
+		});
+		try {
+			writer.hold(acquired);
+			expect(writer.holds()).toBe(false);
+		} finally {
+			suspended.mockRestore();
+			setSystemTime();
+		}
+	});
+
 	it("holds the lease by its own clocks, whatever the database's clock says its expiry is", () => {
 		let writer = new WriterLease(
 			leases(async () => undefined),
