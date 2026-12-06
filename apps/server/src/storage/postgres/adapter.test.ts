@@ -1520,6 +1520,66 @@ if (url) {
 		}
 	});
 
+	it("refuses a launch by its sign-out generation after a release that knows nothing of generations signs its person out everywhere, with an earlier time, and lets one started after it stand", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let { userId, channelId } = await userAndChannel(storage);
+			let owner = machine(userId);
+			await storage.machines.create(owner);
+			let { generation } = await storage.sessions.signOutStanding(userId);
+			let now = (await sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`)[0]!.now;
+			// This release hands out a Planner credential, keeping the generation it read.
+			let credential = {
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				machineId: owner.id,
+				channelId,
+				expiresAt: new Date(now.getTime() + 60 * 60_000),
+				requester: userId,
+				createdAt: now,
+				signOutGeneration: generation,
+			};
+			expect(await storage.plannerCredentials.put(credential)).toBe(true);
+			// An earlier release, rolled back to, signs them out everywhere as it does, writing only the
+			// columns it knows, with a time an hour earlier, as after its database's clock stepped back.
+			let earlier = new Date(now.getTime() - 60 * 60_000);
+			let operation = crypto.randomUUID();
+			await sql`
+				INSERT INTO signed_out_everywhere (user_id, signed_out_at, pending_id)
+				VALUES (${userId}, '9999-12-31T00:00:00Z', ${operation}::uuid)
+				ON CONFLICT (user_id) DO UPDATE SET signed_out_at = EXCLUDED.signed_out_at,
+					pending_id = EXCLUDED.pending_id
+			`;
+			await sql`
+				UPDATE signed_out_everywhere SET signed_out_at = ${earlier}, pending_id = NULL
+				WHERE user_id = ${userId} AND pending_id = ${operation}::uuid
+			`;
+			// Rolled forward: the generation grew all the same, so what was launched before is refused,
+			// though its time is later than the sign-out's.
+			expect((await storage.sessions.signOutStanding(userId)).generation).toBeGreaterThan(
+				generation,
+			);
+			expect(await storage.plannerCredentials.find(credential.digest)).toBeUndefined();
+			expect(await signedOutSince(storage, userId, now, generation)).toBe(true);
+			// This release starts again once the sign-out is over: it reads the grown generation, and
+			// its credential stands, though its time is earlier than both the sign-out's and the first.
+			let after = await storage.sessions.signOutStanding(userId);
+			let again = {
+				...credential,
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				createdAt: new Date(earlier.getTime() - 60_000),
+				signOutGeneration: after.generation,
+			};
+			expect(await storage.plannerCredentials.put(again)).toBe(true);
+			expect(await storage.plannerCredentials.find(again.digest)).toBeDefined();
+			expect(await signedOutSince(storage, userId, again.createdAt, after.generation)).toBe(false);
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("refuses, once its person is signed out everywhere, a launch begun before that, though the server that started it runs ahead of the database's clock", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);

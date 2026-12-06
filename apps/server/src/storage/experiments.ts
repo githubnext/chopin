@@ -1,3 +1,4 @@
+import type { RunInput } from "@chopin/experiment";
 import type { Investigation } from "@chopin/experiment/records";
 import type { InitialChannel, Lease } from "./model";
 import { z } from "zod";
@@ -40,10 +41,11 @@ export interface ExperimentStore {
 	 */
 	attemptAt(id: string): Promise<Date | undefined>;
 	/**
-	 * Its person's sign-out generation as its latest attempt was asked for (`signOutGeneration`),
-	 * kept as `attemptAt` is. None before any, or for an attempt asked for before this was kept.
+	 * Its latest attempt, read at once: what it was asked for with (its `input`, which names who it
+	 * runs for), when (`attemptAt`), and that person's sign-out generation then (`signOutGeneration`;
+	 * none for an attempt asked for before this was kept). Undefined once it is gone.
 	 */
-	attemptGeneration(id: string): Promise<number | undefined>;
+	attempt(id: string): Promise<{ input?: RunInput; at?: Date; generation?: number } | undefined>;
 	/**
 	 * Save a completed investigation and create its child document in one fenced commit. A record
 	 * that already links a child is returned unchanged; false means the revision changed. A spike

@@ -52,13 +52,20 @@ export class PostgresExperimentStore implements ExperimentStore {
 		`;
 		return row?.at ? new Date(row.at) : undefined;
 	}
-	async attemptGeneration(id: string) {
-		let [row] = await this.sql<{ generation: number | string | null }[]>`
-			SELECT attempt_generation AS generation FROM experiments WHERE id = ${id}
+	async attempt(id: string) {
+		let [row] = await this.sql<
+			{ payload: unknown; at: Date | string | null; generation: number | string | null }[]
+		>`
+			SELECT payload, attempt_at AS at, attempt_generation AS generation
+			FROM experiments WHERE id = ${id}
 		`;
-		return row?.generation === null || row?.generation === undefined
-			? undefined
-			: Number(row.generation);
+		if (!row) return undefined;
+		let { input } = decode({ payload: row.payload, claim: null });
+		return {
+			...(input ? { input } : {}),
+			...(row.at === null ? {} : { at: new Date(row.at) }),
+			...(row.generation === null ? {} : { generation: Number(row.generation) }),
+		};
 	}
 	async active() {
 		let rows = await this.sql<Row[]>`SELECT payload, claim FROM experiments

@@ -590,6 +590,100 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("an investigation's latest attempt is read with who it runs for and the sign-out generation kept with it, and a retry asked for by someone else replaces all of them", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, repositoryId, lease } = await userAndChannel(storage);
+				let other = await person(storage);
+				// A document whose id an investigation's request names.
+				let documentId = crypto.randomUUID();
+				await storage.channels.create({
+					id: documentId,
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Measure",
+					createdBy: userId,
+					now: NOW,
+				});
+				let at = (minutes: number) => NOW.getTime() + minutes * 60_000;
+				let input = (authorizer: string) => ({
+					id: value.id,
+					documentId,
+					brief: "Measure",
+					source: {
+						repositoryId: "R_1",
+						repository: "octo/app",
+						commit: "a".repeat(40),
+					},
+					context: "",
+					requester: userId,
+					authorizer,
+				});
+				let value: Investigation = {
+					id: crypto.randomUUID(),
+					documentId,
+					requester: userId,
+					brief: "Measure",
+					revision: 0,
+					state: "requested",
+					generation: 0,
+					expiresAt: 0,
+					createdAt: at(0),
+					updatedAt: at(0),
+					progress: "",
+					views: {},
+					decisions: [],
+					receipts: {},
+				};
+				let save = async (
+					state: Investigation["state"],
+					minutes: number,
+					changes: Partial<Investigation> = {},
+					generation?: number,
+				) => {
+					let next = {
+						...value,
+						...changes,
+						revision: value.revision + 1,
+						state,
+						updatedAt: at(minutes),
+					};
+					expect(await storage.experiments.save(next, value.revision, lease, undefined, generation))
+						.toBe(true);
+					value = next;
+				};
+				expect(await storage.experiments.attempt(crypto.randomUUID())).toBeUndefined();
+				expect(await storage.experiments.save(value, undefined, lease)).toBe(true);
+				expect(await storage.experiments.attempt(value.id)).toEqual({});
+				await save("queued", 1, { input: input(userId) }, 3);
+				expect(await storage.experiments.attempt(value.id)).toEqual({
+					input: input(userId),
+					at: new Date(at(1)),
+					generation: 3,
+				});
+				await save("failed", 2);
+				// Retried, and Run with another person's authority: the attempt is theirs.
+				await save("requested", 3, { input: input(other) });
+				await save("queued", 4, {}, 7);
+				expect(await storage.experiments.attempt(value.id)).toEqual({
+					input: input(other),
+					at: new Date(at(4)),
+					generation: 7,
+				});
+				// Run by a release that keeps no generation: none is read for it.
+				await save("failed", 5);
+				await save("requested", 6);
+				await save("queued", 7);
+				expect(await storage.experiments.attempt(value.id)).toEqual({
+					input: input(other),
+					at: new Date(at(7)),
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a sign-out, a rest and signing out everywhere change nothing once their lease has passed", async () => {
 			let storage = await openedStorage(factory);
 			try {
