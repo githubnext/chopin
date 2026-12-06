@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use windows::core::{w, BOOL, HSTRING, PWSTR};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-	CloseHandle, GetLastError, LocalFree, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS,
-	OBJ_CASE_INSENSITIVE, OBJ_PERMANENT, STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WAIT_OBJECT_0,
+	CloseHandle, GetLastError, LocalFree, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+	NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_PERMANENT, STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
 	ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -20,10 +20,14 @@ use windows::Win32::Security::{
 	TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::System::JobObjects::{
-	AssignProcessToJobObject, IsProcessInJob, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
-	OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject, JOBOBJECTINFOCLASS,
-	JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-	JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+	AssignProcessToJobObject, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
+	JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, JobObjectLimitViolationInformation,
+	JobObjectNotificationLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject,
+	TerminateJobObject, JOBOBJECTINFOCLASS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+	JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+	JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION,
+	JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
+	JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
@@ -31,6 +35,7 @@ use windows::Win32::System::Threading::{
 	GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, TerminateProcess,
 	WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 
 windows::core::link!("ntdll.dll" "system" fn NtCreateJobObject(job: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES) -> NTSTATUS);
 windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDLE) -> NTSTATUS);
@@ -38,7 +43,9 @@ windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDL
 use super::sid::{sid_string, token_user};
 use super::STATE_KEY;
 use crate::helper::{JobTarget, Processes};
-use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, FULL_RATE, LAUNCH_ENV};
+use crate::jobs::{
+	is_job_name, launch_words, resolve, sweep, Cpu, Job, Limits, MemoryEvent, Sweep, FULL_RATE, LAUNCH_ENV,
+};
 
 /// `JOB_OBJECT_ASSIGN_PROCESS`, `JOB_OBJECT_QUERY` and `READ_CONTROL`: all a launch's account may do
 /// to its job, join it, read it, and read its owner and access.
@@ -49,6 +56,12 @@ const READ_CONTROL: u32 = 0x0002_0000;
 const ALL: u32 = 0x001F_001F;
 /// `JobObjectMemoryUsageInformation`: what a job's processes commit now, and at most since it began.
 const MEMORY_USAGE: JOBOBJECTINFOCLASS = JOBOBJECTINFOCLASS(28);
+/// `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` and `JOB_OBJECT_MSG_NOTIFICATION_LIMIT`: a job's limit stopped an
+/// allocation, and a job passed the commit the helper asked to hear of.
+const MSG_JOB_MEMORY_LIMIT: u32 = 10;
+const MSG_NOTIFICATION_LIMIT: u32 = 11;
+/// What a job the helper ends for memory ends its processes with: `STATUS_NO_MEMORY`.
+const ENDED_FOR_MEMORY: u32 = 0xC000_0017;
 /// What the process that makes a job owns it as: the helper, LocalSystem. No one else can make a job
 /// with this owner, so a job of a launch's name owned otherwise isn't the helper's.
 const SYSTEM: &str = "S-1-5-18";
@@ -152,19 +165,32 @@ pub fn drop_permanent_privilege() {
 	}
 }
 
-/// Holds `job` to `limits`: the memory its processes may commit together, a hard cap on the CPU they
-/// use together, and at most `processes` of them at once. Nothing else: no process may leave it (no
-/// breakaway), and letting go of it ends nothing (no kill on close).
+/// Holds `job` to `limits`: the memory its processes may commit together; the CPU they use together,
+/// capped at a rate or weighed against other jobs'; and at most `processes` of them at once. Nothing
+/// else: no process may leave it (no breakaway), and letting go of it ends nothing (no kill on close).
+/// Windows tells the helper once they commit more than `limits.notice` (`Jobs::next_event`).
 fn hold(job: HANDLE, limits: Limits, processes: u32) -> Result<(), String> {
 	let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
 	extended.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
 	extended.BasicLimitInformation.ActiveProcessLimit = processes;
 	extended.JobMemoryLimit = limits.memory as usize;
-	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-		ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-		..Default::default()
-	};
-	rate.Anonymous.CpuRate = limits.rate;
+	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+	match limits.cpu {
+		Cpu::Rate(cap) => {
+			rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+			rate.Anonymous.CpuRate = cap;
+		}
+		Cpu::Weight(weight) => {
+			rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+			rate.Anonymous.Weight = weight;
+		}
+	}
+	// No notice is none at all: every notification limit is off.
+	let mut notice = JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION::default();
+	if let Some(at) = limits.notice {
+		notice.JobMemoryLimit = at;
+		notice.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+	}
 	unsafe {
 		SetInformationJobObject(
 			job,
@@ -173,6 +199,13 @@ fn hold(job: HANDLE, limits: Limits, processes: u32) -> Result<(), String> {
 			size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
 		)
 		.map_err(|e| error("set a launch's memory limit", e))?;
+		SetInformationJobObject(
+			job,
+			JobObjectNotificationLimitInformation,
+			(&notice as *const JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION).cast(),
+			size_of::<JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION>() as u32,
+		)
+		.map_err(|e| error("set the commit at which it hears of a launch's memory", e))?;
 		SetInformationJobObject(
 			job,
 			JobObjectCpuRateControlInformation,
@@ -187,7 +220,16 @@ fn hold(job: HANDLE, limits: Limits, processes: u32) -> Result<(), String> {
 fn limits_of(job: HANDLE) -> Result<Limits, String> {
 	let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
 	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+	let mut notice = JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION::default();
 	unsafe {
+		QueryInformationJobObject(
+			Some(job),
+			JobObjectNotificationLimitInformation,
+			(&mut notice as *mut JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION).cast(),
+			size_of::<JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION>() as u32,
+			None,
+		)
+		.map_err(|e| error("read the commit at which it hears of a launch's memory", e))?;
 		QueryInformationJobObject(
 			Some(job),
 			JobObjectExtendedLimitInformation,
@@ -205,11 +247,16 @@ fn limits_of(job: HANDLE) -> Result<Limits, String> {
 		)
 		.map_err(|e| error("read a launch's CPU limit", e))?;
 	}
-	let capped = rate.ControlFlags.0 & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP.0 != 0;
-	Ok(Limits {
-		memory: extended.JobMemoryLimit as u64,
-		rate: if capped { unsafe { rate.Anonymous.CpuRate } } else { FULL_RATE },
-	})
+	let flags = rate.ControlFlags.0;
+	let cpu = if flags & JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED.0 != 0 {
+		Cpu::Weight(unsafe { rate.Anonymous.Weight })
+	} else if flags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP.0 != 0 {
+		Cpu::Rate(unsafe { rate.Anonymous.CpuRate })
+	} else {
+		Cpu::Rate(FULL_RATE)
+	};
+	let heard = notice.LimitFlags.0 & JOB_OBJECT_LIMIT_JOB_MEMORY.0 != 0;
+	Ok(Limits { memory: extended.JobMemoryLimit as u64, cpu, notice: heard.then_some(notice.JobMemoryLimit) })
 }
 
 /// The SID that owns the kernel object `handle`.
@@ -236,19 +283,121 @@ fn owner_of(handle: HANDLE) -> Option<String> {
 	}
 }
 
-/// The jobs the helper holds, by name, and the most processes each holds at once.
+/// The jobs the helper holds, by name, and the most processes each holds at once; and the completion
+/// port Windows tells the helper of their memory on, each job's messages carrying a key of its own.
 pub struct Jobs {
 	held: Mutex<HashMap<String, Arc<Owned>>>,
 	processes: u32,
+	port: Option<Owned>,
+	keys: Mutex<(usize, HashMap<usize, String>)>,
 }
 
 impl Jobs {
 	pub fn new(processes: u32) -> Self {
-		Self { held: Mutex::new(HashMap::new()), processes }
+		let port = match unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) } {
+			Ok(port) => Some(Owned(port)),
+			Err(e) => {
+				eprintln!(
+					"{}: launches are held to their limits a second apart only.",
+					error("make a completion port", e)
+				);
+				None
+			}
+		};
+		Self { held: Mutex::new(HashMap::new()), processes, port, keys: Mutex::new((0, HashMap::new())) }
 	}
 
 	fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Owned>>> {
 		self.held.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	fn keys(&self) -> std::sync::MutexGuard<'_, (usize, HashMap<usize, String>)> {
+		self.keys.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Whether Windows tells the helper of its jobs' memory (`next_event`).
+	pub fn hears(&self) -> bool {
+		self.port.is_some()
+	}
+
+	/// Has Windows tell the helper of the memory of `job`, named `name` and held already, on its
+	/// completion port, under a key of its own: in place of a port it told before, a helper's that has
+	/// ended. Its key is known before Windows can post under it, so no message of it is passed over.
+	/// Where Windows won't, the helper's pass a second apart holds the job alone.
+	fn hear(&self, job: HANDLE, name: &str) {
+		let Some(port) = &self.port else { return };
+		let key = {
+			let mut keys = self.keys();
+			keys.0 += 1;
+			let key = keys.0;
+			keys.1.insert(key, name.to_string());
+			key
+		};
+		let associate = |port: HANDLE| {
+			let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+				CompletionKey: key as *mut core::ffi::c_void,
+				CompletionPort: port,
+			};
+			unsafe {
+				SetInformationJobObject(
+					job,
+					JobObjectAssociateCompletionPortInformation,
+					(&to as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+					size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+				)
+			}
+		};
+		let told = associate(port.0).or_else(|_| associate(HANDLE::default()).and_then(|()| associate(port.0)));
+		if let Err(e) = told {
+			self.keys().1.remove(&key);
+			eprintln!("{}: it is held a second apart only.", error(&format!("tell the helper of {name}'s memory"), e));
+		}
+	}
+
+	/// Stops hearing of the job named `name`: what Windows still says of it is passed over.
+	fn unhear(&self, name: &str) {
+		self.keys().1.retain(|_, held| held != name);
+	}
+
+	/// What Windows said next of a job's memory, waiting at most `wait_ms`: the job's name, and what it
+	/// said; `None` where it said nothing of the kind in time, or of a job the helper no longer holds.
+	/// A notice is read back (`JobObjectLimitViolationInformation`), which Windows waits for before it
+	/// sends the next.
+	pub fn next_event(&self, wait_ms: u32) -> Option<(String, MemoryEvent)> {
+		let port = self.port.as_ref()?;
+		let mut message = 0u32;
+		let mut key = 0usize;
+		let mut overlapped: *mut OVERLAPPED = std::ptr::null_mut();
+		unsafe { GetQueuedCompletionStatus(port.0, &mut message, &mut key, &mut overlapped, wait_ms) }.ok()?;
+		let event = match message {
+			MSG_JOB_MEMORY_LIMIT => MemoryEvent::Limit,
+			MSG_NOTIFICATION_LIMIT => MemoryEvent::Notice,
+			_ => return None,
+		};
+		let name = self.keys().1.get(&key).cloned()?;
+		if event == MemoryEvent::Notice {
+			let handle = self.held().get(&name).cloned()?;
+			let mut violation = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
+			let read = unsafe {
+				QueryInformationJobObject(
+					Some(handle.0),
+					JobObjectLimitViolationInformation,
+					(&mut violation as *mut JOBOBJECT_LIMIT_VIOLATION_INFORMATION).cast(),
+					size_of::<JOBOBJECT_LIMIT_VIOLATION_INFORMATION>() as u32,
+					None,
+				)
+			};
+			if read.is_ok() && violation.ViolationLimitFlags.0 & JOB_OBJECT_LIMIT_JOB_MEMORY.0 == 0 {
+				return None;
+			}
+		}
+		Some((name, event))
+	}
+
+	/// Ends every process of the job named `name` at once.
+	pub fn end(&self, name: &str) -> Result<(), String> {
+		let handle = self.held().get(name).cloned().ok_or_else(|| format!("The helper holds no job named {name}."))?;
+		unsafe { TerminateJobObject(handle.0, ENDED_FOR_MEMORY) }.map_err(|e| error("end a launch's job", e))
 	}
 
 	/// Makes `job` for the account `sid`, held to `limits`. Its name is permanent: it stays with no
@@ -311,7 +460,9 @@ impl Jobs {
 			}
 			return Err(err);
 		}
+		let raw = handle.0;
 		self.held().insert(job.name.clone(), Arc::new(handle));
+		self.hear(raw, &job.name);
 		Ok(())
 	}
 
@@ -331,7 +482,9 @@ impl Jobs {
 					return Err(format!("The job named {} isn't the helper's.", job.name));
 				}
 				let now = limits_of(handle.0)?;
+				let raw = handle.0;
 				self.held().insert(job.name.clone(), Arc::new(handle));
+				self.hear(raw, &job.name);
 				Ok(now)
 			}
 			Err(_) => self.create(job, sid, limits).map(|()| limits),
@@ -340,6 +493,7 @@ impl Jobs {
 
 	/// Lets go of the job named `name`: it goes once its processes do, whose limits it keeps till then.
 	pub fn close(&self, name: &str) {
+		self.unhear(name);
 		self.held().remove(name);
 	}
 
@@ -347,6 +501,7 @@ impl Jobs {
 	/// and the job with its last process and handle. Done already if there is none, or one SYSTEM
 	/// doesn't own, which isn't the helper's.
 	pub fn release(&self, name: &str) {
+		self.unhear(name);
 		let held = self.held().remove(name);
 		let handle = match held {
 			Some(handle) => handle,
@@ -682,8 +837,9 @@ mod tests {
 
 	/// A launch's job for `sid`, of `memory_mib` and `cpus`.
 	fn job(jobs: &Jobs, sid: &str, memory_mib: u32, cpus: u32) -> Job {
-		let job = Job { name: job_name(random()), share: Share { memory_mib, cpus } };
-		let limits = Limits { memory: u64::from(memory_mib) * MIB, rate: rate_of(cpus, host()) };
+		let job = Job { name: job_name(random()), share: Share { memory_mib, cpus }, kind: None };
+		let limits =
+			Limits { memory: u64::from(memory_mib) * MIB, cpu: Cpu::Rate(rate_of(cpus, host())), notice: None };
 		as_system(|| jobs.create(&job, sid, limits)).unwrap();
 		job
 	}
@@ -907,6 +1063,62 @@ mod tests {
 		jobs.release(&job.name);
 	}
 
+	/// What Windows says of `job`'s memory within `seconds`, or until it has said `until`.
+	fn heard(jobs: &Jobs, job: &Job, until: MemoryEvent, seconds: u64) -> Vec<MemoryEvent> {
+		let started = Instant::now();
+		let mut heard = Vec::new();
+		while started.elapsed().as_secs() < seconds && !heard.contains(&until) {
+			if let Some((name, event)) = jobs.next_event(250) {
+				if name == job.name {
+					heard.push(event);
+				}
+			}
+		}
+		heard
+	}
+
+	#[test]
+	fn windows_tells_the_helper_of_a_jobs_memory_and_a_job_it_ends_ends_whole() {
+		if !admin() {
+			return;
+		}
+		let jobs = Jobs::new(PROCESSES);
+		assert!(jobs.hears());
+		let job = job(&jobs, &me(), 512, 1);
+		// Weighed against other jobs, with no cap; heard of past 128 MiB: read back as set.
+		let limits = Limits { memory: 512 * MIB, cpu: Cpu::Weight(9), notice: Some(128 * MIB) };
+		jobs.set_limits(&job.name, limits).unwrap();
+		assert_eq!(limits_of(jobs.held()[&job.name].0).unwrap(), limits);
+		// A hog passes the notice and is held at the limit all the same; Windows says so, and says so
+		// again the next time, as the notice was read.
+		for _ in 0..2 {
+			let said = launched_steps(&job, "hog");
+			assert!(said.contains(": refused") && (128..512).contains(&stopped_at(&said, "hog")), "{said}");
+			let events = heard(&jobs, &job, MemoryEvent::Notice, 10);
+			assert!(events.contains(&MemoryEvent::Notice), "{events:?}");
+		}
+		// No notice is none: a hog is heard of no more.
+		jobs.set_limits(&job.name, Limits { notice: None, ..limits }).unwrap();
+		assert_eq!(limits_of(jobs.held()[&job.name].0).unwrap().notice, None);
+		launched_steps(&job, "hog");
+		assert!(!heard(&jobs, &job, MemoryEvent::Notice, 3).contains(&MemoryEvent::Notice));
+		// Ended, every process of the job goes at once, the launcher with them, saying it ran out of memory.
+		let mut running = launcher(&job, &["powershell", "-NoProfile", "-Command", "Start-Sleep 120"]).spawn().unwrap();
+		let started = Instant::now();
+		while accounting(&jobs, &job.name).ActiveProcesses < 2 {
+			assert!(started.elapsed().as_secs() < 60, "the launch didn't start");
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		jobs.end(&job.name).unwrap();
+		assert_eq!(running.wait().unwrap().code(), Some(ENDED_FOR_MEMORY as i32));
+		while accounting(&jobs, &job.name).ActiveProcesses > 0 {
+			assert!(started.elapsed().as_secs() < 60, "the ended job's processes didn't end");
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		jobs.release(&job.name);
+		assert!(jobs.end(&job.name).is_err(), "a job let go of isn't the helper's to end");
+	}
+
 	#[test]
 	fn computer_use_still_answers_in_a_launch_whose_cpu_share_is_full() {
 		if !admin() {
@@ -1030,7 +1242,7 @@ $burn | Stop-Process -Force
 			// And its handle to join and read can't set its limits either.
 			let handle = Owned(unsafe { OpenJobObjectW(ASSIGN | 0x0004, false, &HSTRING::from(&mine.name)) }.unwrap());
 			assert!(
-				hold(handle.0, Limits { memory: 64 << 30, rate: 10_000 }, PROCESSES).is_err(),
+				hold(handle.0, Limits { memory: 64 << 30, cpu: Cpu::Rate(10_000), notice: None }, PROCESSES).is_err(),
 				"it raised its own limits"
 			);
 			// Another launch's job: nothing at all.
@@ -1179,7 +1391,7 @@ $burn | Stop-Process -Force
 			return;
 		}
 		let me = me();
-		let limits = Limits { memory: 512 * MIB, rate: rate_of(1, host()) };
+		let limits = Limits { memory: 512 * MIB, cpu: Cpu::Rate(rate_of(1, host())), notice: None };
 		// What a launch left running with no launcher of it running, in its job, swept there.
 		let first = Jobs::new(PROCESSES);
 		let job = job(&first, &me, 512, 1);
@@ -1226,9 +1438,9 @@ $burn | Stop-Process -Force
 			return;
 		}
 		let me = me();
-		let limits = Limits { memory: 1 << 30, rate: 10_000 };
+		let limits = Limits { memory: 1 << 30, cpu: Cpu::Rate(10_000), notice: None };
 		// Made by someone else first, as a launch's account could once the helper's job was gone.
-		let squatted = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 } };
+		let squatted = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 }, kind: None };
 		let _theirs = Owned(unsafe { CreateJobObjectW(None, &HSTRING::from(&squatted.name)) }.unwrap());
 		assert!(
 			as_system(|| Jobs::new(PROCESSES).create(&squatted, &me, limits)).is_err(),
@@ -1453,8 +1665,8 @@ $burn | Stop-Process -Force
 			permanent_privilege(false).unwrap();
 			assert!(!permanent_privilege_on());
 			let jobs = Jobs::new(PROCESSES);
-			let job = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 } };
-			jobs.create(&job, &me, Limits { memory: 1 << 30, rate: 10_000 }).unwrap();
+			let job = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 }, kind: None };
+			jobs.create(&job, &me, Limits { memory: 1 << 30, cpu: Cpu::Rate(10_000), notice: None }).unwrap();
 			assert!(!permanent_privilege_on());
 			jobs.release(&job.name);
 		});
