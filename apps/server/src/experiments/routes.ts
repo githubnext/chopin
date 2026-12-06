@@ -120,7 +120,7 @@ import {
 	setDocumentNeeds,
 	withOs,
 } from "./needs";
-import { isRunnerCores } from "@chopin/protocol/pool-size";
+import { RUNNER_CORES } from "@chopin/protocol/pool-size";
 import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
 import {
 	CLOSED as CLOSED_BREAKER,
@@ -774,7 +774,7 @@ function microvmsOnly(request: Request, origin: string, recommended: string | un
 async function raw(request: Request, max: number) {
 	let size = 0;
 	let chunks: Uint8Array[] = [];
-	if (!request.body) fail("invalid-request");
+	if (!request.body) fail("invalid-request", "The request has no body: send its fields as JSON.");
 	for await (let chunk of request.body) {
 		size += chunk.length;
 		if (size > max) fail("request-too-large");
@@ -5425,6 +5425,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let who: { id: string; login: string } | undefined = session?.user;
 		if (!who) {
 			let token = bearer(request);
+			if (token.startsWith(POOL_STATUS_PREFIX) || token.startsWith(POOL_SCALER_PREFIX)) {
+				fail(
+					"operator-required",
+					"A pool status or scaler token can't do this: use an operator's GitHub token, or sign in as one.",
+				);
+			}
 			if (!token || token.startsWith("chopin_")) fail("authentication-required");
 			try {
 				who = await auth.admission.user(token);
@@ -6058,8 +6064,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("PUT", "/api/pool/sizes", async request => {
 		let who = await operator(request);
 		let asked = z.object({
-			linux: z.number().int().refine(cores => isRunnerCores("linux", cores)).optional(),
-			windows: z.number().int().refine(cores => isRunnerCores("windows", cores)).optional(),
+			linux: z.literal(RUNNER_CORES.linux).optional(),
+			windows: z.literal(RUNNER_CORES.windows).optional(),
 		}).strict().parse(await body(request));
 		await readPoolRunners();
 		for (let os of ["linux", "windows"] as const) {
@@ -7932,20 +7938,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 const NOT_A_VM =
 	"resourceId isn't a virtual machine's Azure resource ID: give /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachines/NAME.";
 
-/** What each kind of field a request got wrong needs, in fixed words that quote nothing sent. */
-const UNFIT_FIELD: Record<string, string> = {
-	invalid_type: "is missing or has the wrong type",
-	too_small: "is too small or too short",
-	too_big: "is too big or too long",
-	invalid_value: "isn't one of the values it takes",
-	invalid_format: "isn't in the form it takes",
-	invalid_union: "doesn't fit any form it takes",
-	not_multiple_of: "isn't a multiple it takes",
-};
+/**
+ * What a field a request got wrong needs, from what the route's own schema says (a type, a size,
+ * the values it takes), never from what was sent.
+ */
+function fieldNeeds(issue: z.core.$ZodIssue): string {
+	switch (issue.code) {
+		case "invalid_type":
+			return `needs a ${issue.expected}`;
+		case "too_small":
+		case "too_big": {
+			let bound = Number(issue.code === "too_small" ? issue.minimum : issue.maximum);
+			let side = issue.code === "too_small" ? "at least" : "at most";
+			return issue.origin === "string"
+				? `needs ${side} ${bound} ${bound === 1 ? "character" : "characters"}`
+				: issue.origin === "array" || issue.origin === "set"
+				? `needs ${side} ${bound} ${bound === 1 ? "item" : "items"}`
+				: `needs to be ${side} ${bound}`;
+		}
+		case "invalid_value":
+			return `takes one of ${issue.values.map(value => JSON.stringify(value)).join(", ")}`;
+		case "invalid_format":
+			return `needs the ${issue.format} format`;
+		case "not_multiple_of":
+			return `needs a multiple of ${Number(issue.divisor)}`;
+		case "invalid_union":
+			return "doesn't fit any form it takes";
+		default:
+			return "isn't accepted";
+	}
+}
 
 /**
  * Why a request was refused, in words a caller can act on: what didn't fit, up to three things,
- * each a field and what it needs or that there is a field the route doesn't take; or that it wasn't
+ * each a field and what the route's schema says it needs, or that there is a field the route
+ * doesn't take; or that it wasn't
  * JSON. Nothing the request sent is quoted: a field is named only
  * by a path of plain identifiers and indexes, and a field the route doesn't take is never named.
  */
@@ -7959,7 +7986,7 @@ function unreadBody(error: unknown) {
 				typeof part === "number"
 				|| typeof part === "string" && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(part)
 			);
-		let what = UNFIT_FIELD[issue.code] ?? "isn't accepted";
+		let what = fieldNeeds(issue);
 		return named ? `${issue.path.join(".")} ${what}` : `a field ${what}`;
 	});
 	return `The request doesn't fit this route: ${[...new Set(said)].join("; ")}.`;

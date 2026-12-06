@@ -505,8 +505,8 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	let said = await misnamed.json() as { error: string; message: string };
 	expect(said.error).toBe("invalid-request");
 	expect(said.message).toBe(
-		"The request doesn't fit this route: name is missing or has the wrong type; it has a field "
-			+ "this route doesn't take.",
+		"The request doesn't fit this route: name needs a string; it has a field this route doesn't "
+			+ "take.",
 	);
 	// Nothing sent is quoted back, a field it doesn't take included: one may hold a secret.
 	let keyed = await send(context, "POST", "/api/pool/scaler-tokens", {
@@ -2177,7 +2177,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					expect(await (await vmMapping(b, controller, legacyResource, "not-a-vm-id")).json())
 						.toEqual({
 							error: "invalid-request",
-							message: "The request doesn't fit this route: vmId isn't in the form it takes.",
+							message: "The request doesn't fit this route: vmId needs the guid format.",
 						});
 					expect(
 						(await (await vmMapping(b, controller, "/subscriptions/x", newVm)).json()).message,
@@ -2473,12 +2473,12 @@ test("only an operator mints a pool scaler token, which reads demand and drains,
 			.status,
 	).toBe(204);
 	expect(await context.storage.machines.pool()).toEqual([]);
-	// It is good for nothing else: no status token, no operator, and nobody else mints one.
-	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
+	// It is good for nothing else, and says so: no status token, no operator, and nobody else mints one.
+	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(403);
 	expect(
 		(await send(context, "POST", "/api/pool/pairing-keys", { body: { label: "x" }, token }))
 			.status,
-	).toBe(401);
+	).toBe(403);
 	expect(
 		(await send(context, "POST", "/api/pool/scaler-tokens", {
 			body: { name: "mine" },
@@ -2515,11 +2515,11 @@ test("a pool status token reads the pool's machines and nothing else, until revo
 		running: { planners: 0, runs: 0 },
 		queued: 0,
 	})]);
-	// It reads status alone: minting a pairing key with it is refused.
+	// It reads status alone: minting a pairing key with it is refused, saying an operator must.
 	expect(
 		(await send(context, "POST", "/api/pool/pairing-keys", { body: { label: "x" }, token }))
 			.status,
-	).toBe(401);
+	).toBe(403);
 	expect(
 		(await send(context, "DELETE", `/api/pool/status-tokens/${id}`, {
 			cookie: context.alice.cookie,
@@ -2831,10 +2831,10 @@ test("an operator sets each OS's runner size from its ladder; everyone reads the
 	let { token } = await minted.json();
 	let demand = await (await send(context, "GET", "/api/pool/demand", { token })).json();
 	expect(demand.sizes).toEqual({ linux: 2, windows: 16 });
-	// A scaler token sets nothing.
+	// A scaler token sets nothing, and is told an operator must.
 	expect(
 		(await send(context, "PUT", "/api/pool/sizes", { body: { linux: 8 }, token })).status,
-	).toBe(401);
+	).toBe(403);
 });
 
 test("the composer's OS menu sets only a document's OS, keeping its other needs, and the room hears it", async () => {
