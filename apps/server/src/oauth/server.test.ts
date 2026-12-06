@@ -1546,10 +1546,10 @@ describe("what Chopin's OAuth server holds an app to", () => {
 		expect(person?.user.login).toBe("alice");
 		// The login is found after the grant is read; the grant ends meanwhile.
 		let refusals = harness.storage.githubRefusals;
-		let refusedAt = refusals.refusedAt.bind(refusals);
-		refusals.refusedAt = async (userId: string) => {
+		let status = refusals.status.bind(refusals);
+		refusals.status = async (userId: string) => {
 			await harness.storage.oauth.revoke(person!.grantId, harness.clock.now);
-			return await refusedAt(userId);
+			return await status(userId);
 		};
 		expect(await harness.auth.oauth!.accept(tokens.access_token)).toBeUndefined();
 		expect(await harness.auth.oauth!.current(person!.grantId, RESOURCE)).toBeUndefined();
@@ -2379,6 +2379,36 @@ describe("the device authorization grant and the agent link resource", () => {
 		expect(await again.json()).toMatchObject({ error: "invalid_grant" });
 		expect(await harness.auth.oauth!.accept(tokens.access_token, AGENT)).toBeUndefined();
 		expect((await harness.refresh(clientId, tokens.refresh_token)).status).toBe(400);
+	});
+
+	it("signs no device in while GitHub's answer about its person is pending, and changes nothing meanwhile", async () => {
+		let harness = setup();
+		let device = deviceFlow(harness);
+		let clientId = await device.registerDevice();
+		// Approved, then GitHub can't confirm the person before the device polls: the poll waits.
+		let started = await device.start(clientId);
+		let { cookie } = await device.signInAt(started.verification_uri_complete);
+		let fields = await device.lookUp(cookie, started.user_code);
+		expect((await device.decide(cookie, fields, "approve")).status).toBe(200);
+		harness.clock.advance(10_000);
+		await harness.storage.githubRefusals.pend("U_alice", harness.clock.now, "check-failed");
+		let held = await device.poll(clientId, started.device_code);
+		expect(held.status).toBe(503);
+		expect(held.headers.get("retry-after")).toBe("60");
+		expect(await held.json()).toMatchObject({ error: "temporarily_unavailable" });
+		// Once GitHub confirms the person, the same code still redeems, once.
+		harness.clock.advance(10_000);
+		await harness.storage.githubRefusals.settle("U_alice", harness.clock.now);
+		let token = await device.poll(clientId, started.device_code);
+		expect(token.status).toBe(200);
+		// And while pending, no device code is approved: the page says to try again.
+		await harness.storage.githubRefusals.pend("U_alice", harness.clock.now, "check-failed");
+		let next = await device.start(clientId);
+		let fresh = await device.signInAt(next.verification_uri_complete);
+		let asked = await device.lookUp(fresh.cookie, next.user_code);
+		let decided = await device.decide(fresh.cookie, asked, "approve");
+		expect(decided.status).toBe(503);
+		expect(await decided.text()).toContain("couldn&#39;t confirm");
 	});
 
 	it("never signs in a device whose code the person cancelled", async () => {

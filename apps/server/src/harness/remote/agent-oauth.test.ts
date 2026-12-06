@@ -12,6 +12,7 @@ import {
 	upgradeRequest,
 } from "../../testing/agent-link";
 
+import { AuthorizationPending } from "../../oauth/server";
 import type { OAuthPerson, OAuthServer } from "../../oauth/server";
 
 const ORIGIN = "https://chopin.test";
@@ -34,7 +35,14 @@ function grants(delayMs = 0) {
 		[NO_SCOPE_TOKEN, { grantId: "G_unscoped", resource: AGENT, scopes: [] as string[] }],
 	]);
 	let ended = new Set<string>();
-	let state = { githubToken: MEMBER_TOKEN, userId: "U_member", accepted: 0, read: 0, delayMs };
+	let state = {
+		githubToken: MEMBER_TOKEN,
+		userId: "U_member",
+		accepted: 0,
+		read: 0,
+		delayMs,
+		pending: false,
+	};
 	let person = (grantId: string, scopes: string[]): OAuthPerson => ({
 		grantId,
 		sessionId: "S_approved",
@@ -48,6 +56,7 @@ function grants(delayMs = 0) {
 		agent: { resource: AGENT, metadata: AGENT_METADATA },
 		async accept(token, resource = MCP) {
 			state.accepted++;
+			if (state.pending) throw new AuthorizationPending();
 			let found = issued.get(token);
 			if (!found || found.resource !== resource || ended.has(found.grantId)) return undefined;
 			return person(found.grantId, found.scopes);
@@ -230,6 +239,15 @@ describe("the agent link as a protected resource", () => {
 		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
 		expect(server.links.map(link => link.channelId)).toEqual([channel.id]);
 		raw.socket.close();
+	});
+
+	it("asks an app to come back later while GitHub's answer about its person is pending", async () => {
+		let { server, state } = await setup();
+		state.pending = true;
+		let held = await upgradeRequest(server.url, { authorization: `Bearer ${AGENT_TOKEN}` });
+		expect(held.status).toBe(503);
+		expect(held.headers.get("retry-after")).toBe("60");
+		expect(server.links).toEqual([]);
 	});
 
 	it("refuses a token issued for /mcp, and one without planner:attach", async () => {

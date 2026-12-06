@@ -1530,6 +1530,13 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 				usedAt: now,
 			});
 			if (outcome === "decided") return stale();
+			if (outcome === "refused" && await pending(authenticated.user.id)) {
+				return problem(
+					"GitHub couldn't confirm your authorization of Chopin just now",
+					"Try again in a few minutes, from your device.",
+					503,
+				);
+			}
 			if (outcome === "refused") {
 				return problem(
 					"Your Chopin sign-in ended before the approval was saved",
@@ -1576,7 +1583,11 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			if (grant.codeExpiresAt <= now) {
 				return oauthError("expired_token", "The device code has expired; start again");
 			}
-			if (!await storage.oauth.redeem(grant.id, now)) {
+			let redeemed = await storage.oauth.redeem(grant.id, now);
+			// While GitHub's answer about the person is pending, nothing is minted and nothing changes:
+			// the device polls again.
+			if (redeemed === "pending") return pendingAnswer();
+			if (!redeemed) {
 				await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The device code was already used");
 			}

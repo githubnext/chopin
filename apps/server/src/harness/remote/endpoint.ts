@@ -28,6 +28,7 @@ import {
 } from "@chopin/agent-link";
 
 import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
+import { AuthorizationPending, PENDING_RETRY_S } from "../../oauth/server";
 import { ATTACH } from "../../oauth/scopes";
 import { claimsAccessToken } from "../../oauth/tokens";
 import { AdmissionDenied } from "../../auth/admission";
@@ -421,6 +422,12 @@ export async function admitAgent(
 	} catch (err) {
 		if (err instanceof MachineError) return refusal(401, "unauthorized");
 		if (err instanceof AdmissionDenied) return refusal(403, "forbidden");
+		// GitHub hasn't confirmed the person's authorization yet: nothing attaches until it does.
+		if (err instanceof AuthorizationPending) {
+			let pending = refusal(503, err.message);
+			pending.headers.set("retry-after", String(PENDING_RETRY_S));
+			return pending;
+		}
 		if (err instanceof GitHubError) {
 			if (err.status === 401) return refusal(401, "unauthorized");
 			if (err.status === 429 || err.status >= 500) {
