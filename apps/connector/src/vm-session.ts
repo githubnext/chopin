@@ -146,14 +146,18 @@ const STREAM_ANSWER_MS = 10_000;
 
 /**
  * A stream into the guest machine `imageId` through the pool image helper: its vsock `port` (the
- * guest agent's or the launcher's) or, read-only, its serial console from its first byte. The helper
+ * guest agent's or the launcher's) or, read-only, its serial console from its first byte, and only
+ * while the machine runs as `launchId`: the helper refuses one for another launch (`other-launch`)
+ * or for none (`not-running`), so a stream never reaches a later machine on the same disk. The helper
  * answers one line, `{"ok":true,"op":…}`, and then carries the stream on the same connection until
  * the machine stops; nothing is sent before that line. The connector never reaches the machine's
  * monitor or its sockets itself.
  */
 export function helperStream(
 	helper: string,
-	request: { op: "vsock"; imageId: string; port: number } | { op: "console"; imageId: string },
+	request:
+		| { op: "vsock"; imageId: string; port: number; launchId: string }
+		| { op: "console"; imageId: string; launchId: string },
 	signal: AbortSignal,
 	answerMs = STREAM_ANSWER_MS,
 ): Promise<Socket> {
@@ -557,12 +561,16 @@ async function startMachine(
 	let boot: string | undefined;
 	try {
 		launcher = new GuestLauncher(
-			await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, signal),
+			await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT, launchId }, signal),
 		);
 		// Which boot of the guest answered: any later connection must reach this one.
 		({ boot } = await launcher.hello());
 		agent = await GuestAgent.open(
-			await helperStream(helper, { op: "vsock", imageId, port: GUEST_AGENT_PORT }, signal),
+			await helperStream(
+				helper,
+				{ op: "vsock", imageId, port: GUEST_AGENT_PORT, launchId },
+				signal,
+			),
 		);
 	} catch (error) {
 		launcher?.close();
@@ -615,7 +623,11 @@ async function startMachine(
 			};
 			current();
 			let another = new GuestLauncher(
-				await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, connectSignal),
+				await helperStream(
+					helper,
+					{ op: "vsock", imageId, port: LAUNCHER_PORT, launchId },
+					connectSignal,
+				),
 			);
 			// A caller that gives up before the launcher answers gets no connection.
 			let abandon = () => another.close();

@@ -73,6 +73,8 @@ function helper(
 	let asked: Array<Record<string, unknown>> = [];
 	let agent: string[] = [];
 	let sockets = new Set<Socket>();
+	/** The launch whose machine runs, as the helper knows it: a relay is only ever to it. */
+	let running: string | undefined;
 	let server: Server = createServer(socket => {
 		sockets.add(socket);
 		socket.once("data", chunk => {
@@ -81,11 +83,15 @@ function helper(
 			if (request.op === "start-vm") {
 				onStart?.();
 				let answer = answers.shift();
+				if (answer !== "lost" && answer?.ok === true) running = request.launchId;
 				// The machine started, but its answer never reached the connector.
 				if (answer === "lost") socket.end();
 				else socket.end(`${JSON.stringify(answer)}\n`);
 			} else if (request.op === "stop-vm") {
 				socket.end(`${JSON.stringify(stops.shift() ?? { ok: true, op: "stop-vm" })}\n`);
+			} else if (request.op === "vsock" && request.launchId !== running) {
+				let code = typeof request.launchId !== "string" ? "malformed" : "other-launch";
+				socket.end(`${JSON.stringify({ ok: false, op: "vsock", code })}\n`);
 			} else if (request.op === "vsock" && request.port === 1002) {
 				let guest = connect(launcherSocket);
 				sockets.add(guest);
@@ -151,8 +157,8 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		// The helper is asked for the machine and for its two guest ports, nothing else.
 		expect(asked).toEqual([
 			{ op: "start-vm", ...request, os: "linux", fenced: true },
-			{ op: "vsock", imageId: "planner-1", port: 1002 },
-			{ op: "vsock", imageId: "planner-1", port: 1001 },
+			{ op: "vsock", imageId: "planner-1", port: 1002, launchId: "launch-1" },
+			{ op: "vsock", imageId: "planner-1", port: 1001, launchId: "launch-1" },
 		]);
 		// A credential file the launcher keeps is where the session says, in the guest's tmpfs.
 		await session.launcher.put("echo-1", "planner-token", Buffer.from("token"));
@@ -168,7 +174,12 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		expect(launched).toMatchObject({ launch: "echo-1" });
 		// A launch can have a connection of its own to the launcher, through the helper too.
 		let own = await session.connectLauncher(new AbortController().signal);
-		expect(asked.at(-1)).toEqual({ op: "vsock", imageId: "planner-1", port: 1002 });
+		expect(asked.at(-1)).toEqual({
+			op: "vsock",
+			imageId: "planner-1",
+			port: 1002,
+			launchId: "launch-1",
+		});
 		expect(await own.start("echo-2", { argv: ["/bin/true"], env: {}, cwd: "/" })).toMatchObject({
 			launch: "echo-2",
 		});
@@ -661,7 +672,7 @@ describe.skipIf(process.platform === "win32")("a stream through the helper", () 
 		);
 		let stream = await helperStream(
 			path,
-			{ op: "console", imageId: "planner-1" },
+			{ op: "console", imageId: "planner-1", launchId: "launch-1" },
 			new AbortController().signal,
 		);
 		let first = await new Promise<string>(resolve =>
@@ -699,7 +710,7 @@ describe.skipIf(process.platform === "win32")("a stream through the helper", () 
 		let ask = (path: string) =>
 			helperStream(
 				path,
-				{ op: "vsock", imageId: "planner-1", port: 1002 },
+				{ op: "vsock", imageId: "planner-1", port: 1002, launchId: "launch-1" },
 				new AbortController().signal,
 				100,
 			).catch((error: VmRefused) => error.code);
@@ -718,7 +729,7 @@ describe.skipIf(process.platform === "win32")("a stream through the helper", () 
  * behind the image, `reopen` opens the record again as the next connector would, and `holdHello`
  * keeps the next hello's answer until released.
  */
-async function routedHelper(sameBoot?: string) {
+async function routedHelper(sameBoot?: string, checksLaunch = true) {
 	let root = mkdtempSync(join(tmpdir(), "chopin-vm-routed-"));
 	let path = join(root, "helper.sock");
 	let sockets = new Set<Socket>();
@@ -756,6 +767,8 @@ async function routedHelper(sameBoot?: string) {
 					send({ ok: true, op: "stop-vm" }, true);
 				} else if (request.op !== "vsock" || !running) {
 					send({ ok: false, op: request.op, code: "not-running" }, true);
+				} else if (checksLaunch && request.launchId !== running) {
+					send({ ok: false, op: "vsock", code: "other-launch" }, true);
 				} else {
 					let boot = sameBoot ?? running;
 					send({ ok: true, op: "vsock" });
@@ -842,8 +855,20 @@ describe.skipIf(!linux)("a launch's own connection to its guest's launcher", () 
 		await old.stop(AbortSignal.abort()).catch(() => {});
 	});
 
-	test("a launcher that answers for another boot of the disk is closed, never handed out", async () => {
+	test("a relay to another launch's machine on the disk is refused by the helper, and never handed out", async () => {
 		let routed = await routedHelper();
+		let session = await routed.start("first");
+		routed.route("second");
+		let error = await session.connectLauncher(new AbortController().signal).catch(e => e);
+		expect((error as VmRefused).code).toBe("other-launch");
+		routed.route("first");
+		let own = await session.connectLauncher(new AbortController().signal);
+		own.close();
+		await session.stop(AbortSignal.abort());
+	});
+
+	test("a launcher that answers for another boot of the disk is closed, even where the helper let it through", async () => {
+		let routed = await routedHelper(undefined, false);
 		let session = await routed.start("first");
 		routed.route("second");
 		let error = await session.connectLauncher(new AbortController().signal).catch(e => e);
