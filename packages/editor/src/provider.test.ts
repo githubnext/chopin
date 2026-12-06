@@ -664,6 +664,61 @@ describe("delivering local edits", () => {
 		expect(room.doc.getText("typed").toString()).toBe("ab");
 	});
 
+	it("counts what may still wait in the intake when it tries again after a build's refusal", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		let text = doc.getText("typed");
+		// Edits of 1 MiB, none acknowledged: the window takes a few, and the rest wait.
+		for (let i = 0; i < 8; i++) {
+			text.insert(text.length, String.fromCharCode(97 + i).repeat(1024 * 1024));
+			jest.advanceTimersByTime(20);
+		}
+		let sent = room.received.length;
+		expect(sent).toBeLessThan(8);
+
+		// The first is refused; those sent after it may still wait in the intake when it tries again.
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+			rid: room.received[0]!.rid,
+		});
+		jest.advanceTimersByTime(2_100);
+
+		expect(room.received.length).toBeGreaterThan(sent);
+		let waiting = room.received.slice(1).reduce((sum, frame) => sum + frame.bytes, 0);
+		expect(waiting).toBeLessThanOrEqual(4 * 1024 * 1024);
+		let rids = room.received.map(frame => frame.rid);
+		expect(new Set(rids).size).toBe(rids.length);
+	});
+
+	it("doesn't try again once the server refuses the same edit for good", async () => {
+		jest.useFakeTimers();
+		let room = server(() => true);
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({ wire: room.transport, doc });
+		await provider.connect();
+		typing(doc, 1);
+		jest.advanceTimersByTime(20);
+
+		room.transport.emit("session:error", {
+			kind: "session:error",
+			message: "implementation is active",
+			rid: room.received[0]!.rid,
+		});
+		// Too large, in the real server: refused without rotating the epoch.
+		room.transport.emit("plan:reset", {
+			kind: "plan:reset",
+			epoch: "01K0N4TR8K7JGM4R1J7PW4R8YJ",
+			reason: "rebuilt",
+		});
+		jest.advanceTimersByTime(10 * 60_000);
+
+		expect(room.received).toHaveLength(1);
+	});
+
 	it("goes on sending when another request is refused because a build runs", async () => {
 		jest.useFakeTimers();
 		let room = server(() => true);

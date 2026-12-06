@@ -374,7 +374,11 @@ export class PlanProvider implements Provider {
 			// A build refusing one of the updates that may still wait in the intake, not another request.
 			this.#wire.on<{ message?: string; rid?: string }>("session:error", event => {
 				if (event.message !== "implementation is active") return;
-				if (this.#waiting.some(sent => sent.rid === event.rid)) this.#park(true);
+				let refused = this.#waiting.findIndex(sent => sent.rid === event.rid);
+				if (refused < 0) return;
+				// The server has dealt with it, and with every update sent before it: they left the intake.
+				this.#waiting.splice(0, refused + 1);
+				this.#park(true);
 			}),
 			this.#wire.on<Plan.Changes>("plan:changes", event => {
 				if (event.epoch === this.#epoch) this.#options.onChanges?.(event.changes);
@@ -644,11 +648,16 @@ export class PlanProvider implements Provider {
 	 */
 	#replay(): void {
 		this.#replayedOn = this.#wire.generation;
+		this.#waiting = [];
+		this.#requeue();
+	}
+
+	/** Queue the whole outbox to go again, in the order it was made, and start sending it. */
+	#requeue(): void {
 		this.#parked = false;
 		this.#unsent.clear();
 		this.#sends.clear();
 		this.#resendDelay = RESEND_MS;
-		this.#waiting = [];
 		this.#queue = this.#merge(this.#inOrder(this.#outbox.keys()));
 		this.#pump();
 	}
@@ -806,20 +815,23 @@ export class PlanProvider implements Provider {
 	 */
 	#park(retry: boolean): void {
 		this.#parked = true;
-		if (!retry) return;
+		// A refusal for good supersedes a try already planned.
 		clearTimeout(this.#unparking);
+		this.#unparking = undefined;
+		if (!retry) return;
 		this.#unparking = setTimeout(() => this.#unpark(), this.#parkDelay);
 		this.#parkDelay = Math.min(this.#parkDelay * 2, MAX_RESEND_MS);
 	}
 
 	/**
-	 * Try again after a build's refusal: the build ends on its own, and nothing opens a connection
-	 * that outlived it again. The outbox goes again in order, as after an open; refused again, it
-	 * waits twice as long.
+	 * Try again after a build's refusal: the build ends on its own, and nothing opens a connection that
+	 * outlived it again. The outbox goes again in order, as after an open, within what may still wait
+	 * in the intake (`#waiting`), which a retry doesn't forget; refused again, it waits twice as long.
+	 * On a connection down or not yet opened on, nothing goes until its open (`#behind`).
 	 */
 	#unpark(): void {
 		this.#unparking = undefined;
-		if (this.#parked) this.#replay();
+		if (this.#parked) this.#requeue();
 	}
 
 	#stopTimers(): void {
@@ -853,13 +865,13 @@ export class PlanProvider implements Provider {
 	#send(id: string): void {
 		let update = this.#outbox.get(id);
 		if (!this.#epoch || !update) return;
-		let sends = (this.#sends.get(id) ?? 0) + 1;
-		// Named, so a refusal of this frame can be told from one of another request.
-		let rid = `${id}.${sends}`;
+		// Named, each frame anew, so a refusal of this frame can be told from one of another request
+		// or of another copy.
+		let rid = `${id}.${this.#counter++}`;
 		// Before sending, as its acknowledgement may come back before `send` does.
 		this.#waiting.push({ id, bytes: update.byteLength, rid });
 		this.#wire.send("plan:update", { epoch: this.#epoch, id, update: encode(update), rid });
-		this.#sends.set(id, sends);
+		this.#sends.set(id, (this.#sends.get(id) ?? 0) + 1);
 		this.#armResend();
 	}
 
