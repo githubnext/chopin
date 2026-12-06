@@ -199,7 +199,7 @@ Chopin verifies pool image pairing against the Microsoft issuer and root pins in
 4. Run `bun test apps/server/src/experiments/pool-imds.test.ts` before you deploy the updated server.
 5. Run `bun run verify:imds-pins` to compare the pins with Microsoft's current inventory.
 
-The **verify Azure IMDS certificate pins** workflow runs this comparison weekly. A failure names the added, removed, or replaced certificate. The workflow doesn't change the pins or deploy the server.
+The **verify Azure IMDS certificate pins** workflow runs this comparison weekly. A failure names the added, removed, or replaced certificate and opens one issue titled _Azure IMDS certificate pins differ from Microsoft's inventory_, or comments on it while it stays open. The workflow doesn't change the pins or deploy the server.
 
 ### Repository sessions database (`MACHINE_STORE_URL`)
 
