@@ -174,7 +174,7 @@ bun run migrate
 exec bun apps/server/src/main.ts
 ```
 
-Run under a supervisor that restarts on all exits (including exit `0`, used on lease-loss shutdowns). For `AUTH_MODE=local` evaluation on loopback (`127.0.0.1`), run from source rather than Docker (see [Local device-flow sign-in](authentication.md#local-device-flow-sign-in)).
+`bun run migrate` reads only `STORAGE_DRIVER` and `DATABASE_URL`. Run under a supervisor that restarts on all exits (including exit `0`, used on lease-loss shutdowns). For `AUTH_MODE=local` evaluation on loopback (`127.0.0.1`), run from source rather than Docker (see [Local device-flow sign-in](authentication.md#local-device-flow-sign-in)).
 
 ### Health endpoints and smoke test
 

@@ -367,7 +367,8 @@ function imageMaxBytes(): number {
 	return value;
 }
 
-function storage(): StorageConfig {
+/** Durable storage's settings (`STORAGE_DRIVER`, `DATABASE_URL`), all that migrations read. */
+export function storageConfig(): StorageConfig {
 	let driver = process.env.STORAGE_DRIVER || "postgres";
 	if (driver !== "postgres") {
 		throw new Error(`STORAGE_DRIVER must be "postgres", got ${JSON.stringify(driver)}`);
@@ -507,7 +508,7 @@ export function load(): Config {
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),
-		storage: storage(),
+		storage: storageConfig(),
 		machineStore: machineStoreConfig(process.env),
 		auth: loadAuth(serverPort, selection.host),
 	};
