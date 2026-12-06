@@ -2677,7 +2677,6 @@ test("the same push delivered to two processes builds one base", () =>
 				secret,
 				storage: context.storage,
 				sessions: new Sessions(context.storage, true),
-				clock: () => new Date(),
 				onBaseChanged: (repository, push) => context.runtime.recordBasePush(repository, push),
 			});
 			return router;

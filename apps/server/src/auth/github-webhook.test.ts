@@ -934,7 +934,6 @@ describe("a push to the GitHub App's webhook", () => {
 			secret: SECRET,
 			storage,
 			sessions: new Sessions(storage, true),
-			clock: () => new Date(),
 			writer: () => writer.is,
 			onBaseChanged: async repository => {
 				asked.push(repository);
@@ -1015,7 +1014,6 @@ describe("a push to the GitHub App's webhook", () => {
 			secret: SECRET,
 			storage,
 			sessions: new Sessions(storage, true),
-			clock: () => new Date(),
 			onBaseChanged: async (_repository, head) => {
 				heads.push(head);
 				return 1;
@@ -1050,7 +1048,6 @@ describe("a push to the GitHub App's webhook", () => {
 			secret: SECRET,
 			storage,
 			sessions: new Sessions(storage, true),
-			clock: () => new Date(),
 			answerMs: 50,
 			onBaseChanged: async () => {
 				if (unavailable) throw new StorageError("unavailable", "read the bases asked for");
