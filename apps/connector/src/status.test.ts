@@ -188,6 +188,8 @@ test("status says a pool machine's connector runs, and the capabilities it repor
 	expect(formatStatus(report)).toContain(
 		"              A pool machine: it runs the work Chopin places here, for anyone it lets in",
 	);
+	// Where its server came from: what init or connect saved.
+	expect(formatStatus(report)).toContain("Server:     https://x (saved by chopin init or connect)");
 });
 
 test("status shows the launches waiting for room in the machine's memory limit under its connector", async () => {
