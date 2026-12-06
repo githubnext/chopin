@@ -194,6 +194,7 @@ export async function rooted(sources: { root: string; child: string }) {
 	};
 	return {
 		storage,
+		lease,
 		user,
 		login,
 		repository,

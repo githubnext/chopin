@@ -5,6 +5,7 @@ import { notAttachedRefusal } from "../harness/remote/attachments";
 import { handler, TOOLS } from "../mcp";
 import { rooted } from "../testing/rooted";
 import { invokeRouted, MAX_SYSTEM_TURNS_PER_HOUR, SystemTurns } from "./invoke";
+import { PendingSystemInstructions } from "./system-instructions";
 import { testLease } from "../storage/contract-support";
 
 let cleanups: Array<() => Promise<void>> = [];
@@ -14,6 +15,8 @@ afterEach(async () => {
 
 import type { InvokePlanner, InvokePlannerInput } from "../mcp";
 import type { InvocationRoute } from "./invoke";
+
+type Rooted = Awaited<ReturnType<typeof rooted>>;
 
 function endpoint(invoke?: InvokePlanner<string>) {
 	return handler({
@@ -180,7 +183,7 @@ test("invoke_planner carries a refusal's message beside its code", async () => {
 async function routed(options: {
 	plannerAccount?: string;
 	now?: () => number;
-	systemInstructions?: InvocationRoute["systemInstructions"];
+	systemInstructions?: (fixture: Rooted) => InvocationRoute["systemInstructions"];
 } = {}) {
 	let fixture = await rooted({ root: "# Root\n\nRoot prose.\n", child: "# Child\n\nFinding.\n" });
 	cleanups.push(fixture.close);
@@ -197,7 +200,7 @@ async function routed(options: {
 		},
 		plannerAccount: () => options.plannerAccount,
 		systemTurns: new SystemTurns(options.now),
-		systemInstructions: options.systemInstructions,
+		systemInstructions: options.systemInstructions?.(fixture),
 	};
 	let invoke = async (
 		channelId: string,
@@ -248,13 +251,14 @@ test("a system invocation starts a Planner turn with its instruction behind a sy
 test("a system invocation for a sleeping Planner is saved without asking for a machine", async () => {
 	let saved: string[] = [];
 	let { invoke, root, released } = await routed({
-		systemInstructions: {
+		systemInstructions: () => ({
 			seen: async () => false,
+			waiting: async () => false,
 			keep: async value => {
 				saved.push(value.instruction.text);
 				return "kept";
 			},
-		},
+		}),
 	});
 	let starts = 0;
 	root.context.plannerStarting = async () => {
@@ -292,6 +296,116 @@ test("a waiting automatic instruction that expires before its turn starts does n
 	expect(result).toBe("planner-unavailable");
 	expect(turns.prompts).toEqual([]);
 	expect(root.plan.chat.busy).toBe(false);
+});
+
+test("an unkeyed automatic instruction like one still waiting starts nothing until that one has run", async () => {
+	let delivered: string[] = [];
+	let queue: PendingSystemInstructions | undefined;
+	let { invoke, root, turns } = await routed({
+		systemInstructions: fixture =>
+			queue = new PendingSystemInstructions({
+				store: fixture.storage.systemInstructions,
+				lease: () => fixture.lease,
+				now: () => new Date(),
+				available: async () => true,
+				deliver: async row => {
+					delivered.push(row.instruction.text);
+					return "done";
+				},
+			}),
+	});
+	let system = { system: true, instruction: FOLLOW_UP };
+	root.context.plannerNotAttached = async () =>
+		notAttachedRefusal("https://chopin.test/doc", "owner/repository", true);
+	expect(await invoke(root.channel.id, undefined, system)).toBeUndefined();
+	delete root.context.plannerNotAttached;
+	expect(await invoke(root.channel.id, undefined, system)).toBeUndefined();
+	expect(turns.prompts).toEqual([]);
+	expect(root.plan.chat.entries).toEqual([]);
+
+	await queue!.requested(root.channel.id, new Date(Date.now() + 1_000));
+	expect(delivered).toEqual([FOLLOW_UP]);
+	expect(await invoke(root.channel.id, undefined, system)).toBeUndefined();
+	await turns.started();
+	expect(turns.prompts.at(-1)).toContain(FOLLOW_UP);
+});
+
+/** Invokes a waiting automatic instruction as the queue does, hearing whether its prompt went out. */
+function waitingInstruction(
+	context: Chat.Room,
+	user: { id: string; login: string },
+	begin: () => Promise<boolean> = async () => true,
+) {
+	let sent = Promise.withResolvers<Chat.Sent>();
+	let invoked = Chat.invoke(
+		context,
+		user,
+		FOLLOW_UP,
+		undefined,
+		undefined,
+		undefined,
+		"Automatic follow-up requested by @ana.",
+		{ entryId: "waiting-instruction", sending: { begin, outcome: sent.resolve } },
+	);
+	return { invoked, sent: sent.promise };
+}
+
+test("a waiting automatic instruction is recorded as sending before its prompt goes out", async () => {
+	let { root, turns, user } = await routed();
+	let prompts: number[] = [];
+	let { invoked, sent } = waitingInstruction(root.context, user, async () => {
+		prompts.push(turns.prompts.length);
+		return true;
+	});
+	expect(await invoked).toBeUndefined();
+	expect(await sent).toBe("sent");
+	expect(prompts).toEqual([0]);
+	expect(turns.prompts.at(-1)).toContain(FOLLOW_UP);
+});
+
+test("a waiting automatic instruction whose session can't open is unsent, and runs later under the same notice", async () => {
+	let { root, turns, user } = await routed();
+	let open = root.context.openPlannerSession;
+	root.context.openPlannerSession = async () => {
+		throw new Error("The machine's connection dropped.");
+	};
+	let first = waitingInstruction(root.context, user);
+	expect(await first.invoked).toBeUndefined();
+	expect(await first.sent).toBe("unsent");
+	await root.plan.chat.running;
+	expect(turns.prompts).toEqual([]);
+
+	root.context.openPlannerSession = open;
+	let second = waitingInstruction(root.context, user);
+	expect(await second.invoked).toBeUndefined();
+	expect(await second.sent).toBe("sent");
+	expect(turns.prompts.at(-1)).toContain(FOLLOW_UP);
+	expect(root.plan.chat.entries.filter(entry => entry.id === "waiting-instruction")).toHaveLength(
+		1,
+	);
+});
+
+test("a waiting automatic instruction that can't be recorded as sending never reaches the Planner", async () => {
+	let { root, turns, user } = await routed();
+	let { invoked, sent } = waitingInstruction(root.context, user, async () => false);
+	expect(await invoked).toBeUndefined();
+	expect(await sent).toBe("unsent");
+	await root.plan.chat.running;
+	expect(turns.prompts).toEqual([]);
+	expect(root.plan.chat.busy).toBe(false);
+	expect(root.plan.chat.entries.map(entry => entry.id)).toEqual(["waiting-instruction"]);
+});
+
+test("a waiting automatic instruction stopped before its prompt goes out says so", async () => {
+	let { root, turns, user } = await routed();
+	let { invoked, sent } = waitingInstruction(root.context, user, async () => {
+		root.plan.chat.turnController?.abort();
+		return true;
+	});
+	expect(await invoked).toBeUndefined();
+	expect(await sent).toBe("stopped");
+	await root.plan.chat.running;
+	expect(turns.prompts).toEqual([]);
 });
 
 test("a system invocation while a turn runs is refused, not held, and gives the allowance back", async () => {

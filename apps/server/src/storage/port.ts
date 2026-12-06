@@ -1387,20 +1387,39 @@ export interface OAuthStore {
 	sweep(now: Date): Promise<number>;
 }
 
+/**
+ * Automatic Planner instructions that wait for a sleeping Planner, one row each, until they are
+ * delivered, expire, or their document or focused child is archived. Every write is fenced by
+ * the writer lease.
+ */
 export interface SystemInstructionStore {
 	keep(
 		lease: Lease,
 		input: PendingSystemInstruction,
 		limit: number,
 	): Promise<{ result: "kept" | "full" | "closed"; expired: boolean }>;
+	/** Whether the document holds the instruction `id`, delivered or not, until it expires. */
 	seen(channelId: string, id: string, now: Date): Promise<boolean>;
+	/** Whether an instruction with request key `key` still waits to be delivered. */
+	waiting(channelId: string, key: string, now: Date): Promise<boolean>;
+	/** A person's request at `before` lets the instructions queued before it be delivered. */
+	allow(lease: Lease, channelId: string, before: Date): Promise<void>;
+	/**
+	 * Takes the oldest waiting instruction a request let through, unless another claim under this
+	 * lease holds it. `sending` says an earlier attempt may have sent its prompt already.
+	 */
 	claim(lease: Lease, input: {
 		channelId: string;
-		before: Date;
 		now: Date;
 		token: string;
 		until: Date;
-	}): Promise<PendingSystemInstruction | undefined>;
+	}): Promise<(PendingSystemInstruction & { sending: boolean }) | undefined>;
+	/**
+	 * Records, before its prompt goes out, that the claim `token` is sending it. False when the
+	 * claim, the instruction or its time is gone, and the prompt must not go out.
+	 */
+	sending(lease: Lease, channelId: string, id: string, token: string, now: Date): Promise<boolean>;
+	/** Ends the claim `token`: delivered, or waiting again, unsent. */
 	settle(
 		lease: Lease,
 		channelId: string,

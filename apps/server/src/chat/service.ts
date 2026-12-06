@@ -345,6 +345,10 @@ export type Instruction = {
 	reader?: true;
 	/** Asked as the turn starts, long after it may have been queued; `false` ends it unrun. */
 	authorize?: () => Promise<boolean>;
+	/** Awaited just before the turn's prompt first goes out; `false` stops the turn there, unsent. */
+	sending?: () => Promise<boolean>;
+	/** Told once whether the turn's prompt went out: see `Sent`. */
+	sent?: (sent: Sent) => void;
 	/**
 	 * The person whose saved Decision answer this turn hands to the Planner. The turn is their
 	 * request, as a turn their Chat message starts is: `create_document` and `orchestrate` act for
@@ -2595,6 +2599,12 @@ function unread(handle: string, reason: string): string {
  */
 export type Reached = "reached" | "unread" | "unknown";
 
+/**
+ * Whether a turn's prompt went out to its Planner (`sent`), may have (`unknown`), certainly did not
+ * (`unsent`), or did not because someone stopped the turn first (`stopped`).
+ */
+export type Sent = "sent" | "unknown" | "unsent" | "stopped";
+
 /** Where an MCP instruction is posted, and who hears whether it reached a turn. */
 export type InvokedEntry = {
 	/**
@@ -2603,6 +2613,12 @@ export type InvokedEntry = {
 	 */
 	entryId: string;
 	expiresAt?: number;
+	/**
+	 * For an automatic follow-up whose caller records its delivery itself, which its saved notice
+	 * does not show: `begin` is awaited just before its prompt first goes out, and `false` stops the
+	 * turn there, unsent; `outcome` is told once whether the prompt went out.
+	 */
+	sending?: { begin: () => Promise<boolean>; outcome: (sent: Sent) => void };
 	/**
 	 * Told once, after `invoke` answers nothing, whether the instruction reached a turn, or waits in
 	 * line for one, saved there. One given to a turn whose session is still opening can be left
@@ -2750,6 +2766,9 @@ export async function invoke(
 					...(focus ? { focus } : {}),
 					...(settled ? { ended: () => settled() } : {}),
 					payer: { userId: user.id, handle: user.login },
+					...(invoked.sending
+						? { sending: invoked.sending.begin, sent: invoked.sending.outcome }
+						: {}),
 				},
 				context.claimantSessionId,
 				true,
@@ -4838,6 +4857,7 @@ async function run(
 	if (chat.closed) {
 		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: DOCUMENT_CLOSED });
 		member?.delivered?.("closed");
+		about?.sent?.("unsent");
 		adopted?.handed.abandon();
 		adopted?.done.resolve();
 		return;
@@ -4862,6 +4882,20 @@ async function run(
 	let drained: Said[] = [];
 	let noted = false;
 	let delivered = false;
+	// Whether its prompt was handed to the session, so it may have gone out; whether `sending`
+	// refused it; and whether `sent` has been told.
+	let streamed = false;
+	let refused = false;
+	let told = false;
+	let tell = (sent: Sent) => {
+		if (told || !about?.sent) return;
+		told = true;
+		about.sent(sent);
+	};
+	let confirm = () => {
+		delivered = true;
+		tell("sent");
+	};
 	let reader = !!about?.reader;
 	let isolated = reader || !!jobTurn;
 	chat.backgroundTurn = jobTurn;
@@ -5072,10 +5106,15 @@ async function run(
 				}
 			}
 		}
+		// Recorded as sending first, so a restart never sends it again; one that can't be is not sent.
+		if (about?.sending && !await about.sending()) {
+			refused = true;
+			skipped = true;
+			turnController.abort();
+			throw new Error("The instruction is no longer this turn's to send.");
+		}
 		sendStarted = true;
-		chat.sent = () => {
-			delivered = true;
-		};
+		chat.sent = confirm;
 		if (!jobTurn) {
 			chat.toolFinished = (id, output, success) =>
 				finished(context, id, output, success, turnController.signal.aborted);
@@ -5105,7 +5144,8 @@ async function run(
 						let context = turnContext;
 						turnContext = undefined;
 						// A harness of this process has the prompt as it is asked; a machine, once sent.
-						if (!session.sendsLater) delivered = true;
+						streamed = true;
+						if (!session.sendsLater) confirm();
 						let result = await session.stream(
 							withBootstrap(text),
 							abort,
@@ -5238,6 +5278,13 @@ async function run(
 		chat.interruption = undefined;
 		chat.restartCut = undefined;
 	} finally {
+		tell(
+			streamed
+				? "unknown"
+				: !refused && !failed && turnController.signal.aborted && !chat.closed
+				? "stopped"
+				: "unsent",
+		);
 		ownerWatch?.release();
 		steered?.end();
 		if (chat.steering === steered) chat.steering = undefined;
@@ -5804,6 +5851,7 @@ function startRun(
 	if (context.chat.closed) {
 		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: DOCUMENT_CLOSED });
 		member?.delivered?.("closed");
+		about?.sent?.("unsent");
 		return;
 	}
 	let running = run(

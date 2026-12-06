@@ -3,7 +3,9 @@ import type { SystemInstructionStore } from "../port";
 
 type Row = {
 	input: PendingSystemInstruction;
+	eligible?: true;
 	claim?: { token: string; fence: number; until: Date };
+	sending?: true;
 	delivered?: true;
 };
 
@@ -19,7 +21,10 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 
 	async keep(lease: Lease, input: PendingSystemInstruction, limit: number) {
 		this.deps.assertLease(lease);
-		if (!this.deps.live(input.channelId)) return { result: "closed" as const, expired: false };
+		let focus = input.instruction.focus?.channelId;
+		if (!this.deps.live(input.channelId) || focus !== undefined && !this.deps.live(focus)) {
+			return { result: "closed" as const, expired: false };
+		}
 		let rows = this.#rooms.get(input.channelId) ?? new Map<string, Row>();
 		this.#rooms.set(input.channelId, rows);
 		let expired = false;
@@ -45,13 +50,23 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 		);
 	}
 
+	async waiting(channelId: string, key: string, now: Date) {
+		let row = this.#rooms.get(channelId)?.get(key);
+		return !!row && !row.delivered && row.input.expiresAt > now;
+	}
+
+	async allow(lease: Lease, channelId: string, before: Date) {
+		this.deps.assertLease(lease);
+		for (let row of this.#rooms.get(channelId)?.values() ?? []) {
+			if (!row.delivered && row.input.queuedAt < before) row.eligible = true;
+		}
+	}
+
 	async claim(lease: Lease, input: Parameters<SystemInstructionStore["claim"]>[1]) {
 		this.deps.assertLease(lease);
 		if (!this.deps.live(input.channelId)) return undefined;
 		let row = [...this.#rooms.get(input.channelId)?.values() ?? []]
-			.filter(row =>
-				!row.delivered && row.input.expiresAt > input.now && row.input.queuedAt < input.before
-			)
+			.filter(row => !row.delivered && row.eligible && row.input.expiresAt > input.now)
 			.toSorted((a, b) =>
 				a.input.queuedAt.getTime() - b.input.queuedAt.getTime()
 				|| a.input.id.localeCompare(b.input.id)
@@ -60,15 +75,26 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 			return undefined;
 		}
 		row.claim = { token: input.token, fence: lease.fencing, until: input.until };
-		return structuredClone(row.input);
+		return { ...structuredClone(row.input), sending: !!row.sending };
+	}
+
+	async sending(lease: Lease, channelId: string, id: string, token: string, now: Date) {
+		this.deps.assertLease(lease);
+		let row = this.#find(channelId, id);
+		if (!row || row.delivered || row.claim?.token !== token || row.input.expiresAt <= now) {
+			return false;
+		}
+		row.sending = true;
+		return true;
 	}
 
 	async settle(lease: Lease, channelId: string, id: string, token: string, delivered: boolean) {
 		this.deps.assertLease(lease);
-		let row = [...this.#rooms.get(channelId)?.values() ?? []].find(row => row.input.id === id);
+		let row = this.#find(channelId, id);
 		if (!row || row.claim?.token !== token) return;
 		delete row.claim;
 		if (delivered) row.delivered = true;
+		else delete row.sending;
 	}
 
 	async expire(lease: Lease, now: Date) {
@@ -85,7 +111,17 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 		return [...expired];
 	}
 
+	/** Drops what document `channelId` holds, and what other documents hold with it as focus. */
 	forget(channelId: string) {
 		this.#rooms.delete(channelId);
+		for (let rows of this.#rooms.values()) {
+			for (let [key, row] of rows) {
+				if (row.input.instruction.focus?.channelId === channelId) rows.delete(key);
+			}
+		}
+	}
+
+	#find(channelId: string, id: string) {
+		return [...this.#rooms.get(channelId)?.values() ?? []].find(row => row.input.id === id);
 	}
 }

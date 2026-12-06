@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { openPlan } from "../testing/plan";
-import { PendingSystemInstructions } from "./system-instructions";
+import { PendingSystemInstructions, type SystemDelivery } from "./system-instructions";
 import * as Service from "../plan/service";
 
 test("a sleeping Planner keeps automatic instructions and delivers only those before a later request", async () => {
@@ -17,7 +17,7 @@ test("a sleeping Planner keeps automatic instructions and delivers only those be
 			available: async () => available,
 			deliver: async (value: { instruction: { text: string } }) => {
 				delivered.push(value.instruction.text);
-				return true;
+				return "done" as const;
 			},
 		};
 		let first = new PendingSystemInstructions(deps);
@@ -67,7 +67,7 @@ test("the automatic instruction queue rejects an eleventh pending item and does 
 			available: async () => true,
 			deliver: async row => {
 				delivered.push(row.instruction.text);
-				return true;
+				return "done" as const;
 			},
 		});
 		let keep = (index: number) =>
@@ -84,6 +84,180 @@ test("the automatic instruction queue rejects an eleventh pending item and does 
 		expect(await keep(10)).toBe("kept");
 		await queue.requested(room.channel.id, new Date(++time));
 		expect(delivered).toEqual(["Instruction 10"]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("a person's request lets a waiting instruction through for a writer that takes over before the Planner attaches", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let delivered: string[] = [];
+		let writer = (available: boolean) =>
+			new PendingSystemInstructions({
+				store: room.storage.systemInstructions,
+				lease: () => room.lease,
+				now: () => new Date(time),
+				available: async () => available,
+				deliver: async row => {
+					delivered.push(row.instruction.text);
+					return "done";
+				},
+			});
+		let id = room.channel.id;
+		let before = writer(false);
+		let keep = (text: string) =>
+			before.keep({
+				channelId: id,
+				id: crypto.randomUUID(),
+				instruction: { userId: "U_member", handle: "member", text },
+			}, false);
+		await keep("Update the summary.");
+		await before.requested(id, new Date(++time));
+		time++;
+		await keep("Check the build.");
+		expect(delivered).toEqual([]);
+
+		await writer(true).resume(id);
+		expect(delivered).toEqual(["Update the summary."]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("an instruction whose turn ends before its prompt goes out is tried again, once per later chance", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let outcomes: SystemDelivery[] = ["unsent", "done"];
+		let attempts: boolean[] = [];
+		let queue = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(time),
+			available: async () => true,
+			deliver: async (_row, sending) => {
+				attempts.push(await sending());
+				return outcomes.shift()!;
+			},
+		});
+		let id = room.channel.id;
+		await queue.keep({
+			channelId: id,
+			id: "follow-up",
+			instruction: { userId: "U_member", handle: "member", text: "Update the summary." },
+		}, true);
+		await queue.requested(id, new Date(++time));
+		expect(attempts).toEqual([true]);
+		await queue.resume(id);
+		expect(attempts).toEqual([true, true]);
+		await queue.resume(id);
+		expect(attempts).toEqual([true, true]);
+		expect(await queue.seen(id, "follow-up")).toBe(true);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("an instruction an earlier attempt may have sent is never sent again", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let attempts = 0;
+		let store = room.storage.systemInstructions;
+		let queue = new PendingSystemInstructions({
+			store,
+			lease: () => room.lease,
+			now: () => new Date(time),
+			available: async () => true,
+			deliver: async () => {
+				attempts++;
+				return "done";
+			},
+		});
+		let id = room.channel.id;
+		await queue.keep({
+			channelId: id,
+			id: "follow-up",
+			instruction: { userId: "U_member", handle: "member", text: "Update the summary." },
+		}, true);
+		await queue.allow(id, new Date(++time));
+		// An attempt records that it is sending, and its process stops before it can say more.
+		let now = new Date(time);
+		let claim = { channelId: id, now, token: "stopped", until: new Date(time + 60_000) };
+		expect(await store.claim(room.lease, claim)).toMatchObject({ id: "follow-up", sending: false });
+		expect(await store.sending(room.lease, id, "follow-up", "stopped", now)).toBe(true);
+
+		time += 60_001;
+		await queue.resume(id);
+		expect(attempts).toBe(0);
+		expect(await store.claim(room.lease, { ...claim, now: new Date(time), token: "next" }))
+			.toBeUndefined();
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("an instruction whose turn keeps ending before its prompt goes out is dropped on the third try", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let attempts = 0;
+		let queue = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(10_000),
+			available: async () => true,
+			deliver: async () => {
+				attempts++;
+				return "unsent";
+			},
+		});
+		let id = room.channel.id;
+		await queue.keep({
+			channelId: id,
+			id: "follow-up",
+			instruction: { userId: "U_member", handle: "member", text: "Update the summary." },
+		}, true);
+		await queue.requested(id, new Date(10_001));
+		for (let chance = 0; chance < 4; chance++) await queue.resume(id);
+		expect(attempts).toBe(3);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("archiving a child drops the instructions about it, so restoring it brings none back", async () => {
+	let room = await openPlan("# Finding\n", { parent: "Root" });
+	try {
+		let time = 10_000;
+		let delivered: string[] = [];
+		let queue = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(time),
+			available: async () => true,
+			deliver: async row => {
+				delivered.push(row.instruction.text);
+				return "done";
+			},
+		});
+		let child = room.channel;
+		let rootId = child.parentChannelId!;
+		let keep = (text: string, focus?: { channelId: string; title: string }) =>
+			queue.keep({
+				channelId: rootId,
+				id: crypto.randomUUID(),
+				instruction: { userId: "U_member", handle: "member", text, ...(focus ? { focus } : {}) },
+			}, false);
+		let focus = { channelId: child.id, title: child.title };
+		expect(await keep("Review the finding.", focus)).toBe("kept");
+		expect(await keep("Update the root.")).toBe("kept");
+		await room.storage.channels.archive({ id: child.id, now: new Date(time), lease: room.lease });
+		expect(await keep("Review it again.", focus)).toBe("closed");
+		await room.storage.channels.restore({ id: child.id, now: new Date(++time) });
+		await queue.requested(rootId, new Date(++time));
+		expect(delivered).toEqual(["Update the root."]);
 	} finally {
 		await Service.close(room.plan);
 	}
