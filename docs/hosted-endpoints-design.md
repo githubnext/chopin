@@ -2,7 +2,7 @@
 
 This page is for Chopin's maintainers and reviewers. It says what each hosted-endpoints phase changes, why, and how its pull request is tested. For how Chopin signs people in and authorizes apps as built, see [Authentication and authorization](authentication.md).
 
-> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan). Phase 1 ([A launch outlives a browser sign-out](#a-launch-outlives-a-browser-sign-out)) is built for Planners on machines. Wherever this page says **Today**, it means the server before the phase it describes.
+> **Status:** Design proposal. It contains no code. Each phase below lands as its own small pull request with the tests listed in its [test plan](#test-plan). Phase 1 ([A launch outlives a browser sign-out](#a-launch-outlives-a-browser-sign-out)) is built for Planners on machines. Wherever this page says **Today**, it means Chopin and its plugin before the phase it describes.
 >
 > **How choices were made:** each one follows [Devin](https://docs.devin.ai)'s documented behavior for its cloud machines first. Codex Cloud, GitHub Codespaces, the GitHub Copilot cloud agent, GitHub Actions, OAuth 2.1 and the MCP specification are used where Devin documents nothing, or where Devin's choice would defeat a guarantee here. Each choice is cited at its [decision](#decisions).
 >
@@ -181,7 +181,7 @@ The live metadata is in [References](#references). GitHub's authorization server
 **Client registration.**
 
 - **CIMD:** Chopin accepts Client ID Metadata Documents, which the specification says it **SHOULD**. The document's `client_id` must equal its URL.
-- **DCR:** Chopin also accepts Dynamic Client Registration, deprecated but kept for clients that register dynamically. Atomic registers dynamically today, as `atomic` (Atomic's [MCP servers](https://docs.bastani.ai/mcp-servers#authentication) docs, 0.10.24 and 0.10.31).
+- **DCR:** Chopin also accepts Dynamic Client Registration, deprecated but kept for clients that register dynamically. Atomic 0.10.24 and 0.10.31 register dynamically, as `atomic` (Atomic's [MCP servers](https://docs.bastani.ai/mcp-servers#authentication) docs).
 - **Redirect URIs** are HTTPS or loopback:
   - `http://127.0.0.1:<port>/…` and `http://[::1]:<port>/…`, with any port (RFC 8252 §7.3);
   - `http://localhost:<port>/…`, which MCP allows ("localhost or HTTPS") although RFC 8252 §8.3 discourages it.
@@ -1019,7 +1019,7 @@ The owner asked for four questions to be settled:
 **1. What `/mcp` must offer for this flow.**
 
 - **Discovery:** Protected Resource Metadata naming `<origin>` as the authorization server, and authorization server metadata.
-- **Client registration:** Chopin's own authorization server, not GitHub's (see [above](#chopin-is-the-authorization-server-for-its-own-resources)). It offers **both** DCR and CIMD. The 2026-07-28 specification deprecates DCR, but Atomic registers dynamically today, so Chopin keeps a `registration_endpoint` and also advertises `client_id_metadata_document_supported`. When Atomic adopts CIMD, it moves over without any change on Chopin's side.
+- **Client registration:** Chopin's own authorization server, not GitHub's (see [above](#chopin-is-the-authorization-server-for-its-own-resources)). It offers **both** DCR and CIMD. The 2026-07-28 specification deprecates DCR, but Atomic 0.10.24 and 0.10.31 register dynamically, so Chopin keeps a `registration_endpoint` and also advertises `client_id_metadata_document_supported`. When Atomic adopts CIMD, it moves over without any change on Chopin's side.
 - **Not needed:** `oauth.authServerMetadataUrl` is needed only for a deployment whose proxy hides `/.well-known`. `auth.provider` does not apply: Chopin is not an Atomic provider, and package manifests may not use it.
 
 **2. How a hosted Planner on a pool VM authenticates.**
