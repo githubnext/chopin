@@ -2865,6 +2865,15 @@ export class AgentLink {
 		return this.#options.features?.includes(AGENT_FEATURES.resumableSessions) === true;
 	}
 
+	/**
+	 * Whether what an earlier link of its account kept may still come to it: from attaching until its
+	 * client's first message says what it takes back, and while that `resume` is answered. A turn
+	 * started meanwhile would run on a session about to move to it or end.
+	 */
+	get settling(): boolean {
+		return this.#claim !== undefined || this.#resuming !== undefined;
+	}
+
 	/** Whether this link offered `turn-handover`: its turns' frames are numbered. */
 	get #numbered(): boolean {
 		return this.#options.features?.includes(AGENT_FEATURES.turnHandover) === true;
