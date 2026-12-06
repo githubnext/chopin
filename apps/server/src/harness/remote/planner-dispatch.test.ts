@@ -2363,7 +2363,7 @@ describe("the pool", () => {
 			]
 		) {
 			let refused = await status(body);
-			expect(refused.status, JSON.stringify(body)).toBe(409);
+			expect(refused.status, JSON.stringify(body)).toBe(400);
 			expect((await refused.json()).error).toBe("invalid-request");
 		}
 	});
