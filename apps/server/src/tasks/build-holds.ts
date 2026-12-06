@@ -113,12 +113,12 @@ export type BuildHoldDeps = {
 	 */
 	sessionLive: (sessionId: string) => Promise<boolean>;
 	/**
-	 * Whether `userId` was signed out everywhere at or after `asked`, a Build plan press's time on
-	 * the database's clock, or while that sign-out is still being finished (`signedOutSince`). A
-	 * press kept with no time of its own, as one an earlier release kept, counts as made before any
-	 * such sign-out.
+	 * Whether `userId` was signed out everywhere since `asked`, a Build plan press's time on the
+	 * database's clock, with `generation` their sign-out generation read then, or while that
+	 * sign-out is still being finished (`signedOutSince`). A press kept with no time of its own, as
+	 * one an earlier release kept, counts as made before any such sign-out.
 	 */
-	signedOutEverywhere?: (userId: string, asked?: Date) => Promise<boolean>;
+	signedOutEverywhere?: (userId: string, asked?: Date, generation?: number) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -239,15 +239,16 @@ export function buildHolds(deps: BuildHoldDeps) {
 	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
 		let asked = hold.options?.asked;
 		let since = asked === undefined ? undefined : new Date(asked);
+		let generation = since === undefined ? undefined : hold.options?.generation;
 		if (!hold.options?.signIn) {
 			if (!deps.signedOutEverywhere) return true;
-			return !await deps.signedOutEverywhere(hold.userId, since);
+			return !await deps.signedOutEverywhere(hold.userId, since, generation);
 		}
 		let sessionId = hold.options.sessionId;
 		if (sessionId === undefined || !await deps.sessionLive(sessionId)) return false;
 		// Nor signed out everywhere since it was asked for, whatever login it is kept on now.
 		return since === undefined || !deps.signedOutEverywhere
-			|| !await deps.signedOutEverywhere(hold.userId, since);
+			|| !await deps.signedOutEverywhere(hold.userId, since, generation);
 	}
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
@@ -653,9 +654,13 @@ export function buildHolds(deps: BuildHoldDeps) {
 					retry: input.retry ?? false,
 					signIn: true,
 					...(sessionId !== undefined ? { sessionId } : {}),
-					// When it was asked for, before its caller was checked again: its build counts from
-					// then, kept or followed, as one started at once does.
+					// When it was asked for, before its caller was checked again, and their sign-out
+					// generation then: its build counts from them, kept or followed, as one started at once
+					// does.
 					...(input.asked !== undefined ? { asked: input.asked.toISOString() } : {}),
+					...(input.asked !== undefined && input.signOutGeneration !== undefined
+						? { generation: input.signOutGeneration }
+						: {}),
 				},
 			});
 			// A request whose start drafts is followed as a kept request (`follow`), so its draft is
@@ -680,7 +685,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 				: async () => {
 					let theirs = input.mayQueue ? await input.mayQueue() : true;
 					if (theirs !== true) return theirs;
-					return !await deps.signedOutEverywhere!(input.user.id, askedAt);
+					return !await deps.signedOutEverywhere!(input.user.id, askedAt, input.signOutGeneration);
 				};
 			let started = cutoff ? { ...input, mayQueue: cutoff } : input;
 			let result = await deps.start(

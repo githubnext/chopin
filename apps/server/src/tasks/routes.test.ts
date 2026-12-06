@@ -3,7 +3,7 @@ import { MICROVMS } from "../testing/microvms";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { NO_ROOM as CONNECTOR_NO_ROOM } from "../../../connector/src/told-chopin";
 import { Machines } from "../auth/machines";
-import { Sessions, signedOutSince } from "../auth/session";
+import { Sessions, signedOutSince, signOutGeneration } from "../auth/session";
 import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { openPlan, openSiblingPlan } from "../testing/plan";
@@ -129,11 +129,12 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		writes: async () => true,
 		sessionLive: async sessionId => context.auth.sessions.isLive(sessionId),
 		// As the server asks it.
-		signedOutEverywhere: async (userId, asked) => {
-			let signedOut = await signedOutSince(context.storage, userId, asked);
+		signedOutEverywhere: async (userId, asked, generation) => {
+			let signedOut = await signedOutSince(context.storage, userId, asked, generation);
 			if (started) await hooks.readAfterStart?.(++reads);
 			return signedOut;
 		},
+		signOutGeneration: userId => signOutGeneration(context.storage, userId),
 		channel: id => context.storage.channels.get(id),
 		start: input => {
 			started = true;
@@ -181,6 +182,12 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		},
 		notices,
 		hooks,
+		/** Lets every look at the kept press already under way end, the Planner still asleep. */
+		settle: () => holds.run(channelId),
+		/** Moves the database's clock by `ms`, back where negative. */
+		step: (ms: number) => {
+			database += ms;
+		},
 	};
 }
 
@@ -214,6 +221,35 @@ test("a Build plan press kept while the Planner slept starts no build when its p
 		kept.hooks.readAfterStart = async count => {
 			if (count === 2) await context.auth.sessions.signOutEverywhere("U_test");
 		};
+		expect(await kept.attach()).toBeUndefined();
+		expect(context.plan.builds).toEqual([]);
+		expect(kept.notices).toEqual([
+			"This build didn't start because you signed out everywhere after pressing Build. "
+			+ "Press Build again to start it.",
+		]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a Build plan press kept while the Planner slept starts no build after its presser is signed out everywhere, though the database's clock stepped back before that sign-out", async () => {
+	let context = await setup();
+	try {
+		await paired(context);
+		let kept = await keptPresses(context, 0);
+		expect(await kept.press()).toMatchObject({ kind: "held" });
+		await kept.settle();
+		// As after a failover to a primary whose clock is behind: the sign-out's time is an hour
+		// before the press's, and only the sign-out generation the press kept tells them apart.
+		kept.step(-60 * 60_000);
+		await context.auth.sessions.signOutEverywhere("U_test");
+		// Finished, so it is no longer refused for being pending: only its generation refuses it.
+		for (let i = 0; i < 200; i++) {
+			if ((await context.storage.sessions.signOutStanding("U_test")).at !== "pending") break;
+			await Bun.sleep(5);
+		}
+		let standing = await context.storage.sessions.signOutStanding("U_test");
+		expect(standing.at).toBeInstanceOf(Date);
 		expect(await kept.attach()).toBeUndefined();
 		expect(context.plan.builds).toEqual([]);
 		expect(kept.notices).toEqual([

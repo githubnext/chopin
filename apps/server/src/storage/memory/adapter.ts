@@ -1778,11 +1778,13 @@ export class MemoryStorage implements StorageAdapter {
 		}
 		if (input.standing) {
 			// In the same synchronous turn as the commit, as PostgreSQL reads it in its transaction.
-			let { userId, since } = input.standing;
+			let { userId, since, generation } = input.standing;
 			let at = this.#everywhere.get(userId);
 			if (
 				this.#everywherePending.has(userId)
-				|| at !== undefined && since.getTime() <= at.getTime()
+				|| (generation === undefined
+					? at !== undefined && since.getTime() <= at.getTime()
+					: generation < (this.#everywhereGeneration.get(userId) ?? 0))
 			) throw new StandingEnded(userId);
 		}
 		this.#assertLease(input.lease);

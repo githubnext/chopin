@@ -476,6 +476,8 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	 * them out everywhere after that refuses it. Read as each build is queued where not given.
 	 */
 	now?: () => Promise<Date>;
+	/** A person's sign-out generation now, read with `now` (`signOutGeneration`). */
+	signOutGeneration?: (userId: string) => Promise<number>;
 	/**
 	 * Optional caller write authorization override (used by MCP callers authenticated via bearer or
 	 * launch token rather than a browser login). Defaults to `deps.login` + `deps.repository`.
@@ -993,6 +995,7 @@ async function buildTargets(
 	// Asked for as of now, before the caller is authorized: signing them out everywhere from then
 	// on refuses the builds.
 	let asked = await deps.now?.();
+	let generation = asked && await deps.signOutGeneration?.(request.creator.userId);
 	let auth = await authorizeWrite(deps, request, source, "build");
 	if (!auth.ok) return refused(auth.reason);
 	let hosted: HostedRepository = {
@@ -1018,7 +1021,9 @@ async function buildTargets(
 				...(args.retry !== undefined ? { retry: args.retry } : {}),
 				...(args.rebuild !== undefined ? { rebuild: args.rebuild } : {}),
 				// Its person's, as authorized: only theirs counts from before that.
-				...(asked && auth.user.id === request.creator.userId ? { asked } : {}),
+				...(asked && auth.user.id === request.creator.userId
+					? { asked, ...(generation === undefined ? {} : { signOutGeneration: generation }) }
+					: {}),
 			});
 		} catch (err) {
 			console.error("[chat] building a created document failed:", err);
