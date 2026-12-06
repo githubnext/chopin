@@ -295,8 +295,11 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let base = real(context.base);
 	let owned = new Set((launch.own ?? []).map(real));
 	let repository = launch.repository;
-	let cwd = repository ? undefined : real(launch.cwd);
 	let snapshot = context.snapshot;
+	// A working directory inside the restored work is the guest's own: what the guest left there,
+	// links included, is never followed on the host, nor shared again.
+	let guestCwd = !!snapshot && within(launch.cwd, snapshot.work);
+	let cwd = repository ? undefined : guestCwd ? launch.cwd : real(launch.cwd);
 	if (
 		snapshot && (real(snapshot.work) !== snapshot.work || real(snapshot.home) !== snapshot.home)
 	) {
@@ -316,7 +319,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		}
 	}
 	if (snapshot) writes.push(snapshot.work, snapshot.home);
-	let cwdRead = cwd && !(snapshot && within(cwd, snapshot.work)) ? [cwd] : [];
+	let cwdRead = cwd && !guestCwd ? [cwd] : [];
 	let reads = [
 		...[...owned].filter(path => !writes.includes(path)),
 		...cwdRead,
