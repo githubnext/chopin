@@ -3,7 +3,7 @@ import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { writeOwn } from "./ai-agent";
 import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
-import { CREDENTIALS_ROOT, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
+import { credentialFolder, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
 import { imageHelperReply } from "./pool-image-helper";
 
@@ -62,6 +62,12 @@ export type VmSession = {
 	launcher: GuestLaunches;
 	/** Where, in the guest, the launcher keeps credential file `name` of `launch`. */
 	credentialFile(launch: string, name: string): string;
+	/**
+	 * A connection of its own to the guest's launcher, through the helper, once the launcher answers:
+	 * for one launch to attach to again when its connection breaks, without touching another's. Its
+	 * caller closes it.
+	 */
+	connectLauncher(signal: AbortSignal): Promise<GuestLauncher>;
 	/** Paths, in the guest, on the read-only tools disk the machine runs with. */
 	tools: {
 		/** Node.js. */
@@ -583,7 +589,19 @@ async function startMachine(
 		restored: reply.restored === true,
 		launcher,
 		agent,
-		credentialFile: (launch, name) => `${CREDENTIALS_ROOT}/${launch}/${name}`,
+		credentialFile: (launch, name) => `${credentialFolder(launch)}/${name}`,
+		connectLauncher: async connectSignal => {
+			let another = new GuestLauncher(
+				await helperStream(helper, { op: "vsock", imageId, port: LAUNCHER_PORT }, connectSignal),
+			);
+			try {
+				await another.hello();
+			} catch (error) {
+				another.close();
+				throw error;
+			}
+			return another;
+		},
 		tools: GUEST_TOOLS,
 		// One stop at a time; once it confirmed the machine down, stopping again does nothing, and a
 		// stop that failed may be tried again.

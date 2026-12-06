@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { background, later } from "./background";
 import {
 	BadRequest,
+	credentialFolder,
 	CREDENTIALS_ROOT,
 	encode,
 	type Ended,
@@ -158,7 +159,7 @@ export function serveLauncher(
 	let finished = new Set<string>();
 	let boot = bootId();
 
-	let folder = (launch: string) => join(root, "launches", launch);
+	let folder = (launch: string) => credentialFolder(launch, root);
 
 	/** Sends `launch`'s output to every reader that has room, then its end once all of it is sent. */
 	let pump = (launch: Launch) => {
