@@ -115,6 +115,8 @@ export const NVX_RELEASE = "0.0.32";
 
 /** A build's run, as its durable credential names it. */
 export type DurableRun = { id: string; documentId: string; kind: "implementation" | "rebuild" };
+/** An investigation attempt a run credential names: its run, its document and its attempt. */
+export type DurableInvestigation = { id: string; documentId: string; generation: number };
 const RUN_CONTEXT = "chopin:run-credential:v1";
 const RUN_PREFIX = "chopin_r_";
 /** An HMAC-SHA256 signature in unpadded base64url. */
@@ -259,13 +261,13 @@ export class Connections {
 	 * restarted server can check it without having stored it. The build's state still decides
 	 * whether it is accepted: it ends with the build.
 	 */
-	#durableToken(run: DurableRun) {
-		let payload = Buffer.from([run.documentId, run.id, run.kind].join("\n")).toString("base64url");
+	#durableToken(fields: string[]) {
+		let payload = Buffer.from(fields.join("\n")).toString("base64url");
 		// The signature first, at its fixed length, keeps the whole token one base64url word.
 		return `${RUN_PREFIX}${this.#sign(payload).toString("base64url")}${payload}`;
 	}
-	/** The run a durable build credential names, when this deployment signed it. */
-	durableRun(token: string): DurableRun | undefined {
+	/** The fields of a durable run credential this deployment signed. */
+	#durableFields(token: string): string[] | undefined {
 		if (!this.#runKey || !token.startsWith(RUN_PREFIX) || token.length > 512) return undefined;
 		let body = token.slice(RUN_PREFIX.length);
 		let signature = body.slice(0, SIGNATURE_LENGTH);
@@ -274,11 +276,24 @@ export class Connections {
 		let given = Buffer.from(signature, "base64url");
 		let expected = this.#sign(payload);
 		if (given.length !== expected.length || !timingSafeEqual(given, expected)) return undefined;
-		let [documentId, id, kind, rest] = Buffer.from(payload, "base64url").toString("utf8")
-			.split("\n");
+		return Buffer.from(payload, "base64url").toString("utf8").split("\n");
+	}
+	/** The run a durable build credential names, when this deployment signed it. */
+	durableRun(token: string): DurableRun | undefined {
+		let [documentId, id, kind, rest] = this.#durableFields(token) ?? [];
 		if (!documentId || !id || rest !== undefined) return undefined;
 		if (kind !== "implementation" && kind !== "rebuild") return undefined;
 		return { documentId, id, kind };
+	}
+	/**
+	 * The investigation attempt a durable run credential names, when this deployment signed it. It
+	 * is accepted only once its run is moved to its machine's current connection (`runToken`).
+	 */
+	durableInvestigation(token: string): DurableInvestigation | undefined {
+		let [documentId, id, kind, generation, rest] = this.#durableFields(token) ?? [];
+		if (!documentId || !id || kind !== "investigation" || rest !== undefined) return undefined;
+		if (!generation || !/^[1-9][0-9]{0,15}$/.test(generation)) return undefined;
+		return { documentId, id, generation: Number(generation) };
 	}
 	/**
 	 * Accept a durable build credential this process has not seen, as after a restart, for the
@@ -385,7 +400,8 @@ export class Connections {
 	}
 	/** Whether a token is a run's, which the coding agent itself presents. */
 	run(token: string) {
-		return !!this.#tokens.get(fingerprint(token))?.run || !!this.durableRun(token);
+		return !!this.#tokens.get(fingerprint(token))?.run || !!this.durableRun(token)
+			|| !!this.durableInvestigation(token);
 	}
 	lookup(token: string) {
 		let refused = this.#revoked.get(fingerprint(token));
@@ -683,10 +699,8 @@ export class Connections {
 		if (existing) return existing;
 		let token = !this.#runKey
 			? randomBytes(32).toString("base64url")
-			: kind
-			? this.#durableToken({ id, documentId, kind })
-			: this.#sign(JSON.stringify(["investigation", documentId, id, generation])).toString(
-				"base64url",
+			: this.#durableToken(
+				kind ? [documentId, id, kind] : [documentId, id, "investigation", String(generation)],
 			);
 		this.#runTokens.set(key, token);
 		this.#tokens.set(fingerprint(token), {
