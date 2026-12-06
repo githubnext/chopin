@@ -307,12 +307,15 @@ export async function poolServer(opts: {
 			...reported,
 			...draining ? { [CONNECTOR_DRAINING_HEADER]: "1" } : {},
 		});
-		let open = async () => {
-			let res = await req("POST", "/api/connector/connections", {
+		/** Its connector asks to open a connection, answered however Chopin answers. */
+		let opening = () =>
+			req("POST", "/api/connector/connections", {
 				token,
 				body: { label, checkouts: [] },
 				headers: headersNow(),
 			});
+		let open = async () => {
+			let res = await opening();
 			expect(res.status).toBe(200);
 			return (await res.json()).token as string;
 		};
@@ -341,6 +344,7 @@ export async function poolServer(opts: {
 				conn = await open();
 				return conn;
 			},
+			opening,
 			/** Its connector restarts (an update done): a new connection, and the old one ends, as its process did. */
 			restartConnector: async () => {
 				let old = conn;

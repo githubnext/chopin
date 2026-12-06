@@ -4981,16 +4981,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine.drainingAt && !connections.drained(machine.id)) connections.drain(machine.id, true);
 		if (machineUser(machine) === undefined) poolPaired = true;
 		let { connection, token } = await connections.admitting(machine.id, async () => {
-			// A connection says what its machine has and applies; one from before machine resources
-			// says nothing. Kept as it opens, with the machine's admission, so no report of its last
-			// connection comes between: from now on this one's reports are the machine's.
-			let saved = resourcesSaved.has(machine.id)
-				? resourcesSaved.get(machine.id)
-				: machine.resourceReport;
-			if (!sameResources(about.resources, saved)) {
-				await auth.storage.machines.reportResources(machine.id, about.resources, machine.tokenHash);
-			}
-			resourcesSaved.set(machine.id, about.resources);
 			let opened = connections.open(
 				{
 					id: machine.id,
@@ -5005,6 +4995,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				[],
 				about,
 			);
+			// A connection says what its machine has and applies; one from before machine resources
+			// says nothing. Kept once it opened, in the same turn of the machine's admission, so no
+			// report of its last connection comes between: from now on this one's reports are the
+			// machine's. One storage can't keep is written by a later request.
+			let saved = resourcesSaved.has(machine.id)
+				? resourcesSaved.get(machine.id)
+				: machine.resourceReport;
+			if (sameResources(about.resources, saved)) resourcesSaved.set(machine.id, saved);
+			else {
+				try {
+					await auth.storage.machines.reportResources(
+						machine.id,
+						about.resources,
+						machine.tokenHash,
+					);
+					resourcesSaved.set(machine.id, about.resources);
+				} catch (error) {
+					resourcesSaved.set(machine.id, saved);
+					console.error(
+						`chopin: could not record the resources of machine ${machine.id} -`,
+						error instanceof Error ? error.message : "unknown error",
+					);
+				}
+			}
 			await implementation?.place(opened.connection, going).catch(error =>
 				console.error(`chopin: could not give machine ${machine.id} its builds back -`, error)
 			);
