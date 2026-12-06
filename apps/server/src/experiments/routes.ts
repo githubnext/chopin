@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ClientMessageOf } from "@chopin/agent-link";
-import { canonical, capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
+import { capabilities, ExperimentError, limits, sourceSchema } from "@chopin/experiment";
 import { publicInvestigation as publicRecord } from "@chopin/experiment/records";
 import { selectionPatchSchema } from "@chopin/experiment/selection";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
@@ -271,7 +271,7 @@ import {
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import { Experiments, fail } from "./service";
-import type { StoredInvestigation } from "../storage/experiments";
+import type { InvestigationAttempt, StoredInvestigation } from "../storage/experiments";
 import { datasetCsv } from "./export";
 import { investigationSummary } from "./document";
 import { ARCHIVED, implementationSchemas } from "../tasks/connector";
@@ -5392,13 +5392,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		id: string,
 		document: string | undefined,
 	): Promise<LaunchRun | undefined> {
-		let investigation = await auth.storage.experiments.get(id);
-		if (investigation) {
+		// Read with its latest Run's stamp, so what is decided here is decided of that Run.
+		let attempt = await auth.storage.experiments.attempt(id);
+		let investigation = attempt?.value;
+		if (attempt && investigation) {
 			if (!["queued", "running", "publishing"].includes(investigation.state)) return undefined;
 			let repository = investigation.input?.source.repository;
 			if (!repository) return undefined;
 			let starter = investigation.input?.authorizer ?? investigation.requester;
-			if (await attemptSignedOut(investigation)) return undefined;
+			// Its credentials are of its claim now (`attempt` below).
+			if (await attemptSignedOut(attempt, investigation.generation)) return undefined;
 			let held = investigation.connectionId
 				? connections.get(investigation.connectionId)
 				: undefined;
@@ -5430,22 +5433,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return { kind: "build", ...build, documentId: document };
 	}
 	/**
-	 * Whether the person an investigation's latest attempt runs for was signed out everywhere at or
-	 * after that attempt was asked for (`attemptAt`, on the database's clock): a Run after they
-	 * signed in again is a new attempt, and runs. One whose attempt's time isn't kept, queued before
-	 * attempts were timed, counts as begun before any sign-out of theirs: its card's time is some
-	 * process's clock, which can't be compared with the sign-out's.
+	 * Whether claim `claim` of an investigation, read with its latest Run's stamp (`attempt`), stands
+	 * no more: a claim from before that Run is an earlier Run's, which has no stamp of its own, and
+	 * is refused; one of that Run is refused once the person it runs for was signed out everywhere
+	 * since it was asked for (`signedOutSince`). A Run after they signed in again is a new one, and
+	 * runs. One whose time isn't kept, queued before Runs were timed, counts as begun before any
+	 * sign-out of theirs: its card's time is some process's clock, which can't be compared with the
+	 * sign-out's.
 	 */
-	async function attemptSignedOut(investigation: Investigation): Promise<boolean> {
-		// What its latest attempt was asked for with, when, and its person's generation then, read at
-		// once. An attempt asked for since with anything else, another person's authority above all,
-		// lends no standing to the one read: refused.
-		let attempt = await auth.storage.experiments.attempt(investigation.id);
-		if (!attempt || canonical(attempt.input ?? null) !== canonical(investigation.input ?? null)) {
-			return true;
-		}
-		let starter = investigation.input?.authorizer ?? investigation.requester;
-		return signedOutSince(auth.storage, starter, attempt.at, attempt.generation);
+	async function attemptSignedOut(attempt: InvestigationAttempt, claim: number): Promise<boolean> {
+		if (attempt.run !== undefined && claim <= attempt.run) return true;
+		let { value } = attempt;
+		return signedOutSince(
+			auth.storage,
+			value.input?.authorizer ?? value.requester,
+			attempt.at,
+			attempt.generation,
+		);
 	}
 	/** Whether a build still under way began before its person was signed out everywhere. */
 	async function buildSignedOut(documentId: string, id: string): Promise<boolean> {
@@ -10214,15 +10218,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (active.some(item => item.id !== id) || await implementation?.busy(connection)) {
 						fail("workspace-busy");
 					}
-					let offered = await service.store.get(id);
-					if (!offered || offered.connectionId !== connection.id) fail("connection-forbidden");
+					let attempt = await service.store.attempt(id);
+					let offered = attempt?.value;
+					if (!attempt || !offered || offered.connectionId !== connection.id) {
+						fail("connection-forbidden");
+					}
 					// A claim made already, its answer lost, carries on; a new one starts nothing on a machine
 					// that drains, nor a teammate's on a machine that no longer takes it.
-					// An attempt asked for before its person was signed out everywhere ends here.
-					if (await attemptSignedOut(offered)) {
+					// A Run asked for before its person was signed out everywhere ends here: the claim it would
+					// get, or got, is judged by that Run's stamp, read with it. Only the record read is stopped,
+					// never one a Run asked for since has changed.
+					let claim = offered.generation + (offered.state === "queued" ? 1 : 0);
+					if (await attemptSignedOut(attempt, claim)) {
 						let why = await signedOutRun(offered.input?.authorizer ?? offered.requester);
 						if (["queued", "running"].includes(offered.state)) {
-							await service.stop(id, "interrupted", why);
+							await service.stop(id, "interrupted", why, value => {
+								if (value.revision !== offered.revision) fail("revision-conflict");
+							}).catch((error: unknown) => {
+								if (!(error instanceof ExperimentError) || error.code !== "revision-conflict") {
+									throw error;
+								}
+							});
 						}
 						fail("invalid-state", why);
 					}
@@ -10260,7 +10276,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							tokenHash: Buffer.from(connection.tokenHash).toString("hex"),
 						}
 						: undefined;
-					let claimed = await service.claim(id, connection.id, assigned);
+					// The record as it was judged above, or nothing: a Run asked for since is judged on its own.
+					let claimed = await service.claim(id, connection.id, assigned, offered.revision);
 					return {
 						input: claimed.input,
 						generation: claimed.generation,
@@ -10283,21 +10300,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let id = grant.run?.id ?? z.string().uuid().parse(args.id);
 				let generation = grant.run?.generation
 					?? z.number().int().positive().parse(args.generation);
-				let current = await service.store.get(id);
+				// Read with its latest Run's stamp, so the claim it is called for is judged by that Run's.
+				let attempt = await service.store.attempt(id);
+				let current = attempt?.value;
 				if (
 					current?.claim && current.connectionId !== connection.id && !grant.run
 					&& ["renew_experiment", "complete_experiment", "fail_experiment"].includes(name)
 				) {
-					current = await moveInvestigation(id, generation, connection);
+					await moveInvestigation(id, generation, connection);
+					attempt = await service.store.attempt(id);
+					current = attempt?.value;
 				}
 				if (
-					!current || current.connectionId !== connection.id
+					!attempt || !current || current.connectionId !== connection.id
 					|| grant.run && current.documentId !== grant.run.documentId
 				) fail("connection-forbidden");
 				if (!grant.run) await target(connection, current.documentId);
-				// Its person was signed out everywhere since this attempt was asked for: only its failure
-				// is still told.
-				if (name !== "fail_experiment" && await attemptSignedOut(current)) {
+				// Its person was signed out everywhere since its Run was asked for, or it is a claim of an
+				// earlier Run: only its failure is still told.
+				if (name !== "fail_experiment" && await attemptSignedOut(attempt, generation)) {
 					fail("invalid-state", await signedOutRun(current.input?.authorizer ?? current.requester));
 				}
 				// A spike's result is only ever its own short report, through submit_spike_result.

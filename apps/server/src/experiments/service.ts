@@ -159,11 +159,16 @@ export class Experiments {
 			generation,
 		);
 	}
-	claim(id: string, connectionId: string, assigned?: InvestigationClaim) {
+	/**
+	 * Claims a queued attempt. With `revision`, only the record as read then: one that changed since,
+	 * as a Run asked for again would change it, isn't claimed on what was decided about that read.
+	 */
+	claim(id: string, connectionId: string, assigned?: InvestigationClaim, revision?: number) {
 		return this.mutate(id, value => {
 			if (value.connectionId !== connectionId) fail("connection-forbidden");
 			if (value.state === "running" && value.expiresAt > this.now()) return;
 			if (value.state !== "queued") fail("invalid-state");
+			if (revision !== undefined && value.revision !== revision) fail("revision-conflict");
 			value.generation++;
 			value.expiresAt = this.now() + CLAIM_MS;
 			value.state = "running";

@@ -1,4 +1,3 @@
-import type { RunInput } from "@chopin/experiment";
 import type { Investigation } from "@chopin/experiment/records";
 import type { InitialChannel, Lease } from "./model";
 import { z } from "zod";
@@ -9,6 +8,19 @@ export const investigationClaimSchema = z.object({
 }).strict();
 export type InvestigationClaim = z.infer<typeof investigationClaimSchema>;
 export type StoredInvestigation = Investigation & { claim?: InvestigationClaim };
+
+/**
+ * An investigation and its latest Run's stamp, read at once. A Run moves it from requested to
+ * queued, by whichever release writes it: `run` is its claim count (`generation`) then, so claims
+ * after it, and only those, are that Run's. `at` is when the Run was asked for, and `generation`
+ * its person's sign-out generation then; none for a Run written by a release that keeps none.
+ */
+export type InvestigationAttempt = {
+	value: StoredInvestigation;
+	at?: Date;
+	generation?: number;
+	run?: number;
+};
 
 /** The child document a completed investigation is published as. */
 export type InvestigationChildInput = {
@@ -41,11 +53,10 @@ export interface ExperimentStore {
 	 */
 	attemptAt(id: string): Promise<Date | undefined>;
 	/**
-	 * Its latest attempt, read at once: what it was asked for with (its `input`, which names who it
-	 * runs for), when (`attemptAt`), and that person's sign-out generation then (`signOutGeneration`;
-	 * none for an attempt asked for before this was kept). Undefined once it is gone.
+	 * It, as `get` reads it, with its latest Run's stamp in the same read (`InvestigationAttempt`).
+	 * Undefined once it is gone.
 	 */
-	attempt(id: string): Promise<{ input?: RunInput; at?: Date; generation?: number } | undefined>;
+	attempt(id: string): Promise<InvestigationAttempt | undefined>;
 	/**
 	 * Save a completed investigation and create its child document in one fenced commit. A record
 	 * that already links a child is returned unchanged; false means the revision changed. A spike
