@@ -140,6 +140,8 @@ export type StartPlanBuildInput = {
 	 * it (`true`), may not (`false`), or that can't be read now.
 	 */
 	mayQueue?: () => Promise<boolean | undefined>;
+	/** Told which draft of tasks (`TaskDraft.id`) this call started, when it answers `drafting`. */
+	drafting?: (draftId: string) => void;
 };
 
 /**
@@ -171,6 +173,8 @@ export type DraftBuildOutcome =
 	| {
 		kind: "drafting";
 		planRevision: number;
+		/** The draft of tasks its turn is (`TaskDraft.id`), when the starter knows it. */
+		draftId?: string;
 		/**
 		 * Resolves once the draft turn ends and has persisted any saved graph, with the words Chat
 		 * said when the turn failed.
@@ -904,6 +908,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					},
 				)
 				.finally(() => drafted.release?.());
+			if (drafted.draftId !== undefined) input.drafting?.(drafted.draftId);
 			return { status: "drafting", planRevision: drafted.planRevision };
 		}
 

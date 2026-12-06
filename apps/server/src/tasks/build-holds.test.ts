@@ -79,7 +79,10 @@ async function world() {
 		start: async input => {
 			starts.push(input);
 			let answer = state.answer(input);
-			if (answer.status === "drafting") state.requested = input.user.id;
+			if (answer.status === "drafting") {
+				state.requested = input.user.id;
+				input.drafting?.(`draft-${starts.length}`);
+			}
 			return answer;
 		},
 		built: async hold => after(hold.afterBuild),
@@ -92,7 +95,7 @@ async function world() {
 		withdraw: async id => {
 			withdrawn.push(id);
 		},
-		stopDraft: (_id, cause) => void stopped.push(cause),
+		stopDraft: (_id, draftId, cause) => void stopped.push(`${draftId}: ${cause}`),
 		notice: async (_id, text) => {
 			notices.push(text);
 		},
@@ -879,8 +882,8 @@ describe("a kept request's draft that stops answering", () => {
 		await w.pass(1);
 		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "ended", ended: silent });
 		expect(w.notices).toEqual([silent]);
-		// Its silent turn is stopped too, saying why.
-		expect(w.stopped).toEqual([DRAFT_STOPPED]);
+		// Its own silent draft's turn is stopped too, saying why.
+		expect(w.stopped).toEqual([`draft-1: ${DRAFT_STOPPED}`]);
 		await w.draftEnds({ kind: "queued", build: {} as never });
 		expect(w.state.builds).toEqual([]);
 	});

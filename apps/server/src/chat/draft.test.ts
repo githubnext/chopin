@@ -215,7 +215,7 @@ test("a task draft whose turn finishes tells whoever waits on it nothing went wr
 test("the server stops a draft turn that hangs, saying why", async () => {
 	let { context, events } = await setup();
 	// Not while nothing runs.
-	expect(Chat.stopDraft(context, "silent")).toBe(false);
+	expect(Chat.stopDraft(context, "any-draft", "silent")).toBe(false);
 	// A turn that never answers, until it is stopped.
 	let opened = Promise.withResolvers<void>();
 	context.openPlannerSession = async () => ({
@@ -238,7 +238,7 @@ test("the server stops a draft turn that hangs, saying why", async () => {
 		},
 	});
 	let told = Promise.withResolvers<string | undefined>();
-	await Chat.draftTasks(
+	let result = await Chat.draftTasks(
 		context,
 		"ana",
 		3,
@@ -246,15 +246,36 @@ test("the server stops a draft turn that hangs, saying why", async () => {
 		"@ana asked.",
 		failure => told.resolve(failure),
 	);
+	let draftId = result.ok ? result.draft.id : "";
 	await opened.promise;
 	let cause = "Chopin stopped this draft: it produced nothing for 10 minutes";
-	expect(Chat.stopDraft(context, cause)).toBe(true);
+	// Another draft's id stops nothing.
+	expect(Chat.stopDraft(context, "another-draft", cause)).toBe(false);
+	expect(Chat.stopDraft(context, draftId, cause)).toBe(true);
 	await context.chat.running;
 	expect(drafting(events)).toEqual(["running", "ended"]);
 	expect(context.chat.busy).toBe(false);
 	await told.promise;
 	// Once it has ended, there is nothing more to stop.
-	expect(Chat.stopDraft(context, "silent")).toBe(false);
+	expect(Chat.stopDraft(context, draftId, "silent")).toBe(false);
+});
+
+test("a stop meant for a draft that has ended leaves the next draft running", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let started = turnOpened();
+	let first = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	releases[0]!();
+	await context.chat.running;
+	let next = turnOpened();
+	let second = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await next;
+	expect(first.ok && second.ok && first.draft.id !== second.draft.id).toBe(true);
+	// The first draft's silence ends only now: its stop reaches nothing.
+	expect(Chat.stopDraft(context, first.ok ? first.draft.id : "", "silent")).toBe(false);
+	expect(context.chat.turnController?.signal.aborted).toBe(false);
+	releases[1]!();
+	await context.chat.running;
 });
 
 test("the server's draft stop leaves any other turn running", async () => {
@@ -262,7 +283,7 @@ test("the server's draft stop leaves any other turn running", async () => {
 	let first = turnOpened();
 	await Chat.instruct(context, "ana", "Apply the comment.", "Comment accepted.");
 	await first;
-	expect(Chat.stopDraft(context, "silent")).toBe(false);
+	expect(Chat.stopDraft(context, "any-draft", "silent")).toBe(false);
 	expect(context.chat.turnController?.signal.aborted).toBe(false);
 	releases[0]!();
 	await context.chat.running;
