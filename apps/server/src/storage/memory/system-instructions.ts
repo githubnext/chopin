@@ -7,6 +7,7 @@ type Row = {
 	claim?: { token: string; fence: number; until: Date };
 	sending?: true;
 	delivered?: true;
+	unsentTries?: number;
 };
 
 export class MemorySystemInstructionStore implements SystemInstructionStore {
@@ -75,7 +76,11 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 			return undefined;
 		}
 		row.claim = { token: input.token, fence: lease.fencing, until: input.until };
-		return { ...structuredClone(row.input), sending: !!row.sending };
+		return {
+			...structuredClone(row.input),
+			sending: !!row.sending,
+			unsentTries: row.unsentTries ?? 0,
+		};
 	}
 
 	async sending(lease: Lease, channelId: string, id: string, token: string, now: Date) {
@@ -88,13 +93,23 @@ export class MemorySystemInstructionStore implements SystemInstructionStore {
 		return true;
 	}
 
-	async settle(lease: Lease, channelId: string, id: string, token: string, delivered: boolean) {
+	async settle(
+		lease: Lease,
+		channelId: string,
+		id: string,
+		token: string,
+		outcome: "delivered" | "waiting" | "unsent",
+	) {
 		this.deps.assertLease(lease);
 		let row = this.#find(channelId, id);
 		if (!row || row.claim?.token !== token) return;
 		delete row.claim;
-		if (delivered) row.delivered = true;
-		else delete row.sending;
+		if (outcome === "delivered") {
+			row.delivered = true;
+			return;
+		}
+		delete row.sending;
+		if (outcome === "unsent") row.unsentTries = (row.unsentTries ?? 0) + 1;
 	}
 
 	async expire(lease: Lease, now: Date) {

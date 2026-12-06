@@ -1483,26 +1483,31 @@ export interface SystemInstructionStore {
 	allow(lease: Lease, channelId: string, before: Date): Promise<void>;
 	/**
 	 * Takes the oldest waiting instruction a request let through, unless another claim under this
-	 * lease holds it. `sending` says an earlier attempt may have sent its prompt already.
+	 * lease holds it. `sending` says an earlier attempt may have sent its prompt already;
+	 * `unsentTries` counts the earlier attempts whose turn ended before it went out.
 	 */
 	claim(lease: Lease, input: {
 		channelId: string;
 		now: Date;
 		token: string;
 		until: Date;
-	}): Promise<(PendingSystemInstruction & { sending: boolean }) | undefined>;
+	}): Promise<(PendingSystemInstruction & { sending: boolean; unsentTries: number }) | undefined>;
 	/**
 	 * Records, before its prompt goes out, that the claim `token` is sending it. False when the
 	 * claim, the instruction or its time is gone, and the prompt must not go out.
 	 */
 	sending(lease: Lease, channelId: string, id: string, token: string, now: Date): Promise<boolean>;
-	/** Ends the claim `token`: delivered, or waiting again, unsent. */
+	/**
+	 * Ends the claim `token`: `delivered` (sent, may have been sent, or dropped); `waiting` again with
+	 * nothing tried; or `unsent`, waiting again after a turn that ended before its prompt went out,
+	 * which counts in `unsentTries`.
+	 */
 	settle(
 		lease: Lease,
 		channelId: string,
 		id: string,
 		token: string,
-		delivered: boolean,
+		outcome: "delivered" | "waiting" | "unsent",
 	): Promise<void>;
 	expire(lease: Lease, now: Date): Promise<readonly string[]>;
 }
