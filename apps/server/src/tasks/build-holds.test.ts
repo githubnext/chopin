@@ -7,6 +7,7 @@ import {
 	buildHolds,
 	builtAfter,
 	DRAFT_STOPPED,
+	HOLD_ARCHIVED,
 	HOLD_TIMED_OUT,
 	KEPT_OTHERWISE,
 } from "./build-holds";
@@ -544,6 +545,54 @@ describe("a Build plan press while the Planner sleeps", () => {
 		fail = true;
 		await w.pass(BUILD_HOLD_MS);
 		expect(w.notices).toEqual([`Build didn’t start: ${HOLD_TIMED_OUT}.`]);
+	});
+});
+
+describe("a Build plan press at its edges", () => {
+	test("waits out its hour when its Planner left just as it started, then ends saying so", async () => {
+		let w = await world();
+		w.state.attached = true;
+		w.state.answer = () => ({ status: "refused", code: "planner-not-attached", planRevision: 4 });
+		await w.press("press-1");
+		await settled();
+		expect(w.starts).toHaveLength(1);
+		expect((await w.holds.view(w.channelId))?.state).toBe("waiting");
+		w.state.attached = false;
+		await w.pass(BUILD_HOLD_MS);
+		expect(await w.holds.view(w.channelId)).toMatchObject({
+			state: "ended",
+			ended: `Build didn’t start: ${HOLD_TIMED_OUT}.`,
+		});
+	});
+
+	test("tells its document's people once a press is kept", async () => {
+		let w = await world();
+		let changed: string[] = [];
+		w.deps.changed = id => void changed.push(id);
+		await w.press("press-1");
+		expect(changed).toContain(w.channelId);
+	});
+
+	test("a cancel finds nothing with nothing kept, and answers built once the press's build was queued", async () => {
+		let w = await world();
+		expect(await w.holds.cancel(w.channelId, "ana")).toBe("none");
+		await w.press("press-1");
+		await settled();
+		w.state.builds.push("build-1");
+		expect(await w.holds.cancel(w.channelId, "ana")).toBe("built");
+		expect(await w.holds.view(w.channelId)).toMatchObject({ state: "built" });
+		expect(w.notices).toEqual([]);
+		// Once it has ended, there is nothing left to cancel.
+		expect(await w.holds.cancel(w.channelId, "ana")).toBe("none");
+	});
+
+	test("ends saying the document was archived when its start finds it so", async () => {
+		let w = await world();
+		w.state.attached = true;
+		w.state.answer = () => ({ status: "refused", code: "document-archived" });
+		await w.press("press-1");
+		await settled();
+		expect(w.notices).toEqual([`Build didn’t start: ${HOLD_ARCHIVED}.`]);
 	});
 });
 
