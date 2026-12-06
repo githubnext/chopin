@@ -59,6 +59,22 @@ describe("DEMO_PERSONAS", () => {
 	});
 });
 
+describe("MCP_GITHUB_BEARER and AGENT_GITHUB_BEARER", () => {
+	test("let a GitHub bearer in by default, and refuse it at /mcp or the agent link only when set to deny", () => {
+		for (let key of ["MCP_GITHUB_BEARER", "AGENT_GITHUB_BEARER"]) delete process.env[key];
+		let open = loadAuth(8787, "127.0.0.1");
+		expect([open.refuseGitHubBearer, open.refuseAgentGitHubBearer]).toEqual([undefined, undefined]);
+		base({ MCP_GITHUB_BEARER: "deny" });
+		let mcp = loadAuth(8787, "127.0.0.1");
+		expect([mcp.refuseGitHubBearer, mcp.refuseAgentGitHubBearer]).toEqual([true, undefined]);
+		base({ MCP_GITHUB_BEARER: "allow", AGENT_GITHUB_BEARER: "deny" });
+		let agent = loadAuth(8787, "127.0.0.1");
+		expect([agent.refuseGitHubBearer, agent.refuseAgentGitHubBearer]).toEqual([undefined, true]);
+		base({ MCP_GITHUB_BEARER: "no" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("MCP_GITHUB_BEARER must be allow or deny");
+	});
+});
+
 describe("GITHUB_TOOLS", () => {
 	let key = () =>
 		(require("node:crypto") as typeof import("node:crypto")).generateKeyPairSync("rsa", {

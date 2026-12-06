@@ -501,7 +501,38 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		expect(refused.headers.get("www-authenticate")).toStartWith(
 			`Bearer realm="${ORIGIN}", resource_metadata="${METADATA}", error="insufficient_scope", scope="work:start"`,
 		);
-		expect(await refused.json()).toMatchObject({ error: "insufficient_scope" });
+		expect(await refused.json()).toEqual({
+			error: "insufficient_scope",
+			error_description:
+				"This call needs the scopes work:start, which this app's sign-in doesn't all hold.",
+		});
+	});
+
+	it("answers a body that isn't one call, or a tool call without its params, as any MCP request, whatever the token's scopes", async () => {
+		let { register, connect, handle } = setup();
+		let tokens = await connect(await register());
+		let post = (body: string) =>
+			handle("/mcp", {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${tokens.access_token}`,
+					"content-type": "application/json",
+					accept: "application/json, text/event-stream",
+				},
+				body,
+			});
+		let notOne = await post('"hello"');
+		expect([notOne.status, await notOne.json()]).toEqual([200, {
+			jsonrpc: "2.0",
+			id: null,
+			error: { code: -32600, message: "invalid request" },
+		}]);
+		let noParams = await post(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call" }));
+		expect([noParams.status, await noParams.json()]).toEqual([200, {
+			jsonrpc: "2.0",
+			id: 4,
+			error: { code: -32602, message: "invalid tool arguments" },
+		}]);
 	});
 
 	it("sends a person whose sign-in is older than ten minutes through GitHub again", async () => {
