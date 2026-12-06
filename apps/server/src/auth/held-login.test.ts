@@ -137,6 +137,33 @@ describe("a sign-out with a Planner turn resting on the login", () => {
 		expect((await leaving.forWork("U_test", document))?.access.token).toBe(grant.accessToken);
 	});
 
+	it("serves each turn only while storage keeps that very rest, not another one on the same login", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let writing = true;
+		let leaving = new Sessions(storage, true, clock, options({ writer: () => writing }));
+		expect(await leaving.restoreSealed()).toBe(1);
+		expect(await leaving.rest(issued.id, planning, turn)).toBe(true);
+		expect(await leaving.rest(issued.id, other, { session: "S_other", turn: "T_9" })).toBe(true);
+		writing = false;
+		leaving.stopRefreshing();
+		let taking = new Sessions(storage, true, clock, options());
+		expect(await taking.restoreSealed()).toBe(1);
+		expect(await taking.revoke(request)).toBe(issued.id);
+		// The planning turn ends: storage keeps only the other one's rest.
+		let kept = (await storage.sessions.get(issued.id, clock()))!;
+		let ended = kept.rests!.find(rest => rest.work === planning)!;
+		// Another rest remains, so the login stays (false: nothing deleted).
+		expect(await storage.sessions.unrest(issued.id, ended.restId)).toBe(false);
+		expect((await storage.sessions.get(issued.id, clock()))!.rests!.map(rest => rest.work)).toEqual(
+			[other],
+		);
+		expect(await leaving.forWork("U_test", document)).toBeUndefined();
+		expect(
+			(await leaving.forWork("U_test", { document: "D_other", session: "S_other" }))?.access.token,
+		)
+			.toBe(grant.accessToken);
+	});
+
 	it("deletes the login, and revokes its token at GitHub, once its turn has been seen not running for the quiet time", async () => {
 		let { storage, sessions, issued, request, clock, advance, revoked, ended } = await fixture();
 		await sessions.rest(issued.id, planning, turn);
