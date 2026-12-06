@@ -3934,6 +3934,52 @@ describe("the pool's start breaker", () => {
 		});
 	}
 
+	it("gives a Windows try up when its Windows runner is lost before it starts: the Windows breaker waits as long again, and the Linux one is untouched", async () => {
+		let env = await poolServer();
+		try {
+			let windows = [await document(env, "Win one"), await document(env, "Win two")];
+			for (let doc of windows) {
+				await env.storage.channels.setNeeds({ id: doc, needs: ["os:windows"] });
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			}
+			for (let index = 1; index <= 3; index++) {
+				let machine = await env.connectPool(`pool-win-${index}`, "os:windows,arch:x64,size:8");
+				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+				await startFailed(env, machine, doc!);
+			}
+			let breakers = async () =>
+				(await (await env.req("GET", "/api/pool/demand", { login: "member" })).json())
+					.startBreakers;
+			expect(await breakers()).toMatchObject({
+				windows: { state: "open" },
+				linux: { state: "closed" },
+			});
+			let three = await document(env, "Win three");
+			await env.storage.channels.setNeeds({ id: three, needs: ["os:windows"] });
+			await env.runtime.plannerAsked(three, "chat-send", "U_member");
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			let spare = await env.connectPool("pool-win-4", "os:windows,arch:x64,size:8");
+			expect((await spare.poll([])).planners).toHaveLength(1);
+			expect((await breakers()).windows).toMatchObject({ state: "half-open", probing: true });
+			// Its runner goes before its Planner attaches, and never comes back.
+			await spare.disconnect();
+			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await Bun.sleep(20);
+			let after = await breakers();
+			expect(after.windows).toMatchObject({ state: "open" });
+			// Nothing failed, so the wait isn't doubled.
+			expect(Date.parse(after.windows.retryAt) - env.now()).toBe(POOL_START_BREAKER_BACKOFF_MS);
+			expect(after.linux).toEqual({ state: "closed" });
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			let next = await env.connectPool("pool-win-5", "os:windows,arch:x64,size:8");
+			expect((await next.poll([])).planners).toHaveLength(1);
+			expect((await breakers()).windows).toMatchObject({ state: "half-open", probing: true });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	/** `doc`'s Planner fails to start on two runners in a row: it stalls, and takes no third. */
 	async function stalled(env: Awaited<ReturnType<typeof poolServer>>, doc: string, from: number) {
 		for (let index = from; index < from + 2; index++) {
