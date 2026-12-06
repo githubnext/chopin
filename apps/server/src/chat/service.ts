@@ -468,6 +468,44 @@ export function interrupt(chat: Chat, notice: ClassifiedReason): void {
 	chat.turnController.abort();
 }
 
+/** The person's message the running turn answers, as Chat keeps it for the next process. */
+function heldRequest(chat: Chat): HandedChat["request"] {
+	let request = chat.activeRequest;
+	if (!request) return undefined;
+	return {
+		entryId: request.entryId,
+		userId: request.userId,
+		...(request.claimantSessionId ? { claimantSessionId: request.claimantSessionId } : {}),
+		...(request.focus ? { focus: request.focus } : {}),
+	};
+}
+
+/**
+ * What a remote turn armed as it starts (`turn-reattach`) keeps of Chat, for the process that takes
+ * it back after this one is killed: who it answers and runs for, and that its reply is written
+ * again from its first frame (`rebuild`). The sequence its entries come after is the one the
+ * transcript had given out when the turn `turn` was first asked for, read again for the decisions
+ * it opened since. Undefined where the turn may not be handed on (`handable`).
+ */
+export function armedChat(chat: Chat, turn: string): HandedChat | undefined {
+	let running = chat.turn;
+	if (!chat.handable || !running || chat.closed) return undefined;
+	if (chat.armed?.turn !== turn) chat.armed = { turn, afterSeq: snapshotSeq(chat) };
+	let request = heldRequest(chat);
+	return {
+		turn: { ...running },
+		messageIds: [],
+		toolEntries: [],
+		...(request ? { request } : {}),
+		...(chat.answering ? { answering: chat.answering } : {}),
+		...(chat.payer ? { payer: chat.payer } : {}),
+		captured: [...chat.captured ?? []],
+		entries: [],
+		guard: guard([], []),
+		rebuild: { afterSeq: chat.armed.afterSeq },
+	};
+}
+
 /**
  * The process is restarting: hands the turn running now to the next process instead of cutting it
  * off, where its harness can keep it running (a remote client that offered `turn-handover`) and
@@ -498,23 +536,14 @@ export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat
 	chat.stopCause = "Chopin restarted";
 	let captured: Omit<HandedChat, "entries" | "guard"> | undefined;
 	let held = await session.handOver(withinMs, () => {
-		let request = chat.activeRequest;
+		let request = heldRequest(chat);
 		captured = {
 			turn: { ...turn },
 			...(chat.writing ? { writing: chat.writing } : {}),
 			...(chat.tooling ? { tooling: chat.tooling } : {}),
 			messageIds: [...chat.messageIds ?? []],
 			toolEntries: [...chat.toolEntries ?? []],
-			...(request
-				? {
-					request: {
-						entryId: request.entryId,
-						userId: request.userId,
-						...(request.claimantSessionId ? { claimantSessionId: request.claimantSessionId } : {}),
-						...(request.focus ? { focus: request.focus } : {}),
-					},
-				}
-				: {}),
+			...(request ? { request } : {}),
 			...(chat.answering ? { answering: chat.answering } : {}),
 			...(chat.payer ? { payer: chat.payer } : {}),
 			captured: [...chat.captured ?? []],
@@ -656,10 +685,22 @@ export function adopt(
 			if (chat.adopting !== adopting) return;
 			chat.adopting = undefined;
 			chat.taking = adopting;
-			// Each write of the turn says what it came to: its client hears it again now too.
-			for (let call of handed.held.decided) {
-				let activity = tool(chat, call.call);
-				if (activity?.status === "running") publish(context, decidedRow(activity, call));
+			let rebuild = half.rebuild;
+			if (rebuild) {
+				// Its reply is written again from its first frame, each write answered as it came to: the
+				// entries the process that was killed wrote of it go.
+				let gone = rebuiltEntries(chat.entries, rebuild.afterSeq);
+				if (gone.length) {
+					takeOut(chat, gone);
+					broadcast(server, room, { kind: "chat:removed", ts: 0, ids: gone });
+				}
+				chat.armed = { turn: handed.held.id, afterSeq: rebuild.afterSeq };
+			} // Each write of the turn says what it came to: its client hears it again now too.
+			else {
+				for (let call of handed.held.decided) {
+					let activity = tool(chat, call.call);
+					if (activity?.status === "running") publish(context, decidedRow(activity, call));
+				}
 			}
 			let request = half.request;
 			let member: MemberRequest | undefined = request
@@ -705,6 +746,14 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	let { handed, chat: half } = adopting;
 	forgetHandedTurn(handed);
 	if (chat.closed) return adopting.done.resolve();
+	// A turn kept as it ran that left nothing mid-way had ended before its process was killed: its
+	// reply is whole, and nothing is said.
+	let rebuild = half.rebuild;
+	if (rebuild && !leftMidway(chat.entries, rebuild.afterSeq)) {
+		adopting.done.resolve();
+		await drain(context, { job: false, outcome: undefined });
+		return;
+	}
 	for (let call of handed.held.decided) {
 		let activity = tool(chat, call.call);
 		if (activity?.status === "running") publish(context, decidedRow(activity, call));
@@ -1128,6 +1177,11 @@ export type Chat = {
 	 * run ends, a restart that finds it not yet taken hands it on as it came (`handOver`).
 	 */
 	taking?: Adopting;
+	/**
+	 * The remote turn the running turn's link keeps armed (`turn-reattach`), and the sequence the
+	 * transcript had given out when it was sent: its entries are the agent's after that.
+	 */
+	armed?: { turn: string; afterSeq: number };
 };
 
 /** A turn this Chat holds open for the client the process before handed it to. */
@@ -1212,6 +1266,28 @@ function decidedRow(activity: Wire.Activity, call: PlannerDecidedCall): Wire.Act
 	};
 }
 
+/**
+ * The entries a turn kept as it ran (`turn-reattach`) wrote before its process was killed: the
+ * agent's, after the sequence the transcript had given out when it was sent. The process that takes
+ * the turn back writes them again from the turn's frames.
+ */
+function rebuiltEntries(entries: readonly Wire.Entry[], afterSeq: number): string[] {
+	return entries
+		.filter(entry =>
+			entry.author.kind === "agent" && entry.seq !== undefined && entry.seq > afterSeq
+		)
+		.map(entry => entry.id);
+}
+
+/** Whether a turn kept as it ran left any of its entries mid-way: still being written, or a call still running. */
+function leftMidway(entries: readonly Wire.Entry[], afterSeq: number): boolean {
+	let left = new Set(rebuiltEntries(entries, afterSeq));
+	return entries.some(entry =>
+		left.has(entry.id)
+		&& (entry.streaming === true || !!entry.tools?.some(tool => tool.status === "running"))
+	);
+}
+
 export type RestoreOptions = {
 	/** The last sequence the transcript gave out, so what restoring adds comes after it. */
 	lastSeq?: number;
@@ -1237,10 +1313,17 @@ export function restore(
 ): Chat {
 	let { handed } = options;
 	let half = handed ? handedChat(handed.held.chat) : undefined;
+	let rebuild = half?.rebuild;
+	// A turn kept as it ran is written again from its first frame, so only the message it answers
+	// must still be there; a turn handed over goes on in the very entries the guard says it left.
 	let adopting = handed?.state === "waiting" && half !== undefined
-		&& guard(entries, half.entries) === half.guard;
+		&& (rebuild
+			? !half.request || entries.some(entry => entry.id === half.request!.entryId)
+			: guard(entries, half.entries) === half.guard);
 	if (handed && !adopting) handed.refuse();
-	let kept = new Set(adopting ? half!.entries : []);
+	let kept = new Set(
+		!adopting ? [] : rebuild ? rebuiltEntries(entries, rebuild.afterSeq) : half!.entries,
+	);
 	let decided = new Map((handed?.held.decided ?? []).map(call => [call.call, call]));
 	let cut = false;
 	let restored = entries.map(entry => {
@@ -5115,6 +5198,10 @@ async function run(
 		}
 		sendStarted = true;
 		chat.sent = confirm;
+		// A remote client's link arms the turn with what Chat needs to take it back after a crash.
+		if (!jobTurn) {
+			opened.session.arming?.(turn => armedChat(chat, turn) as unknown as JsonValue | undefined);
+		}
 		if (!jobTurn) {
 			chat.toolFinished = (id, output, success) =>
 				finished(context, id, output, success, turnController.signal.aborted);
@@ -5304,6 +5391,8 @@ async function run(
 		chat.toolFinished = undefined;
 		chat.toolProgress = undefined;
 		chat.handable = undefined;
+		chat.armed = undefined;
+		opened?.session.arming?.(undefined);
 		// Handed to the next process: the turn goes on there, so its session is neither kept nor
 		// ended here, and nothing of its end is said or done here.
 		handedOver = chat.handingOver?.held === true || !!adopted?.handedOn;

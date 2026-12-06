@@ -29,6 +29,13 @@ export type HandedChat = {
 	entries: string[];
 	/** What those entries held when the process that handed the turn over committed them (`guard`). */
 	guard: string;
+	/**
+	 * Kept as the turn ran (`turn-reattach`), not handed over: its client sends every frame again, so
+	 * the process that takes it back writes its reply again in new entries, in place of those the
+	 * process that was killed wrote. Those are the agent's entries after `afterSeq`, the sequence the
+	 * transcript had given out when the turn was sent.
+	 */
+	rebuild?: { afterSeq: number };
 };
 
 /**

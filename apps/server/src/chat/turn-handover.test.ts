@@ -59,6 +59,8 @@ async function startProcess(
 		failHoldWrites?: () => boolean;
 		/** How often each link checks its access again, as `REVALIDATE_EVERY_MS` does in production. */
 		revalidateEveryMs?: number;
+		/** Waits before a hold row is written, as a slow database does. */
+		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
 	} = {},
 ) {
 	let { storage, channel, logins } = linked;
@@ -66,14 +68,20 @@ async function startProcess(
 	let auth = (options.sessions
 		? { ...linked.auth, sessions: options.sessions }
 		: linked.auth) as typeof linked.auth;
+	/** Killed: nothing it does reaches storage any more. */
+	let killed = false;
 	let attachments = new PlannerAttachments(auth, 60_000, {
 		machineMay: holdsMachineMay(auth.storage),
 		store: {
-			put: hold =>
-				options.failHoldWrites?.()
-					? Promise.reject(new Error("the database is not there"))
-					: storage.plannerHolds.put(lease, hold),
-			delete: async id => void await storage.plannerHolds.delete(lease, id),
+			put: async hold => {
+				await options.holdWrite?.(hold);
+				if (killed || options.failHoldWrites?.()) throw new Error("the database is not there");
+				await storage.plannerHolds.put(lease, hold);
+			},
+			delete: async id => {
+				if (killed) throw new Error("the database is not there");
+				await storage.plannerHolds.delete(lease, id);
+			},
 		},
 	});
 	await attachments.restore(await storage.plannerHolds.list());
@@ -91,7 +99,7 @@ async function startProcess(
 		storage,
 		lease: () => lease,
 		fatal: error => {
-			throw error;
+			if (!killed) throw error;
 		},
 	}, publisher);
 	let owners = new ActiveOwnerBindings(auth as unknown as HostedAuth);
@@ -153,7 +161,16 @@ async function startProcess(
 		} as never);
 		return replies.find(reply => reply.rid === rid);
 	};
-	return { lease, server, attachments, plan, context, events, send, close };
+	/**
+	 * Killed, as by SIGKILL: it runs nothing more that reaches storage, its writer lease lapses, and
+	 * its clients' sockets drop. Nothing of it is closed or cut.
+	 */
+	let kill = async () => {
+		killed = true;
+		closed = true;
+		await storage.leases.release(lease);
+	};
+	return { lease, server, attachments, plan, context, events, send, close, kill };
 }
 
 type Process = Awaited<ReturnType<typeof startProcess>>;
@@ -1103,6 +1120,269 @@ describe("the reference client across a deploy", () => {
 		let said = next.context.chat.entries.map(entry => entry.text);
 		expect(said.filter(text => text.includes("Writing"))).toEqual(["Writing more."]);
 		expect(said.some(text => /restart/i.test(text))).toBe(false);
+	});
+});
+
+const ARMED = `${OFFER}, turn-reattach`;
+
+/**
+ * A turn armed as it started, on a client that offered `turn-reattach`: the first process applied
+ * a text frame, a write it applied and a read, and the turn goes on writing on the client.
+ */
+async function armed(firstOptions: Parameters<typeof startProcess>[2] = {}) {
+	let linked = await linkAuth(undefined, { persistent: true });
+	let first = await startProcess(linked, "first", firstOptions);
+	let raw = await rawLink(first.server.url, MEMBER_TOKEN, ARMED);
+	raw.send({ type: "attach", version: 1, document: linked.channel.id });
+	await raw.next("attached");
+	raw.send({ type: "resume", sessions: [] });
+	await raw.next("resumed");
+	expect(await first.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+	let start = await raw.next("start");
+	raw.send({ type: "started", session: start.session });
+	let turn = await raw.next("turn");
+	let session = start.session as string;
+	let client = frames(raw, session, turn.turn, 1);
+	return { linked, first, raw, session, turn: turn.turn as string, message: turn, client };
+}
+
+type Armed = Awaited<ReturnType<typeof armed>>;
+
+/** The first frames of the armed turn, as its client sends them, again on `raw` after a takeover. */
+async function write(raw: Raw, client: ReturnType<typeof frames>, revision: number) {
+	client.tools();
+	client.text("t1", "Writing");
+	client.call("call-edit", "edit_plan", {
+		revision,
+		operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+	});
+	let edited = await result(raw, "call-edit");
+	client.call("call-read", "read_plan", {});
+	let read = await result(raw, "call-read");
+	return { edited, read };
+}
+
+/** The process that takes over after the first was killed, and the client back on it. */
+async function afterKill(a: Armed, killed?: () => void) {
+	await a.first.kill();
+	a.raw.socket.close();
+	killed?.();
+	// The test's processes share one runtime: the killed one's Chat lets its session go first.
+	await until(() => !a.first.context.chat.busy);
+	let next = await takeOver({ linked: a.linked });
+	await next.browserReturns();
+	let raw = await rawLink(next.server.url, MEMBER_TOKEN, ARMED);
+	raw.send({ type: "attach", version: 1, document: a.linked.channel.id });
+	await raw.next("attached");
+	raw.send({
+		type: "resume",
+		sessions: [{ session: a.session, requests: [] }],
+		turns: [{ session: a.session, turn: a.turn }],
+	});
+	return { next, raw, resumed: await raw.next("resumed") };
+}
+
+describe("a remote turn armed as it started, whose process is killed", () => {
+	it("is armed only once the document's hold row keeps it, with what the next process needs and no secret", async () => {
+		let a = await armed();
+		expect(a.message.reattachWithinMs).toBe(120_000);
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		let held = row?.sessions.find(session => session.id === a.session)?.turn;
+		expect(held).toMatchObject({ id: a.turn, after: 0, armed: true, decided: [], hostIds: [] });
+		expect(JSON.stringify(row)).not.toContain(MEMBER_TOKEN);
+		expect(row?.handoverUntil).toBeUndefined();
+	});
+
+	it("is not armed when the hold row cannot be written, and runs as before", async () => {
+		let a = await armed({ failHoldWrites: () => true });
+		expect(a.message.reattachWithinMs).toBeUndefined();
+		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
+	});
+
+	it("is not armed for a client that did not offer turn-reattach", async () => {
+		let linked = await linkAuth(undefined, { persistent: true });
+		let first = await startProcess(linked, "first");
+		let raw = await rawLink(first.server.url, MEMBER_TOKEN, OFFER);
+		raw.send({ type: "attach", version: 1, document: linked.channel.id });
+		await raw.next("attached");
+		raw.send({ type: "resume", sessions: [] });
+		await raw.next("resumed");
+		await first.send("@chopin write it");
+		let start = await raw.next("start");
+		raw.send({ type: "started", session: start.session });
+		expect((await raw.next("turn")).reattachWithinMs).toBeUndefined();
+		expect(await linked.storage.plannerHolds.get(linked.channel.id)).toBeUndefined();
+	});
+
+	it("keeps each write's outcome before its client is told, and drops out of the row once it ends", async () => {
+		let a = await armed();
+		let { edited } = await write(a.raw, a.client, a.first.plan.revision);
+		expect(edited.isError).toBeUndefined();
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		let held = row?.sessions.find(session => session.id === a.session)?.turn;
+		expect(held?.decided.map(call => call.toolCallId)).toEqual(["call-edit"]);
+		expect(held?.pending).toBeUndefined();
+		a.client.text("t1", " done.");
+		a.client.finish();
+		a.client.end();
+		await until(() => !a.first.context.chat.busy);
+		await until(async () =>
+			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
+		);
+	});
+
+	it("is taken back by the next process from its first frame: each write answered as it came to, never run again, and the reply whole once", async () => {
+		let a = await armed();
+		let before = a.first.plan.revision;
+		let first = await write(a.raw, a.client, before);
+		let applied = a.first.plan.revision;
+		a.client.text("t1", " and");
+		let { next, raw, resumed } = await afterKill(a);
+		expect(resumed.turns).toEqual([{ session: a.session, turn: a.turn, after: 0 }]);
+		// The row no longer holds the turn the next process took, so no later process takes it twice;
+		// it holds it again as it runs on there.
+		let client = frames(raw, a.session, a.turn, 1);
+		let again = await write(raw, client, before);
+		expect(again.edited).toEqual(first.edited);
+		expect(again.read.isError).toBeUndefined();
+		client.text("t1", " and");
+		client.text("t1", " more.");
+		client.finish();
+		client.end();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(next.plan.revision).toBe(applied);
+		expect(Plan.source(next.plan).match(/Applied once\./g)).toHaveLength(1);
+		expect(said(next.context).filter(text => text.includes("Writing"))).toEqual([
+			"Writing and more.",
+		]);
+		expect(said(next.context).some(text => /restart|stopped/i.test(text))).toBe(false);
+		expect(tools(next.context)).toEqual([["edit_plan", "done"], ["read_plan", "done"]]);
+		await until(async () =>
+			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
+		);
+	});
+
+	it("answers a write whose outcome was never kept as not known, and does not run it again", async () => {
+		let edits = 0;
+		let stuck = Promise.withResolvers<void>();
+		let a = await armed({
+			// The write's outcome never reaches storage before the process is killed.
+			holdWrite: hold =>
+				hold.sessions.some(session =>
+						session.turn?.decided.some(call => call.toolCallId === "call-edit")
+					)
+					? stuck.promise
+					: undefined,
+		});
+		let before = a.first.plan.revision;
+		a.client.tools();
+		a.client.text("t1", "Writing");
+		a.client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await until(() => Plan.source(a.first.plan).includes("Applied once."));
+		edits = a.first.plan.revision - before;
+		let row = await a.linked.storage.plannerHolds.get(a.linked.channel.id);
+		expect(row?.sessions.find(session => session.id === a.session)?.turn?.pending).toEqual([
+			"call-edit",
+		]);
+		let { next, raw, resumed } = await afterKill(a, () => stuck.resolve());
+		expect(resumed.turns).toEqual([{ session: a.session, turn: a.turn, after: 0 }]);
+		let client = frames(raw, a.session, a.turn, 1);
+		client.tools();
+		client.text("t1", "Writing");
+		client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		let answer = await result(raw, "call-edit");
+		expect(answer.isError).toBe(true);
+		expect(JSON.stringify(answer.output)).toContain("isn't known");
+		client.finish();
+		client.end();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(next.plan.revision - before).toBe(edits);
+		expect(tools(next.context)).toEqual([["edit_plan", "failed"]]);
+	});
+
+	it("is not taken back when its person is signed out everywhere while no process runs", async () => {
+		let a = await armed();
+		await write(a.raw, a.client, a.first.plan.revision);
+		await a.first.kill();
+		a.raw.socket.close();
+		let { storage } = a.linked;
+		let lease = (await storage.leases.acquire("chopin:writer", "sign-out", 60_000))! as Lease;
+		await storage.sessions.deleteForUser("U_member", new Date(), lease);
+		await storage.leases.release(lease);
+		expect(await storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
+		let next = await takeOver({ linked: a.linked });
+		expect(handedTurn(a.linked.channel.id)).toBeUndefined();
+		await until(() => !next.context.chat.busy);
+	});
+});
+
+describe("the reference client across a process that is killed", () => {
+	it("keeps its armed turn running, takes it back from the next process, and the reply ends once, whole, its write applied once", async () => {
+		let linked = await linkAuth(undefined, { persistent: true });
+		let first = await startProcess(linked, "first");
+		let gate = Promise.withResolvers<void>();
+		let edited: unknown;
+		let handlers: AgentHandlers = {
+			async turn(turn: TurnContext) {
+				turn.emit({ type: "text-start", id: "t1" });
+				turn.emit({ type: "text-delta", id: "t1", delta: "Writing" });
+				edited = await turn.callHostTool("edit_plan", {
+					revision: first.plan.revision,
+					operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+				});
+				// Still running when the process is killed, and after the next process takes it back.
+				await gate.promise;
+				turn.emit({ type: "text-delta", id: "t1", delta: " more." });
+				turn.emit({ type: "text-end", id: "t1" });
+				finishTurn(turn);
+			},
+		};
+		let client = await connectAgent({
+			url: first.server.url,
+			token: MEMBER_TOKEN,
+			document: linked.channel.id,
+			handlers,
+			resumable: true,
+		});
+		expect(client.features).toContain("turn-reattach");
+		await first.send("@chopin write it");
+		await until(() => edited !== undefined);
+		expect(edited).toEqual({ output: expect.anything(), isError: false });
+		let applied = first.plan.revision;
+		// Killed: its sockets end with no close frame and no restart notice.
+		await first.kill();
+		for (let socket of first.server.sockets) socket.terminate();
+		let held = await client.resumption;
+		expect(held?.turns.size).toBe(1);
+		await until(() => !first.context.chat.busy);
+
+		let next = await takeOver({ linked });
+		await next.browserReturns();
+		let back = await connectAgent({
+			url: next.server.url,
+			token: MEMBER_TOKEN,
+			document: linked.channel.id,
+			handlers,
+			resume: held!,
+		});
+		cleanups.push(() => back.detach());
+		gate.resolve();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+
+		expect(next.plan.revision).toBe(applied);
+		expect(Plan.source(next.plan).match(/Applied once\./g)).toHaveLength(1);
+		let said = next.context.chat.entries.map(entry => entry.text);
+		expect(said.filter(text => text.includes("Writing"))).toEqual(["Writing more."]);
+		expect(said.some(text => /restart|stopped/i.test(text))).toBe(false);
 	});
 });
 

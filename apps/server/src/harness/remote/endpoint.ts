@@ -315,24 +315,21 @@ function offersSubprotocol(request: Request): boolean {
 	return offered.split(",").some(protocol => protocol.trim() === AGENT_SUBPROTOCOL);
 }
 
-/**
- * Every feature the protocol names but `turn-reattach`: this server sends no `turn` armed for a
- * process that stops without warning, and no `turn-applied`, so it does not offer it.
- */
-const SUPPORTED_FEATURES = new Set<string>(
-	Object.values(AGENT_FEATURES).filter(feature => feature !== AGENT_FEATURES.turnReattach),
-);
+/** Every feature the protocol names. */
+const SUPPORTED_FEATURES = new Set<string>(Object.values(AGENT_FEATURES));
 
 /**
  * The supported features the request's `Chopin-Agent-Features` header names, if it has one. A turn
  * is handed over only to a client whose sessions outlive its link, so `turn-handover` is named only
- * beside `resumable-sessions`.
+ * beside `resumable-sessions`, and a turn is armed only for a client that takes handed-over turns
+ * back, so `turn-reattach` only beside `turn-handover`.
  */
 function requestedFeatures(request: Request): { features?: string[] } {
 	let header = request.headers.get(AGENT_FEATURES_HEADER);
 	if (header === null) return {};
 	let named = new Set(header.split(",").map(feature => feature.trim()));
 	if (!named.has(AGENT_FEATURES.resumableSessions)) named.delete(AGENT_FEATURES.turnHandover);
+	if (!named.has(AGENT_FEATURES.turnHandover)) named.delete(AGENT_FEATURES.turnReattach);
 	return { features: [...SUPPORTED_FEATURES].filter(feature => named.has(feature)) };
 }
 
@@ -599,6 +596,7 @@ export function agentLink(
 						detach: taken.detach,
 						claim: taken.claim,
 						lapse: taken.lapse,
+						...(taken.keep ? { keep: taken.keep } : {}),
 					};
 				},
 			};
@@ -611,6 +609,7 @@ export function agentLink(
 			detach: granted.detach,
 			claim: granted.claim,
 			lapse: granted.lapse,
+			...(granted.keep ? { keep: granted.keep } : {}),
 		};
 	}
 	async function revalidate(): Promise<boolean> {

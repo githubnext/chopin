@@ -1383,6 +1383,18 @@ export type PlannerHeldTurn = {
 	inputs?: [string, string][];
 	/** What Chat needs to go on with the turn (`chat/handover.ts`): ids and small values only. */
 	chat?: JsonValue;
+	/**
+	 * Armed as it started (`turn-reattach`), and kept here while it runs rather than handed over: its
+	 * client sends every frame again from the first, so the process that takes it back runs it again
+	 * from the start, answering each write in `decided` from what it came to as its call comes again.
+	 */
+	armed?: true;
+	/**
+	 * Writes the armed turn began whose outcome was not kept, by the client's id: each may or may not
+	 * have applied. The process that takes the turn back never runs one again; it answers it as not
+	 * known to have applied.
+	 */
+	pending?: string[];
 };
 
 /**

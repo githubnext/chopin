@@ -88,6 +88,11 @@ export type AttachGrant = {
 	/** The link that dropped with work kept has none left, so its hold runs a grace period. */
 	lapse: () => void;
 	/**
+	 * Writes the hold's row from the armed turns (`turn-reattach`) its live link keeps now, or removes
+	 * the row once none is left. Says whether the row is as the link keeps it.
+	 */
+	keep?: () => Promise<boolean>;
+	/**
 	 * Present when the account's earlier link still counted as attached: the grant stands for
 	 * nothing until the client's first message, a resume naming a session that earlier link
 	 * holds, shows its connection is gone. Then the earlier link is closed as the unexpected
@@ -176,6 +181,11 @@ type Hold = {
 	handoverTimer?: ReturnType<typeof setTimeout>;
 	/** Whether storage holds a row for it that something must remove. */
 	persisted?: boolean;
+	/**
+	 * Its row holds the armed turns of its live link (`keepLive`): rewritten as they change, and
+	 * removed once none is left.
+	 */
+	armedRow?: boolean;
 };
 
 type PendingAttach = {
@@ -1315,7 +1325,63 @@ export class PlannerAttachments {
 				return parked;
 			},
 			lapse: () => this.#lapsed(hold, link),
+			keep: () => this.#keepLive(hold, link),
 		};
+	}
+
+	/**
+	 * Writes the hold's row with the sessions of its live link that hold an armed turn
+	 * (`turn-reattach`), while this process serves and holds the writer lease: what a process that
+	 * takes over after this one is killed rebuilds to take each turn back. Once none holds one, the
+	 * row this wrote is removed, or left to what the link's hold keeps now. Says whether the row is as
+	 * the link keeps it.
+	 */
+	async #keepLive(hold: Hold, link: AgentLink): Promise<boolean> {
+		let store = this.#options.store;
+		if (!store || this.#frozen || this.#holds.get(hold.channelId) !== hold) return false;
+		// A link that dropped and kept its sessions has its row written by the hold (`#saveRow`).
+		if (hold.link !== link && hold.parked === link) return true;
+		// One that ended while another link backs the hold leaves the row to that link.
+		if (hold.link && hold.link !== link) return this.#keepLive(hold, hold.link);
+		let sessions = hold.link === link
+			? link.snapshot().filter(session => session.turn?.armed)
+			: [];
+		let write: () => Promise<void>;
+		if (sessions.length > 0) {
+			let { ownerSessionId, machineId, machine } = hold;
+			let row: PlannerLinkHold = {
+				channelId: hold.channelId,
+				userId: hold.userId,
+				login: hold.login,
+				...(machineId === undefined ? { ownerSessionId } : { machineId, machine: machine! }),
+				generation: hold.generation,
+				sessions,
+				suspendedAt: this.#auth.clock(),
+			};
+			write = () => store.put(row);
+		} else if (hold.armedRow) {
+			if (hold.parked) {
+				this.#saveRow(hold, hold.parked);
+				return true;
+			}
+			write = () => store.delete(hold.channelId);
+		} else return true;
+		let armed = sessions.length > 0;
+		let written = (this.#rows.get(hold.channelId) ?? Promise.resolve()).then(write);
+		let settled = written.then(() => {}, () => {});
+		this.#rows.set(hold.channelId, settled);
+		void settled.then(() => {
+			if (this.#rows.get(hold.channelId) === settled) this.#rows.delete(hold.channelId);
+		});
+		try {
+			await written;
+			hold.armedRow = armed;
+			hold.persisted = armed;
+			return true;
+		} catch (error) {
+			console.error("[agent] keeping a remote Planner's armed turn failed:", error);
+			return false;
+		}
 	}
 
 	/** The disconnected link has nothing left to keep: its account holds the document as a detached one does. */
@@ -1447,6 +1513,7 @@ export class PlannerAttachments {
 			suspendedAt: this.#auth.clock(),
 		};
 		hold.persisted = true;
+		hold.armedRow = false;
 		this.#writeRow(hold.channelId, () => store.put(row));
 	}
 
@@ -1455,6 +1522,7 @@ export class PlannerAttachments {
 		let store = this.#options.store;
 		if (!store || this.#frozen || !hold.persisted) return;
 		hold.persisted = false;
+		hold.armedRow = false;
 		this.#writeRow(hold.channelId, () => store.delete(hold.channelId));
 	}
 
