@@ -2679,10 +2679,18 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 				...PUBLISHED,
 			})).status,
 		).toBe(403);
-		// A content id that isn't the engine's, or more than it, before or after.
+		// A content id that isn't the engine's, or more than it, before or after: refused for its form
+		// alone, though a descriptor under that id, naming it, is in the store.
+		let bases = `repo/_bases/${job.baseId}/bases`;
 		for (
 			let contentId of ["base-1", `${PUBLISHED.contentId}0`, `x${PUBLISHED.contentId}`]
 		) {
+			written.clear();
+			publish(written, job, { baseId: contentId });
+			written.set(
+				`${bases}/${contentId}.json`,
+				written.get(`${bases}/${PUBLISHED.contentId}.json`)!,
+			);
 			expect(
 				(await report({
 					lease: job.leaseId,
@@ -2693,13 +2701,16 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 				contentId,
 			).toBe(400);
 		}
-		// Nor raw or compact SHA-256 with anything more than its 64 hex characters.
+		// Nor raw or compact SHA-256 with anything more than its 64 hex characters, though the
+		// descriptor says the same.
 		for (
 			let wrong of [
 				{ rawSha256: `${PUBLISHED.rawSha256}0` },
 				{ compactSha256: `0${PUBLISHED.compactSha256}` },
 			]
 		) {
+			written.clear();
+			publish(written, job, wrong);
 			expect(
 				(await report({
 					lease: job.leaseId,
@@ -2711,6 +2722,7 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 			).toBe(400);
 		}
 		// Not before its files are in the store.
+		written.clear();
 		let signed = attestation(helper, job);
 		expect((await report({ lease: job.leaseId, attestation: signed, ...ok })).status).toBe(409);
 		publish(written, job);
