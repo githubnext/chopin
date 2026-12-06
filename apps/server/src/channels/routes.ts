@@ -180,7 +180,7 @@ const createdDocument = z.object({
 	title: z.string().refine(validDocumentTitleText, {
 		params: {
 			needs:
-				"can't hold control characters other than tabs and line breaks, or text that isn't valid Unicode",
+				"can't hold control characters other than tabs and line breaks, unpaired surrogates, or U+FFFD",
 		},
 	})
 		.optional(),

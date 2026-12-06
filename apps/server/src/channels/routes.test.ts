@@ -439,7 +439,7 @@ describe("channel routes", () => {
 		expect(await refusal({ title: 7 })).toEqual(refused("`title` needs a string"));
 		expect(await refusal({ title: "Bell\u0007" })).toEqual(
 			refused(
-				"`title` can't hold control characters other than tabs and line breaks, or text that isn't valid Unicode",
+				"`title` can't hold control characters other than tabs and line breaks, unpaired surrogates, or U+FFFD",
 			),
 		);
 		expect(await refusal({ title: "Desktop app", parent: "doc-1" })).toEqual(
