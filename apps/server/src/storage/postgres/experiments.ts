@@ -86,16 +86,18 @@ export class PostgresExperimentStore implements ExperimentStore {
 			}
 			let rows = expected === undefined
 				? await sql`INSERT INTO experiments (id, channel_id, revision, state, created_at, payload, claim)
-					VALUES (${value.id}, ${value.documentId}, 0, ${value.state}, ${new Date(
+					VALUES (${value.id}, ${value.documentId}, 0, ${value.state}, LEAST(${new Date(
 					value.createdAt,
-				)}, ${JSON.stringify(parsed)}::jsonb, ${assignment}::jsonb)
+				)}::timestamptz, clock_timestamp()), ${JSON.stringify(parsed)}::jsonb, ${assignment}::jsonb)
 					ON CONFLICT DO NOTHING RETURNING id`
 				: await sql`UPDATE experiments SET revision = ${value.revision}, state = ${value.state},
 					payload = ${JSON.stringify(parsed)}::jsonb, claim = ${assignment}::jsonb,
-					-- An attempt asked for (Run) moves it from requested to queued: when, for attemptAt.
+					-- An attempt asked for (Run) moves it from requested to queued: when, for attemptAt, no
+					-- later than the database's clock says, which signing its person out everywhere is
+					-- stamped on, whatever this process's clock says.
 					attempt_at = CASE
 						WHEN state = 'requested' AND ${value.state} = 'queued'
-						THEN ${new Date(value.updatedAt)}::timestamptz
+						THEN LEAST(${new Date(value.updatedAt)}::timestamptz, clock_timestamp())
 						ELSE attempt_at
 					END
 					WHERE id = ${value.id} AND channel_id = ${value.documentId} AND revision = ${expected} RETURNING id`;

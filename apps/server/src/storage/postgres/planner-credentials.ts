@@ -55,6 +55,13 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	put(credential: PlannerCredential, authorizedBy?: string) {
 		return this.run("save a Planner credential", () =>
 			this.sql.begin(async transaction => {
+				// Handed out no later than the database's clock says, which signing the requester out
+				// everywhere is stamped on, whatever this process's clock says.
+				let [{ createdAt }] = await transaction<{ createdAt: Date | null }[]>`
+					SELECT CASE WHEN ${credential.createdAt ?? null}::timestamptz IS NULL THEN NULL
+						ELSE LEAST(${credential.createdAt ?? null}::timestamptz, clock_timestamp()) END
+						AS "createdAt"
+				`;
 				// Shared, so replacing the machine's token, or revoking it, waits for this to commit,
 				// or commits first and this reads it replaced.
 				if (credential.machineTokenHash) {
@@ -74,8 +81,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 						SELECT EXISTS (
 							SELECT 1 FROM signed_out_everywhere
 							WHERE user_id = ${credential.requester}
-								AND (${credential.createdAt ?? null}::timestamptz IS NULL
-									OR signed_out_at >= ${credential.createdAt ?? null}::timestamptz)
+								AND (${createdAt}::timestamptz IS NULL OR signed_out_at >= ${createdAt}::timestamptz)
 						) AS cut
 					`;
 					if (cut!.cut) return false;
@@ -99,7 +105,7 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					VALUES (
 						${credential.digest}, ${credential.machineId}, ${credential.channelId},
 						${credential.expiresAt}, ${credential.requester ?? null},
-						${credential.machineTokenHash ?? null}, ${credential.createdAt ?? null}
+						${credential.machineTokenHash ?? null}, ${createdAt}
 					)
 				`;
 				return true;

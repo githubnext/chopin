@@ -1,12 +1,13 @@
 import { describe, expect, it } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
-import { payerWork, plannerWork, REST_QUIET_MS, Sessions } from "./session";
+import { payerWork, plannerWork, REST_QUIET_MS, Sessions, signedOutSince } from "./session";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { SessionEnd } from "./session";
+import type { StorageAdapter } from "../storage/port";
 
 let persistence = {
 	key: new Uint8Array(32).fill(7),
@@ -560,6 +561,20 @@ describe("what a sign-out tells what rests on the apps a login approved", () => 
 });
 
 describe("signing out everywhere", () => {
+	it("records when on the database's clock, which a launch's start is compared with, not this server's", async () => {
+		let { storage, sessions, clock } = await fixture();
+		// The database's clock is an hour ahead of this server's, which stepped back.
+		let database = new Date(clock().getTime() + 60 * 60_000);
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => database;
+		await sessions.signOutEverywhere("U_test");
+		expect(await storage.sessions.signedOutEverywhereAt("U_test")).toEqual(database);
+		// A launch this server stamped half an hour after its own clock's sign-out, but begun before
+		// the sign-out by the database's clock, is refused.
+		expect(await signedOutSince(storage, "U_test", new Date(clock().getTime() + 30 * 60_000)))
+			.toBe(true);
+	});
+
 	it("ends every login of the person at once, held or not, and says why", async () => {
 		let { storage, sessions, issued, request, clock, ended } = await fixture();
 		await sessions.rest(issued.id, planning, turn);

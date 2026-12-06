@@ -1575,7 +1575,10 @@ export class Sessions {
 		everywhere.underWay++;
 		let stored;
 		try {
-			stored = await this.#storage.sessions.deleteForUser(userId, this.#clock(), this.#fence());
+			// On the database's clock, which every launch start it is compared with is taken on too
+			// (`signedOutSince`): no process's clock running ahead lets one begun before it survive it.
+			let now = this.#storage.now ? await this.#storage.now() : this.#clock();
+			stored = await this.#storage.sessions.deleteForUser(userId, now, this.#fence());
 		} finally {
 			everywhere.underWay--;
 			everywhere.last = ++this.#everywhereCount;
