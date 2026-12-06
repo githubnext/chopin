@@ -1353,9 +1353,7 @@ export const TOOLS: Tool[] = [
 	{
 		name: "read_implementation",
 		description:
-			"Read the approved implementation graph, plan and repository context by document ID or "
-			+ "canonical URL, with `waiting` (`position`, `machine`, `waitingForPlanner`) while the "
-			+ "document's latest build waits in the pool's line.",
+			"Read the approved implementation graph, plan and repository context by document ID or canonical URL.",
 		inputSchema: {
 			type: "object",
 			properties: {
