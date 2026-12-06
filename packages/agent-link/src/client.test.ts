@@ -1600,6 +1600,39 @@ describe("Agent connection client keeping an armed turn when its server stops wi
 		expect((await context).signal.aborted).toBe(false);
 	});
 
+	it("lets an ended armed turn go once a turn-applied covers its last frame, and keeps it for a close before that", async () => {
+		for (let cursor of [5, 4] as const) {
+			let { gates, handlers } = script();
+			let { server, client } = await armed(handlers);
+			answer(server, await frames(server, 2));
+			gates[0].resolve();
+			gates[1].resolve();
+			let rest = await frames(server, 2);
+			answer(server, rest);
+			expect(summary([...rest, ...await frames(server, 1)])).toEqual([
+				["part", 3],
+				["host-tool-call", 4, "edit_plan"],
+				["turn-end", 5, "finished"],
+			]);
+			server.send(applied(cursor));
+			await read(server);
+			server.close();
+			let resumption = (await client.resumption)!;
+			if (cursor === 5) {
+				expect((await client.closed).reconnectWithinMs).toBeUndefined();
+				expect(resumption.turns.size).toBe(0);
+			} else {
+				// The server may not have its end yet: a process that takes the turn back needs it.
+				expect((await client.closed).reconnectWithinMs).toBe(5_000);
+				expect(
+					summary(resumption.turns.get("s/t")!.frames!.kept!.map(frame => JSON.parse(frame.text))),
+				)
+					.toEqual([["turn-end", 5, "finished"]]);
+				for (let turn of resumption.turns.values()) turn.controller.abort();
+			}
+		}
+	});
+
 	it("counts a turn-applied only for an armed turn and a cursor no later than the last frame sent", async () => {
 		for (let applies of ["past the last frame", "an unarmed turn"] as const) {
 			let { gates, context, handlers } = script();

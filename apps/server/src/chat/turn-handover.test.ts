@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
+import { AdmissionDenied } from "../auth/admission";
 import { Sessions } from "../auth/session";
 import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { createPlannerAgent } from "../harness/agents";
@@ -17,6 +18,7 @@ import {
 	linkServer,
 	MEMBER_TOKEN,
 	rawLink,
+	RIVAL_TOKEN,
 } from "../testing/agent-link";
 import { connectAgent } from "@chopin/agent-link/client";
 import * as Chat from "./service";
@@ -168,6 +170,11 @@ async function startProcess(
 	let kill = async () => {
 		killed = true;
 		closed = true;
+		// Nothing it had scheduled runs: a killed process checkpoints nothing more.
+		let durable = plan.persistence;
+		durable.closing = true;
+		clearTimeout(durable.checkpointTimer);
+		durable.checkpointTimer = undefined;
 		await storage.leases.release(lease);
 	};
 	return { lease, server, attachments, plan, context, events, send, close, kill };
@@ -379,7 +386,7 @@ async function takeOver(
 }
 
 async function resume(
-	d: Deployed,
+	d: { linked: Linked; session: string; turn: string },
 	next: Process,
 	turns: Array<{ session: string; turn: string }> | undefined = [{
 		session: d.session,
@@ -1182,6 +1189,17 @@ async function afterKill(a: Armed, killed?: () => void) {
 	return { next, raw, resumed: await raw.next("resumed") };
 }
 
+/** The process that takes over after the first was killed, its turn rebuilt and its client not back. */
+async function rebuilt() {
+	let a = await armed();
+	await write(a.raw, a.client, a.first.plan.revision);
+	let login = (await a.linked.storage.plannerHolds.get(a.linked.channel.id))!.ownerSessionId!;
+	await a.first.kill();
+	a.raw.socket.close();
+	await until(() => !a.first.context.chat.busy);
+	return { a, next: await takeOver(a), login };
+}
+
 describe("a remote turn armed as it started, whose process is killed", () => {
 	it("is armed only once the document's hold row keeps it, with what the next process needs and no secret", async () => {
 		let a = await armed();
@@ -1214,7 +1232,7 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(await linked.storage.plannerHolds.get(linked.channel.id)).toBeUndefined();
 	});
 
-	it("keeps each write's outcome before its client is told, and drops out of the row once it ends", async () => {
+	it("keeps each write's outcome before its client is told, drops out of the row once it ends, and then tells its client it has every frame", async () => {
 		let a = await armed();
 		let { edited } = await write(a.raw, a.client, a.first.plan.revision);
 		expect(edited.isError).toBeUndefined();
@@ -1225,7 +1243,23 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		a.client.text("t1", " done.");
 		a.client.finish();
 		a.client.end();
+		expect(await a.raw.next("turn-applied")).toEqual({
+			type: "turn-applied",
+			session: a.session,
+			turn: a.turn,
+			after: a.client.seq,
+		});
+		expect(await a.linked.storage.plannerHolds.get(a.linked.channel.id)).toBeUndefined();
 		await until(() => !a.first.context.chat.busy);
+	});
+
+	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
+		let a = await armed();
+		await write(a.raw, a.client, a.first.plan.revision);
+		a.raw.socket.close(3000, "network failed");
+		await until(() => !a.first.context.chat.busy);
+		expect(said(a.first.context).at(-1)).toBe("The machine disconnected during the turn.");
+		expect(a.first.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error" });
 		await until(async () =>
 			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
 		);
@@ -1306,6 +1340,112 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		await until(() => !next.context.chat.busy);
 		expect(next.plan.revision - before).toBe(edits);
 		expect(tools(next.context)).toEqual([["edit_plan", "failed"]]);
+	});
+
+	it("stops, running nothing and answering nothing, when its row can't record that a write began", async () => {
+		let failing = false;
+		let a = await armed({ failHoldWrites: () => failing });
+		let before = a.first.plan.revision;
+		failing = true;
+		a.client.tools();
+		a.client.text("t1", "Writing");
+		a.client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		expect(await a.raw.next("abort")).toMatchObject({ session: a.session, turn: a.turn });
+		await Bun.sleep(50);
+		expect(a.raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
+		expect(a.first.plan.revision).toBe(before);
+	});
+
+	it("stops, running nothing, when its row doesn't record that a write began in time", async () => {
+		let a = await armed({
+			holdWrite: hold =>
+				hold.sessions.some(session => session.turn?.pending?.includes("call-edit"))
+					? Bun.sleep(2_500)
+					: undefined,
+		});
+		let before = a.first.plan.revision;
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		expect(await a.raw.next("abort")).toMatchObject({ turn: a.turn });
+		expect(a.raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
+		expect(a.first.plan.revision).toBe(before);
+	});
+
+	it("stops without telling its client how a write came out when its row can't record that, the write applied once", async () => {
+		let a = await armed({
+			holdWrite: hold =>
+				hold.sessions.some(session =>
+						session.turn?.decided.some(call => call.toolCallId === "call-edit")
+					)
+					? Promise.reject(new Error("the database is not there"))
+					: undefined,
+		});
+		let before = a.first.plan.revision;
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: before,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		expect(await a.raw.next("abort")).toMatchObject({ turn: a.turn });
+		expect(a.raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
+		expect(Plan.source(a.first.plan).match(/Applied once\./g)).toHaveLength(1);
+	});
+
+	for (
+		let [ending, end] of [
+			["a writer resets its Planner", (next: Process) => next.attachments.ownerReset(next.plan.id)],
+			["its document is archived", (next: Process) => next.attachments.documentEnded(next.plan.id)],
+			[
+				"its person's sign-in ends",
+				(next: Process, login: string) => next.attachments.sessionRevoked(login),
+			],
+		] as const
+	) {
+		it(`is not taken back when ${ending} after the next process rebuilt it and before its client returns`, async () => {
+			let { a, next, login } = await rebuilt();
+			let handed = handedTurn(a.linked.channel.id);
+			expect(handed?.state).toBe("waiting");
+			await end(next, login);
+			expect(handed?.state).toBe("ended");
+			await next.adopted;
+			await until(() => !next.context.chat.busy);
+			expect(said(next.context).at(-1)).toBe(Chat.RESTART_INTERRUPTED);
+			await next.browserReturns();
+			let back = await resume(a, next);
+			expect(await back.next("resumed")).toMatchObject({ sessions: [], turns: [] });
+		});
+	}
+
+	it("is not taken back, and its client is not let back in, when GitHub refuses its person after the next process rebuilt it", async () => {
+		let { a, next, login } = await rebuilt();
+		let handed = handedTurn(a.linked.channel.id);
+		// As `main.ts` hears of a refusal: GitHub admits them no more, and their sign-ins end.
+		spyOn(a.linked.auth.admission, "user").mockRejectedValue(new AdmissionDenied());
+		await next.attachments.sessionRevoked(login);
+		expect(handed?.state).toBe("ended");
+		await expect(rawLink(next.server.url, MEMBER_TOKEN, ARMED)).rejects.toThrow();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(said(next.context).at(-1)).toBe(Chat.RESTART_INTERRUPTED);
+	});
+
+	it("is not given to another person's client while it waits, and its own client still takes it back", async () => {
+		let { a, next } = await rebuilt();
+		let rival = await rawLink(next.server.url, RIVAL_TOKEN, ARMED);
+		rival.send({ type: "attach", version: 1, document: a.linked.channel.id });
+		await rival.next("refused");
+		expect(handedTurn(a.linked.channel.id)?.state).toBe("waiting");
+		await next.browserReturns();
+		let back = await resume(a, next);
+		expect(await back.next("resumed")).toMatchObject({
+			turns: [{ session: a.session, turn: a.turn, after: 0 }],
+		});
 	});
 
 	it("is not taken back when its person is signed out everywhere while no process runs", async () => {
