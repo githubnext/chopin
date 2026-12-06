@@ -700,27 +700,73 @@ export function cgroupCap(
 	// Each launch gets a share of its own inside the pool's cgroup, which can hand its children the
 	// controllers only while no process is in it itself: where one still is (a launch an earlier
 	// chopin left running), every launch joins the pool as a whole, as before.
-	let shares = true;
-	/** Why a launch has no share of its own, while one hasn't. */
-	let why: string | undefined;
+	/** Why no launch can have a share of its own, for as long as this chopin runs. */
+	let busy: string | undefined;
 	try {
 		files.write(posix.join(agents, "cgroup.subtree_control"), cpu ? "+memory +cpu" : "+memory");
 	} catch (error) {
-		shares = false;
-		why = `a launch an earlier chopin started still runs in the pool's cgroup (${
+		busy = `a launch an earlier chopin started still runs in the pool's cgroup (${
 			errorText(error)
 		})`;
 	}
+	let shares = busy === undefined;
 	// A launch whose own share couldn't be set up runs in this one, which holds them only together.
 	let plain = posix.join(agents, "launches");
-	if (shares) files.mkdir(plain);
+	let procs = (dir: string) =>
+		files.read(posix.join(dir, "cgroup.procs")).split("\n").map(pid => pid.trim()).filter(Boolean);
+	/**
+	 * The processes of launches an earlier chopin left running in that one, with no share of their
+	 * own: until they have gone, not every launch has one.
+	 */
+	let inherited = new Set<string>();
+	if (shares) {
+		files.mkdir(plain);
+		try {
+			inherited = new Set(procs(plain));
+		} catch { /* Read as none. */ }
+	}
 	/** The memory limit last set, in bytes, which a Planner's floor is a part of. */
 	let limit: number | undefined;
 	let floor = () => Math.min(PLANNER_FLOOR_BYTES, Math.floor((limit ?? Infinity) / 4));
 	/** The Planners' shares that run now, whose floor follows the limit. */
 	let planners = new Set<string>();
-	/** How many launches run without a share of their own now. */
+	/** How many launches this chopin started run without a share of their own now. */
 	let unshared = 0;
+	/** Why the first of them had none, while any runs. */
+	let failedWhy: string | undefined;
+	let shared = () => shares && unshared === 0 && inherited.size === 0;
+	let why = () =>
+		busy
+			?? (inherited.size
+				? "a launch an earlier chopin started still runs without a share of its own"
+				: unshared
+				? failedWhy
+				: undefined);
+	/** Whether every launch has its own share, and why not, as Chopin last heard it. */
+	let heard = `${shared()} ${why()}`;
+	let changed = () => {
+		let now = `${shared()} ${why()}`;
+		if (now === heard) return;
+		heard = now;
+		options.sharesChanged?.();
+	};
+	// The launches an earlier chopin left are looked for until they have gone.
+	let looking = inherited.size
+		? every("look whether the launches an earlier chopin left have ended", ADMIT_POLL_MS, () => {
+			let left: string[];
+			try {
+				left = procs(plain);
+			} catch {
+				left = [];
+			}
+			for (let pid of inherited) if (!left.includes(pid)) inherited.delete(pid);
+			if (inherited.size) return;
+			clearInterval(looking);
+			looking = undefined;
+			changed();
+		})
+		: undefined;
+	looking?.unref?.();
 	/** Shares whose launch ended while a process of it was still going, removed once none is. */
 	let leftover = new Set<string>();
 	let remove = (dir: string) => {
@@ -748,16 +794,14 @@ export function cgroupCap(
 					} catch (error) {
 						remove(dir);
 						if (unshared++ === 0) {
-							why = `a launch's own share couldn't be set up (${errorText(error)})`;
-							options.sharesChanged?.();
+							failedWhy = `a launch's own share couldn't be set up (${errorText(error)})`;
 						}
+						changed();
 						return {
 							procs: posix.join(plain, "cgroup.procs"),
 							ended() {
-								if (--unshared === 0) {
-									why = undefined;
-									options.sharesChanged?.();
-								}
+								unshared--;
+								changed();
 								return { outOfMemory: false };
 							},
 						};
@@ -779,10 +823,14 @@ export function cgroupCap(
 						},
 					};
 				},
-				shared: () => unshared === 0,
-				unshared: () => why,
 			}
-			: { shared: () => false, unshared: () => why },
+			: {},
+		shared,
+		unshared: why,
+		close() {
+			if (looking) clearInterval(looking);
+			looking = undefined;
+		},
 		set(memoryBytes, cpus) {
 			files.write(posix.join(agents, "memory.max"), String(Math.floor(memoryBytes)));
 			limit = memoryBytes;
