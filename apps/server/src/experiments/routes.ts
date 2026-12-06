@@ -5026,6 +5026,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (standing.document.plannerResetAt?.getTime() !== reset?.getTime()) {
 			fail("credential-invalid", "This document's Planner was reset; ask again.");
 		}
+		// A runner this server found gone or let go of while that read ran gives nothing more: its
+		// state here is read again, with no wait, as `machineMay` reads it.
+		if (
+			machine.owner.kind === "pool"
+			&& !holds(runnerOf(machine.id), runnerKey(channel.id, now.issued.requester!))
+		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 		return json({ ...grant, chain: `planner-${reset?.getTime() ?? 0}` });
 	});
 	/**

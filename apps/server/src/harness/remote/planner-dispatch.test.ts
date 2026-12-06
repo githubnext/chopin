@@ -2166,6 +2166,37 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("credential-invalid");
 	});
 
+	it("hands out no snapshot store credential for a runner this server finds gone while its last read runs", async () => {
+		let world = await pooled(undefined, { snapshotStore: fakeSnapshotStore() });
+		let { first, second, visit, send, storage, runtime, skew } = world;
+		await visit();
+		await first.poll([]);
+		let credential = await first.credential();
+		let standing = storage.plannerCredentials.standing.bind(storage.plannerCredentials);
+		let lost = false;
+		storage.plannerCredentials.standing = async (...args) => {
+			let found = await standing(...args);
+			if (!lost) {
+				lost = true;
+				// Its machine went away and stays away past the recovery time: this server finds its
+				// runner gone, whatever storage said a moment ago.
+				await first.disconnect();
+				skew.ms += POOL_RUNNER_RECOVERY_MS + 1_000;
+				await second.poll([], 50);
+				expect(runtime.runnerState(first.id)).toMatchObject({ gone: "away" });
+			}
+			return found;
+		};
+		let refused = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: credential },
+		});
+		expect(lost).toBe(true);
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("run-unknown");
+	});
+
 	it("refuses or stops every credential of a spent runner's launch, of each kind machineMay is asked for", async () => {
 		let databases = new FakeMachineStoreServer();
 		let world = await pooled(undefined, {
