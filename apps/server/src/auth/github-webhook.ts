@@ -141,8 +141,12 @@ export const PUSH_COMMITS_LISTED = 2048;
 /** A push GitHub delivered, as `basePush` reads it. */
 export type BasePush = {
 	repository: { id: string; owner: string; name: string };
-	/** The commit the branch points at after the push (`after`), from the signed body. */
-	head: string;
+	/**
+	 * The push, by the commits the branch pointed at before and after it (`before..after`), from the
+	 * signed body: the same push delivered again has the same, and a push back to an earlier commit
+	 * doesn't.
+	 */
+	push: string;
 	/** Whether it changes what the repository's bases are made from, as far as the delivery says. */
 	changesBase: boolean;
 };
@@ -162,12 +166,13 @@ export function basePush(body: Uint8Array): BasePush | undefined {
 		return undefined;
 	}
 	if (!payload || typeof payload !== "object") return undefined;
-	let { ref, after, deleted, forced, created, commits, repository } = payload as Record<
+	let { ref, before, after, deleted, forced, created, commits, repository } = payload as Record<
 		string,
 		unknown
 	>;
 	if (
-		typeof ref !== "string" || typeof after !== "string" || !COMMIT.test(after) || !repository
+		typeof ref !== "string" || typeof before !== "string" || !COMMIT.test(before)
+		|| typeof after !== "string" || !COMMIT.test(after) || !repository
 		|| typeof repository !== "object"
 	) return undefined;
 	let { node_id: id, name, owner, default_branch: branch } = repository as Record<string, unknown>;
@@ -176,7 +181,7 @@ export function basePush(body: Uint8Array): BasePush | undefined {
 		typeof id !== "string" || !id || typeof name !== "string" || !name || typeof login !== "string"
 		|| !login || typeof branch !== "string" || !branch
 	) return undefined;
-	let found = { repository: { id, owner: login, name }, head: after };
+	let found = { repository: { id, owner: login, name }, push: `${before}..${after}` };
 	if (deleted === true || ref !== `refs/heads/${branch}`) return { ...found, changesBase: false };
 	if (
 		forced === true || created === true || !Array.isArray(commits)
@@ -326,7 +331,7 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 	 */
 	async function pushed(push: BasePush, onBaseChanged: NonNullable<Dependencies["onBaseChanged"]>) {
 		try {
-			let asked = await onBaseChanged(push.repository, push.head);
+			let asked = await onBaseChanged(push.repository, push.push);
 			return json({ result: asked ? "rebuilding" : "ignored" }, 202);
 		} catch (err) {
 			let answerless = unavailable(err);

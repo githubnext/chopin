@@ -6574,11 +6574,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * A push to `repository`'s default branch changed what its bases are made from: each base of it a
 	 * Planner asked for in the last 7 days is built again (`BaseBuilds.rebuild`), the current one
-	 * serving meanwhile. Resolves with how many; `undefined` where base builds are off.
+	 * serving meanwhile, once for each push (`push`, its `before..after` commits). Resolves with how
+	 * many; `undefined` where base builds are off.
 	 */
 	async function rebuildBases(
 		repository: { id: string; owner: string; name: string },
-		head: string,
+		push: string,
 	) {
 		if (!baseBuilds) return undefined;
 		let since = new Date(auth.clock().getTime() - BASE_ACTIVE_MS);
@@ -6588,7 +6589,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let built = baseBuilds.rebuild(
 				{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
 				{ owner: repository.owner, name: repository.name },
-				head,
+				push,
 			);
 			if (built) asked++;
 		}

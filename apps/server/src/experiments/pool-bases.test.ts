@@ -330,6 +330,28 @@ describe("the base builds Chopin wants", () => {
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
 	});
 
+	test("builds a push back to an earlier commit, which isn't the first push delivered again", async () => {
+		let { wanted, clock } = builds();
+		let a = head(1);
+		let b = head(2);
+		let built = () => {
+			clock.now += BASE_PUSH_EVERY_MS;
+			let wait = wanted.waiting()[0];
+			if (!wait) return false;
+			let lease = crypto.randomUUID();
+			wanted.take(wait, lease, wait.pushes);
+			wanted.ended(lease, "recorded");
+			return true;
+		};
+		expect(wanted.rebuild(KEY, REPOSITORY, `${head(0)}..${a}`)).toBe(true);
+		expect(built()).toBe(true);
+		expect(wanted.rebuild(KEY, REPOSITORY, `${a}..${b}`)).toBe(true);
+		expect(built()).toBe(true);
+		// Back to A: a new push, built again; the first push delivered again isn't.
+		expect(wanted.rebuild(KEY, REPOSITORY, `${b}..${a}`)).toBe(true);
+		expect(wanted.rebuild(KEY, REPOSITORY, `${head(0)}..${a}`)).toBe(false);
+	});
+
 	test("starts a build pushes ask for at most once every 15 minutes, with every push between built together", async () => {
 		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY, head(1));
