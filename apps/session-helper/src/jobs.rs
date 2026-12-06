@@ -560,6 +560,9 @@ mod tests {
 		// An ended build is held to 1 MiB at least, even where the live builds would take all the room.
 		let limits = shared_limits(cap, &[planner(GIB), gone, build(20 * GIB)]);
 		assert_eq!((limits[1], limits[2].0), ((AT_LIMIT, None), 24 * GIB - AT_LIMIT));
+		// That 1 MiB is the one way the limits pass the pool: by it, where the Planner uses all of it.
+		let limits = shared_limits(cap, &[planner(cap), gone]);
+		assert_eq!(limits, [(cap, None), (AT_LIMIT, None)]);
 		assert_eq!(victims(cap, &[build(27 * GIB)]), Vec::<usize>::new());
 		// An ended build isn't counted, and a launch of no kind is never ended.
 		let ended = Member { kind: Some(Kind::Build), used: 20 * GIB, ended: true };
