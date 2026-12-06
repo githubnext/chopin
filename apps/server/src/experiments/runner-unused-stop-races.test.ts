@@ -41,7 +41,7 @@ function holdCall(
 async function attached(env: Env, label = "pool-1") {
 	let doc = env.channel.id;
 	let machine = await env.connectPool(label, LINUX);
-	await env.runtime.plannerUsed(doc, false, "U_member");
+	await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 	expect((await machine.poll([])).planners).toHaveLength(1);
 	let link = await machine.backend(AGENT_FEATURES.portableIdle);
 	await link.next("attached");
@@ -117,11 +117,11 @@ describe("the unused-document stop under further races", () => {
 				await read.held;
 				// The lock section has run: the quiet runner heard it unused, and was released.
 				expect(env.runtime.runnerState(machine.id).vm).not.toBe("open");
-				await env.runtime.plannerUsed(doc, false, "U_member");
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				read.release();
 				await sweep;
 				// The person sends a message.
-				await env.runtime.plannerUsed(doc, true, "U_member", true);
+				await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 				let offeredTo: string | undefined;
 				for (let i = 0; i < 40 && !offeredTo; i++) {
 					for (let vm of [machine, spare]) {

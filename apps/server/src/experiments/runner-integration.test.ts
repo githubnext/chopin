@@ -2027,7 +2027,7 @@ describe("a deploy during Planner credential withdrawal", () => {
 				await machine.pollWork();
 				env.builds.get("b1")!.state = "running";
 				await env.req("GET", "/api/pool/demand", { login: "member" });
-				env.advance(PLANNER_IDLE_MS + 1_000);
+				env.advance(POOL_RUNNER_RELEASE_MS.linux + 1_000);
 
 				store.deleteForMachine = async (...args) => {
 					store.deleteForMachine = remove;
@@ -2512,7 +2512,7 @@ describe("a sweep's idle check, for each document it reads", () => {
 		documentId: string,
 	) => {
 		let machine = await env.connectPool(label, LINUX);
-		await env.runtime.plannerUsed(documentId, false, "U_member");
+		await env.runtime.plannerAsked(documentId, "chat-send", "U_member");
 		expect((await machine.poll([])).planners).toHaveLength(1);
 		let link = await machine.backend(AGENT_FEATURES.portableIdle, documentId);
 		await link.next("attached");
@@ -2545,7 +2545,7 @@ describe("a sweep's idle check, for each document it reads", () => {
 		try {
 			let machine = await attached(env, "pool-1", env.channel.id);
 			let gone = await document(env, "Gone");
-			await env.runtime.plannerUsed(gone, false, "U_member");
+			await env.runtime.plannerSeen(gone);
 			let read = env.storage.channels.get.bind(env.storage.channels);
 			env.storage.channels.get = async (id: string) => id === gone ? undefined : read(id);
 			env.advance(5 * 60_000 + 1_000);
@@ -2563,7 +2563,7 @@ describe("a sweep's idle check, for each document it reads", () => {
 			try {
 				let machine = await attached(env, "pool-1", env.channel.id);
 				let other = await document(env, "Other");
-				await env.runtime.plannerUsed(other, false, "U_member");
+				await env.runtime.plannerSeen(other);
 				let read = env.storage.channels.get.bind(env.storage.channels);
 				env.storage.channels.get = async (id: string) => {
 					if (id === other) throw new Error("storage unavailable");

@@ -10,7 +10,7 @@ const MINUTE = 60_000;
 async function pass(env: Env, ms: number, poll: () => Promise<unknown>, open = true) {
 	for (let left = ms; left > 0; left -= 15_000) {
 		// Someone has the document open the whole time, so only the runner's own idle time can release it.
-		if (open) await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+		if (open) await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 		env.advance(Math.min(15_000, left));
 		await env.runtime.sweep();
 		await env.req("GET", "/api/pool/demand", { login: "member" });
@@ -27,7 +27,7 @@ describe("a Linux runner whose server restarts while a turn runs", () => {
 				try {
 					let doc = env.channel.id;
 					let m1 = await env.connectPool("pool-1", LINUX);
-					await env.runtime.plannerUsed(doc, true, "U_member");
+					await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 					expect((await m1.poll([])).planners).toHaveLength(1);
 					let link = await m1.backend(AGENT_FEATURES.portableIdle);
 					await link.next("attached");

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
+import type { Lease } from "../storage/model";
 
 type Env = Awaited<ReturnType<typeof poolServer>>;
 const LINUX = "os:linux,arch:x64,size:8";
@@ -47,13 +48,13 @@ function holdWithdrawal(env: Env) {
 		reached = resolve;
 	});
 	let armed = true;
-	credentials.deleteForMachine = (async (machineId: string, channelId: string) => {
+	credentials.deleteForMachine = (async (lease: Lease, machineId: string, channelId?: string) => {
 		if (armed) {
 			armed = false;
 			reached();
 			await gate;
 		}
-		return withdraw(machineId, channelId);
+		return withdraw(lease, machineId, channelId);
 	}) as never;
 	return { held, release };
 }
@@ -62,7 +63,7 @@ function holdWithdrawal(env: Env) {
 async function plannerAndBuild(env: Env) {
 	let doc = env.channel.id;
 	let machine = await env.connectPool("pool-1", LINUX);
-	await env.runtime.plannerUsed(doc, false, "U_member");
+	await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 	expect((await machine.poll([])).planners).toHaveLength(1);
 	let link = await machine.backend(AGENT_FEATURES.portableIdle);
 	await link.next("attached");
@@ -104,7 +105,7 @@ describe("an unused document's Planner stop, racing a turn", () => {
 				await read.held;
 				// The person comes back and sends a message, which reaches the machine while the sweep
 				// reads the machine's label for its notice.
-				await env.runtime.plannerUsed(env.channel.id, true, "U_member", true);
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 				let handle = await session.doPromptTurn({
 					prompt: "work",
 					skills: [],
@@ -148,7 +149,7 @@ describe("an unused document's Planner stop, racing a turn", () => {
 				let sweep = env.runtime.sweep();
 				await withdrawal.held;
 				// The stop is decided and its credentials are being withdrawn when the person sends a message.
-				await env.runtime.plannerUsed(env.channel.id, true, "U_member", true);
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 				let outcome = await Promise.resolve(
 					session.doPromptTurn({ prompt: "work", skills: [], tools: [], emit: () => {} }),
 				).then(handle => Promise.resolve(handle.done)).then(
@@ -219,10 +220,11 @@ describe("an unused document's Planner stop, racing a turn", () => {
 				let withdrawn = 0;
 				let credentials = env.storage.plannerCredentials;
 				let withdraw = credentials.deleteForMachine.bind(credentials);
-				credentials.deleteForMachine = (async (machineId: string, channelId: string) => {
-					if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
-					return withdraw(machineId, channelId);
-				}) as never;
+				credentials.deleteForMachine =
+					(async (lease: Lease, machineId: string, channelId?: string) => {
+						if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
+						return withdraw(lease, machineId, channelId);
+					}) as never;
 				// Not stopped before another idle time has passed since the sweep kept it, not since it began.
 				env.advance(IDLE_MS - 2_000);
 				await env.runtime.sweep();
@@ -268,10 +270,11 @@ describe("an unused document's Planner stop, racing a turn", () => {
 				let withdrawn = 0;
 				let credentials = env.storage.plannerCredentials;
 				let withdraw = credentials.deleteForMachine.bind(credentials);
-				credentials.deleteForMachine = (async (machineId: string, channelId: string) => {
-					if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
-					return withdraw(machineId, channelId);
-				}) as never;
+				credentials.deleteForMachine =
+					(async (lease: Lease, machineId: string, channelId?: string) => {
+						if (machineId === machine.id && channelId === env.channel.id) withdrawn++;
+						return withdraw(lease, machineId, channelId);
+					}) as never;
 				read.release();
 				await sweep;
 				expect(withdrawn).toBe(0);
