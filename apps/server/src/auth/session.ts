@@ -2363,8 +2363,17 @@ export class Sessions {
 	}
 
 	/**
+	 * Owes storage the delete of a login ended here, as decided at `at`, or at the earliest time an
+	 * end of it was decided, whichever came first.
+	 */
+	#owe(id: string, at: Date): void {
+		let earlier = this.#pendingDeletes.get(id);
+		this.#pendingDeletes.set(id, earlier && earlier <= at ? earlier : at);
+	}
+
+	/**
 	 * Tells what rests on a login that it ended, and deletes it from storage unless `stored` did, as
-	 * ended at `at`, when it was decided to end it.
+	 * ended at `at`, when it was decided to end it, or at an earlier decided end.
 	 */
 	#deleteRegistry(
 		id: string,
@@ -2374,8 +2383,7 @@ export class Sessions {
 	): Promise<boolean> {
 		let existing = this.#revocations.get(id);
 		if (existing) return existing;
-		let decided = this.#pendingDeletes.get(id) ?? at;
-		this.#pendingDeletes.set(id, decided);
+		this.#owe(id, at);
 		let operation = (async () => {
 			let callbackError: unknown;
 			try {
@@ -2385,10 +2393,15 @@ export class Sessions {
 			}
 			let deleted: boolean;
 			try {
-				deleted = stored || await this.#storage.sessions.delete(id, this.#fence(), decided);
+				deleted = stored
+					|| await this.#storage.sessions.delete(
+						id,
+						this.#fence(),
+						this.#pendingDeletes.get(id) ?? at,
+					);
 				this.#pendingDeletes.delete(id);
 			} catch (err) {
-				this.#pendingDeletes.set(id, decided);
+				this.#owe(id, at);
 				throw err;
 			}
 			if (callbackError) throw callbackError;
@@ -2424,8 +2437,10 @@ export class Sessions {
 				// Its delete began while it was read, or storage keeps it with this cookie's secret
 				// where this process can't open it: either way it is deleted, from the top.
 				if (this.#pendingDeletes.has(parsed.id) || this.#sessions.has(parsed.id)) continue;
+				// The sign-out is decided as it is asked; an end decided here earlier stands.
+				let decided = this.#clock();
 				if (!await this.#kept(parsed)) return undefined;
-				if (!this.#sessions.has(parsed.id)) this.#pendingDeletes.set(parsed.id, this.#clock());
+				if (!this.#sessions.has(parsed.id)) this.#owe(parsed.id, decided);
 				continue;
 			}
 			if (!equal(hash(parsed.secret), current.secretHash)) return undefined;
