@@ -182,28 +182,35 @@ describe("encrypted hosted sessions", () => {
 		expect((await asking.authorization("U_test")).stands).toBe(false);
 	});
 
-	it("ends in storage, for a revocation GitHub reported, the sign-ins this process doesn't hold, a failed delete's too", async () => {
+	it("ends, for a revocation GitHub reported, the sign-ins begun by its time, held here or kept in storage alone, once storage can", async () => {
 		let { storage, sessions: elsewhere, issued, clock, advance } = await fixture();
 		let here = new Sessions(storage, true, clock, { persistence });
 		let mine = await here.issue("U_test", { ...grant, accessToken: "ghu_mine" });
 		let at = clock();
-		advance(1_000);
-		let later = await elsewhere.issue("U_test", { ...grant, accessToken: "ghu_later" });
-		let remove = storage.sessions.delete;
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
 		let failing = true;
-		storage.sessions.delete = async (...args) => {
+		storage.sessions.deleteRefusedOf = async (...args) => {
 			if (failing) {
 				failing = false;
 				throw new Error("storage is unavailable");
 			}
 			return remove(...args);
 		};
-		await expect(here.revokedAtGitHub("U_test", at, clock())).rejects.toThrow();
+		await expect(here.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
+		expect(here.isLive(mine.id)).toBe(true);
+		// Asked again, as a redelivery does: every sign-in begun by then ends, held here or not.
+		await here.revokedAtGitHub("U_test", at, at);
 		expect(here.isLive(mine.id)).toBe(false);
-		// Asked again, as a redelivery does: what storage keeps from by then ends there.
-		await here.revokedAtGitHub("U_test", at, clock());
 		expect(await storage.sessions.get(mine.id, clock())).toBeUndefined();
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+
+		// They sign in again, and GitHub refuses them anew later: that refusal's, not this delivery's.
+		advance(1_000);
+		let later = await elsewhere.issue("U_test", { ...grant, accessToken: "ghu_later" });
+		advance(1_000);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		await here.revokedAtGitHub("U_test", at, at);
 		expect(await storage.sessions.get(later.id, clock())).toBeDefined();
 	});
 

@@ -1022,7 +1022,6 @@ export type GitHubRevocation = {
 	refused: boolean;
 };
 
-
 /** A branch, or a staging ref, by GitHub's repository ID and the full ref name. */
 export type RepositoryRef = { repositoryId: string; ref: string };
 

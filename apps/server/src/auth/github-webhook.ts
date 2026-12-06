@@ -45,6 +45,12 @@ type Dependencies = {
 	answerMs?: number;
 };
 
+/** Whether `err` is GitHub or storage not answering, which says nothing either way. */
+function unavailable(err: unknown): boolean {
+	return (err instanceof StorageError && err.failure === "unavailable")
+		|| err instanceof GitHubError;
+}
+
 function json(value: unknown, status: number, headers: Record<string, string> = {}): Response {
 	return Response.json(value, {
 		status,
@@ -132,6 +138,29 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 	let answerMs = dependencies.answerMs ?? WEBHOOK_ANSWER_MS;
 	let reading = 0;
 
+	/**
+	 * GitHub's word that `person` revoked the App, which Chopin couldn't confirm as asked at `at`
+	 * (GitHub or storage didn't answer, a sign-in storage keeps can't be opened, or one changed while
+	 * GitHub was asked): held as their pending refusal, so nothing new is minted on their word, and
+	 * the writer's pending sweep asks GitHub again until it can say. Taken, not confirmed.
+	 */
+	async function unconfirmed(person: string, at: Date): Promise<Response> {
+		if (!await sessions.revokedUnconfirmed(person, at)) {
+			return json({ error: "this process no longer holds the writer lease" }, 503, {
+				"retry-after": "1",
+			});
+		}
+		// Nothing is held where they signed in, or GitHub took their authorization, after it was asked,
+		// or a refusal of them stands already.
+		let status = await storage.githubRefusals.status(person);
+		if (status.refusedAt) return json({ result: "already handled" }, 200);
+		if (!status.pending) return json({ result: "stale" }, 202);
+		console.info(
+			"[github] a person revoked the GitHub App, which GitHub couldn't confirm yet: held pending",
+		);
+		return json({ result: "pending" }, 202);
+	}
+
 	/** Acts on a verified revocation of `person`, as delivery `delivery`, to its answer. */
 	async function act(
 		person: string,
@@ -145,16 +174,24 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 			if (!taken) {
 				// Taken as of now, before GitHub is asked: a sign-in while it answers began after it.
 				let now = clock();
-				let { stands, kept } = await sessions.authorization(person);
-				let revoked = await storage.githubRefusals.revoked(person, delivery, now, stands, kept);
+				let checked: Awaited<ReturnType<Sessions["authorization"]>>;
+				try {
+					checked = await sessions.authorization(person);
+				} catch (err) {
+					if (!unavailable(err)) throw err;
+					return await unconfirmed(person, now);
+				}
+				let revoked = await storage.githubRefusals.revoked(
+					person,
+					delivery,
+					now,
+					checked.stands,
+					checked.kept,
+				);
 				if (!revoked) return json({ result: "ignored" }, 202);
 				// A sign-in of theirs was refreshed, or begun, after GitHub was asked: its no says
-				// nothing of that, and a redelivery asks again.
-				if (revoked === "changed") {
-					return json({ error: "their sign-ins changed while this was checked" }, 503, {
-						"retry-after": "1",
-					});
-				}
+				// nothing of that.
+				if (revoked === "changed") return await unconfirmed(person, now);
 				first = revoked.first;
 				taken = revoked;
 			}
@@ -184,21 +221,20 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 			}
 			return json({ result: first ? "refused" : "already handled" }, 200);
 		} catch (err) {
-			let unavailable = (err instanceof StorageError && err.failure === "unavailable")
-				|| err instanceof GitHubError;
+			let answerless = unavailable(err);
 			console.error(
 				`[github] could not act on a webhook delivery - ${
 					err instanceof GitHubError
 						? "GitHub couldn't check a token"
-						: unavailable
+						: answerless
 						? "storage is unavailable"
 						: "it failed"
 				}`,
 			);
 			return json(
-				{ error: unavailable ? "unavailable" : "delivery failed" },
-				unavailable ? 503 : 500,
-				unavailable ? { "retry-after": "1" } : {},
+				{ error: answerless ? "unavailable" : "delivery failed" },
+				answerless ? 503 : 500,
+				answerless ? { "retry-after": "1" } : {},
 			);
 		}
 	}
