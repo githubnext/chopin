@@ -640,6 +640,58 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(revoked).toEqual(["ghs_1"]);
 	});
 
+	it("is revoked at once when its run is taken back from the machine while the machine's token is read again", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" } });
+		let placed = true;
+		let revoked: string[] = [];
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				// The build goes back in the line while the machine's own token is read: the run's
+				// placement, checked after it, sees that.
+				machines: {
+					current: async () => {
+						placed = false;
+						return MACHINE;
+					},
+				},
+				run: async id => {
+					let run = await value.run(id);
+					return run && (placed ? run : { ...run, machineId: undefined });
+				},
+				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("is revoked at once when its Planner moves to someone else while the machine's token is read again", async () => {
+		let github = app();
+		let holder: PlannerHolder = { kind: "guest", requester: "alice" };
+		let revoked: string[] = [];
+		let error = await refused(launchGitHubToken(
+			{
+				...deps(github).value,
+				machines: {
+					current: async () => {
+						holder = { kind: "guest", requester: "bob" };
+						return MACHINE;
+					},
+				},
+				planner: async () => holder,
+				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(revoked).toEqual(["ghs_1"]);
+	});
+
 	it("is kept under its Planner's document, so the Planner leaving the machine revokes it", async () => {
 		let kept: IssuedToken[] = [];
 		await launchGitHubToken(

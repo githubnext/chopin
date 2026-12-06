@@ -5049,6 +5049,49 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 	});
 });
 
+test("a build taken back from its machine while that machine's token is read again gets no token, and the one minted is revoked", async () => {
+	let { app, minted, revoked } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { storage, request, pairRunner } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	await storage.channels.create({
+		id: "D",
+		repositoryId: "repo",
+		repositoryOwner: "org",
+		repositoryName: "repo",
+		title: "D",
+		createdBy: "bob",
+		now: new Date(),
+	});
+	let connection = await pairRunner("D", "bob");
+	builds.set("D build", { repository: "org/repo", starter: "bob", machineId: connection.machine });
+	// Once its token is minted, the next read of the machine's token finds the build back in the
+	// line: nothing read after that may hand the token out.
+	let read = storage.machines.get.bind(storage.machines);
+	storage.machines.get = async id => {
+		if (minted.length) builds.set("D build", { repository: "org/repo", starter: "bob" });
+		return await read(id);
+	};
+	let issued = await request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: "build", document: "D" },
+		undefined,
+		connection.machineToken,
+	);
+	expect(await issued.json()).toMatchObject({ error: "run-unknown" });
+	// Revoked at GitHub in the background, at once.
+	for (let tries = 0; !revoked.length && tries < 100; tries++) await Bun.sleep(5);
+	expect(revoked).toEqual([`ghs_${minted.length}`]);
+});
+
 test("a run gets no token once Chopin can't vouch for its starter, signed out", async () => {
 	let members = new Map<string, boolean>();
 	let { app } = fakeApp(new Set(["bob"]));

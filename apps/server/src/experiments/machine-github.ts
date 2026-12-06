@@ -198,8 +198,10 @@ function bot(app: GitHubApp, token: string, slug: string) {
  * refusal names the repository; anything GitHub doesn't answer is thrown.
  *
  * Each token is kept in `issued` the moment GitHub mints it, so its run's end, or its machine's,
- * revokes it; a run that ended, or a machine disconnected from Chopin, while it was minted gets
- * none, and the token is revoked at once.
+ * revokes it; a run that ended or moved, a Planner withdrawn or placed for another, or a machine
+ * disconnected from Chopin, while it was minted gets none, and the token is revoked at once. The
+ * run's or Planner's placement is the last thing checked, after the machine's token: nothing is
+ * awaited after it before the token goes out, so its caller reads nothing more either.
  */
 export async function launchGitHubToken(
 	deps: LaunchGitHub,
@@ -337,7 +339,12 @@ export async function launchGitHubToken(
 		if (!actor) {
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
 		}
-		// A run that ended, or a machine disconnected from Chopin, while its token was minted gets none;
+		// A machine whose token was replaced while its token was minted gets none: the token it asked
+		// with is gone.
+		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
+			throw new MachineError("machine-revoked");
+		}
+		// A run that ended, or was taken back from this machine, while its token was minted gets none;
 		// nor does a Planner Chopin withdrew from the machine meanwhile, or placed there for another.
 		if (run && (await deps.run(request.run!, request.document))?.machineId !== machine.id) {
 			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
@@ -345,10 +352,6 @@ export async function launchGitHubToken(
 		if (holder) {
 			let now = await deps.planner!(machine.id, request.document!, repository);
 			if (now.kind !== "guest" || now.requester !== starterId) notPlaced();
-		}
-		// Nor does one whose machine's token was replaced meanwhile: the token it asked with is gone.
-		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
-			throw new MachineError("machine-revoked");
 		}
 		// Nor does one whose person Chopin stopped vouching for meanwhile, as a refusal recorded or
 		// pending while it was minted.

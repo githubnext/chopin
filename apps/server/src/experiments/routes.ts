@@ -4564,6 +4564,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			document: id.optional(),
 		}).strict().parse(await body(request));
 		let purpose = asked.purpose;
+		// Contact is recorded first, so the token's checks are the last thing done before it goes out.
+		await auth.machines.seen(machine);
 		let issued = await machineRefusal(() =>
 			launchGitHubToken(
 				{
@@ -4598,7 +4600,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				},
 			)
 		);
-		await auth.machines.seen(machine);
+		// A token goes out on the run's or Planner's placement, checked last, after this machine's
+		// token was read again (`launchGitHubToken`), which revokes the token on either refusal: `route`
+		// reads nothing more before it goes out.
+		if ("token" in issued) askedAs.delete(request);
 		return json(issued);
 	});
 	/**
