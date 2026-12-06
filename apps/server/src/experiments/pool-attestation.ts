@@ -74,19 +74,10 @@ export function virtualMachine(id: string): { resourceId: string; name: string }
 	return name ? { resourceId, name } : undefined;
 }
 
-/**
- * Whether the virtual machine `resourceId`, as it paired with its VM's attestation, is an instance of
- * the Flexible scale set `set`: in that set's resource group, and named for it as Azure names its
- * instances, the set's name, `_`, and 8 hex digits, so another set whose name begins with
- * this one's never counts: `<set>_<8 hex digits>`, as `windowsPoolVm` reads a Windows set's.
- */
-export function inScaleSet(set: string, resourceId: string | undefined): boolean {
-	let scaleSet = SCALE_SET.exec(set.toLowerCase());
-	let vm = resourceId === undefined ? undefined : virtualMachine(resourceId);
-	if (!scaleSet || !vm) return false;
-	let [, group, name] = scaleSet;
-	return vm.resourceId.startsWith(`${group}/providers/microsoft.compute/virtualmachines/`)
-		&& vm.name.startsWith(`${name}_`) && /^[0-9a-f]{8}$/.test(vm.name.slice(name!.length + 1));
+/** `id` lower-cased, where it names a scale set: `.../providers/Microsoft.Compute/virtualMachineScaleSets/NAME`. */
+export function scaleSetId(id: string): string | undefined {
+	let lower = id.toLowerCase();
+	return SCALE_SET.test(lower) ? lower : undefined;
 }
 
 export function allowedPoolVm(

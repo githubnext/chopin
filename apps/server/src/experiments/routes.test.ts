@@ -1667,6 +1667,50 @@ test("snapshot pairing requires Azure proof, records its VM ID, and accepts the 
 		expect(await context.storage.machines.pool()).toHaveLength(1);
 	}));
 
+test("the scaler says which scale set a VM belongs to, by its resource ID, kept lower-cased for the machine that pairs as it", () =>
+	withImds(async fixture => {
+		let { config, signing, jwt, resource } = await snapshotPairing(fixture);
+		let context = await setup(undefined, config);
+		let { token } = await scaler(context);
+		let resourceId = resource("copier-vm");
+		let group = resourceId.slice(0, resourceId.indexOf("/providers/"));
+		let scaleSet = `${group}/providers/Microsoft.Compute/virtualMachineScaleSets/Copiers`;
+		let map = (scaleSet: string) =>
+			send(context, "PUT", "/api/pool/attestations/mappings", {
+				token,
+				body: { resourceId, vmId: azureVm, scaleSet },
+			});
+		// A VM's own ID, or anything else that names no scale set, is refused.
+		let refused = await map(resourceId);
+		expect([refused.status, (await refused.json()).message]).toEqual([
+			400,
+			"The request doesn't fit this route: `scaleSet` needs a scale set's resource ID: /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachineScaleSets/NAME.",
+		]);
+		expect((await map(scaleSet)).status).toBe(204);
+		let { challenge } = await (await pairChallenge(context, resourceId)).json();
+		let { fields: { nonce } } = verifySigned(
+			challenge,
+			trustedKeys([signing.publicKey]),
+			"pair",
+			Date.now(),
+		);
+		let paired = await context.request(
+			"/api/connector/pairings",
+			{
+				pool: true,
+				attestation: await jwt("copier-vm"),
+				challenge,
+				document: fixture.document(nonce as string, new Date()),
+			},
+			undefined,
+			undefined,
+			POOL_LINUX,
+		);
+		expect(paired.status).toBe(200);
+		let machine = await context.auth.machines.authenticate((await paired.json()).token);
+		expect(await context.storage.machines.poolVmScaleSet(machine.id)).toBe(scaleSet.toLowerCase());
+	}));
+
 test("the trusted scaler's exact VM mapping must still be available when pairing commits", () =>
 	withImds(async fixture => {
 		let keys = await snapshotPairing(fixture);

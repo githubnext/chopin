@@ -595,6 +595,83 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("keeps the scale set the scaler said a VM belongs to for the machine that paired as it, fixed once it pairs", async () => {
+			let storage = await openedStorage(factory);
+			// The scaler's token is revoked at the end, so no later test finds the pool scaled.
+			let scalerId = id("scaler");
+			try {
+				let operator = await owner(storage);
+				let scaler = bytes(32, 12);
+				await storage.pool.createScalerToken({
+					id: scalerId,
+					digest: scaler,
+					name: "scaler",
+					createdBy: operator,
+					createdAt: new Date(),
+				});
+				let group = "/subscriptions/s/resourcegroups/rg/providers/microsoft.compute";
+				let copiers = `${group}/virtualmachinescalesets/copiers`;
+				let mapped = async (scaleSet?: string) => {
+					let resourceId = id(`${group}/virtualmachines/vm`).toLowerCase();
+					let vmId = crypto.randomUUID();
+					expect(
+						await storage.machines.registerPoolVm(scaler, resourceId, vmId, undefined, scaleSet),
+					)
+						.toBe(true);
+					return { resourceId, vmId };
+				};
+				let paired = async ({ resourceId, vmId }: { resourceId: string; vmId: string }) => {
+					let input = machine(operator, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+						resourceId,
+						vmId,
+					});
+					delete input.credentials;
+					let expiresAt = new Date(Date.now() + 60_000);
+					await storage.machines.create(input, {
+						nonce: String(1_000_000_000 + Math.floor(Math.random() * 4_000_000_000)),
+						purpose: "pair",
+						payload: "test",
+						expiresAt,
+						documentExpiresAt: expiresAt,
+					});
+					return input.id;
+				};
+				// Said again before it pairs, the scale set is as said last.
+				let member = await mapped(`${group}/virtualmachinescalesets/runners`);
+				expect(
+					await storage.machines.registerPoolVm(
+						scaler,
+						member.resourceId,
+						member.vmId,
+						undefined,
+						copiers,
+					),
+				).toBe(true);
+				let copier = await paired(member);
+				expect(await storage.machines.poolVmScaleSet(copier)).toBe(copiers);
+				// Once it paired, no scaler changes it.
+				expect(
+					await storage.machines.registerPoolVm(
+						scaler,
+						member.resourceId,
+						member.vmId,
+						undefined,
+						`${group}/virtualmachinescalesets/runners`,
+					),
+				).toBe(false);
+				expect(await storage.machines.poolVmScaleSet(copier)).toBe(copiers);
+				// A VM said to be of no scale set, and a machine of no mapped VM, have none.
+				expect(await storage.machines.poolVmScaleSet(await paired(await mapped()))).toBeUndefined();
+				expect(await storage.machines.poolVmScaleSet(id("machine"))).toBeUndefined();
+			} finally {
+				await storage.pool.revokeScalerToken(scalerId, new Date());
+				await storage.close();
+			}
+		});
+
 		it("never pairs an Azure VM fenced before it paired, and of a fence and a pairing at once one wins", async () => {
 			let storage = await openedStorage(factory);
 			try {

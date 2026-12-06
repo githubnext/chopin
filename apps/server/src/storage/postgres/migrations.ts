@@ -372,6 +372,9 @@ const MIGRATIONS = [{
 }, {
 	id: "107_fork_copies",
 	path: join(import.meta.dir, "migrations/107_fork_copies.sql"),
+}, {
+	id: "108_pool_vm_scale_sets",
+	path: join(import.meta.dir, "migrations/108_pool_vm_scale_sets.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

@@ -64,6 +64,11 @@ export type About = {
 	draining?: boolean;
 	/** The capability labels it has, such as `os:linux` and `tool:cuda`, as its connector said. */
 	capabilities?: string[];
+	/**
+	 * Set by the server, never from what a connector says: the machine is a fork's copier, by its VM's
+	 * scale set as the pool scaler said it, and takes no other work.
+	 */
+	copier?: true;
 	agent?: { name: string; version?: string };
 	/** Whether the connector runs each agent in an NVX microVM, and if not, why. */
 	sandbox?: SandboxReport;
@@ -137,7 +142,7 @@ export function serves(connection: Connection, repositoryId: string) {
  */
 export function takesGuests(connection: Connection) {
 	return !!connection.about?.guests && !connection.about.draining && !refusesGuests(connection)
-		&& !connection.about.capabilities?.includes(COPIER_ROLE);
+		&& !connection.about.copier && !connection.about.capabilities?.includes(COPIER_ROLE);
 }
 
 /**

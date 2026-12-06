@@ -91,7 +91,7 @@ export class MemoryMachineStore implements MachineStore {
 	#tokens = new Map<string, string>();
 	#poolImageChallenges = new Map<string, PoolKeyChallenge & { consumed?: true }>();
 	#usedPairNonces = new Map<string, Date>();
-	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean }>();
+	#poolVmMappings = new Map<string, { vmId: string; consumed: boolean; scaleSet?: string }>();
 	#poolVmTombstones = new Set<string>();
 	#snapshotState = new Map<string, SnapshotState>();
 	/** Each document's recorded generations, by chain, in the order recorded. */
@@ -272,7 +272,13 @@ export class MemoryMachineStore implements MachineStore {
 		this.#poolImageChallenges.set(challenge.nonce, structuredClone(challenge));
 		return "reserved";
 	}
-	async registerPoolVm(scaler: Uint8Array, resourceId: string, vmId: string, createdAt?: Date) {
+	async registerPoolVm(
+		scaler: Uint8Array,
+		resourceId: string,
+		vmId: string,
+		createdAt?: Date,
+		scaleSet?: string,
+	) {
 		if (!this.scalerLive(scaler)) return "unauthorized" as const;
 		let prior = this.#attestations.get(resourceId);
 		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
@@ -286,12 +292,23 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#poolVmMappings.get(resourceId);
 		if (found) {
 			if (found.vmId !== vmId || found.consumed) return false;
+			// Said again before it paired: the scale set as said now.
+			if (scaleSet !== undefined) found.scaleSet = scaleSet;
 		} else {
 			if ([...this.#poolVmMappings.values()].some(mapping => mapping.vmId === vmId)) return false;
-			this.#poolVmMappings.set(resourceId, { vmId, consumed: false });
+			this.#poolVmMappings.set(resourceId, {
+				vmId,
+				consumed: false,
+				...(scaleSet === undefined ? {} : { scaleSet }),
+			});
 		}
 		if (prior && legacyFence) prior.supersededVmId = vmId;
 		return true;
+	}
+	async poolVmScaleSet(machineId: string) {
+		let machine = this.#machines.get(machineId);
+		let mapping = machine?.resourceId ? this.#poolVmMappings.get(machine.resourceId) : undefined;
+		return mapping?.consumed && mapping.vmId === machine?.vmId ? mapping.scaleSet : undefined;
 	}
 	async removePoolVm(scaler: Uint8Array, resourceId: string, vmId: string) {
 		if (!this.scalerLive(scaler)) return "unauthorized" as const;
@@ -948,6 +965,9 @@ export class MemoryMachineStore implements MachineStore {
 				|| (found.destination === copy.destination && !found.outcome)
 			)
 			|| !machine || machine.owner.kind !== "pool" || machine.revokedAt || machine.spentAt
+			// Never leased as a runner or a builder: a copier runs nothing else, before or after.
+			|| machine.lease
+			|| [...this.#builderLeases.values()].some(builder => builder.machineId === machine.id)
 			|| this.#signerRevoked(state.fork.record.signerMachineId)
 		) return "busy";
 		let leasedAt = new Date();

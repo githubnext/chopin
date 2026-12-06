@@ -701,14 +701,21 @@ export interface MachineStore {
 	/**
 	 * Map an Azure VM for pairing, or remove its mapping and fence its UUID, for the scaler whose token
 	 * has this digest. The token is checked in the same write: once its revocation is stored, no
-	 * mapping or fence of its is (`"unauthorized"`).
+	 * mapping or fence of its is (`"unauthorized"`). `scaleSet`, lower-cased, is the Flexible scale set
+	 * Azure says the VM belongs to, kept with the mapping until it pairs.
 	 */
 	registerPoolVm(
 		scaler: Uint8Array,
 		resourceId: string,
 		vmId: string,
 		createdAt?: Date,
+		scaleSet?: string,
 	): Promise<boolean | "unauthorized">;
+	/**
+	 * The Flexible scale set the scaler said pool machine `machineId`'s VM belongs to when it mapped it,
+	 * for the VM the machine paired as; none where it said none, or the machine paired with no VM.
+	 */
+	poolVmScaleSet(machineId: string): Promise<string | undefined>;
 	removePoolVm(
 		scaler: Uint8Array,
 		resourceId: string,
@@ -1193,8 +1200,8 @@ export interface MachineStore {
 	/**
 	 * Lease pool machine `machineId` as the copier of fork `destination` for `forMs`, by storage's
 	 * clock, written under `lease`: `leased` only where the fork waits on its first generation, no copy
-	 * of it is open, the machine is unspent, unrevoked and never copied before, and the saved point's
-	 * signer is kept and unrevoked. A copy is single use.
+	 * of it is open, the machine is unspent, unrevoked, never copied before and never leased as a
+	 * runner or a builder, and the saved point's signer is kept and unrevoked. A copy is single use.
 	 */
 	leaseCopier(
 		lease: Lease,
