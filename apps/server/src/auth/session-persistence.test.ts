@@ -4594,6 +4594,53 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
 
+	it("count a renewed grant's lifetime from when GitHub was asked, though its answer was read late", async () => {
+		let storage = new MemoryStorage();
+		let start = new Date("2026-08-13T12:00:00.000Z").getTime();
+		let now = new Date(start);
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let hours = (count: number) => count * 60 * 60_000;
+		let minutes = (count: number) => count * 60_000;
+		// When GitHub ends each access token it gave: eight hours after it gave it.
+		let endsAt = new Map<string, number>([["ghu_laptop", start + hours(8)]]);
+		let lease = (await storage.leases.acquire("writer", "only", 60_000))!;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			lease: () => lease,
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				let given = await github.refresh(refreshToken);
+				endsAt.set(given.accessToken, now.getTime() + hours(8));
+				// Its answer is read ten minutes later, as after a pause of the process.
+				now = new Date(now.getTime() + minutes(10));
+				return given;
+			},
+			revokeToken: async token => {
+				if (now.getTime() >= endsAt.get(token)!) return "unknown";
+				revoked.push(token);
+				return "revoked";
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Renewed four minutes before its token runs out.
+		now = new Date(start + hours(8) - minutes(4));
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		// Signed out a minute after GitHub ended the renewed token, which its answer, read late,
+		// would have put nine minutes ahead: it is revoked by its refresh token.
+		now = new Date(start + hours(16) - minutes(3));
+		expect(await sessions.revoke(request)).toBe(issued.id);
+		await sessions.revocations();
+		await sessions.revokeOwed();
+		expect([asked, revoked]).toEqual([["ghr_laptop", "ghr_rotated_1"], ["ghu_rotated_2"]]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+
 	it("act on no owed revocation as a pass read it, once a grant was kept in its place since", async () => {
 		let storage = new MemoryStorage();
 		let now = new Date("2026-08-13T12:00:00.000Z");

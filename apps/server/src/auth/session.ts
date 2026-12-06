@@ -2095,6 +2095,7 @@ export class Sessions {
 				await this.#revokeExact(current);
 				return undefined;
 			}
+			// Its tokens' lifetimes count from when GitHub was asked, however late its answer was read.
 			let replacement = this.#fromGrant(
 				current.session,
 				current.user,
@@ -2102,6 +2103,7 @@ export class Sessions {
 				grant,
 				current.revision + 1,
 				refreshedAt,
+				askedAt,
 			);
 			replacement.authorizedAt = current.authorizedAt;
 			replacement.stampedOn = current.stampedOn;
@@ -2817,6 +2819,7 @@ export class Sessions {
 		grant: GitHubTokenGrant,
 		revision: number,
 		now: Date,
+		issuedAt = now,
 	): MemorySession {
 		return {
 			session: {
@@ -2831,9 +2834,9 @@ export class Sessions {
 			},
 			secretHash: new Uint8Array(secretHash),
 			accessToken: grant.accessToken,
-			accessExpiresAt: new Date(now.getTime() + grant.accessExpiresIn * 1_000),
+			accessExpiresAt: new Date(issuedAt.getTime() + grant.accessExpiresIn * 1_000),
 			refreshToken: grant.refreshToken,
-			refreshExpiresAt: new Date(now.getTime() + grant.refreshExpiresIn * 1_000),
+			refreshExpiresAt: new Date(issuedAt.getTime() + grant.refreshExpiresIn * 1_000),
 			revision,
 			validAt: new Date(now),
 			authorizedAt: new Date(now),
