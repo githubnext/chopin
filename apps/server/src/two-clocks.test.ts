@@ -47,6 +47,18 @@ describe("TwoClockMoment", () => {
 		expect(moment.left(90_000)).toBe(30_000);
 	});
 
+	it("counts a suspend while time left is read as time passed", () => {
+		let wall = 1_000_000;
+		let moment = new TwoClockMoment(() => wall);
+		// Suspended for a minute between the two readings of a check: the wall clock moves on, the
+		// monotonic clock doesn't.
+		monotonic.mockImplementationOnce(() => {
+			wall += 60_000;
+			return steady;
+		});
+		expect(moment.left(90_000)).toBe(30_000);
+	});
+
 	it("keeps when it was by the monotonic clock", () => {
 		expect(new TwoClockMoment(() => 0).steady).toBe(steady);
 	});
