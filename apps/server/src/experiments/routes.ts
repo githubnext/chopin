@@ -148,6 +148,7 @@ import {
 	launched,
 	live,
 	mayRevoke,
+	nothingStarted,
 	owed,
 	owes,
 	plannerUnsaved,
@@ -1130,9 +1131,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let effect of effects) {
 			switch (effect.type) {
 				case "requeue-or-report": {
-					let lost = poolQueue.machineLost(machineId);
+					let lost = poolQueue.machineLost(machineId, effect.kind);
 					for (let [id, value] of poolUnclaimed) {
 						if (value.machineId !== machineId) continue;
+						if (effect.kind !== undefined && value.item.kind !== effect.kind) continue;
 						poolUnclaimed.delete(id);
 						lost.push(value.item);
 					}
@@ -3163,6 +3165,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			if (farewell) saidGoodbye.add(machineId);
 			else saidGoodbye.delete(machineId);
+			// Its connector stopped while the VM stays: what ran under it ended with its process, so its
+			// builds and investigations go as a lost machine's do, and its Planner waits for its next
+			// connection. One where nothing began yet keeps what it was given, offered again there.
+			let runner = runnerOf(machineId);
+			if (farewell && runnerDocument(runner) !== undefined && !nothingStarted(runner)) {
+				await runnerEvent(machineId, { type: "runs-lost" });
+			}
 			return mayWait(machineId);
 		});
 	}
