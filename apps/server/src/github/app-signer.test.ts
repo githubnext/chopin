@@ -110,11 +110,16 @@ describe("the most each kind of launch's token may hold", () => {
 				.toEqual(
 					whole,
 				);
-			// One more permission, or one raised to write, is refused before GitHub is asked.
+			// One more permission, one raised to write, or one asked past write, is refused before
+			// GitHub is asked.
 			let past: AppPermissions[] = [
 				...Object.entries(whole).filter(([, level]) => level === "read").map(([name]) => ({
 					...whole,
 					[name]: "write" as const,
+				})),
+				...Object.entries(whole).filter(([, level]) => level === "write").map(([name]) => ({
+					...whole,
+					[name]: "admin" as "write",
 				})),
 				{ ...whole, administration: "read" },
 				...(workflowEdits ? [] : [{ ...whole, workflows: "write" as const }]),
@@ -149,6 +154,7 @@ describe("the most each kind of launch's token may hold", () => {
 		expect(within({ contents: "read" }, { contents: "write" })).toBe(true);
 		expect(within({ contents: "write" }, { contents: "read" })).toBe(false);
 		expect(within({ issues: "read" }, { contents: "write" })).toBe(false);
+		expect(within({ contents: "admin" as "write" }, { contents: "write" })).toBe(false);
 	});
 });
 

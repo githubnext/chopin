@@ -61,13 +61,15 @@ export function ceiling(
 	);
 }
 
-/** Whether every permission asked is in `limit`, at or below its level there. */
+/** Whether every permission asked is in `limit`, read or write, at or below its level there. */
 export function within(
 	permissions: AppPermissions,
 	limit: Readonly<Record<string, "read" | "write">>,
 ): boolean {
 	return Object.entries(permissions).every(([name, level]) =>
-		limit[name] === "write" || (level === "read" && limit[name] === "read")
+		level === "read"
+			? limit[name] === "read" || limit[name] === "write"
+			: level === "write" && limit[name] === "write"
 	);
 }
 
