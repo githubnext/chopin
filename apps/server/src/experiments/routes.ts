@@ -2031,7 +2031,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * (or the operator) set and its connector reports, less what it holds that Chopin didn't place
 	 * there (`held`) and what Chopin started there by itself: an investigation runs alone; a build
 	 * takes one of its build slots; and every launch takes its agent's memory and the reserve beside
-	 * it within the machine's memory limit. The connector's own admission still decides last.
+	 * it within the machine's memory limit. A connector that holds a runner's launches under one
+	 * budget (`sharedBudget`: its Planner keeps a floor, and a build or investigation is ended first
+	 * when memory runs out) has them share its memory limit instead: there it runs one Planner and
+	 * its build slots, whatever their sizes. The connector's own admission still decides last.
 	 */
 	function poolRoom(machineId: string, item: PoolItem, placed: readonly PoolItem[]) {
 		// Until a starting process has put back the builds an earlier one left in the line, no build
@@ -2058,8 +2061,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				return false;
 			}
 		}
-		// A connector from before resources sizes nothing: one Planner and its build slots.
-		if (!applied) return item.kind === "run" || !admitted.some(value => value.kind === "planner");
+		// A connector from before resources sizes nothing, and one with a runner's shared budget shares
+		// its limit among them: one Planner and its build slots.
+		if (!applied || applied.sharedBudget) {
+			return item.kind === "run" || !admitted.some(value => value.kind === "planner");
+		}
 		let memory = (value: PoolItem) =>
 			(value.kind === "planner" ? applied.sizes?.planner : applied.sizes?.build)?.memoryMib
 				?? applied.agentMemoryMib;
