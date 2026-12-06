@@ -59,8 +59,42 @@ test("the pool's limits go to the helper, which says what its launches use", asy
 	expect(await helper.pool({ appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 })).toEqual({
 		memoryUsed: 5,
 		launches: 2,
+		sharedBudget: false,
 	});
 	expect(heard).toEqual([{ op: "pool", appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 }]);
+});
+
+test("a pool may ask for one shared budget, which holds only where the helper says so", async () => {
+	let { heard, helper } = pipe(request =>
+		request.op === "pool"
+			? { ok: true, memoryUsed: 5, launches: 2, sharedBudget: true }
+			: { ok: true, compartment: 4, job: "Global\\chopin-launch-0", launcher: "C:\\h.exe" }
+	);
+	let pool = { appId: "chopin-0a1b2c3d", memoryMib: 28_672, sharedBudget: true } as const;
+	expect((await helper.pool(pool)).sharedBudget).toBe(true);
+	let launch = { agentUserName: "E3-M6", appId: "chopin-0a1b2c3d", proxyPort: 53129, secret: "s" };
+	await helper.attach({ ...launch, memoryMib: 4096, cpus: 2, kind: "build" });
+	expect(heard).toEqual([
+		{ op: "pool", ...pool },
+		{ op: "attach", ...launch, memoryMib: 4096, cpus: 2, kind: "build" },
+	]);
+});
+
+test("a build the helper ended because its pool's memory was full is said apart from other ends", async () => {
+	let { helper } = pipe(() => ({
+		ok: true,
+		version: "0.3.0",
+		records: 2,
+		leaving: [],
+		ended: [
+			{ agentUserName: "E3-M6", reason: "The DNS service restarted." },
+			{ agentUserName: "K7-A8", reason: "Stopped for memory.", code: "out-of-memory" },
+		],
+	}));
+	expect([...await helper.ended()]).toEqual([
+		["E3-M6", { reason: "The DNS service restarted.", outOfMemory: false }],
+		["K7-A8", { reason: "Stopped for memory.", outOfMemory: true }],
+	]);
 });
 
 test("a helper older than the one that checks a launch's network can be made is too old, and this one's helper isn't", () => {
