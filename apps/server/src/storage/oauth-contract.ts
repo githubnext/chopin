@@ -279,6 +279,40 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("a pending GitHub refusal refuses approvals while it stands, ending nothing, and ends the person's grants once it is recorded", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let alice = await person(storage);
+				let bob = await person(storage);
+				let client = app();
+				let hers = await connected(storage, alice, client);
+				let his = await connected(storage, bob, client);
+				await storage.githubRefusals.pend(alice.userId, later(MINUTE), "check-failed");
+				expect(await storage.oauth.approve(approval(alice, client.id, later(2 * MINUTE)), client))
+					.toBe(false);
+				expect((await storage.oauth.grant(hers.id))?.endedAt).toBeUndefined();
+				// GitHub took her authorization: she approves apps again.
+				await storage.githubRefusals.settle(alice.userId, later(3 * MINUTE));
+				expect(await storage.oauth.approve(approval(alice, client.id, later(4 * MINUTE)), client))
+					.toBe(true);
+
+				await storage.githubRefusals.pend(alice.userId, later(5 * MINUTE), "check-failed");
+				expect(
+					await storage.githubRefusals.refusePending(alice.userId, later(5 * MINUTE), later(DAY)),
+				).toBe(true);
+				expect((await storage.oauth.grant(hers.id))?.endedAt).toEqual(later(DAY));
+				expect(await storage.oauth.list(alice.userId)).toEqual([]);
+				// As for any recorded refusal, the logins she had then never approve again.
+				await storage.githubRefusals.signedIn(alice.userId, later(2 * DAY));
+				expect(
+					await storage.oauth.approve(approval(alice, client.id, later(2 * DAY + MINUTE)), client),
+				).toBe(false);
+				expect((await storage.oauth.list(bob.userId)).map(found => found.id)).toEqual([his.id]);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("a GitHub refusal refuses approvals in every login the person had, whatever the clocks say", async () => {
 			let storage = await openedStorage(factory);
 			try {

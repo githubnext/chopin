@@ -291,6 +291,11 @@ function setup(config: AuthConfig = CONFIG) {
 	};
 }
 
+/** An answer's status and how long it says to wait before asking again. */
+function held(answer: Response) {
+	return { status: answer.status, retryAfter: answer.headers.get("retry-after") };
+}
+
 const LIST = {
 	jsonrpc: "2.0",
 	id: 1,
@@ -817,6 +822,63 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		// Signing in again later brings nothing back.
 		await storage.githubRefusals.signedIn("U_alice", new Date(clock.now.getTime() + 1));
 		expect(await storage.oauth.list("U_alice")).toEqual([]);
+	});
+
+	it("holds a person's apps while GitHub's refusal of them is pending, and lets them go on once it clears", async () => {
+		let {
+			register,
+			connect,
+			signIn,
+			consent,
+			authorizePath,
+			handle,
+			refresh,
+			mcp,
+			storage,
+			clock,
+		} = setup();
+		let clientId = await register();
+		let tokens = await connect(clientId);
+		// An approval made before the refusal was pending, whose code isn't redeemed yet.
+		let path = authorizePath(clientId, {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let fields = await consent(path, cookie);
+		let approve = () =>
+			handle(
+				"/oauth/authorize",
+				form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+			);
+		let code = new URL((await approve()).headers.get("location")!).searchParams.get("code")!;
+		let redeem = () =>
+			handle(
+				"/oauth/token",
+				form({
+					grant_type: "authorization_code",
+					client_id: clientId,
+					code,
+					code_verifier: VERIFIER,
+					redirect_uri: "http://127.0.0.1:43123/callback",
+					resource: RESOURCE,
+				}),
+			);
+		clock.advance(1_000);
+		await storage.githubRefusals.pend("U_alice", clock.now, "check-failed");
+		let wait = { status: 503, retryAfter: "60" };
+		let refreshed = await refresh(clientId, tokens.refresh_token);
+		expect(held(refreshed)).toEqual(wait);
+		expect((await refreshed.json()).error).toBe("temporarily_unavailable");
+		expect(held(await redeem())).toEqual(wait);
+		expect(held(await mcp(tokens.access_token, LIST))).toEqual(wait);
+		// A new approval waits for GitHub as well, and nothing of theirs ended.
+		let refused = new URL((await approve()).headers.get("location")!).searchParams;
+		expect([refused.get("error"), refused.get("code")]).toEqual(["temporarily_unavailable", null]);
+		expect(await storage.oauth.list("U_alice")).toHaveLength(1);
+
+		clock.advance(1_000);
+		await storage.githubRefusals.settle("U_alice", clock.now);
+		expect((await refresh(clientId, tokens.refresh_token)).status).toBe(200);
+		expect((await mcp(tokens.access_token, LIST)).status).toBe(200);
+		expect((await redeem()).status).toBe(200);
 	});
 
 	it("keeps an app disconnected after the signed-out login's own expiry would have passed", async () => {

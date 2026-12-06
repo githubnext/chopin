@@ -147,7 +147,7 @@ The following rules govern challenges, scopes, approvals, grants, and tokens:
 - **What a grant holds.** One person, one client, the resource `APP_ORIGIN/mcp`, its scopes, and the browser session that approved it. It holds no GitHub token: Chopin reads GitHub for the person with their own Chopin sign-in, so a grant works only while they have one. Its code is stored only as a SHA-256 digest, and its refresh tokens are not stored at all: each is derived from the grant and its generation with a key from `SESSION_ENCRYPTION_KEY`.
 - **Tokens.** An access token (`chopin_at_…`) lasts an hour, names its grant, its audience, and its scopes, and is signed with a key of that audience alone, so a token issued for another resource never verifies at `/mcp`. Each use reads its grant again, so a revoked grant's tokens stop at once. A token is never passed on to GitHub.
 - **Refresh tokens rotate.** Each refresh issues the next one. A client that lost the answer may send the previous one again within 60 seconds and gets the same successor. Any older token, or the previous one later than that, ends the grant, because only a stolen copy or a client that lost track sends it.
-- **A grant ends** when the client revokes it, when the browser session that approved it signs out, when GitHub refuses the person's authorization (with the refusal, in one write), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant.
+- **A grant ends** when the client revokes it, when the browser session that approved it signs out, when GitHub refuses the person's authorization (with the refusal, in one write), after 30 days unused, 90 days after approval, or at its next refresh once the deployment has moved to another origin (`APP_ORIGIN`). A login's own 30-day expiry ends no grant. While a refusal of the person is pending, a grant waits instead of ending (see [Pending refusals](#pending-refusals)).
 - **Registrations store nothing.** Anyone may register a client, so the client ID itself carries the registered name and redirect URIs, signed with a key from `SESSION_ENCRYPTION_KEY`, and a client is stored only when a person first approves it. A stored client unused for 90 days is forgotten. Every OAuth request body is read no further than 16 KiB and for at most 10 seconds, at most 32 at once in each process (`503` with `Retry-After` beyond that), and each process takes at most 600 registrations a minute (`429`). Fairness between sources belongs to a trusted ingress in front of Chopin: Chopin reads no forwarded address.
 
 ### Launch tokens by token exchange
@@ -230,7 +230,8 @@ A graceful restart rarely leaves a spent refresh token behind: the stopping proc
 When Chopin can't tell whether GitHub refused a person, it records a pending refusal for them in `github_refusals`, with when it began and why. While the refusal is pending:
 
 - Chopin mints no new token for the person's work on machines: launch MCP tokens and GitHub tokens are refused with `503` and a message that GitHub couldn't confirm the person's authorization. Connectors ask again later.
-- Tokens minted before keep working until they're renewed, and the person's browser sign-ins keep working.
+- MCP apps the person connected with OAuth wait as well. Approving a new app answers `temporarily_unavailable`. The token endpoint answers `503` `temporarily_unavailable` with `Retry-After: 60` for a code or a refresh token, never `invalid_grant`, so the app keeps its refresh token. `/mcp` answers `503` with `Retry-After: 60` for the person's access tokens.
+- Nothing ends while the refusal is pending: the person's browser sign-ins keep working, launch tokens minted before keep working until they're renewed, and the person's OAuth grants work again once the pending refusal is cleared.
 
 Every 5 minutes, the server that holds the writer lease asks GitHub again about each person with a pending refusal. It waits longer each time GitHub can't say, from 5 minutes up to 1 hour. A sign-in whose access token has less than 5 minutes left is refreshed to ask, as its next use would be.
 
@@ -239,6 +240,8 @@ The following events end a pending refusal:
 - **The person's authorization stands:** GitHub accepts the access token of one of their sign-ins, GitHub refreshes one of their sign-ins, or the person signs in again. The pending refusal is cleared.
 - **GitHub refused the person:** GitHub accepts none of their tokens. The refusal is recorded, as described in [When GitHub refuses a token refresh](#when-github-refuses-a-token-refresh).
 - **No answer for 24 hours:** the refusal is recorded, and the person signs in again to go on.
+
+A refusal recorded from a pending one does what any recorded refusal does, in the same write: it ends every OAuth grant of the person, and no login they have then approves an app again.
 
 A check that GitHub answers just before the person revokes the App can still clear a pending refusal. Chopin then learns of the revocation the next time one of the person's sign-ins is refreshed, as it does for any revocation.
 

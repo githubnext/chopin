@@ -105,8 +105,8 @@ export class PostgresOAuthStore implements OAuthStore {
 	approve(value: OAuthGrantRecord, client: OAuthClientRecord) {
 		return this.run("store an OAuth grant", () =>
 			this.sql.begin(async sql => {
-				// The person's row orders an approval with a GitHub refusal of them, and the login's
-				// row with its sign-out: whichever comes second sees the first.
+				// The person's row orders an approval with a GitHub refusal of them, recorded or pending,
+				// and the login's row with its sign-out: whichever comes second sees the first.
 				let [person] = await sql<{ id: string }[]>`
 					SELECT id FROM users WHERE id = ${value.userId} FOR UPDATE
 				`;
@@ -119,13 +119,15 @@ export class PostgresOAuthStore implements OAuthStore {
 				`;
 				if (!login) return false;
 				// A login signed out of, or one the person had when GitHub refused them, can't approve,
-				// even once a later sign-in has lifted the refusal.
+				// even once a later sign-in has lifted the refusal; nor can any while a refusal of them is
+				// pending (`GitHubRefusalStore.pend`).
 				let [blocked] = await sql<{ blocked: boolean }[]>`
 					SELECT EXISTS (
 						SELECT 1 FROM oauth_sign_outs WHERE session_id = ${value.sessionId}
 					) OR EXISTS (
 						SELECT 1 FROM github_refusals
-						WHERE user_id = ${value.userId} AND refused_at IS NOT NULL
+						WHERE user_id = ${value.userId}
+							AND (refused_at IS NOT NULL OR pending_since IS NOT NULL)
 					) AS blocked
 				`;
 				if (blocked!.blocked) return false;

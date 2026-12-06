@@ -42,9 +42,10 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		this.deps.endGrants(userId, at);
 		return true;
 	}
-	/** Whether GitHub's refusal of the person stands, read at once. */
-	refusedNow(userId: string): boolean {
-		return !!this.#people.get(userId)?.refusedAt;
+	/** Whether GitHub's refusal of the person stands or is pending, read at once. */
+	withheldNow(userId: string): boolean {
+		let person = this.#people.get(userId);
+		return !!person?.refusedAt || !!person?.pending;
 	}
 	/** `refusedAt`, read at once, for a check and a change made in one step. */
 	refusedAtNow(userId: string): Date | undefined {
@@ -125,6 +126,7 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let { pending, ...person } = this.#people.get(userId) ?? {};
 		if (!pending || pending.since.getTime() !== since.getTime()) return false;
 		this.#people.set(userId, { ...person, refusedAt: new Date(at) });
+		this.deps.endGrants(userId, at);
 		return true;
 	}
 	async pendingPeople() {

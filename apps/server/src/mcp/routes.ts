@@ -3,6 +3,7 @@ import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { claimsMcpToken } from "../experiments/mcp-token";
 import { BASELINE } from "../oauth/scopes";
+import { AuthorizationPending, PENDING_RETRY_S } from "../oauth/server";
 import { claimsAccessToken } from "../oauth/tokens";
 import { GitHubError } from "../github/client";
 import { BEARER, hosted } from "./hosted";
@@ -13,6 +14,13 @@ import type { HostedCallbacks, ImplementationPersistence } from "./hosted";
 
 function failure(err: unknown): Response {
 	if (err instanceof AdmissionDenied) return new Response("forbidden", { status: 403 });
+	// The person's token stays good; GitHub's answer about them isn't in yet.
+	if (err instanceof AuthorizationPending) {
+		return new Response(err.message, {
+			status: 503,
+			headers: { "retry-after": String(PENDING_RETRY_S) },
+		});
+	}
 	if (err instanceof GitHubError) {
 		if (err.status === 401) return new Response("unauthorized", { status: 401 });
 		if (err.status === 429 || err.status >= 500) {

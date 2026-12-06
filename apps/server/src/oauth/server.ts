@@ -147,6 +147,30 @@ function exchangeRefused(refused: ExchangeRefusal): Response {
 	);
 }
 
+/**
+ * GitHub couldn't yet confirm whether the person still authorizes Chopin (a pending refusal,
+ * `GitHubRefusalStore.pend`): nothing is approved, minted or served on their word until it does.
+ */
+export class AuthorizationPending extends Error {
+	constructor() {
+		super("GitHub couldn't confirm this person's authorization of Chopin just now");
+	}
+}
+
+/** How long a client waits before it asks again while a person's refusal is pending. */
+export const PENDING_RETRY_S = 60;
+
+/** The token endpoint's answer while the grant's person's refusal is pending: try again later. */
+function pendingAnswer(): Response {
+	let response = oauthError(
+		"temporarily_unavailable",
+		"GitHub couldn't confirm your authorization of Chopin just now. Try again in a few minutes.",
+		503,
+	);
+	response.headers.set("retry-after", String(PENDING_RETRY_S));
+	return response;
+}
+
 /** Metadata anyone may read, from any page. */
 function metadata(value: unknown): Response {
 	return Response.json(value, {
@@ -350,10 +374,20 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 			&& now.getTime() - grant.createdAt.getTime() < OAUTH_GRANT_MAX_MS;
 	}
 
-	/** The login a grant's person acts through, while they have one and GitHub hasn't refused them. */
+	/**
+	 * The login a grant's person acts through, while they have one and GitHub hasn't refused them.
+	 * Throws `AuthorizationPending` while their refusal is pending.
+	 */
 	async function login(userId: string): Promise<AuthenticatedSession | undefined> {
-		if (await storage.githubRefusals.refusedAt(userId)) return undefined;
+		let status = await storage.githubRefusals.status(userId);
+		if (status.refusedAt) return undefined;
+		if (status.pending) throw new AuthorizationPending();
 		return sessions.forUser(userId);
+	}
+
+	/** Whether GitHub's answer about the person's authorization is pending. */
+	async function pending(userId: string): Promise<boolean> {
+		return !!(await storage.githubRefusals.status(userId)).pending;
 	}
 
 	function consentToken(sessionId: string, authorization: Authorization): string {
@@ -832,6 +866,15 @@ ${
 			usedAt: now,
 		});
 		if (!stored) {
+			// GitHub couldn't confirm the person yet: a later try can succeed (RFC 6749 4.1.2.1).
+			if (await pending(authenticated.user.id)) {
+				return answer(authorization.redirectUri, {
+					error: "temporarily_unavailable",
+					error_description:
+						"GitHub couldn't confirm your authorization of Chopin just now. Try again in a few minutes.",
+					state: authorization.state,
+				});
+			}
 			// The login signed out, or GitHub refused the person, while this approval was recorded.
 			return answer(authorization.redirectUri, {
 				error: "access_denied",
@@ -906,6 +949,9 @@ ${
 			return oauthError("invalid_grant", "The code was already used");
 		}
 		if (grant.codeExpiresAt <= now) return oauthError("invalid_grant", "The code has expired");
+		// Nothing is minted while GitHub's answer about the person is pending; the code stays good
+		// until it expires.
+		if (await pending(grant.userId)) return pendingAnswer();
 		if (!await storage.oauth.redeem(grant.id, now)) {
 			await storage.oauth.revoke(grant.id, now);
 			return oauthError("invalid_grant", "The code was already used");
@@ -952,6 +998,9 @@ ${
 				if (claims.generation < grant.generation) await storage.oauth.revoke(grant.id, now);
 				return oauthError("invalid_grant", "The refresh token was already used");
 			}
+			// Nothing is minted while GitHub's answer about the person is pending, and the client keeps
+			// its refresh token to ask again: never invalid_grant for this.
+			if (await pending(grant.userId)) return pendingAnswer();
 			if (claims.generation === grant.generation - 1) {
 				let rotatedAt = grant.rotatedAt?.getTime() ?? 0;
 				if (now.getTime() - rotatedAt > REFRESH_GRACE_MS) {

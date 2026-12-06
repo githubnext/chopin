@@ -50,8 +50,8 @@ export class MemoryOAuthStore implements OAuthStore {
 			logins: (userId: string) => string[];
 			/** Whether a login is still stored, expired or not. */
 			loginKept: (sessionId: string) => boolean;
-			/** Whether GitHub's refusal of the person stands. */
-			refused: (userId: string) => boolean;
+			/** Whether GitHub's refusal of the person stands or is pending. */
+			withheld: (userId: string) => boolean;
 		},
 	) {}
 
@@ -72,7 +72,7 @@ export class MemoryOAuthStore implements OAuthStore {
 		if (
 			!this.deps.loginLive(value.sessionId, value.userId, value.createdAt)
 			|| this.#signOuts.has(value.sessionId)
-			|| this.deps.refused(value.userId)
+			|| this.deps.withheld(value.userId)
 		) return false;
 		let stored = this.#clients.get(registered.id);
 		if (!stored) this.#clients.set(registered.id, client(registered));

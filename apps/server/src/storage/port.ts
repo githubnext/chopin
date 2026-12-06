@@ -950,7 +950,9 @@ export interface GitHubRefusalStore {
 	 * Chopin couldn't tell whether GitHub refused them, for `cause`, from what it asked at `at`:
 	 * recorded as pending, unless they are refused, one is pending already, which stands, or they
 	 * signed in, or GitHub was found taking their authorization (`settle`), after `at`. With `lease`,
-	 * only while that lease is held; past it, it records nothing and throws unavailable.
+	 * only while that lease is held; past it, it records nothing and throws unavailable. While it is
+	 * pending, no app is approved for them (`OAuthStore.approve`), ordered with an approval as a
+	 * refusal is.
 	 */
 	pend(userId: string, at: Date, cause: string, lease?: Lease): Promise<void>;
 	/** Their pending refusal: since when, and why. */
@@ -972,7 +974,9 @@ export interface GitHubRefusalStore {
 	/**
 	 * Records GitHub refusing them at `at` in place of their pending refusal begun at `since`, if that
 	 * one is still pending: true where it was. With `lease`, only while that lease is held, checked in
-	 * the same transaction; past it, nothing changes and it throws unavailable.
+	 * the same transaction; past it, nothing changes and it throws unavailable. As `refuse`, it ends
+	 * every OAuth grant of theirs and refuses app approvals in every login they have, in the same
+	 * write.
 	 */
 	refusePending(userId: string, since: Date, at: Date, lease?: Lease): Promise<boolean>;
 }
@@ -1284,9 +1288,10 @@ export interface OAuthStore {
 	/**
 	 * Stores a grant whose code is not redeemed yet (`generation` 0), and its client unless stored
 	 * already, in one write that is ordered with `signOut` of its approving login and with a GitHub
-	 * refusal of its person: it stores nothing, and returns false, once that login has signed out,
-	 * has expired or is gone, while GitHub's refusal of the person stands, or when the login was one
-	 * the person had when GitHub refused them, even if a later sign-in has lifted the refusal.
+	 * refusal of its person, recorded or pending: it stores nothing, and returns false, once that
+	 * login has signed out, has expired or is gone, while GitHub's refusal of the person stands or is
+	 * pending, or when the login was one the person had when GitHub refused them, even if a later
+	 * sign-in has lifted the refusal.
 	 */
 	approve(grant: OAuthGrantRecord, client: OAuthClientRecord): Promise<boolean>;
 	grant(id: string): Promise<OAuthGrantRecord | undefined>;
