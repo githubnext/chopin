@@ -614,6 +614,12 @@ export type SnapshotState = {
 	 * Chopin recorded it. The next wake restores it and records it again as the next generation.
 	 */
 	rollback?: { record: SnapshotGeneration };
+	/**
+	 * The chain's saved files are sealed under the document's data key: set when it starts while
+	 * snapshot encryption is on. A chain whose saved files are sealed otherwise than encryption is now
+	 * can't be restored.
+	 */
+	sealed?: true;
 	loss?: {
 		at: number;
 		turn?: string;

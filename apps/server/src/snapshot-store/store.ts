@@ -174,6 +174,9 @@ type Listed = {
 type Fetch = (input: string, init?: BunFetchRequestInit) => Promise<Response>;
 
 /** An answer, its body read whole, or only its first `cap` bytes and more (`whole: false`) when asked. */
+/** Documents a sweep kept every file of, as it couldn't read their manifests, by ID. */
+export type UnreadableDocuments = { keyUnavailable: string[]; unopened: string[] };
+
 /** A document's data key that couldn't be had now: its collection keeps everything. */
 const NO_KEY = Symbol("no data key");
 
@@ -258,6 +261,10 @@ export class SnapshotStore {
 	#logged: string | undefined;
 	#keyEnds = 0;
 	#asking: Promise<DelegationKey> | undefined;
+	/** The documents this sweep couldn't read under their data keys, until it ends. */
+	#unreadable: UnreadableDocuments = { keyUnavailable: [], unopened: [] };
+	/** What the last sweep that read documents' manifests couldn't read, and when it ended. */
+	#lastUnreadable: (UnreadableDocuments & { measuredAt: number }) | undefined;
 	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
 	#probed = new Map<string, number>();
 	#probing = new Set<string>();
@@ -500,6 +507,7 @@ export class SnapshotStore {
 			}
 		}
 		let failed: unknown;
+		this.#unreadable = { keyUnavailable: [], unopened: [] };
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
 			if (top === `${PROBE}/`) {
 				let { blobs, sound } = await this.#list(token, top);
@@ -543,6 +551,7 @@ export class SnapshotStore {
 				}
 			}
 		}
+		this.#tellUnreadable(now);
 		if (failed !== undefined) {
 			// A collection left unfinished is finished a minute later; a refusal waits for the next hour.
 			if (!(failed instanceof SnapshotDeleteRefused)) this.#nextSweep = now + UNFINISHED_RETRY_MS;
@@ -550,6 +559,34 @@ export class SnapshotStore {
 		}
 		this.#logged = undefined;
 		return deleted;
+	}
+
+	/**
+	 * With snapshot encryption on, the documents the last sweep kept every file of because it couldn't
+	 * read their manifests: whose data key it couldn't have then, and whose manifest their key doesn't
+	 * open. By document ID alone. None before the first sweep, or without encryption.
+	 */
+	unreadable(): (UnreadableDocuments & { measuredAt: number }) | undefined {
+		return this.#lastUnreadable;
+	}
+
+	/** Keeps what this sweep couldn't read, and says it in one line of the server's log. */
+	#tellUnreadable(now: number) {
+		if (!this.options.documentKey) return;
+		let { keyUnavailable, unopened } = this.#unreadable;
+		this.#lastUnreadable = { keyUnavailable, unopened, measuredAt: now };
+		if (!keyUnavailable.length && !unopened.length) return;
+		let documents = (count: number) => `${count} document${count === 1 ? "" : "s"}`;
+		let named = (ids: string[]) => ids.length ? ` (${ids.join(", ")})` : "";
+		console.warn(
+			`chopin: the snapshot store's cleanup kept every saved file of ${
+				documents(keyUnavailable.length + unopened.length)
+			} it couldn't read: ${documents(keyUnavailable.length)} whose data key it couldn't open now${
+				named(keyUnavailable)
+			}, ${documents(unopened.length)} with a manifest their data key doesn't open${
+				named(unopened)
+			}`,
+		);
 	}
 
 	/**
@@ -661,7 +698,15 @@ export class SnapshotStore {
 		for (let generation of begun.generations) {
 			let key = `manifests/${generation.snapshotId}.json`;
 			let text = await manifest.read(key);
-			if (text === undefined || text === NO_KEY) return undefined;
+			if (text === NO_KEY) {
+				this.#unreadable.keyUnavailable.push(segments[1]!);
+				return undefined;
+			}
+			if (text === undefined) return undefined;
+			if (!text.length && this.options.documentKey) {
+				this.#unreadable.unopened.push(segments[1]!);
+				return undefined;
+			}
 			let sha = createHash("sha256").update(text).digest("hex");
 			let names = text.length && sha === generation.manifestSha256
 				? manifestNames(text.toString("utf8"))
@@ -681,7 +726,10 @@ export class SnapshotStore {
 		if (manifestKey === undefined) return undefined;
 		keep.add(manifestKey);
 		let text = await manifest.read(manifestKey);
-		if (text === NO_KEY) return undefined;
+		if (text === NO_KEY) {
+			this.#unreadable.keyUnavailable.push(segments[1]!);
+			return undefined;
+		}
 		for (
 			let name of (text === undefined ? undefined : manifestNames(text.toString("utf8"))) ?? []
 		) {
