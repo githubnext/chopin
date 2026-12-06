@@ -313,15 +313,25 @@ export class RepositoryStores {
 			let renewed = await this.#renewed(record, launch.slot, key);
 			if (!renewed) continue;
 			let login = await this.#login(renewed);
-			// The run moved while this login was made, renewed or opened: it ends again, its own role
-			// at the revision this ask wrote alone, and nothing of it is handed out.
-			if (launch.slot.kind === "run" && !await launch.current?.()) {
-				await this.#serial(renewed.role, () => this.#drop(renewed, { exact: true }));
-				throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
-			}
+			if (launch.slot.kind === "run") await this.#handedOut(launch, renewed);
 			return login;
 		}
 		throw new MachineStoreRefusal("this launch's database login kept changing; try again");
+	}
+
+	/**
+	 * The last check before a run's login is handed out, nothing read after it. If the run moved while
+	 * this ask made, renewed or opened its login, or the check fails, that login ends, only at the
+	 * revision this ask wrote, and nothing of it is handed out.
+	 */
+	async #handedOut(launch: RepositoryLaunch, written: StoredRepositoryLogin) {
+		let here = false;
+		try {
+			here = !!await launch.current?.();
+		} finally {
+			if (!here) await this.#serial(written.role, () => this.#drop(written, { exact: true }));
+		}
+		if (!here) throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 	}
 
 	/** Refuses a run's ask unless the run is on the asking machine now (`RepositoryLaunch.current`). */
