@@ -448,3 +448,81 @@ test("asks that come while one is being written take one write, at the latest ti
 		await Service.close(room.plan);
 	}
 });
+
+test("a lease refused at once leaves no write behind: the next ask writes again", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let refused = true;
+		let writes = 0;
+		let store = room.storage.systemInstructions;
+		let allow = store.allow.bind(store);
+		store.allow = async (lease, channelId, at) => {
+			writes++;
+			return await allow(lease, channelId, at);
+		};
+		let quiet = console.error;
+		console.error = () => {};
+		let queue = new PendingSystemInstructions({
+			store,
+			lease: () => {
+				if (refused) throw new Error("storage lease writer is no longer held");
+				return room.lease;
+			},
+			now: () => new Date(10_000),
+			available: async () => false,
+			deliver: async () => "done",
+		});
+		try {
+			await expect(queue.allow(room.channel.id, new Date(10_001))).rejects.toThrow(
+				"no longer held",
+			);
+		} finally {
+			console.error = quiet;
+		}
+		refused = false;
+		await queue.allow(room.channel.id, new Date(10_002));
+		expect(writes).toBe(1);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
+test("actions that end while the write they asked in is held hand their instructions on with one resume", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let held = Promise.withResolvers<void>();
+		let store = room.storage.systemInstructions;
+		let allow = store.allow.bind(store);
+		let first = true;
+		store.allow = async (lease, channelId, at) => {
+			if (first) {
+				first = false;
+				await held.promise;
+			}
+			return await allow(lease, channelId, at);
+		};
+		let looked = 0;
+		let queue = new PendingSystemInstructions({
+			store,
+			lease: () => room.lease,
+			now: () => new Date(10_000),
+			available: async () => {
+				looked++;
+				return false;
+			},
+			deliver: async () => "done",
+		});
+		let id = room.channel.id;
+		await Promise.all(
+			[1, 2, 3, 4, 5].map(step =>
+				queue.during(async requested => requested(id, new Date(10_000 + step)))
+			),
+		);
+		expect(looked).toBe(0);
+		held.resolve();
+		await Bun.sleep(20);
+		expect(looked).toBe(1);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
