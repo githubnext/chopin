@@ -235,7 +235,8 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, operators, refusing: _refusing, attestation, oauth, snapshotImages, ...rest } = extra;
+	let { allowed, operators, refusing: _refusing, attestation, oauth, snapshotImages, ...rest } =
+		extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -886,10 +887,12 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					crypto.randomUUID(),
 					60_000,
 				);
+				let scalerId: string | undefined;
 				try {
 					let keys = await snapshotPairing(fixture);
 					let context = await setup({ storage, lease }, keys.config);
 					let controller = await scaler(context);
+					scalerId = controller.id;
 					let name = crypto.randomUUID();
 					let firstVm = crypto.randomUUID();
 					let first = await snapshotMachine(
@@ -923,6 +926,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					`;
 					expect(kept?.superseded).toBe(resourceId);
 				} finally {
+					if (scalerId) await storage.pool.revokeScalerToken(scalerId, new Date());
 					if (lease) await storage.leases.release(lease);
 				}
 			} finally {
