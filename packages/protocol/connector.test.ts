@@ -67,6 +67,19 @@ test("a Linux pool machine runs each agent in an MXC sandbox of its own, which t
 	expect(runsAgentsApart({ engine: "mxc" })).toBe(true);
 });
 
+test("a Linux pool machine that runs each agent in a virtual machine of its own takes work as a microVM does", () => {
+	expect(sandboxLabel({ engine: "vm" })).toBe(
+		"Each agent in its own virtual machine, with its own disk, memory and network",
+	);
+	expect(parseSandboxReport(headers({ [CONNECTOR_SANDBOX_HEADER]: "vm" }))).toEqual({
+		engine: "vm",
+	});
+	expect(runsAgentsApart({ engine: "vm" })).toBe(true);
+	// A name like it is no engine.
+	expect(parseSandboxReport(headers({ [CONNECTOR_SANDBOX_HEADER]: "VM" }))).toBeUndefined();
+	expect(parseSandboxReport(headers({ [CONNECTOR_SANDBOX_HEADER]: "vmm" }))).toBeUndefined();
+});
+
 test("a machine that can't run agents says why and the one fix", () => {
 	let report = {
 		engine: "none" as const,
