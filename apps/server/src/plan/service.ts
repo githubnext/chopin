@@ -150,7 +150,7 @@ export type Backend = {
 	onDocumentPersisted?: (target: DocumentTarget) => void;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
 	/** A build reached a terminal state after its stop was persisted. */
-	onBuildStopped?: (channelId: string) => void;
+	onBuildStopped?: (channelId: string, buildId: string) => void;
 	/** A document's editing lock was released and announced. */
 	onEditingUnlocked?: (channelId: string) => void;
 	/**

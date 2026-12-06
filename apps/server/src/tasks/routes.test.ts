@@ -2732,7 +2732,7 @@ async function rebuildQueued(
 async function deliveredLive() {
 	let context = await setup();
 	let stopped: string[] = [];
-	context.plan.persistence.onBuildStopped = id => stopped.push(id);
+	context.plan.persistence.onBuildStopped = (id, buildId) => stopped.push(`${id} ${buildId}`);
 	let connection = await paired(context);
 	let built = await (await context.call(context.path, {
 		planRevision: 0,
@@ -2895,7 +2895,7 @@ test("a rebuild never pushes to a pull request a person closed, and names the do
 });
 
 test("report_rebuild appends a completed version, records commits and advances the base", async () => {
-	let { context, connection, rebuild, target, stopped } = await rebuilding();
+	let { context, connection, built, rebuild, target, stopped } = await rebuilding();
 	let closed = false;
 	try {
 		expect((await edit(context.plan, "An edit during the rebuild.")).ok).toBe(true);
@@ -2932,7 +2932,8 @@ test("report_rebuild appends a completed version, records commits and advances t
 		});
 		expect(plan.live!.target).toBeUndefined();
 		expect(plan.builds.at(-1)!.state).toBe("stopped");
-		expect(stopped).toEqual([plan.id, plan.id]);
+		// Each build's own stop, the build first, then its rebuild.
+		expect(stopped).toEqual([`${plan.id} ${built.id}`, `${plan.id} ${rebuild.build.id}`]);
 		expect(
 			await tool(context, connection.token, "report_implementation_build", {
 				id: rebuild.build.id,

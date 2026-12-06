@@ -25,13 +25,26 @@ export function fail(code: string, message = code): never {
 	throw new ExperimentError(code, message);
 }
 
+/** The states in which an investigation's run is under way, and may hold credentials. */
+const RUNNING = new Set<InvestigationState>(["queued", "running", "publishing"]);
+
 export class Experiments {
+	/**
+	 * `ended` hears of each investigation whose run this process ended, as the write that ended it
+	 * returns: from queued, running or publishing to any other state.
+	 */
 	constructor(
 		readonly store: ExperimentStore,
 		private lease: () => Lease,
 		private changed: (documentId: string) => void = () => {},
 		private now = () => Date.now(),
+		private ended: (id: string) => void = () => {},
 	) {}
+	#saved(before: Investigation, after: Investigation) {
+		if (RUNNING.has(before.state) && !RUNNING.has(after.state)) this.ended(after.id);
+		this.changed(after.documentId);
+		if (after.childId) this.changed(after.childId);
+	}
 	async create(
 		documentId: string,
 		requester: string,
@@ -94,8 +107,7 @@ export class Experiments {
 			value.revision++;
 			value.updatedAt = this.now();
 			if (await this.store.save(value, current.revision, this.lease())) {
-				this.changed(value.documentId);
-				if (value.childId) this.changed(value.childId);
+				this.#saved(current, value);
 				return value;
 			}
 		}
@@ -179,7 +191,7 @@ export class Experiments {
 			// A spike lands only as its inline callout; it never becomes a child document.
 			if (value.spike) {
 				if (!await this.store.save(value, current.revision, this.lease())) continue;
-				this.changed(value.documentId);
+				this.#saved(current, value);
 				return value;
 			}
 			let document = investigationDocument(value.id, value.brief, result);
@@ -189,8 +201,7 @@ export class Experiments {
 				now: new Date(value.updatedAt),
 			}, this.lease());
 			if (saved) {
-				this.changed(saved.documentId);
-				if (saved.childId) this.changed(saved.childId);
+				this.#saved(current, saved);
 				return saved;
 			}
 		}
