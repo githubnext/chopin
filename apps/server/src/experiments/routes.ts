@@ -3232,6 +3232,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function settleRunners() {
 		for (let [machineId, state] of Array.from(runners())) {
 			let building = builderOf(state);
+			// A builder spent, gone or never leased has no lease left to read.
+			if (building === undefined) builderChecks.delete(machineId);
 			if (
 				building !== undefined && (
 					builderDue(state, auth.clock().getTime())
