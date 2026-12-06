@@ -468,9 +468,15 @@ export function resourcePool(options: {
 /**
  * What `resourcesWords` adds of each launch's own share of the pool, where the machine gives each
  * one: the Planner's floor of the `limitMib`, and which goes first when memory runs out; or why a
- * launch has none now. Nothing where the machine gives none.
+ * launch has none now. Nothing where the machine gives none. On Windows, the session helper's job
+ * limits keep the floor and end a build first, which nothing in a launch can change; on Linux, the
+ * kernel reclaims a Planner's floor last and ends a build first by its out-of-memory score.
  */
-export function sharesWords(shares: { own: boolean; why?: string } | undefined, limitMib: number) {
+export function sharesWords(
+	shares: { own: boolean; why?: string } | undefined,
+	limitMib: number,
+	platform: NodeJS.Platform = process.platform,
+) {
 	if (!shares) return "";
 	if (!shares.own) {
 		return ` Launches have no share of their own in it now, so a build isn't stopped before its Planner if memory runs out: ${
@@ -478,6 +484,11 @@ export function sharesWords(shares: { own: boolean; why?: string } | undefined, 
 		}.`;
 	}
 	let floor = Math.min(PLANNER_FLOOR_BYTES / MIB, Math.floor(limitMib / 4));
+	if (platform === "win32") {
+		return ` Each launch has its own share of it: a Planner keeps at least ${
+			gib(floor)
+		}, and a build is stopped first if memory runs out.`;
+	}
 	return ` Each launch has its own share of it: a Planner's first ${
 		gib(floor)
 	} are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.`;
