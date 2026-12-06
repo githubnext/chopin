@@ -224,6 +224,7 @@ export function registerAuthRoutes(
 			origin: config.origin,
 			previousOrigins: config.previousOrigins,
 			clientId: config.clientId,
+			...(config.credentialVault ? { vault: config.credentialVault } : {}),
 		},
 		refresh: refreshToken =>
 			github.refresh({

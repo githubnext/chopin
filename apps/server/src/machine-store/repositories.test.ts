@@ -13,8 +13,11 @@ import {
 } from "./repositories";
 import { runnerKey } from "../experiments/runner-key";
 import { storedMachineMay } from "../testing/machine-may";
+import { StorageError } from "../storage/errors";
+import { MachineStoreRefusal } from "./server";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
+import type { CredentialVault } from "../auth/sealing";
 
 const KEY = new Uint8Array(32).fill(7);
 const MINUTE = 60_000;
@@ -385,6 +388,49 @@ describe("repository database logins", () => {
 		expect(renewed.login).toBe(first.login);
 		expect(renewed.password).toBe(first.password);
 		expect(server.admits(first.login, first.password, database, now())).toBe(true);
+	});
+
+	test("give a launch its login sealed under Key Vault from any process, and never refuse it for good while Key Vault can't open it", async () => {
+		let { storage, server, paired, launch, now, lease } = await setup();
+		let state = { up: true, kept: new Map<string, Uint8Array>() };
+		let key: CredentialVault["key"] = {
+			wrap: async (_algorithm, dataKey) => {
+				if (!state.up) throw new Error("Key Vault refused");
+				let handle = crypto.getRandomValues(new Uint8Array(16));
+				state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: "https://chopin.vault.azure.net/keys/credentials/v1", value: handle };
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => {
+				if (!state.up) throw new Error("Key Vault refused");
+				return { keyId, value: state.kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+			},
+		};
+		/** A server process: each keeps the data keys it unwrapped, so each new one asks Key Vault. */
+		let process = () =>
+			new RepositoryStores({
+				storage,
+				lease: () => lease,
+				machineMay: storedMachineMay(storage.machines),
+				server,
+				key: KEY,
+				vault: { key, seal: "key-vault" },
+				clock: now,
+				live: async () => true,
+			});
+		let laptop = await paired("doc-1");
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let first = await process().open(planner);
+		state.up = false;
+		let down = await process().open(planner).catch(err => err);
+		expect(down).toBeInstanceOf(StorageError);
+		expect(down).not.toBeInstanceOf(MachineStoreRefusal);
+		expect((down as StorageError).failure).toBe("unavailable");
+		expect(server.admits(first.login, first.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+		state.up = true;
+		let again = await process().open(planner);
+		expect([again.login, again.password]).toEqual([first.login, first.password]);
 	});
 
 	test("drop no login's role for its deadline alone until Chopin has run a while, as its launches ask again once it is back", async () => {

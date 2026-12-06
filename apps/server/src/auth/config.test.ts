@@ -211,6 +211,54 @@ describe("the GitHub App's own key", () => {
 	});
 });
 
+/** Takes CREDENTIAL_KEY_VAULT_KEY and CREDENTIAL_SEAL out of the environment. */
+function clearCredentialVault() {
+	delete process.env.CREDENTIAL_KEY_VAULT_KEY;
+	delete process.env.CREDENTIAL_SEAL;
+}
+
+describe("CREDENTIAL_KEY_VAULT_KEY and CREDENTIAL_SEAL", () => {
+	const KEY = "https://chopin-prod.vault.azure.net/keys/credentials";
+	let clear = clearCredentialVault;
+
+	test("are optional: without them no credential is sealed under Key Vault", () => {
+		clear();
+		base();
+		expect(loadAuth(8787, "127.0.0.1").credentialVault).toBeUndefined();
+		clear();
+	});
+
+	test("name the key, and seal new credentials under it only once CREDENTIAL_SEAL=key-vault", () => {
+		clear();
+		base({ CREDENTIAL_KEY_VAULT_KEY: KEY });
+		expect(loadAuth(8787, "127.0.0.1").credentialVault?.seal).toBe("local");
+		base({ CREDENTIAL_KEY_VAULT_KEY: KEY, CREDENTIAL_SEAL: "key-vault" });
+		expect(loadAuth(8787, "127.0.0.1").credentialVault?.seal).toBe("key-vault");
+		clear();
+	});
+
+	test("refuse what can't work, naming the setting to change", () => {
+		for (
+			let [values, message] of [
+				[{ CREDENTIAL_SEAL: "vault" }, "CREDENTIAL_SEAL must be local or key-vault"],
+				[
+					{ CREDENTIAL_SEAL: "key-vault" },
+					"CREDENTIAL_SEAL=key-vault needs CREDENTIAL_KEY_VAULT_KEY, the Key Vault key to seal stored credentials under. Set it, or set CREDENTIAL_SEAL=local",
+				],
+				[
+					{ CREDENTIAL_KEY_VAULT_KEY: "https://example.com/keys/credentials" },
+					"CREDENTIAL_KEY_VAULT_KEY must be a Key Vault key identifier, such as https://<vault>.vault.azure.net/keys/<name>/<version>",
+				],
+			] as [Record<string, string>, string][]
+		) {
+			clear();
+			base(values);
+			expect(() => loadAuth(8787, "127.0.0.1")).toThrow(message);
+		}
+		clear();
+	});
+});
+
 describe("pool machines' Azure attestation", () => {
 	const TENANT = "11111111-2222-3333-4444-555555555555";
 	const RG = "/subscriptions/sub-1/resourceGroups/Pool-RG";

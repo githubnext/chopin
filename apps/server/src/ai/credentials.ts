@@ -8,7 +8,8 @@ import {
 
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
-import { decrypted, encrypted, imported, signedOutSince } from "../auth/session";
+import { imported, signedOutSince } from "../auth/session";
+import { CredentialKeyUnavailable, CredentialSealer } from "../auth/sealing";
 import { WriterLeaseLost } from "../storage/errors";
 import {
 	COPILOT_ANSWER_MS,
@@ -30,6 +31,7 @@ import {
 	SUBSCRIPTION_NAMES,
 } from "./subscriptions";
 
+import type { CredentialVault } from "../auth/sealing";
 import type {
 	AiCredentialSummary,
 	AiProvider,
@@ -384,6 +386,8 @@ export type AiCredentialsOptions = {
 	machineMay: MachineMay;
 	/** The deployment's SESSION_ENCRYPTION_KEY, from which this store's own key is derived. */
 	key: Uint8Array;
+	/** The Key Vault key AI accounts' keys and tokens are sealed under (CREDENTIAL_KEY_VAULT_KEY). */
+	vault?: CredentialVault;
 	/** Chopin's origin, where each provider's base URL points. */
 	origin: string;
 	clock?: Clock;
@@ -583,7 +587,8 @@ type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
  */
 export class AiCredentials {
 	readonly #storage: StorageAdapter;
-	readonly #key: Promise<CryptoKey>;
+	/** What seals and opens AI accounts' keys and tokens. */
+	readonly #sealer: CredentialSealer;
 	/** What account ids are made with (see `accountId`). */
 	readonly #accountKey: Uint8Array;
 	readonly #origin: string;
@@ -673,8 +678,10 @@ export class AiCredentials {
 
 	constructor(options: AiCredentialsOptions) {
 		this.#storage = options.storage;
-		this.#key = imported(
-			new Uint8Array(hkdfSync("sha256", options.key, "", CREDENTIAL_CONTEXT, 32)),
+		this.#sealer = new CredentialSealer(
+			imported(new Uint8Array(hkdfSync("sha256", options.key, "", CREDENTIAL_CONTEXT, 32))),
+			CREDENTIAL_CONTEXT,
+			options.vault,
 		);
 		this.#accountKey = new Uint8Array(hkdfSync("sha256", options.key, "", ACCOUNT_CONTEXT, 32));
 		this.#origin = options.origin;
@@ -805,7 +812,7 @@ export class AiCredentials {
 				userId,
 				provider,
 				kind: "subscription",
-				ciphertext: await encrypted(await this.#key, aad(userId, provider), { tokens }),
+				ciphertext: await this.#sealer.seal(aad(userId, provider), { tokens }),
 				updatedAt: this.#clock(),
 			};
 			let saved = await this.#serially(key, async () =>
@@ -876,7 +883,7 @@ export class AiCredentials {
 				userId,
 				provider,
 				kind: "api-key",
-				ciphertext: await encrypted(await this.#key, aad(userId, provider), { secret }),
+				ciphertext: await this.#sealer.seal(aad(userId, provider), { secret }),
 				suffix: secret.slice(-SUFFIX_LENGTH),
 				updatedAt,
 			};
@@ -1964,14 +1971,15 @@ export class AiCredentials {
 	async #secret(record: AiCredentialRecord): Promise<string | undefined> {
 		if (!record.ciphertext) return undefined;
 		try {
-			let opened = await decrypted(
-				await this.#key,
+			let opened = await this.#sealer.open(
 				aad(record.userId, record.provider),
 				record.ciphertext,
 			);
 			let secret = (opened as { secret?: unknown }).secret;
 			return typeof secret === "string" && secret ? secret : undefined;
-		} catch {
+		} catch (err) {
+			// Sealed under Key Vault, which can't open it now: the key may still be good.
+			if (err instanceof CredentialKeyUnavailable) throw err;
 			return undefined;
 		}
 	}
@@ -1981,13 +1989,15 @@ export class AiCredentials {
 		let sealed = record.tokens ?? record.ciphertext;
 		if (!sealed) return undefined;
 		try {
-			let opened = await decrypted(await this.#key, aad(record.userId, record.provider), sealed);
+			let opened = await this.#sealer.open(aad(record.userId, record.provider), sealed);
 			let tokens = (opened as { tokens?: Partial<SubscriptionTokens> }).tokens;
 			return tokens && typeof tokens.access === "string" && typeof tokens.refresh === "string"
 					&& typeof tokens.expires === "number"
 				? tokens as SubscriptionTokens
 				: undefined;
-		} catch {
+		} catch (err) {
+			// Sealed under Key Vault, which can't open it now: the sign-in may still be good.
+			if (err instanceof CredentialKeyUnavailable) throw err;
 			return undefined;
 		}
 	}
@@ -2030,7 +2040,7 @@ export class AiCredentials {
 		let due = { ...tokens, expires: 0 };
 		let pending: UnsavedTokens = {
 			tokens: due,
-			sealed: await encrypted(await this.#key, aad(record.userId, record.provider), {
+			sealed: await this.#sealer.seal(aad(record.userId, record.provider), {
 				tokens: due,
 			}),
 		};
@@ -2093,7 +2103,7 @@ export class AiCredentials {
 		}
 		let pending: UnsavedTokens = {
 			tokens: renewed,
-			sealed: await encrypted(await this.#key, aad(record.userId, record.provider), {
+			sealed: await this.#sealer.seal(aad(record.userId, record.provider), {
 				tokens: renewed,
 			}),
 		};

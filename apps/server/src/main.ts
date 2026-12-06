@@ -418,6 +418,7 @@ let repositoryStores = machineStoreServer
 		lease: heldLease,
 		server: machineStoreServer,
 		key: config.auth.encryptionKey,
+		...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
 		clock: () => new Date(),
 		machineMay,
 		live: async record => {
@@ -5115,6 +5116,7 @@ let connectedAi = new AiCredentials({
 	storage,
 	machineMay,
 	key: config.auth.encryptionKey,
+	...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
 	origin: config.auth.origin,
 	clock: hostedAuth.clock,
 	githubToken: githubSignIn(hostedAuth),
