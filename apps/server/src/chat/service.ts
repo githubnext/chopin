@@ -377,6 +377,11 @@ export type Instruction = {
 	 * never can.
 	 */
 	asked?: true;
+	/**
+	 * The Chat held for this instruction since it was admitted (`reserveTurn`): its turn starts in
+	 * that hold, whatever else asked for a turn meanwhile.
+	 */
+	reservation?: Reservation;
 	/** Answers a reader's reaction: no tools, no owner claimed, the writers' kept session untouched. */
 	reader?: true;
 	/** Asked as the turn starts, long after it may have been queued; `false` ends it unrun. */
@@ -1043,6 +1048,44 @@ export function admission(context: Pick<Room, "chat" | "config">): "running" | "
 	let { chat, config } = context;
 	if (!config.agent) return "off";
 	return occupied(chat) ? "busy" : "running";
+}
+
+/** The Chat held for a turn a person asked for, from its admission until it starts. */
+export type Reservation = {
+	/** Hands the hold to the turn that starts now, in the same step. */
+	take(): void;
+	/** Lets the hold go when its turn will not start; what waited behind it starts. */
+	release(): void;
+};
+
+/**
+ * Holds the Chat for a turn a person asked for (`asked`), from the moment it is admitted until
+ * `instruct` starts it: nothing else starts a turn while what was asked is saved, so a person told
+ * that Chopin runs their request is never told afterwards that it was busy. Undefined, holding
+ * nothing, while something already holds the Chat.
+ */
+export function reserveTurn(context: Room, handle: string): Reservation | undefined {
+	let { chat } = context;
+	if (chat.closed || occupied(chat)) return undefined;
+	let turn = begin(chat, handle, chat.entries.length);
+	chat.busy = true;
+	chat.turn = turn;
+	let held = true;
+	let letGo = () => {
+		if (!held) return false;
+		held = false;
+		if (chat.turn !== turn) return false;
+		chat.busy = false;
+		chat.turn = undefined;
+		return true;
+	};
+	return {
+		take: () => void letGo(),
+		release: () => {
+			if (!letGo() || chat.closed) return;
+			if (lineAhead(chat) || chat.waiting.length > 0) void drain(context);
+		},
+	};
 }
 
 /** Whether a turn is running for a thread; `channel` names the child holding it, when it is one. */
@@ -4136,15 +4179,21 @@ export function instruct(
 ): void | Promise<void> {
 	let { chat, config, room, server } = context;
 	// A child has no Chat to explain the turn in, and its root's Planner reaches it there.
-	if (context.rootChannelId) return report(about, { status: "skipped" });
+	let reservation = about.reservation;
+	if (context.rootChannelId) {
+		reservation?.release();
+		return report(about, { status: "skipped" });
+	}
 	let proceed = (): void | Promise<void> => {
 		if (chat.closed || about.spent?.() || about.signal?.aborted) {
+			reservation?.release();
 			return report(about, { status: "skipped" });
 		}
 		// `AGENT=off` runs the room without one. The decision that got here is
 		// still a decision and is already recorded; only the turn is impossible,
 		// and saying so beats a session failing to open.
 		if (!config.agent) {
+			reservation?.release();
 			let entry: Wire.Entry = {
 				id: ulid(),
 				author: { kind: "system" },
@@ -4155,6 +4204,12 @@ export function instruct(
 			return context.persist().then(() => announce(server, room, entry));
 		}
 
+		// Held for it since it was admitted: its turn takes the hold in this same step.
+		if (reservation) {
+			reservation.take();
+			startRun(context, handle, text, about, about.reader ? undefined : context.claimantSessionId);
+			return;
+		}
 		if (occupied(chat)) {
 			if (full(chat)) {
 				say(chat, server, room, {
@@ -4165,7 +4220,8 @@ export function instruct(
 				});
 				return report(about, { status: "failed" });
 			}
-			let { comment: _comment, notice: _notice, asked: _asked, ...rest } = about;
+			let { comment: _comment, notice: _notice, asked: _asked, reservation: _held, ...rest } =
+				about;
 			chat.waiting.push({
 				id: ulid(),
 				handle,
@@ -4178,14 +4234,23 @@ export function instruct(
 
 		startRun(context, handle, text, about, about.reader ? undefined : context.claimantSessionId);
 	};
-	if (about.spent?.() || about.signal?.aborted) return report(about, { status: "skipped" });
+	if (about.spent?.() || about.signal?.aborted) {
+		reservation?.release();
+		return report(about, { status: "skipped" });
+	}
 	// An instruction a person asked for (`asked`) cannot wait for the one running: it is refused
-	// before it is noticed. One handing a person's saved answer over (`requester`) waits.
-	if (about.asked && occupied(chat)) return report(about, { status: "failed" });
+	// before it is noticed, unless the Chat was held for it as it was admitted (`reservation`).
+	// One handing a person's saved answer over (`requester`) waits.
+	if (about.asked && !reservation && occupied(chat)) return report(about, { status: "failed" });
 	// Automatic participation replies like any member would, so it announces nothing.
 	if (!said) return proceed();
 	let announced = instructionNotice(context, said, about.comment, about.notice);
-	return announced instanceof Promise ? announced.then(proceed) : proceed();
+	return announced instanceof Promise
+		? announced.then(proceed, error => {
+			reservation?.release();
+			throw error;
+		})
+		: proceed();
 }
 
 function drafting(

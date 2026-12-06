@@ -252,6 +252,58 @@ describe("sending a new comment to the Planner", () => {
 		expect(plan.chat.entries).toEqual([]);
 	});
 
+	it("runs a note it accepted even when Chopin starts a turn of its own while the note is saved", async () => {
+		let { broadcasts, context, started, storage, turns } = await opened();
+		let ana = member("ana");
+		// While the note is being saved, Chopin starts a turn nobody asked for, as a background job or
+		// a follow-up does.
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				void Chat.instruct(context, "chopin", "Tidy the plan.", "", {});
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		let answered = await start(context, ana);
+
+		expect(answered).toMatchObject({ ok: true, planner: "running" });
+		let thread = idOf(answered);
+		// The note's turn runs, before or after Chopin's own; nothing told the room it couldn't reply.
+		await started(1);
+		turns[0]!.finish();
+		await started(2);
+		expect(turns.map(turn => turn.prompt).some(prompt => prompt.includes("Rephrase this.")))
+			.toBe(true);
+		expect(working(broadcasts)).not.toContainEqual(
+			expect.objectContaining({ id: thread, working: false, reason: "failed" }),
+		);
+	});
+
+	it("holds nothing once the note can't be saved: a turn asked meanwhile still starts", async () => {
+		let { context, plan, started, storage, turns } = await opened();
+		let ana = member("ana");
+		let commit = storage.collaboration.commit.bind(storage.collaboration);
+		let first = true;
+		storage.collaboration.commit = (async (...args: Parameters<typeof commit>) => {
+			if (first) {
+				first = false;
+				// Asked while the note is held for: it waits behind it.
+				void Chat.instruct(context, "chopin", "Tidy the plan.", "", {});
+				throw new Error("storage is down");
+			}
+			return await commit(...args);
+		}) as typeof commit;
+
+		await expect(start(context, ana)).rejects.toThrow();
+
+		await started(1);
+		expect(turns[0]?.prompt).toContain("Tidy the plan.");
+		expect(plan.chat.waiting).toEqual([]);
+	});
+
 	it("refuses before saving anything when no remote Planner is attached", async () => {
 		let { broadcasts, context, plan } = await opened({ busy: false });
 		context.plannerNotAttached = async () => ({
