@@ -176,12 +176,14 @@ function fits(request: Pending["request"], reply: Reply) {
 			return "launches" in reply;
 		case "identity":
 			return "changed" in reply;
+		case "remove":
+			return "removed" in reply;
 		case "input":
 		case "close-input":
 			return "input" in reply;
 		default:
 			return !("version" in reply || "launch" in reply || "launches" in reply
-				|| "changed" in reply);
+				|| "changed" in reply || "removed" in reply);
 	}
 }
 
@@ -443,6 +445,16 @@ export class GuestLauncher {
 	 */
 	async put(launch: string, name: string, data: Uint8Array) {
 		await this.#ask({ op: "put", launch, name, data: Buffer.from(data).toString("base64") });
+	}
+
+	/**
+	 * Removes the credential file `name` of `launch` from the guest's tmpfs, a running launch's too:
+	 * its name goes at once, then the file is overwritten with zeros and unlinked. Answers whether
+	 * there was one, once it is gone.
+	 */
+	async remove(launch: string, name: string) {
+		let reply = await this.#ask({ op: "remove", launch, name });
+		return (reply as { removed: boolean }).removed;
 	}
 
 	/** Lets the launcher drop an ended launch, its output and its credentials. */

@@ -81,6 +81,7 @@ export type Request =
 	| { id: number; op: "close-input"; launch: string; at: number }
 	| { id: number; op: "signal"; launch: string; signal: Signal }
 	| { id: number; op: "put"; launch: string; name: string; data: string }
+	| { id: number; op: "remove"; launch: string; name: string }
 	| { id: number; op: "forget"; launch: string }
 	| { id: number; op: "list" }
 	| { id: number; op: "identity"; chain: string; hostname: string };
@@ -117,6 +118,7 @@ export type Reply =
 	| { id: number; ok: true; launch: LaunchState }
 	| { id: number; ok: true; launches: LaunchState[] }
 	| { id: number; ok: true; changed: boolean }
+	| { id: number; ok: true; removed: boolean }
 	| { id: number; ok: true; input: InputState }
 	| { id: number; ok: true }
 	| { id: number; ok: false; code: RefusalCode; message: string };
@@ -323,6 +325,11 @@ export function parseRequest(line: Buffer): Request {
 				data: message.data as string,
 			};
 		}
+		case "remove": {
+			let name = launch();
+			if (!isName(message.name)) refuse("Its name isn't a file name.");
+			return { id: id as number, op: "remove", launch: name, name: message.name as string };
+		}
 		case "forget":
 			return { id: id as number, op: "forget", launch: launch() };
 		case "list":
@@ -468,6 +475,12 @@ export function parseFromGuest(line: Buffer): Reply | GuestEvent {
 	}
 	if ("input" in message) {
 		return { id: id as number, ok: true, input: inputState(message.input) };
+	}
+	if ("removed" in message) {
+		if (typeof message.removed !== "boolean") {
+			bad("A remove reply doesn't say whether a file was removed.");
+		}
+		return { id: id as number, ok: true, removed: message.removed };
 	}
 	if ("launches" in message) {
 		if (!Array.isArray(message.launches) || message.launches.length > 1000) {

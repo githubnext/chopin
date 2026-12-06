@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statfsSync,
@@ -324,6 +325,46 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		let left = Buffer.alloc(12);
 		await held.read(left, 0, 12, 0);
 		expect([existsSync(file), left.equals(Buffer.alloc(12))]).toEqual([false, true]);
+	});
+
+	test("a running launch's credential file is removed at once, overwritten with zeros, and a second remove answers false", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		let folder = join(root, "launches", "revoked");
+		let file = join(folder, "github");
+		await client.put("revoked", "github", new TextEncoder().encode("secret-token"));
+		await client.put("revoked", "kept", new TextEncoder().encode("other"));
+		await client.start("revoked", sh("sleep 30"));
+		let held = await open(file, "r");
+		cleanups.push(() => held.close());
+		expect(await client.remove("revoked", "github")).toBe(true);
+		expect(readdirSync(folder)).toEqual(["kept"]);
+		let left = Buffer.alloc(12);
+		await held.read(left, 0, 12, 0);
+		expect(left.equals(Buffer.alloc(12))).toBe(true);
+		expect(await client.remove("revoked", "github")).toBe(false);
+		expect(await client.remove("never-put", "github")).toBe(false);
+		let outside = await client.remove("revoked", "../revoked").catch(error => error);
+		expect(outside.refusal).toBe("bad-request");
+		await client.signal("revoked", "SIGKILL");
+		await hear(client, "revoked").ended;
+	});
+
+	test("a credential file put again is replaced whole: a reader of the old one reads it to its end, and the next open reads the new one", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		let file = join(root, "launches", "renewed", "github");
+		await client.put("renewed", "github", new TextEncoder().encode("old-token"));
+		await client.start("renewed", sh("sleep 30"));
+		let held = await open(file, "r");
+		cleanups.push(() => held.close());
+		await client.put("renewed", "github", new TextEncoder().encode("new-token-longer"));
+		let left = Buffer.alloc(32);
+		let { bytesRead } = await held.read(left, 0, 32, 0);
+		expect(left.subarray(0, bytesRead).toString()).toBe("old-token");
+		expect(readFileSync(file, "utf8")).toBe("new-token-longer");
+		await client.signal("renewed", "SIGKILL");
+		await hear(client, "renewed").ended;
 	});
 
 	test("a credential is never written outside a tmpfs", async () => {

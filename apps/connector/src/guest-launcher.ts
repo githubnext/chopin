@@ -13,6 +13,7 @@ import {
 	renameSync,
 	rmSync,
 	statfsSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -381,6 +382,12 @@ export function serveLauncher(
 					finished.has(request.launch),
 				);
 				return { id: request.id, ok: true };
+			case "remove":
+				return {
+					id: request.id,
+					ok: true,
+					removed: removeCredential(folder(request.launch), request.name),
+				};
 			case "forget": {
 				// No start under this id begins from now on, not even one retried after a start that
 				// failed, and a start still under way settles first, so no process goes untracked.
@@ -534,6 +541,29 @@ export function serveLauncher(
 		/** Stops listening; launches keep running until the process ends. */
 		close: () => new Promise<void>(resolve => server.close(() => resolve())),
 	};
+}
+
+/**
+ * Removes the credential file `name` from the folder `into`: it leaves its name at once, so a process
+ * opens the whole file or none, then it is overwritten with zeros and unlinked. Answers whether there
+ * was one.
+ */
+function removeCredential(into: string, name: string) {
+	let gone = join(into, `.${name}.${randomBytes(6).toString("hex")}`);
+	try {
+		renameSync(join(into, name), gone);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+	try {
+		let found = lstatSync(gone);
+		if (found.isFile()) writeFileSync(gone, Buffer.alloc(found.size), { flag: "r+" });
+	} catch {
+		// Not a file of ours: removed below all the same.
+	}
+	unlinkSync(gone);
+	return true;
 }
 
 /**
