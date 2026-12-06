@@ -403,12 +403,17 @@ export interface MachineStore {
 	 * written under `lease`:
 	 * true only for the call that leased it. False for anything else, and while another machine is
 	 * a live (unspent) runner of the same key: a key has one live runner at a time.
+	 *
+	 * With `within`, the lease lands within that many milliseconds or not at all: storage that can't
+	 * write it by then (no connection free, a lock held) throws `unavailable` and leaves the machine
+	 * as it was.
 	 */
 	lease(
 		lease: Lease,
 		id: string,
 		runner: { key: string; document: string; userId: string },
 		now: Date,
+		within?: number,
 	): Promise<boolean>;
 	/**
 	 * Lease a live, unleased, unspent pool machine that isn't draining, has a registered helper key

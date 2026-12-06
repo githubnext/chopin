@@ -576,6 +576,17 @@ export const POOL_UNPLACEABLE_LOG_MS = 10 * 60_000;
  */
 export const POOL_RECOVERY_MS = 2 * 60_000;
 /**
+ * The longest admission waits for storage to write a pool machine's lease. A lease not written by
+ * then isn't written at all: its launch keeps its place in line, no spare is leased for as long
+ * again, and then a machine's next poll tries again, so a busy database never holds the pool's line.
+ */
+export const POOL_LEASE_WITHIN_MS = 2_000;
+/**
+ * The longest a reader of the pool (`GET /api/pool/demand`) waits for the pool to settle before it
+ * answers from what the server knows then.
+ */
+export const POOL_READ_SETTLE_MS = 2_000;
+/**
  * How long a check that a machine's owner can push to a document's repository holds: a pass for
  * this long, a refusal for a minute, before the line asks GitHub again.
  */
@@ -1240,14 +1251,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				builderChecks.set(machineId, performance.now() + BUILDER_RECHECK_MS);
 			} else if (effect.type === "persist-lease") {
 				let lease = effect.lease;
-				let ok = !!lease && await auth.storage.machines.lease(options.lease(), machineId, {
-					key: lease.key,
-					document: lease.document,
-					userId: lease.userId,
-				}, now).catch(error => {
-					console.error("chopin: could not lease a pool machine -", error);
-					return false;
-				});
+				// Written within its bound, or not at all: storage that can't throws, and nothing changes.
+				let ok = !!lease && await auth.storage.machines.lease(
+					options.lease(),
+					machineId,
+					{
+						key: lease.key,
+						document: lease.document,
+						userId: lease.userId,
+					},
+					now,
+					POOL_LEASE_WITHIN_MS,
+				);
 				if (!ok) return false;
 			}
 			if (effect.type === "persist-drain") {
@@ -1727,10 +1742,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 
 	/**
+	 * Until when no spare is leased, after storage failed to write a lease, or didn't within
+	 * `POOL_LEASE_WITHIN_MS`: by this process's monotonic clock, never the server's, which can step
+	 * back. Launches wait at their places meanwhile.
+	 */
+	let leasesPausedUntil = 0;
+	/**
 	 * A pool machine takes `item`: leased as the runner of its key first where it is a spare, in
 	 * storage, before anything is offered it; false where it can't be, and nothing is offered.
+	 * `busy` where storage didn't write the lease in time (`POOL_LEASE_WITHIN_MS`), or failed, or did
+	 * so less than that long ago (`leasesPausedUntil`): the machine is as it was, and the item may
+	 * take it on a later try.
 	 */
-	async function leaseRunner(machineId: string, item: PoolItem) {
+	async function leaseRunner(machineId: string, item: PoolItem): Promise<boolean | "busy"> {
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(runnerOf(machineId))) {
 			if (!admits(runnerOf(machineId)) || closing(machineId)) return false;
@@ -1740,15 +1764,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return admitted !== false && admits(runnerOf(machineId));
 		}
 		if (item.kind === "planner" && !plannerCanLease(item)) return false;
+		// Storage just failed to write one in time: every machine's poll would wait as long again.
+		if (performance.now() < leasesPausedUntil) return "busy";
 		if (item.kind === "planner") await settleSnapshotLoss(item.documentId);
+		let threw = false;
 		let leased = await runnerEvent(machineId, {
 			type: "lease",
 			key,
 			document: item.documentId,
 			userId: item.userId,
 			kind: item.kind,
+		}).catch((error: unknown) => {
+			threw = true;
+			leasesPausedUntil = performance.now() + POOL_LEASE_WITHIN_MS;
+			console.error(
+				`chopin: pool machine ${machineId} wasn't leased now; its launch keeps its place in line, and no runner is leased for ${POOL_LEASE_WITHIN_MS} ms -`,
+				error,
+			);
+			return undefined;
 		});
+		// What the step committed decides: one that threw after its lease was written took it.
 		let took = leased !== false && runnerOfKey(runnerOf(machineId), key);
+		if (!took && threw) return "busy";
 		// A half-open breaker's one try: the first Planner to take a runner once it is.
 		if (took && item.kind === "planner") breakerStep({ type: "try", document: item.documentId });
 		// A wake typing started has its one machine now, however that machine ends.
@@ -3197,7 +3234,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Admit to a machine what it can take now from the line, one item at a time under the line's
 	 * lock, each bound to it in storage before the next is admitted: a build or an investigation
-	 * moves from the line to this connection. What no longer waits is let go.
+	 * moves from the line to this connection. What no longer waits is let go. One whose runner storage
+	 * didn't lease in time waits again at its place, and admission stops there, letting the line's
+	 * lock go: the machine's next poll tries again.
 	 */
 	async function admitPool(connection: Connection): Promise<boolean> {
 		// A machine that drains takes nothing new, but what it let go of still ends there now.
@@ -3217,13 +3256,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await connections.locked("pool", async () => {
 			await settlePool();
 			await givenBack(connection);
+			let busy = false;
 			let admitAll = async () => {
 				for (
 					let item = poolQueue.admit(connection.machineId);
 					item;
 					item = poolQueue.admit(connection.machineId)
 				) {
-					if (await bindPool(item, connection)) {
+					let bound = await bindPool(item, connection);
+					if (bound === "busy") {
+						poolQueue.requeue(item.id);
+						busy = true;
+						return;
+					}
+					if (bound) {
 						admitted = true;
 						// Busy now: however soon it ends, its idle time counts from then.
 						poolIdleSince.delete(connection.machineId);
@@ -3232,7 +3278,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 			await admitAll();
 			// What still waits may take the room of a Planner idle here long enough (G1).
-			if (await yieldIdlePlanner(connection)) await admitAll();
+			if (!busy && await yieldIdlePlanner(connection)) await admitAll();
 		});
 		if (admitted) await runnersMoved();
 		return admitted;
@@ -3391,13 +3437,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Bind an item the line admitted to a machine's connection; false when it no longer waits. A pool
 	 * machine is leased as the item's runner first, in storage, unless it is that runner already:
-	 * false, and nothing offered, where it can't be.
+	 * false, and nothing offered, where it can't be; `busy` where storage didn't lease it in time
+	 * (`leaseRunner`).
 	 */
-	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
-		let lease = () => !isPool(connection) || leaseRunner(connection.machineId, item);
+	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean | "busy"> {
+		let lease = async () => !isPool(connection) || await leaseRunner(connection.machineId, item);
 		if (item.kind === "planner") {
 			let channel = await auth.storage.channels.get(item.documentId);
-			if (!mayQueuePlanner(channel) || !await lease()) return false;
+			if (!mayQueuePlanner(channel)) return false;
+			let leased = await lease();
+			if (leased !== true) return leased;
 			// Placed here, before the machine's next Planner poll asks for it.
 			defaults.set(channel.id, connection.machineId);
 			poolIdle.delete(item.id);
@@ -3411,7 +3460,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (investigation.state !== "queued" || investigation.connectionId !== POOL_CHOICE) {
 				return false;
 			}
-			if (!await lease()) return false;
+			let leased = await lease();
+			if (leased !== true) return leased;
 			let placed = false;
 			await service.mutate(item.id, value => {
 				if (value.state !== "queued" || value.connectionId !== POOL_CHOICE) return;
@@ -3421,7 +3471,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (placed) connections.wakeMachine(connection.machineId);
 			return placed;
 		}
-		if (!await lease()) return false;
+		let leased = await lease();
+		if (leased !== true) return leased;
 		return !!await options.implementations?.()?.placePool(item.documentId, item.id, connection);
 	}
 	/**
@@ -6832,7 +6883,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * in line), the investigations bound to it, and the documents whose Planner it runs. Never whom
 	 * for.
 	 */
-	async function workOn(machineId: string): Promise<MachineWork[]> {
+	async function workOn(
+		machineId: string,
+		active: readonly StoredInvestigation[],
+	): Promise<MachineWork[]> {
 		let found: MachineWork[] = [];
 		let newest = connections.newest(machineId);
 		let line = newest ? connections.queued(newest.id) : [];
@@ -6842,7 +6896,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			found.push({ kind: "build", ...(place >= 0 ? { waiting: place + 1 } : {}) });
 		}
 		let live = new Set(connections.machine(machineId).map(value => value.id));
-		let investigations = (await service.store.active()).filter(item =>
+		let investigations = active.filter(item =>
 			!!item.connectionId && live.has(item.connectionId) && !item.spike
 			&& ["queued", "running", "publishing"].includes(item.state)
 		).sort((a, b) => a.createdAt - b.createdAt);
@@ -7046,12 +7100,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("GET", "/api/pool/machines", async request => {
 		await poolReader(request);
-		let machines = await auth.storage.machines.pool();
+		let [machines, active] = await Promise.all([
+			auth.storage.machines.pool(),
+			service.store.active(),
+		]);
 		return json(
 			await Promise.all(machines.map(async machine => {
 				let live = connections.machine(machine.id);
 				let newest = connections.newest(machine.id);
-				let work = await workOn(machine.id);
+				let work = await workOn(machine.id, active);
 				return {
 					id: machine.id,
 					label: machine.label,
@@ -7101,12 +7158,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * What a pool machine holds now: the launches the pool admitted to it, the builds holding or
-	 * waiting for its slots, the Planners it was told to run, and the investigations bound to it.
+	 * waiting for its slots, the Planners it was told to run, and the investigations bound to it,
+	 * from `active` where its caller read them already.
 	 */
-	async function poolHeld(machineId: string) {
+	async function poolHeld(machineId: string, active?: readonly StoredInvestigation[]) {
 		let live = new Set(connections.machine(machineId).map(value => value.id));
 		let investigations =
-			(await service.store.active()).filter(item =>
+			(active ?? await service.store.active()).filter(item =>
 				!!item.connectionId && live.has(item.connectionId)
 				&& ["queued", "running", "publishing"].includes(item.state)
 			).length;
@@ -7438,6 +7496,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return new Response(null, { status: 204 });
 	});
 	/**
+	 * The settle readers of the pool wait for: queued on the line's lock and not begun, so a reader
+	 * that comes meanwhile waits for it instead of queuing another.
+	 */
+	let readersSettle: Promise<void> | undefined;
+	/**
+	 * Settle the pool for a reader, waiting `POOL_READ_SETTLE_MS` at most: past that, the reader
+	 * answers from what the server knows then, and the settle goes on. The settle it waits for began
+	 * after it asked, as it joins only one that hasn't begun. A settle that fails within the wait
+	 * fails the reader, as before.
+	 */
+	async function settleForReaders() {
+		if (!readersSettle) {
+			readersSettle = connections.locked("pool", () => {
+				readersSettle = undefined;
+				return settlePool();
+			});
+			readersSettle.catch(error => console.error("chopin: could not settle the pool -", error));
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			readersSettle,
+			new Promise<void>(resolve => timer = setTimeout(resolve, POOL_READ_SETTLE_MS)),
+		]).finally(() => clearTimeout(timer));
+	}
+	/**
 	 * What the pool needs, for its scaler: each pool machine's state, room and what it holds, and
 	 * the launches waiting that no connected machine can take now, grouped by what they need, with
 	 * why. Never whom anything runs for.
@@ -7446,9 +7529,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let token = bearer(request);
 		if (token.startsWith(POOL_STATUS_PREFIX)) await poolReader(request);
 		else await scalerOrOperator(request);
-		await connections.locked("pool", () => settlePool());
+		await settleForReaders();
 		let now = auth.clock().getTime();
-		let machines = await auth.storage.machines.pool();
+		let [machines, active] = await Promise.all([
+			auth.storage.machines.pool(),
+			service.store.active(),
+		]);
 		let shown = await Promise.all(machines.map(async machine => {
 			let newest = connections.newest(machine.id);
 			let connected = connections.machine(machine.id).length > 0;
@@ -7465,7 +7551,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					+ AGENT_MEMORY_RESERVE_MIB,
 				0,
 			);
-			let running = await poolHeld(machine.id);
+			let running = await poolHeld(machine.id, active);
 			let spent = spentMachine(machine.id) || !!machine.spentAt;
 			// A builder is leased too, for its one base build, and never a spare again.
 			let builder = builderOf(runnerOf(machine.id)) !== undefined || !!machine.builder;
