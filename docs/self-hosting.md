@@ -304,7 +304,7 @@ You need the following:
      --account-name "$ACCOUNT" --vnet-name "$VNET" --subnet SUBNET_NAME
    ```
 
-   Use virtual network rules, not IP rules: Azure doesn't apply IP rules to traffic from VMs in the account's own region.
+   Replace `SUBNET_NAME` with the subnet's name. Use virtual network rules, not IP rules: Azure doesn't apply IP rules to traffic from VMs in the account's own region.
 
 5. Turn on blob soft delete:
 
@@ -314,7 +314,7 @@ You need the following:
      --enable-delete-retention true --delete-retention-days 7
    ```
 
-   Don't add a lifecycle management rule that deletes blobs: Chopin's cleanup decides what goes (see [How the snapshot store works](#how-the-snapshot-store-works)).
+   Don't add a lifecycle management rule that deletes blobs: Chopin's cleanup deletes what no document needs any more (see [How the snapshot store works](#how-the-snapshot-store-works)).
 
 6. Create the container:
 
@@ -398,7 +398,7 @@ Chopin's startup check runs from Chopin's VM. Pool machines reach the store from
    jq 'del(.credential.sas)' <<<"$PROBE"
    ```
 
-   The answer, shown without its credential's signature, names the machine's probe prefix and when the credential ends, 15 minutes later:
+   The answer, shown without its credential's signature, names the machine's probe prefix, where `MACHINE_ID` is the pool machine's ID, and when the credential ends, 15 minutes later:
 
    ```text
    {
