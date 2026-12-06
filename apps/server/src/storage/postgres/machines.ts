@@ -609,9 +609,9 @@ export class PostgresMachineStore implements MachineStore {
 			this.sql.begin(async transaction => {
 				if (!await this.#scalerLive(transaction, scaler)) return "unauthorized" as const;
 				await this.#lockPoolVm(transaction, vmId, resourceId);
+				let used = await transaction`SELECT 1 FROM pool_vm_tombstones WHERE vm_id = ${vmId}::uuid`;
+				if (used.length) return "vm-used" as const;
 				let prohibited = await transaction`
-					SELECT 1 FROM pool_vm_tombstones WHERE vm_id = ${vmId}::uuid
-					UNION ALL
 					SELECT 1 FROM machines WHERE resource_id = ${resourceId} AND revoked_at IS NULL
 					UNION ALL
 					SELECT 1 FROM pool_attestations a LEFT JOIN machines m ON a.machine_id = m.id
@@ -626,18 +626,13 @@ export class PostgresMachineStore implements MachineStore {
 					VALUES (${resourceId}, ${vmId}::uuid, ${scaleSet ?? null})
 					ON CONFLICT DO NOTHING
 				`;
-				// Said again before it paired: the scale set as said now.
-				if (scaleSet !== undefined) {
-					await transaction`
-						UPDATE pool_vm_mappings SET scale_set = ${scaleSet}
-						WHERE resource_id = ${resourceId} AND vm_id = ${vmId}::uuid AND NOT consumed
-					`;
-				}
-				let ready = await transaction`
-					SELECT resource_id FROM pool_vm_mappings
+				let [ready] = await transaction<{ scaleSet: string | null }[]>`
+					SELECT scale_set AS "scaleSet" FROM pool_vm_mappings
 					WHERE resource_id = ${resourceId} AND vm_id = ${vmId}::uuid AND NOT consumed
 				`;
-				if (!ready.length) return false;
+				if (!ready) return false;
+				// Fixed when first said: a repeat says the same, or is refused.
+				if ((ready.scaleSet ?? undefined) !== scaleSet) return "scale-set-fixed" as const;
 				await transaction`
 					UPDATE pool_attestations SET superseded_vm_id = ${vmId}::uuid
 					WHERE resource_id = ${resourceId} AND (

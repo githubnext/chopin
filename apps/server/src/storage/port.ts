@@ -702,7 +702,9 @@ export interface MachineStore {
 	 * Map an Azure VM for pairing, or remove its mapping and fence its UUID, for the scaler whose token
 	 * has this digest. The token is checked in the same write: once its revocation is stored, no
 	 * mapping or fence of its is (`"unauthorized"`). `scaleSet`, lower-cased, is the Flexible scale set
-	 * Azure says the VM belongs to, kept with the mapping until it pairs.
+	 * Azure says the VM belongs to, or none, fixed when the VM is first mapped: a repeat saying another,
+	 * or one where the first said none, is refused (`"scale-set-fixed"`). A VM UUID that paired or was
+	 * removed is never mapped again (`"vm-used"`), so no machine that ever ran is made a copier.
 	 */
 	registerPoolVm(
 		scaler: Uint8Array,
@@ -710,7 +712,7 @@ export interface MachineStore {
 		vmId: string,
 		createdAt?: Date,
 		scaleSet?: string,
-	): Promise<boolean | "unauthorized">;
+	): Promise<boolean | "unauthorized" | "vm-used" | "scale-set-fixed">;
 	/**
 	 * The Flexible scale set the scaler said pool machine `machineId`'s VM belongs to when it mapped it,
 	 * for the VM the machine paired as; none where it said none, or the machine paired with no VM.

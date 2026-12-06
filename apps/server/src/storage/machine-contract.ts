@@ -595,7 +595,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("keeps the scale set the scaler said a VM belongs to for the machine that paired as it, fixed once it pairs", async () => {
+		it("keeps the scale set the scaler first said a VM belongs to for the machine that paired as that VM, never changed, and none for a later VM of its name", async () => {
 			let storage = await openedStorage(factory);
 			// The scaler's token is revoked at the end, so no later test finds the pool scaled.
 			let scalerId = id("scaler");
@@ -639,32 +639,43 @@ export function machineContract(name: string, factory: StorageFactory) {
 					});
 					return input.id;
 				};
-				// Said again before it pairs, the scale set is as said last.
-				let member = await mapped(`${group}/virtualmachinescalesets/runners`);
-				expect(
-					await storage.machines.registerPoolVm(
-						scaler,
-						member.resourceId,
-						member.vmId,
-						undefined,
-						copiers,
-					),
-				).toBe(true);
+				let runners = `${group}/virtualmachinescalesets/runners`;
+				let register = (vm: { resourceId: string; vmId: string }, scaleSet?: string) =>
+					storage.machines.registerPoolVm(scaler, vm.resourceId, vm.vmId, undefined, scaleSet);
+				// Said again, the same is kept; another, or one where the first said none, is refused.
+				let member = await mapped(copiers);
+				expect(await register(member, copiers)).toBe(true);
+				expect(await register(member, runners)).toBe("scale-set-fixed");
+				expect(await register(member)).toBe("scale-set-fixed");
+				let plain = await mapped();
+				expect(await register(plain, copiers)).toBe("scale-set-fixed");
 				let copier = await paired(member);
 				expect(await storage.machines.poolVmScaleSet(copier)).toBe(copiers);
-				// Once it paired, no scaler changes it.
-				expect(
-					await storage.machines.registerPoolVm(
-						scaler,
-						member.resourceId,
-						member.vmId,
-						undefined,
-						`${group}/virtualmachinescalesets/runners`,
-					),
-				).toBe(false);
+				// Once its VM paired, no scaler changes it.
+				expect(await register(member, runners)).toBe("vm-used");
 				expect(await storage.machines.poolVmScaleSet(copier)).toBe(copiers);
-				// A VM said to be of no scale set, and a machine of no mapped VM, have none.
-				expect(await storage.machines.poolVmScaleSet(await paired(await mapped()))).toBeUndefined();
+				// Nor makes a machine that ran a copier: it paired with none and was leased as a runner.
+				let ran = await paired(plain);
+				let lease = await testLease(storage);
+				expect(
+					await storage.machines.lease(lease, ran, {
+						key: `document:${id("runner")}`,
+						document: id("runner-document"),
+						userId: operator,
+					}, new Date()),
+				).toBe(true);
+				expect(await register(plain, copiers)).toBe("vm-used");
+				expect(await storage.machines.poolVmScaleSet(ran)).toBeUndefined();
+				// The copier's VM is deleted, and a standalone VM takes its name: neither machine is a copier.
+				expect(await storage.machines.revokePool(lease, copier, new Date())).toBe(true);
+				expect(
+					await storage.machines.removePoolVm(scaler, member.resourceId, member.vmId),
+				).toBe(true);
+				let standalone = { resourceId: member.resourceId, vmId: crypto.randomUUID() };
+				expect(await register(standalone)).toBe(true);
+				expect(await storage.machines.poolVmScaleSet(await paired(standalone))).toBeUndefined();
+				expect(await storage.machines.poolVmScaleSet(copier)).toBeUndefined();
+				// A machine of no mapped VM has none.
 				expect(await storage.machines.poolVmScaleSet(id("machine"))).toBeUndefined();
 			} finally {
 				await storage.pool.revokeScalerToken(scalerId, new Date());

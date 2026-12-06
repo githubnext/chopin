@@ -4137,6 +4137,34 @@ describe("the pool", () => {
 		expect((await ordinary.poll([])).planners?.length).toBeGreaterThan(0);
 	});
 
+	it("gives a copier no build or investigation, whatever its labels say", async () => {
+		let world = await forkable({ snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)) });
+		let { send, channel, storage, second } = world;
+		// The pool's other machine spent, a member of the copier set that doesn't say it is a copier is
+		// the only one that could take work.
+		expect(await storage.machines.spend(await testLease(storage), second.id, new Date())).toBe(
+			true,
+		);
+		let unlabelled = await world.copier("unlabelled", { labelled: false });
+		// An investigation waits in the pool's line, as a build does.
+		let id = crypto.randomUUID();
+		await send(`/api/documents/${channel.id}/experiments`, {
+			login: "member",
+			body: { id, brief: "Measure startup" },
+		} as never);
+		let started = await send(`/api/documents/${channel.id}/experiments/${id}/run`, {
+			login: "member",
+			body: {},
+		} as never);
+		expect(started.status).toBe(200);
+		expect(await unlabelled.call("wait_for_work")).toMatchObject({ waiting: true });
+		// The work it passed over goes to an ordinary machine.
+		let ordinary = await world.machine("ordinary", {
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		expect(await ordinary.call("wait_for_work")).toMatchObject({ id, kind: "experiment" });
+	});
+
 	it("takes no fork of sealed files where no copier set is configured, and says so", async () => {
 		let world = await forkable({
 			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(6)),
