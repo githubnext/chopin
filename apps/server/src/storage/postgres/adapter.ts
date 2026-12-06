@@ -55,6 +55,9 @@ import {
 } from "../model";
 
 import type { TransactionSQL } from "bun";
+import type { OpenCard } from "../../questions/open-cards";
+import type { TranscriptRows } from "./chat-entries";
+import type { HistoryRows } from "./decision-history";
 import type {
 	AgentState,
 	ChannelAgent,
@@ -241,6 +244,30 @@ function validJson(value: unknown): value is JsonValue {
 	if (Array.isArray(value)) return value.every(validJson);
 	if (typeof value !== "object") return false;
 	return Object.values(value as Record<string, unknown>).every(validJson);
+}
+
+/**
+ * What a commit writes for a sidecar, worked out before its transaction: none of it reads storage,
+ * and all of it grows with the Chat transcript and settled decisions, so none of it runs while the
+ * transaction holds the writer's lock and the channel's row.
+ */
+type SidecarWrite = {
+	transcript: TranscriptRows | undefined;
+	stored: string;
+	unanswered: number;
+	cards: string;
+	history: HistoryRows;
+};
+
+function sidecarWrite(sidecar: JsonValue, openCards?: OpenCard[]): SidecarWrite {
+	let transcript = transcriptRows(sidecar);
+	return {
+		transcript,
+		stored: storedSidecar(sidecar, transcript),
+		unanswered: sidecarUnansweredDecisions(sidecar),
+		cards: JSON.stringify(openCards ?? sidecarOpenCards(sidecar)),
+		history: historyRows(sidecar),
+	};
 }
 
 function json(value: unknown, field: string): JsonValue {
@@ -2299,16 +2326,24 @@ export class PostgresStorage implements StorageAdapter {
 	 */
 	#commit(input: CommitChannel): Promise<CommitResult> {
 		return this.#run("commit channel", async () => {
+			// Worked out once, before either attempt takes a lock.
+			let written = input.sidecar === undefined
+				? undefined
+				: sidecarWrite(input.sidecar, input.openCards);
 			try {
-				return await this.#commitAs(input, "shared");
+				return await this.#commitAs(input, "shared", written);
 			} catch (error) {
 				if (!(error instanceof RetitlesAlone)) throw error;
-				return await this.#commitAs(input, "exclusive");
+				return await this.#commitAs(input, "exclusive", written);
 			}
 		});
 	}
 
-	#commitAs(input: CommitChannel, mode: "shared" | "exclusive"): Promise<CommitResult> {
+	#commitAs(
+		input: CommitChannel,
+		mode: "shared" | "exclusive",
+		written: SidecarWrite | undefined,
+	): Promise<CommitResult> {
 		return this.#sql.begin(async transaction => {
 			await this.#assertLease(transaction, input.lease, mode);
 			let [locked] = await transaction<(ChannelLockRow & { title: string })[]>`
@@ -2440,21 +2475,19 @@ export class PostgresStorage implements StorageAdapter {
 					)
 				`;
 			}
-			if (input.sidecar !== undefined) {
-				let cards = input.openCards ?? sidecarOpenCards(input.sidecar);
-				let transcript = transcriptRows(input.sidecar);
+			if (written) {
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${storedSidecar(input.sidecar, transcript)}::jsonb,
-						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
-						open_cards = ${JSON.stringify(cards)}::text::jsonb,
+						sidecar = ${written.stored}::jsonb,
+						unanswered_decisions = ${written.unanswered},
+						open_cards = ${written.cards}::text::jsonb,
 						open_cards_revision = ${revision},
 						history_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
-				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
-				await writeTranscript(transaction, input.channelId, transcript, revision);
+				await writeHistory(transaction, input.channelId, written.history);
+				await writeTranscript(transaction, input.channelId, written.transcript, revision);
 			} else {
 				// The sidecar is as it was: a summary true at the last revision is true at this one.
 				await transaction`
@@ -2523,6 +2556,8 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
+		// Worked out before the transaction takes its locks.
+		let core = transcriptCore(input.sidecar);
 		return this.#run("checkpoint channel", () =>
 			this.#sql.begin(async transaction => {
 				// Beside other documents' writes: it reads and writes only its channel's rows, locked first.
@@ -2564,6 +2599,7 @@ export class PostgresStorage implements StorageAdapter {
 					input.channelId,
 					input.sidecar,
 					revision,
+					core,
 				)}::jsonb, ${input.createdAt}
 				)
 				ON CONFLICT (channel_id) DO UPDATE SET
@@ -2593,6 +2629,7 @@ export class PostgresStorage implements StorageAdapter {
 		channelId: string,
 		sidecar: JsonValue,
 		revision: number,
+		core: string | undefined,
 	): Promise<string> {
 		let [row] = await transaction<{ revision: Integer | null; held: boolean }[]>`
 			SELECT transcript_revision AS revision, sidecar_core IS NOT NULL AS held
@@ -2600,7 +2637,7 @@ export class PostgresStorage implements StorageAdapter {
 		`;
 		let current = !!row?.held && row.revision !== null
 			&& integer(row.revision, "transcript revision") === revision;
-		return (current ? transcriptCore(sidecar) : undefined) ?? JSON.stringify(sidecar);
+		return (current ? core : undefined) ?? JSON.stringify(sidecar);
 	}
 
 	#dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {
@@ -2683,6 +2720,8 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	#replace(input: ReplaceChannel): Promise<CommitResult> {
+		// Worked out before the transaction takes its locks.
+		let written = sidecarWrite(input.sidecar, input.openCards);
 		return this.#run("replace channel", () =>
 			this.#sql.begin(async transaction => {
 				await this.#assertLease(transaction, input.lease);
@@ -2723,21 +2762,18 @@ export class PostgresStorage implements StorageAdapter {
 					INSERT INTO channel_operations (channel_id, operation_id, sequence, revision)
 					VALUES (${input.channelId}, ${input.operationId}, ${sequence}, ${revision})
 				`;
-				let transcript = transcriptRows(input.sidecar);
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${storedSidecar(input.sidecar, transcript)}::jsonb,
-						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
-						open_cards = ${
-					JSON.stringify(input.openCards ?? sidecarOpenCards(input.sidecar))
-				}::text::jsonb,
+						sidecar = ${written.stored}::jsonb,
+						unanswered_decisions = ${written.unanswered},
+						open_cards = ${written.cards}::text::jsonb,
 						open_cards_revision = ${revision},
 						history_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
-				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
-				await writeTranscript(transaction, input.channelId, transcript, revision);
+				await writeHistory(transaction, input.channelId, written.history);
+				await writeTranscript(transaction, input.channelId, written.transcript, revision);
 				await transaction`
 					INSERT INTO channel_snapshots (
 						channel_id, generation, revision, through_sequence, epoch, source,
@@ -2745,7 +2781,7 @@ export class PostgresStorage implements StorageAdapter {
 					) VALUES (
 						${input.channelId}, ${input.generation}, ${revision}, ${sequence},
 						${input.epoch}, ${input.source}, ${input.sourceHash}, ${input.document},
-						${storedSidecar(input.sidecar, transcript)}::jsonb, ${input.now}
+						${written.stored}::jsonb, ${input.now}
 					)
 					ON CONFLICT (channel_id) DO UPDATE SET
 						generation = EXCLUDED.generation,
