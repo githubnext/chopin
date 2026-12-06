@@ -134,10 +134,9 @@ export function systemSupportHost(): SupportHost {
 export const JOIN_POOL = 'echo $$ > "$1" || exit 125; shift; ';
 
 /**
- * How a launch's shell makes the kernel end it first when the pool's memory runs out (see
+ * How a launch's shell puts it first for the kernel to end when the pool's memory runs out (see
  * `LaunchShare.oomScoreAdj`): it raises its own `oom_score_adj` to its first argument, which every
- * process it starts inherits and none in its sandbox may lower, then goes on. One that can't starts
- * nothing.
+ * process it starts inherits, then goes on. One that can't starts nothing.
  */
 export const ENDED_FIRST = 'echo "$1" > /proc/self/oom_score_adj || exit 125; shift; ';
 
