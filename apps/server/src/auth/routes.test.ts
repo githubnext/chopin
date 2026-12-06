@@ -503,12 +503,12 @@ describe("hosted authentication routes", () => {
 
 		let sessionId = sessionCookie.slice(sessionCookie.indexOf("=") + 1).split(".")[0]!;
 		let stored = await storage.sessions.get(sessionId, now);
-		expect(stored).toMatchObject({
+		expect(stored).toEqual(expect.objectContaining({
 			id: sessionId,
 			userId: "U_octocat",
 			expiresAt: new Date("2026-09-12T12:00:00.000Z"),
 			createdAt: now,
-		});
+		}));
 		expect(stored!.credentials?.secretHash).toHaveLength(32);
 		expect(stored!.credentials?.revision).toBe(1);
 		expect(Buffer.from(stored!.credentials!.ciphertext).toString()).not.toContain(

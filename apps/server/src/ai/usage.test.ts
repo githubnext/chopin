@@ -387,12 +387,12 @@ describe("AI usage", () => {
 			expect(answered.status).toBe(200);
 			await answered.text();
 			let [ended] = await world.settled(world.usage.ids);
-			expect(ended).toMatchObject({
+			expect(ended).toEqual(expect.objectContaining({
 				outcome: "ok",
 				status: 200,
 				tokens: { input: 123, output: 9 },
 				completedAt: world.clock(),
-			});
+			}));
 			expect(tries).toBe(3);
 			expect(waits).toEqual([1, 2]);
 

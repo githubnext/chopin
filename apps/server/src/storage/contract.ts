@@ -512,10 +512,10 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(first.revision).toBe(0);
 				expect(repeated).toEqual({ ...first, revision: 1 });
 				expect(await storage.navigation.get(userId)).toEqual(repeated);
-				expect(await storage.navigation.snapshot(userId)).toMatchObject({
+				expect(await storage.navigation.snapshot(userId)).toEqual(expect.objectContaining({
 					navigation: repeated,
 					lastDocumentRepositoryId: expect.any(String),
-				});
+				}));
 				expect(
 					await storage.navigation.setLastDocumentIfCurrent(
 						userId,
@@ -1826,14 +1826,14 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(stored).toBeDefined();
 				expect(stored!.latestSequence).toBe(0);
 				expect(stored!.sidecar).toEqual(sidecar);
-				expect(stored!.snapshot).toMatchObject({
+				expect(stored!.snapshot).toEqual(expect.objectContaining({
 					channelId,
 					revision: 0,
 					throughSequence: 0,
 					epoch: "epoch-created",
 					source: "# Created\n",
 					createdAt: now,
-				});
+				}));
 				expect([...stored!.snapshot!.document]).toEqual([1, 2, 3]);
 			} finally {
 				await storage.close();
@@ -2149,13 +2149,13 @@ export function storageContract(name: string, factory: Factory): void {
 				)).rejects.toMatchObject({ failure: "conflict" });
 
 				let stored = await storage.collaboration.load(channelId, new Date());
-				expect(stored).toMatchObject({
-					channel: { revision: 1, archivedAt },
+				expect(stored).toEqual(expect.objectContaining({
+					channel: expect.objectContaining({ revision: 1, archivedAt }),
 					latestSequence: 1,
-					sidecar: { maintenance: true },
+					sidecar: expect.objectContaining({ maintenance: true }),
 					updates: [],
 					events: [],
-				});
+				}));
 			} finally {
 				await storage.close();
 			}

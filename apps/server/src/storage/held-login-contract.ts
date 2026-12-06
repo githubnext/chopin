@@ -128,7 +128,7 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 					revision: 1,
 				});
 				expect((await storage.sessions.sealed(LATER)).find(value => value.id === sessionId))
-					.toMatchObject({ signedOutAt: LATER, rests });
+					.toEqual(expect.objectContaining({ signedOutAt: LATER, rests }));
 				// Among the person's logins whose tokens GitHub may be asked about, too.
 				expect((await storage.sessions.sealedOf(userId, LATER, 3)).map(value => value.id))
 					.toEqual([sessionId]);
@@ -153,17 +153,24 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				let turn = turnOf();
 				let work = id("planner");
 				let { restId } = await storage.sessions.rest(sessionId, work, turn, NOW, lease);
-				let held = { outcome: "held", rests: [{ work, restId: restId! }], signedOutAt: NOW };
+				let held = expect.objectContaining({
+					outcome: "held",
+					rests: [expect.objectContaining({ work, restId: restId! })],
+					signedOutAt: NOW,
+				});
 				let [first, second] = await Promise.all([
 					storage.sessions.signOut(sessionId, NOW, lease),
 					storage.sessions.signOut(sessionId, NOW, lease),
 				]);
-				expect([first, second]).toMatchObject([held, held]);
-				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toMatchObject(held);
+				expect([first, second]).toEqual([held, held]);
+				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toEqual(held);
 				// A takeover restores it with its credentials, for the turn resting on it.
 				await storage.sessions.reset(LATER, lease, 60_000);
 				let restored = (await storage.sessions.sealed(LATER)).find(value => value.id === sessionId);
-				expect(restored).toMatchObject({ signedOutAt: NOW, rests: [{ work, restId, turn }] });
+				expect(restored).toEqual(expect.objectContaining({
+					signedOutAt: NOW,
+					rests: [expect.objectContaining({ work, restId, turn })],
+				}));
 				expect(restored?.credentials).toEqual({
 					secretHash: new Uint8Array(32).fill(1),
 					ciphertext: new Uint8Array(64).fill(2),

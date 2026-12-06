@@ -389,10 +389,10 @@ export function machineContract(name: string, factory: StorageFactory) {
 						issuedAfter: EPOCH,
 					}),
 				).toBe(true);
-				expect(await storage.machines.get(input.id)).toMatchObject({
+				expect(await storage.machines.get(input.id)).toEqual(expect.objectContaining({
 					tokenHash: stored.hash,
 					tokenIssuedAt: stored.issuedAt,
-				});
+				}));
 			} finally {
 				await storage.close();
 			}

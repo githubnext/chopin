@@ -235,7 +235,7 @@ export function mcpInvocationContract(name: string, factory: StorageFactory) {
 				await storage.mcpInvocations.complete(lease, doomed, INVOKED_AT);
 				await storage.mcpInvocations.claim(lease, kept);
 				await storage.channels.archive({ id: channelId, now: AT, lease });
-				expect(await storage.mcpInvocations.get(doomed)).toMatchObject({ invokedAt: INVOKED_AT });
+				expect((await storage.mcpInvocations.get(doomed))?.invokedAt).toEqual(INVOKED_AT);
 				expect(await storage.channels.delete({ id: channelId, lease })).toHaveLength(1);
 				expect(await storage.mcpInvocations.get(doomed)).toBeUndefined();
 				expect(await storage.mcpInvocations.get(kept)).toEqual(kept);
