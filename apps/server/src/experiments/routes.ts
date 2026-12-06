@@ -9418,40 +9418,61 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function limitsOf(connection: Connection, machine: StoredMachine): ResourceLimits {
 		return poolLimits(connection.about?.capabilities ?? machine.capabilities) ?? {};
 	}
-	/** Connections whose last resources report storage couldn't keep: it is tried again. */
-	let resourcesUnsaved = new WeakSet<Connection>();
 	/**
-	 * What a connector reports of its machine's resources on a request of its connection, applied
-	 * when it changed and stored, so the pool's list reports the limits it applies. A request that
-	 * reports none changes nothing. One storage can't keep is still applied, as it is the connector's
-	 * word of what it holds (a withdrawn shared budget included), and is logged and stored on the next
-	 * request: the report never fails the connector's call.
+	 * Per connection: how many of its resources reports wait for its machine's admission, and the
+	 * report storage last kept from it (what it opened with, until one is heard).
+	 */
+	let resourcesHeard = new WeakMap<
+		Connection,
+		{ waiting: number; saved: ResourcesReport | undefined }
+	>();
+	/**
+	 * What a connector reports of its machine's resources on a request of its connection, heard when
+	 * it changed: applied to the machine's admission and then stored, so the pool's list reports the
+	 * limits it applies. A request that reports none changes nothing. Reports are heard one at a time
+	 * with the machine's admission, in the order they came, so a later one (a withdrawn shared budget
+	 * included) is never undone by an earlier one, and storage keeps them in that order. One storage
+	 * can't keep is still applied, as it is the connector's word of what it holds, and is logged and
+	 * stored on a later request: the report never fails the connector's call.
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
 		if (!report) return;
-		let changed = !sameResources(report, connection.about?.resources);
-		if (!changed && !resourcesUnsaved.has(connection)) return;
-		// Applied between claims, never during one: it may run more builds at once now, or fewer.
-		if (changed) {
-			await connections.admitting(connection.machineId, async () => {
-				connection.about = { ...connection.about, resources: report };
-				connections.resized(connection.id);
-			});
+		let heard = resourcesHeard.get(connection);
+		if (!heard) {
+			heard = { waiting: 0, saved: connection.about?.resources };
+			resourcesHeard.set(connection, heard);
 		}
+		if (
+			!heard.waiting && sameResources(report, connection.about?.resources)
+			&& sameResources(report, heard.saved)
+		) return;
+		let reported = heard;
+		reported.waiting++;
 		try {
-			await auth.storage.machines.reportResources(
-				connection.machineId,
-				report,
-				connection.tokenHash,
-			);
-			resourcesUnsaved.delete(connection);
-		} catch (error) {
-			resourcesUnsaved.add(connection);
-			console.error(
-				`chopin: could not record the resources of machine ${connection.machineId} -`,
-				error instanceof Error ? error.message : "unknown error",
-			);
+			// Applied between claims, never during one: it may run more builds at once now, or fewer.
+			await connections.admitting(connection.machineId, async () => {
+				if (!sameResources(report, connection.about?.resources)) {
+					connection.about = { ...connection.about, resources: report };
+					connections.resized(connection.id);
+				}
+				if (sameResources(report, reported.saved)) return;
+				try {
+					await auth.storage.machines.reportResources(
+						connection.machineId,
+						report,
+						connection.tokenHash,
+					);
+					reported.saved = report;
+				} catch (error) {
+					console.error(
+						`chopin: could not record the resources of machine ${connection.machineId} -`,
+						error instanceof Error ? error.message : "unknown error",
+					);
+				}
+			});
+		} finally {
+			reported.waiting--;
 		}
 	}
 	/**
