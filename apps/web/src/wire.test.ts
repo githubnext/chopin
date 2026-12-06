@@ -993,6 +993,20 @@ describe("the build a socket names", () => {
 			globalThis.document = page;
 		}
 	});
+
+	it("names the page load the same on every connection the page makes", async () => {
+		let service = restartable();
+		let wire = connect(service.port, []);
+		await until(() => wire.status === "connected", "connected");
+		let again = connect(service.port, []);
+		await until(() => service.urls().length === 2, "second connection");
+
+		let pages = service.urls().map(url => new URL(url).searchParams.get("page"));
+		expect(pages[0]).toMatch(/^[0-9a-f]{16}$/);
+		expect(pages[1]).toBe(pages[0]!);
+		wire.dispose();
+		again.dispose();
+	});
 });
 
 describe("fanning a frame out", () => {

@@ -9,7 +9,7 @@ import { REFUSAL_HEADER } from "@chopin/protocol/restart";
 import { describe, expect, it } from "bun:test";
 
 import { inTurn } from "../conversation-plan/intake";
-import { buildOf, cooling, Overflowed } from "./overflowed";
+import { buildOf, cooling, Overflowed, pageOf } from "./overflowed";
 
 import type { Intake } from "../conversation-plan/intake";
 import type { Tab } from "./overflowed";
@@ -117,6 +117,31 @@ describe("a tab whose socket sent more than the intake holds", () => {
 		for (let i = 0; i < 8; i++) expect(overflowed.left({ ...tab, room: `b-${i}` })).toBeUndefined();
 		for (let i = 0; i < 8; i++) overflowed.add({ ...tab, room: `c-${i}` });
 		for (let i = 0; i < 8; i++) expect(overflowed.left({ ...tab, room: `c-${i}` })).toBeDefined();
+	});
+
+	it("lets a page of the current build in at once when it is loaded again, while the page that sent too much waits", () => {
+		let overflowed = new Overflowed();
+		let page = { ...tab, build: "/assets/index-current.js", page: "0123456789abcdef" };
+		overflowed.add(page);
+
+		expect(cooling(overflowed, page)?.status).toBe(503);
+		expect(cooling(overflowed, { ...page, page: "fedcba9876543210" })).toBeUndefined();
+	});
+
+	it("takes a page load only as a page names it, and none otherwise", () => {
+		expect(pageOf("0123456789abcdef")).toBe("0123456789abcdef");
+		for (
+			let raw of [
+				null,
+				"",
+				"0123456789ABCDEF",
+				"0123456789abcde",
+				"0123456789abcdef0",
+				"0123456789abcdeg",
+			]
+		) {
+			expect(pageOf(raw)).toBeUndefined();
+		}
 	});
 
 	it("takes a page's build only as a page names it, short, and no build otherwise", () => {
