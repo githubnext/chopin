@@ -566,6 +566,51 @@ describe("Chopin's turn on a thread", () => {
 		expect(subject.snapshot().threads[0]).not.toHaveProperty("planner");
 	});
 
+	it("shows a turn that failed after its note was accepted to whoever opens the thread later", () => {
+		let subject = store();
+		subject.sync([thread({ id: "t1", failed: true }), thread({ id: "t2" })]);
+
+		expect(subject.snapshot().threads.map(view => view.planner)).toEqual(["failed", undefined]);
+	});
+
+	it("sends a failed thread's note again with Retry, and shows Chopin working once it is accepted", async () => {
+		let subject = store();
+		let { sent, transport } = wire(() => ({
+			kind: "comment:retry",
+			id: "t1",
+			ok: true,
+			planner: "running",
+		}));
+		subject.listen(transport);
+		subject.sync([thread({ id: "t1", failed: true })]);
+
+		expect(await subject.retry("t1")).toEqual({ ok: true });
+
+		expect(sent).toEqual([{ kind: "comment:retry", payload: { id: "t1" } }]);
+		expect(subject.snapshot().threads[0]?.planner).toBe("working");
+		// Retry adds no note.
+		expect(subject.snapshot().threads[0]?.thread.notes).toHaveLength(1);
+	});
+
+	it("keeps a failed thread failed, with the server's words, when its Retry is refused", async () => {
+		let subject = store();
+		let { transport } = wire(() => ({
+			kind: "comment:retry",
+			id: "t1",
+			ok: false,
+			reason: "busy",
+			message: "chopin is busy with another turn.",
+		}));
+		subject.listen(transport);
+		subject.sync([thread({ id: "t1", failed: true })]);
+
+		expect(await subject.retry("t1")).toEqual({
+			ok: false,
+			message: "chopin is busy with another turn.",
+		});
+		expect(subject.snapshot().threads[0]?.planner).toBe("failed");
+	});
+
 	it("shows the Planner's note in the thread", () => {
 		let subject = store();
 		subject.sync([thread({ id: "t1" })]);

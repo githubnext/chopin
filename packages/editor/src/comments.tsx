@@ -152,7 +152,18 @@ const OUTCOME: Record<NonNullable<ThreadView["planner"]>, string> = {
 	off: `${PLANNER_NAME} isn't running`,
 };
 
-function PlannerStatus({ state }: { state: NonNullable<ThreadView["planner"]> }) {
+function PlannerStatus(
+	{ onRetry, state }: {
+		onRetry?: () => void | Promise<Sent>;
+		state: NonNullable<ThreadView["planner"]>;
+	},
+) {
+	let [refused, setRefused] = useState<string>();
+	let retry = async () => {
+		setRefused(undefined);
+		let sent = await onRetry?.();
+		if (sent && !sent.ok) setRefused(sent.message);
+	};
 	return (
 		<div
 			aria-live="polite"
@@ -162,6 +173,16 @@ function PlannerStatus({ state }: { state: NonNullable<ThreadView["planner"]> })
 		>
 			{state === "working" && <Dots />}
 			<span>{OUTCOME[state]}</span>
+			{state === "failed" && onRetry && (
+				<button
+					className="plan-comment-retry"
+					onClick={() => void retry()}
+					type="button"
+				>
+					Retry
+				</button>
+			)}
+			{state === "failed" && refused && <span>{refused}</span>}
 		</div>
 	);
 }
@@ -524,6 +545,8 @@ export type ThreadCardProps = {
 	link?: string;
 	onReply: (text: string, to?: "planner") => void | Promise<Sent>;
 	onResolve: () => void;
+	/** Sends the note Chopin's failed turn was for to Chopin again; absent where it can't be. */
+	onRetry?: () => void | Promise<Sent>;
 	onTyping: (writing: boolean) => void;
 	onFocus: () => void;
 	onBlur: () => void;
@@ -543,6 +566,7 @@ export function ThreadCard({
 	onFocus,
 	onReply,
 	onResolve,
+	onRetry,
 	onTyping,
 	sheet,
 	view,
@@ -614,7 +638,9 @@ export function ThreadCard({
 					</div>
 				)}
 
-				{view.planner && <PlannerStatus state={view.planner} />}
+				{view.planner && (
+					<PlannerStatus onRetry={canEdit ? onRetry : undefined} state={view.planner} />
+				)}
 
 				{writing && writing.length > 0 && (
 					<p className="m-0 text-sm text-text-secondary">

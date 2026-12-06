@@ -1345,6 +1345,17 @@
 	color: var(--color-text-tertiary);
 }
 
+/* Retry after Chopin's turn on the thread failed: a quiet text button beside the words. */
+.plan-comment-retry {
+	padding: 0;
+	border: 0;
+	background: none;
+	font: inherit;
+	color: var(--color-text-secondary);
+	text-decoration: underline;
+	cursor: pointer;
+}
+
 .plan-comment-dots {
 	display: inline-flex;
 	width: 1.25rem;
