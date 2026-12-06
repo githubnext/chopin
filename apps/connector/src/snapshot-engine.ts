@@ -1,4 +1,4 @@
-import { constants, lstatSync, realpathSync } from "node:fs";
+import { constants, lstatSync, realpathSync, statfsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
@@ -26,6 +26,8 @@ export type PathFacts = {
 		isSocket(): boolean;
 	};
 	realpath(path: string): string;
+	/** The type of the filesystem `path` is on (`statfs`'s magic number). */
+	statfs(path: string): { type: number };
 	/** The connector's own user. */
 	uid: number;
 };
@@ -33,16 +35,31 @@ export type PathFacts = {
 const HOST_FACTS: PathFacts = {
 	lstat: path => lstatSync(path),
 	realpath: path => realpathSync(path),
+	statfs: path => statfsSync(path),
 	get uid() {
 		return process.getuid!();
 	},
 };
 
-/** Only root can change `path` and every folder above it. */
+/**
+ * Local filesystems whose owners and modes are the whole of who may change a file: ext4, XFS,
+ * Btrfs and tmpfs. Their access lists can't grant a group or another user more than the mode's
+ * group and other bits, and only a file's owner or root can change its owner, mode or access list.
+ */
+const POSIX_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994]);
+
+function posixFilesystem(path: string, facts: PathFacts) {
+	return POSIX_FILESYSTEMS.has(facts.statfs(path).type);
+}
+
+/** Only root can change `path` and every folder above it, each on a POSIX filesystem. */
 function rootsOnly(path: string, facts: PathFacts) {
 	for (let folder = path;; folder = dirname(folder)) {
 		let entry = facts.lstat(folder);
-		if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return false;
+		if (
+			!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0
+			|| !posixFilesystem(folder, facts)
+		) return false;
 		if (dirname(folder) === folder) return true;
 	}
 }
@@ -78,6 +95,7 @@ export function hostSnapshotPaths(
 			|| !socket.isSocket() || socket.uid !== 0 || (socket.mode & 0o007) !== 0
 			|| !rootsOnly(dirname(helper), facts)
 			|| !scratch.isDirectory() || scratch.uid !== facts.uid || (scratch.mode & 0o777) !== 0o700
+			|| ![engine, helper, staging].every(path => posixFilesystem(path, facts))
 		) throw new Error(message);
 	} catch {
 		throw new Error(message);

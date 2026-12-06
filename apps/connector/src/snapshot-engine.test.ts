@@ -52,6 +52,7 @@ function machine(
 	changed: Record<string, { kind?: "file" | "folder" | "socket"; uid?: number; mode?: number }> =
 		{},
 	links: Record<string, string> = {},
+	filesystems: Record<string, number> = {},
 ): PathFacts {
 	let files: Record<string, { kind: "file" | "folder" | "socket"; uid: number; mode: number }> = {
 		"/": { kind: "folder", uid: 0, mode: 0o755 },
@@ -80,6 +81,8 @@ function machine(
 			};
 		},
 		realpath: path => links[path] ?? path,
+		// ext4 unless said.
+		statfs: path => ({ type: filesystems[path] ?? 0xef53 }),
 	};
 }
 
@@ -89,6 +92,14 @@ const HELPER = "/run/pool/images.sock";
 test.skipIf(process.platform !== "linux")(
 	"the connector uses the pool's snapshot tools only where nobody but root could have placed them",
 	() => {
+		// XFS, Btrfs and tmpfs count as ext4 does.
+		expect(
+			hostSnapshotPaths(
+				POOL_ENV,
+				HELPER,
+				machine({}, {}, { "/srv/snapshots": 0x58465342, "/run": 0x01021994, "/opt": 0x9123683e }),
+			),
+		).toBeDefined();
 		expect(hostSnapshotPaths(POOL_ENV, HELPER, machine())).toMatchObject({
 			engine: "/opt/pool/atomic",
 			helper: HELPER,
@@ -113,6 +124,12 @@ test.skipIf(process.platform !== "linux")(
 			["staging others can read", machine({ "/srv/snapshots/staging": { mode: 0o750 } })],
 			["staging that is no folder", machine({ "/srv/snapshots/staging": { kind: "file" } })],
 			["staging reached through a link", machine({}, { "/srv/snapshots/staging": "/tmp/staging" })],
+			// Owners and modes mean what they say only on a local filesystem with POSIX permissions.
+			["an engine on NFS", machine({}, {}, { "/opt/pool/atomic": 0x6969 })],
+			["an engine under a FUSE folder", machine({}, {}, { "/opt": 0x65735546 })],
+			["a helper socket in an overlay folder", machine({}, {}, { "/run/pool": 0x794c7630 })],
+			["staging on SMB", machine({}, {}, { "/srv/snapshots/staging": 0xfe534d42 })],
+			["a snapshot disk on CIFS", machine({}, {}, { "/srv/snapshots": 0xff534d42 })],
 		];
 		for (let [layout, facts] of refused) {
 			expect(() => hostSnapshotPaths(POOL_ENV, HELPER, facts), layout).toThrow(
