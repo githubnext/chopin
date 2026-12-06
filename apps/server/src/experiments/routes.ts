@@ -8294,7 +8294,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * there next. That Planner gives its room once it stops, at once when it is idle with its last turn
 	 * saved (`yieldIdlePlanner`): `replying` while its turn runs or waits on a question. `unsaved`
 	 * while, between turns, it keeps files its last turn didn't save on that machine: it keeps its
-	 * room until a turn saves them, or until the runner closes at `closesAt`, when they are dropped.
+	 * room until a turn saves them. The runner takes no new work from `closingBy` on, when its life
+	 * ends (or sooner), and drops what is still unsaved as it then closes.
 	 * None for one the runner could take now, or that something else keeps out, or before storage's
 	 * runners are read.
 	 */
@@ -8320,7 +8321,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!attachments?.unsaved(item.documentId) || !state?.lease) return {};
 		return {
 			unsaved: true,
-			closesAt: new Date(state.lease.at + POOL_RUNNER_MAX_LIFE_MS).toISOString(),
+			closingBy: new Date(state.lease.at + POOL_RUNNER_MAX_LIFE_MS).toISOString(),
 		};
 	}
 	/**

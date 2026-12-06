@@ -714,7 +714,7 @@ describe("MCP build_plan and shared build starter", () => {
 		let queued = await ctx.call({ id: ctx.channel.id });
 		expect(queued.result?.structuredContent).not.toHaveProperty("waitingForPlanner");
 		let buildId = ctx.opened.plan.builds.at(-1)!.id;
-		let planner = { unsaved: true as const, closesAt: "2026-11-20T23:40:00.000Z" };
+		let planner = { unsaved: true as const, closingBy: "2026-11-20T23:40:00.000Z" };
 		ctx.line.planner.set(buildId, planner);
 		let repeat = await ctx.call({ id: ctx.channel.id });
 		expect(repeat.result?.structuredContent).toMatchObject({

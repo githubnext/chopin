@@ -111,10 +111,10 @@ describe("a build of a document whose runner has room for its Planner or the bui
 			env.advance(60 * 60_000);
 			await vm.pollWork();
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
-			// Its runner closes 12 hours after its lease, when those files are dropped.
+			// Its runner's life ends 12 hours after its lease: it takes no new work from then on.
 			expect(env.runtime.pool.waitingForPlanner("b1")).toEqual({
 				unsaved: true,
-				closesAt: new Date(leased + 12 * 60 * 60_000).toISOString(),
+				closingBy: new Date(leased + 12 * 60 * 60_000).toISOString(),
 			});
 			expect(env.runtime.runnerState(vm.id)).toMatchObject({ vm: "open", planner: "idle" });
 			expect(env.notices).toEqual([]);

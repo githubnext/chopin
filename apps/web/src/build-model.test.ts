@@ -767,12 +767,13 @@ describe("living document sync", () => {
 				+ "starts again the next time you use it",
 		);
 		let now = Date.parse("2026-12-06T10:00:00Z");
-		let closesAt = "2026-12-06T21:40:00Z";
-		expect(waits({ unsaved: true, closesAt }, now)).toBe(
+		let closingBy = "2026-12-06T21:40:00Z";
+		expect(waits({ unsaved: true, closingBy }, now)).toBe(
 			"Starts when this document’s Planner saves the files its last reply left on its machine. "
-				+ "Its next reply may save them: send it a message, or stop the build. Otherwise "
-				+ `they’re dropped at ${clockTime(Date.parse(closesAt), now)}, when its machine closes, `
-				+ "and the build moves to another machine",
+				+ "Its next reply may save them: send it a message now if you need them, or stop the "
+				+ `build. Its machine stops taking work by ${clockTime(Date.parse(closingBy), now)}, or `
+				+ "sooner if it’s lost; files still unsaved when it then closes are dropped, and the "
+				+ "build moves to another machine",
 		);
 	});
 

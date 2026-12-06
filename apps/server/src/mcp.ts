@@ -731,11 +731,12 @@ export const TOOLS: Tool[] = [
 			+ "caller already has an active build for the revision, with `position` and `machine` "
 			+ "while it waits. A build that waits only for the room its document's Planner holds on "
 			+ "the runner also carries `waitingForPlanner`: `replying: true` while the Planner's reply "
-			+ "runs, or `unsaved: true` with `closesAt` while it keeps files its last reply didn't "
-			+ "save, which a message to the Planner may let its next reply save. When the document's Planner isn't "
-			+ "running, the request is kept until it runs and answered `held`; `read_implementation` "
-			+ "then reports it as `buildHeld` (`waiting`, `drafting`, `built`, or `ended` with the "
-			+ "reason).",
+			+ "runs, or `unsaved: true` while it keeps files its last reply didn't save, which a "
+			+ "message to the Planner may let its next reply save, with `closingBy`: its runner takes "
+			+ "no new work from then at the latest, and drops what is still unsaved as it closes. "
+			+ "When the document's Planner isn't running, the request is kept until it runs and "
+			+ "answered `held`; `read_implementation` then reports it as `buildHeld` (`waiting`, "
+			+ "`drafting`, `built`, or `ended` with the reason).",
 		inputSchema: {
 			type: "object",
 			properties: {
