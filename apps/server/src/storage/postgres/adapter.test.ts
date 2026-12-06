@@ -1859,6 +1859,7 @@ if (url) {
 				"078_oauth",
 				"080_snapshot_pairing",
 				"087_document_refs",
+				"089_github_refusals_last",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

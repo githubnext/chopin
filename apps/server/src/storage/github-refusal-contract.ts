@@ -32,10 +32,22 @@ export function githubRefusalContract(name: string, factory: StorageFactory) {
 				await storage.githubRefusals.signedIn(id, SIGNED_IN);
 				expect(await storage.githubRefusals.refuse(id, LATER, SIGNED_IN)).toBe(false);
 
+				// When GitHub last refused them is kept once a sign-in lifts the refusal, and never moves
+				// back.
+				await storage.githubRefusals.signedIn(id, new Date(LATER.getTime() + 1));
+				expect(await storage.githubRefusals.refusedAt(id)).toBeUndefined();
+				expect(await storage.githubRefusals.lastRefusedAt(id)).toEqual(LATER);
+				expect(await storage.githubRefusals.refuse(id, AT, new Date(LATER.getTime() + 1))).toBe(
+					true,
+				);
+				expect(await storage.githubRefusals.refusedAt(id)).toEqual(AT);
+				expect(await storage.githubRefusals.lastRefusedAt(id)).toEqual(LATER);
+
 				let unknown = `U_${crypto.randomUUID()}`;
 				expect(await storage.githubRefusals.refuse(unknown, AT, SIGNED_IN)).toBe(false);
 				await storage.githubRefusals.signedIn(unknown, AT);
 				expect(await storage.githubRefusals.refusedAt(unknown)).toBeUndefined();
+				expect(await storage.githubRefusals.lastRefusedAt(unknown)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}

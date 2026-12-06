@@ -932,6 +932,8 @@ export interface GitHubRefusalStore {
 	refuse(userId: string, at: Date, signedInAt: Date, lease?: Lease): Promise<boolean>;
 	/** When GitHub refused them, while they haven't signed in since. */
 	refusedAt(userId: string): Promise<Date | undefined>;
+	/** When GitHub last refused them, whether they signed in since or not. */
+	lastRefusedAt(userId: string): Promise<Date | undefined>;
 	/** `refusedAt` for many people at once: those of `userIds` GitHub refused, and when. */
 	refusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
 	/** They signed in at `at`: GitHub authorized them anew. */
