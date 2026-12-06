@@ -176,7 +176,12 @@ import type { BuildRequest } from "@chopin/protocol/implementation";
 import { startSettle } from "./experiments/settle-turn";
 import { openDecisions } from "./conversation-plan/decisions";
 import { locksEditing, requestBuild } from "./tasks/builds";
-import { buildHolds, builtAfter, DOCUMENT_CHANGED_AS_PRESSED } from "./tasks/build-holds";
+import {
+	buildHolds,
+	builtAfter,
+	DOCUMENT_CHANGED_AS_PRESSED,
+	PRESSER_SIGNED_OUT,
+} from "./tasks/build-holds";
 import type { BuildHolds } from "./tasks/build-holds";
 import { handBuildToPlanner } from "./tasks/build-handoff";
 import { StaleReadyWake } from "./tasks/plan-state-wake";
@@ -1867,9 +1872,14 @@ async function holdBuildPress(
 			);
 		},
 		refusal: async () => await chat(room, ws).plannerNotAttached?.(),
+		sessionId: ws.data.sessionId,
 	});
 	if (admitted.kind === "stale") {
 		fail(ws, frame.rid, DOCUMENT_CHANGED_AS_PRESSED);
+		return;
+	}
+	if (admitted.kind === "signed-out") {
+		fail(ws, frame.rid, PRESSER_SIGNED_OUT);
 		return;
 	}
 	if (admitted.kind === "refused") {
@@ -5093,6 +5103,8 @@ buildHoldService = plannerAttachments && config.agent
 		store: storage.buildHolds,
 		lease: heldLease,
 		now: () => hostedAuth.clock(),
+		storedNow: async () =>
+			hostedAuth.storage.now ? await hostedAuth.storage.now() : hostedAuth.clock(),
 		attached: plannerReady,
 		// Asked again only for a press kept through a restart: the press's own cause.
 		ask: (channelId, userId) =>

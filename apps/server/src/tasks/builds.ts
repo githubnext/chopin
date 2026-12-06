@@ -96,11 +96,13 @@ let buildSchema = z.object({
 /**
  * Now, as a build's start is kept: no later than the database's clock says, which signing its person
  * out everywhere is stamped on (`signedOutSince`), whatever this process's clock says. `asked`: when
- * it was asked for, on that clock, before its person's standing was read; then no later than that.
+ * it was asked for, on that clock, before its person's standing was read; then that, whatever this
+ * process's clock says, so a process behind the database refuses no build asked for after a sign-out.
  */
 async function startedNow(plan: Plan, asked?: Date): Promise<string> {
+	if (asked) return asked.toISOString();
 	let here = new Date();
-	let stored = asked ?? await plan.persistence.storage.now?.();
+	let stored = await plan.persistence.storage.now?.();
 	return (stored && stored < here ? stored : here).toISOString();
 }
 

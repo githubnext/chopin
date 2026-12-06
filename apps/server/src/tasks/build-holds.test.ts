@@ -657,6 +657,42 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 			+ "Select Build plan to build it as it is now.",
 		]);
 	});
+
+	test("counts the build it leads to from the press, on the database's clock, however long it is kept", async () => {
+		let w = await world();
+		// This process's clock runs ten minutes behind the database's.
+		let database = new Date(Date.now() + 10 * 60_000);
+		w.deps.storedNow = async () => database;
+		w.state.logins.add("press-login");
+		let admitted = await w.holds.admit({
+			press: press(w),
+			current: () => 4,
+			ask: async () => {},
+			refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+			sessionId: "press-login",
+		});
+		expect(admitted).toMatchObject({ kind: "held" });
+		// The Planner attaches long after.
+		await w.pass(30 * 60_000);
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect(w.starts[0]).toMatchObject({ asked: database, retry: true });
+	});
+
+	test("keeps nothing for a press whose presser's sign-in ended before it was kept", async () => {
+		let w = await world();
+		let admitted = await w.holds.admit({
+			press: press(w),
+			current: () => 4,
+			// Signed out while the press asks for its runner.
+			ask: async () => void w.state.logins.delete("press-login"),
+			refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+			sessionId: "press-login",
+		});
+		expect(admitted).toEqual({ kind: "signed-out" });
+		expect(await w.holds.view(w.channelId)).toBeUndefined();
+	});
 });
 
 /** What an agent's request reads of the document (its revision) and of its session. */
