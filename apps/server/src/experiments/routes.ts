@@ -7918,15 +7918,34 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	};
 }
 
+/** What each kind of field a request got wrong needs, in fixed words that quote nothing sent. */
+const UNFIT_FIELD: Record<string, string> = {
+	invalid_type: "is missing or has the wrong type",
+	too_small: "is too small or too short",
+	too_big: "is too big or too long",
+	invalid_value: "isn't one of the values it takes",
+	invalid_format: "isn't in the form it takes",
+	invalid_union: "doesn't fit any form it takes",
+	not_multiple_of: "isn't a multiple it takes",
+};
+
 /**
- * Why a request was refused, in words a caller can act on: the fields that didn't parse and
- * what each needed (up to three, as Zod words them, never a value sent), or that it wasn't JSON.
+ * Why a request was refused, in words a caller can act on: up to three fields that didn't fit and
+ * what each needs, or that it wasn't JSON. Nothing the request sent is quoted: a field is named only
+ * by a path of plain identifiers and indexes, and a field the route doesn't take is never named.
  */
 function unreadBody(error: unknown) {
 	if (error instanceof SyntaxError) return "The request body isn't JSON.";
 	if (!(error instanceof z.ZodError)) return undefined;
-	let issues = error.issues.slice(0, 3).map(issue =>
-		`${issue.path.length ? `${issue.path.join(".")}: ` : ""}${issue.message}`
-	);
-	return `The request doesn't fit this route: ${issues.join("; ")}.`.slice(0, 400);
+	let said = error.issues.slice(0, 3).map(issue => {
+		if (issue.code === "unrecognized_keys") return "it has a field this route doesn't take";
+		let named = issue.path.length && issue.path.length <= 3
+			&& issue.path.every(part =>
+				typeof part === "number"
+				|| typeof part === "string" && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(part)
+			);
+		let what = UNFIT_FIELD[issue.code] ?? "isn't accepted";
+		return named ? `${issue.path.join(".")} ${what}` : `a field ${what}`;
+	});
+	return `The request doesn't fit this route: ${[...new Set(said)].join("; ")}.`;
 }
