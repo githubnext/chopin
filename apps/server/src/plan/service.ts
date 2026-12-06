@@ -75,6 +75,7 @@ import type { Document } from "./room";
 import type { Block } from "./edit";
 import type { Brief, CreationOrigin } from "../mcp";
 import { researchProjectionAllowed, ResearchProjectionConflict } from "../storage/model";
+import { StorageUnreachable } from "../storage/errors";
 import type {
 	ChannelRecord,
 	InitialChannel,
@@ -151,6 +152,11 @@ export type Backend = {
 	rejoinPlannerQuestions?: (plan: Plan, server: Server<SocketData>) => void;
 	storage: StorageAdapter;
 	lease: () => Lease;
+	/**
+	 * Whether this process holds the writer lease now. A save the database dropped is tried again
+	 * only while it does; without it, or once it ends, the save fails and `fatal` runs.
+	 */
+	writer?: () => boolean;
 	fatal: (error: unknown) => void;
 	onDocumentPersisted?: (target: DocumentTarget) => void;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
@@ -1042,6 +1048,61 @@ export async function initial(
 	}
 }
 
+/** The pause before a save the database dropped runs again: doubling from 100 ms, up to 2 s. */
+const SAVE_RETRY_FIRST_MS = 100;
+const SAVE_RETRY_LONGEST_MS = 2_000;
+
+/**
+ * Runs `save`, and runs it again each time the database can't be reached or drops the connection,
+ * for as long as this process is the writer: a database failover takes it away for seconds to
+ * minutes. Storage fences every attempt by the writer lease, so no second process writes through
+ * one. `save` is told its attempt, counting from 1.
+ */
+async function saving<T>(
+	durable: Persistence,
+	save: (attempt: number) => Promise<T>,
+): Promise<T> {
+	let pause = SAVE_RETRY_FIRST_MS;
+	let started = Date.now();
+	for (let attempt = 1;; attempt++) {
+		try {
+			let saved = await save(attempt);
+			if (attempt > 1) {
+				console.info(
+					`[plan] saved ${durable.channelId} on try ${attempt}, ${
+						Date.now() - started
+					} ms after the database first dropped it`,
+				);
+			}
+			return saved;
+		} catch (err) {
+			if (!(err instanceof StorageUnreachable) || !durable.writer?.()) throw err;
+			if (attempt === 1) {
+				console.warn(
+					`[plan] the database dropped a save of ${durable.channelId}; trying again while this process is the writer -`,
+					err,
+				);
+			}
+			await new Promise(resolve => setTimeout(resolve, pause));
+			pause = Math.min(pause * 2, SAVE_RETRY_LONGEST_MS);
+			if (!durable.writer()) throw err;
+		}
+	}
+}
+
+/**
+ * Whether a save that ran again found its own first attempt committed, its answer lost with the
+ * connection: storage answers `repeated`, at the revision after the one this save expected. A
+ * repeat at any other revision is an operation committed before this save began.
+ */
+function landedEarlier(
+	durable: Persistence,
+	result: { repeated: boolean; revision: number },
+	retried: boolean,
+): boolean {
+	return retried && result.repeated && result.revision === durable.revision + 1;
+}
+
 /**
  * When a document is checkpointed while it is edited. Its journal already holds every update it
  * acknowledged, so a checkpoint only bounds what an opening replays; and each one writes the whole
@@ -1097,40 +1158,52 @@ async function commitHosted(
 		let sourceChanged = captured.source !== previousSource;
 		let wasInSync = durable.committedSource === plan.live?.baseSource;
 		let openCards = sidecarOpenCards(captured.sidecar);
-		let result = await durable.storage.collaboration.commit({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			operationId,
-			epoch: captured.epoch,
-			...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
-			...(update ? { update } : {}),
-			sidecar: captured.sidecar,
-			openCards,
-			...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
-			events: [],
-			now: new Date(),
-			...(researchProjections.length > 0 ? { researchProjections } : {}),
-			...(allowArchived ? { allowArchived: true } : {}),
-		});
-		if (!result.repeated) {
-			durable.revision = result.revision;
-			durable.sequence = result.sequence;
-		}
-		if (result.repeated && captured.sidecarText !== durable.lastSidecar) {
-			let stateResult = await durable.storage.collaboration.commit({
+		let retried = false;
+		let result = await saving(durable, attempt => {
+			retried = attempt > 1;
+			return durable.storage.collaboration.commit({
 				channelId: durable.channelId,
 				lease: durable.lease(),
 				expectedRevision: durable.revision,
-				operationId: `state:${crypto.randomUUID()}`,
+				operationId,
 				epoch: captured.epoch,
 				...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
+				...(update ? { update } : {}),
 				sidecar: captured.sidecar,
 				openCards,
+				...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 				events: [],
 				now: new Date(),
+				...(researchProjections.length > 0 ? { researchProjections } : {}),
 				...(allowArchived ? { allowArchived: true } : {}),
 			});
+		});
+		let landed = landedEarlier(durable, result, retried);
+		if (landed && captured.finalizeTitleReceipt) {
+			throw new Error(
+				`a save of ${durable.channelId} committed while its answer was lost, so its title receipt is unknown`,
+			);
+		}
+		if (!result.repeated || landed) {
+			durable.revision = result.revision;
+			durable.sequence = result.sequence;
+		}
+		if (result.repeated && !landed && captured.sidecarText !== durable.lastSidecar) {
+			let stateOperation = `state:${crypto.randomUUID()}`;
+			let stateResult = await saving(durable, () =>
+				durable.storage.collaboration.commit({
+					channelId: durable.channelId,
+					lease: durable.lease(),
+					expectedRevision: durable.revision,
+					operationId: stateOperation,
+					epoch: captured.epoch,
+					...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
+					sidecar: captured.sidecar,
+					openCards,
+					events: [],
+					now: new Date(),
+					...(allowArchived ? { allowArchived: true } : {}),
+				}));
 			durable.revision = stateResult.revision;
 			durable.sequence = stateResult.sequence;
 		}
@@ -1348,20 +1421,21 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 	let durable = plan.persistence;
 	let written = { revision: durable.revision, sequence: durable.sequence };
 	try {
-		await durable.storage.collaboration.checkpoint({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			generation: crypto.randomUUID(),
-			revision: durable.revision,
-			throughSequence: durable.sequence,
-			epoch: durable.committedEpoch,
-			source: durable.committedSource,
-			sourceHash: sourceHash(durable.committedSource),
-			document: durable.committedDocument,
-			sidecar: durable.committedSidecar,
-			createdAt: new Date(),
-		});
+		await saving(durable, () =>
+			durable.storage.collaboration.checkpoint({
+				channelId: durable.channelId,
+				lease: durable.lease(),
+				expectedRevision: durable.revision,
+				generation: crypto.randomUUID(),
+				revision: durable.revision,
+				throughSequence: durable.sequence,
+				epoch: durable.committedEpoch,
+				source: durable.committedSource,
+				sourceHash: sourceHash(durable.committedSource),
+				document: durable.committedDocument,
+				sidecar: durable.committedSidecar,
+				createdAt: new Date(),
+			}));
 		durable.checkpointed = written;
 		durable.journalFrom = written.sequence;
 		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
@@ -1376,22 +1450,26 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 	let durable = plan.persistence;
 	try {
 		let openCards = sidecarOpenCards(captured.sidecar);
-		let result = await durable.storage.collaboration.replace({
-			channelId: durable.channelId,
-			lease: durable.lease(),
-			expectedRevision: durable.revision,
-			operationId,
-			generation: crypto.randomUUID(),
-			epoch: captured.epoch,
-			...(captured.title !== undefined ? { title: captured.title } : {}),
-			source: captured.source,
-			sourceHash: sourceHash(captured.source),
-			document: captured.document,
-			sidecar: captured.sidecar,
-			openCards,
-			now: new Date(),
+		let retried = false;
+		let result = await saving(durable, attempt => {
+			retried = attempt > 1;
+			return durable.storage.collaboration.replace({
+				channelId: durable.channelId,
+				lease: durable.lease(),
+				expectedRevision: durable.revision,
+				operationId,
+				generation: crypto.randomUUID(),
+				epoch: captured.epoch,
+				...(captured.title !== undefined ? { title: captured.title } : {}),
+				source: captured.source,
+				sourceHash: sourceHash(captured.source),
+				document: captured.document,
+				sidecar: captured.sidecar,
+				openCards,
+				now: new Date(),
+			});
 		});
-		if (!result.repeated) {
+		if (!result.repeated || landedEarlier(durable, result, retried)) {
 			durable.revision = result.revision;
 			durable.sequence = result.sequence;
 		}

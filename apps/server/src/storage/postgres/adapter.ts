@@ -5,7 +5,15 @@ import { documentSlug, documentSlugCandidate } from "../../channels/slug";
 import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
-import { conflict, corrupt, missing, StorageError, unavailable, WriterLeaseLost } from "../errors";
+import {
+	conflict,
+	corrupt,
+	missing,
+	StorageError,
+	StorageUnreachable,
+	unavailable,
+	WriterLeaseLost,
+} from "../errors";
 import { migrate, verifyMigrations } from "./migrations";
 import { PostgresNavigationStore } from "./navigation";
 import { PostgresBackgroundJobStore } from "./jobs";
@@ -442,6 +450,32 @@ function postgresCode(err: unknown): string | undefined {
 	if ("errno" in err && typeof err.errno === "string") return err.errno;
 	if ("code" in err && typeof err.code === "string") return err.code;
 	return undefined;
+}
+
+/** Bun's codes for a connection it could not open, or that closed under a query. */
+const LOST_CONNECTION = new Set([
+	"ERR_POSTGRES_CONNECTION_CLOSED",
+	"ERR_POSTGRES_CONNECTION_FAILED",
+	"ERR_POSTGRES_CONNECTION_REFUSED",
+	"ERR_POSTGRES_CONNECTION_TIMEOUT",
+]);
+
+/**
+ * What the server sends as it goes away or comes back: the connection-exception class (08), and
+ * shutting down, crashed, or still starting (57P01, 57P02, 57P03). A failover shows these.
+ */
+function serverGoingAway(state: string): boolean {
+	return state.startsWith("08") || state === "57P01" || state === "57P02" || state === "57P03";
+}
+
+/**
+ * Whether `err` says the database could not be reached or dropped the connection, rather than
+ * refusing the request itself: no answer about the data, so the request may be tried again.
+ */
+function connectionLost(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	if ("code" in err && typeof err.code === "string" && LOST_CONNECTION.has(err.code)) return true;
+	return "errno" in err && typeof err.errno === "string" && serverGoingAway(err.errno);
 }
 
 function titlePattern(query: string): string {
@@ -1483,6 +1517,7 @@ export class PostgresStorage implements StorageAdapter {
 			let code = postgresCode(err);
 			if (code === "23505") throw conflict(`${action} conflicts with an existing record`);
 			if (code === "23503") throw missing(`${action} refers to a missing record`);
+			if (connectionLost(err)) throw new StorageUnreachable(`cannot ${action}`, err);
 			throw unavailable(`cannot ${action}`, err);
 		}
 	}
