@@ -588,8 +588,16 @@ function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 	}
 	let principals = attestationList("CHOPIN_POOL_ATTESTATION_PRINCIPALS");
 	let identities = attestationList("CHOPIN_POOL_ATTESTATION_IDENTITIES");
+	let copierSet = process.env.POOL_COPIER_SCALE_SET?.trim().toLowerCase() || undefined;
 	let set = [tenant, audience, resources.length, principals.length, identities.length];
-	if (set.every(value => !value)) return {};
+	if (set.every(value => !value)) {
+		if (copierSet) {
+			throw new Error(
+				"POOL_COPIER_SCALE_SET needs CHOPIN_POOL_ATTESTATION_*: a copier is a machine that paired with its VM's identity",
+			);
+		}
+		return {};
+	}
 	if (!set.every(Boolean)) {
 		throw new Error(
 			"Set CHOPIN_POOL_ATTESTATION_TENANT, CHOPIN_POOL_ATTESTATION_AUDIENCE, "
@@ -611,6 +619,18 @@ function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 			"CHOPIN_POOL_ATTESTATION_IDENTITIES must list user-assigned managed identities' resource IDs",
 		);
 	}
+	if (copierSet !== undefined && !/\/virtualmachinescalesets\/[^/]+$/.test(copierSet)) {
+		throw new Error(
+			"POOL_COPIER_SCALE_SET must be a Flexible scale set's resource ID, such as /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachineScaleSets/NAME",
+		);
+	}
+	if (copierSet !== undefined && !allowedWindowsPoolSet(copierSet, resources)) {
+		throw new Error(
+			`POOL_COPIER_SCALE_SET is ${
+				JSON.stringify(copierSet)
+			}, which isn't under CHOPIN_POOL_ATTESTATION_RESOURCES, so its machines couldn't pair`,
+		);
+	}
 	return {
 		poolAttestation: {
 			tenant: tenant!,
@@ -619,6 +639,7 @@ function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 			...(windowsResources.length ? { windowsResources } : {}),
 			principals: new Set(principals),
 			identities: new Set(identities),
+			...(copierSet ? { copierSet } : {}),
 		},
 	};
 }

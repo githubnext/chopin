@@ -14,6 +14,7 @@ function base(extra: Record<string, string> = {}) {
 			"GITHUB_TOOLS",
 			"GITHUB_APP_ID",
 			"GITHUB_APP_PRIVATE_KEY",
+			"POOL_COPIER_SCALE_SET",
 		]
 	) delete process.env[key];
 	Object.assign(process.env, {
@@ -324,6 +325,39 @@ describe("pool machines' Azure attestation", () => {
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(stray);
 		process.env.CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES = RG;
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("isn't a Windows Flexible scale set");
+	});
+
+	test("the copier set is a Flexible scale set whose machines may pair, and needs pairing by identity", () => {
+		let copiers = `${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/copiers`;
+		let attested = {
+			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
+			CHOPIN_POOL_ATTESTATION_RESOURCES: RG,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: OID,
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: IDENTITY,
+		};
+		base({ ...attested, POOL_COPIER_SCALE_SET: copiers });
+		expect(loadAuth(8787, "127.0.0.1").poolAttestation?.copierSet).toBe(copiers.toLowerCase());
+		// Unset: no copiers.
+		base(attested);
+		expect(loadAuth(8787, "127.0.0.1").poolAttestation?.copierSet).toBeUndefined();
+		// Not a scale set, or one whose machines can't pair, or no pairing by identity at all.
+		for (
+			let [setting, said] of [
+				[RG, "POOL_COPIER_SCALE_SET must be a Flexible scale set's resource ID"],
+				[copiers.replace("Pool-RG", "Other-RG"), "isn't under CHOPIN_POOL_ATTESTATION_RESOURCES"],
+			]
+		) {
+			base({ ...attested, POOL_COPIER_SCALE_SET: setting! });
+			expect(() => loadAuth(8787, "127.0.0.1")).toThrow(said!);
+		}
+		base({
+			...Object.fromEntries(Object.keys(attested).map(key => [key, ""])),
+			POOL_COPIER_SCALE_SET: copiers,
+		});
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+			"POOL_COPIER_SCALE_SET needs CHOPIN_POOL_ATTESTATION_*",
+		);
 	});
 
 	test("refuses a partial or malformed setting rather than run without it", () => {

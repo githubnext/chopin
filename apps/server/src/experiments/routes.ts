@@ -44,7 +44,6 @@ import {
 	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
-	COPIER_ROLE,
 	parseCapabilities,
 	parseResourcesReport,
 	parseSandboxReport,
@@ -112,6 +111,7 @@ import {
 	allowedPoolVm,
 	AttestationRefused,
 	attestedMachine,
+	inScaleSet,
 	tenantKeys as remoteTenantKeys,
 	virtualMachine,
 	windowsPoolVm,
@@ -8466,10 +8466,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		if (
-			machine.owner.kind !== "pool" || !machine.helperPublicKey
-			|| !machine.capabilities?.includes(COPIER_ROLE)
-		) {
+		// A copier by the VM it paired as, never by a label it reports, at every claim and report.
+		if (machine.owner.kind !== "pool" || !machine.helperPublicKey || !isCopier(machine)) {
 			fail("copier-required", "Only a pool machine of the copier set copies a fork's saved point.");
 		}
 		if (machine.spentAt) fail("run-unknown", "This copier has copied once already.");
@@ -10318,9 +10316,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Whether an unrevoked, unspent pool machine of the copier set says its engine forks. */
 	async function copierReady() {
 		return (await auth.storage.machines.pool()).some(machine =>
-			!machine.spentAt && machine.capabilities?.includes(COPIER_ROLE)
-			&& machine.capabilities.includes(SNAPSHOT_FORK_CAPABILITY)
+			!machine.spentAt && isCopier(machine)
+			&& !!machine.capabilities?.includes(SNAPSHOT_FORK_CAPABILITY)
 		);
+	}
+	/**
+	 * Whether `machine` is of the copier set (POOL_COPIER_SCALE_SET): the VM it paired as, by its VM's
+	 * attestation, is an instance of that scale set. Never by the `role:copier` label its connector
+	 * reports, which only keeps it from other work. None where no copier set is configured.
+	 */
+	function isCopier(machine: Pick<StoredMachine, "resourceId">) {
+		let set = auth.config.poolAttestation?.copierSet;
+		return !!set && inScaleSet(set, machine.resourceId);
 	}
 	/**
 	 * Whether a pool machine that can still take work, unrevoked and unspent, says its snapshot engine
@@ -10335,6 +10342,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function forkBlocked(source: ChannelRecord): Promise<string | undefined> {
 		// No key of a document is ever opened for another's Planner: a sealed saved point is copied by a
 		// copier, a pool machine of the copier set that boots no guest, and none is there.
+		if (options.snapshotKeys && !auth.config.poolAttestation?.copierSet) {
+			return "Chopin can't start a document from a saved point while snapshot encryption is on and this Chopin has no copier set: its operator sets POOL_COPIER_SCALE_SET to the scale set whose machines copy sealed saved points.";
+		}
 		if (options.snapshotKeys && !(await copierReady())) {
 			return "Chopin can't start a document from a saved point while snapshot encryption is on and the pool has no copier: a machine of its copier set copies sealed saved points. Its operator adds the copier set.";
 		}
