@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runHostSnapshots } from "./snapshot-engine";
+import { hostSnapshotPaths, type PathFacts, runHostSnapshots } from "./snapshot-engine";
 
 test.skipIf(process.platform !== "linux")(
 	"the host snapshot process uses only explicit snapshot settings",
@@ -43,6 +43,81 @@ printf '{"command":"%s","sources":"%s","on":"%s","home":"%s","credential":"%s","
 			if (previous === undefined) delete process.env.NODE_OPTIONS;
 			else process.env.NODE_OPTIONS = previous;
 			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+/** A pool VM's files as the connector reads them: each path's kind, owner and mode, and where links lead. */
+function machine(
+	changed: Record<string, { kind?: "file" | "folder" | "socket"; uid?: number; mode?: number }> =
+		{},
+	links: Record<string, string> = {},
+): PathFacts {
+	let files: Record<string, { kind: "file" | "folder" | "socket"; uid: number; mode: number }> = {
+		"/": { kind: "folder", uid: 0, mode: 0o755 },
+		"/opt": { kind: "folder", uid: 0, mode: 0o755 },
+		"/opt/pool": { kind: "folder", uid: 0, mode: 0o755 },
+		"/opt/pool/atomic": { kind: "file", uid: 0, mode: 0o755 },
+		"/srv": { kind: "folder", uid: 0, mode: 0o755 },
+		"/srv/snapshots": { kind: "folder", uid: 0, mode: 0o755 },
+		"/srv/snapshots/staging": { kind: "folder", uid: 1000, mode: 0o700 },
+		"/run": { kind: "folder", uid: 0, mode: 0o755 },
+		"/run/pool": { kind: "folder", uid: 0, mode: 0o750 },
+		"/run/pool/images.sock": { kind: "socket", uid: 0, mode: 0o660 },
+	};
+	for (let [path, change] of Object.entries(changed)) files[path] = { ...files[path]!, ...change };
+	return {
+		uid: 1000,
+		lstat(path) {
+			let file = files[path];
+			if (!file) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+			return {
+				uid: file.uid,
+				mode: file.mode,
+				isFile: () => file.kind === "file",
+				isDirectory: () => file.kind === "folder",
+				isSocket: () => file.kind === "socket",
+			};
+		},
+		realpath: path => links[path] ?? path,
+	};
+}
+
+const POOL_ENV = { CHOPIN_HOST_ATOMIC: "/opt/pool/atomic", CHOPIN_SNAPSHOT_ROOT: "/srv/snapshots" };
+const HELPER = "/run/pool/images.sock";
+
+test.skipIf(process.platform !== "linux")(
+	"the connector uses the pool's snapshot tools only where nobody but root could have placed them",
+	() => {
+		expect(hostSnapshotPaths(POOL_ENV, HELPER, machine())).toMatchObject({
+			engine: "/opt/pool/atomic",
+			helper: HELPER,
+			staging: "/srv/snapshots/staging",
+		});
+		let refused: Array<[string, PathFacts]> = [
+			["an engine others can change", machine({ "/opt/pool/atomic": { mode: 0o775 } })],
+			["an engine the pool user owns", machine({ "/opt/pool/atomic": { uid: 1000 } })],
+			["an engine nobody may run", machine({ "/opt/pool/atomic": { mode: 0o644 } })],
+			["an engine reached through a link", machine({}, { "/opt/pool/atomic": "/tmp/atomic" })],
+			["an engine in a folder the pool user owns", machine({ "/opt/pool": { uid: 1000 } })],
+			["an engine under a folder others can change", machine({ "/opt": { mode: 0o777 } })],
+			["a snapshot disk the pool user owns", machine({ "/srv/snapshots": { uid: 1000 } })],
+			["a snapshot disk under a folder others can change", machine({ "/srv": { mode: 0o1777 } })],
+			["a helper that is no socket", machine({ [HELPER]: { kind: "file" } })],
+			["a helper socket the pool user owns", machine({ [HELPER]: { uid: 1000 } })],
+			["a helper socket anyone can reach", machine({ [HELPER]: { mode: 0o666 } })],
+			["a helper socket reached through a link", machine({}, { [HELPER]: "/tmp/images.sock" })],
+			["a helper socket in a folder others can change", machine({ "/run/pool": { mode: 0o777 } })],
+			["a helper socket in a folder the pool user owns", machine({ "/run/pool": { uid: 1000 } })],
+			["staging another user owns", machine({ "/srv/snapshots/staging": { uid: 1001 } })],
+			["staging others can read", machine({ "/srv/snapshots/staging": { mode: 0o750 } })],
+			["staging that is no folder", machine({ "/srv/snapshots/staging": { kind: "file" } })],
+			["staging reached through a link", machine({}, { "/srv/snapshots/staging": "/tmp/staging" })],
+		];
+		for (let [layout, facts] of refused) {
+			expect(() => hostSnapshotPaths(POOL_ENV, HELPER, facts), layout).toThrow(
+				"The pool snapshot tools aren't set up",
+			);
 		}
 	},
 );
