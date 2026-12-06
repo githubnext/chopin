@@ -1,9 +1,10 @@
 /**
  * The composer's saved points chip, beside the OS chip, once a document's Planner has started on a
  * Linux pool machine that keeps saved points: a menu of the Planner's saved points, newest first, any
- * of which a writer restores. Restoring loses nothing: the Planner's runner saves what it has first,
- * every later saved point stays, and the Planner continues from the one chosen at its next message,
- * which Chat says. The chip shows only once the Planner has a saved point.
+ * of which a writer restores. Restoring keeps every file: the Planner's runner saves what it has first,
+ * and every later saved point stays. The Planner starts again from the chosen one's files at its next
+ * message, which Chat says; programs it had running don't carry over. The chip shows only once the
+ * Planner has a saved point.
  */
 
 import { Menu } from "@base-ui/react/menu";
