@@ -1003,6 +1003,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				.map(|(memory, rate)| Limits { memory, cpu: Cpu::Rate(rate), notice: None })
 				.collect()
 		};
+		// From the first limit set until every one is, the jobs are held to no pool the helper can name:
+		// a pass cut short may have moved some.
+		self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(app_id);
 		let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
 		let mut unsure = self.unsure.lock().unwrap_or_else(|e| e.into_inner());
 		// A job never set since the helper started was set to its share as it was made or adopted.
@@ -3296,6 +3299,29 @@ mod tests {
 		let smaller = Pool { memory_mib: 20 * 1024, cpus: None, shared: true };
 		let answer = helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: smaller });
 		assert!(matches!(answer, Response::Pooled { shared_budget: false, .. }), "{answer:?}");
+	}
+
+	#[test]
+	fn a_pool_a_pass_left_half_set_isnt_said_to_be_shared_until_one_sets_it_whole() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: true, .. }));
+		// Told 32 GiB, Windows takes the build's larger limit and refuses the rest of it.
+		fake.lock().partly_holds = Some("job2".into());
+		let larger = Pool { memory_mib: 32 * 1024, cpus: None, shared: true };
+		let refused = helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: larger });
+		assert!(matches!(refused, Response::Refused { code: "pool-failed", .. }), "{refused:?}");
+		// Told 28 again while a read fails: no limit moves, and the jobs may be held to neither pool.
+		fake.lock().unread = Some("job1".into());
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: false, .. }));
+		// Once a pass sets them whole, they are.
+		fake.lock().unread = None;
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: true, .. }));
 	}
 
 	#[test]
