@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Connections } from "./connections";
+import { Connections, POOL_LOGIN, POOL_MACHINE_CONNECTIONS, POOL_OWNER } from "./connections";
 
 /** A connection of Alice's machine whose connector runs `builds` builds at once. */
 function shared(connections: Connections, builds: number) {
@@ -71,4 +71,71 @@ test("a machine that runs fewer builds at once gives back the latest slot not cl
 	connections.resized(id);
 	expect(connections.heldBy(id)).toEqual(["bob-1"]);
 	expect(connections.queued(id)).toEqual(["alice-1"]);
+});
+
+/** Opens a connection of a pool machine, or says why Chopin refused it. */
+function poolConnect(connections: Connections, machineId: string) {
+	try {
+		return connections.open(
+			{ id: machineId, owner: POOL_OWNER, login: POOL_LOGIN, autoRun: false },
+			machineId,
+			[],
+		).connection;
+	} catch (error) {
+		return (error as { code?: string }).code;
+	}
+}
+
+/** Opens a connection of Alice's machine `machineId`, or says why Chopin refused it. */
+function personConnect(connections: Connections, machineId: string, owner = "alice") {
+	try {
+		return connections.open(
+			{ id: machineId, owner, login: owner, autoRun: false, protocol: 5 },
+			machineId,
+			[],
+		).connection;
+	} catch (error) {
+		return (error as { code?: string }).code;
+	}
+}
+
+test("a surge of pool machines all connect, each with no more than a few connections at once", () => {
+	let connections = new Connections(() => 0);
+	// 400 pool machines, well past what one person's machines may hold together: none is refused.
+	for (let index = 0; index < 400; index++) {
+		expect(poolConnect(connections, `pool-${index}`), `pool-${index}`).toMatchObject({
+			machineId: `pool-${index}`,
+		});
+	}
+	// One pool machine holds a few connections at once, for its service to hand over, and no more.
+	for (let index = 1; index < POOL_MACHINE_CONNECTIONS; index++) {
+		expect(poolConnect(connections, "pool-0")).toMatchObject({ machineId: "pool-0" });
+	}
+	expect(poolConnect(connections, "pool-0")).toBe("connection-limit");
+	// Its neighbors are untouched.
+	expect(poolConnect(connections, "pool-1")).toMatchObject({ machineId: "pool-1" });
+	expect(poolConnect(connections, "pool-400")).toMatchObject({ machineId: "pool-400" });
+});
+
+test("a pool machine's connection that expired leaves room for a new one", () => {
+	let now = 0;
+	let connections = new Connections(() => now);
+	for (let index = 0; index < POOL_MACHINE_CONNECTIONS; index++) poolConnect(connections, "pool-0");
+	expect(poolConnect(connections, "pool-0")).toBe("connection-limit");
+	now += 91_000;
+	expect(poolConnect(connections, "pool-0")).toMatchObject({ machineId: "pool-0" });
+});
+
+test("a person's machines keep their own limit together, which the pool's connections don't take from", () => {
+	let connections = new Connections(() => 0);
+	for (let index = 0; index < 50; index++) poolConnect(connections, `pool-${index}`);
+	for (let index = 0; index < 32; index++) {
+		expect(personConnect(connections, `alice-${index % 3}`), `alice ${index}`).toMatchObject({
+			owner: "alice",
+		});
+	}
+	expect(personConnect(connections, "alice-3")).toBe("connection-limit");
+	// Another person, and the pool, are untouched by Alice's limit.
+	expect(personConnect(connections, "bob-0", "bob")).toMatchObject({ owner: "bob" });
+	expect(poolConnect(connections, "pool-50")).toMatchObject({ machineId: "pool-50" });
 });
