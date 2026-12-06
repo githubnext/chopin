@@ -840,7 +840,18 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				});
 				await revoking.promise;
 				let put = vmMapping(context, controller.token, resourceId, crypto.randomUUID());
-				await Bun.sleep(300);
+				// The mapping write has read the token and waits on the revocation's row lock.
+				let blocked = async () => {
+					let [row] = await sql<{ waiting: number }[]>`
+						SELECT count(*)::int AS waiting FROM pg_stat_activity
+						WHERE wait_event_type = 'Lock' AND query LIKE '%pool_scaler_tokens%FOR SHARE%'
+					`;
+					return row!.waiting;
+				};
+				for (let tries = 0; await blocked() === 0; tries++) {
+					expect(tries).toBeLessThan(500);
+					await Bun.sleep(10);
+				}
 				commit.resolve();
 				await revocation;
 				expect((await put).status).toBe(401);
