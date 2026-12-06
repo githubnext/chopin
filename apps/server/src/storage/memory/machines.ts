@@ -74,8 +74,8 @@ export class MemoryMachineStore implements MachineStore {
 	#bases = new Map<string, SnapshotBase>();
 	/** The writer lease's fencing token each pool machine was leased as a runner under. */
 	#leaseFencing = new Map<string, number>();
-	/** When each pool machine was spent, on this store's clock (`now`), or first found spent. */
-	#spentClock = new Map<string, Date>();
+	/** The spent pool machines whose GitHub App tokens are recorded ended. */
+	#tokensEnded = new Set<string>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -504,29 +504,30 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool" || found.spentAt) return false;
 		found.spentAt = new Date(now);
-		this.#spentClock.set(id, new Date(now));
 		return true;
 	}
-	async earlierRunners(key: string, exceptId: string, waitMs: number, now: Date) {
+	async earlierRunners(key: string, exceptId: string) {
 		let runners: EarlierRunner[] = [];
 		for (let machine of this.#machines.values()) {
 			if (machine.id === exceptId || machine.lease?.key !== key) continue;
 			let fencing = this.#leaseFencing.get(machine.id);
-			let spent = !!machine.spentAt;
-			if (spent && !this.#spentClock.has(machine.id)) {
-				this.#spentClock.set(machine.id, new Date(now));
-			}
-			let since = this.#spentClock.get(machine.id);
 			runners.push({
 				id: machine.id,
-				spent,
+				spent: !!machine.spentAt,
 				...fencing === undefined ? {} : { leaseFencing: fencing },
-				...spent && since
-					? { waitLeftMs: Math.max(0, since.getTime() + waitMs - now.getTime()) }
-					: {},
+				tokensEnded: this.#tokensEnded.has(machine.id),
 			});
 		}
 		return runners;
+	}
+	async markTokensEnded(lease: Lease, id: string) {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (
+			!found?.spentAt || this.#leaseFencing.get(id) !== lease.fencing || this.#tokensEnded.has(id)
+		) return false;
+		this.#tokensEnded.add(id);
+		return true;
 	}
 	async plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		this.assertLease(lease);

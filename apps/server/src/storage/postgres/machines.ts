@@ -902,34 +902,20 @@ export class PostgresMachineStore implements MachineStore {
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
 				let updated = await transaction<{ id: string }[]>`
-					UPDATE machines SET spent_at = ${now}, spent_clock = clock_timestamp()
+					UPDATE machines SET spent_at = ${now}
 					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NULL
 					RETURNING id
 				`;
 				return updated.length > 0;
 			}));
 	}
-	earlierRunners(key: string, exceptId: string, waitMs: number, _now: Date) {
+	earlierRunners(key: string, exceptId: string) {
 		return this.run("read the earlier runners of a runner key", async () => {
-			// A spend a release that doesn't record its time made counts from now, the first time a
-			// fence finds it: never earlier than the spend itself.
-			await this.sql`
-				UPDATE machines SET spent_clock = clock_timestamp()
-				WHERE runner_key = ${key} AND id <> ${exceptId} AND spent_at IS NOT NULL
-					AND spent_clock IS NULL
-			`;
 			let rows = await this.sql<
-				{
-					id: string;
-					spent: boolean;
-					leaseFencing: string | number | null;
-					waitLeftMs: number | null;
-				}[]
+				{ id: string; spent: boolean; leaseFencing: string | number | null; tokensEnded: boolean }[]
 			>`
 				SELECT id, spent_at IS NOT NULL AS spent, lease_fencing AS "leaseFencing",
-					CASE WHEN spent_at IS NULL THEN NULL ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
-						spent_clock + (${waitMs} * interval '1 millisecond') - clock_timestamp()
-					)) * 1000))::float8 END AS "waitLeftMs"
+					tokens_ended_at IS NOT NULL AS "tokensEnded"
 				FROM machines
 				WHERE runner_key = ${key} AND id <> ${exceptId}
 				ORDER BY id
@@ -938,10 +924,27 @@ export class PostgresMachineStore implements MachineStore {
 				id: row.id,
 				spent: row.spent,
 				...row.leaseFencing === null ? {} : { leaseFencing: Number(row.leaseFencing) },
-				...row.waitLeftMs === null ? {} : { waitLeftMs: Number(row.waitLeftMs) },
+				tokensEnded: row.tokensEnded,
 			}));
 		});
 	}
+	markTokensEnded(lease: Lease, id: string) {
+		return this.run(
+			"record a runner's App tokens ended",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					let updated = await transaction<{ id: string }[]>`
+					UPDATE machines SET tokens_ended_at = clock_timestamp()
+					WHERE id = ${id} AND kind = 'pool' AND spent_at IS NOT NULL
+						AND lease_fencing = ${lease.fencing} AND tokens_ended_at IS NULL
+					RETURNING id
+				`;
+					return updated.length > 0;
+				}),
+		);
+	}
+
 	plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		let jobs = record.plannerJobs && Object.keys(record.plannerJobs).length
 			? JSON.stringify(record.plannerJobs)

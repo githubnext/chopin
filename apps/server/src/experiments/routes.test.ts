@@ -60,7 +60,6 @@ import {
 	TOKEN_EXCHANGE,
 } from "../oauth/exchange";
 import { runnerKey } from "./runner-key";
-import { RUNNER_TOKEN_WAIT_MS } from "./runner-fence";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
@@ -10079,19 +10078,20 @@ test("a runner woken from saved memory gets the network only once each earlier r
 	expect(await before.storage.machines.spend(before.lease, first.machine, new Date())).toBe(true);
 	let second = await before.pairRunner(document, "alice", "pool-linux-2");
 	expect(await (await fence(before, second.machineToken)).json()).toEqual({ open: true });
-	// Once another writer holds the lease, what the first handed out can't be vouched for: it waits the tokens out.
+	// Once another writer holds the lease, what the first was handed can't be vouched for until a
+	// writer that knew its tokens recorded them ended.
 	expect(await before.storage.leases.release(before.lease)).toBe(true);
 	let next = await before.storage.leases.acquire(before.lease.name, crypto.randomUUID(), 60_000);
 	expect(next?.fencing).not.toBe(before.lease.fencing);
 	let after = await setup({ storage: before.storage, lease: next }, { implementations: noBuilds });
-	let answer = await (await fence(after, second.machineToken)).json();
-	expect(answer).toMatchObject({
+	expect(await (await fence(after, second.machineToken)).json()).toEqual({
 		open: false,
 		waiting: "earlier-runner-tokens",
 		runner: first.machine,
-		retryAfterMs: 30_000,
+		retryAfterMs: 5_000,
 	});
-	expect(answer.waitMs).toBeGreaterThan(RUNNER_TOKEN_WAIT_MS - 60_000);
+	// The new writer can't record them: only the one that leased the runner knows its tokens.
+	expect(await after.storage.machines.markTokensEnded(next!, first.machine)).toBe(false);
 	// Only the runner leased for the document asks; a pool machine leased for nothing gets nothing.
 	let idle = await after.pairPool("pool-linux-3");
 	expect((await fence(after, idle.machineToken)).status).toBe(404);

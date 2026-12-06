@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { GitHubAppClient } from "../github/app";
 import { fileAppKey } from "../github/app-key";
-import { issuedTokens } from "./issued-tokens";
+import { issuedTokens, TOKEN_ELAPSED_MARGIN_MS } from "./issued-tokens";
 
 /** Tokens kept as Chopin hands them out, with GitHub refusing to answer the first `failing` revocations. */
 function registry(live = new Set<string>(), failing = 0) {
@@ -269,22 +269,25 @@ test("a machine's tokens are settled only once GitHub confirmed each revocation,
 	expect(tokens.settled("M_2")).toBe(false);
 });
 
-test("a token that ended only by its expiry here stays unsettled for the clock margin, since GitHub's clock may lag", async () => {
-	let { tokens } = registry();
-	tokens.add({
-		token: "ghs_lapsed",
-		expiresAt: Date.now() - 1_000,
-		machineId: "M_1",
-		planner: "D_1",
-	});
-	expect(tokens.kept("ghs_lapsed")).toBe(true);
-	expect(tokens.settled("M_1")).toBe(false);
-	expect(tokens.kept("ghs_lapsed")).toBe(false);
-	tokens.add({
-		token: "ghs_old",
-		expiresAt: Date.now() - 6 * 60_000,
-		machineId: "M_2",
-		planner: "D_2",
-	});
-	expect(tokens.settled("M_2")).toBe(true);
+test("a token never confirmed revoked stays unsettled for an hour and the margin of elapsed time, whatever the wall clock says", () => {
+	let monotonic = 1_000;
+	let clock = spyOn(performance, "now").mockImplementation(() => monotonic);
+	try {
+		// GitHub never answers its revocation, and the wall clock says it expired long ago.
+		let { tokens } = registry(new Set(), Number.POSITIVE_INFINITY);
+		tokens.add({
+			token: "ghs_stuck",
+			expiresAt: Date.now() - 2 * 3_600_000,
+			machineId: "M_1",
+			planner: "D_1",
+		});
+		tokens.machineRevoked("M_1");
+		expect(tokens.settled("M_1")).toBe(false);
+		monotonic += 60 * 60_000 + TOKEN_ELAPSED_MARGIN_MS - 1;
+		expect(tokens.settled("M_1")).toBe(false);
+		monotonic += 1;
+		expect(tokens.settled("M_1")).toBe(true);
+	} finally {
+		clock.mockRestore();
+	}
 });

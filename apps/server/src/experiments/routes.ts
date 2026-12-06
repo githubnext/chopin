@@ -220,7 +220,7 @@ import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
-import { RUNNER_TOKEN_WAIT_MS, runnerFence } from "./runner-fence";
+import { runnerFence } from "./runner-fence";
 import { EndedRuns } from "./ended-runs";
 import {
 	credentialDigest,
@@ -1427,6 +1427,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		return true;
 	}
+	/**
+	 * Once every GitHub App token this process handed a spent runner has ended (each confirmed revoked,
+	 * or past its lifetime by elapsed time), records so, so a later writer's fence can trust it. Storage
+	 * writes it only under the writer lease the runner was leased under: a process that took over
+	 * meanwhile doesn't know the tokens and records nothing.
+	 */
+	async function recordTokensEnded(machineId: string) {
+		try {
+			await appTokens?.whenSettled(machineId);
+			await auth.storage.machines.markTokensEnded(options.lease(), machineId);
+		} catch (error) {
+			console.error("chopin: could not record a spent runner's App tokens ended -", error);
+		}
+	}
 	/** Carry out one effect a runner owes: true once it is done, false while it can't be. */
 	async function perform(machineId: string, effect: PendingEffect): Promise<boolean> {
 		let state = runnerOf(machineId);
@@ -1450,6 +1464,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					console.error("chopin: could not spend a pool machine -", error);
 					return false;
 				}
+				void recordTokensEnded(machineId);
 				connections.wakePool();
 				return true;
 		}
@@ -4720,7 +4735,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * A pool runner whose Planner guest woke from saved memory asks whether the guest may have the
 	 * network: its memory may still hold credentials of earlier runners of its key, so the answer is
 	 * yes only once each of those is spent and every GitHub App token it was handed is known ended
-	 * (`runnerFence`). Asked by the runner leased for `document`, and no other machine.
+	 * (`runnerFence`). Asked by the runner leased for `document`, and no other machine. No clock
+	 * decides: an earlier runner whose tokens no writer can vouch for keeps it closed.
 	 */
 	route("POST", "/api/connector/planner/fence", async request => {
 		if (!auth.machines.durable) fail("not-found");
@@ -4732,12 +4748,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		let lease = machine.lease;
 		if (!lease || lease.document !== document || machine.spentAt) fail("not-found");
-		let earlier = await auth.storage.machines.earlierRunners(
-			lease.key,
-			machine.id,
-			RUNNER_TOKEN_WAIT_MS,
-			auth.clock(),
-		);
+		let earlier = await auth.storage.machines.earlierRunners(lease.key, machine.id);
 		return json(runnerFence(earlier, {
 			fencing: options.lease().fencing,
 			// With no GitHub App, this process hands out no App token to settle.

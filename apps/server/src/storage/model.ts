@@ -547,11 +547,8 @@ export type EarlierRunner = {
 	 * it leased it.
 	 */
 	leaseFencing?: number;
-	/**
-	 * For a spent runner, how long until the wait asked for has passed since its spend on storage's
-	 * own clock, in ms: 0 once it has.
-	 */
-	waitLeftMs?: number;
+	/** Whether the writer that leased it recorded every GitHub App token it handed it ended. */
+	tokensEnded: boolean;
 };
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;

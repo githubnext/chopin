@@ -1195,7 +1195,7 @@ if (url) {
 		}
 	});
 
-	it("counts an earlier runner's wait from the database's clock, and from the first read when a release that doesn't record the spend's time or the writer spent or leased it", async () => {
+	it("records a runner's App tokens ended only under the writer lease that leased it, never for one a release that doesn't record its writer leased", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
 		try {
@@ -1209,35 +1209,34 @@ if (url) {
 				delete input.credentials;
 				return input;
 			};
-			let recorded = pool();
+			let ours = pool();
 			let unrecorded = pool();
 			let waking = pool();
-			for (let input of [recorded, unrecorded, waking]) await storage.machines.create(input);
+			for (let input of [ours, unrecorded, waking]) await storage.machines.create(input);
 			let key = `document:fence-${suffix}`;
 			let runner = { key, document: `fence-document-${suffix}`, userId };
-			// A server whose clock is two hours ahead spends it: the wait still runs from the database's time.
-			let ahead = new Date(Date.now() + 2 * 60 * 60_000);
-			expect(await storage.machines.lease(lease, recorded.id, runner, ahead)).toBe(true);
-			expect(await storage.machines.spend(lease, recorded.id, ahead)).toBe(true);
-			// One a release that writes neither column leased and spent, its spend long past by its clock.
-			let past = new Date(Date.now() - 24 * 60 * 60_000);
-			expect(await storage.machines.lease(lease, unrecorded.id, runner, past)).toBe(true);
-			expect(await storage.machines.spend(lease, unrecorded.id, past)).toBe(true);
-			await sql`UPDATE machines SET lease_fencing = NULL, spent_clock = NULL WHERE id = ${unrecorded.id}`;
-			let hour = 60 * 60_000;
-			let found = await storage.machines.earlierRunners(key, waking.id, hour, new Date());
-			let byId = new Map(found.map(item => [item.id, item]));
-			expect(byId.get(recorded.id)).toMatchObject({ spent: true, leaseFencing: lease.fencing });
-			expect(byId.get(recorded.id)!.waitLeftMs).toBeGreaterThan(hour - 60_000);
-			expect(byId.get(recorded.id)!.waitLeftMs).toBeLessThanOrEqual(hour);
-			// Unknown writer, and the whole wait from now: never counted from a server's own time.
-			expect(byId.get(unrecorded.id)).toMatchObject({ spent: true });
-			expect(byId.get(unrecorded.id)!.leaseFencing).toBeUndefined();
-			expect(byId.get(unrecorded.id)!.waitLeftMs).toBeGreaterThan(hour - 60_000);
-			let [{ stamped }] = await sql<{ stamped: boolean }[]>`
-				SELECT spent_clock IS NOT NULL AS stamped FROM machines WHERE id = ${unrecorded.id}
-			`;
-			expect(stamped).toBe(true);
+			expect(await storage.machines.lease(lease, ours.id, runner, new Date())).toBe(true);
+			expect(await storage.machines.spend(lease, ours.id, new Date())).toBe(true);
+			// One a release that doesn't record which writer leased it leased and spent.
+			expect(await storage.machines.lease(lease, unrecorded.id, runner, new Date())).toBe(true);
+			expect(await storage.machines.spend(lease, unrecorded.id, new Date())).toBe(true);
+			await sql`UPDATE machines SET lease_fencing = NULL WHERE id = ${unrecorded.id}`;
+			expect(await storage.machines.markTokensEnded(lease, ours.id)).toBe(true);
+			expect(await storage.machines.markTokensEnded(lease, unrecorded.id)).toBe(false);
+			let found = new Map(
+				(await storage.machines.earlierRunners(key, waking.id)).map(item => [item.id, item]),
+			);
+			expect(found.get(ours.id)).toEqual({
+				id: ours.id,
+				spent: true,
+				leaseFencing: lease.fencing,
+				tokensEnded: true,
+			});
+			expect(found.get(unrecorded.id)).toEqual({
+				id: unrecorded.id,
+				spent: true,
+				tokensEnded: false,
+			});
 		} finally {
 			await storage.close();
 			await sql.close();

@@ -907,7 +907,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("reads a runner key's earlier runners for a waking runner: spent or not, the writer lease each was leased under, and the wait left since its spend", async () => {
+		it("reads a runner key's earlier runners for a waking runner, and records a spent one's tokens ended only under the writer lease that leased it", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let userId = await owner(storage);
@@ -935,35 +935,24 @@ export function machineContract(name: string, factory: StorageFactory) {
 						{ ...runner, key: `${key}:other` },
 						new Date(),
 					),
-				)
-					.toBe(true);
-				let hour = 60 * 60_000;
-				expect(await storage.machines.earlierRunners(key, second.id, hour, new Date())).toEqual([
-					{ id: first.id, spent: false, leaseFencing: lease.fencing },
+				).toBe(true);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: false, leaseFencing: lease.fencing, tokensEnded: false },
 				]);
+				// Not before it is spent.
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(false);
 				expect(await storage.machines.spend(lease, first.id, new Date())).toBe(true);
 				expect(await storage.machines.lease(lease, second.id, runner, new Date())).toBe(true);
-				let [earlier, ...more] = await storage.machines.earlierRunners(
-					key,
-					second.id,
-					hour,
-					new Date(),
-				);
-				expect(more).toEqual([]);
-				expect(earlier).toMatchObject({ id: first.id, spent: true, leaseFencing: lease.fencing });
-				// Counted from the spend on storage's own clock: nearly the whole hour is left.
-				expect(earlier!.waitLeftMs).toBeGreaterThan(hour - 60_000);
-				expect(earlier!.waitLeftMs).toBeLessThanOrEqual(hour);
-				expect(
-					(await storage.machines.earlierRunners(key, second.id, 0, new Date()))[0]?.waitLeftMs,
-				)
-					.toBe(0);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: true, leaseFencing: lease.fencing, tokensEnded: false },
+				]);
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(true);
+				expect(await storage.machines.markTokensEnded(lease, first.id)).toBe(false);
+				expect(await storage.machines.earlierRunners(key, second.id)).toEqual([
+					{ id: first.id, spent: true, leaseFencing: lease.fencing, tokensEnded: true },
+				]);
 				// The runner itself is never its own earlier runner.
-				expect(
-					(await storage.machines.earlierRunners(key, first.id, hour, new Date())).map(found =>
-						found.id
-					),
-				)
+				expect((await storage.machines.earlierRunners(key, first.id)).map(found => found.id))
 					.toEqual([second.id]);
 			} finally {
 				await storage.close();
