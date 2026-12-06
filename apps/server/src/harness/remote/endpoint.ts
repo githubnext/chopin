@@ -292,6 +292,34 @@ function invalidToken(auth: Pick<AgentAuth, "config" | "oauth">, description: st
 	return refusal(401, description, challenge(auth, { error: "invalid_token", description }));
 }
 
+/**
+ * What a Planner credential storage holds no live one for is answered: one past its 15 minutes,
+ * withdrawn, or never issued, which the holder can't tell apart and needn't. A pool runner's
+ * connector writes a fresh one before each expires, for its backend to read before it reconnects.
+ */
+export const PLANNER_CREDENTIAL_REFUSED = "This Planner credential has expired or isn't valid any "
+	+ "more. Read CHOPIN_PLANNER_TOKEN_FILE again and connect with the credential in it.";
+
+/** How often refused Planner credentials are logged, at most, and how many since the last line. */
+const CREDENTIAL_LOG_MS = 60_000;
+let credentialsRefused = { count: 0, loggedAt: Number.NEGATIVE_INFINITY };
+
+/**
+ * Logs, at most once a minute, how many Planner credentials were refused since the last line, so a
+ * backend retrying a dead one every second says so without flooding the log. Neither a credential
+ * nor its digest is logged.
+ */
+function plannerCredentialRefused(): void {
+	credentialsRefused.count++;
+	let now = Date.now();
+	if (now - credentialsRefused.loggedAt < CREDENTIAL_LOG_MS) return;
+	console.warn(
+		`[agent] refused ${credentialsRefused.count} Planner link(s) whose credential had expired or `
+			+ "wasn't valid: a backend should read CHOPIN_PLANNER_TOKEN_FILE again before it reconnects",
+	);
+	credentialsRefused = { count: 0, loggedAt: now };
+}
+
 /** When each person was last logged reaching the agent link with a GitHub token, by user id. */
 const deprecationsLogged = new Map<string, number>();
 const DEPRECATION_LOG_MS = 60 * 60_000;
@@ -409,7 +437,10 @@ export async function admitAgent(
 		}
 		if (MachinePlanners.claims(token)) {
 			let grant = await planners?.redeem(token);
-			if (!grant) return refusal(401, "unauthorized");
+			if (!grant) {
+				plannerCredentialRefused();
+				return invalidToken(auth, PLANNER_CREDENTIAL_REFUSED);
+			}
 			// A Planner is always its requester's.
 			let userId = grant.requester;
 			let user = await auth.storage.users.get(userId);
