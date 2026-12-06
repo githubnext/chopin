@@ -8,7 +8,7 @@ import * as Service from "../../plan/service";
 import { backgroundJob } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 
-import type { Subprocess } from "bun";
+import type { FileSink, Subprocess } from "bun";
 import type { SocketData } from "../../wire";
 import type { Server } from "bun";
 
@@ -20,7 +20,16 @@ writeFileSync(join(client, "index.html"), "<!doctype html><title>Chopin</title>"
 mkdirSync(join(client, "assets"));
 writeFileSync(join(client, "assets", "app-abcd1234.js"), "export {};");
 
-afterAll(() => rmSync(client, { recursive: true, force: true }));
+// Loaded before the server's own code, it holds the start until the test writes a line to the server, as a busy
+// runner can hold a start for a second or more before the server first reads the writer lease.
+let holding = mkdtempSync(join(tmpdir(), "chopin-held-start-"));
+let heldStart = join(holding, "held-start.ts");
+writeFileSync(heldStart, 'require("node:fs").readSync(0, Buffer.alloc(1));\n');
+
+afterAll(() => {
+	rmSync(client, { recursive: true, force: true });
+	rmSync(holding, { recursive: true, force: true });
+});
 
 afterEach(async () => {
 	for (let child of running) child.kill();
@@ -33,8 +42,13 @@ function spawn(
 	stderr: "ignore" | "pipe" = "ignore",
 	extra: Record<string, string> = {},
 	stdout: "ignore" | "pipe" = "ignore",
+	preload?: string,
 ): Subprocess {
-	let child = Bun.spawn(["bun", join(import.meta.dir, "../../main.ts")], {
+	let child = Bun.spawn([
+		"bun",
+		...(preload ? ["--preload", preload] : []),
+		join(import.meta.dir, "../../main.ts"),
+	], {
 		env: {
 			...process.env,
 			AGENT: "off",
@@ -56,6 +70,7 @@ function spawn(
 			STORAGE_DRIVER: "postgres",
 			...extra,
 		},
+		stdin: preload ? "pipe" : "ignore",
 		stdout,
 		stderr,
 	});
@@ -64,14 +79,19 @@ function spawn(
 }
 
 /** Resolves with what the server printed once it has started serving. */
-async function started(child: Subprocess): Promise<string> {
+function started(child: Subprocess): Promise<string> {
+	return printed(child, "chopin http");
+}
+
+/** Resolves with what the server printed, after `before`, once that matches `until`. */
+async function printed(child: Subprocess, until: string | RegExp, before = ""): Promise<string> {
 	let output = child.stdout as ReadableStream<Uint8Array>;
 	let reader = output.getReader();
-	let content = "";
+	let content = before;
 	try {
-		while (!content.includes("chopin http")) {
+		while (typeof until === "string" ? !content.includes(until) : !until.test(content)) {
 			let next = await reader.read();
-			if (next.done) throw new Error("server exited before startup completed");
+			if (next.done) throw new Error(`server exited before it printed ${until}`);
 			content += new TextDecoder().decode(next.value);
 		}
 	} finally {
@@ -191,26 +211,50 @@ if (database) {
 		}, 60_000);
 
 		it(
-			"started while a stopped server's lease has a few seconds left, waits them out and starts",
+			"started while a stopped server's lease has a few seconds left, waits them out and starts, saying the seconds the lease had left when it read it, however long its start took",
 			async () => {
 				let setup = new PostgresStorage(database);
 				await setup.migrate();
-				// Taken by a server that stopped without warning, with eight seconds left: enough that
-				// this one, however slow its start, still finds it held when it first reads it.
+				// Taken by a server that stopped without warning, with eight seconds left: longer than this one's
+				// start, held as below, takes to read it.
 				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 8_000))!;
 				await setup.close();
-				let child = spawn(9079, "ignore", {}, "pipe");
-				let said = await started(child);
-				// How much is left when it reads the lease depends on how long its start took.
-				let line = said.split("\n").find(text =>
+				let sql = new SQL(database);
+				// The seconds the lease has left now, on storage's clock, rounded up as the server says them.
+				let secondsLeft = async () => {
+					let [row] = await sql<{ seconds: string }[]>`
+						SELECT CEIL(GREATEST(0, CEIL(EXTRACT(EPOCH FROM expires_at - clock_timestamp()) * 1000)) / 1000.0)
+							AS seconds
+						FROM storage_leases WHERE name = 'chopin:writer'
+					`;
+					return Number(row!.seconds);
+				};
+				// Its start held for a second and a half, as a busy runner's can be, before it reads the lease.
+				let child = spawn(9079, "ignore", {}, "pipe", heldStart);
+				await Bun.sleep(1_500);
+				let most = await secondsLeft();
+				let stdin = child.stdin as FileSink;
+				stdin.write("\n");
+				await stdin.end();
+				let waiting = await printed(
+					child,
+					/for the previous server's writer lease to expire .*seconds after that\n/,
+				);
+				let least = await secondsLeft();
+				await sql.close();
+				// It read the lease between those two reads of it, so it says what was left at some moment
+				// between them.
+				let line = waiting.split("\n").find(text =>
 					text.includes("for the previous server's writer lease")
+				)!;
+				let seconds = Number(line.match(/^chopin: waiting up to (\d+)s /)?.[1]);
+				expect(seconds).toBeGreaterThanOrEqual(least);
+				expect(seconds).toBeLessThanOrEqual(most);
+				expect(line).toBe(
+					`chopin: waiting up to ${seconds}s for the previous server's writer lease to expire (held until `
+						+ `${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
 				);
-				expect(line).toMatch(
-					/^chopin: waiting up to [1-8]s for the previous server's writer lease to expire /,
-				);
-				expect(line).toEndWith(
-					`(held until ${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
-				);
+				await printed(child, "chopin http", waiting);
 				await ready(9079);
 			},
 			30_000,
