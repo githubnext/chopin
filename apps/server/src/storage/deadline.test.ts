@@ -52,7 +52,26 @@ describe("a store that answers within a deadline", () => {
 });
 
 describe("a store's calls during a hang", () => {
-	it("are made one at a time, any other failing at once without being made, and all of them bounded", async () => {
+	it("are bounded: as many under way as the bound, one more fails at once without being made", async () => {
+		let held = Promise.withResolvers<void>();
+		let made: number[] = [];
+		let store = {
+			write: async (row: number) => {
+				made.push(row);
+				await held.promise;
+				return row;
+			},
+		};
+		let within = answeringWithin(1_000, "PostgreSQL didn't answer", 2)(store);
+		let first = within.write(1);
+		let second = within.write(2);
+		expect(await within.write(3).catch(err => err)).toBeInstanceOf(StorageError);
+		expect(made).toEqual([1, 2]);
+		held.resolve();
+		expect(await Promise.all([first, second])).toEqual([1, 2]);
+	});
+
+	it("are made one at a time, any other failing at once without being made, until one answers in time", async () => {
 		let held = Promise.withResolvers<void>();
 		let made: number[] = [];
 		let store = {
@@ -63,15 +82,10 @@ describe("a store's calls during a hang", () => {
 			},
 		};
 		let told = spyOn(console, "error").mockImplementation(() => {});
-		let within = answeringWithin(10, "PostgreSQL didn't answer", 2)(store);
-		// As many under way as the bound: one more fails at once, without being made.
-		let first = within.write(1).catch(err => err);
-		let second = within.write(2).catch(err => err);
-		expect(await within.write(3).catch(err => err)).toBeInstanceOf(StorageError);
-		expect(made).toEqual([1, 2]);
-		// Both pass their deadline: a hang begins. One call is made, and another made meanwhile fails at
-		// once; that one hangs too.
-		await Promise.all([first, second]);
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 5)(store);
+		// Two calls pass their deadline: a hang begins. One call is made, and another made meanwhile
+		// fails at once; that one hangs too.
+		await Promise.all([within.write(1), within.write(2)].map(call => call.catch(() => {})));
 		let probing = within.write(4).catch(err => err);
 		expect(await within.write(5).catch(err => err)).toBeInstanceOf(StorageError);
 		expect(await probing).toBeInstanceOf(StorageError);
@@ -87,7 +101,7 @@ describe("a store's calls during a hang", () => {
 });
 
 describe("a hang's end", () => {
-	it("comes as one call answers in time, though calls stuck since never answer, and lets every call through", async () => {
+	it("comes as one call answers in time, though calls stuck since never answer, while fewer are stuck than the bound", async () => {
 		let stuck = true;
 		let made: number[] = [];
 		let store = {
@@ -99,15 +113,39 @@ describe("a hang's end", () => {
 			size: () => 3,
 		};
 		let told = spyOn(console, "error").mockImplementation(() => {});
-		let within = answeringWithin(10, "PostgreSQL didn't answer", 2)(store);
-		// As many calls as the bound, stuck for good on connections PostgreSQL never answers again.
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 3)(store);
+		// Two calls stuck for good on connections PostgreSQL never answers again.
 		await Promise.all([within.read(1), within.read(2)].map(call => call.catch(() => {})));
 		// PostgreSQL answers new calls again: the next one made answers in time, and ends the hang.
 		stuck = false;
 		expect(await within.read(3)).toBe(3);
-		expect(await Promise.all([within.read(4), within.read(5)])).toEqual([4, 5]);
-		expect(made).toEqual([1, 2, 3, 4, 5]);
 		expect(await within.size()).toBe(3);
+		expect(made).toEqual([1, 2, 3]);
+		told.mockRestore();
+	});
+
+	it("waits, while as many as the bound are stuck, for some to answer: none is made meanwhile", async () => {
+		let held = Promise.withResolvers<void>();
+		let made: number[] = [];
+		let store = {
+			read: async (row: number) => {
+				made.push(row);
+				if (row < 3) await held.promise;
+				return row;
+			},
+		};
+		let told = spyOn(console, "error").mockImplementation(() => {});
+		let within = answeringWithin(10, "PostgreSQL didn't answer", 2)(store);
+		await Promise.all([within.read(1), within.read(2)].map(call => call.catch(() => {})));
+		// Both still stuck: nothing more is made, so nothing more can land later.
+		await Bun.sleep(25);
+		expect(await within.read(3).catch(err => err)).toBeInstanceOf(StorageError);
+		expect(made).toEqual([1, 2]);
+		// They answer: calls are made again.
+		held.resolve();
+		await Bun.sleep(1);
+		expect(await within.read(4)).toBe(4);
+		expect(made).toEqual([1, 2, 4]);
 		told.mockRestore();
 	});
 });
