@@ -15,6 +15,7 @@ import { wakePlanner } from "../chat/wake";
 import { rawLink } from "../testing/agent-link";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
+import { runnerKey } from "./runner-key";
 import {
 	PLANNER_FAILURE_SHOWN_AT,
 	PLANNER_IDLE_MS,
@@ -706,12 +707,12 @@ describe("a runner decides on what is so now, and every request of it is its own
 				// Whether it committed isn't known.
 				throw unavailable("cannot lease pool machine: the connection closed");
 			};
-			let getIn = env.storage.machines.get.bind(env.storage.machines);
+			let poolIn = env.storage.machines.pool.bind(env.storage.machines);
 			let open!: () => void;
 			let gate = new Promise<void>(resolve => open = resolve);
-			env.storage.machines.get = async (id: string) => {
-				if (id === m1.id && new Error().stack?.includes("readBack")) await gate;
-				return getIn(id);
+			env.storage.machines.pool = async () => {
+				if (new Error().stack?.includes("readBack")) await gate;
+				return poolIn();
 			};
 			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect(await m1.poll([])).toEqual({ waiting: true });
@@ -741,20 +742,20 @@ describe("a runner decides on what is so now, and every request of it is its own
 				expect(await leaseIn(lease, id, runner, now, within)).toBe(true);
 				throw unavailable("cannot lease pool machine: the connection closed");
 			};
-			let getIn = env.storage.machines.get.bind(env.storage.machines);
+			let poolIn = env.storage.machines.pool.bind(env.storage.machines);
 			let open!: () => void;
 			let gate = new Promise<void>(resolve => open = resolve);
 			let reading!: () => void;
 			let read = new Promise<void>(resolve => reading = resolve);
-			env.storage.machines.get = async (id: string) => {
-				if (id === m1.id && new Error().stack?.includes("readBack")) {
-					// Read before the revocation, as a database row is; answered after it.
-					let row = structuredClone(await getIn(id));
+			env.storage.machines.pool = async () => {
+				if (new Error().stack?.includes("readBack")) {
+					// Read before the revocation, as database rows are; answered after it.
+					let rows = structuredClone(await poolIn());
 					reading();
 					await gate;
-					return row;
+					return rows;
 				}
-				return getIn(id);
+				return poolIn();
 			};
 			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			expect(await m1.poll([])).toEqual({ waiting: true });
@@ -800,20 +801,20 @@ describe("a runner decides on what is so now, and every request of it is its own
 					expect(await leaseIn(lease, id, runner, now, within)).toBe(true);
 					throw new WriteGivenUp(`cannot lease pool machine within ${within} ms`, ended);
 				};
-				let getIn = env.storage.machines.get.bind(env.storage.machines);
+				let poolIn = env.storage.machines.pool.bind(env.storage.machines);
 				let readDone!: () => void;
 				let read = new Promise<void>(resolve => readDone = resolve);
 				let answerRead!: () => void;
 				let readAnswered = new Promise<void>(resolve => answerRead = resolve);
-				env.storage.machines.get = async (id: string) => {
-					if (id === m1.id && new Error().stack?.includes("readBack")) {
+				env.storage.machines.pool = async () => {
+					if (new Error().stack?.includes("readBack")) {
 						// Read before the revocation is written, as rows are.
-						let row = structuredClone(await getIn(id));
+						let rows = structuredClone(await poolIn());
 						readDone();
 						await readAnswered;
-						return row;
+						return rows;
 					}
-					return getIn(id);
+					return poolIn();
 				};
 				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 				expect(await m1.poll([])).toEqual({ waiting: true });
@@ -846,6 +847,143 @@ describe("a runner decides on what is so now, and every request of it is its own
 			}
 		});
 	}
+	it("M9. a lease storage refuses, though the runner here was a spare, keeps its launch's place, and the machine takes nothing until it is read back as storage holds it", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let later = await document(env, "Asked for later");
+			let elsewhere = await document(env, "Leased behind this process's back");
+			await env.runtime.runnersRead();
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			// Storage holds the machine leased, which this process doesn't know.
+			expect(
+				await leaseIn(env.lease, m1.id, {
+					key: runnerKey(elsewhere, "U_member"),
+					document: elsewhere,
+					userId: "U_member",
+				}, new Date(env.now())),
+			).toBe(true);
+			let tries: string[] = [];
+			env.storage.machines.lease = async (...args) => {
+				tries.push(args[2].document);
+				return leaseIn(...args);
+			};
+			let poolIn = env.storage.machines.pool.bind(env.storage.machines);
+			let readable = false;
+			// Reading the pool back fails until `readable`.
+			env.storage.machines.pool = async () => {
+				if (!readable && new Error().stack?.includes("readBack")) {
+					throw new Error("storage can't be read now");
+				}
+				return poolIn();
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			env.advance(1_000);
+			await env.runtime.plannerAsked(later, "chat-send", "U_member");
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			// One refused try, for the first in line; the one behind it isn't tried.
+			expect(tries).toEqual([env.channel.id]);
+			env.advance(1_000);
+			expect(await env.runtime.plannerStarting(later)).toMatchObject({ waiting: 2 });
+			expect(await env.runtime.plannerStarting(env.channel.id)).toMatchObject({ waiting: 1 });
+			// Not read back yet: the machine takes nothing.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect(tries).toEqual([env.channel.id]);
+			readable = true;
+			// Read back, it is the runner storage holds it as, and takes neither Planner.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			await env.runtime.connections.locked("pool", async () => {});
+			expect(env.runtime.runnerState(m1.id).lease?.document).toBe(elsewhere);
+			expect(tries).toEqual([env.channel.id]);
+			expect(await env.runtime.plannerStarting(env.channel.id)).toMatchObject({ waiting: 1 });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M10. a lease storage refuses as its key has a runner this process doesn't know reads that runner back, and the launch runs there", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.runnersRead();
+			let leaseIn = env.storage.machines.lease.bind(env.storage.machines);
+			let tries: string[] = [];
+			env.storage.machines.lease = async (...args) => {
+				tries.push(args[1]);
+				return leaseIn(...args);
+			};
+			// Storage holds pool-2 as the document's runner, which this process doesn't know.
+			expect(
+				await leaseIn(env.lease, m2.id, {
+					key: runnerKey(env.channel.id, "U_member"),
+					document: env.channel.id,
+					userId: "U_member",
+				}, new Date(env.now())),
+			).toBe(true);
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			// pool-1's lease is refused: the key has a live runner.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			expect(tries).toEqual([m1.id]);
+			// Read back, pool-2 is that runner and runs the Planner; pool-1 takes nothing of it.
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				env.channel.id,
+			]);
+			expect(env.runtime.runnerState(m1.id).lease).toBeUndefined();
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			// No second lease: pool-2 was already its runner.
+			expect(tries).toEqual([m1.id]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("M10b. a read back adopts no other machine that changed here after the read began: a spare drained meanwhile stays drained", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.runnersRead();
+			// Storage holds pool-2 as the document's runner, which this process doesn't know.
+			expect(
+				await env.storage.machines.lease(env.lease, m2.id, {
+					key: runnerKey(env.channel.id, "U_member"),
+					document: env.channel.id,
+					userId: "U_member",
+				}, new Date(env.now())),
+			).toBe(true);
+			let poolIn = env.storage.machines.pool.bind(env.storage.machines);
+			let open!: () => void;
+			let gate = new Promise<void>(resolve => open = resolve);
+			let reading!: () => void;
+			let read = new Promise<void>(resolve => reading = resolve);
+			env.storage.machines.pool = async () => {
+				if (new Error().stack?.includes("readBack")) {
+					// Read before pool-2 is drained, as database rows are; answered after it.
+					let rows = structuredClone(await poolIn());
+					reading();
+					await gate;
+					return rows;
+				}
+				return poolIn();
+			};
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			// pool-1's lease is refused: the key has a live runner.
+			expect(await m1.poll([])).toEqual({ waiting: true });
+			await read;
+			expect(
+				(await env.req("POST", `/api/pool/machines/${m2.id}/drain`, { login: "member", body: {} }))
+					.status,
+			).toBe(204);
+			open();
+			await Bun.sleep(50);
+			await env.runtime.connections.locked("pool", async () => {});
+			expect(env.runtime.runnerState(m2.id).draining).toBe(true);
+			expect(env.runtime.runnerState(m2.id).lease).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
 
 	it("M8f. a lease that landed unheard on a machine drained before its read back is read back with the drain: the machine is the Planner's runner, draining", async () => {
 		let env = await poolServer();
