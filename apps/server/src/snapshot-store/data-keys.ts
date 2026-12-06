@@ -1,0 +1,271 @@
+/**
+ * Each document's snapshot data keys: a random 32-byte key per purpose (`disk` for its disk
+ * generations, `memory` for its memory images), which the snapshot engine encrypts that document's
+ * saved files under. Chopin keeps each only wrapped, under one wrapping key of its own that is never
+ * SESSION_ENCRYPTION_KEY: a Key Vault key (SNAPSHOT_KEY_VAULT_KEY) or, for self-hosting, a 32-byte
+ * secret in a file (SNAPSHOT_KEY_FILE). A wrapped key is bound to its document, purpose and version,
+ * so it opens only for the row it was made for. Rotating the wrapping key rewraps every data key
+ * under the new one; no data key changes, so no saved file is lost.
+ */
+
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+
+import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
+
+import type { Lease, SnapshotKeyPurpose, StoredSnapshotKey } from "../storage/model";
+import type { MachineStore } from "../storage/port";
+
+const DATA_KEY_BYTES = 32;
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+/** What a local wrapping key is derived for, from the secret in SNAPSHOT_KEY_FILE. */
+const LOCAL_WRAP = "chopin snapshot data key wrapping v1";
+/** What a local wrapping key's ID is derived for: it names the secret without revealing it. */
+const LOCAL_ID = "chopin snapshot data key wrapping id v1";
+
+/** What a data key is bound to: its document, purpose and version. */
+export function snapshotKeyContext(document: string, purpose: SnapshotKeyPurpose, version: number) {
+	return `chopin:snapshot-data-key:v1\0${document}\0${purpose}\0${version}`;
+}
+
+/** Wraps and unwraps documents' snapshot data keys under the deployment's wrapping key. */
+export interface SnapshotKeyWrapper {
+	/** `key` wrapped for `context`, and the ID of the wrapping key that did it. */
+	wrap(key: Uint8Array, context: string): Promise<{ wrapperId: string; wrapped: Uint8Array }>;
+	/** The data key `wrapped` holds, which `wrap` made for `context` under `wrapperId`. */
+	unwrap(wrapped: Uint8Array, wrapperId: string, context: string): Promise<Uint8Array>;
+	/**
+	 * Whether a key wrapped under `wrapperId` is wrapped under today's wrapping key, and needs no
+	 * rewrap; undefined until this process knows which that is.
+	 */
+	current(wrapperId: string): boolean | undefined;
+}
+
+/** A wrapped data key that doesn't open: another row's, another wrapping key's, or changed. */
+export class SnapshotKeyRefused extends Error {
+	override name = "SnapshotKeyRefused";
+}
+
+function sha256(value: string) {
+	return createHash("sha256").update(value).digest();
+}
+
+/**
+ * A Key Vault key wraps each data key with RSA-OAEP-256, with the SHA-256 of its context after it,
+ * so Key Vault's answer is checked to be this row's key before it is used.
+ */
+export function keyVaultWrapper(
+	key: Pick<KeyVaultKey, "wrap" | "unwrap" | "id">,
+): SnapshotKeyWrapper {
+	let latest: string | undefined;
+	return {
+		async wrap(dataKey, context) {
+			let { keyId, value } = await key.wrap(
+				"RSA-OAEP-256",
+				Buffer.concat([dataKey, sha256(context)]),
+			);
+			latest = keyId;
+			return { wrapperId: keyId, wrapped: value };
+		},
+		async unwrap(wrapped, wrapperId, context) {
+			let { value } = await key.unwrap("RSA-OAEP-256", wrapped, wrapperId);
+			let bound = value.subarray(DATA_KEY_BYTES);
+			if (
+				value.length !== DATA_KEY_BYTES * 2 || !Buffer.from(bound).equals(sha256(context))
+			) throw new SnapshotKeyRefused("A wrapped snapshot key isn't this document's.");
+			return value.slice(0, DATA_KEY_BYTES);
+		},
+		current: wrapperId => latest === undefined ? undefined : wrapperId === latest,
+	};
+}
+
+/** A local secret's wrapping key and its ID. */
+function localKey(secret: Uint8Array) {
+	return {
+		key: Buffer.from(hkdfSync("sha256", secret, new Uint8Array(0), LOCAL_WRAP, 32)),
+		id: `local:${
+			Buffer.from(hkdfSync("sha256", secret, new Uint8Array(0), LOCAL_ID, 8)).toString("hex")
+		}`,
+	};
+}
+
+/**
+ * A 32-byte local secret wraps each data key with AES-256-GCM, bound to its context; `previous`
+ * secrets still unwrap what they wrapped, for a rotation's rewrap.
+ */
+export function localWrapper(secret: Uint8Array, previous: Uint8Array[] = []): SnapshotKeyWrapper {
+	let today = localKey(secret);
+	let all = new Map([today, ...previous.map(localKey)].map(found => [found.id, found.key]));
+	return {
+		async wrap(dataKey, context) {
+			let nonce = randomBytes(NONCE_BYTES);
+			let cipher = createCipheriv("aes-256-gcm", today.key, nonce);
+			cipher.setAAD(Buffer.from(context));
+			let sealed = Buffer.concat([cipher.update(dataKey), cipher.final()]);
+			return {
+				wrapperId: today.id,
+				wrapped: Buffer.concat([nonce, cipher.getAuthTag(), sealed]),
+			};
+		},
+		async unwrap(wrapped, wrapperId, context) {
+			let key = all.get(wrapperId);
+			if (!key || wrapped.length !== NONCE_BYTES + TAG_BYTES + DATA_KEY_BYTES) {
+				throw new SnapshotKeyRefused(
+					"A wrapped snapshot key names a wrapping key this server doesn't hold. Set SNAPSHOT_PREVIOUS_KEY_FILE to the secret it was wrapped under.",
+				);
+			}
+			let decipher = createDecipheriv("aes-256-gcm", key, wrapped.subarray(0, NONCE_BYTES));
+			decipher.setAAD(Buffer.from(context));
+			decipher.setAuthTag(wrapped.subarray(NONCE_BYTES, NONCE_BYTES + TAG_BYTES));
+			try {
+				return new Uint8Array(
+					Buffer.concat([
+						decipher.update(wrapped.subarray(NONCE_BYTES + TAG_BYTES)),
+						decipher.final(),
+					]),
+				);
+			} catch {
+				throw new SnapshotKeyRefused("A wrapped snapshot key isn't this document's.");
+			}
+		},
+		current: wrapperId => wrapperId === today.id,
+	};
+}
+
+/** A 32-byte secret from `path`: raw bytes, 64 hex digits, or base64. Never part of an error. */
+export function readSnapshotSecret(path: string, setting: string): Uint8Array {
+	let raw: Buffer;
+	try {
+		raw = readFileSync(path);
+	} catch (error) {
+		throw new Error(
+			`${setting} names a file Chopin can't read (${
+				(error as NodeJS.ErrnoException).code ?? "error"
+			})`,
+		);
+	}
+	if (raw.length === DATA_KEY_BYTES) return new Uint8Array(raw);
+	let text = raw.toString("utf8").trim();
+	if (/^[0-9a-fA-F]{64}$/.test(text)) return new Uint8Array(Buffer.from(text, "hex"));
+	if (/^[A-Za-z0-9+/_-]{43}=?$/.test(text)) {
+		let decoded = Buffer.from(text, "base64");
+		if (decoded.length === DATA_KEY_BYTES) return new Uint8Array(decoded);
+	}
+	throw new Error(
+		`${setting} must hold a 32-byte secret: 32 raw bytes, 64 hex digits, or base64. Make one with: openssl rand -hex 32`,
+	);
+}
+
+/**
+ * The wrapper SNAPSHOT_ENCRYPTION=on uses: SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or the secret
+ * in SNAPSHOT_KEY_FILE (and SNAPSHOT_PREVIOUS_KEY_FILE's, while a rotation rewraps), exactly one of
+ * the two. None while it is off.
+ */
+export function snapshotKeyWrapper(
+	env: Record<string, string | undefined>,
+): SnapshotKeyWrapper | undefined {
+	let on = env.SNAPSHOT_ENCRYPTION?.trim() || "off";
+	if (on !== "on" && on !== "off") throw new Error("SNAPSHOT_ENCRYPTION must be on or off");
+	let vault = env.SNAPSHOT_KEY_VAULT_KEY?.trim();
+	let file = env.SNAPSHOT_KEY_FILE?.trim();
+	let previous = env.SNAPSHOT_PREVIOUS_KEY_FILE?.trim();
+	if (on === "off") return undefined;
+	if (vault && file) {
+		throw new Error(
+			"Set only one of SNAPSHOT_KEY_VAULT_KEY and SNAPSHOT_KEY_FILE: snapshot data keys are wrapped under one key",
+		);
+	}
+	if (vault) {
+		if (previous) {
+			throw new Error(
+				"SNAPSHOT_PREVIOUS_KEY_FILE is for rotating SNAPSHOT_KEY_FILE: a Key Vault key rotates by its versions",
+			);
+		}
+		let clientId = env.AZURE_CLIENT_ID?.trim();
+		return keyVaultWrapper(
+			new KeyVaultKey(
+				keyVaultKeyId(vault, "SNAPSHOT_KEY_VAULT_KEY"),
+				managedIdentityToken({ ...(clientId ? { clientId } : {}), env }),
+			),
+		);
+	}
+	if (!file) {
+		throw new Error(
+			"SNAPSHOT_ENCRYPTION=on needs the key that wraps documents' snapshot keys: set SNAPSHOT_KEY_VAULT_KEY to a Key Vault RSA key, or SNAPSHOT_KEY_FILE to a file holding a 32-byte secret",
+		);
+	}
+	return localWrapper(
+		readSnapshotSecret(file, "SNAPSHOT_KEY_FILE"),
+		previous ? [readSnapshotSecret(previous, "SNAPSHOT_PREVIOUS_KEY_FILE")] : [],
+	);
+}
+
+/** A document's data key for one purpose, opened, with its version. */
+export type SnapshotDataKey = { purpose: SnapshotKeyPurpose; version: number; key: Uint8Array };
+
+/** Hands out and rewraps documents' snapshot data keys. */
+export class SnapshotKeys {
+	constructor(
+		readonly wrapper: SnapshotKeyWrapper,
+		private readonly store: Pick<
+			MachineStore,
+			"snapshotKey" | "addSnapshotKey" | "snapshotKeysToRewrap" | "rewrapSnapshotKey"
+		>,
+	) {}
+
+	/**
+	 * `document`'s current data key for `purpose`, made the first time it is asked for. Two servers
+	 * asking at once end up with the same key: storage keeps the first one written.
+	 */
+	async key(lease: Lease, document: string, purpose: SnapshotKeyPurpose): Promise<SnapshotDataKey> {
+		let stored = await this.store.snapshotKey(document, purpose);
+		if (!stored) {
+			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
+			let { wrapperId, wrapped } = await this.wrapper.wrap(
+				fresh,
+				snapshotKeyContext(document, purpose, 1),
+			);
+			stored = await this.store.addSnapshotKey(lease, {
+				document,
+				purpose,
+				version: 1,
+				wrapperId,
+				wrapped,
+			});
+			if (!stored) throw new SnapshotKeyRefused("The document is gone.");
+		}
+		return {
+			purpose,
+			version: stored.version,
+			key: await this.wrapper.unwrap(
+				stored.wrapped,
+				stored.wrapperId,
+				snapshotKeyContext(document, purpose, stored.version),
+			),
+		};
+	}
+
+	/**
+	 * Rewraps every data key not under today's wrapping key, at most `limit` of them, each only while
+	 * it is still as it was read. Resolves with how many were rewrapped. The data keys themselves
+	 * never change.
+	 */
+	async rewrap(lease: Lease, limit = 500): Promise<number> {
+		// Which wrapping key is today's is learned from a wrap: one of a throwaway key, where none was yet.
+		let today =
+			(await this.wrapper.wrap(randomBytes(DATA_KEY_BYTES), "chopin:snapshot-data-key:probe"))
+				.wrapperId;
+		let done = 0;
+		for (let row of await this.store.snapshotKeysToRewrap(today, limit)) {
+			if (this.wrapper.current(row.wrapperId) !== false) continue;
+			let context = snapshotKeyContext(row.document, row.purpose, row.version);
+			let key = await this.wrapper.unwrap(row.wrapped, row.wrapperId, context);
+			let next = await this.wrapper.wrap(key, context);
+			if (await this.store.rewrapSnapshotKey(lease, row, next)) done++;
+		}
+		return done;
+	}
+}
+
+export type { StoredSnapshotKey };

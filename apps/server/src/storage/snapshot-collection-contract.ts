@@ -385,6 +385,47 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("keeps one wrapped snapshot key per document, purpose and version, the first written, rewraps it only as read, and forgets it with its document", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let key = {
+					document: channelId,
+					purpose: "disk" as const,
+					version: 1,
+					wrapperId: "local:aaaaaaaaaaaaaaaa",
+					wrapped: new Uint8Array([1, 2, 3]),
+				};
+				expect(await storage.machines.snapshotKey(channelId, "disk")).toBeUndefined();
+				expect(await storage.machines.addSnapshotKey(lease, key)).toEqual(key);
+				// A second writer's key for the same version loses to the first.
+				expect(
+					await storage.machines.addSnapshotKey(lease, { ...key, wrapped: new Uint8Array([9]) }),
+				).toEqual(key);
+				expect(await storage.machines.snapshotKey(channelId, "memory")).toBeUndefined();
+				expect(await storage.machines.addSnapshotKey(lease, { ...key, document: id("gone") }))
+					.toBeUndefined();
+				let toRewrap = await storage.machines.snapshotKeysToRewrap("local:bbbbbbbbbbbbbbbb", 10);
+				expect(toRewrap).toContainEqual(key);
+				expect(await storage.machines.snapshotKeysToRewrap("local:aaaaaaaaaaaaaaaa", 10)).not
+					.toContainEqual(key);
+				let next = { wrapperId: "local:bbbbbbbbbbbbbbbb", wrapped: new Uint8Array([4, 5]) };
+				expect(await storage.machines.rewrapSnapshotKey(lease, key, next)).toBe(true);
+				// A rewrap from what it no longer is changes nothing.
+				expect(
+					await storage.machines.rewrapSnapshotKey(lease, key, {
+						wrapperId: "local:cccccccccccccccc",
+						wrapped: new Uint8Array([6]),
+					}),
+				).toBe(false);
+				expect(await storage.machines.snapshotKey(channelId, "disk")).toEqual({ ...key, ...next });
+				await storage.channels.delete({ id: channelId, lease });
+				expect(await storage.machines.snapshotKey(channelId, "disk")).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps what each document's last collection found, the newest collection's word winning", async () => {
 			let storage = await openedStorage(factory);
 			try {
