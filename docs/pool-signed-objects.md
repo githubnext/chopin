@@ -161,6 +161,16 @@ test keys, published on purpose; never use them for anything else. It contains:
   `signingKey` over a payload that isn't canonical JSON, isn't a JSON object, or has no integer `expiresAt`, so a
   verifier that skips step 6 or step 8 accepts them.
 
+`apps/server/src/experiments/snapshot-checkpoint.vectors.json` holds vectors for a `checkpoint`, signed with the same
+test keys: the disk fields alone, as at a turn's end, or with the memory set a sleep checkpoint adds. Each has the
+verdict for the record `expected` at `now`, trusting `helperKey` alone:
+
+- `accept`, with the fields, and `resumable`, whether a wake may resume the memory image it records. Signing the
+  fields with `signingKey` to expire at `expiresAt` gives the envelope byte for byte;
+- `refuse`, with the reason (`why`): `bad-signature` or `unknown-key` from the envelope, `fields` for fields that
+  aren't the disk fields alone or with the whole memory set, an unknown field, or a value of the wrong form, and
+  `not-expected` for a checkpoint of another document or generation.
+
 ## Shared corpus
 
 `apps/server/src/experiments/pool-signed.corpus.json` holds 500 envelopes that every verifier must decide the same
