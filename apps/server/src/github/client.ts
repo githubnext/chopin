@@ -619,8 +619,11 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 			input,
 			"GitHub token revocation is unavailable",
 		);
-		// 404 or 422: GitHub no longer knows the token, as once it was revoked or has expired.
-		if ((status >= 200 && status < 300) || status === 404 || status === 422) return;
+		// 404: GitHub no longer knows the token, as once it was revoked or has expired.
+		if ((status >= 200 && status < 300) || status === 404) return;
+		// 422 is GitHub refusing to answer ("Validation failed, or the endpoint has been spammed"), not
+		// proof the token is gone: it is revoked only where GitHub's check then doesn't know it.
+		if (status === 422 && !await this.checkToken(input)) return;
 		throw new GitHubError("GitHub didn't revoke the token", status >= 500 ? 502 : status);
 	}
 
