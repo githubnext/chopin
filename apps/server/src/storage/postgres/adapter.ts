@@ -672,7 +672,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.machines = new PostgresMachineStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
-			(transaction, lease) => this.#assertLease(transaction, lease),
+			(transaction, lease, mode) => this.#assertLease(transaction, lease, mode),
 			() => this.#aiCutoffs.cut(),
 		);
 		this.pool = new PostgresPoolStore(
@@ -2291,7 +2291,13 @@ export class PostgresStorage implements StorageAdapter {
 	#commit(input: CommitChannel): Promise<CommitResult> {
 		return this.#run("commit channel", () =>
 			this.#sql.begin(async transaction => {
-				await this.#assertLease(transaction, input.lease);
+				// Beside other documents' commits: everything it reads to decide what it writes is its
+				// channel's, locked first. A new title reserves a repository's slug, so it runs alone.
+				await this.#assertLease(
+					transaction,
+					input.lease,
+					input.title === undefined ? "shared" : "exclusive",
+				);
 				let [locked] = await transaction<ChannelLockRow[]>`
 				SELECT revision, next_sequence AS "nextSequence", archived_at AS "archivedAt"
 				FROM channels
@@ -2503,7 +2509,8 @@ export class PostgresStorage implements StorageAdapter {
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
 		return this.#run("checkpoint channel", () =>
 			this.#sql.begin(async transaction => {
-				await this.#assertLease(transaction, input.lease);
+				// Beside other documents' writes: it reads and writes only its channel's rows, locked first.
+				await this.#assertLease(transaction, input.lease, "shared");
 				let [locked] = await transaction<ChannelLockRow[]>`
 				SELECT revision, next_sequence AS "nextSequence"
 				FROM channels
@@ -2910,12 +2917,29 @@ export class PostgresStorage implements StorageAdapter {
 		});
 	}
 
-	async #assertLease(transaction: TransactionSQL, held: Lease): Promise<void> {
-		// Fenced writes for one lease run one at a time, as they did when each took the
-		// lease row FOR UPDATE. The row itself is only FOR KEY SHARE: that conflicts with a
-		// takeover's FOR UPDATE, so no new holder can commit while this write is in flight,
-		// but not with renewal's UPDATE of expires_at, which must never wait for a write.
-		await transaction`SELECT pg_advisory_xact_lock(2043237433, hashtext(${held.name}))`;
+	/**
+	 * Throws unless `held` is the writer lease now, and keeps it so until this transaction ends.
+	 *
+	 * The lease row is held FOR KEY SHARE: that conflicts with a takeover's FOR UPDATE, so no new
+	 * holder can commit while this write is in flight, but not with renewal's UPDATE of expires_at,
+	 * which must never wait for a write.
+	 *
+	 * Fenced writes for one lease also take its advisory lock. By default (`exclusive`) a write takes
+	 * it alone, so it runs after every other fenced write of the lease, as they did when each took
+	 * the lease row FOR UPDATE. A `shared` write runs beside other shared ones, never beside an
+	 * exclusive one; it is for a write that locks every row it reads to decide what it writes, as
+	 * a document's commit locks its channel, so it relies on no other order.
+	 */
+	async #assertLease(
+		transaction: TransactionSQL,
+		held: Lease,
+		mode: "exclusive" | "shared" = "exclusive",
+	): Promise<void> {
+		if (mode === "shared") {
+			await transaction`SELECT pg_advisory_xact_lock_shared(2043237433, hashtext(${held.name}))`;
+		} else {
+			await transaction`SELECT pg_advisory_xact_lock(2043237433, hashtext(${held.name}))`;
+		}
 		let [locked] = await transaction<{ name: string }[]>`
 			SELECT name
 			FROM storage_leases
