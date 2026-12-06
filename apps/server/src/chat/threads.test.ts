@@ -18,6 +18,7 @@ import * as Chat from "./service";
 import { sessionContextOf } from "./session-context";
 import { MAX_UNREAD_NOTES } from "./thread-notes";
 import * as Threads from "./threads";
+import { refusal } from "@chopin/protocol/reasons";
 
 import type { ServerMessageOf } from "@chopin/agent-link";
 import type { Chat as Wire } from "@chopin/protocol";
@@ -930,6 +931,48 @@ describe("Chat threads server", () => {
 		});
 		expect(w.plan.chat.childChats?.get(rootId)?.entries.some(entry => entry.id === id) ?? false)
 			.toBe(false);
+	});
+
+	test("an id whose send was refused is free again: a send to another of the document's transcripts takes it", async () => {
+		let w = await buildWorld();
+		let ana = w.makeSocket("ana", "U_ana");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		// No machine will take a message to the Planner: it is refused, and nothing keeps it.
+		w.context.plannerNotAttached = async () => refusal("no-machine");
+		let id = crypto.randomUUID();
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "refused",
+			requestId: id,
+			to: "planner",
+			text: "@chopin which one?",
+			ts: 0,
+		});
+		expect(ana.frames.find(frame => frame.rid === "refused")).toMatchObject({
+			kind: "session:error",
+			code: "planner-not-attached",
+		});
+		await Threads.sendMessage(w.context, ana.ws, {
+			kind: "chat:send",
+			rid: "again",
+			requestId: id,
+			to: "room",
+			thread: rootId,
+			text: "Which one?",
+			ts: 0,
+		});
+		expect(ana.frames.find(frame => frame.rid === "again")).toMatchObject({
+			kind: "chat:send",
+			id,
+		});
 	});
 
 	test("a thread message also sent to Chat is acknowledged when its browser sends it again, its copy in Chat being the same message", async () => {
