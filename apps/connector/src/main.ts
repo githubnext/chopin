@@ -497,6 +497,10 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 	}
 	let agent = parsed.options.get("agent");
 	if (agent !== undefined) builtInAgent(agent);
+	let planner = parsed.options.get("planner-command");
+	if (planner !== undefined && commandWords(planner).some(word => !word)) {
+		throw new UsageError(`${SELF} ${mode} --planner-command has an empty word.`);
+	}
 	if (mode === "connect") {
 		let service = parsed.flags.has("service");
 		// Its own word alone: anything beside it, --service again included, is another argument.
@@ -586,6 +590,18 @@ export async function connect(
 	let command = given?.command
 		?? (builtIn ? acpCommand(builtIn, parsed.rest ?? []) : parsed.rest)
 		?? [];
+	/**
+	 * Saved settings no chopin wrote, as a config.json edited by hand: what can't run, where it is,
+	 * and the command that saves it again.
+	 */
+	let unusable = (what: string) =>
+		new Error(
+			`The ${what} saved in ${configFile(directory)} can't run: it has no words, or an empty one. ${
+				service
+					? `Run ${SELF} connect --install-service again, which saves it.`
+					: `Make the image again with ${SELF} init, which saves it.`
+			}`,
+		);
 	if (
 		!Array.isArray(command) || !command.length
 		|| command.some(item => typeof item !== "string" || !item)
@@ -593,7 +609,7 @@ export async function connect(
 		if (!given) {
 			throw new UsageError(`${SELF} ${mode} needs an agent. ${NAME_AN_AGENT}`);
 		}
-		throw new Error(USAGE);
+		throw unusable("agent command");
 	}
 	let plannerLine = parsed.options.get("planner-command");
 	let plannerCommand = given?.plannerCommand
@@ -602,7 +618,7 @@ export async function connect(
 	if (
 		!Array.isArray(plannerCommand) || plannerCommand.some(item => typeof item !== "string" || !item)
 	) {
-		throw new Error(USAGE);
+		throw unusable("Planner command");
 	}
 	// A built-in agent's own variables come first, so an --env for one of them wins. The operator's
 	// `--env` reaches every launch.
@@ -1216,12 +1232,6 @@ const HELP_HINT = `Run \`${SELF} help\` for every command and option.`;
 const NAME_AN_AGENT = `Name a built-in agent with ${
 	AGENTS.map(agent => `--agent ${agent.id}`).join(" or ")
 }, or put an Agent Client Protocol (ACP) agent's command after --.`;
-
-const USAGE = `Usage: CHOPIN_URL=https://your-instance ${SELF} connect [--name MACHINE_NAME]\n`
-	+ "  [--attest AUDIENCE [--attest-client-id CLIENT_ID]] [--pool-resource-id RESOURCE_ID]\n"
-	+ "  [--image-helper PATH] --capability size:CORES\n"
-	+ "  [--capability LABEL]... [--planner-command COMMAND] [--env KEY=VALUE]...\n"
-	+ "  [--install-service] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]";
 
 const HELP = [
 	`Usage: ${SELF} <command>`,

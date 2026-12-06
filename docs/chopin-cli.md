@@ -299,24 +299,26 @@ When a document's Planner fails to start repeatedly, Chat shows **This session c
 
 The following table lists common `chopin` CLI errors and how to resolve them:
 
-| Message starts with                                             | What to do                                                                                                 |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `Unknown command: …`                                            | Run `chopin help` to see the commands.                                                                     |
-| `chopin init needs an agent` or `chopin connect needs an agent` | Add `--agent copilot` or `--agent atomic`, or put your ACP agent's command after `--`.                     |
-| `curl or wget is required`                                      | Install `curl`, then re-run the installer.                                                                 |
-| `could not download`                                            | Check network access and `HTTPS_PROXY`, then retry.                                                        |
-| `… isn't writable by you`                                       | Fix ownership on the install folder, then retry.                                                           |
-| `… is not on your PATH`                                         | Add the printed directory to `PATH`.                                                                       |
-| `… can't run Chopin's work`                                     | Read the printed reason. Linux pool VMs need x86_64 with MXC/AppArmor; Windows needs Windows 11 26H2+ x64. |
-| `chopin runs … of its own and doesn't know how to install it`   | Add `--install 'COMMAND'` (or `--planner-install 'COMMAND'`) to `chopin init`.                             |
-| `Can't reach Chopin at …`                                       | Check `CHOPIN_URL`, network connectivity, and proxy settings.                                              |
-| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`        | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest AUDIENCE` on Azure.                     |
-| `Chopin refused the pool pairing key`                           | Key was spent, expired, or minted for another label; mint a new one.                                       |
-| `… speaks connector protocol …`                                 | Rebuild the pool VM image with the `chopin` version named in the message.                                  |
-| `… didn't answer ACP initialize`                                | Agent failed to start inside its sandbox; check `--install` commands and `chopin.log`.                     |
-| `Couldn't build …`                                              | Fix the failing `--install`, `--planner-install`, or `--install-from` folder and rebuild.                  |
-| `… has no …`                                                    | Install command didn't place the expected executable on `PATH` inside the tools folder.                    |
-| `This machine is already paired with …`                         | `--name` applies only on first pairing; replace the VM or pair a new machine.                              |
+| Message starts with                                                   | What to do                                                                                                                                             |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Unknown command: …`                                                  | Run `chopin help` to see the commands.                                                                                                                 |
+| `chopin init needs an agent` or `chopin connect needs an agent`       | Add `--agent copilot` or `--agent atomic`, or put your ACP agent's command after `--`.                                                                 |
+| `curl or wget is required`                                            | Install `curl`, then re-run the installer.                                                                                                             |
+| `could not download`                                                  | Check network access and `HTTPS_PROXY`, then retry.                                                                                                    |
+| `… isn't writable by you`                                             | Fix ownership on the install folder, then retry.                                                                                                       |
+| `… is not on your PATH`                                               | Add the printed directory to `PATH`.                                                                                                                   |
+| `… can't run Chopin's work`                                           | Read the printed reason. Linux pool VMs need x86_64 with MXC/AppArmor; Windows needs Windows 11 26H2+ x64.                                             |
+| `chopin runs … of its own and doesn't know how to install it`         | Add `--install 'COMMAND'` (or `--planner-install 'COMMAND'`) to `chopin init`.                                                                         |
+| `Can't reach Chopin at …`                                             | Check `CHOPIN_URL`, network connectivity, and proxy settings.                                                                                          |
+| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`              | Set `CHOPIN_POOL_KEY` to an operator-minted key, or pass `--attest AUDIENCE` on Azure.                                                                 |
+| `Chopin refused the pool pairing key`                                 | Key was spent, expired, or minted for another label; mint a new one.                                                                                   |
+| `… speaks connector protocol …`                                       | Rebuild the pool VM image with the `chopin` version named in the message.                                                                              |
+| `… didn't answer ACP initialize`                                      | Agent failed to start inside its sandbox; check `--install` commands and `chopin.log`.                                                                 |
+| `Couldn't build …`                                                    | Fix the failing `--install`, `--planner-install`, or `--install-from` folder and rebuild.                                                              |
+| `… has no …`                                                          | Install command didn't place the expected executable on `PATH` inside the tools folder.                                                                |
+| `This machine is already paired with …`                               | `--name` applies only on first pairing; replace the VM or pair a new machine.                                                                          |
+| `The agent command saved in … can't run` (or `The Planner command …`) | The saved settings were edited by hand. Run `chopin connect --install-service` again on a service machine, or make the image again with `chopin init`. |
+| `… --planner-command has an empty word`                               | Give `--planner-command` a command with no empty quoted word, such as `--planner-command 'my-planner --acp'`.                                          |
 
 When an agent never starts because its sandbox couldn't start it, `… didn't answer ACP initialize` gives MXC's error in full (up to 2,000 characters), not cut to 200: what failed, the call that failed and its code (a Windows HRESULT also includes its Win32 error, as in `0x8007065f, Win32 error 1631 ERROR_CREATE_FAILED`), and what MXC says to do.
 
