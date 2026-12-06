@@ -140,5 +140,9 @@ describe("document history", () => {
 			.toBe("Edits by you and mona");
 		expect(editsBy({ ...session, author: mona, authors: [mona, self] }, "octocat"))
 			.toBe("Edits by mona and you");
+		// Only the leading "You" is the reader; a name that ends in it stays as it is.
+		let named = { login: "SeeYou" };
+		expect(editsBy({ ...session, author: named, authors: [named, mona] }, "octocat"))
+			.toBe("Edits by SeeYou and mona");
 	});
 });

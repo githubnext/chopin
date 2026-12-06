@@ -180,6 +180,75 @@ describe("document history", () => {
 		expect(await h.versions()).toEqual([{ revision: 7, authors: ["mona"] }]);
 	});
 
+	test("writes what people held before Chopin's own change, then Chopin's apart, within one spell", async () => {
+		let h = await history();
+		await h.edit("U_mona");
+		void h.edit("U_hubot");
+		void h.edit("U_mona");
+		// Chopin's change comes while people's are still held.
+		void h.edit();
+		await h.pass(VERSION_WRITE_MS);
+		expect(await h.versions()).toEqual([
+			{ revision: 4, authors: [] },
+			{ revision: 3, authors: ["mona", "hubot"] },
+		]);
+	});
+
+	test("writes the first change after a flush at once", async () => {
+		let h = await history();
+		await h.edit("U_mona");
+		void h.edit("U_hubot");
+		await h.history.flush();
+		expect(h.writes()).toBe(2);
+		await h.edit("U_mona");
+		expect(h.writes()).toBe(3);
+	});
+
+	test("writes one document's history in order, and a flush waits for every write", async () => {
+		let store = await storage();
+		let started: number[] = [];
+		let finished: number[] = [];
+		let held = new Map<number, PromiseWithResolvers<void>>();
+		let record = store.versions.record.bind(store.versions);
+		store.versions.record = async input => {
+			started.push(input.revision);
+			let gate = held.get(input.revision);
+			if (gate) await gate.promise;
+			let written = await record(input);
+			finished.push(input.revision);
+			return written;
+		};
+		let history = new DocumentHistory(store, () => new Date("2026-10-14T10:00:00.000Z"));
+		let target = (revision: number, newSession = false) => ({
+			channelId: "channel",
+			revision,
+			source: `# Plan ${revision}\n`,
+			sourceHash: `hash-${revision}`,
+			author: "U_mona",
+			...(newSession ? { newSession: true } : {}),
+		});
+		held.set(1, Promise.withResolvers());
+		held.set(2, Promise.withResolvers());
+		void history.record(target(1));
+		// Two restores, each written at once after what came before.
+		void history.record(target(2, true));
+		let flushed = false;
+		let flushing = history.flush().then(() => flushed = true);
+		await Bun.sleep(5);
+		expect(started).toEqual([1]);
+		held.get(1)!.resolve();
+		await Bun.sleep(5);
+		expect(started).toEqual([1, 2]);
+		void history.record(target(3, true));
+		await Bun.sleep(5);
+		expect(started).toEqual([1, 2]);
+		expect(flushed).toBe(false);
+		held.get(2)!.resolve();
+		await flushing;
+		await history.flush();
+		expect(finished).toEqual([1, 2, 3]);
+	});
+
 	test("logs rather than throws when a version cannot be recorded", async () => {
 		let store = await storage();
 		let history = new DocumentHistory(store);
