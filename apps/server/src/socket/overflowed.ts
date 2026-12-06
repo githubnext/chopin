@@ -1,10 +1,9 @@
-import { RELOAD_REQUIRED } from "@chopin/protocol/restart";
-
-import { TOO_FAST } from "../plan/service";
+import { REFUSAL_HEADER } from "@chopin/protocol/restart";
 
 /**
  * A tab, as the server can tell one across its reconnects: the person and the sign-in it connects as, the document, and
- * the build of its page (the socket's `build`). A page names no tab of its own, and every socket gets a new id.
+ * the build of its page (the socket's `build`, `buildOf`). A page names no tab of its own, and every socket gets a new
+ * id.
  */
 export type Tab = {
 	principalId: string;
@@ -13,32 +12,40 @@ export type Tab = {
 	build?: string | undefined;
 };
 
-/** How long a tab whose socket sent more than the intake holds is refused, after its last such socket. */
+/** How long a tab whose socket sent more than the intake holds is turned away, after its last such socket. */
 const COOL_OFF_MS = 60_000;
 /** The most tabs kept: past it, the one that sent too much longest ago is let go first. */
 const COOL_OFF_TABS = 10_000;
+/** The most tabs kept of one person, so one person can't fill the list everyone shares. */
+const COOL_OFF_TABS_A_PERSON = 8;
 
 /**
- * The status of the refusal. Any 4xx Chopin marks as its own ends a page's reconnecting, old or new
- * (`refusalOf` in apps/web), and the page shows `RELOAD_REQUIRED`.
+ * A page's build as the server keeps it: the path of the entry script its page loads (`/assets/<name>.js`), at most 128
+ * characters; anything else is no build. The socket's `build` comes from the page, so nothing longer or stranger is
+ * kept.
  */
-const RELOAD_STATUS = 409;
+export function buildOf(raw: string | null | undefined): string | undefined {
+	return raw && raw.length <= 128 && /^\/assets\/[\w-]+(?:\.[\w-]+)*\.js$/.test(raw)
+		? raw
+		: undefined;
+}
 
 function keyOf(tab: Tab): string {
 	return JSON.stringify([tab.principalId, tab.sessionId, tab.room, tab.build ?? null]);
 }
 
 /**
- * The tabs whose socket the intake closed for sending more than it holds, each refused for a while. The intake holds
- * a socket's frames while the document opens and closes a socket with more waiting (4429). A page from before the
- * editor paced its backlog sends the same frames again on each reconnect, every half second; refused, its connection
- * stops trying and asks for a reload, which brings a page that paces it.
+ * The tabs whose socket the intake closed for sending more than it holds (4429), each turned away for a while. The
+ * intake holds a socket's frames while the document opens. A page from before the editor paced its backlog sends the
+ * same frames again on each reconnect, every half second; turned away with an answer to try again later, its
+ * connection waits longer each time (up to 15 s) and keeps its edits, and lands them once the document is open when it
+ * comes back.
  *
- * Keyed by the tab's person and sign-in as admission checked them, so no one can have another person's tab refused.
- * Bounded, oldest first, and by the monotonic clock.
+ * Keyed by the tab's person and sign-in as admission checked them, so no one can have another person's tab turned
+ * away. Bounded in all and for each person, oldest first, and timed by the monotonic clock.
  */
 export class Overflowed {
-	readonly #until = new Map<string, number>();
+	readonly #tabs = new Map<string, { principalId: string; until: number }>();
 	readonly #limit: number;
 	readonly #ms: number;
 	readonly #now: () => number;
@@ -51,51 +58,55 @@ export class Overflowed {
 
 	/** How many tabs are kept, some of them perhaps past their time and not yet let go. */
 	get size(): number {
-		return this.#until.size;
+		return this.#tabs.size;
 	}
 
-	/** The tab's socket sent more than the intake holds: refuse it for the next `ms`. */
+	/** The tab's socket sent more than the intake holds: turn it away for the next `ms`. */
 	add(tab: Tab): void {
 		let key = keyOf(tab);
 		// Taken out first, so the order of the map is the order of the latest overflows.
-		this.#until.delete(key);
-		this.#until.set(key, this.#now() + this.#ms);
-		for (let oldest of this.#until.keys()) {
-			if (this.#until.size <= this.#limit) break;
-			this.#until.delete(oldest);
+		this.#tabs.delete(key);
+		this.#tabs.set(key, { principalId: tab.principalId, until: this.#now() + this.#ms });
+		let mine = [...this.#tabs].filter(([, entry]) => entry.principalId === tab.principalId);
+		for (let [oldest] of mine.slice(0, Math.max(0, mine.length - COOL_OFF_TABS_A_PERSON))) {
+			this.#tabs.delete(oldest);
+		}
+		for (let oldest of this.#tabs.keys()) {
+			if (this.#tabs.size <= this.#limit) break;
+			this.#tabs.delete(oldest);
 		}
 	}
 
-	/** Whether the tab is refused now; one whose time has passed is let go. */
-	refuses(tab: Tab): boolean {
+	/** How long the tab is still turned away, in ms, or nothing; one whose time has passed is let go. */
+	left(tab: Tab): number | undefined {
 		let key = keyOf(tab);
-		let until = this.#until.get(key);
-		if (until === undefined) return false;
-		if (this.#now() < until) return true;
-		this.#until.delete(key);
-		return false;
+		let entry = this.#tabs.get(key);
+		if (!entry) return undefined;
+		let left = entry.until - this.#now();
+		if (left > 0) return left;
+		this.#tabs.delete(key);
+		return undefined;
 	}
 }
 
 /**
- * The intake refused one of this socket's frames: its tab is refused for a while, and the socket is closed as one
- * sending too fast. Logged by count, never by who.
+ * The answer to a socket from a tab that is turned away (`Overflowed`), or nothing: 503, to try again after the time
+ * left. Every page's connection tries a 503 again later, waiting longer each time, and keeps what it hasn't sent: none
+ * is told to reload, which would lose those edits.
  */
-export function tooFast(
-	ws: { data: Tab; close(code: number, reason: string): void },
-	overflowed: Overflowed,
-): void {
-	overflowed.add(ws.data);
-	console.warn(
-		`chopin: a socket sent more than the server takes while a document opens; its tab is asked to reload (${overflowed.size} such tab(s) in the last minute or so)`,
+export function cooling(overflowed: Overflowed, tab: Tab): Response | undefined {
+	let left = overflowed.left(tab);
+	if (left === undefined) return undefined;
+	let seconds = Math.ceil(left / 1000);
+	return new Response(
+		`This tab sent more than Chopin takes at once while its document opens. It can connect again in ${seconds} s.`,
+		{
+			status: 503,
+			headers: {
+				[REFUSAL_HEADER]: "1",
+				"cache-control": "no-store",
+				"retry-after": String(seconds),
+			},
+		},
 	);
-	ws.close(TOO_FAST, "frames too fast");
-}
-
-/** The refusal of a socket from a tab that is cooling off (`Overflowed`), or nothing. */
-export function cooling(
-	overflowed: Overflowed,
-	tab: Tab,
-): { status: number; reason: string } | undefined {
-	return overflowed.refuses(tab) ? { status: RELOAD_STATUS, reason: RELOAD_REQUIRED } : undefined;
 }

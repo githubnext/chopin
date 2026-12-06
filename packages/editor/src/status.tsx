@@ -3,7 +3,6 @@
  * said here: the document says it once, in a notice at the top of its content.
  */
 
-import { RELOAD_REQUIRED } from "@chopin/protocol/restart";
 import { useEffect, useId, useRef, useState } from "react";
 import { PLANNER_NAME } from "./people";
 
@@ -11,8 +10,6 @@ import type { Connection } from "./transport";
 
 export type PlanStatusProps = {
 	connection?: Connection;
-	/** What the server said when it refused the connection (`denied`), if it said anything. */
-	refusal?: string;
 	/** False until the shared document has arrived. */
 	synced: boolean;
 	/** Why it never arrived, when something went wrong opening it. */
@@ -40,11 +37,6 @@ export type StatusDescription = {
 
 export function describeStatus(input: StatusInput): StatusDescription {
 	let { connection } = input;
-	// Refused for sending more than the server takes at once, as a page from before the editor paced its backlog does:
-	// the page is out of date, not the person's access.
-	if (connection === "denied" && input.refusal === RELOAD_REQUIRED) {
-		return { level: "alert", label: "Out of date", detail: RELOAD_REQUIRED, reload: true };
-	}
 	if (connection === "denied") {
 		return {
 			level: "alert",

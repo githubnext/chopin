@@ -238,7 +238,7 @@ import {
 import { placeResearchReference as placeResearch } from "./research/placement";
 import * as Rooms from "./rooms";
 import { admit, admitSidebar, refused } from "./socket/admission";
-import { cooling, Overflowed, tooFast } from "./socket/overflowed";
+import { buildOf, cooling, Overflowed } from "./socket/overflowed";
 import { refreshAuthorization } from "./socket/authorization";
 import {
 	recheckDecisionWatch,
@@ -2213,10 +2213,10 @@ async function plannerWritable(
 	return true;
 }
 
-/** What letting a frame into its room reads of this process (`admitFrame`). */
-/** Tabs whose socket sent more than the intake holds, refused a while so an older page doesn't send it again at once. */
+/** Tabs whose socket sent more than the intake holds, turned away a while so an older page doesn't send it again at once. */
 const overflowed = new Overflowed();
 
+/** What letting a frame into its room reads of this process (`admitFrame`). */
 const admitting: Admitting = {
 	cutting: () => cutting,
 	rooms: id => Rooms.get(id),
@@ -2242,7 +2242,14 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 	}
 	let taken = await inTurn(ws.data, raw.length, () => admitFrame(ws, incoming, admitting), enter);
 	// More waiting to be let in than any client sends while a document opens.
-	if (!taken && !ws.data.closed) tooFast(ws, overflowed);
+	if (!taken && !ws.data.closed) {
+		// Its tab is turned away a while, so a page that sends the same again on each reconnect waits between them.
+		overflowed.add(ws.data);
+		console.warn(
+			`chopin: a socket sent more than the server takes while a document opens; its tab waits a minute (${overflowed.size} such tab(s) kept)`,
+		);
+		ws.close(Service.TOO_FAST, "frames too fast");
+	}
 }
 
 /** A frame let into its room (`admitFrame`, `letIn`), handled there. */
@@ -3262,11 +3269,11 @@ async function route(
 			readOnly: channelId => archivingChannels.has(channelId),
 		});
 		if ("status" in outcome) return refused(outcome);
-		let build = url.searchParams.get(BUILD_PARAM);
+		let build = buildOf(url.searchParams.get(BUILD_PARAM));
 		let data: SocketData = { ...outcome.data, ...(build ? { build } : {}) };
-		// A tab whose socket sent more than the intake holds is told to reload, not let in to send it again.
+		// A tab whose socket sent more than the intake holds tries again later, not at once with the same.
 		let cool = cooling(overflowed, data);
-		if (cool) return refused(cool);
+		if (cool) return cool;
 		let pages = url.searchParams.get("chatPages") === "1";
 		return upgraded(req, self, pages ? { ...data, chatPages: true } : data);
 	}

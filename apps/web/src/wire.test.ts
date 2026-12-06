@@ -7,7 +7,7 @@
  * typing, so it being wrong is worse than it being absent.
  */
 
-import { REFUSAL_HEADER, RELOAD_REQUIRED, RESTART_QUIET_MS } from "@chopin/protocol/restart";
+import { REFUSAL_HEADER, RESTART_QUIET_MS } from "@chopin/protocol/restart";
 import { afterEach, describe, expect, it } from "bun:test";
 
 import { Wire, WireLost } from "./wire";
@@ -236,58 +236,6 @@ describe("status", () => {
 
 		await until(() => wire.status === "reconnecting", "reconnecting");
 		expect(seen).not.toContain("denied");
-	});
-
-	it("stops for good, saying to reload, when a socket closed for sending too much is then refused as out of date", async () => {
-		// As the server answers a tab whose socket sent more than its intake holds: the socket closes with 4429, and the
-		// tab's next probe and upgrade are Chopin's refusal, with what to do. A page from before the editor paced its
-		// backlog would otherwise reconnect at once and send the same burst again.
-		let upgrades = 0;
-		let overflowed = false;
-		let server = Bun.serve<undefined>({
-			port: 0,
-			hostname: "127.0.0.1",
-			fetch(req, self) {
-				if (overflowed) {
-					return new Response(RELOAD_REQUIRED, { status: 409, headers: { [REFUSAL_HEADER]: "1" } });
-				}
-				if (req.headers.get("x-chopin-socket-probe") === "1") {
-					return new Response(null, { status: 204 });
-				}
-				upgrades++;
-				return self.upgrade(req) ? undefined : new Response("no", { status: 400 });
-			},
-			websocket: {
-				message(socket) {
-					overflowed = true;
-					socket.close(4429, "frames too fast");
-				},
-			},
-		});
-		servers.push(server);
-		let seen: Status[] = [];
-		let reasons: Array<string | undefined> = [];
-		globalThis.location = {
-			href: `http://127.0.0.1:${server.port}/`,
-			protocol: "http:",
-		} as Location;
-		let wire = new Wire({
-			channelId: "019c1234-1234-4123-8123-123456789abc",
-			onStatus: (status, reason) => {
-				seen.push(status);
-				reasons.push(reason);
-			},
-		});
-		wires.push(wire);
-		await until(() => wire.status === "connected", "connected");
-
-		wire.send("plan:update", { id: "u1" });
-		await until(() => wire.status === "denied", "denied");
-		expect(reasons.at(-1)).toBe("This page is out of date. Reload it to keep editing.");
-		// No attempt after that, where a plain loss is tried again within a second.
-		await Bun.sleep(2_000);
-		expect(upgrades).toBe(1);
-		expect(wire.status).toBe("denied");
 	});
 
 	it("requests reauthentication after a 401 admission", async () => {
