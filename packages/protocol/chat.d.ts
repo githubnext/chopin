@@ -383,7 +383,12 @@ export declare namespace Chat {
 		detail?: ClassifiedReason;
 		request?: string;
 		focus?: string;
-		code?: "no-ai-account";
+		/**
+		 * `no-ai-account`: the sender has no AI account the Planner can use. `machine-didnt-start`:
+		 * the message waited for its session's machine (`Queued.machine`), which didn't start, so no
+		 * reply began; `detail` says why.
+		 */
+		code?: "no-ai-account" | "machine-didnt-start";
 		/**
 		 * When the wait the model's provider asked for ends, in milliseconds since the epoch: the turn
 		 * fails the same way before then, so Retry waits for it. Absent on any other failure.
@@ -693,8 +698,10 @@ export declare namespace Chat {
 	 * restart or a machine that reconnects starts what waits; only a message that can no longer be
 	 * read (its document archived, or its sender no longer able to edit it) is let go, and Chat
 	 * says why. One given to the running turn whose machine did not confirm taking it is marked
-	 * `Entry.unconfirmed` and not given again. A send is refused and saves nothing with
-	 * `planner-not-attached` where no machine can take it, `no-ai-account` where the sender has no
+	 * `Entry.unconfirmed` and not given again. One sent while its session's machine is being found
+	 * or started (which a message to the Planner asks for) waits in line for it (`Queued.machine`).
+	 * A send is refused and saves nothing with `planner-not-attached` where no machine can take it
+	 * (none attached, its machine offline, or its start failed), `no-ai-account` where the sender has no
 	 * AI account the Planner can use, and `queue-full` where the line is full. The same write
 	 * access as starting a turn is required.
 	 */
@@ -812,6 +819,13 @@ export declare namespace Chat {
 		 * the others, until it can. Any writer may take it out.
 		 */
 		held?: true;
+		/**
+		 * It was sent while its session's machine was still being started, which a message to the
+		 * Planner asks for: it waits for the Planner, starts once it runs, and ends failed, with
+		 * Retry (`TurnFailure.code` `machine-didnt-start`), if the machine doesn't start or it has
+		 * waited an hour. Absent on earlier servers, which refused such a message.
+		 */
+		machine?: true;
 	};
 
 	/**

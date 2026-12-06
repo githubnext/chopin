@@ -42,6 +42,7 @@ import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
+import { REFUSALS } from "@chopin/protocol/reasons";
 import type { Refusal, RefusalCode } from "@chopin/protocol/reasons";
 import {
 	aiAccountUncheckedFor,
@@ -146,7 +147,7 @@ import type { InitiativeSchedule } from "./initiative-schedule";
 
 import type { Server } from "bun";
 import type { TextStreamPart, ToolSet } from "ai";
-import type { Chat as Wire, ConversationPlan, Request } from "@chopin/protocol";
+import type { Chat as Wire, ConversationPlan, Request, Session } from "@chopin/protocol";
 import type { Config } from "../config";
 import type { Decide } from "../conversation-plan/decisions";
 import type { HostedAuth } from "../auth/routes";
@@ -2860,6 +2861,69 @@ export async function letGoQueued(
 }
 
 /**
+ * Ends the messages that wait in line for their session's machine (`Queued.machine`) and that
+ * `ends` picks, as failed, with Retry: each leaves the line at once, before anything is awaited, so
+ * the line never starts one afterwards (`startQueued` reads the line again after its own awaits).
+ * Then each gets a failure notice saying why (`why`, of its sender's handle), its sender is told
+ * it may retry it, and only once that is saved does its row go: a process that stops before then
+ * finds it waiting still. Answers how many ended.
+ */
+export async function endWaitingForMachine(
+	context: Room,
+	why: (handle: string) => ClassifiedReason,
+	ends: (entry: Wire.Entry) => boolean = () => true,
+): Promise<number> {
+	let { chat, room, server } = context;
+	if (chat.closed) return 0;
+	let gone = chat.queue.filter(item => {
+		let entry = chat.entries.find(value => value.id === item.entry);
+		return !!entry?.queued?.machine && entry.queued.position !== undefined && ends(entry);
+	});
+	if (gone.length === 0) return 0;
+	for (let item of gone) chat.queue.splice(chat.queue.indexOf(item), 1);
+	for (let item of gone) {
+		let entry = chat.entries.find(value => value.id === item.entry)!;
+		leave(entry);
+		let { machine: _machine, ...queued } = entry.queued!;
+		entry.queued = queued;
+		announce(server, room, entry);
+		item.delivered?.("removed");
+		settleItem(item);
+		// Its sender, whom its Retry asks for: it never started, so nothing else kept it.
+		(chat.senders ??= new Map()).set(entry.id, item.userId);
+		say(
+			chat,
+			server,
+			room,
+			failureEntry(
+				why(item.handle),
+				{
+					kind: "error",
+					code: "machine-didnt-start",
+					request: entry.id,
+					...(item.focus ? { focus: item.focus.channelId } : {}),
+				},
+				now(),
+			),
+		);
+	}
+	reline(context);
+	try {
+		await context.persist();
+	} catch (err) {
+		// As last saved, each still waits with its row: the Chat that opens it next ends it.
+		console.error("[chat] could not save that messages waiting for their machine ended:", err);
+		stopAfterPersistenceFailure(chat, server, room);
+		return gone.length;
+	}
+	// Only the latest failure may be retried: its sender's browsers hear it is theirs.
+	let last = gone.at(-1)!;
+	context.tellAccount?.(last.userId, { kind: "chat:yours", ts: 0, requests: [last.entry] });
+	for (let item of gone) await forgetRow(context, item.entry);
+	return gone.length;
+}
+
+/**
  * Places an orchestrated instruction that interrupts, its entry saved and waiting in line, by how
  * the Chat stands now. A background job gives way to it as to a person. A turn running that no
  * person asked for here, and no earlier instruction from the same document started, is stopped as
@@ -3180,6 +3244,49 @@ function signedInReason(signedIn: SignedIn | undefined): string {
 export const ARCHIVED = "this document was archived.";
 
 /** What Chat says of a message Chopin will not read, and why. */
+/**
+ * How long a message waits for its session's machine to start (`Queued.machine`) before it ends
+ * failed, with Retry: an hour, as a kept Build press does (`BUILD_HOLD_MS`).
+ */
+export const MACHINE_WAIT_MS = 60 * 60_000;
+
+/**
+ * Whether `entry` waits in line for its session's machine (`Queued.machine`) and has waited
+ * `MACHINE_WAIT_MS` by `at`, in milliseconds since the epoch, counted from when it was sent.
+ */
+export function machineWaitOver(entry: Wire.Entry, at: number): boolean {
+	return !!entry.queued?.machine && entry.queued.position !== undefined
+		&& entry.ts * 1000 + MACHINE_WAIT_MS <= at;
+}
+
+/**
+ * What Chat says of a message that waited for its session's machine (`Queued.machine`) and ended
+ * unanswered: why, in the start's own words where it failed (`failure`), else that it waited an
+ * hour, then whose message wasn't answered.
+ */
+export function machineDidntStart(
+	failure?: Session.PlannerStartFailure,
+): (handle: string) => ClassifiedReason {
+	let why = failure === undefined
+		? "This session's machine didn't start within an hour"
+		: failure.code === "pool-start-paused"
+		? REFUSALS["pool-start-paused"]().why
+		: failure.code === "start-stalled"
+		? REFUSALS["start-stalled"]().why
+		: REFUSALS["cant-start"](failure.reason).why;
+	return handle => chopinWords(`${why}, so @${handle}'s message wasn't answered.`);
+}
+
+/**
+ * Whether `refusal` says the document's Planner is being started, which a message to it asks for:
+ * the message waits for it in line (`Queued.machine`) instead. A start that failed, or a machine
+ * that is away, still refuses it.
+ */
+function startsMachine(refusal: Refusal): boolean {
+	return refusal.reason === "waiting" || refusal.reason === "still-starting"
+		|| refusal.reason === "runner-moving";
+}
+
 function unread(handle: string, reason: string): string {
 	return `${PLANNER_NAME} did not read @${handle}'s message: ${reason}`;
 }
@@ -3837,9 +3944,11 @@ async function processSend(
 	}
 
 	// With no machine to take it (none attached, or its machine away) the message is refused, saying
-	// so; one already waiting in line waits for the machine.
+	// so; one already waiting in line waits for the machine. One sent while its machine is being
+	// started, which a message to the Planner asks for, waits in line for it (`machine`).
 	let unattached = await context.plannerNotAttached?.();
-	if (unattached) {
+	let machine = unattached !== undefined && startsMachine(unattached);
+	if (unattached && !machine) {
 		return fail(ws, msg.rid, unattached.message, "planner-not-attached", unattached.reason);
 	}
 	let noAccount = await context.aiAccount?.(ws.data.principalId);
@@ -3852,10 +3961,11 @@ async function processSend(
 	// One whose sender already has a message in line, held or not, waits behind it: theirs keep
 	// their own order.
 	let own = behindOwn(chat, ws.data.principalId);
-	let steer = canSteer(context, ws.data.principalId) && !lineAhead(chat) && !chat.lining && !own;
+	let steer = !machine && canSteer(context, ws.data.principalId) && !lineAhead(chat)
+		&& !chat.lining && !own;
 	// The turn it may be given to, as checked now: a turn that starts while it is saved is not it.
 	let way = steer ? chat.steering : undefined;
-	let idle = !occupied(chat) && !own;
+	let idle = !machine && !occupied(chat) && !own;
 	// A process that is stopping starts no turn and keeps nothing new, and says nothing: the browser
 	// sends the message again, with the same request id, to the next one. A turn still running that
 	// takes messages is given it, as the process waits for that turn before it hands over.
@@ -3900,6 +4010,7 @@ async function processSend(
 			...(focus ? { focus } : {}),
 		};
 		lineUp(context, entry, item);
+		if (machine) entry.queued = { ...entry.queued!, machine: true };
 		// Nothing starts ahead of it while it is saved.
 		chat.lining = (chat.lining ?? 0) + 1;
 	}

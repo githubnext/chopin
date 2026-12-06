@@ -48,6 +48,14 @@ test("each kind of failed reply says what happened in a machine's plain words", 
 	}
 });
 
+test("a message whose session's machine didn't start says so, with Retry, and never that a reply failed", () => {
+	expect(failureView({ kind: "error", code: "machine-didnt-start" })).toEqual({
+		kind: "error",
+		title: "This session's machine didn't start, so the message wasn't answered.",
+		retry: true,
+	});
+});
+
 test("a model or harness error keeps the words it reported, exactly", () => {
 	expect(failureView({ kind: "error", detail: chopinWords("429 Too Many Requests: slow down") }))
 		.toMatchObject({

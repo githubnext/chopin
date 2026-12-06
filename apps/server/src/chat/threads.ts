@@ -6,6 +6,7 @@ import * as Chat from "./service";
 import { NOTE_SENT, threadNote, threadNotesContext } from "./thread-notes";
 
 import type { Chat as Wire, Frame, Outgoing, Request } from "@chopin/protocol";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Server } from "bun";
 import type { PlannerForkHooks } from "../harness/session";
 import type {
@@ -1032,6 +1033,30 @@ export async function loadLines(
 	override?: ThreadPersistence,
 ): Promise<void> {
 	await ensureLoaded(bindTopLevel(topContext, override), override);
+}
+
+/**
+ * Ends the messages that wait for the document's machine (`Chat.endWaitingForMachine`), in its Chat
+ * and in each of its threads, its threads loaded first. Answers how many ended.
+ */
+export async function endWaitingForMachine(
+	topContext: Chat.Room,
+	why: (handle: string) => ClassifiedReason,
+	ends?: (entry: Wire.Entry) => boolean,
+	override?: ThreadPersistence,
+): Promise<number> {
+	let boundTop = bindTopLevel(topContext, override);
+	let state = await ensureLoaded(boundTop, override);
+	let ended = await Chat.endWaitingForMachine(boundTop, why, ends);
+	for (let managed of state.threads.values()) {
+		if (managed.chat.queue.length === 0) continue;
+		ended += await Chat.endWaitingForMachine(
+			buildThreadRoom(boundTop, managed, override),
+			why,
+			ends,
+		);
+	}
+	return ended;
 }
 
 export function waitingMessage(topChat: Chat.Chat) {
