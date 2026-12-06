@@ -945,17 +945,20 @@ describe("the snapshot store's sweep", () => {
 			...Object.fromEntries(Object.values(ENGINE.keyed).map(name => [`repo/doc/${name}`, now])),
 			[`repo/doc/${unnamed}`]: now,
 		});
+		let recorded = true;
 		let storage = () =>
 			collections({
 				documents: {
 					"repo/doc": {
 						chain: "planner-5",
-						generations: [{
-							chain: "planner-5",
-							generation: 1,
-							snapshotId: ENGINE.manifestKey.slice("manifests/".length, -".json".length),
-							manifestSha256: ENGINE.manifestSha256,
-						}],
+						generations: recorded
+							? [{
+								chain: "planner-5",
+								generation: 1,
+								snapshotId: ENGINE.manifestKey.slice("manifests/".length, -".json".length),
+								manifestSha256: ENGINE.manifestSha256,
+							}]
+							: [],
 					},
 				},
 			});
@@ -989,6 +992,17 @@ describe("the snapshot store's sweep", () => {
 			warned: [],
 		});
 		expect(asked).toEqual(["doc"]);
+		// A head whose manifest no generation recorded yet keeps what it names, and everything where
+		// that manifest doesn't open.
+		recorded = false;
+		expect((await sweep(async () => Buffer.from(ENGINE.key, "hex"))).deleted).toEqual([
+			`repo/doc/${unnamed}`,
+		]);
+		expect(await sweep(async () => new Uint8Array(32).fill(9))).toMatchObject({
+			deleted: [],
+			unreadable: { keyUnavailable: [], unopened: ["doc"] },
+		});
+		recorded = true;
 		// Another key opens nothing, and a key that can't be had now leaves it all for later: each is
 		// counted, by the document's ID alone, and said once.
 		expect(await sweep(async () => new Uint8Array(32).fill(9))).toEqual({
