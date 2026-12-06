@@ -89,10 +89,13 @@ export function unreadBody(error: unknown, schema?: z.ZodType) {
 	let said = error.issues.flatMap(issue => found(issue, schema)).slice(0, 3).map(
 		({ issue, named, forms, takes }) => {
 			if (issue.code === "unrecognized_keys") {
-				let where = named && issue.path.length && issue.path.length <= 3
+				// What it takes is said of the body, or of a field it names: of a field it can't name, it would
+				// read as the route's.
+				let shown = !issue.path.length || named && issue.path.length <= 3;
+				let where = issue.path.length && shown
 					? `\`${issue.path.join(".")}\` has a field it doesn't take`
 					: "it has a field this route doesn't take";
-				return takes === undefined ? where : `${where} (it takes ${takes})`;
+				return takes === undefined || !shown ? where : `${where} (it takes ${takes})`;
 			}
 			let what = forms ? `needs one of these forms: ${forms}` : fieldNeeds(issue);
 			if (!issue.path.length) return `the body ${what}`;
