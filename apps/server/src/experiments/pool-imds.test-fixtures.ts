@@ -12,10 +12,32 @@ function utc(date: Date) {
 	return `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(2, 4)} ${iso.slice(11, 19)} -0000`;
 }
 
+/** The private keys of a test chain's root, issuing CA and leaf, as PEM. */
+export type ImdsKeys = { ca: string; issuer: string; leaf: string };
+
+/**
+ * Keys for `imdsFixture` to share between the chains of one test that only needs their names or
+ * extensions to differ: making an RSA key is most of what a chain costs.
+ */
+export function imdsKeys(): ImdsKeys {
+	return { ca: rsaKey(), issuer: rsaKey(), leaf: rsaKey() };
+}
+
+/** A new RSA-2048 private key, as PEM. */
+function rsaKey() {
+	let result = Bun.spawnSync({
+		cmd: ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+	});
+	if (!result.success) throw new Error(result.stderr.toString());
+	return result.stdout.toString();
+}
+
 export function imdsFixture(
 	dns: string | null = "test.metadata.azure.com",
 	selfSigned = false,
 	expired = false,
+	/** The chain's keys; new ones unless given. */
+	keys?: ImdsKeys,
 ) {
 	let cwd = mkdtempSync(join(tmpdir(), "chopin-imds-test-"));
 	let openssl = (args: string[], stdin?: string) => {
@@ -27,27 +49,29 @@ export function imdsFixture(
 		if (!result.success) throw new Error(result.stderr.toString());
 		return result.stdout;
 	};
+	/** `-newkey`, or the given key: it is written where `-keyout` would have put a new one. */
+	let key = (name: keyof ImdsKeys) => {
+		if (!keys) return ["-newkey", "rsa:2048", "-keyout", `${name}.key`];
+		writeFileSync(join(cwd, `${name}.key`), keys[name], { mode: 0o600 });
+		return ["-key", `${name}.key`];
+	};
 	try {
 		openssl([
 			"req",
 			"-x509",
-			"-newkey",
-			"rsa:2048",
+			...key("ca"),
 			"-noenc",
 			"-subj",
 			"/CN=Test root",
 			"-days",
 			"1",
-			"-keyout",
-			"ca.key",
 			"-out",
 			"ca.pem",
 		]);
 		openssl([
 			"req",
 			"-new",
-			"-newkey",
-			"rsa:2048",
+			...key("issuer"),
 			"-noenc",
 			"-subj",
 			"/CN=Test issuing CA",
@@ -55,8 +79,6 @@ export function imdsFixture(
 			"basicConstraints=critical,CA:true,pathlen:0",
 			"-addext",
 			"keyUsage=critical,keyCertSign,cRLSign",
-			"-keyout",
-			"issuer.key",
 			"-out",
 			"issuer.csr",
 		]);
@@ -107,14 +129,11 @@ export function imdsFixture(
 		openssl([
 			"req",
 			"-new",
-			"-newkey",
-			"rsa:2048",
+			...key("leaf"),
 			"-noenc",
 			"-subj",
 			"/CN=metadata.azure.com",
 			...(dns === null ? [] : ["-addext", `subjectAltName=DNS:${dns}`]),
-			"-keyout",
-			"leaf.key",
 			"-out",
 			"leaf.csr",
 		]);
