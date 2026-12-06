@@ -125,6 +125,8 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 							);
 						});
 					}
+					// The person's row orders this with an approval of an app for them (OAuthStore.approve).
+					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
 					await transaction`
 					INSERT INTO github_refusals (user_id, pending_since, pending_cause)
 					SELECT id, ${at}, ${cause} FROM users WHERE id = ${userId}
@@ -204,11 +206,24 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 							throw unavailable("recording a refusal needs the writer lease", err);
 						});
 					}
+					// As `refuse`: ordered with an approval by the person's row, and every grant of theirs
+					// ends, and every login they have can't approve again, in the same write.
+					await transaction`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
 					let refused = await transaction<{ userId: string }[]>`
-					UPDATE github_refusals
-					SET refused_at = ${at}, pending_since = NULL, pending_cause = NULL
-					WHERE user_id = ${userId} AND pending_since = ${since}
-					RETURNING user_id AS "userId"
+					WITH refused AS (
+						UPDATE github_refusals
+						SET refused_at = ${at}, pending_since = NULL, pending_cause = NULL
+						WHERE user_id = ${userId} AND pending_since = ${since}
+						RETURNING user_id
+					), ended AS (
+						UPDATE oauth_grants SET ended_at = ${at}
+						WHERE user_id IN (SELECT user_id FROM refused) AND ended_at IS NULL
+					), signed_out AS (
+						INSERT INTO oauth_sign_outs (session_id, signed_out_at)
+						SELECT id, ${at} FROM web_sessions WHERE user_id IN (SELECT user_id FROM refused)
+						ON CONFLICT (session_id) DO NOTHING
+					)
+					SELECT user_id AS "userId" FROM refused
 				`;
 					return refused.length > 0;
 				}),
