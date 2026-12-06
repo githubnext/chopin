@@ -392,6 +392,9 @@ pub struct Helper<P: Platform, S: Store> {
 	/// Each Chopin's limits for its launches together, by app id, as its connector last said (it says
 	/// them again every few seconds, so a helper that started again soon knows them again).
 	pools: Mutex<BTreeMap<String, Pool>>,
+	/// Each Chopin's pool as a pass last held every one of its jobs to, by app id: what its connector is
+	/// told the helper holds them to, which may lag what it asked.
+	held: Mutex<BTreeMap<String, Pool>>,
 	/// The limits each held job was last set to, by name; for one Windows may have taken only some of,
 	/// the larger memory of what it was and what it was to be.
 	applied: Mutex<BTreeMap<String, Limits>>,
@@ -406,6 +409,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			owner,
 			lock: Mutex::new(()),
 			pools: Mutex::new(store.pools().into_iter().collect()),
+			held: Mutex::new(BTreeMap::new()),
 			applied: Mutex::new(BTreeMap::new()),
 			unsure: Mutex::new(BTreeSet::new()),
 			store,
@@ -445,16 +449,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					.iter()
 					.filter_map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name)))
 					.sum();
-				// Shared only while every live launch of the Chopin's is held by a job and known for what it
-				// is: one with no job (a tools build) isn't held to the budget at all, and one of no kind
-				// may be the Planner, which the helper can't keep priority for.
+				// Shared only once a pass has held every job to this very pool, and while every live launch
+				// of the Chopin's is held by a job and known for what it is: one with no job (a tools build)
+				// isn't held to the budget at all, and one of no kind may be the Planner, which the helper
+				// can't keep priority for.
+				let holds = self.held.lock().unwrap_or_else(|e| e.into_inner()).get(&app_id) == Some(&pool);
 				let shared_budget = pool.shared
-					&& self
-						.store
-						.records()
-						.iter()
-						.filter(|r| r.app_id == app_id && r.owner == caller && r.attached && !r.deleting)
-						.all(|r| r.job.as_ref().is_some_and(|job| job.kind.is_some()));
+					&& holds && self
+					.store
+					.records()
+					.iter()
+					.filter(|r| r.app_id == app_id && r.owner == caller && r.attached && !r.deleting)
+					.all(|r| r.job.as_ref().is_some_and(|job| job.kind.is_some()));
 				Response::Pooled { ok: true, memory_used, launches: members.len(), shared_budget }
 			}
 			Request::Detach { agent } => {
@@ -915,11 +921,23 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				.collect()
 		};
 		if pool.shared {
+			let whole = |read: &[Option<u64>]| read.iter().all(Option::is_some);
+			// One deadline for every wait of this pass: what a pass may hold the helper's lock for.
+			let started = Instant::now();
+			let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
+			// A launch joining is given its share only from a whole reading: it waits for one first, so
+			// what decides the builds that go and the room it gets is that reading.
+			if joining.is_some() {
+				while !whole(&read) && started.elapsed() < wait {
+					std::thread::sleep(Duration::from_millis(20));
+					read = raw(&members);
+				}
+				used = counted(&members, &read);
+			}
 			let member = joining.map(|(job, _)| Member { kind: job.kind, used: 0, ended: false });
 			// Builds are ended only from what Windows said each commits, never from what one it wouldn't
-			// say for may: that fences rises and a joining Planner, below, but ends nothing.
-			let measured = read.iter().all(Option::is_some);
-			let ended = self.end_for_memory_locked(cap, &mut members, &used, member, heard, measured);
+			// say for may: that holds back rises and a joining Planner, below, but ends nothing.
+			let ended = self.end_for_memory_locked(cap, &mut members, &used, member, heard, whole(&read));
 			// A Planner joining is never made with less than its floor while builds ended for memory, in
 			// this pass or before, still hold what it needs.
 			let planner = joining.is_some_and(|(job, _)| job.kind == Some(Kind::Planner));
@@ -933,12 +951,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				});
 				planner && holding && given < planner_floor(cap)
 			};
-			// One deadline for every wait of this pass: what a pass may hold the helper's lock for.
-			let started = Instant::now();
-			let wait = if joining.is_some() { JOINING_WAIT } else { ENDED_WAIT };
 			if !ended.is_empty() || short(&members, &read, &used) {
 				// Their memory goes as Windows ends their processes: read again once it has, so this pass
-				// gives it to the Planner, not the next. Every limit still comes from one reading.
+				// gives it to the Planner, not the next. Every limit still comes from one reading, the
+				// last, which the Planner's floor is checked against.
 				loop {
 					read = raw(&members);
 					used = counted(&members, &read);
@@ -953,20 +969,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 			// Where Windows didn't say what every job commits, no limit moves on a guess: a pass keeps the
-			// limits each job has, and a launch joining waits for a whole reading, or is refused.
-			if !read.iter().all(Option::is_some) {
+			// limits each job has, and a launch joining is refused.
+			if !whole(&read) {
 				let Some((job, _)) = joining else { return Ok(()) };
-				while !read.iter().all(Option::is_some) && started.elapsed() < wait {
-					std::thread::sleep(Duration::from_millis(20));
-					read = raw(&members);
-				}
-				if !read.iter().all(Option::is_some) {
-					return Err(format!(
-						"Windows wouldn't say what this pool's launches use, so {} can't be given its share yet; try again in a moment.",
-						job.name
-					));
-				}
-				used = counted(&members, &read);
+				return Err(format!(
+					"Windows wouldn't say what this pool's launches use, so {} can't be given its share yet; try again in a moment.",
+					job.name
+				));
 			}
 		}
 		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
@@ -1032,6 +1041,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 		}
 		if errors.is_empty() {
+			self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(app_id.to_string(), pool);
 			Ok(())
 		} else {
 			Err(errors.join("; "))
@@ -1617,8 +1627,9 @@ mod tests {
 		refuse_end: bool,
 		/// Windows takes the memory limit of the job of this name, once, and refuses the rest.
 		partly_holds: Option<String>,
-		/// Windows won't say what the job of this name commits.
+		/// Windows won't say what the job of this name commits: for this many reads, where any.
 		unread: Option<String>,
+		unread_reads: u32,
 		/// Windows won't say what a job commits once the helper has ended it.
 		unread_once_ended: bool,
 		/// What Windows says making a namespace, where it refuses.
@@ -1815,9 +1826,15 @@ mod tests {
 			Ok(())
 		}
 		fn job_memory(&self, name: &str) -> Option<u64> {
-			let s = self.lock();
+			let mut s = self.lock();
 			// Windows says what any job commits, but one it won't read here.
 			if s.unread.as_deref() == Some(name) {
+				if s.unread_reads > 0 {
+					s.unread_reads -= 1;
+					if s.unread_reads == 0 {
+						s.unread = None;
+					}
+				}
 				return None;
 			}
 			Some(s.job_memory.get(name).copied().unwrap_or(0))
@@ -3253,6 +3270,55 @@ mod tests {
 		let refused = helper.handle(OWNER, shared_launch("M2-N4", Some(Kind::Build)));
 		assert!(matches!(&refused, Response::Refused { code: "job-failed", .. }), "{refused:?}");
 		assert!(started.elapsed() < JOINING_WAIT + std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+	}
+
+	#[test]
+	fn a_pool_is_said_to_share_its_budget_only_once_a_pass_has_held_its_jobs_to_it() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let apart = Pool { memory_mib: 28 * 1024, cpus: None, shared: false };
+		helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: apart });
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
+		// Told to share it while Windows won't say what the build commits: no limit moves, so the
+		// launches aren't held to one budget yet, and the answer doesn't say they are.
+		fake.lock().unread = Some("job2".into());
+		fake.lock().calls.clear();
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: false, .. }));
+		assert!(fake.lock().calls.is_empty(), "{:?}", fake.lock().calls);
+		// Told again once it says: they are.
+		fake.lock().unread = None;
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: true, .. }));
+		// And a smaller pool, not yet held for the same reason, isn't said to be shared either.
+		fake.lock().unread = Some("job2".into());
+		let smaller = Pool { memory_mib: 20 * 1024, cpus: None, shared: true };
+		let answer = helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: smaller });
+		assert!(matches!(answer, Response::Pooled { shared_budget: false, .. }), "{answer:?}");
+	}
+
+	#[test]
+	fn a_joining_planner_is_given_its_share_from_the_whole_reading_it_waited_for() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Build)));
+		fake.lock().job_memory.insert("job1".into(), 10 * 1024 * MIB);
+		helper.pool_tick();
+		// While Windows doesn't say, the build grows to 25 GiB, past the 24 the Planner's floor leaves.
+		fake.lock().job_memory.insert("job1".into(), 25 * 1024 * MIB);
+		fake.lock().unread = Some("job1".into());
+		fake.lock().unread_reads = 3;
+		fake.lock().calls.clear();
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Planner)));
+		// The whole reading it waited for ends the build, and the Planner is made with the pool.
+		let calls = fake.lock().calls.clone();
+		let at = |call: &str| calls.iter().position(|c| c.starts_with(call)).unwrap_or_else(|| panic!("{calls:?}"));
+		assert!(at("end job1") < at("make job2"), "{calls:?}");
+		assert_eq!(calls[at("make job2")], "make job2 for S-1-5-21-1-2-3-1007 at 28671 MiB weight 9");
 	}
 
 	#[test]
