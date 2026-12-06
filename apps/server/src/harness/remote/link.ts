@@ -87,6 +87,11 @@ const REMEMBERED_INPUTS = 1_024;
 /** What an answer that keeps no session waiting calls once it is sent. */
 const NO_DELIVERY = () => {};
 
+const TRACE = process.env.CHOPIN_FP8_TRACE === "1";
+function trace(...parts: unknown[]): void {
+	if (TRACE) console.log(`[fp8] ${new Date().toISOString()}`, ...parts);
+}
+
 function once(work: () => void): () => void {
 	let done = false;
 	return () => {
@@ -798,6 +803,7 @@ class RemoteSession {
 	}
 
 	acknowledge(message: ClientMessageOf<"started" | "start-failed">): void {
+		trace("acknowledge", this.planner.channelId, this.id, message.type);
 		if (message.type === "started") {
 			this.#acknowledged = true;
 			this.#started.resolve();
@@ -1852,7 +1858,9 @@ class RemoteSession {
 				this.#listen(turn, options.abortSignal);
 				return true;
 			};
+			trace("turn-admission", this.planner.channelId, this.id, turn.id, admission ? "reserved" : "none");
 			let sent = admission ? await admission.transmit(transmit) : transmit(() => {});
+			trace("turn-transmitted", this.planner.channelId, this.id, turn.id, sent);
 			if (!sent) throw new Error("The agent connection could not carry this turn.");
 			return this.#control(turn);
 		} catch (error) {
@@ -2596,6 +2604,7 @@ export class AgentLink {
 
 	/** Opens a Planner session on the client; throws when it cannot. */
 	async startSession(sessionId: string, planner: RemotePlanner): Promise<HarnessV1Session> {
+		trace("startSession", this.#id, this.#channelId, this.#state, sessionId, "successor", this.#successor !== undefined);
 		if (this.#state !== "attached") throw new Error("The agent connection is not attached.");
 		let taken = this.#sessions.get(sessionId);
 		// The session whose turn the client resumed from a hand-over: Chat's Planner takes it as it is,
@@ -3384,6 +3393,7 @@ export class AgentLink {
 		held: Map<string, Set<string>>,
 		resumed: ServerMessageOf<"resumed">["sessions"],
 	): Owed[] {
+		trace("hand", this.#id, "->", next.#id, this.#channelId, [...this.#sessions.keys()], [...held.keys()]);
 		let owed = this.#outbox;
 		this.#outbox = [];
 		this.#state = "closed";
@@ -3429,11 +3439,20 @@ export class AgentLink {
 	}
 
 	#send(message: ServerMessage): boolean {
-		if (this.#successor) return this.#successor.#send(message);
-		if (this.#state === "suspended" || this.#state === "closed") return false;
+		if (this.#successor) {
+			trace("send-via-successor", this.#id, this.#channelId, message.type);
+			return this.#successor.#send(message);
+		}
+		if (this.#state === "suspended" || this.#state === "closed") {
+			trace("send-dropped", this.#id, this.#channelId, this.#state, message.type, (message as { session?: string }).session);
+			return false;
+		}
 		let encoded = encodeMessage(message);
 		if (!encoded) return false;
-		this.#socket.send(encoded);
+		let wrote = this.#socket.send(encoded);
+		if (message.type !== "turn-applied") {
+			trace("send", this.#id, this.#channelId, this.#state, message.type, (message as { session?: string }).session, (message as { turn?: string }).turn, "wrote", wrote, "ready", (this.#socket as unknown as { readyState?: number }).readyState);
+		}
 		return true;
 	}
 
@@ -3549,6 +3568,9 @@ export class AgentLink {
 	}
 
 	#dispatch(message: ClientMessage): void {
+		if (message.type !== "part") {
+			trace("recv", this.#id, this.#channelId, this.#state, message.type, (message as { session?: string }).session, (message as { turn?: string }).turn);
+		}
 		// Resuming is the first thing a client does; anything else means it holds nothing to resume.
 		if (message.type !== "resume") {
 			this.#resumed = true;

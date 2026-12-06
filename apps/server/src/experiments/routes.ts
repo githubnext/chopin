@@ -6763,6 +6763,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				savedBefore: savedBeforeUnsentTurn(runnerOf(machineId), start.turn),
 			};
 		});
+		if (process.env.CHOPIN_FP8_TRACE === "1") {
+			console.log(`[fp8] ${new Date().toISOString()} runnerTurnStart`, documentId, start.turn, begun ? begun.machineId : "no-runner", begun?.effects ? begun.effects.map(effect => effect.type) : begun?.effects);
+		}
 		if (!begun) return undefined;
 		if (!begun.effects) return "unrecorded";
 		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
@@ -6790,6 +6793,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return {
 			transmit: send =>
 				connections.locked("pool", async () => {
+					if (process.env.CHOPIN_FP8_TRACE === "1") {
+						console.log(`[fp8] ${new Date().toISOString()} runnerTransmit`, documentId, start.turn, attachedRunner(documentId), machineId, canTransmitTurn(runnerOf(machineId)));
+					}
 					if (
 						attachedRunner(documentId) !== machineId || !canTransmitTurn(runnerOf(machineId))
 					) return false;

@@ -1173,6 +1173,9 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			}
 			return;
 		}
+		if (typeof process !== "undefined" && process.env?.CHOPIN_FP8_TRACE === "1") {
+			console.log(`[fp8-client] ${new Date().toISOString()}`, options.document, message.type, (message as { session?: string }).session, (message as { turn?: string }).turn);
+		}
 		void serve(message);
 	});
 	socket.addEventListener("close", event => release({ code: event.code, reason: event.reason }));
