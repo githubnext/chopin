@@ -25,13 +25,17 @@ import type { Admitted } from "./machine-github";
 import type { MachineMay } from "./machine-may";
 
 export type GitAccessSources = {
-	tokens: Pick<McpTokens, "read">;
+	tokens: Pick<McpTokens, "read" | "readClaims">;
 	now(): number;
 	machines: Pick<Machines, "current">;
 	machineMay: MachineMay;
-	/** The stored Planner credential with this digest while it is unexpired. */
+	/**
+	 * The stored Planner credential with this digest while it is unexpired, and `at`, the time it was
+	 * judged unexpired at: storage's clock, which a Planner's token is timed by (`McpTokenSources`).
+	 */
 	plannerCredential(digest: Uint8Array): Promise<
-		{ machineId: string; channelId: string; expiresAt: Date; requester?: string } | undefined
+		| { machineId: string; channelId: string; expiresAt: Date; requester?: string; at?: number }
+		| undefined
 	>;
 	/**
 	 * The run as Chopin has it while it is live: who started it, the machine it went to, and how many
@@ -87,8 +91,9 @@ const ENDED = "Chopin no longer runs the launch this git token is for.";
  */
 export async function gitAccess(sources: GitAccessSources, token: string): Promise<AccessDecision> {
 	let now = sources.now();
-	let claims = sources.tokens.read(token, now, "git");
-	if (!claims) {
+	// Its expiry is judged on the clock its kind is timed by: a Planner's on its credential's, below.
+	let claims = sources.tokens.readClaims(token, "git");
+	if (!claims || (claims.kind === "run" && claims.expiresAt <= now)) {
 		return refused(
 			401,
 			"token-invalid",
@@ -122,9 +127,17 @@ export async function gitAccess(sources: GitAccessSources, token: string): Promi
 		let issued = await sources.plannerCredential(
 			new Uint8Array(Buffer.from(claims.credential, "base64url")),
 		);
+		let at = issued?.at ?? now;
+		if (claims.expiresAt <= at) {
+			return refused(
+				401,
+				"token-invalid",
+				"This git token isn't one Chopin gave, or it has expired.",
+			);
+		}
 		if (
 			!issued || issued.machineId !== machineId || issued.channelId !== documentId
-			|| issued.expiresAt.getTime() <= now
+			|| issued.expiresAt.getTime() <= at
 			|| (issued.requester !== undefined && issued.requester !== userId)
 		) return refused(403, "launch-ended", ENDED);
 	} else {

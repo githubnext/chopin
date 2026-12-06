@@ -179,6 +179,15 @@ export class McpTokens {
 	 * `machineToken` binds it to the machine token it was minted with: once that is replaced, the
 	 * token names no live launch.
 	 */
+	/**
+	 * What `token` claims for `audience` when it verifies, whatever its expiry: for a caller that
+	 * judges the expiry itself, on the clock that launch is timed by. Undefined when it doesn't
+	 * verify.
+	 */
+	readClaims(token: string, audience: Audience): McpLaunch | undefined {
+		return this.read(token, Number.MIN_SAFE_INTEGER, audience);
+	}
+
 	mint(launch: McpLaunch & { machineToken: string }, audience: Audience): string {
 		let { path } = AUDIENCES[audience];
 		let { machineId, documentId, userId, expiresAt, machineToken } = launch;
@@ -286,9 +295,15 @@ export class McpTokens {
 export type McpTokenSources = {
 	tokens: McpTokens;
 	now(): number;
-	/** The stored Planner credential with this digest while it is unexpired. */
+	/**
+	 * The stored Planner credential with this digest while it is unexpired, and `at`, the time it was
+	 * judged unexpired at: storage's own clock, the database's, which stamped it. A Planner's token is
+	 * timed on that clock too, so a process whose clock runs ahead or behind neither refuses a live
+	 * credential nor mints a token another process reads as expired. Without `at`, this process's.
+	 */
 	plannerCredential(digest: Uint8Array): Promise<
-		{ machineId: string; channelId: string; expiresAt: Date; requester?: string } | undefined
+		| { machineId: string; channelId: string; expiresAt: Date; requester?: string; at?: number }
+		| undefined
 	>;
 	/**
 	 * The run a run credential this server issued names, the machine it was issued to, and the
@@ -327,10 +342,12 @@ export async function mintMcpToken(
 	if ("planner" in from) {
 		let digest = credentialDigest(from.planner);
 		let issued = await sources.plannerCredential(digest);
-		if (!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= now) {
+		// Judged, and its token timed, on the clock the credential was stamped by.
+		let at = issued?.at ?? now;
+		if (!issued || issued.machineId !== machine.id || issued.expiresAt.getTime() <= at) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
-		let expiresAt = Math.min(issued.expiresAt.getTime(), now + LAUNCH_TOKEN_MS);
+		let expiresAt = Math.min(issued.expiresAt.getTime(), at + LAUNCH_TOKEN_MS);
 		// A Planner is always someone's: whose request placed it on its pool machine.
 		let userId = issued.requester;
 		if (userId === undefined) {
@@ -421,8 +438,9 @@ export async function liveMcpLaunch(
 	token: string,
 ): Promise<McpLaunch | undefined> {
 	let now = sources.now();
-	let launch = sources.tokens.read(token, now, "mcp");
-	if (!launch) return undefined;
+	// Its expiry is judged below, on the clock its kind is timed by: a Planner's on its credential's.
+	let launch = sources.tokens.readClaims(token, "mcp");
+	if (!launch || (launch.kind === "run" && launch.expiresAt <= now)) return undefined;
 	// The machine it is on may still hold it, by the one gate every credential passes.
 	if (!await sources.machineMay(launch.machineId, "mcp-token", launch.documentId, launch.userId)) {
 		return undefined;
@@ -431,8 +449,10 @@ export async function liveMcpLaunch(
 		let issued = await sources.plannerCredential(
 			new Uint8Array(Buffer.from(launch.credential, "base64url")),
 		);
+		let at = issued?.at ?? now;
 		return issued && issued.machineId === launch.machineId
-				&& issued.channelId === launch.documentId && issued.expiresAt.getTime() > now
+				&& issued.channelId === launch.documentId && issued.expiresAt.getTime() > at
+				&& launch.expiresAt > at
 			? launch
 			: undefined;
 	}

@@ -543,6 +543,51 @@ describe("an AI launch's model relay token", () => {
 	});
 });
 
+describe("a Planner's MCP token, across server processes whose clocks differ", () => {
+	/**
+	 * A server process whose own clock is `offsetMs` from storage's: its Planner credential reads
+	 * carry storage's time, the database's, as the server's do.
+	 */
+	function process(offsetMs: number, storage: { at: number }) {
+		let { value } = sources();
+		return {
+			...value,
+			now: () => storage.at + offsetMs,
+			plannerCredential: async (digest: Uint8Array) => {
+				let issued = await value.plannerCredential(digest);
+				return issued && issued.expiresAt.getTime() > storage.at
+					? { ...issued, at: storage.at }
+					: undefined;
+			},
+		};
+	}
+
+	it("is minted and used on storage's clock: a process ahead takes a live credential, a token minted behind lasts for a process on time, and none outlasts the credential", async () => {
+		let storage = { at: NOW };
+		let onTime = process(0, storage);
+		// Twenty minutes ahead: the credential's 15 minutes have run out by this clock, not by storage's.
+		let ahead = process(20 * 60_000, storage);
+		let fromAhead = await mintMcpToken(ahead, MACHINE, { planner: "chopin_p_live" });
+		expect(fromAhead.expiresAt).toBe(NOW + 900_000);
+		expect(await liveMcpLaunch(ahead, fromAhead.token)).toMatchObject({ kind: "planner" });
+		expect(await liveMcpLaunch(onTime, fromAhead.token)).toMatchObject({ kind: "planner" });
+		// Two hours behind: its token isn't already expired for a process on time.
+		let behind = process(-2 * 3_600_000, storage);
+		let fromBehind = await mintMcpToken(behind, MACHINE, { planner: "chopin_p_live" });
+		expect(fromBehind.expiresAt).toBe(NOW + 900_000);
+		expect(await liveMcpLaunch(onTime, fromBehind.token)).toMatchObject({ kind: "planner" });
+		expect(await liveMcpLaunch(behind, fromBehind.token)).toMatchObject({ kind: "planner" });
+		// Past the credential's end by storage's clock: nothing more, whatever a process's clock says.
+		storage.at = NOW + 900_001;
+		for (let at of [onTime, ahead, behind]) {
+			expect(await liveMcpLaunch(at, fromAhead.token)).toBeUndefined();
+			expect(await liveMcpLaunch(at, fromBehind.token)).toBeUndefined();
+			expect((await refused(mintMcpToken(at, MACHINE, { planner: "chopin_p_live" }))).code)
+				.toBe("credential-invalid");
+		}
+	});
+});
+
 describe("a launch's token, whatever it is minted from", () => {
 	it("lasts an hour at most, and never longer than the credential it came from", async () => {
 		let long = sources({
