@@ -2859,6 +2859,151 @@ describe("the pool", () => {
 		expect((await grant(second)).status).toBe(200);
 	});
 
+	for (let result of ["same saved point", "different files"] as const) {
+		it(`restores a saved point a writer asks for at the Planner's next wake, with ${result}`, async () => {
+			let signing = snapshotTestKey();
+			let store = fakeSnapshotStore();
+			let objects = store.objects;
+			let world = await pooled(undefined, {
+				snapshotImages: { signing, openssl: "openssl" },
+				snapshotStore: store,
+			});
+			let { second, send, notices, server, storage, channel } = world;
+			let { grant, digest, base, chain, source } = await savePoolImage(world, objects);
+			let head = (manifest: typeof source & { rolledBackFromGeneration?: number }) => {
+				let text = JSON.stringify(manifest);
+				let key = `manifests/${manifest.snapshotId}.json`;
+				objects.set(key, text);
+				objects.set(
+					`heads/${chain}.json`,
+					JSON.stringify({
+						version: 1,
+						generation: manifest.generation,
+						snapshotId: manifest.snapshotId,
+						manifestKey: key,
+						manifestSha256: createHash("sha256").update(text).digest("hex"),
+					}),
+				);
+				return text;
+			};
+			head(source);
+			// The second machine wakes the Planner from saved point 1 and saves its next turn as 2.
+			await second.poll([]);
+			expect((await grant(second)).status).toBe(200);
+			let link = await ranOneTurn(server, second, channel.id, false);
+			let turn = (await storage.machines.get(second.id))?.plannerTurnId;
+			let snapshot = "snap-" + "b".repeat(32);
+			let attestation = second.helper!.sign("checkpoint", Date.now() + 60_000, {
+				document: channel.id,
+				chain,
+				generation: 2,
+				baseId: base.id,
+				digest: "f".repeat(64),
+				turn: turn!,
+			});
+			head({
+				...savedManifest({ chain, generation: 2, snapshotId: snapshot, attestation }, base),
+				diff: { chunks: [{ dataKey: "later" }] },
+				blobs: ["later"],
+			});
+			link.send({
+				type: "flushed",
+				session: "planner-session",
+				turn,
+				flushed: true,
+				generation: 2,
+				snapshot,
+				attestation,
+			});
+			for (let i = 0; i < 20 && !(await storage.machines.get(second.id))?.plannerSaved; i++) {
+				await Bun.sleep(5);
+			}
+			let points = async () =>
+				await (await send(`/api/channels/${channel.id}/agent/saved-points`, { login: "member" }))
+					.json();
+			expect(await points()).toMatchObject({
+				savedPoints: [{ generation: 1, turn: expect.any(String) }, { generation: 2 }],
+				latest: 2,
+			});
+			let restore = (generation: number) =>
+				send(`/api/channels/${channel.id}/agent/rollback`, {
+					login: "member",
+					body: { generation },
+				});
+			let unknown = await restore(7);
+			expect([unknown.status, (await unknown.json()).error]).toEqual([
+				404,
+				"saved-point-not-found",
+			]);
+			expect([(await restore(2)).status, (await points()).restoring]).toEqual([200, undefined]);
+			let asked = await restore(1);
+			expect([asked.status, await asked.json()]).toEqual([202, { restoring: 1 }]);
+			expect((await points()).restoring).toBe(1);
+			link.socket.close();
+			await link.closed;
+			// The runner it was asked on is let go; the next wake, on another machine, restores 1.
+			await second.lose();
+			world.skew.ms += POOL_RUNNER_RECOVERY_MS + 1000;
+			let receiver = await world.machine("next-wake");
+			await world.visit();
+			await receiver.poll([]);
+			let wake = await grant(receiver);
+			expect(wake.status).toBe(200);
+			let woken = await wake.json();
+			expect(woken.rollback).toEqual({ head: 2 });
+			expect(
+				verifySigned(woken.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
+			)
+				.toMatchObject({ generation: 1, digest });
+			// The engine publishes saved point 1 again as generation 3, and the machine says so.
+			head({
+				...source,
+				generation: 3,
+				snapshotId: "snap-" + "c".repeat(32),
+				rolledBackFromGeneration: 1,
+				...(result === "different files" ? { diff: { chunks: [{ dataKey: "later" }] } } : {}),
+			});
+			let finish = () =>
+				receiver.credential().then(planner =>
+					send("/api/connector/snapshot-store/rollback", {
+						bearer: receiver.token,
+						headers: CONNECTOR,
+						body: { planner, generation: 3 },
+					})
+				);
+			let finished = await finish();
+			if (result === "different files") {
+				expect([finished.status, (await finished.json()).error]).toEqual([
+					409,
+					"snapshot-rollback-unavailable",
+				]);
+				expect(await points()).toMatchObject({ latest: 2 });
+				expect((await points()).restoring).toBeUndefined();
+				expect(notices.at(-1)?.[1]).toContain("couldn't verify the restored files");
+				return;
+			}
+			expect([finished.status, await finished.json()]).toEqual([200, { generation: 3 }]);
+			// The same report again gets the same answer.
+			expect((await finish()).status).toBe(200);
+			expect(await points()).toMatchObject({
+				savedPoints: [{ generation: 1 }, { generation: 2 }, { generation: 3, restoredFrom: 1 }],
+				latest: 3,
+			});
+			expect((await points()).restoring).toBeUndefined();
+			expect(notices.at(-1)?.[1]).toContain("restored to the saved point of");
+			let again = await grant(receiver);
+			expect(
+				verifySigned(
+					(await again.json()).record,
+					trustedKeys([signing.publicKey]),
+					"record",
+					Date.now(),
+				)
+					.fields,
+			).toMatchObject({ generation: 3, digest });
+		});
+	}
+
 	it("blocks a wake after the operator revokes the helper that signed its saved files", async () => {
 		let signing = snapshotTestKey();
 		let store = fakeSnapshotStore();

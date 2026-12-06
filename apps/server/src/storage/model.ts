@@ -505,6 +505,11 @@ export type SnapshotState = {
 	aliasBlocked?: true;
 	issuedTurns?: { turn: string; session?: string }[];
 	notices?: { id: string; text: string }[];
+	/**
+	 * A person asked to restore the Planner's files to a saved point: `record` is that generation as
+	 * Chopin recorded it. The next wake restores it and records it again as the next generation.
+	 */
+	rollback?: { record: SnapshotGeneration };
 	loss?: {
 		at: number;
 		turn?: string;
