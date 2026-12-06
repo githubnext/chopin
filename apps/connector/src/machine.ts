@@ -906,7 +906,7 @@ export async function machineMcpToken(
 /** Whether each Chopin, by its URL, takes token exchange, as last learned. */
 let exchanging = new Map<string, boolean>();
 /** The read of each Chopin's metadata under way, which every launch asking meanwhile waits for. */
-let reading = new Map<string, Promise<boolean | undefined>>();
+let reading = new Map<string, { answer: Promise<boolean | undefined> }>();
 /**
  * How many times each Chopin's answer was learned or forgotten. A metadata read writes what it
  * read only if nothing was learned since it began, so an older read never undoes a rollback.
@@ -928,19 +928,23 @@ function learn(url: string, takes: boolean | undefined) {
 async function exchanges(url: string, signal?: AbortSignal) {
 	let known = exchanging.get(url);
 	if (known !== undefined) return known;
-	let pending = reading.get(url);
+	let pending = reading.get(url)?.answer;
 	if (!pending) {
 		let since = learnings.get(url) ?? 0;
-		let read = metadataTakesExchange(url).then(takes => {
-			// Something newer was learned while this read was under way: that, not this, holds.
-			if ((learnings.get(url) ?? 0) !== since) return exchanging.get(url);
-			if (takes !== undefined) learn(url, takes);
-			return takes;
-		}).finally(() => {
-			if (reading.get(url) === read) reading.delete(url);
-		});
+		let read = {} as { answer: Promise<boolean | undefined> };
+		read.answer = (async () => {
+			try {
+				let takes = await metadataTakesExchange(url);
+				// Something newer was learned while this read was under way: that, not this, holds.
+				if ((learnings.get(url) ?? 0) !== since) return exchanging.get(url);
+				if (takes !== undefined) learn(url, takes);
+				return takes;
+			} finally {
+				if (reading.get(url) === read) reading.delete(url);
+			}
+		})();
 		reading.set(url, read);
-		pending = read;
+		pending = read.answer;
 	}
 	signal?.throwIfAborted();
 	let aborted = signal && new Promise<never>((_, reject) => {
