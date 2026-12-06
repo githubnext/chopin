@@ -8502,21 +8502,97 @@ test("an investigation kept before its attempts were timed counts as begun befor
 		.toBeUndefined();
 });
 
-test("an investigation's run gets nothing more once a later attempt was asked for by someone else, whose standing isn't its own", async () => {
+test("an investigation's earlier run gets nothing more once its person, signed out everywhere and in again, asks for the same Run again", async () => {
 	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
-	let { claim, machine } = await bobsRunOnPool(world);
+	let { request, tool, sessions, documentId } = world;
+	let { id, claim, machine, connection } = await bobsRunOnPool(world);
 	expect(typeof (await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
 		.toBe("string");
-	// As if a retry asked for with alice's authority lands between reading the run and its attempt,
-	// with her own generation, which says nothing of bob's.
-	let experiments = world.storage.experiments;
-	let attempt = experiments.attempt.bind(experiments);
-	spyOn(experiments, "attempt").mockImplementation(async id => {
-		let read = (await attempt(id))!;
-		return { ...read, input: { ...read.input!, authorizer: "alice" }, at: new Date() };
+	await tool(connection.token, "fail_experiment", {
+		id,
+		generation: claim.generation,
+		error: "Stopped before finishing.",
 	});
+	await sessions.signOutEverywhere("bob");
+	let again = await sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 3600,
+		refreshToken: "refresh",
+		refreshExpiresIn: 7200,
+	});
+	let cookie = again.cookie.split(";", 1)[0]!;
+	let path = `/api/documents/${documentId}/experiments/${id}`;
+	await request(`${path}/retry`, {}, cookie);
+	expect((await request(`${path}/run`, {}, cookie)).status).toBe(200);
+	// The same request, asked for after the sign-out: its Run stands, but none of it is the earlier
+	// run's, whose credentials still name the claim the record has until the Run is claimed.
+	expect((await (await request(path, undefined, cookie)).json()).state).toBe("queued");
 	expect((await machine("/api/connector/mcp-token", { run: claim.runToken })).token)
 		.toBeUndefined();
+	expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
+	let next = text(await tool(connection.token, "claim_experiment", { id }));
+	expect(next.generation).toBe(claim.generation + 1);
+	expect(typeof (await machine("/api/connector/mcp-token", { run: next.runToken })).token)
+		.toBe("string");
+});
+
+test("a claim refused because its Run was asked for before its person was signed out everywhere stops only the Run it read, never one asked for since", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { bob, request, tool, sessions, documentId, pairPool, storage } = world;
+	let connection = await pairPool();
+	let id = crypto.randomUUID();
+	let path = `/api/documents/${documentId}/experiments/${id}`;
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, bob.cookie);
+	await request(`${path}/run`, {}, bob.cookie);
+	let earlier = (await storage.experiments.attempt(id))!;
+	await sessions.signOutEverywhere("bob");
+	let again = await sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 3600,
+		refreshToken: "refresh",
+		refreshExpiresIn: 7200,
+	});
+	let cookie = again.cookie.split(";", 1)[0]!;
+	// Its machine's claim of the Run asked for before the sign-out is refused, and stops that Run.
+	expect(error(await tool(connection.token, "claim_experiment", { id })))
+		.toStartWith("invalid-state: @bob was signed out of Chopin everywhere");
+	expect((await (await request(path, undefined, cookie)).json()).state).toBe("interrupted");
+	await request(`${path}/retry`, {}, cookie);
+	expect((await request(`${path}/run`, {}, cookie)).status).toBe(200);
+	// As if the claim read the record before it was asked for again: that Run is refused, and the
+	// one asked for since is left queued, to be claimed on its own.
+	let read = spyOn(storage.experiments, "attempt").mockImplementationOnce(async () => earlier);
+	expect(error(await tool(connection.token, "claim_experiment", { id })))
+		.toStartWith("invalid-state: @bob was signed out of Chopin everywhere");
+	read.mockRestore();
+	expect((await (await request(path, undefined, cookie)).json()).state).toBe("queued");
+	expect(text(await tool(connection.token, "claim_experiment", { id })).input.id).toBe(id);
+});
+
+test("a machine's claim judged on a Run that was asked for again since claims nothing, though the Run asked for since was another person's, signed out everywhere after it", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["alice", "bob"])).app });
+	let { alice, bob, request, tool, sessions, documentId, pairPool, storage } = world;
+	let connection = await pairPool();
+	let id = crypto.randomUUID();
+	let path = `/api/documents/${documentId}/experiments/${id}`;
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
+	await request(`${path}/run`, {}, alice.cookie);
+	let earlier = (await storage.experiments.attempt(id))!;
+	await request(`${path}/cancel`, {}, alice.cookie);
+	await request(`${path}/retry`, {}, bob.cookie);
+	expect((await request(`${path}/run`, {}, bob.cookie)).status).toBe(200);
+	expect((await storage.experiments.attempt(id))?.value.input?.authorizer).toBe("bob");
+	await sessions.signOutEverywhere("bob");
+	// As if the claim read alice's Run, which still stands, before bob asked for it again.
+	let read = spyOn(storage.experiments, "attempt").mockImplementationOnce(async () => earlier);
+	expect(error(await tool(connection.token, "claim_experiment", { id }))).toStartWith(
+		"revision-conflict",
+	);
+	read.mockRestore();
+	expect((await storage.experiments.get(id))?.state).toBe("queued");
+	// Read as it is now, bob's Run is refused.
+	expect(error(await tool(connection.token, "claim_experiment", { id })))
+		.toStartWith("invalid-state: @bob was signed out of Chopin everywhere");
 });
 
 test("an investigation's run gets nothing more once its person is signed out everywhere, though the database's clock read earlier when the sign-out finished", async () => {

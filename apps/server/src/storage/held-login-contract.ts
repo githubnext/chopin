@@ -590,7 +590,7 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("an investigation's latest attempt is read with who it runs for and the sign-out generation kept with it, and a retry asked for by someone else replaces all of them", async () => {
+		test("an investigation is read with its latest Run's time, sign-out generation and claim count at once, and going back to requested forgets the generation", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { userId, repositoryId, lease } = await userAndChannel(storage);
@@ -653,31 +653,55 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 						.toBe(true);
 					value = next;
 				};
+				let read = async (): Promise<Record<string, unknown> | undefined> => {
+					let attempt = await storage.experiments.attempt(value.id);
+					return attempt && {
+						revision: attempt.value.revision,
+						input: attempt.value.input,
+						at: attempt.at,
+						generation: attempt.generation,
+						run: attempt.run,
+					};
+				};
 				expect(await storage.experiments.attempt(crypto.randomUUID())).toBeUndefined();
 				expect(await storage.experiments.save(value, undefined, lease)).toBe(true);
-				expect(await storage.experiments.attempt(value.id)).toEqual({});
+				expect(await read()).toEqual({ revision: 0 });
 				await save("queued", 1, { input: input(userId) }, 3);
-				expect(await storage.experiments.attempt(value.id)).toEqual({
+				expect(await read()).toEqual({
+					revision: 1,
 					input: input(userId),
 					at: new Date(at(1)),
 					generation: 3,
+					run: 0,
 				});
-				await save("failed", 2);
-				// Retried, and Run with another person's authority: the attempt is theirs.
-				await save("requested", 3, { input: input(other) });
-				await save("queued", 4, {}, 7);
-				expect(await storage.experiments.attempt(value.id)).toEqual({
+				// Claimed: its claims count from the Run's.
+				await save("running", 2, { generation: 1 });
+				await save("failed", 3);
+				// Retried with another person's authority: the last Run's generation is forgotten.
+				await save("requested", 4, { input: input(other) });
+				expect(await read()).toEqual({
+					revision: 4,
 					input: input(other),
-					at: new Date(at(4)),
+					at: new Date(at(1)),
+					run: 0,
+				});
+				await save("queued", 5, {}, 7);
+				expect(await read()).toEqual({
+					revision: 5,
+					input: input(other),
+					at: new Date(at(5)),
 					generation: 7,
+					run: 1,
 				});
-				// Run by a release that keeps no generation: none is read for it.
-				await save("failed", 5);
-				await save("requested", 6);
-				await save("queued", 7);
-				expect(await storage.experiments.attempt(value.id)).toEqual({
+				// Run again with no generation, as by a release that keeps none: none is read for it.
+				await save("failed", 6);
+				await save("requested", 7);
+				await save("queued", 8);
+				expect(await read()).toEqual({
+					revision: 8,
 					input: input(other),
-					at: new Date(at(7)),
+					at: new Date(at(8)),
+					run: 1,
 				});
 			} finally {
 				await storage.close();

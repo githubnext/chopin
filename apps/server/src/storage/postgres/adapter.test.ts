@@ -1580,6 +1580,98 @@ if (url) {
 		}
 	});
 
+	it("forgets an investigation's sign-out generation when a release that keeps none asks for its Run again with another person's authority, and names that Run's claims all the same", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let { userId, repositoryId, lease } = await userAndChannel(storage);
+			let other = contractId("user");
+			let now = new Date();
+			await storage.users.put({
+				id: other,
+				login: "hubot",
+				avatarUrl: "https://example.test/h",
+				now,
+			});
+			let documentId = crypto.randomUUID();
+			await storage.channels.create({
+				id: documentId,
+				repositoryId,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: "Measure",
+				createdBy: userId,
+				now,
+			});
+			let input = (authorizer: string) => ({
+				id: value.id,
+				documentId,
+				brief: "Measure",
+				source: { repositoryId: "R_1", repository: "octo/app", commit: "a".repeat(40) },
+				context: "",
+				requester: userId,
+				authorizer,
+			});
+			let value: Investigation = {
+				id: crypto.randomUUID(),
+				documentId,
+				requester: userId,
+				brief: "Measure",
+				revision: 0,
+				state: "requested",
+				generation: 0,
+				expiresAt: 0,
+				createdAt: now.getTime(),
+				updatedAt: now.getTime(),
+				progress: "",
+				views: {},
+				decisions: [],
+				receipts: {},
+			};
+			let save = async (changes: Partial<Investigation>, generation?: number) => {
+				let next = { ...value, ...changes, revision: value.revision + 1, updatedAt: Date.now() };
+				expect(await storage.experiments.save(next, value.revision, lease, undefined, generation))
+					.toBe(true);
+				value = next;
+			};
+			expect(await storage.experiments.save(value, undefined, lease)).toBe(true);
+			// This release Runs it with its requester's authority, keeping their generation, and it is
+			// claimed and fails.
+			await save({ state: "queued", input: input(userId) }, 5);
+			await save({ state: "running", generation: 1 });
+			await save({ state: "failed" });
+			// An earlier release, rolled back to, retries it and Runs it with another person's authority,
+			// writing only the columns it knows.
+			let older = async (changes: Partial<Investigation>) => {
+				let next = { ...value, ...changes, revision: value.revision + 1, updatedAt: Date.now() };
+				let rows =
+					await sql`UPDATE experiments SET revision = ${next.revision}, state = ${next.state},
+					payload = ${JSON.stringify(next)}::jsonb, claim = ${null}::jsonb,
+					attempt_at = CASE
+						WHEN state = 'requested' AND ${next.state} = 'queued'
+						THEN LEAST(${new Date(next.updatedAt)}::timestamptz, clock_timestamp())
+						ELSE attempt_at
+					END
+					WHERE id = ${next.id} AND revision = ${value.revision} RETURNING id`;
+				expect(rows.length).toBe(1);
+				value = next;
+			};
+			await older({ state: "requested" });
+			await older({ state: "queued", input: input(other) });
+			// Rolled forward: no generation is read for that Run, so it is judged by its time, never by
+			// the requester's count; and the earlier Run's claim is not that Run's.
+			let read = (await storage.experiments.attempt(value.id))!;
+			expect(read.value.input?.authorizer).toBe(other);
+			expect(read.generation).toBeUndefined();
+			expect(read.at).toBeInstanceOf(Date);
+			expect(read.run).toBe(1);
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("refuses, once its person is signed out everywhere, a launch begun before that, though the server that started it runs ahead of the database's clock", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);

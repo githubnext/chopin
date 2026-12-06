@@ -24,6 +24,8 @@ export class MemoryExperimentStore implements ExperimentStore {
 	#attempts = new Map<string, number>();
 	/** Its person's sign-out generation as each one's latest attempt was asked for. */
 	#attemptGenerations = new Map<string, number>();
+	/** Each one's claim count as its latest Run was asked for (`InvestigationAttempt.run`). */
+	#attemptRuns = new Map<string, number>();
 	constructor(
 		private options: {
 			exists: (id: string) => boolean;
@@ -87,8 +89,11 @@ export class MemoryExperimentStore implements ExperimentStore {
 			...structuredClone(investigationSchema.parse(record)),
 			...(claim ? { claim: investigationClaimSchema.parse(claim) } : {}),
 		});
+		// Back to requested, its last Run's generation is forgotten, as PostgreSQL forgets it.
+		if (value.state === "requested") this.#attemptGenerations.delete(value.id);
 		if (previous?.state === "requested" && value.state === "queued") {
 			this.#attempts.set(value.id, value.updatedAt);
+			this.#attemptRuns.set(value.id, value.generation);
 			if (attemptGeneration === undefined) this.#attemptGenerations.delete(value.id);
 			else this.#attemptGenerations.set(value.id, attemptGeneration);
 		}
@@ -112,14 +117,16 @@ export class MemoryExperimentStore implements ExperimentStore {
 		return at === undefined ? undefined : new Date(at);
 	}
 	async attempt(id: string) {
-		let value = this.#records.get(id);
+		let value = await this.get(id);
 		if (!value) return undefined;
 		let at = this.#attempts.get(id);
 		let generation = this.#attemptGenerations.get(id);
+		let run = this.#attemptRuns.get(id);
 		return {
-			...(value.input ? { input: structuredClone(value.input) } : {}),
+			value,
 			...(at === undefined ? {} : { at: new Date(at) }),
 			...(generation === undefined ? {} : { generation }),
+			...(run === undefined ? {} : { run }),
 		};
 	}
 	async publish(
