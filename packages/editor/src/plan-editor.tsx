@@ -181,8 +181,8 @@ export type PlanState = {
 	 */
 	refused?: { reason: Refusal };
 	/**
-	 * A paste or drop this person just made that was too large to be saved, refused before it reached
-	 * the document, for the host to mention briefly. A new object for each refusal.
+	 * An edit this person just made, such as a paste or drop, that was too large to be saved and was
+	 * undone before anyone else had it, for the host to mention briefly. A new object for each.
 	 */
 	tooLarge?: object;
 };
@@ -300,16 +300,15 @@ export function PlanEditor(
 		return () => clearTimeout(timer);
 	}, [state.refused]);
 
-	// Locks the document the moment saving pauses, and refuses a paste too large to be saved.
+	// Locks the document the moment saving pauses.
 	useEffect(() => {
 		let editor = binding?.editor;
 		if (!editor || !presence) return;
-		return registerSaveLimits(
-			editor,
-			presence,
-			() => setState(prev => ({ ...prev, tooLarge: {} })),
-		);
+		return registerSaveLimits(editor, presence);
 	}, [binding, presence]);
+	let onTooLarge = useCallback(() => {
+		setState(prev => ({ ...prev, tooLarge: {} }));
+	}, []);
 	useEffect(() => {
 		let tooLarge = state.tooLarge;
 		if (!tooLarge) return;
@@ -555,6 +554,7 @@ export function PlanEditor(
 						onAnchors,
 						onChanges,
 						onUndoRefused,
+						onTooLarge,
 						onRemoteUpdate,
 					}),
 					widgetsPlugin({
@@ -603,6 +603,7 @@ export function PlanEditor(
 			onAnchors,
 			onChanges,
 			onUndoRefused,
+			onTooLarge,
 			onRemoteUpdate,
 			binding,
 			questions,
