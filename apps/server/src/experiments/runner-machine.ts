@@ -447,6 +447,11 @@ export function live(state: RunnerState): boolean {
 	return !!state.lease && state.vm !== "spent";
 }
 
+/** Whether focus on its document keeps a VM awake: open and connected, draining or not. */
+export function awake(state: RunnerState): boolean {
+	return state.vm === "open" && !state.gone;
+}
+
 /** Whether a VM takes a new launch of its document now: open, not draining, not gone. */
 export function admits(state: RunnerState): boolean {
 	return state.vm === "open" && !state.draining && !state.gone;
@@ -1025,7 +1030,7 @@ export function step(
 			if (state.vm === "open") state.unused = true;
 			break;
 		case "focused":
-			if (state.vm !== "open" || state.gone) break;
+			if (!awake(state)) break;
 			delete state.unused;
 			if (state.quietSince !== undefined) state.quietSince = Math.max(state.quietSince, now);
 			break;
