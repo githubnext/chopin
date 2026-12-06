@@ -165,7 +165,7 @@ export type SnapshotWakeBase = Pick<
 	"id" | "repositoryId" | "digest" | "machineId" | "contentId" | "rawSha256" | "compactSha256"
 >;
 
-type Wake =
+export type SnapshotWake =
 	| {
 		kind: "ready";
 		chain: string;
@@ -186,7 +186,7 @@ export function prepareSnapshotWake(
 		SnapshotView,
 	document: string,
 	base: SnapshotWakeBase,
-): SnapshotChange<Wake> {
+): SnapshotChange<SnapshotWake> {
 	if (signerRevoked || machine?.snapshotSignerRevokedAt) return { result: { kind: "revoked" } };
 	if (
 		!machine?.helperPublicKey || !machineMayOf(machine, document) || priorLeaseActive

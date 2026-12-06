@@ -3158,6 +3158,49 @@ describe("the pool", () => {
 		).rejects.toThrow("isn't this document's");
 	});
 
+	for (let encryption of ["turned on", "turned off"] as const) {
+		it(`says a Planner can't restore files saved before snapshot encryption was ${encryption}, once, instead of handing them to the engine`, async () => {
+			let store = fakeSnapshotStore();
+			let world = await pooled(undefined, {
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: store,
+				...(encryption === "turned on"
+					? { snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)) }
+					: {}),
+			});
+			let { second, storage, channel, notices } = world;
+			let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+			let { grant } = await savePoolImage(world, store.objects);
+			let sealed =
+				async () => (await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+					result: view.state?.sealed,
+				})));
+			// A chain takes encryption as it was when it started, and the save kept it.
+			expect(await sealed()).toBe(encryption === "turned on" ? true : undefined);
+			// Its files were saved the other way: as before encryption was turned on, or while it was.
+			await storage.machines.editSnapshots(lease, channel.id, undefined, view => {
+				let { sealed: _, ...rest } = view.state!;
+				return {
+					result: undefined,
+					state: encryption === "turned on" ? rest : { ...rest, sealed: true as const },
+				};
+			});
+			await second.poll([]);
+			let said = encryption === "turned on"
+				? "This Planner's files were saved before snapshot encryption was turned on, so Chopin can't restore them. Reset the Planner to start again from the repository's base."
+				: "This Planner's files were saved with snapshot encryption on, which is off now, so Chopin can't restore them. Turn snapshot encryption back on, or reset the Planner to start again from the repository's base.";
+			for (let ask = 0; ask < 2; ask++) {
+				let answer = await grant(second);
+				expect([answer.status, await answer.json()]).toEqual([409, {
+					error: "snapshot-encryption-changed",
+					message: said,
+				}]);
+			}
+			expect(notices.filter(([document, text]) => document === channel.id && text === said))
+				.toHaveLength(1);
+		});
+	}
+
 	it("never logs a document's disk key, and answers none where Key Vault fails or a later check refuses the wake", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(5));

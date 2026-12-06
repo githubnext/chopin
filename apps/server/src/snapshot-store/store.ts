@@ -7,6 +7,8 @@ import {
 	type SnapshotObjectReader,
 	type StoreCheckpointHead,
 } from "./checkpoint-head";
+import { ENVELOPE_BYTES, objectKeys, openObject, storedName } from "./encrypted-objects";
+import type { ObjectKeys } from "./encrypted-objects";
 import { type DelegationKey, prefixSas, SAS_VERSION, sasTime } from "./sas";
 import type { CollectionItem, DocumentCollection, Lease } from "../storage/model";
 import type { MachineStore } from "../storage/port";
@@ -166,11 +168,19 @@ type Listed = {
 type Fetch = (input: string, init?: BunFetchRequestInit) => Promise<Response>;
 
 /** An answer, its body read whole, or only its first `cap` bytes and more (`whole: false`) when asked. */
+/** Documents a sweep kept every file of, as it couldn't read their manifests, by ID. */
+export type UnreadableDocuments = { keyUnavailable: string[]; unopened: string[] };
+
+/** A document's data key that couldn't be had now: its collection keeps everything. */
+const NO_KEY = Symbol("no data key");
+
 type Answer = {
 	status: number;
 	statusText: string;
 	headers: Headers;
 	text: string;
+	/** The body's bytes, as `text` decodes them. */
+	bytes: Uint8Array;
 	whole: boolean;
 };
 
@@ -245,13 +255,25 @@ export class SnapshotStore {
 	#logged: string | undefined;
 	#keyEnds = 0;
 	#asking: Promise<DelegationKey> | undefined;
+	/** The documents this sweep couldn't read under their data keys, until it ends. */
+	#unreadable: UnreadableDocuments = { keyUnavailable: [], unopened: [] };
+	/** What the last sweep that read documents' manifests couldn't read, and when it ended. */
+	#lastUnreadable: (UnreadableDocuments & { measuredAt: number }) | undefined;
 	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
 	#probed = new Map<string, number>();
 	#probing = new Set<string>();
 
 	constructor(
 		readonly config: SnapshotStoreConfig,
-		private readonly options: { fetch?: Fetch; now?: () => number } = {},
+		private readonly options: {
+			fetch?: Fetch;
+			now?: () => number;
+			/**
+			 * With snapshot encryption on: a document's disk data key, which its manifests are sealed
+			 * under, opened for the one read or collection that asks for it and never kept.
+			 */
+			documentKey?: (document: string) => Promise<Uint8Array>;
+		} = {},
 	) {}
 
 	get host(): string {
@@ -330,12 +352,28 @@ export class SnapshotStore {
 			return undefined;
 		}
 		let fetch = this.options.fetch ?? globalThis.fetch;
-		return (key, cap) =>
+		let read: SnapshotObjectReader = (key, cap) =>
 			fetch(`${grant.url}/${key}?${grant.credential.sas}`, {
 				headers: { range: `bytes=0-${cap}`, "x-ms-version": SAS_VERSION },
 				redirect: "error",
 				signal: AbortSignal.timeout(3_000),
 			});
+		let documentKey = this.options.documentKey;
+		if (!documentKey) return read;
+		// A manifest is sealed under the document's data key: what reads it reads what it holds, or, where
+		// it isn't sealed by that key for its own name, nothing. Heads aren't sealed.
+		let keys: ObjectKeys | undefined;
+		return async (key, cap) => {
+			if (!key.startsWith("manifests/")) return await read(key, cap);
+			keys ??= objectKeys(await documentKey(document));
+			let sealed = await read(key, cap + ENVELOPE_BYTES);
+			if (!sealed.ok) return sealed;
+			// Read no further than a sealed manifest can be, whatever the store sends: one longer opens to
+			// nothing, as one sealed otherwise does.
+			let { bytes, whole } = await capped(sealed, cap + ENVELOPE_BYTES);
+			let opened = whole ? openObject(key, bytes, keys) : undefined;
+			return new Response(opened ? new Uint8Array(opened) : null, { status: 200 });
+		};
 	}
 
 	/**
@@ -466,6 +504,7 @@ export class SnapshotStore {
 			}
 		}
 		let failed: unknown;
+		this.#unreadable = { keyUnavailable: [], unopened: [] };
 		for (let top of (await this.#list(token, "", "/")).prefixes) {
 			if (top === `${PROBE}/`) {
 				let { blobs, sound } = await this.#list(token, top);
@@ -509,6 +548,7 @@ export class SnapshotStore {
 				}
 			}
 		}
+		this.#tellUnreadable(now);
 		if (failed !== undefined) {
 			// A collection left unfinished is finished a minute later; a refusal waits for the next hour.
 			if (!(failed instanceof SnapshotDeleteRefused)) this.#nextSweep = now + UNFINISHED_RETRY_MS;
@@ -516,6 +556,34 @@ export class SnapshotStore {
 		}
 		this.#logged = undefined;
 		return deleted;
+	}
+
+	/**
+	 * With snapshot encryption on, the documents the last sweep kept every file of because it couldn't
+	 * read their manifests: whose data key it couldn't have then, and whose manifest their key doesn't
+	 * open. By document ID alone. None before the first sweep, or without encryption.
+	 */
+	unreadable(): (UnreadableDocuments & { measuredAt: number }) | undefined {
+		return this.#lastUnreadable;
+	}
+
+	/** Keeps what this sweep couldn't read, and says it in one line of the server's log. */
+	#tellUnreadable(now: number) {
+		if (!this.options.documentKey) return;
+		let { keyUnavailable, unopened } = this.#unreadable;
+		this.#lastUnreadable = { keyUnavailable, unopened, measuredAt: now };
+		if (!keyUnavailable.length && !unopened.length) return;
+		let documents = (count: number) => `${count} document${count === 1 ? "" : "s"}`;
+		let named = (ids: string[]) => ids.length ? ` (${ids.join(", ")})` : "";
+		console.warn(
+			`chopin: the snapshot store's cleanup kept every saved file of ${
+				documents(keyUnavailable.length + unopened.length)
+			} it couldn't read: ${documents(keyUnavailable.length)} whose data key it couldn't open now${
+				named(keyUnavailable)
+			}, ${documents(unopened.length)} with a manifest their data key doesn't open${
+				named(unopened)
+			}`,
+		);
 	}
 
 	/**
@@ -585,21 +653,33 @@ export class SnapshotStore {
 	 * What a document collection keeps, by name under the document's prefix: each kept generation's
 	 * manifest and every object it names, and the current chain's head file, the manifest it names and
 	 * that manifest's objects. None where a kept generation's manifest is missing or isn't the one
-	 * recorded: then the collection keeps everything.
+	 * recorded, or where the head's manifest is there but can't be read: then the collection keeps
+	 * everything.
 	 */
 	async #kept(segments: string[], begun: DocumentCollection): Promise<Set<string> | undefined> {
 		// What each recorded generation's own manifest names: a part of a generation saved under
 		// another manifest needs its own record here before a collection may run beside it.
 		let keep = new Set<string>();
+		let manifest = this.#manifestReader(segments);
 		for (let generation of begun.generations) {
 			let key = `manifests/${generation.snapshotId}.json`;
-			let text = await this.#readWhole(segments, key, MANIFEST_BYTES);
+			let text = await manifest.read(key);
+			if (text === NO_KEY) {
+				this.#unreadable.keyUnavailable.push(segments[1]!);
+				return undefined;
+			}
 			if (text === undefined || text === TOO_LARGE) return undefined;
+			if (!text.length && this.options.documentKey) {
+				this.#unreadable.unopened.push(segments[1]!);
+				return undefined;
+			}
 			let sha = createHash("sha256").update(text).digest("hex");
-			let names = text && sha === generation.manifestSha256 ? manifestNames(text) : undefined;
+			let names = text.length && sha === generation.manifestSha256
+				? manifestNames(text.toString("utf8"))
+				: undefined;
 			if (!names) return undefined;
 			keep.add(key);
-			for (let name of names) keep.add(name);
+			for (let name of names) keep.add(manifest.stored(name));
 		}
 		if (begun.chain === undefined) return keep;
 		let headKey = `heads/${begun.chain}.json`;
@@ -611,12 +691,60 @@ export class SnapshotStore {
 		let manifestKey = head === TOO_LARGE ? undefined : headManifest(head);
 		if (manifestKey === undefined) return undefined;
 		keep.add(manifestKey);
-		let text = await this.#readWhole(segments, manifestKey, MANIFEST_BYTES);
+		let text = await manifest.read(manifestKey);
+		if (text === NO_KEY) {
+			this.#unreadable.keyUnavailable.push(segments[1]!);
+			return undefined;
+		}
 		if (text === undefined) return keep;
-		let names = text === TOO_LARGE ? undefined : manifestNames(text);
-		if (!names) return undefined;
-		for (let name of names) keep.add(name);
+		let names = text !== TOO_LARGE && text.length
+			? manifestNames(text.toString("utf8"))
+			: undefined;
+		if (!names) {
+			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
+			return undefined;
+		}
+		for (let name of names) keep.add(manifest.stored(name));
 		return keep;
+	}
+
+	/**
+	 * How a collection reads the manifests under `segments` and names the objects they name: as stored,
+	 * or, with snapshot encryption on, opened under the document's data key, asked for at the first
+	 * manifest read, each data object by the keyed name it is stored under. A read is `NO_KEY` where
+	 * that key can't be had now, and empty for a manifest the key didn't seal for its name.
+	 */
+	#manifestReader(segments: string[]): {
+		read: (key: string) => Promise<Buffer | undefined | typeof NO_KEY | typeof TOO_LARGE>;
+		stored: (name: string) => string;
+	} {
+		let documentKey = this.options.documentKey;
+		if (!documentKey) {
+			return {
+				read: async key => {
+					let bytes = await this.#readWholeBytes(segments, key, MANIFEST_BYTES);
+					return bytes === undefined || bytes === TOO_LARGE ? bytes : Buffer.from(bytes);
+				},
+				stored: name => name,
+			};
+		}
+		let keys: ObjectKeys | undefined;
+		return {
+			read: async key => {
+				if (!keys) {
+					try {
+						keys = objectKeys(await documentKey(segments[1]!));
+					} catch {
+						return NO_KEY;
+					}
+				}
+				let sealed = await this.#readWholeBytes(segments, key, MANIFEST_BYTES + ENVELOPE_BYTES);
+				if (sealed === undefined || sealed === TOO_LARGE) return sealed;
+				return openObject(key, sealed, keys) ?? Buffer.alloc(0);
+			},
+			// Names are mapped only after a manifest was read, so its key is there.
+			stored: name => storedName(name, keys!),
+		};
 	}
 
 	/**
@@ -765,6 +893,18 @@ export class SnapshotStore {
 		if (blobMissing(answer)) return undefined;
 		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
 		return answer.whole ? answer.text : TOO_LARGE;
+	}
+
+	/** As `#readWhole`, the blob's bytes. */
+	async #readWholeBytes(
+		segments: string[],
+		key: string,
+		cap: number,
+	): Promise<Uint8Array | undefined | typeof TOO_LARGE> {
+		let answer = await this.#blob("GET", segments, key, cap);
+		if (blobMissing(answer)) return undefined;
+		if (answer.status !== 200) throw this.#refused(`to read ${key}`, answer, DATA);
+		return answer.whole ? answer.bytes : TOO_LARGE;
 	}
 
 	/**
@@ -1055,10 +1195,17 @@ async function ask(
 			signal: AbortSignal.timeout(to.ms),
 		});
 		let { status, statusText, headers } = response;
-		let { text, whole } = cap === undefined
-			? { text: await response.text(), whole: true }
+		let { bytes, whole } = cap === undefined
+			? { bytes: new Uint8Array(await response.arrayBuffer()), whole: true }
 			: await capped(response, cap);
-		answer = { status, statusText, headers, text, whole };
+		answer = {
+			status,
+			statusText,
+			headers,
+			text: Buffer.from(bytes).toString("utf8"),
+			bytes,
+			whole,
+		};
 	} catch (error) {
 		throw new SnapshotStoreError(
 			`Chopin couldn't reach ${to.host} (${unreached(error, to.ms)}). ${fix}`,
@@ -1081,8 +1228,11 @@ function blobMissing(answer: Answer): boolean {
 }
 
 /** At most the first `cap` bytes of `response`'s body: read no further, and said to be whole or not. */
-async function capped(response: Response, cap: number): Promise<{ text: string; whole: boolean }> {
-	if (!response.body) return { text: "", whole: true };
+async function capped(
+	response: Response,
+	cap: number,
+): Promise<{ bytes: Uint8Array; whole: boolean }> {
+	if (!response.body) return { bytes: new Uint8Array(0), whole: true };
 	let reader = response.body.getReader();
 	let chunks: Uint8Array[] = [];
 	let size = 0;
@@ -1091,13 +1241,13 @@ async function capped(response: Response, cap: number): Promise<{ text: string; 
 			let { value, done } = await reader.read();
 			if (done || !value) break;
 			size += value.byteLength;
-			if (size > cap) return { text: "", whole: false };
+			if (size > cap) return { bytes: new Uint8Array(0), whole: false };
 			chunks.push(value);
 		}
 	} finally {
 		await reader.cancel().catch(() => {});
 	}
-	return { text: Buffer.concat(chunks).toString("utf8"), whole: true };
+	return { bytes: Buffer.concat(chunks), whole: true };
 }
 
 /** Why a request got no answer, from its error's code or name alone. */
