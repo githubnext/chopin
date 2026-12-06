@@ -37,7 +37,9 @@ export const HOLD_TIMED_OUT =
 	"it waited an hour without starting. Build again once this session is running";
 export const HOLD_ARCHIVED = "the document was archived";
 export const DRAFT_SILENT =
-	"Chopin stopped answering while drafting tasks; nothing was built. Select Build to try again";
+	"Chopin stopped answering while drafting tasks; nothing was built. Select Build plan to try again";
+/** Why the silent draft's turn was stopped, as its Chat line says. */
+export const DRAFT_STOPPED = "Chopin stopped this draft: it produced nothing for 10 minutes";
 
 /** Why a Build plan press was refused when the document changed between its read and the press. */
 export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
@@ -73,6 +75,11 @@ export type BuildHoldDeps = {
 	 * as a message waiting in line, still asks for it.
 	 */
 	withdraw: (channelId: string) => Promise<void>;
+	/**
+	 * Stops the document's draft turn, which went silent, as a CI system ends a job that produced
+	 * nothing; nothing when none runs.
+	 */
+	stopDraft?: (channelId: string, cause: string) => void;
 	/** Says in the document's Chat why its Build didn't start. */
 	notice: (channelId: string, text: string) => Promise<void>;
 	/** The document's hold changed: its people read its build again. */
@@ -153,6 +160,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 				if (!kept || kept.endedAt || kept.id !== hold.id) return;
 				if (drafting.get(channelId) === hold.id) drafting.delete(channelId);
 				await end(kept, DRAFT_SILENT);
+				// Its turn stops too: it won't build anything now, and holds the Planner for nothing.
+				deps.stopDraft?.(channelId, DRAFT_STOPPED);
 			}).catch(err => {
 				console.error(`chopin: a held Build of ${channelId} could not end -`, err);
 				arm(channelId, BUILD_HOLD_RETRY_MS);

@@ -212,6 +212,62 @@ test("a task draft whose turn finishes tells whoever waits on it nothing went wr
 	expect(await told.promise).toBeUndefined();
 });
 
+test("the server stops a draft turn that hangs, saying why", async () => {
+	let { context, events } = await setup();
+	// Not while nothing runs.
+	expect(Chat.stopDraft(context, "silent")).toBe(false);
+	// A turn that never answers, until it is stopped.
+	let opened = Promise.withResolvers<void>();
+	context.openPlannerSession = async () => ({
+		ok: true,
+		value: {
+			async stream(_prompt, signal) {
+				let stopped = new Promise((_resolve, reject) =>
+					signal?.addEventListener("abort", () => reject(new Error("aborted")))
+				);
+				stopped.catch(() => {});
+				opened.resolve();
+				return {
+					fullStream: (async function*() {
+						await stopped;
+						yield { type: "finish" };
+					})(),
+				} as never;
+			},
+			destroy: async () => {},
+		},
+	});
+	let told = Promise.withResolvers<string | undefined>();
+	await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	await opened.promise;
+	let cause = "Chopin stopped this draft: it produced nothing for 10 minutes";
+	expect(Chat.stopDraft(context, cause)).toBe(true);
+	await context.chat.running;
+	expect(drafting(events)).toEqual(["running", "ended"]);
+	expect(context.chat.busy).toBe(false);
+	await told.promise;
+	// Once it has ended, there is nothing more to stop.
+	expect(Chat.stopDraft(context, "silent")).toBe(false);
+});
+
+test("the server's draft stop leaves any other turn running", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let first = turnOpened();
+	await Chat.instruct(context, "ana", "Apply the comment.", "Comment accepted.");
+	await first;
+	expect(Chat.stopDraft(context, "silent")).toBe(false);
+	expect(context.chat.turnController?.signal.aborted).toBe(false);
+	releases[0]!();
+	await context.chat.running;
+});
+
 test("a task draft asked while another turn runs is refused, not held, and runs when asked again", async () => {
 	let { context, events, prompts, releases, turnOpened } = await setup();
 	let first = turnOpened();

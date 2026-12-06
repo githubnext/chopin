@@ -5009,6 +5009,10 @@ buildHoldService = plannerAttachments && config.agent
 					return "forgotten" as const;
 				})),
 		busy: channelId => Rooms.get(channelId)?.plan?.chat.running,
+		stopDraft: (channelId, cause) => {
+			let opened = Rooms.get(channelId)?.plan;
+			if (opened) Chat.stopDraft({ chat: opened.chat }, cause);
+		},
 		// Only while nothing else asks for the Planner: a message or a thread's reply waiting in
 		// line, or a saved answer waiting for it, keeps the request.
 		withdraw: async channelId => {
