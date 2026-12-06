@@ -375,7 +375,7 @@ describe("a Build plan press while the Planner sleeps", () => {
 		expect(w.starts[0]?.planRevision).toBe(4);
 		expect(w.notices).toEqual([
 			"Build didn’t start: the document changed after Build plan was pressed. "
-			+ "Build again to build it as it is now.",
+			+ "Select Build plan to build it as it is now.",
 		]);
 	});
 
@@ -605,7 +605,7 @@ describe("admitting a Build plan press while the Planner sleeps", () => {
 		expect(w.starts.map(input => input.planRevision)).toEqual([4]);
 		expect(w.notices).toEqual([
 			"Build didn’t start: the document changed after Build plan was pressed. "
-			+ "Build again to build it as it is now.",
+			+ "Select Build plan to build it as it is now.",
 		]);
 	});
 });

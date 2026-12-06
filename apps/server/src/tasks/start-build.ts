@@ -86,10 +86,10 @@ export type DraftedBuild =
 export const BUILD_CANCELLED = "it was cancelled";
 export const BUILD_ACTIVE = "another build of this document is running";
 export const DOCUMENT_CHANGED = `the document changed while ${PLANNER_NAME} broke it into tasks. `
-	+ "Build again to build it as it is now";
+	+ "Select Build plan to build it as it is now";
 export const NO_TASKS = `${PLANNER_NAME} couldn’t break the plan into tasks. `
-	+ "Build again to try once more";
-export const BUILD_DIDNT_START = "the build couldn’t start. Build again to try once more";
+	+ "Select Build plan to try once more";
+export const BUILD_DIDNT_START = "the build couldn’t start. Select Build plan to try once more";
 
 /** Why the line refused a one-click Build's build, as a clause that follows "Build didn’t start: ". */
 function queueRefusal(

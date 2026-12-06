@@ -18,6 +18,7 @@
 import type { HostedRepository } from "../agent/repository";
 import type { BuildHold, BuildHoldOptions, ChannelRecord, Lease } from "../storage/model";
 import type { BuildHoldStore } from "../storage/port";
+import { BUILD_DIDNT_START } from "./start-build";
 import type { DraftedBuild, StartPlanBuildInput, StartPlanBuildResult } from "./start-build";
 import type { HeldBuild } from "@chopin/protocol/implementation";
 import type { Refusal } from "@chopin/protocol/reasons";
@@ -34,16 +35,20 @@ export const DRAFT_SILENCE_MS = 10 * 60_000;
 
 /** Why a hold ended without a build, each a clause that follows "Build didn’t start: ". */
 export const HOLD_TIMED_OUT =
-	"it waited an hour without starting. Build again once this session is running";
+	"it waited an hour without starting. Select Build plan once this session is running";
 export const HOLD_ARCHIVED = "the document was archived";
 export const DRAFT_SILENT =
 	"Chopin stopped answering while drafting tasks; nothing was built. Select Build plan to try again";
 /** Why the silent draft's turn was stopped, as its Chat line says. */
 export const DRAFT_STOPPED = "Chopin stopped this draft: it produced nothing for 10 minutes";
 
+/** Why a kept press's build didn't start: the document changed after it was pressed. */
+export const REVISION_CHANGED = "the document changed after Build plan was pressed. "
+	+ "Select Build plan to build it as it is now";
+
 /** Why a Build plan press was refused when the document changed between its read and the press. */
 export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
-	+ "Build again to build it as it is now.";
+	+ "Select Build plan to build it as it is now.";
 
 export type BuildHoldDeps = {
 	store: BuildHoldStore;
@@ -358,7 +363,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 		} catch (err) {
 			drafting.delete(channelId);
 			console.error("chopin: a held Build could not start -", err);
-			return void await end(hold, "the build couldn’t start. Build again to try once more");
+			return void await end(hold, BUILD_DIDNT_START);
 		}
 		if (result.status === "drafting") {
 			// Kept, so a restart still times the draft's silence; then watched for it here.
@@ -671,8 +676,7 @@ function refusalReason(result: Extract<StartPlanBuildResult, { status: "refused"
 		case "document-archived":
 			return HOLD_ARCHIVED;
 		case "revision-conflict":
-			return "the document changed after Build plan was pressed. "
-				+ "Build again to build it as it is now";
+			return REVISION_CHANGED;
 		case "implementation-active":
 			return "another build of this document is running";
 		case "not-ready":
@@ -685,6 +689,6 @@ function refusalReason(result: Extract<StartPlanBuildResult, { status: "refused"
 		default:
 			return result.message
 				? result.message.charAt(0).toLowerCase() + result.message.slice(1).replace(/\.$/, "")
-				: "the build couldn’t start. Build again to try once more";
+				: BUILD_DIDNT_START;
 	}
 }

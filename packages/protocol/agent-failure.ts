@@ -274,6 +274,8 @@ const CONNECTOR = [
 	NO_AI_ACCOUNT_RUN,
 	AI_ACCOUNT_UNCHECKED_RUN,
 	NO_ROOM_RUN,
+	// not copy: a past connector's words, which connectors not yet updated still send
+	"Not run: its machine had no room for its agent in time. Build again once it has room.",
 ].map(literal).concat([
 	String.raw`Chopin ended this run \(${CODE}\)\.`,
 	String.raw`Chopin was out of reach for (?:[1-9]\d{0,4} minutes?|\d{1,2} seconds)\.`,
@@ -297,6 +299,9 @@ const CONNECTOR = [
 		.raw`Chopin refused this machine a GitHub token for ${REPOSITORY} \(${CODE}\), so nothing ran\.`,
 	String
 		.raw`The GitHub token for ${REPOSITORY} expired and Chopin couldn't renew it, so this stopped\.`,
+	String
+		.raw`Chopin stopped renewing this build's GitHub token for ${REPOSITORY}: whoever it is for can no longer push there, so it stopped\. Ask for write access, then select Retry\.`,
+	// not copy: a past connector's words, which connectors not yet updated still send
 	String
 		.raw`Chopin stopped renewing this build's GitHub token for ${REPOSITORY}: whoever it is for can no longer push there, so it stopped\. Ask for write access, then build again\.`,
 	String

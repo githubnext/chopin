@@ -368,7 +368,7 @@ async function recordDrafts(page: Page) {
 	return { drafts, sends };
 }
 
-test("only Build plan asks the Planner for tasks, once, without a Chat message, and offers Retry", async ({ join, page, seed }) => {
+test("only Build plan asks the Planner for tasks, once, without a Chat message, and offers Build plan again", async ({ join, page, seed }) => {
 	await seed("# Build draft\nThe harp needs new strings.\n");
 	let { drafts, sends } = await recordDrafts(page);
 	let opened = await join("ana");
@@ -401,8 +401,8 @@ test("only Build plan asks the Planner for tasks, once, without a Chat message, 
 	await expect(view).toBeVisible();
 	await control.getByRole("button", { name: "Document", exact: true }).click();
 	await tab.click();
-	await opened.getByRole("button", { name: "Retry", exact: true }).click();
-	// Opening Build sent nothing: the next draft is Retry's own.
+	await opened.getByRole("button", { name: "Build plan", exact: true }).click();
+	// Opening Build sent nothing: the next draft is this press's own.
 	await expect.poll(() => drafts.length).toBeGreaterThan(1);
 	expect(drafts).toHaveLength(2);
 	expect(drafts[1]!.build).toBe(true);
