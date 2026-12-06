@@ -39,11 +39,11 @@ Network access and host services follow these rules:
 
 agent-desktop, the computer-use tool, keeps each account's interaction lock in a folder of that account's own, `C:\ProgramData\agent-desktop\SID` on Windows' own drive. It makes the folder on first use and refuses one that isn't the account's alone, and no setting moves it. A launch account may create nothing machine-wide, so it can't make its own:
 
-- **The parent:** `chopin windows setup` makes `C:\ProgramData\agent-desktop` the Administrators', which every account may read and no one else may add to. It also makes the folder of the person chopin runs as.
+- **The parent:** `chopin windows setup` makes `C:\ProgramData\agent-desktop` the Administrators', which every account may read and no one else may add to. It also makes the folder of the person chopin runs as. Setup changes the access of neither once it's there, as a folder's new access passes on to what is in it: it checks them, and refuses one that isn't as it makes it, naming the folder.
 - **A launch's folder:** the session helper makes it as the launch attaches, for the account Windows recorded for it: owned by that account, with the access agent-desktop gives a folder of its own (SYSTEM, the Administrators and the account). Whatever was at that name goes first, never followed if it's a link.
 - **Clean-up:** once the launch has ended, the helper removes its folder with what is in it, removing any link inside as the link. Every 10 seconds it also removes the folder of any launch account no live launch has, and of any account that is gone.
 
-If the parent folder is missing, launches still start, but agent-desktop's actions fail in them ("lock directory is not trustworthy"). If it is a link, isn't the Administrators', or lets another account add to it, the helper makes no folder in it and refuses the launch, saying so. In either case, run `chopin windows setup --for LOCAL_USER` again as an administrator.
+If the parent folder is missing, launches still start, but agent-desktop's actions fail in them ("lock directory is not trustworthy"); run `chopin windows setup --for LOCAL_USER` again as an administrator. If the parent is a link, isn't the Administrators', or lets another account add to it, the helper makes no folder in it and refuses the launch, saying so, and setup refuses it too. An administrator then removes `C:\ProgramData\agent-desktop` and runs setup again, which removes every account's lock.
 
 On Windows, agent-desktop's `type` and `press` don't move keyboard focus: focus the element first with `focus REF --headed`.
 
