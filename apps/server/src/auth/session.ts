@@ -438,7 +438,7 @@ type OwedGrant = {
 /**
  * A grant an attempt here holds alone (`#endOrphan`), and the one of its grants whose refresh token
  * went to GitHub, marked before it went: that token is never presented again. Where GitHub's answer
- * to it was lost, it stays so, unresolved.
+ * to it was lost, the grant is let go of, unresolved.
  */
 type Orphan = { owed: OwedGrant; ending?: Promise<boolean>; presented?: GitHubTokenGrant };
 
@@ -597,8 +597,8 @@ export class Sessions {
 	/**
 	 * Grants GitHub gave an attempt here whose claim another writer took over, or whose login storage
 	 * owes nothing for any more, by access token: ended from here, as nothing else holds them, and
-	 * tried again until they are, or GitHub's answer to the refresh token one presented was lost
-	 * (`#endOrphan`).
+	 * tried again until they are, or until GitHub's answer to the refresh token one presented was lost,
+	 * when it is let go of (`#endOrphan`).
 	 */
 	readonly #orphans = new Map<string, Orphan>();
 	/**
@@ -3320,7 +3320,8 @@ export class Sessions {
 	 * is owed for its login any more. Revoked by its access token while that serves; once that has run
 	 * out, by its refresh token, which only this process holds, presented once. Where GitHub fails
 	 * before that token goes, it stays held, and is tried again later, waiting longer each time, and at
-	 * each pass of `revokeOwed`. Where GitHub's answer to that token was lost, it stays unresolved.
+	 * each pass of `revokeOwed`. Where GitHub's answer to that token was lost, it is let go of with its
+	 * tokens, unresolved and told: nothing here holds it after, and nothing presents it again.
 	 */
 	#endOrphan(
 		owed: OwedGrant,
@@ -3330,7 +3331,6 @@ export class Sessions {
 		let orphan: Orphan = this.#orphans.get(key) ?? { owed };
 		this.#orphans.set(key, orphan);
 		if (orphan.ending) return orphan.ending;
-		if (orphan.presented === orphan.owed.grant) return Promise.resolve(false);
 		let ending = this.#endGrant(orphan).catch((error: unknown) => {
 			console.warn(
 				`[sessions] could not revoke at GitHub a grant of an ended sign-in ${
@@ -3341,9 +3341,9 @@ export class Sessions {
 			return false;
 		}).then(ended => {
 			orphan.ending = undefined;
-			if (ended) {
+			if (ended || orphan.presented === orphan.owed.grant) {
 				this.#orphans.delete(key);
-			} else if (orphan.presented !== orphan.owed.grant) {
+			} else {
 				let next = Math.min(OWED_MAX_WAIT_MS, wait * 2);
 				let retry = setTimeout(() => {
 					if (this.#orphans.get(key) === orphan) void this.#endOrphan(orphan.owed, next, key);
