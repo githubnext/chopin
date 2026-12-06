@@ -727,6 +727,18 @@ export class PostgresMachineStore implements MachineStore {
 			return row && builderLease(row);
 		});
 	}
+	builderLeaseOpen(id: string, _now: Date) {
+		return this.run("read whether a builder lease is open", async () => {
+			let [row] = await this.sql<{ id: string }[]>`
+				SELECT b.id FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.id = ${id} AND b.expires_at > clock_timestamp()
+					AND m.runner_key = ${BUILDER_KEY} || b.id::text AND m.spent_at IS NULL
+					AND m.revoked_at IS NULL
+					AND NOT EXISTS (SELECT 1 FROM snapshot_bases s WHERE s.builder_lease_id = b.id)
+			`;
+			return row !== undefined;
+		});
+	}
 	builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
 		return this.run("read whether a builder lease is open", async () => {
 			let [row] = await this.sql<{ id: string }[]>`
@@ -770,7 +782,8 @@ export class PostgresMachineStore implements MachineStore {
 					`;
 					// One base per builder lease, written only while its lease holds: unexpired by the
 					// caller's clock and storage's own as it writes, and its machine still its live
-					// builder, with the token that asked.
+					// builder, with the token that asked. Stamped with storage's own clock, which alone
+					// judges its age (`currentBaseDue`).
 					let [inserted] = await transaction<{ id: string }[]>`
 					INSERT INTO snapshot_bases (
 						id, builder_lease_id, repository_id, os, image, kind, digest, content_id, raw_sha256,
@@ -778,7 +791,7 @@ export class PostgresMachineStore implements MachineStore {
 					)
 					SELECT b.base_id, b.id, b.repository_id, b.os, b.image, ${recorded.kind},
 						${recorded.digest}, ${recorded.contentId}, ${recorded.rawSha256},
-						${recorded.compactSha256}, b.machine_id, b.key_id, ${now}
+						${recorded.compactSha256}, b.machine_id, b.key_id, clock_timestamp()
 					FROM builder_leases b JOIN machines m ON m.id = b.machine_id
 					WHERE b.id = ${recorded.builderLease} AND b.base_id = ${recorded.id}
 						AND b.repository_id = ${recorded.repositoryId} AND b.os = ${recorded.os}
@@ -830,6 +843,21 @@ export class PostgresMachineStore implements MachineStore {
 				LIMIT 1
 			`;
 			return row && base(row);
+		});
+	}
+	currentBaseDue(repositoryId: string, os: PoolOs, image: string, everyMs: number, _now: Date) {
+		return this.run("read a repository's base and its age", async () => {
+			let [row] = await this.sql<Array<BaseRow & { due: boolean }>>`
+				SELECT ${this.sql.unsafe(BASE_COLUMNS)},
+					clock_timestamp() - recorded_at >= (${everyMs} * interval '1 millisecond') AS due
+				FROM snapshot_bases
+				WHERE repository_id = ${repositoryId} AND os = ${os} AND image = ${image}
+				ORDER BY kind = 'blueprint' DESC, seq DESC
+				LIMIT 1
+			`;
+			if (!row) return undefined;
+			let { due, ...found } = row;
+			return { base: base(found), due };
 		});
 	}
 	base(id: string) {

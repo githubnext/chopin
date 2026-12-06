@@ -416,6 +416,13 @@ export interface MachineStore {
 	/** The builder lease `id`, if one was written. */
 	builderLease(id: string): Promise<BuilderLeaseRecord | undefined>;
 	/**
+	 * Whether builder lease `id` is still open by storage's own clock: the database's, so no server
+	 * process's clock decides it (`now` only for storage with no clock of its own, kept by one
+	 * process). Open is unexpired, with its machine still its builder, neither spent nor revoked, and
+	 * no base recorded for it. What a restart reads a builder back by.
+	 */
+	builderLeaseOpen(id: string, now: Date): Promise<boolean>;
+	/**
 	 * Whether builder lease `id` is open, in one read: unexpired at `now` and as storage's own clock
 	 * reads it, its machine still its builder, unspent and unrevoked, with `tokenHash` still its token,
 	 * and no base recorded for it.
@@ -446,6 +453,19 @@ export interface MachineStore {
 	 * its repository's setup, else the last recorded as a plain clone; none if none was recorded.
 	 */
 	currentBase(repositoryId: string, os: PoolOs, image: string): Promise<SnapshotBase | undefined>;
+	/**
+	 * The current base (`currentBase`), and whether it was recorded `everyMs` or more ago, as
+	 * storage's own clock says: the database's, which also stamped it, so no server process's clock
+	 * decides when a base is built again. `now` is that clock only for storage that has no clock of
+	 * its own, kept by one process.
+	 */
+	currentBaseDue(
+		repositoryId: string,
+		os: PoolOs,
+		image: string,
+		everyMs: number,
+		now: Date,
+	): Promise<{ base: SnapshotBase; due: boolean } | undefined>;
 	/** The base `id`, if it was recorded, whatever base is current now. */
 	base(id: string): Promise<SnapshotBase | undefined>;
 	/** Every builder lease, with its base if one was recorded, and whether it is open at `now`. */

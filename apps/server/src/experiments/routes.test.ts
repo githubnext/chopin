@@ -3039,6 +3039,62 @@ test("a builder read back after a restart is still a builder, holding its lease"
 	}));
 
 test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"a builder whose lease the database's clock says has ended comes back ending after a restart, and its build is asked for again",
+	() =>
+		withImds(async fixture => {
+			let aStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+			let bStorage = new PostgresStorage(process.env.TEST_DATABASE_URL!);
+			let sql = new SQL(process.env.TEST_DATABASE_URL!);
+			try {
+				await aStorage.migrate();
+				let lease = await aStorage.leases.acquire("writer", crypto.randomUUID(), 60_000);
+				expect(lease).toBeDefined();
+				let cores = (await aStorage.pool.sizes()).linux.cores;
+				let pools: Array<Awaited<ReturnType<typeof builderPool>>> = [];
+				try {
+					let a = await builderPool(fixture, { shared: { storage: aStorage, lease } });
+					pools.push(a);
+					// A pool image of its own, so no base or build other tests stored is its.
+					let image = `image-${crypto.randomUUID()}`;
+					let repository = "repo";
+					let first = await a.builder(crypto.randomUUID(), crypto.randomUUID(), image, cores);
+					let document = await a.context.document(repository);
+					await a.context.runtime.requestBase(first.machine.id, document);
+					let job = await (await first.ask("/api/connector/base-build")).json();
+					// Half an hour into its hour as its machine's lease says, which a restarted process
+					// reads, but past its end by the database's clock.
+					await sql`
+						UPDATE builder_leases
+						SET leased_at = clock_timestamp() - interval '30 minutes',
+							expires_at = clock_timestamp() - interval '1 second'
+						WHERE id = ${job.leaseId}
+					`;
+					let b = await builderPool(fixture, { shared: { storage: bStorage, lease } });
+					pools.push(b);
+					await b.context.runtime.runnersRead();
+					await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+					expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+						vm: "closing",
+						closeWhy: "max-life",
+					});
+					// Its build isn't held as building: asked again, another builder takes it.
+					let second = await b.builder(crypto.randomUUID(), crypto.randomUUID(), image, cores);
+					await b.context.runtime.requestBase(second.machine.id, document);
+					let again = await second.ask("/api/connector/base-build");
+					expect(again.status).toBe(200);
+					expect((await again.json()).leaseId).not.toBe(job.leaseId);
+				} finally {
+					for (let pool of pools) await pool.close();
+					if (lease) await aStorage.leases.release(lease);
+				}
+			} finally {
+				await sql.close();
+				await Promise.all([aStorage.close(), bStorage.close()]);
+			}
+		}),
+);
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
 	"two servers sharing PostgreSQL record one base for a builder lease that reports to both",
 	() =>
 		withImds(async fixture => {

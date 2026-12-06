@@ -122,6 +122,7 @@ import { publicKeyFromRaw, SignedObjectRefused, verifyPoolKeyProof } from "./poo
 import {
 	attestedBase,
 	BASE_DESCRIPTOR_BYTES,
+	BASE_REFRESH_MS,
 	BaseBuilds,
 	BaseRefused,
 	builderLeaseFor,
@@ -937,7 +938,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let baseBuilds = auth.config.snapshotImages && options.snapshotStore
 		? new BaseBuilds(
-			key => auth.storage.machines.currentBase(key.repositoryId, key.os, key.image),
+			key =>
+				auth.storage.machines.currentBaseDue(
+					key.repositoryId,
+					key.os,
+					key.image,
+					BASE_REFRESH_MS,
+					auth.clock(),
+				),
 			() => auth.clock().getTime(),
 		)
 		: undefined;
@@ -958,6 +966,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			poolPaired ||= machines.length > 0 || scaled;
 			let read = new Map<string, RunnerState>();
 			for (let machine of machines) {
+				// A builder whose lease storage's clock says has ended comes back ending, whatever this
+				// process's clock says, and holds no base build.
+				let over = machine.builder
+					&& !await auth.storage.machines.builderLeaseOpen(machine.builder.id, auth.clock());
 				if (machine.plannerTurn !== undefined) {
 					plannerTurns.set(machine.id, {
 						n: machine.plannerTurn,
@@ -982,7 +994,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						}
 						: {}),
 					...(machine.builder
-						? { builder: { id: machine.builder.id, at: machine.builder.at.getTime() } }
+						? {
+							builder: {
+								id: machine.builder.id,
+								at: machine.builder.at.getTime(),
+								...(over ? { over: true as const } : {}),
+							},
+						}
 						: {}),
 					spent: !!machine.spentAt,
 					draining: !!machine.drainingAt,
@@ -993,7 +1011,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				read.set(machine.id, state);
 				// A builder still building holds its base build: no other is leased for it meanwhile.
 				let building = builderOf(state);
-				if (building !== undefined && baseBuilds) {
+				if (building !== undefined && !over && baseBuilds) {
 					let held = await auth.storage.machines.builderLease(building);
 					if (held) baseBuilds.restore(held);
 				}

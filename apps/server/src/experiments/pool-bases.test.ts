@@ -170,10 +170,13 @@ describe("the base builds Chopin wants", () => {
 	function builds(bases: SnapshotBase[] = []) {
 		let clock = { now: NOW };
 		let wanted = new BaseBuilds(
-			async key =>
-				bases.findLast(base =>
-					base.repositoryId === key.repositoryId && base.os === key.os && base.image === key.image
-				),
+			async key => {
+				let base = bases.findLast(value =>
+					value.repositoryId === key.repositoryId && value.os === key.os
+					&& value.image === key.image
+				);
+				return base && { base, due: clock.now - base.recordedAt.getTime() >= BASE_REFRESH_MS };
+			},
 			() => clock.now,
 		);
 		return { wanted, clock };

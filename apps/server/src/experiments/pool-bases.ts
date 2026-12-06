@@ -213,8 +213,11 @@ export class BaseBuilds {
 	#failed = new Map<string, number>();
 
 	constructor(
-		/** The current base of a key, as storage has it. */
-		private current: (key: BaseKey) => Promise<SnapshotBase | undefined>,
+		/**
+		 * The current base of a key, as storage has it, and whether it is `BASE_REFRESH_MS` old or more
+		 * by storage's own clock (`currentBaseDue`).
+		 */
+		private current: (key: BaseKey) => Promise<{ base: SnapshotBase; due: boolean } | undefined>,
 		private now: () => number,
 	) {}
 
@@ -230,7 +233,8 @@ export class BaseBuilds {
 		repository: RepositoryName,
 		documentId?: string,
 	): Promise<{ base?: SnapshotBase; building: boolean }> {
-		let base = await this.current(key);
+		let current = await this.current(key);
+		let base = current?.base;
 		let text = keyText(key);
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
 		let tell = (documents: Set<string>) => {
@@ -248,7 +252,7 @@ export class BaseBuilds {
 			return answer(true);
 		}
 		let now = this.now();
-		if (base && now - base.recordedAt.getTime() < BASE_REFRESH_MS) return answer(false);
+		if (current && !current.due) return answer(false);
 		let failed = this.#failed.get(text);
 		if (failed !== undefined && now - failed < BASE_RETRY_MS) return answer(false);
 		let wait: BaseWait = {

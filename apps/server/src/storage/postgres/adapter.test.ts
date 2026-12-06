@@ -1195,6 +1195,104 @@ if (url) {
 		}
 	});
 
+	it("stamps a base, judges its age and says whether a builder's lease is open on the database's clock, whatever a server's clock says", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let userId = `skew-user-${suffix}`;
+			await storage.users.put({ id: userId, login: "skew", avatarUrl: "", now: new Date() });
+			let lease = await testLease(storage);
+			let input = machine(userId, {
+				owner: { kind: "pool" },
+				repositories: [],
+				autoRun: false,
+				vmId: crypto.randomUUID(),
+			});
+			delete input.credentials;
+			await storage.machines.create(input);
+			await sql`UPDATE machines SET helper_public_key = ${"k".repeat(43)} WHERE id = ${input.id}`;
+			let at = new Date();
+			let built = {
+				id: crypto.randomUUID(),
+				machineId: input.id,
+				baseId: crypto.randomUUID(),
+				repositoryId: `skew-repository-${suffix}`,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				commit: "a".repeat(40),
+				os: "linux" as const,
+				image: "2026.1205.1345",
+				keyId: "0123456789abcdef",
+				leasedAt: at,
+				expiresAt: new Date(at.getTime() + 60 * 60_000),
+			};
+			expect(await storage.machines.leaseBuilder(lease, built, at, input.tokenHash)).toBe(true);
+			let behind = new Date(Date.now() - 2 * 60 * 60_000);
+			let ahead = new Date(Date.now() + 2 * 60 * 60_000);
+			let open = (now: Date) => storage.machines.builderLeaseOpen(built.id, now);
+			// Live by the database's clock: open, even for a server two hours ahead.
+			expect(await open(ahead)).toBe(true);
+			// Past its end by the database's clock: not open, even for a server two hours behind.
+			await sql`
+				UPDATE builder_leases
+				SET leased_at = clock_timestamp() - interval '1 hour',
+					expires_at = clock_timestamp() - interval '1 second'
+				WHERE id = ${built.id}
+			`;
+			expect(await open(behind)).toBe(false);
+			await sql`
+				UPDATE builder_leases SET leased_at = ${built.leasedAt}, expires_at = ${built.expiresAt}
+				WHERE id = ${built.id}
+			`;
+			// It records its base, as that server reports it: stamped with the database's time.
+			let before = (await sql<{ now: Date }[]>`SELECT clock_timestamp() AS now`)[0]!.now;
+			expect(
+				await storage.machines.recordBase(
+					lease,
+					{
+						id: built.baseId,
+						builderLease: built.id,
+						repositoryId: built.repositoryId,
+						os: "linux",
+						image: built.image,
+						kind: "blueprint",
+						digest: "d".repeat(64),
+						contentId: `base-${"c".repeat(32)}`,
+						rawSha256: "1".repeat(64),
+						compactSha256: "2".repeat(64),
+						machineId: input.id,
+						keyId: built.keyId,
+						recordedAt: behind,
+					},
+					behind,
+					input.tokenHash,
+				),
+			).toBe("recorded");
+			let stamped = (await storage.machines.base(built.baseId))!.recordedAt;
+			expect(stamped.getTime()).toBeGreaterThanOrEqual(before.getTime());
+			let day = 24 * 60 * 60_000;
+			let due = (now: Date) =>
+				storage.machines.currentBaseDue(built.repositoryId, "linux", built.image, day, now);
+			// A day old by the database's clock less a minute: not due, even for a server a day ahead.
+			await sql`
+				UPDATE snapshot_bases SET recorded_at = clock_timestamp() - interval '1 day' + interval '1 minute'
+				WHERE id = ${built.baseId}
+			`;
+			expect((await due(new Date(Date.now() + day)))?.due).toBe(false);
+			// A day old and a second: due, even for a server two hours behind.
+			await sql`
+				UPDATE snapshot_bases SET recorded_at = clock_timestamp() - interval '1 day' - interval '1 second'
+				WHERE id = ${built.baseId}
+			`;
+			expect((await due(behind))?.due).toBe(true);
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("renews the writer lease while a fenced commit waits for its channel", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
