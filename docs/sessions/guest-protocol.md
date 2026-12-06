@@ -36,6 +36,7 @@ Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubunt
 - Adds `init_on_free=1` to the kernel command line (`/etc/default/grub.d/90-chopin.cfg`), so the kernel zeroes every page it frees and a credential a launch held doesn't linger in free memory.
 - Mounts the root file system with `barrier=0`, so the guest sends its disk no cache flushes. Each flush would cost an `fsync` of the disk image on the host, whose local disk is scratch. A save becomes durable at the host's checkpoint, which clones the image with every write the guest completed; a host crash loses what the guest wrote after the last checkpoint, with or without flushes.
 - Sets the boot-time check of `/boot` and `/boot/efi` to `0` in `/etc/fstab`, which avoids a race between that check and udev that can stop a boot in emergency mode.
+- Names the guest's hostname on a `127.0.1.1` line of `/etc/hosts`, so `sudo` and other programs resolve it without DNS (the guest has none). `identity` keeps that line for the hostname it sets.
 - Turns cloud-init off from the next boot on.
 
 Running the script again changes nothing more.
