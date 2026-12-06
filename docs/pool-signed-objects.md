@@ -171,6 +171,10 @@ verdict for the record `expected` at `now`, trusting `helperKey` alone:
   that aren't the disk fields alone or with the whole memory set, an unknown field, or a value of the wrong form,
   and `other-document` for another document's checkpoint.
 
+Its `anchors` are two checkpoints a pool image helper signed with its own key, a disk-only one and a sleep one with
+its memory, each with that key, the time to verify at, and its record. Chopin's canonical JSON of their fields is
+their payload byte for byte.
+
 ## Shared corpus
 
 `apps/server/src/experiments/pool-signed.corpus.json` holds 500 envelopes that every verifier must decide the same

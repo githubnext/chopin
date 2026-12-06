@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	canonicalJson,
 	type CanonicalValue,
 	type SignedEnvelope,
 	SignedObjectRefused,
@@ -24,6 +25,17 @@ type Vectors = {
 		why?: string;
 		resumable?: boolean;
 		fields?: Record<string, CanonicalValue>;
+		envelope: SignedEnvelope;
+	}>;
+	anchors: Array<{
+		name: string;
+		verdict: "accept";
+		resumable: boolean;
+		publicKey: string;
+		now: number;
+		expiresAt: number;
+		expected: { document: string; chain: string; generation: number; baseId: string; turn: string };
+		fields: Record<string, CanonicalValue>;
 		envelope: SignedEnvelope;
 	}>;
 };
@@ -97,6 +109,50 @@ describe("the checkpoint attestation vectors", () => {
 					parent: fields.parent,
 					compat: fields.compat,
 					terminal: fields.terminal,
+				});
+			}
+		}
+	});
+
+	test("hold checkpoints a pool image helper signed, in exactly the bytes Chopin signs the same fields in", () => {
+		expect(vectors.anchors.map(anchor => "memory" in anchor.fields)).toEqual([false, true]);
+		for (let anchor of vectors.anchors) {
+			let verified = verifySigned(
+				anchor.envelope,
+				trustedKeys([anchor.publicKey]),
+				"checkpoint",
+				anchor.now,
+			);
+			expect(verified, anchor.name).toEqual({
+				purpose: "checkpoint",
+				expiresAt: anchor.expiresAt,
+				fields: anchor.fields,
+			});
+			expect(Buffer.from(anchor.envelope.payload, "base64url").toString("utf8"), anchor.name).toBe(
+				canonicalJson({ ...anchor.fields, purpose: "checkpoint", expiresAt: anchor.expiresAt }),
+			);
+		}
+	});
+
+	test("accept the checkpoints a pool image helper signed, with the memory image as it signed it", () => {
+		for (let anchor of vectors.anchors) {
+			let verified = verifyCheckpoint(
+				anchor.envelope,
+				anchor.publicKey,
+				anchor.expected,
+				anchor.now,
+			);
+			expect(verified, anchor.name).toBeDefined();
+			let { memory, state, config, parent, compat, terminal } = anchor.fields;
+			if (memory === undefined) expect(verified, anchor.name).not.toHaveProperty("memory");
+			else {
+				expect(verified!.memory as unknown, anchor.name).toEqual({
+					memory,
+					state,
+					config,
+					parent,
+					compat,
+					terminal,
 				});
 			}
 		}
