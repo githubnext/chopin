@@ -158,12 +158,15 @@ export class PlannerImage {
 	/**
 	 * The folder beside the restored repository its fast-forward makes and removes (`FAST_FORWARD`):
 	 * a random name, kept in this image's private folder while the image is held, so no folder the
-	 * person or the guest made has it and a guest stopped part way leaves only that one behind.
+	 * person or the guest made has it and a guest stopped part way leaves only that one behind. Made
+	 * when a launch is to `move`; else the one an earlier launch was given, which every later launch
+	 * from this image removes, if there is one.
 	 */
-	fastForwardFolder() {
+	fastForwardFolder(move: boolean) {
 		let path = join(this.cwd, "fast-forward");
 		let kept = readOwn(path);
 		if (kept && FAST_FORWARD_FOLDER.test(kept)) return kept;
+		if (!move) return undefined;
 		let folder = `.chopin-fast-forward.${randomBytes(12).toString("base64url")}`;
 		writeOwn(path, folder);
 		return folder;

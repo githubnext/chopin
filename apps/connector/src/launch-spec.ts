@@ -147,11 +147,13 @@ export type VmLaunch = {
 };
 
 /**
- * The commit a Planner restored from its repository's base moves to, from `source`, the host's git
- * directory, which its guest reads. `folder` names the one folder beside the restored repository the
- * move may make and remove (`FAST_FORWARD_FOLDER`): the name its image keeps on the host.
+ * What a restored Planner's launch does before its agent (`FAST_FORWARD`). `folder` names the one
+ * folder beside the restored repository a move may make (`FAST_FORWARD_FOLDER`): the name its image
+ * keeps on the host, which every launch from that image removes, whatever an earlier one left there.
+ * With `head`, the repository moves to that commit, from `source`, the host's git directory, which
+ * its guest reads.
  */
-export type FastForward = { source: string; head: string; folder: string };
+export type FastForward = { folder: string; source?: string; head?: string };
 
 /** A fast-forward's folder: a name the host chose at random, which no folder of the person's has. */
 export const FAST_FORWARD_FOLDER = /^\.chopin-fast-forward\.[A-Za-z0-9_-]{16}$/;
@@ -216,9 +218,10 @@ export const PREPARE = [
 ].join("\n");
 
 /**
- * What a Planner restored from its repository's base runs before its agent: its restored repository
- * moves to the branch's head, fetched from the host's git directory, only while it has no changes of
- * its own and the head follows from it. Anything else leaves it as it is; the agent starts either way.
+ * What a restored Planner runs before its agent. Given a head (`CHOPIN_GUEST_HEAD`), as a Planner
+ * restored from its repository's base is, its restored repository moves to the branch's head, fetched
+ * from the host's git directory, only while it has no changes of its own and the head follows from
+ * it. Anything else leaves it as it is; the agent starts either way.
  *
  * The move never happens in place. The script copies the repository into the folder beside it that
  * the launch names (`CHOPIN_GUEST_STAGING`, see `FastForward`), its files as hard links (`cp -a -l`,
@@ -275,7 +278,7 @@ export const FAST_FORWARD = [
 	"  *) c=$head;;",
 	" esac",
 	"fi",
-	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && [ "$c" != "$H" ] \\`,
+	`if [ -n "$H" ] && expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && [ "$c" != "$H" ] \\`,
 	' && [ -n "$K" ] && [ "$X" != "$W" ] && mkdir -m 0700 "$X" 2>/dev/null && N="$X/new" \\',
 	' && cp -a -l "$W" "$N" 2>/dev/null && mkdir -p "$T/refs/heads" "$T/objects" \\',
 	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
@@ -409,8 +412,9 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let fastForward = launch.fastForward;
 	if (
 		fastForward
-		&& (!guestCwd || !/^[0-9a-f]{40,64}$/.test(fastForward.head)
-			|| !FAST_FORWARD_FOLDER.test(fastForward.folder))
+		&& (!guestCwd || !FAST_FORWARD_FOLDER.test(fastForward.folder)
+			|| (fastForward.head === undefined) !== (fastForward.source === undefined)
+			|| (fastForward.head !== undefined && !/^[0-9a-f]{40,64}$/.test(fastForward.head)))
 	) {
 		throw new SandboxRefused(
 			"Not run: only a restored Planner moves to its branch's head, and only to a commit hash, through a folder its image named.",
@@ -445,7 +449,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		...(launch.reads ?? []).map(real),
 		// The git directory a guest repository is cloned from: read whole, never written.
 		...repository ? [real(repository.source)] : [],
-		...fastForward ? [real(fastForward.source)] : [],
+		...fastForward?.source ? [real(fastForward.source)] : [],
 	];
 	// Never written through a folder it writes: what it may only read (its checkout, the git directory
 	// its repository is cloned from, its tokens, a working directory not its own) at or inside a folder
@@ -453,7 +457,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let readOnly = [
 		...(launch.reads ?? []).map(real),
 		...repository ? [real(repository.source)] : [],
-		...fastForward ? [real(fastForward.source)] : [],
+		...fastForward?.source ? [real(fastForward.source)] : [],
 		...[...owned].filter(path => !writes.includes(path)),
 		...cwdRead.filter(path => !owned.has(path)),
 	];
@@ -525,8 +529,9 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	}
 	if (fastForward) {
 		Object.assign(environment, {
-			CHOPIN_GUEST_SOURCE: real(fastForward.source),
-			CHOPIN_GUEST_HEAD: fastForward.head,
+			...fastForward.source && fastForward.head
+				? { CHOPIN_GUEST_SOURCE: real(fastForward.source), CHOPIN_GUEST_HEAD: fastForward.head }
+				: {},
 			CHOPIN_GUEST_STAGING: fastForward.folder,
 		});
 	}

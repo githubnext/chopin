@@ -1221,6 +1221,20 @@ describe.skipIf(process.platform === "win32")("a restored repository's own Git s
 		expect(done.status).toBe(0);
 		expect(tree(work)).toEqual(kept);
 
+		// A launch with no head to move to still removes what an earlier one left in its folder.
+		let still = restored();
+		let leftover = join(still.work, "..", STAGING);
+		mkdirSync(join(leftover, "new"), { recursive: true });
+		writeFileSync(join(leftover, "new", "file.txt"), "left\n");
+		let as = tree(still.work);
+		let clean = spawnSync("/bin/sh", ["-c", FAST_FORWARD, "chopin-launch", "true"], {
+			cwd: still.work,
+			env: { ...env, CHOPIN_GUEST_STAGING: STAGING },
+		});
+		expect(clean.status).toBe(0);
+		expect(existsSync(leftover)).toBe(false);
+		expect(tree(still.work)).toEqual(as);
+
 		// Without a folder name it may use, nothing moves.
 		for (let staging of ["", "../" + STAGING, "elsewhere", ".chopin-fast-forward."]) {
 			let unnamed = restored();
@@ -1343,6 +1357,18 @@ describe("a restored Planner whose branch moved on", () => {
 		});
 	});
 
+	test("with no head to move to, still clears its folder, and reads no git directory", () => {
+		let spec = vmSpec(
+			{ ...launch, repository: undefined, cwd, fastForward: { folder } },
+			{ ...CONTEXT, snapshot },
+		);
+		expect(spec.command.slice(0, 4)).toEqual(["/bin/sh", "-c", FAST_FORWARD, "chopin-launch"]);
+		expect(spec.environment.CHOPIN_GUEST_STAGING).toBe(folder);
+		expect(spec.environment.CHOPIN_GUEST_HEAD).toBeUndefined();
+		expect(spec.environment.CHOPIN_GUEST_SOURCE).toBeUndefined();
+		expect(spec.shares.map(share => share.host)).not.toContain("/home/mona/src/app/.git");
+	});
+
 	test("is refused a head that isn't a commit hash, a folder its image didn't name, or a fast-forward outside a restored launch", () => {
 		for (
 			let [what, given] of [
@@ -1353,6 +1379,8 @@ describe("a restored Planner whose branch moved on", () => {
 				}],
 				["a folder of another name", { head, folder: "app" }],
 				["a short folder name", { head, folder: ".chopin-fast-forward." }],
+				["a head with no git directory", { head, folder, source: undefined }],
+				["a git directory with no head", { head: undefined, folder }],
 			] as const
 		) {
 			expect(() =>
