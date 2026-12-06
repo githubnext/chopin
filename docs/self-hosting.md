@@ -244,24 +244,235 @@ Older Chopin builds look for a `chopin:repository-login` comment on live roles. 
 
 ### Planner snapshot store (`SNAPSHOT_STORE_URL`)
 
-`SNAPSHOT_STORE_URL` names an Azure Blob Storage container where Chopin saves pool Planners' files, so a Planner's next turn on another VM finds them where they were. Write it as `https://ACCOUNT.blob.core.windows.net/CONTAINER`, where `ACCOUNT` is the storage account's name and `CONTAINER` the container's, with no credential in it.
+This section is for operators who run Chopin and its pool machines on Azure VMs. It shows how to set up an Azure Blob Storage container where Chopin saves pool Planners' files, so a Planner's next turn on another VM finds them where they were, and how to check it from a pool machine. To set up the pool machines themselves, see [Pool machines](#pool-machines).
 
-Snapshots are off until you set it. A value Chopin can't use also leaves them off: Chopin logs one line saying why and starts, and Planners move with their conversation only.
+Snapshots are off until you set `SNAPSHOT_STORE_URL`. A value Chopin can't use also leaves them off: Chopin logs one line that names the part to change, and starts as usual.
 
-The store works like this:
+#### Before you begin
 
-- **Chopin signs in with its VM's managed identity**, or the user-assigned one `SNAPSHOT_STORE_CLIENT_ID` names. It needs exactly two roles:
-  - Storage Blob Delegator on the account.
-  - Storage Blob Data Contributor on the container.
+You need the following:
+
+- Chopin running on an Azure VM with a managed identity. Chopin signs in to Azure Storage as that identity and never uses an account key.
+- The Azure CLI (`az`), signed in as someone who can create storage accounts and role assignments in the resource group, such as its Owner.
+- The names of the virtual network, Chopin's subnet, and the pool machines' subnet.
+- `curl` and `jq` on one pool machine, for the check at the end.
+
+#### Set up the snapshot store
+
+1. Set the names that the later steps use:
+
+   ```bash
+   RESOURCE_GROUP="RESOURCE_GROUP_NAME"
+   LOCATION="AZURE_REGION"
+   VNET="VNET_NAME"
+   ACCOUNT="STORAGE_ACCOUNT_NAME"
+   CONTAINER="planner-snapshots"
+   ```
+
+   Replace the following:
+
+   - `RESOURCE_GROUP_NAME`: the resource group for the storage account, such as Chopin's.
+   - `AZURE_REGION`: the region of Chopin's VM, such as `eastus2`.
+   - `VNET_NAME`: the virtual network of Chopin's VM and the pool machines.
+   - `STORAGE_ACCOUNT_NAME`: a new storage account's name, 3 to 24 lowercase letters and digits, unique in Azure.
+
+2. Turn on the `Microsoft.Storage` service endpoint on Chopin's subnet, then run the command again for the pool machines' subnet:
+
+   ```bash
+   az network vnet subnet update --resource-group "$RESOURCE_GROUP" \
+     --vnet-name "$VNET" --name SUBNET_NAME \
+     --service-endpoints Microsoft.Storage
+   ```
+
+   Replace `SUBNET_NAME` with the subnet's name. `--service-endpoints` replaces the subnet's whole list, so if the subnet already has service endpoints, list them too, for example `--service-endpoints Microsoft.Storage Microsoft.KeyVault`. To see them, run `az network vnet subnet show --resource-group "$RESOURCE_GROUP" --vnet-name "$VNET" --name SUBNET_NAME --query "serviceEndpoints[].service"`.
+
+3. Create the storage account, with shared-key access and anonymous blob access off, and network access denied unless a rule allows it:
+
+   ```bash
+   az storage account create --resource-group "$RESOURCE_GROUP" \
+     --name "$ACCOUNT" --location "$LOCATION" \
+     --sku Standard_LRS --kind StorageV2 \
+     --allow-shared-key-access false --allow-blob-public-access false \
+     --min-tls-version TLS1_2 --https-only true \
+     --public-network-access Enabled --default-action Deny
+   ```
+
+   Together, `--public-network-access Enabled` and `--default-action Deny` allow only the networks you add in the next step. Don't set public network access to `Disabled`: Azure then accepts only private endpoints, ignores virtual network rules, and refuses Chopin with `AuthorizationFailure`.
+
+   A flat account, as this command creates, and one with a hierarchical namespace (`--enable-hierarchical-namespace true`) both work. Use a flat account unless you need a hierarchical namespace for something else.
+
+4. Allow Chopin's subnet, then run the command again for the pool machines' subnet:
+
+   ```bash
+   az storage account network-rule add --resource-group "$RESOURCE_GROUP" \
+     --account-name "$ACCOUNT" --vnet-name "$VNET" --subnet SUBNET_NAME
+   ```
+
+   Use virtual network rules, not IP rules: Azure doesn't apply IP rules to traffic from VMs in the account's own region.
+
+5. Turn on blob soft delete:
+
+   ```bash
+   az storage account blob-service-properties update \
+     --resource-group "$RESOURCE_GROUP" --account-name "$ACCOUNT" \
+     --enable-delete-retention true --delete-retention-days 7
+   ```
+
+   Don't add a lifecycle management rule that deletes blobs: Chopin's cleanup decides what goes (see [How the snapshot store works](#how-the-snapshot-store-works)).
+
+6. Create the container:
+
+   ```bash
+   az storage container-rm create --resource-group "$RESOURCE_GROUP" \
+     --storage-account "$ACCOUNT" --name "$CONTAINER" --public-access off
+   ```
+
+7. Get the principal ID of Chopin's managed identity:
+
+   a. If Chopin uses a user-assigned identity, run the following command, and replace `IDENTITY_NAME` with the identity's name:
+
+   ```bash
+   PRINCIPAL_ID=$(az identity show --resource-group "$RESOURCE_GROUP" \
+     --name IDENTITY_NAME --query principalId --output tsv)
+   ```
+
+   b. If Chopin uses its VM's system-assigned identity, run the following command, and replace `CHOPIN_VM_NAME` with the VM's name:
+
+   ```bash
+   PRINCIPAL_ID=$(az vm show --resource-group "$RESOURCE_GROUP" \
+     --name CHOPIN_VM_NAME --query identity.principalId --output tsv)
+   ```
+
+8. Give the identity the Storage Blob Delegator role on the account, and the Storage Blob Data Contributor role on the container only:
+
+   ```bash
+   ACCOUNT_ID=$(az storage account show --resource-group "$RESOURCE_GROUP" \
+     --name "$ACCOUNT" --query id --output tsv)
+   az role assignment create --assignee-object-id "$PRINCIPAL_ID" \
+     --assignee-principal-type ServicePrincipal \
+     --role "Storage Blob Delegator" --scope "$ACCOUNT_ID"
+   az role assignment create --assignee-object-id "$PRINCIPAL_ID" \
+     --assignee-principal-type ServicePrincipal \
+     --role "Storage Blob Data Contributor" \
+     --scope "$ACCOUNT_ID/blobServices/default/containers/$CONTAINER"
+   ```
+
+   The second scope ends in `/blobServices/default/containers/CONTAINER`, so the identity reaches this container and no other. A new role assignment can take a few minutes to apply.
+
+9. Add the settings to Chopin's environment file:
+
+   ```bash
+   SNAPSHOT_STORE_URL=https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots
+   SNAPSHOT_STORE_CLIENT_ID=CLIENT_ID
+   ```
+
+   Replace `STORAGE_ACCOUNT_NAME` with the account's name from step 1. Set `SNAPSHOT_STORE_CLIENT_ID` only for a user-assigned identity, and replace `CLIENT_ID` with its client ID, not its principal ID: `az identity show --resource-group "$RESOURCE_GROUP" --name IDENTITY_NAME --query clientId --output tsv`. For the VM's system-assigned identity, leave `SNAPSHOT_STORE_CLIENT_ID` out.
+
+10. Restart Chopin. Its log names the store and the identity, `this VM's managed identity` when `SNAPSHOT_STORE_CLIENT_ID` is unset, and then says whether it can hand out credentials:
+
+    ```text
+      snapshot store: https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots (managed identity CLIENT_ID)
+    chopin: snapshot store ready: Chopin signed a credential for https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots and wrote and read a blob with it
+    ```
+
+    For this check, Chopin asks Azure for a signing key once, then writes, reads, and deletes one blob under `_probe/_chopin/`. Readiness doesn't wait for it. If the log says `chopin: snapshot store can't hand out credentials:` instead, the rest of that line names what to change (see [Snapshot store errors](#snapshot-store-errors)).
+
+#### Confirm that a pool machine reaches the store
+
+Chopin's startup check runs from Chopin's VM. Pool machines reach the store from their own subnet, so check from one of them too.
+
+1. On a pool machine, as the account that runs `chopin`, set Chopin's address and read the machine's token:
+
+   ```bash
+   CHOPIN_URL=https://CHOPIN_HOST
+   STATE="${CHOPIN_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/chopin/connector}"
+   TOKEN=$(jq -r --arg url "$CHOPIN_URL" '.servers[$url].token' "$STATE/machine.json")
+   ```
+
+   Replace `CHOPIN_HOST` with the host the machine paired with, as `jq -r '.servers | keys[]' "$STATE/machine.json"` lists it. The token is the machine's secret: keep it in this shell variable and out of tickets and logs.
+
+2. Ask Chopin for a probe credential, with the connector protocol header and no body:
+
+   ```bash
+   PROTOCOL=$(curl -sS "$CHOPIN_URL/api/connector/version" | jq .protocol.max)
+   PROBE=$(curl -sS --fail-with-body -X POST \
+     "$CHOPIN_URL/api/connector/snapshot-probe" \
+     -H "authorization: Bearer $TOKEN" \
+     -H "chopin-connector-protocol: $PROTOCOL")
+   jq 'del(.credential.sas)' <<<"$PROBE"
+   ```
+
+   The answer, shown without its credential's signature, names the machine's probe prefix and when the credential ends, 15 minutes later:
+
+   ```json
+   {
+   	"url": "https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots/_probe/MACHINE_ID",
+   	"host": "STORAGE_ACCOUNT_NAME.blob.core.windows.net",
+   	"credential": {
+   		"type": "azure-sas",
+   		"expiresAt": "2026-12-06T04:15:00Z"
+   	}
+   }
+   ```
+
+   An error shows as `error` and `message` instead (see [Snapshot store errors](#snapshot-store-errors)).
+
+3. Write a blob with the credential, then read it back:
+
+   ```bash
+   URL=$(jq -r .url <<<"$PROBE")
+   SAS=$(jq -r .credential.sas <<<"$PROBE")
+   curl -sS --fail-with-body -X PUT "$URL/check.txt?$SAS" \
+     -H "x-ms-blob-type: BlockBlob" --data-binary "ok"
+   curl -sS --fail-with-body "$URL/check.txt?$SAS"
+   ```
+
+   The write prints nothing, and the read prints `ok`. Chopin's cleanup deletes the blob after a day.
+
+A `200` from the probe proves the following:
+
+- Azure gave Chopin's identity a signing key for the account, which the Storage Blob Delegator role allows.
+- From Chopin's own VM, Chopin wrote a blob under `_probe/MACHINE_ID/` with the credential it returned, and read the same bytes back with it. So the container exists, Chopin's subnet reaches it, and its identity may write and read there, which the Storage Blob Data Contributor role allows.
+
+It doesn't prove that the pool machine's subnet reaches the store: only the write and read in step 3 prove that. The credential reads, creates, and writes under `_probe/MACHINE_ID/` only. It can't list, delete, or reach any other prefix.
+
+#### Snapshot store errors
+
+The following table lists what the snapshot store's routes answer, and the server log lines that say why. Each log line says what to change and never holds a credential:
+
+| Answer or log line                                                                               | Cause                                                                                                                             | Fix                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Startup log: `chopin: snapshots are off:` and a reason                                           | `SNAPSHOT_STORE_URL` isn't an account's Blob endpoint and a container, or `SNAPSHOT_STORE_CLIENT_ID` isn't a client ID.           | Change the part the line names.                                                                                                                         |
+| `404 not-found`, "This Chopin has no snapshot store"                                             | `SNAPSHOT_STORE_URL` is unset or unusable.                                                                                        | Set it, and check the startup log.                                                                                                                      |
+| `404 not-found`, "Only a pool machine has a probe prefix"                                        | The token is a person's machine's.                                                                                                | Run the probe on a pool machine.                                                                                                                        |
+| `409 connector-update-required`, "sent no chopin-connector-protocol header"                      | The request has no protocol header, or one outside the range Chopin takes.                                                        | Send `chopin-connector-protocol` with `protocol.max` from `GET /api/connector/version`.                                                                 |
+| `409 invalid-request`, "This route takes no fields"                                              | The probe's body isn't empty or `{}`.                                                                                             | Send no body, or `{}`.                                                                                                                                  |
+| `401 machine-revoked`                                                                            | The token isn't the machine's current token, or the machine was revoked.                                                          | Read the token from `machine.json` again, or pair the machine again.                                                                                    |
+| `503 snapshot-store-unavailable`                                                                 | Chopin couldn't hand out a credential.                                                                                            | Read the line `chopin: could not hand out a snapshot probe credential:` (or `snapshot store credential:`) in the server log, and follow the rows below. |
+| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (its name doesn't resolve: ENOTFOUND)` | The account name in `SNAPSHOT_STORE_URL` is wrong, or Chopin's VM can't resolve it.                                               | Correct the account name.                                                                                                                               |
+| Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (no answer within ...)`                | Chopin's VM has no network path to the store.                                                                                     | Check the VM's outbound rules.                                                                                                                          |
+| Log: `Chopin couldn't reach Azure's instance metadata service at 169.254.169.254`                | Chopin doesn't run on an Azure VM, or something blocks the VM's metadata service.                                                 | Run Chopin on an Azure VM with a managed identity.                                                                                                      |
+| Log: `This VM's managed identity gave no token for Azure Storage (400)`                          | No identity attached to Chopin's VM has that client ID, or the VM has several identities and `SNAPSHOT_STORE_CLIENT_ID` is unset. | Set `SNAPSHOT_STORE_CLIENT_ID` to the client ID of a user-assigned identity attached to the VM (step 9).                                                |
+| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Delegator role`           | The identity has no Storage Blob Delegator role on the account.                                                                   | Assign it (step 8).                                                                                                                                     |
+| Log: `(403 AuthorizationPermissionMismatch). Give ... the Storage Blob Data Contributor role`    | The identity has no Storage Blob Data Contributor role on the container.                                                          | Assign it, scoped to the container (step 8).                                                                                                            |
+| Log: `(403 AuthorizationFailure)`                                                                | The account doesn't allow Chopin's subnet, or its public network access is `Disabled`.                                            | Add the service endpoint and network rule (steps 2 and 4), and set public network access to `Enabled` (step 3).                                         |
+| Log: `(404 ContainerNotFound)`                                                                   | The container doesn't exist.                                                                                                      | Create it (step 6), or correct `SNAPSHOT_STORE_URL`.                                                                                                    |
+| A pool machine's write answers `403 AuthorizationFailure`                                        | The account doesn't allow the pool machines' subnet.                                                                              | Add the service endpoint and network rule for that subnet (steps 2 and 4).                                                                              |
+| A pool machine's write answers `403 AuthenticationFailed`                                        | The probe credential ended after 15 minutes.                                                                                      | Ask for a new one (step 2).                                                                                                                             |
+
+`POST /api/connector/snapshot-store`, which a pool machine's connector asks with a Planner credential, also answers `409 microvm-required` when the connector doesn't run agents in a sandbox of their own, `409 credential-invalid` when the Planner credential, its document, or its reset no longer match, and `409 run-unknown` when Chopin no longer runs that Planner on the machine.
+
+#### How the snapshot store works
+
+- **Chopin's identity** needs exactly two roles: Storage Blob Delegator on the account, to get a signing key, and Storage Blob Data Contributor on the container, as Azure checks a credential's requests against its signer's roles.
 - **Pool VMs get no storage role.** A pool machine asks `POST /api/connector/snapshot-store` with the Planner credential of the document it runs. The answer is a user delegation SAS that:
   - Reads, creates, and writes only under `REPOSITORY/DOCUMENT/`, where `REPOSITORY` is the repository's ID and `DOCUMENT` the document's.
   - Never lists or deletes.
   - Lasts no longer than that Planner credential, at most 15 minutes.
   - Names the machine and document in storage's logs.
 
-  The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Azure refuses Chopin its key, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
-- **Health check:** `POST /api/connector/snapshot-probe`, asked with a pool machine's own token, answers a SAS for that machine's scratch prefix `_probe/MACHINE_ID/` alone, for 15 minutes, where `MACHINE_ID` is the pool machine's ID. An operator's check proves from the machine that it reaches the store with a prefix credential, and that no document's files are in its reach.
-- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. These rules keep it from deleting what could still be written, or what isn't a document's:
+  The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Chopin can't get a credential from Azure, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
+- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later. These rules keep it from deleting what could still be written, or what isn't a document's:
   - A gone document's files go only after 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out before then lasts. A restart starts the wait again.
   - A prefix written in the last 20 minutes stays; a later sweep catches anything written after.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
@@ -269,11 +480,11 @@ The store works like this:
   - A name starting with `_`, such as a repository's bases, is never a document's.
   - On an account with a hierarchical namespace, it deletes the files first, then the empty folders, deepest first, and the document's own folder last. A folder that something was written to since stays.
   - An archived document's files stay. Nothing is deleted for age.
-- **Account settings:**
-  - Shared-key access off and public access off.
-  - Network access only from the pool's and Chopin's subnets, through service endpoints with VNet rules, since IP rules don't apply to traffic from the same region.
-  - Blob soft delete on.
-  - No lifecycle rule that deletes.
+
+#### What's next
+
+- To set up pool machines, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
+- To check a pool machine's path to the store again, for example after you change its subnet, repeat [Confirm that a pool machine reaches the store](#confirm-that-a-pool-machine-reaches-the-store).
 
 ### Writer lease
 
