@@ -947,7 +947,7 @@ export class PostgresMachineStore implements MachineStore {
 					INSERT INTO snapshot_base_asks
 						(repository_id, os, image, repository_owner, repository_name, asked_at)
 					VALUES (${ask.repositoryId}, ${ask.os}, ${ask.image}, ${ask.repositoryOwner},
-						${ask.repositoryName}, clock_timestamp())
+						${ask.repositoryName}, statement_timestamp())
 					ON CONFLICT (repository_id, os, image) DO UPDATE
 					SET repository_owner = EXCLUDED.repository_owner,
 						repository_name = EXCLUDED.repository_name, asked_at = EXCLUDED.asked_at,
@@ -962,7 +962,7 @@ export class PostgresMachineStore implements MachineStore {
 				SELECT repository_id AS "repositoryId", os, image, repository_owner AS "repositoryOwner",
 					repository_name AS "repositoryName", asked_at AS "askedAt"
 				FROM snapshot_base_asks
-				WHERE asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
+				WHERE asked_at >= statement_timestamp() - (${activeMs} * interval '1 millisecond')
 					AND (${repositoryId ?? null}::text IS NULL OR repository_id = ${repositoryId ?? null})
 				ORDER BY repository_id, os, image
 			`;
@@ -975,11 +975,11 @@ export class PostgresMachineStore implements MachineStore {
 				INSERT INTO snapshot_base_pushes
 					(repository_id, push, repository_owner, repository_name, received_at)
 				SELECT ${push.repositoryId}, ${push.push}, ${push.repositoryOwner}, ${push.repositoryName},
-					clock_timestamp()
+					statement_timestamp()
 				WHERE EXISTS (
 					SELECT 1 FROM snapshot_base_asks
 					WHERE repository_id = ${push.repositoryId}
-						AND asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
+						AND asked_at >= statement_timestamp() - (${activeMs} * interval '1 millisecond')
 				)
 				ON CONFLICT (repository_id, push) DO NOTHING
 				RETURNING true AS kept
@@ -999,7 +999,7 @@ export class PostgresMachineStore implements MachineStore {
 				await transaction`
 					DELETE FROM snapshot_base_pushes
 					WHERE taken_at IS NOT NULL
-						AND received_at < clock_timestamp() - (${forgetMs} * interval '1 millisecond')
+						AND received_at < statement_timestamp() - (${forgetMs} * interval '1 millisecond')
 				`;
 				let taken = await transaction<{ repositoryId: string; owner: string; name: string }[]>`
 					UPDATE snapshot_base_pushes SET taken_at = now()
@@ -1016,7 +1016,7 @@ export class PostgresMachineStore implements MachineStore {
 							nextval('snapshot_base_wanted_revision'), now()
 						FROM snapshot_base_asks
 						WHERE repository_id = ${push.repositoryId}
-							AND asked_at >= clock_timestamp() - (${activeMs} * interval '1 millisecond')
+							AND asked_at >= statement_timestamp() - (${activeMs} * interval '1 millisecond')
 						ON CONFLICT (repository_id, os, image) DO UPDATE
 						SET repository_owner = EXCLUDED.repository_owner,
 							repository_name = EXCLUDED.repository_name, revision = EXCLUDED.revision,
