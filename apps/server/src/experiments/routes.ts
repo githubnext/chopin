@@ -182,7 +182,7 @@ import {
 import { exchangeRefusal } from "./token-exchange";
 import type { ExchangeAnswer, ExchangeAsked } from "../oauth/exchange";
 import { AiCredentialError } from "../ai/credentials";
-import { AiLaunchRefused, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
+import { AiLaunchRefused, endLaunch, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import type { AiCredentials } from "../ai/credentials";
 import type { HostedCaller } from "../mcp/hosted";
@@ -4225,6 +4225,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return { minted: { token, expiresAt }, userId: held.userId };
 	}
 	/**
+	 * The last checks before what was minted on `userId`'s word for the machine `request` came from
+	 * goes out: the machine's token, then their refusal (`vouchedByGitHub`), read last, and nothing
+	 * awaited after. A token replaced, or the machine's launches ended, while the refusal was read
+	 * moved this process's cutoffs (`AiPlaceholderStore.cutoffs`), so both are read again: what goes
+	 * out rests on both as of one moment. `route` reads nothing more after this.
+	 */
+	async function handedOut(request: Request, userId: string, what: string) {
+		for (let attempt = 0;; attempt++) {
+			let cutoffs = auth.storage.aiPlaceholders.cutoffs();
+			await stillAsked(request);
+			await vouchedByGitHub(userId, what);
+			if (auth.storage.aiPlaceholders.cutoffs() === cutoffs) break;
+			if (attempt >= 2) {
+				fail("unavailable", `This machine's launches kept changing as ${what} was made.`);
+			}
+		}
+		askedAs.delete(request);
+	}
+	/**
 	 * Refuses what would be `what` for `userId` while GitHub's refusal of them is recorded or waits
 	 * for GitHub's answer (`GitHubRefusalStore.pend`), as launch tokens are refused.
 	 */
@@ -4255,12 +4274,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if ("aiLaunch" in asked.subject) {
 				let { minted, userId } = await aiLaunchToken(machine, asked.subject.aiLaunch);
 				await auth.machines.seen(machine);
-				// Its person's refusal is read last, after the machine's token, as the token goes out.
-				return await stillLive(
-					asked.request,
-					minted,
-					() => vouchedByGitHub(userId, "a model relay token"),
-				);
+				return await stillLive(asked.request, minted, userId);
 			}
 			let minted = await mintMcpToken(mcpSources, machine, asked.subject);
 			await auth.machines.seen(machine);
@@ -4270,19 +4284,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * A launch token as answered: only while the machine still has the token it asked with, then,
-	 * with `last`, while that still holds, and the token still has time left by the clock read after
-	 * that, the last wait before it goes out. The route's own check after this finds nothing more to
-	 * ask.
+	 * A launch token as answered: only while the machine still has the token it asked with (and,
+	 * for a model relay token, while `person`, whose word it rests on, still has Chopin's: see
+	 * `handedOut`), and the token still has time left by the clock read after that, the last wait
+	 * before it goes out. The route's own check after this finds nothing more to ask.
 	 */
 	async function stillLive<T extends { expiresAt: number }>(
 		request: Request,
 		minted: T,
-		last?: () => Promise<void>,
+		person?: string,
 	) {
-		await stillAsked(request);
-		askedAs.delete(request);
-		await last?.();
+		if (person) await handedOut(request, person, "a model relay token");
+		else {
+			await stillAsked(request);
+			askedAs.delete(request);
+		}
 		if (minted.expiresAt <= auth.clock().getTime()) {
 			fail(
 				"credential-invalid",
@@ -4340,8 +4356,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			throw error;
 		}
-		// Nothing more is read here before it goes out: the launch was checked against its person's
-		// refusal after it was stored (`AiCredentials.launch`).
+		// Checked against its person's refusal as it was stored (`AiCredentials.launch`), and here
+		// against the machine's token and that refusal again, last; a launch that can't go out ends.
+		try {
+			await handedOut(request, live.userId, "an AI launch");
+		} catch (error) {
+			endLaunch(credentials, handed.launchId);
+			throw error;
+		}
 		return json(handed.grants);
 	});
 	/**

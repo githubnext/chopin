@@ -3975,6 +3975,7 @@ test("every connector route writes or hands back what a machine's token asks for
 					async endOwnedBy() {
 						return 0;
 					},
+					async end() {},
 				}) as unknown as AiCredentials,
 			planners: new Proxy({}, {
 				get: (_target, key) => {
@@ -6161,6 +6162,110 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 		error: "run-unknown",
 	});
 	expect(launched).toHaveLength(1);
+});
+
+test("a build's AI launch goes out only while its machine's token and its starter's standing both hold as it is answered, and one that can't go out ends", async () => {
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let launched = 0;
+	let ended: string[] = [];
+	let credentials = {
+		async launch() {
+			launched++;
+			return {
+				launchId: `launch-${launched}`,
+				launchToken: `chopin_launch_${launched}`,
+				grants: [{
+					provider: "openai",
+					baseUrl: "https://chopin.test/api/v1/ai/openai/v1",
+					placeholder: `chopin_ai_${launched}`,
+					keyVariable: "OPENAI_API_KEY",
+				}],
+				withheld: [],
+			};
+		},
+		async end(launchId: string) {
+			ended.push(launchId);
+		},
+	} as unknown as AiCredentials;
+	let { documentId, request, pairRunner, runtime, storage, lease, auth, clock } = await setup(
+		undefined,
+		{
+			ai: () => credentials,
+			implementations: () =>
+				({
+					build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+					going: async () => [],
+					place: async () => {},
+					connected: async () => {},
+				}) as unknown as ImplementationConnector,
+		},
+	);
+	// As the server wires it: a machine's replaced token ends its launches, a cutoff.
+	auth.machines.issuer({
+		name: "AI launches",
+		replaced: machine =>
+			storage.aiPlaceholders.deleteReplaced(lease, machine.id, machine.tokenHash),
+		ended: machineId => storage.aiPlaceholders.deleteForMachine(lease, machineId),
+	});
+	let connection = await pairRunner(documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let runToken = runtime.connections.runToken(
+		connection.connection.id,
+		documentId,
+		id,
+		1,
+		"implementation",
+	);
+	let ask = async () => {
+		let response = await request(
+			"/api/connector/ai-launch",
+			{ run: runToken },
+			undefined,
+			connection.machineToken,
+		);
+		return { status: response.status, error: (await response.json()).error };
+	};
+	// GitHub's answer about bob becomes pending while his launch's machine token is read last.
+	let get = storage.machines.get.bind(storage.machines);
+	let pendAt = 0;
+	storage.machines.get = async machineId => {
+		if (pendAt && launched === pendAt) {
+			pendAt = 0;
+			await storage.githubRefusals.pend("bob", new Date(), "check-failed");
+		}
+		return get(machineId);
+	};
+	pendAt = 1;
+	expect(await ask()).toEqual({ status: 503, error: "unavailable" });
+	expect(ended).toEqual(["launch-1"]);
+	await storage.githubRefusals.settle("bob", new Date(Date.now() + 1));
+
+	// The machine's token is replaced while bob's standing is read last.
+	let status = storage.githubRefusals.status.bind(storage.githubRefusals);
+	let replaceAt = 0;
+	storage.githubRefusals.status = async userId => {
+		if (replaceAt && launched === replaceAt) {
+			replaceAt = 0;
+			// Past the wait between two of a machine's tokens.
+			clock.offset = 30_000;
+			let { token } = await (await request(
+				"/api/connector/machine/token",
+				{},
+				undefined,
+				connection.machineToken,
+			)).json();
+			await request("/api/connector/machine", undefined, undefined, token);
+		}
+		return status(userId);
+	};
+	replaceAt = 2;
+	expect(await ask()).toEqual({ status: 401, error: "machine-revoked" });
+	expect(ended).toEqual(["launch-1", "launch-2"]);
 });
 
 test("a build whose launch would be given no provider is refused before its agent starts, saying why, and one whose document ended is refused as ended", async () => {
