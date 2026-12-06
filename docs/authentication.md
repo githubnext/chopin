@@ -159,14 +159,46 @@ A pool machine trades a launch's own credential for a token that reaches one Cho
 | `APP_ORIGIN/mcp`       | `urn:chopin:params:oauth:token-type:planner-credential` or `urn:chopin:params:oauth:token-type:run-credential`           | `chopin_mcp2_…` |
 | `APP_ORIGIN/api/v1/ai` | `urn:chopin:params:oauth:token-type:ai-launch-credential`, the launch credential the AI relay sends in `x-chopin-launch` | `chopin_ai2_…`  |
 
+The following request exchanges a run's credential for its `/mcp` token. Send the connector's protocol and sandbox headers with it, as with every connector request:
+
+```shell
+curl -X POST "APP_ORIGIN/oauth/token" \
+  -H "content-type: application/x-www-form-urlencoded" \
+  -H "chopin-connector-protocol: PROTOCOL" -H "chopin-connector-sandbox: SANDBOX" \
+  --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+  --data-urlencode "resource=APP_ORIGIN/mcp" \
+  --data-urlencode "subject_token=RUN_CREDENTIAL" \
+  --data-urlencode "subject_token_type=urn:chopin:params:oauth:token-type:run-credential" \
+  --data-urlencode "actor_token=MACHINE_TOKEN" \
+  --data-urlencode "actor_token_type=urn:chopin:params:oauth:token-type:machine-token"
+```
+
+Replace the following:
+
+- `APP_ORIGIN`: the Chopin server's origin.
+- `PROTOCOL` and `SANDBOX`: the connector protocol and sandbox the connector reports on its own routes.
+- `RUN_CREDENTIAL`: the run's credential.
+- `MACHINE_TOKEN`: the machine's own token.
+
+The answer is a token for one resource:
+
+```json
+{
+	"access_token": "chopin_mcp2_…",
+	"issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+	"token_type": "Bearer",
+	"expires_in": 3600
+}
+```
+
 Every exchange follows these rules:
 
 - **The actor is required.** `actor_token_type` is `urn:chopin:params:oauth:token-type:machine-token`. A token that isn't a live machine's gets `401` and `invalid_client`.
-- **Only the credential's own machine.** A credential Chopin didn't give the asking machine, or a launch that ended, gets `invalid_grant`.
-- **Never more than the credential.** A token lasts an hour at most, and never longer than the credential it came from. It reaches the credential's own document and nothing more. A request with `scope` gets `invalid_scope`, because a launch's token carries its launch's own access. A `resource` other than the two above, sent twice, or not matching the credential gets `invalid_target`.
+- **Only the credential's own machine.** A credential Chopin didn't give the asking machine, a launch that ended, or a credential that runs out while its token is made gets `invalid_grant`.
+- **Never more than the credential.** A token lasts an hour at most, and never longer than the credential it came from. It is bound to the credential's own document, and reaches what a launch token of that kind reaches from there: a Planner's also reaches the document's direct children and same-repository documents created from it, as [Pool runner `/mcp` tokens](#browser-cache-and-other-authorization-rules) says. A request with `scope` gets `invalid_scope`, because a launch's token carries its launch's own access. A `resource` other than the two above, sent twice, or not matching the credential gets `invalid_target`.
 - **Same as the connector route.** `POST /api/connector/mcp-token` gives the same token as an exchange for `APP_ORIGIN/mcp`, after the same checks. Released connectors keep using it.
-- **The model relay takes either.** It accepts a `chopin_ai2_…` token in `x-chopin-launch` in place of the launch credential, only while the launch runs on that machine under the machine token the exchange used. Chopin's `/mcp` never takes one.
-- **Why it was refused.** Every refusal has `error` and `error_description`, and also `chopin_error`, the code `POST /api/connector/mcp-token` would answer, such as `run-unknown`. A `503` (`temporarily_unavailable`) comes with `Retry-After`: ask again.
+- **The model relay takes either.** It accepts a `chopin_ai2_…` token in `x-chopin-launch` in place of the launch credential, only while the launch runs on that machine under the machine token the exchange used, and never sends a request after the token expires. Chopin's `/mcp` never takes one.
+- **Why it was refused.** Every refusal has `error` and `error_description`. A refusal from the checks the connector route also makes adds `chopin_error`, the code that route would answer, such as `run-unknown`. A refusal of the request's form, such as a missing parameter, has no `chopin_error`. A `503` (`temporarily_unavailable`) comes with `Retry-After`: ask again.
 
 ### When GitHub refuses a token refresh
 

@@ -17,7 +17,12 @@ import type { ExchangeRefusal } from "../oauth/exchange";
  */
 export function exchangeRefusal(error: unknown): ExchangeRefusal {
 	if (!(error instanceof ExperimentError)) {
-		if (!(error instanceof StorageError)) console.error("chopin: a token exchange failed -", error);
+		// Only what kind of failure it was: an error's text could quote what the request carried.
+		if (!(error instanceof StorageError)) {
+			console.error(
+				`chopin: a token exchange failed - ${error instanceof Error ? error.name : typeof error}`,
+			);
+		}
 		return {
 			error: "temporarily_unavailable",
 			description: "Chopin couldn't answer just now; ask again",

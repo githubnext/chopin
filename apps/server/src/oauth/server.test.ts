@@ -1466,6 +1466,32 @@ describe("what Chopin's OAuth server holds an app to", () => {
 });
 
 describe("the edges of Chopin's OAuth endpoints", () => {
+	it("answers no token whose credential ran out while it was made", async () => {
+		let { handle, auth, clock } = setup();
+		auth.oauth!.serveExchange(async () => {
+			let expiresAt = clock.now.getTime() + 500;
+			// Its machine and launch were checked while the credential's last moments passed.
+			clock.advance(500);
+			return { token: "chopin_mcp2_token", expiresAt };
+		}, ["mcp"]);
+		let answer = await handle(
+			"/oauth/token",
+			form({
+				grant_type: TOKEN_EXCHANGE,
+				resource: RESOURCE,
+				subject_token: "chopin_p_credential",
+				subject_token_type: RUN_CREDENTIAL_TYPE,
+				actor_token: "machine-token",
+				actor_token_type: MACHINE_TOKEN_TYPE,
+			}),
+		);
+		expect(answer.status).toBe(400);
+		expect(await answer.json()).toMatchObject({
+			error: "invalid_grant",
+			chopin_error: "credential-invalid",
+		});
+	});
+
 	it("exchanges a launch's credential once a token exchange is served, with no client, and says why it refuses", async () => {
 		let { handle, auth, clock } = setup();
 		let exchange = (fields: Record<string, string> = {}) =>

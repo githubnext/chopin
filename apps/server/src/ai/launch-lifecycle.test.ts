@@ -18,7 +18,7 @@ import { aiProxy } from "./proxy";
 import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiProvider } from "@chopin/protocol/ai-credentials";
-import type { AiCredentialsOptions, AiLaunch, AiLaunchGrants } from "./credentials";
+import type { AiCredentialsOptions, AiDeadlines, AiLaunch, AiLaunchGrants } from "./credentials";
 import type { AiTransport } from "./proxy";
 import type { Lease } from "../storage/model";
 
@@ -618,4 +618,69 @@ test("a model relay token minted for a launch stands in for its credential on it
 	expect(await credentials.heldLaunch(launched.launchToken, replaced)).toBeUndefined();
 	// And what it was handed stops with the launch's credential.
 	expect(await credentials.launchStatus(token)).toBe("ended");
+});
+
+test("a request authenticated with a model relay token is sent no later than that token expires, though its launch goes on", async () => {
+	let now = Date.now();
+	let { credentials, launch, machine: paired } = await world({ clock: () => new Date(now) });
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash });
+	let placeholder = launched.grants[0]!.placeholder;
+	let held = (await credentials.heldLaunch(launched.launchToken, paired))!;
+	let tokens = new McpTokens(new Uint8Array(32).fill(7), ORIGIN);
+	let token = tokens.mintAiLaunch({
+		...held,
+		expiresAt: now + 1_000,
+		machineToken: Buffer.from(paired.tokenHash).toString("base64url"),
+	});
+	let authorized = await credentials.authorize(placeholder, "openai", token);
+	if ("refused" in authorized) throw new Error(authorized.refused);
+	let deadlines: AiDeadlines[] = [];
+	let send = () =>
+		credentials.handoff(authorized, () => given => {
+			deadlines.push(given);
+			return { sent: "sent", at: now };
+		});
+	// Sent before the token expires, the transport is told the token's deadline, not the launch's.
+	expect(await send()).toBe("sent");
+	expect(deadlines).toEqual([{ launch: now + 1_000 }]);
+	// Its body took long enough to arrive that the token expired meanwhile: nothing goes out.
+	now += 1_000;
+	expect(await send()).toEqual({ refused: "launch-ended" });
+	// The launch's own credential still sends, for the launch goes on.
+	let own = await credentials.authorize(placeholder, "openai", launched.launchToken);
+	if ("refused" in own) throw new Error(own.refused);
+	expect(await credentials.handoff(own, () => () => ({ sent: "sent", at: now }))).toBe("sent");
+});
+
+test("a catalog read authenticated with a model relay token is served only while that token lasts", async () => {
+	let start = Date.now();
+	let now = start;
+	let { credentials, launch, machine: paired } = await world({ clock: () => new Date(now) });
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let launched = await launch({ machineTokenHash: paired.tokenHash });
+	let placeholder = launched.grants[0]!.placeholder;
+	let held = (await credentials.heldLaunch(launched.launchToken, paired))!;
+	let token = new McpTokens(new Uint8Array(32).fill(7), ORIGIN).mintAiLaunch({
+		...held,
+		expiresAt: start + 1_000,
+		machineToken: Buffer.from(paired.tokenHash).toString("base64url"),
+	});
+	expect(await credentials.forLaunch(placeholder, token, () => "served")).toBe("served");
+	// The token expires while the launch's checks are read: what it vouched for goes no further.
+	let reads = 0;
+	let stepping = await world({
+		clock: () => new Date(start + 600 * reads++),
+	});
+	await stepping.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let other = await stepping.launch({ machineTokenHash: stepping.machine.tokenHash });
+	let otherHeld = (await stepping.credentials.heldLaunch(other.launchToken, stepping.machine))!;
+	reads = 0;
+	let brief = new McpTokens(new Uint8Array(32).fill(7), ORIGIN).mintAiLaunch({
+		...otherHeld,
+		expiresAt: start + 1_000,
+		machineToken: Buffer.from(stepping.machine.tokenHash).toString("base64url"),
+	});
+	expect(await stepping.credentials.forLaunch(other.grants[0]!.placeholder, brief, () => "served"))
+		.toEqual({ refused: "launch-ended" });
 });
