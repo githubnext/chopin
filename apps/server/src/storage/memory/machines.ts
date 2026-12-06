@@ -379,6 +379,13 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#builderLeases.get(id);
 		return found && structuredClone(found);
 	}
+	async builderLeaseOpen(id: string, now: Date) {
+		let builder = this.#builderLeases.get(id);
+		let machine = builder && this.#machines.get(builder.machineId);
+		return !!builder && !!machine && machine.builder?.id === id && !machine.spentAt
+			&& !machine.revokedAt && builder.expiresAt > now
+			&& ![...this.#bases.values()].some(value => value.builderLease === id);
+	}
 	async builderHolds(id: string, tokenHash: Uint8Array, now: Date) {
 		return this.#builderOpen(id, tokenHash, now) !== undefined;
 	}
@@ -430,6 +437,16 @@ export class MemoryMachineStore implements MachineStore {
 		// In the order they were recorded: the last with its setup, else the last plain clone.
 		let found = recorded.findLast(value => value.kind === "blueprint") ?? recorded.at(-1);
 		return found && structuredClone(found);
+	}
+	async currentBaseDue(
+		repositoryId: string,
+		os: PoolOs,
+		image: string,
+		everyMs: number,
+		now: Date,
+	) {
+		let base = await this.currentBase(repositoryId, os, image);
+		return base && { base, due: now.getTime() - base.recordedAt.getTime() >= everyMs };
 	}
 	async base(id: string) {
 		let found = this.#bases.get(id);

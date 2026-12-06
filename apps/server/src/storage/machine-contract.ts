@@ -1073,9 +1073,28 @@ export function machineContract(name: string, factory: StorageFactory) {
 					),
 				)
 					.toBe("already");
-				expect(await storage.machines.base(base.id)).toEqual({ ...base, recordedAt: later });
+				// Stamped with storage's own clock, where it has one.
+				let stamped = { ...base, recordedAt: expect.any(Date) };
+				expect(await storage.machines.base(base.id)).toEqual(stamped);
 				expect(await storage.machines.currentBase(base.repositoryId, "linux", base.image))
-					.toEqual({ ...base, recordedAt: later });
+					.toEqual(stamped);
+				// Its age is storage's to judge: just recorded, it isn't a day old, and it is 0 ms old.
+				expect(
+					await storage.machines.currentBaseDue(
+						base.repositoryId,
+						"linux",
+						base.image,
+						24 * 60 * 60_000,
+						later,
+					),
+				).toEqual({ base: stamped, due: false });
+				expect(
+					(await storage.machines.currentBaseDue(base.repositoryId, "linux", base.image, 0, later))
+						?.due,
+				).toBe(true);
+				expect(
+					await storage.machines.currentBaseDue(base.repositoryId, "windows", base.image, 0, later),
+				).toBeUndefined();
 				expect(await storage.machines.currentBase(base.repositoryId, "windows", base.image))
 					.toBeUndefined();
 				expect(await storage.machines.currentBase(base.repositoryId, "linux", "2026.1206.0000"))
@@ -1189,7 +1208,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let of = (id: string) => builds.find(value => value.lease.id === id);
 				expect(of(built.id)).toEqual({
 					lease: built,
-					base: { ...base, recordedAt: later },
+					base: { ...base, recordedAt: expect.any(Date) },
 					open: true,
 				});
 				expect(of(spentBuilder.id)).toEqual({ lease: spentBuilder, open: false });

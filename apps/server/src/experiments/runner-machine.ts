@@ -77,8 +77,11 @@ export type RunnerPlanner = "none" | "starting" | "idle" | "running-turn";
 /** Whose runner a VM is: its runner key, document and requester. */
 export type RunnerLease = { key: string; document: string; userId: string };
 
-/** A builder's lease: the id of the one base build it was leased for, and when. */
-export type BuilderLease = { id: string; at: number };
+/**
+ * A builder's lease: the id of the one base build it was leased for, and when. `over` where a restart
+ * read it back already ended by storage's clock, whatever this process's clock says.
+ */
+export type BuilderLease = { id: string; at: number; over?: true };
 
 export type RunnerState = {
 	vm: RunnerVm;
@@ -466,7 +469,8 @@ export type PersistedRunner = {
  * kept nowhere, so a live runner comes back open, away from now if not connected, and with a
  * Planner it may still have there: that copy is ended again (an idempotent end) before it may be
  * spent, as a Kubernetes finalizer runs again after a restart. A builder comes back a builder, with
- * no Planner, its build taken as still running there until its machine says it ended or is gone.
+ * no Planner, its build taken as still running there until its machine says it ended or is gone, or
+ * its lease ends; one storage's clock says already ended (`over`) closes at its first tick.
  */
 export function restore(persisted: PersistedRunner, now: number): RunnerState {
 	let state = spareRunner(persisted.connected);
@@ -1064,7 +1068,8 @@ export function step(
 			if (lifeUp()) break;
 			// A builder whose lease has ended: what it still builds can't be recorded.
 			if (
-				state.builder && state.vm === "open" && now - state.builder.at >= POOL_BUILDER_LIFE_MS
+				state.builder && state.vm === "open"
+				&& (state.builder.over || now - state.builder.at >= POOL_BUILDER_LIFE_MS)
 			) {
 				state.runs = 0;
 				close("max-life");
