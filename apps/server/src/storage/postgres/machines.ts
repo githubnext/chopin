@@ -33,12 +33,14 @@ import type {
 	SnapshotAccess,
 	SnapshotBase,
 	SnapshotChange,
+	SnapshotDeployment,
 	SnapshotGeneration,
 	SnapshotKeyPurpose,
 	SnapshotState,
 	SnapshotUsage,
 	SnapshotView,
 	StoredMachine,
+	StoredSnapshotBaseKey,
 	StoredSnapshotKey,
 	UnfinishedCollection,
 } from "../model";
@@ -181,6 +183,12 @@ function machine(row: MachineRow): StoredMachine {
 const BUILDER_KEY = "builder:";
 type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
+type BaseKeyRow = Omit<StoredSnapshotBaseKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
+const BASE_KEY_COLUMNS =
+	`repository_id AS "repositoryId", version, wrapper_id AS "wrapperId", wrapped`;
+function snapshotBaseKey(row: BaseKeyRow): StoredSnapshotBaseKey {
+	return { ...row, wrapped: new Uint8Array(row.wrapped) };
+}
 function snapshotKey(row: KeyRow): StoredSnapshotKey {
 	return { ...row, wrapped: new Uint8Array(row.wrapped) };
 }
@@ -1663,6 +1671,92 @@ export class PostgresMachineStore implements MachineStore {
 					ORDER BY version DESC LIMIT 1
 				`;
 				return row && snapshotKey(row);
+			}));
+	}
+	snapshotDeployment() {
+		return this.run("read the deployment's ID", async (): Promise<SnapshotDeployment> => {
+			let [row] = await this.sql<{ id: string | null; base_keys: boolean }[]>`
+				SELECT (SELECT id FROM snapshot_deployment) AS id,
+					EXISTS (SELECT 1 FROM snapshot_base_keys) AS base_keys
+			`;
+			return row!.id === null ? { baseKeys: row!.base_keys } : { id: row!.id };
+		});
+	}
+	mintSnapshotDeployment(lease: Lease, id: string) {
+		return this.run(
+			"mint the deployment's ID",
+			() =>
+				this.sql.begin(async (transaction): Promise<string | undefined> => {
+					await this.fence(transaction, lease);
+					// One minting at a time, so a base key written meanwhile can't slip between the read and the
+					// write. Documents' keys, which a database from before base keys keeps, aren't bound to it.
+					await transaction`LOCK TABLE snapshot_deployment IN EXCLUSIVE MODE`;
+					let [kept] = await transaction<{ id: string }[]>`SELECT id FROM snapshot_deployment`;
+					if (kept) return kept.id;
+					let [keys] = await transaction<{ any: boolean }[]>`
+					SELECT EXISTS (SELECT 1 FROM snapshot_base_keys) AS any
+				`;
+					if (keys!.any) return undefined;
+					await transaction`INSERT INTO snapshot_deployment (id) VALUES (${id})`;
+					return id;
+				}),
+		);
+	}
+	snapshotBaseKey(repositoryId: string) {
+		return this.run("read a repository's snapshot base key", async () => {
+			let [row] = await this.sql<BaseKeyRow[]>`
+				SELECT ${this.sql.unsafe(BASE_KEY_COLUMNS)} FROM snapshot_base_keys
+				WHERE repository_id = ${repositoryId}
+				ORDER BY version DESC LIMIT 1
+			`;
+			return row && snapshotBaseKey(row);
+		});
+	}
+	addSnapshotBaseKey(lease: Lease, key: StoredSnapshotBaseKey) {
+		return this.run(
+			"keep a repository's snapshot base key",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					await transaction`
+					INSERT INTO snapshot_base_keys (repository_id, version, wrapper_id, wrapped)
+					VALUES (${key.repositoryId}, ${key.version}, ${key.wrapperId}, ${key.wrapped})
+					ON CONFLICT (repository_id, version) DO NOTHING
+				`;
+					let [row] = await transaction<BaseKeyRow[]>`
+					SELECT ${transaction.unsafe(BASE_KEY_COLUMNS)} FROM snapshot_base_keys
+					WHERE repository_id = ${key.repositoryId}
+					ORDER BY version DESC LIMIT 1
+				`;
+					return snapshotBaseKey(row!);
+				}),
+		);
+	}
+	snapshotBaseKeysToRewrap(wrapperId: string, limit: number) {
+		return this.run("read snapshot base keys to rewrap", async () => {
+			let rows = await this.sql<BaseKeyRow[]>`
+				SELECT ${this.sql.unsafe(BASE_KEY_COLUMNS)} FROM snapshot_base_keys
+				WHERE wrapper_id <> ${wrapperId}
+				ORDER BY repository_id, version LIMIT ${limit}
+			`;
+			return rows.map(snapshotBaseKey);
+		});
+	}
+	rewrapSnapshotBaseKey(
+		lease: Lease,
+		key: StoredSnapshotBaseKey,
+		next: { wrapperId: string; wrapped: Uint8Array },
+	) {
+		return this.run("rewrap a snapshot base key", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let updated = await transaction<{ version: number }[]>`
+					UPDATE snapshot_base_keys SET wrapper_id = ${next.wrapperId}, wrapped = ${next.wrapped}
+					WHERE repository_id = ${key.repositoryId} AND version = ${key.version}
+						AND wrapper_id = ${key.wrapperId} AND wrapped = ${key.wrapped}
+					RETURNING version
+				`;
+				return updated.length > 0;
 			}));
 	}
 	snapshotKeysToRewrap(wrapperId: string, limit: number) {

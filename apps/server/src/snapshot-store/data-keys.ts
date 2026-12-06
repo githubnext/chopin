@@ -8,7 +8,14 @@
  * under the new one; no data key changes, so no saved file is lost.
  */
 
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import {
+	createCipheriv,
+	createDecipheriv,
+	createHash,
+	hkdfSync,
+	randomBytes,
+	randomUUID,
+} from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { KeyVaultKey, keyVaultKeyId, managedIdentityToken } from "../azure/key-vault";
@@ -230,8 +237,33 @@ function snapshotKeyVaultKey(value: string): KeyVaultKeyId {
 	return id;
 }
 
+/**
+ * What a repository's base key is bound to: the deployment's ID, the repository's immutable ID, and
+ * the version. A wrapped base key moved to another repository, or from another deployment sharing
+ * this wrapping key, doesn't open.
+ */
+export function snapshotBaseKeyContext(deployment: string, repositoryId: string, version: number) {
+	return `chopin:snapshot-base-key:v1\0${deployment}\0${repositoryId}\0base\0${version}`;
+}
+
+/** The refusal of a deployment whose ID is lost while the base keys bound to it are kept. */
+export const DEPLOYMENT_LOST =
+	"Chopin's database keeps repositories' snapshot base keys (snapshot_base_keys) but not the deployment ID they are bound to (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.";
+
+/**
+ * Refuses to start where base keys are kept but the deployment's ID isn't, as after a partial restore:
+ * never minting a new one in its place. Documents' keys alone, as a database from before base keys
+ * keeps them, aren't bound to it: the first base key mints it.
+ */
+export async function checkSnapshotDeployment(store: Pick<MachineStore, "snapshotDeployment">) {
+	let found = await store.snapshotDeployment();
+	if (found.id === undefined && found.baseKeys) throw new Error(DEPLOYMENT_LOST);
+}
+
 /** A document's data key for one purpose, opened, with its version. */
 export type SnapshotDataKey = { purpose: SnapshotKeyPurpose; version: number; key: Uint8Array };
+/** A repository's base key, opened, with its version. */
+export type SnapshotBaseKey = { version: number; key: Uint8Array };
 
 /** Hands out and rewraps documents' snapshot data keys. */
 export class SnapshotKeys {
@@ -239,9 +271,27 @@ export class SnapshotKeys {
 		readonly wrapper: SnapshotKeyWrapper,
 		private readonly store: Pick<
 			MachineStore,
-			"snapshotKey" | "addSnapshotKey" | "snapshotKeysToRewrap" | "rewrapSnapshotKey"
+			| "snapshotKey"
+			| "addSnapshotKey"
+			| "snapshotKeysToRewrap"
+			| "rewrapSnapshotKey"
+			| "mintSnapshotDeployment"
+			| "snapshotBaseKey"
+			| "addSnapshotBaseKey"
+			| "snapshotBaseKeysToRewrap"
+			| "rewrapSnapshotBaseKey"
 		>,
 	) {}
+
+	/**
+	 * The deployment's ID, minted at random the first time any key is made, so no base key is ever
+	 * kept without it. Rejects where base keys are kept but it is lost.
+	 */
+	async #deployment(lease: Lease): Promise<string> {
+		let id = await this.store.mintSnapshotDeployment(lease, randomUUID());
+		if (id === undefined) throw new SnapshotKeyRefused(DEPLOYMENT_LOST);
+		return id;
+	}
 
 	/**
 	 * `document`'s current data key for `purpose`, made the first time it is asked for. Two servers
@@ -250,6 +300,7 @@ export class SnapshotKeys {
 	async key(lease: Lease, document: string, purpose: SnapshotKeyPurpose): Promise<SnapshotDataKey> {
 		let stored = await this.store.snapshotKey(document, purpose);
 		if (!stored) {
+			await this.#deployment(lease);
 			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
 			let { wrapperId, wrapped } = await this.wrapper.wrap(
 				fresh,
@@ -276,6 +327,36 @@ export class SnapshotKeys {
 	}
 
 	/**
+	 * `repositoryId`'s current base key, which its builder writes its bases under and its Planners read
+	 * them with, made the first time it is asked for. Two servers asking at once end up with the same
+	 * key: storage keeps the first one written.
+	 */
+	async baseKey(lease: Lease, repositoryId: string): Promise<SnapshotBaseKey> {
+		let deployment = await this.#deployment(lease);
+		let stored = await this.store.snapshotBaseKey(repositoryId);
+		if (!stored) {
+			let { wrapperId, wrapped } = await this.wrapper.wrap(
+				new Uint8Array(randomBytes(DATA_KEY_BYTES)),
+				snapshotBaseKeyContext(deployment, repositoryId, 1),
+			);
+			stored = await this.store.addSnapshotBaseKey(lease, {
+				repositoryId,
+				version: 1,
+				wrapperId,
+				wrapped,
+			});
+		}
+		return {
+			version: stored.version,
+			key: await this.wrapper.unwrap(
+				stored.wrapped,
+				stored.wrapperId,
+				snapshotBaseKeyContext(deployment, repositoryId, stored.version),
+			),
+		};
+	}
+
+	/**
 	 * Rewraps every data key not under today's wrapping key, at most `limit` of them, each only while
 	 * it is still as it was read. Resolves with how many were rewrapped. The data keys themselves
 	 * never change. The writer-lease holder runs it every 5 minutes, with its session cleanup.
@@ -292,6 +373,18 @@ export class SnapshotKeys {
 			let key = await this.wrapper.unwrap(row.wrapped, row.wrapperId, context);
 			let next = await this.wrapper.wrap(key, context);
 			if (await this.store.rewrapSnapshotKey(lease, row, next)) done++;
+		}
+		// Repositories' base keys, in what is left of this pass.
+		let bases = done < limit ? await this.store.snapshotBaseKeysToRewrap(today, limit - done) : [];
+		if (bases.length) {
+			let deployment = await this.#deployment(lease);
+			for (let row of bases) {
+				if (this.wrapper.current(row.wrapperId) !== false) continue;
+				let context = snapshotBaseKeyContext(deployment, row.repositoryId, row.version);
+				let key = await this.wrapper.unwrap(row.wrapped, row.wrapperId, context);
+				let next = await this.wrapper.wrap(key, context);
+				if (await this.store.rewrapSnapshotBaseKey(lease, row, next)) done++;
+			}
 		}
 		return done;
 	}
