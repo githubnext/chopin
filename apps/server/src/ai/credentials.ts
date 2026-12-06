@@ -170,6 +170,8 @@ export type AiLaunchGrant = AiProviderGrant & { account: string };
 export type SessionLaunch = {
 	/** The launch, so a check can ask whether it ended since (`AiCredentials.endedLaunches`). */
 	launchId: string;
+	/** When the launch runs out at the latest, in milliseconds since the epoch. */
+	expiresAt: number;
 	userId: string;
 	sessionId: string;
 	machineId?: string;
@@ -1494,6 +1496,7 @@ export class AiCredentials {
 		if (!live || !this.#writer() || this.#ending.has(found.launchId)) return undefined;
 		return {
 			launchId: found.launchId,
+			expiresAt: found.expiresAt.getTime(),
 			userId: found.userId,
 			sessionId,
 			...(found.machineId ? { machineId: found.machineId } : {}),

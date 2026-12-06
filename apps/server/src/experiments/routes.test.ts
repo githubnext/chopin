@@ -6856,6 +6856,7 @@ test("a Planner's pull request write sends nothing once the turn whose person it
 	await storage.documentRefs.created(lease, { ...key, holder: "proxy", sha: "c1" });
 	sessions.set("chopin_launch_alice", {
 		launchId: "launch-alice",
+		expiresAt: Date.now() + 3_600_000,
 		userId: "alice",
 		sessionId: "session-1",
 		machineId: connection.machine,
@@ -6882,7 +6883,11 @@ test("a Planner's pull request write sends nothing once the turn whose person it
 	expect(await runtime.mcpCaller(minted.token)).toBeDefined();
 });
 
-test("a Planner's pull request write sends nothing when the turn's launch ends during the last read of the machine's token", async () => {
+test("a Planner's pull request write sends nothing when the turn's launch ends, or runs out, during the last read of the machine's token", async () => {
+	for (let how of ["ends", "runs out"] as const) await turnLaunchEndsAtLastRead(how);
+});
+
+async function turnLaunchEndsAtLastRead(how: "ends" | "runs out") {
 	let { world: githubWorld } = await import("../github/as-app.test-fixtures");
 	let github = githubWorld();
 	github.named.nodeId = "repo";
@@ -6893,7 +6898,7 @@ test("a Planner's pull request write sends nothing when the turn's launch ends d
 		sessionLaunch: async (token: string) => sessions.get(token),
 		endedLaunches: ended,
 	} as unknown as AiCredentials;
-	let { documentId, request, pairRunner, runtime, storage, lease } = await setup(undefined, {
+	let { documentId, request, pairRunner, runtime, storage, lease, clock } = await setup(undefined, {
 		ai: () => credentials,
 		app: {
 			...github.app,
@@ -6933,6 +6938,8 @@ test("a Planner's pull request write sends nothing when the turn's launch ends d
 	await storage.documentRefs.created(lease, { ...key, holder: "proxy", sha: "c1" });
 	sessions.set("chopin_launch_alice", {
 		launchId: "launch-alice",
+		// The turn's launch runs out ten seconds from now, long before the branch's hold does.
+		expiresAt: Date.now() + 10_000,
 		userId: "alice",
 		sessionId: "session-1",
 		machineId: connection.machine,
@@ -6943,13 +6950,16 @@ test("a Planner's pull request write sends nothing when the turn's launch ends d
 	let caller = await runtime.mcpCaller(minted.token, "chopin_launch_alice");
 	expect(caller?.user.id).toBe("alice");
 	// Before the write, the machine is read four times: its token, then the launch's gate and its
-	// machine with the turn, then its token again. The turn's launch ends as that last read runs:
-	// everything read before it said it was live, and the Planner stays live.
+	// machine with the turn, then its token again. The turn's launch ends, or runs out, as that last
+	// read runs: everything read before it said it was live, and the Planner stays live.
 	let read = storage.machines.get.bind(storage.machines);
 	let reads = 0;
 	let armed = false;
 	storage.machines.get = async id => {
-		if (armed && ++reads === 4) ended.ended("launch-alice");
+		if (armed && ++reads === 4) {
+			if (how === "ends") ended.ended("launch-alice");
+			else clock.offset += 15_000;
+		}
 		return await read(id);
 	};
 	let tip = github.api.branchTip.bind(github.api);
@@ -6962,10 +6972,10 @@ test("a Planner's pull request write sends nothing when the turn's launch ends d
 		base: "main",
 		title: "Fix",
 	});
-	expect(reads).toBe(4);
-	expect(outcome).toMatchObject({ kind: "refused", code: "hold-lapsed" });
-	expect(github.writes).toEqual([]);
-});
+	expect(reads, how).toBe(4);
+	expect(outcome, how).toMatchObject({ kind: "refused", code: "hold-lapsed" });
+	expect(github.writes, how).toEqual([]);
+}
 
 test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {
 	let sessions = new Map<string, SessionLaunch>();
@@ -7003,6 +7013,7 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 		);
 	sessions.set("chopin_launch_bob", {
 		launchId: "launch-bob",
+		expiresAt: Date.now() + 3_600_000,
 		userId: "bob",
 		sessionId: "session-1",
 		machineId: connection.machine,
@@ -7010,6 +7021,7 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	});
 	sessions.set("chopin_launch_elsewhere", {
 		launchId: "launch-elsewhere",
+		expiresAt: Date.now() + 3_600_000,
 		userId: "bob",
 		sessionId: "session-2",
 		machineId: "another-machine",

@@ -513,6 +513,7 @@ test("a Planner session's live launch names its person and session, and no longe
 	sessions.add(held.launchId);
 	expect(await credentials.sessionLaunch(held.launchToken)).toEqual({
 		launchId: held.launchId,
+		expiresAt: expect.any(Number),
 		userId: "U_mona",
 		sessionId: "session-1",
 		machineId: machine.id,

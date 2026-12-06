@@ -4643,9 +4643,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// Checked again as at the call: the document still in use in the same repository, then
 				// the launch, the turn whose person is credited and Chopin vouching for its requester,
 				// read between two reads of the machine's token, which must be the launch's both times.
-				// Then, with nothing awaited until the write goes out, no end this process heard
-				// meanwhile, of the run, of the credited turn's launch, or of the requester or the
-				// credited person, may have come.
+				// Then, with nothing awaited until the write goes out, neither the launch's token nor
+				// the credited turn's launch may have run out, and no end this process heard meanwhile,
+				// of the run, of the credited turn's launch, or of the requester or the credited person,
+				// may have come.
 				let ai = options.ai?.();
 				let marks = {
 					runs: endedRuns.mark(),
@@ -4662,14 +4663,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 				};
 				if (!await tokenHeld()) return false;
-				let now = await auth.storage.channels.get(channel.id);
-				if (!now || now.archivedAt || now.repositoryId !== channel.repositoryId) return false;
+				let still = await auth.storage.channels.get(channel.id);
+				if (!still || still.archivedAt || still.repositoryId !== channel.repositoryId) {
+					return false;
+				}
 				let again = await mcpCaller(token, sessionLaunch, false);
 				if (!again || (again.launch?.unpaid ? undefined : again.user.id) !== credited) {
 					return false;
 				}
 				if (!await tokenHeld()) return false;
-				return !(launch.kind === "run" && endedRuns.endedSince(launch.runId, marks.runs))
+				// Nor once the launch's token, or the credited turn's launch, ran out meanwhile, by the
+				// clock read now.
+				let now = auth.clock().getTime();
+				return launch.expiresAt > now && (!turn || turn.expiresAt > now)
+					&& !(launch.kind === "run" && endedRuns.endedSince(launch.runId, marks.runs))
 					&& !(turn && marks.launches !== undefined
 						&& ai!.endedLaunches.endedSince(turn.launchId, marks.launches))
 					&& (endings.get(launch.userId) ?? 0) === marks.requester
@@ -4721,10 +4728,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function turnOf(
 		launch: { machineId: string; documentId: string },
 		sessionLaunch: string | undefined,
-	): Promise<{ userId: string; launchId: string } | undefined> {
+	): Promise<{ userId: string; launchId: string; expiresAt: number } | undefined> {
 		let held = sessionLaunch ? await options.ai?.()?.sessionLaunch(sessionLaunch) : undefined;
 		return held && held.machineId === launch.machineId && held.channelId === launch.documentId
-			? { userId: held.userId, launchId: held.launchId }
+			? { userId: held.userId, launchId: held.launchId, expiresAt: held.expiresAt }
 			: undefined;
 	}
 
