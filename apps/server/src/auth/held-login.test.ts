@@ -192,6 +192,48 @@ describe("what a held login serves", () => {
 		expect(await sessions.forWork("U_test", document)).toBeUndefined();
 	});
 
+	it("nothing, once its turn ends or lets go of it while the held login is resolved", async () => {
+		for (let how of ["ends", "moves"] as const) {
+			let { storage, issued, request, clock, options } = await fixture();
+			let running = true;
+			let checking = false;
+			let entered = Promise.withResolvers<void>();
+			let gate = Promise.withResolvers<void>();
+			let sessions = new Sessions(
+				storage,
+				true,
+				clock,
+				options({
+					workRunning: () => running,
+					authorize: async () => {
+						if (checking) {
+							entered.resolve();
+							await gate.promise;
+						}
+						return true;
+					},
+				}),
+			);
+			expect(await sessions.restoreSealed()).toBe(1);
+			let other = await sessions.issue("U_test", { ...grant, accessToken: "ghu_other" });
+			await sessions.rest(issued.id, planning, turn);
+			await sessions.revoke(request);
+			await sessions.end(other.id);
+			checking = true;
+			let asked = sessions.forWork("U_test", { ...document, session: "S_planner" });
+			await entered.promise;
+			checking = false;
+			if (how === "ends") running = false;
+			else {
+				let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+				expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_2" })).toBe(true);
+				await sessions.end(again.id);
+			}
+			gate.resolve();
+			expect({ how, served: await asked }).toEqual({ how, served: undefined });
+		}
+	});
+
 	it("never the session's next turn: the payer's signed-out login goes as it starts on another's", async () => {
 		let { storage, sessions, issued, request, clock } = await fixture();
 		await storage.users.put({ id: "U_owner", login: "hubot", avatarUrl: "", now: clock() });
@@ -285,6 +327,45 @@ describe("signing out everywhere", () => {
 			"everywhere",
 		]);
 		expect(await sessions.forWork("U_test", document)).toBeUndefined();
+	});
+
+	it("takes every login of theirs out at once, before telling anything, and tells their launches once even with no login", async () => {
+		let { storage, issued, request, clock, options } = await fixture();
+		let gate = Promise.withResolvers<void>();
+		let told: string[] = [];
+		let everywhere: string[] = [];
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({
+				onRevoked: async id => {
+					told.push(id);
+					await gate.promise;
+				},
+				onSignedOutEverywhere: async userId => {
+					everywhere.push(userId);
+				},
+			}),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		let second = await sessions.issue("U_test", { ...grant, accessToken: "ghu_second" });
+		let ending = sessions.signOutEverywhere("U_test");
+		while (told.length === 0) await Bun.sleep(1);
+		// The first end is stalled: neither login serves anything meanwhile.
+		expect(sessions.isLive(issued.id)).toBe(false);
+		expect(sessions.isLive(second.id)).toBe(false);
+		expect(await sessions.authenticate(request)).toBeUndefined();
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		expect(everywhere).toEqual(["U_test"]);
+		gate.resolve();
+		expect(await ending).toBe(2);
+		expect(told.toSorted()).toEqual([issued.id, second.id].toSorted());
+		// Someone with no login left at all: what was minted on their word still hears it.
+		await storage.users.put({ id: "U_away", login: "away", avatarUrl: "", now: clock() });
+		expect(await sessions.signOutEverywhere("U_away")).toBe(0);
+		expect(everywhere).toEqual(["U_test", "U_away"]);
+		expect(await storage.sessions.signedOutEverywhereAt("U_away")).toEqual(clock());
 	});
 
 	it("is refused as unavailable past the writer lease, ending nothing", async () => {

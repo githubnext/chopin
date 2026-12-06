@@ -20,6 +20,8 @@ function restored(value: StoredInvestigation): StoredInvestigation {
 
 export class MemoryExperimentStore implements ExperimentStore {
 	#records = new Map<string, StoredInvestigation>();
+	/** When each one's latest attempt was asked for (`attemptAt`). */
+	#attempts = new Map<string, number>();
 	constructor(
 		private options: {
 			exists: (id: string) => boolean;
@@ -82,7 +84,14 @@ export class MemoryExperimentStore implements ExperimentStore {
 			...structuredClone(investigationSchema.parse(record)),
 			...(claim ? { claim: investigationClaimSchema.parse(claim) } : {}),
 		});
+		if (previous?.state === "requested" && value.state === "queued") {
+			this.#attempts.set(value.id, value.updatedAt);
+		}
 		return true;
+	}
+	async attemptAt(id: string) {
+		let at = this.#attempts.get(id);
+		return at === undefined ? undefined : new Date(at);
 	}
 	async publish(
 		value: Investigation,

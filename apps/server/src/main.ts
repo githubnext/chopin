@@ -4432,6 +4432,8 @@ let hostedAuth = registerAuthRoutes(router, {
 	onSessionRevoked: sessionRevoked,
 	onSignedOut: sessionSignedOut,
 	workRunning,
+	// What was minted on their word ends at once, whether or not a login of theirs was left.
+	onSignedOutEverywhere: async userId => experiments?.userEnded(userId),
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
 	writer: () => writerLease.holds(),

@@ -1585,6 +1585,30 @@ describe("a pool machine running a person's Planner", () => {
 		});
 	});
 
+	it("hands out no Planner credential when its requester is signed out everywhere while it is asked for", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, send, sessions, storage } = dispatch;
+		let box = await machine("build-box");
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		// Their sign-in was found and their access checked; then, before the credential is saved, they
+		// are signed out everywhere.
+		let issue = dispatch.planners.issue.bind(dispatch.planners);
+		spyOn(dispatch.planners, "issue").mockImplementation(async (...args) => {
+			await sessions.signOutEverywhere(args[2]);
+			return issue(...args);
+		});
+		let refused = await send("/api/connector/planner", {
+			bearer: box.token,
+			headers: CONNECTOR,
+			body: { document: channel.id },
+		});
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("requester-sign-in-required");
+		let kept = await storage.plannerCredentials.forDocument(box.id, channel.id, new Date());
+		expect(kept).toEqual([]);
+	});
+
 	it("gives a Planner tokens for its requester while it runs there, and none once it is withdrawn", async () => {
 		let { app, minted, revoked } = teamApp();
 		let { machine, visit, channel, send } = await dispatchServer({ app });

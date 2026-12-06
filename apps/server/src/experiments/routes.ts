@@ -217,7 +217,7 @@ import type { ImplementationConnector } from "../tasks/connector";
 import { connectorSchemas } from "./mcp-schema";
 import type { Lease } from "../storage/model";
 import { createHash, randomBytes } from "node:crypto";
-import { GitHubError } from "../github/client";
+import { GitHubError, GitHubTokenError } from "../github/client";
 import { githubAsApp, storedPullRequestRefs } from "../github/as-app";
 import { GitHubPullRequestApi } from "../github/pull-requests";
 import { imagePath } from "../images/format";
@@ -3992,6 +3992,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			requester === undefined
 			|| !await machineMay(machine, "planner-credential", channel.id, requester)
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+		// The credential counts as handed out when their sign-in was found: signing them out
+		// everywhere while the rest of this is checked leaves it handed out before, and refused.
+		let authorizedAt = auth.clock();
 		let session = await auth.sessions.forUser(requester);
 		if (!session) {
 			let user = await auth.storage.users.get(requester);
@@ -4003,7 +4006,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await documentAccess(browser(session), channel.id, true);
 		await auth.machines.seen(machine);
 		let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
-		let issued = await machineRefusal(() => planners.issue(machine, channel.id, requester));
+		let issued = await machineRefusal(() =>
+			planners.issue(machine, channel.id, requester, authorizedAt)
+		).catch((error: unknown) => {
+			if (error instanceof GitHubTokenError && error.terminal) {
+				fail("requester-sign-in-required", error.message);
+			}
+			throw error;
+		});
 		let reset = await auth.storage.channels.plannerReset(channel.id);
 		// Each launch of a backend asks for one, from every release. One asked while nothing attached
 		// is a launch Chopin can count whatever the connector can say of it; one asked while the
@@ -4213,7 +4223,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let repository = investigation.input?.source.repository;
 			if (!repository) return undefined;
 			let starter = investigation.input?.authorizer ?? investigation.requester;
-			if (await signedOutSince(auth.storage, starter, investigation.createdAt)) return undefined;
+			if (await attemptSignedOut(investigation)) return undefined;
 			let held = investigation.connectionId
 				? connections.get(investigation.connectionId)
 				: undefined;
@@ -4241,6 +4251,30 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { startedAt, ...build } = found;
 		if (await signedOutSince(auth.storage, build.starter, startedAt)) return undefined;
 		return { kind: "build", ...build, documentId: document };
+	}
+	/**
+	 * Whether the person an investigation's latest attempt runs for was signed out everywhere at or
+	 * after that attempt was asked for (`attemptAt`; one asked for before it was kept counts from its
+	 * card): a Run after they signed in again is a new attempt, and runs.
+	 */
+	async function attemptSignedOut(investigation: Investigation): Promise<boolean> {
+		let starter = investigation.input?.authorizer ?? investigation.requester;
+		let began = await auth.storage.experiments.attemptAt(investigation.id)
+			?? investigation.createdAt;
+		return signedOutSince(auth.storage, starter, began);
+	}
+	/** Whether a build still under way began before its person was signed out everywhere. */
+	async function buildSignedOut(documentId: string, id: string): Promise<boolean> {
+		let build = await options.implementations?.()?.build(documentId, id);
+		return !!build && await signedOutSince(auth.storage, build.starter, build.startedAt);
+	}
+	/** Why a run its person was signed out everywhere since it began goes no further. */
+	async function signedOutRun(userId: string) {
+		let login = (await auth.storage.users.get(userId))?.login ?? userId;
+		return chopinWords(
+			`@${login} was signed out of Chopin everywhere, so this run goes no further. `
+				+ "Run it again once signed in to start a new attempt.",
+		);
 	}
 	/** Signs launches' MCP tokens; see `mcp-token.ts`. Every deployment has the key it needs. */
 	let mcpTokens: McpTokens | undefined;
@@ -7446,6 +7480,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// from; the sweep frees its slot.
 					fail("invalid-state", error.message);
 				}
+				// A build begun before its person was signed out everywhere goes no further: a claim ends
+				// it, and only its report is still told.
+				let buildId = grant.run?.id ?? (typeof args.id === "string" ? args.id : undefined);
+				if (
+					documentId && buildId && name !== "report_implementation_build"
+					&& await buildSignedOut(documentId, buildId)
+				) {
+					let build = await implementation.build(documentId, buildId);
+					let why = await signedOutRun(build?.starter ?? "");
+					if (name === "claim_implementation_build") {
+						await implementation.refused(documentId, buildId, "forbidden", why);
+					}
+					fail("invalid-state", why);
+				}
 				if (name === "claim_implementation_build") {
 					// The claim checks the machine's slots and work after authorizing it, just before it
 					// commits, and no other admission to the machine runs meanwhile.
@@ -7478,6 +7526,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (!offered || offered.connectionId !== connection.id) fail("connection-forbidden");
 					// A claim made already, its answer lost, carries on; a new one starts nothing on a machine
 					// that drains, nor a teammate's on a machine that no longer takes it.
+					// An attempt asked for before its person was signed out everywhere ends here.
+					if (await attemptSignedOut(offered)) {
+						let why = await signedOutRun(offered.input?.authorizer ?? offered.requester);
+						if (["queued", "running"].includes(offered.state)) {
+							await service.stop(id, "interrupted", why);
+						}
+						fail("invalid-state", why);
+					}
 					if (offered.state === "queued") {
 						if (connection.about?.draining) fail("workspace-busy");
 						if (!await mayTake(connection, offered.documentId)) {
@@ -7547,6 +7603,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					|| grant.run && current.documentId !== grant.run.documentId
 				) fail("connection-forbidden");
 				if (!grant.run) await target(connection, current.documentId);
+				// Its person was signed out everywhere since this attempt was asked for: only its failure
+				// is still told.
+				if (name !== "fail_experiment" && await attemptSignedOut(current)) {
+					fail("invalid-state", await signedOutRun(current.input?.authorizer ?? current.requester));
+				}
 				// A spike's result is only ever its own short report, through submit_spike_result.
 				if (
 					current.spike

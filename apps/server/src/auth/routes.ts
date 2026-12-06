@@ -45,6 +45,8 @@ type Dependencies = {
 	onSignedOut?: (sessionId: string, works: readonly string[]) => Promise<void>;
 	/** Whether the turn a rest on a login was written for still runs (`Sessions`' `workRunning`). */
 	workRunning?: (rest: LoginRest) => boolean;
+	/** A person was signed out everywhere (`Sessions`' `onSignedOutEverywhere`). */
+	onSignedOutEverywhere?: (userId: string) => Promise<void>;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
 	/**
 	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
@@ -262,6 +264,9 @@ export function registerAuthRoutes(
 			await dependencies.onSignedOut?.(id, works);
 		},
 		...(dependencies.workRunning ? { workRunning: dependencies.workRunning } : {}),
+		...(dependencies.onSignedOutEverywhere
+			? { onSignedOutEverywhere: dependencies.onSignedOutEverywhere }
+			: {}),
 		persist: config.local
 			? (id, grant, revision) => local!.persist(id, grant, revision)
 			: undefined,

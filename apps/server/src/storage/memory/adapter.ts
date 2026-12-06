@@ -585,8 +585,10 @@ export class MemoryStorage implements StorageAdapter {
 				this.#deleteSessions([id], now);
 				return { outcome: "deleted" };
 			}
-			this.#sessions.set(id, session({ ...login, signedOutAt: now }));
-			return { outcome: "held", rests, signedOutAt: new Date(now) };
+			// Signed out of already: it stays as that sign-out kept it.
+			let signedOutAt = login.signedOutAt ?? now;
+			this.#sessions.set(id, session({ ...login, signedOutAt }));
+			return { outcome: "held", rests, signedOutAt: new Date(signedOutAt) };
 		},
 		deleteForUser: async (userId, now, lease) => {
 			this.#signOutLease(lease);

@@ -30,6 +30,11 @@ export interface ExperimentStore {
 		assigned?: InvestigationClaim,
 	): Promise<boolean>;
 	/**
+	 * When its latest attempt was asked for: the `updatedAt` of the save that moved it from
+	 * `requested` to `queued` (Run, after a card or a Retry). None before any, or before this was kept.
+	 */
+	attemptAt(id: string): Promise<Date | undefined>;
+	/**
 	 * Save a completed investigation and create its child document in one fenced commit. A record
 	 * that already links a child is returned unchanged; false means the revision changed. A spike
 	 * lands only as its callout and is refused.

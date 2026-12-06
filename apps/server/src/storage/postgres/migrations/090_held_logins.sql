@@ -46,3 +46,7 @@ CREATE TABLE signed_out_everywhere (
 -- before this migration has none, and counts as handed out before any such time.
 ALTER TABLE planner_credentials ADD COLUMN created_at timestamptz;
 ALTER TABLE ai_placeholders ADD COLUMN created_at timestamptz;
+
+-- When each investigation's latest attempt was asked for (Run), which the same time is compared
+-- with; one asked for before this migration counts from when its card was made.
+ALTER TABLE experiments ADD COLUMN attempt_at timestamptz;

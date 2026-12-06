@@ -61,6 +61,20 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 					`;
 					if (!held) return false;
 				}
+				// The person's row orders this with signing them out everywhere: whichever is second sees
+				// the first, and one handed out at or before that time is never stored.
+				if (credential.requester !== undefined) {
+					await transaction`SELECT id FROM users WHERE id = ${credential.requester} FOR SHARE`;
+					let [cut] = await transaction<{ cut: boolean }[]>`
+						SELECT EXISTS (
+							SELECT 1 FROM signed_out_everywhere
+							WHERE user_id = ${credential.requester}
+								AND (${credential.createdAt ?? null}::timestamptz IS NULL
+									OR signed_out_at >= ${credential.createdAt ?? null}::timestamptz)
+						) AS cut
+					`;
+					if (cut!.cut) return false;
+				}
 				await transaction`
 					INSERT INTO planner_credentials (
 						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash, created_at

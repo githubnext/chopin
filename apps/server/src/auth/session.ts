@@ -301,6 +301,11 @@ type SessionOptions = {
 	 */
 	onSignedOut?: (sessionId: string, works: readonly string[]) => Promise<void>;
 	/**
+	 * A person was signed out everywhere: what was minted on their word ends, once, whatever logins
+	 * they had (`Sessions.signOutEverywhere`).
+	 */
+	onSignedOutEverywhere?: (userId: string) => Promise<void>;
+	/**
 	 * Whether the turn a rest was written for still runs, or its files aren't saved: what keeps a login
 	 * signed out of serving it (`forWork`), and its rest from going (`sweep`). Without it, every
 	 * rest's turn counts as running.
@@ -1152,7 +1157,8 @@ export class Sessions {
 			let current = this.#sessions.get(id);
 			if (current?.session.userId !== userId || !this.#rests.get(id)?.some(serves)) continue;
 			let resolved = await this.resolve(id);
-			if (resolved) return resolved;
+			// Its turn may have ended, or let go of it, while it was resolved: then it serves nothing.
+			if (resolved && this.#rests.get(id)?.some(serves)) return resolved;
 		}
 		return undefined;
 	}
@@ -1231,9 +1237,13 @@ export class Sessions {
 	}
 
 	/**
-	 * Signs `userId` out everywhere: every login of theirs ends at once, held or not, and with each
-	 * what rests on it (`SessionEnd` `everywhere`). Past the writer lease, unavailable. Returns how
-	 * many ended.
+	 * Signs `userId` out everywhere, in one write (`SessionStore.deleteForUser`): every login of
+	 * theirs ends at once, held or not, their apps' grants end, and every launch of theirs that started
+	 * by now is refused from then on (`signedOutSince`). Every login of theirs is out of this process
+	 * before anything is told: then what was minted on their word hears it once
+	 * (`onSignedOutEverywhere`), whether or not they had a login, and what rests on each login hears
+	 * it ended (`SessionEnd` `everywhere`), each on its own. Past the writer lease, unavailable.
+	 * Returns how many logins ended.
 	 */
 	async signOutEverywhere(userId: string): Promise<number> {
 		let fence = this.#fence();
@@ -1242,15 +1252,33 @@ export class Sessions {
 		for (let current of this.#sessions.values()) {
 			if (current.session.userId === userId) ids.add(current.session.id);
 		}
-		// Storage keeps none of them now: each ends here too, whatever ending another one says.
 		for (let id of ids) {
-			await this.#endStored(id, { userId, because: "everywhere" }).catch(error =>
+			let current = this.#sessions.get(id);
+			this.#sessions.delete(id);
+			this.#unvetted.delete(id);
+			this.#vetWaits.delete(id);
+			this.#forget(id);
+			if (!current) continue;
+			this.#revokeAtGitHub(current, "everywhere");
+			this.#options.invalidate?.(current.accessToken);
+		}
+		let told = (what: string, telling: () => Promise<unknown> | undefined) =>
+			Promise.resolve().then(telling).catch(error =>
 				console.error(
-					`[sessions] a sign-in ${id.slice(0, 8)}… signed out everywhere ended with an error -`,
+					`[sessions] ${what} signed out everywhere could not be told -`,
 					error instanceof Error ? error.message : String(error),
 				)
 			);
-		}
+		await told("a person", () => this.#options.onSignedOutEverywhere?.(userId));
+		// Storage keeps none of them now: each ends here too, whatever ending another one says.
+		await Promise.all(
+			[...ids].map(id =>
+				told(
+					`a sign-in ${id.slice(0, 8)}…`,
+					() => this.#deleteRegistry(id, { userId, because: "everywhere" }, true),
+				)
+			),
+		);
 		return ids.size;
 	}
 

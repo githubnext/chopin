@@ -1031,8 +1031,8 @@ export class PostgresStorage implements StorageAdapter {
 			this.#run("sign out of a login session", () =>
 				this.#sql.begin(async transaction => {
 					await this.#signOutLease(transaction, lease);
-					let [login] = await transaction<{ id: string }[]>`
-					SELECT id FROM web_sessions WHERE id = ${id} FOR UPDATE
+					let [login] = await transaction<{ id: string; signedOutAt: Timestamp | null }[]>`
+					SELECT id, signed_out_at AS "signedOutAt" FROM web_sessions WHERE id = ${id} FOR UPDATE
 				`;
 					if (!login) return { outcome: "missing" as const };
 					// The apps it approved are disconnected in the same write, whichever way it goes, and an
@@ -1051,6 +1051,14 @@ export class PostgresStorage implements StorageAdapter {
 					if (rests.length === 0) {
 						await this.#deleteSessions(transaction, [id]);
 						return { outcome: "deleted" as const };
+					}
+					// Signed out of already: it stays as that sign-out kept it.
+					if (login.signedOutAt !== null) {
+						return {
+							outcome: "held" as const,
+							rests: rests.map(loginRest),
+							signedOutAt: new Date(login.signedOutAt),
+						};
 					}
 					// An earlier release reads only the cookie's columns: it never restores this login.
 					await transaction`
