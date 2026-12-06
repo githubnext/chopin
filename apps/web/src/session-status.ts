@@ -24,7 +24,7 @@ export type SessionState =
 	| { kind: "no-machine"; os: Os }
 	| { kind: "no-machine-of-size"; os: Os }
 	| { kind: "failed-after-retries"; reason?: string }
-	| { kind: "breaker-open" }
+	| { kind: "breaker-open"; os?: Os }
 	| { kind: "reconnecting" }
 	| { kind: "no-capable"; missing: string }
 	| { kind: "unplaced" };
@@ -142,13 +142,22 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				action: "retry",
 			};
 		case "breaker-open":
-			return {
-				tone: "warning",
-				glyph: "warning",
-				text: "No session can start right now",
-				next:
-					"Several in a row failed to start, so Chopin paused new starts. It tries again by itself.",
-			};
+			return state.os
+				? {
+					tone: "warning",
+					glyph: "warning",
+					text: `${OS_NAME[state.os]} sessions are temporarily unavailable`,
+					next: `Several ${
+						OS_NAME[state.os]
+					} sessions in a row failed to start, so Chopin paused new ones. It tries again by itself.`,
+				}
+				: {
+					tone: "warning",
+					glyph: "warning",
+					text: "No session can start right now",
+					next:
+						"Several in a row failed to start, so Chopin paused new starts. It tries again by itself.",
+				};
 		case "reconnecting":
 			return {
 				tone: "neutral",
@@ -277,7 +286,7 @@ export function plannerSessionState({ planner, runner }: SessionFacts): SessionS
 		return reason ? { kind: "failed-after-retries", reason } : { kind: "failed-after-retries" };
 	}
 	if (code === "pool-start-paused" || runner?.reason === "pool-start-paused") {
-		return { kind: "breaker-open" };
+		return runner ? { kind: "breaker-open", os: runner.os } : { kind: "breaker-open" };
 	}
 	let placing = placementState(runner);
 	// Nothing of its kind to run on is what needs someone; otherwise a move says why it starts again.
@@ -307,7 +316,7 @@ export function placementState(runner: SessionFacts["runner"]): SessionState | u
 		if (runner.reason === "no-machine-of-size") {
 			return { kind: "no-machine-of-size", os: runner.os };
 		}
-		if (runner.reason === "pool-start-paused") return { kind: "breaker-open" };
+		if (runner.reason === "pool-start-paused") return { kind: "breaker-open", os: runner.os };
 		return runner.position === undefined
 			? { kind: "starting" }
 			: { kind: "waiting", position: runner.position };
