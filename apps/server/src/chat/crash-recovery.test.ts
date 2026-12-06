@@ -789,6 +789,78 @@ test("a message sent while nothing ran, where nothing keeps rows, runs, but isn'
 	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
 });
 
+/** An owner binding as the harness's, whose recheck says `valid`. */
+function ownerBinding(h: Recorded, valid: () => boolean) {
+	return {
+		ownerSessionId: "session",
+		ownerGeneration: 1,
+		credentialRevision: 1,
+		repository: h.context.repository,
+		signal: new AbortController().signal,
+		revalidate: async () => valid(),
+		release() {},
+	};
+}
+
+test("a message whose turn finds no owner because its process began stopping as the turn opened waits in line again, sent nothing, and the next process starts it once", async () => {
+	let h = recorded();
+	// The process begins stopping as the turn opens, and serves no login for new work from then on.
+	h.context.activeOwner = async () => {
+		Chat.holdStarts();
+		return undefined;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.text).toBe(
+		"A restart interrupted this reply, so @ana's message waits to be answered again.",
+	);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.holdStarts(false);
+
+	let next = await killed(h);
+	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
+	next.emit("session.idle");
+	await until(() => !next.chat.busy);
+	Chat.resume(next.context);
+	await Bun.sleep(5);
+	expect(next.prompts).toHaveLength(1);
+});
+
+test("a message whose turn's session fails its last check because its process began stopping as it opened waits in line again, sent nothing", async () => {
+	let h = recorded();
+	let stopping = false;
+	h.context.activeOwner = async () => ownerBinding(h, () => !stopping) as never;
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		let opened = await open(...args);
+		stopping = true;
+		Chat.holdStarts();
+		return opened;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+});
+
+test("a message whose turn finds no owner while its process keeps running fails with Retry, as before", async () => {
+	let h = recorded();
+	h.context.activeOwner = async () => undefined;
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.queue).toEqual([]);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBe(
+		h.chat.entries.find(entry => entry.text === "write the plan")!.id,
+	);
+});
+
 test("a thread's reply copied into Chat with a call still running is the thread's to call cut off, not Chat's", () => {
 	let chat = Chat.restore([
 		{ id: "m", author: { kind: "member", handle: "ana" }, text: "plan it", ts: 1 },
@@ -802,4 +874,26 @@ test("a thread's reply copied into Chat with a call still running is the thread'
 		},
 	] as Wire.Entry[]);
 	expect(chat.entries.some(entry => entry.text === Chat.RESTART_INTERRUPTED)).toBe(false);
+});
+
+test("a message to a machine's Planner whose turn finds no owner because its process began stopping as the turn opened waits in line again: the machine was sent nothing", async () => {
+	let h = recorded();
+	h.context.config.harness = "remote";
+	h.context.activeOwner = async () => {
+		Chat.holdStarts();
+		return undefined;
+	};
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => !h.chat.busy);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.holdStarts(false);
+
+	let next = await killed(h);
+	next.context.config.harness = "remote";
+	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain("write the plan");
 });

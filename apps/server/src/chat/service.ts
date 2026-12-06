@@ -28,7 +28,7 @@ import type { ToolImage } from "./images";
 
 import { ulid } from "@chopin/dialect";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
-import { ChopinTurnError } from "../harness/turn-errors";
+import { ChopinTurnError, OwnerRecheckFailed } from "../harness/turn-errors";
 
 import { PLANNER_TOOL_NAMES } from "../harness/tool-names";
 import type {
@@ -863,10 +863,11 @@ function recoveryOf(context: Room, entry: MemberEntry): Recovery["kind"] | undef
  * Sends the person's message whose reply a restart cut off back to wait in line, at the place it
  * was sent, with a record that the next process picks it up once (`Recovery`): its row first, then
  * its entry, which the turn's own save commits with the cut's notice (`notice`). Not when a restart
- * already sent it back once, when its line is closed, or when it cannot be picked up safely. Says
- * whether it did.
+ * already sent it back once, when its line is closed, or when it cannot be picked up safely. One
+ * whose prompt never went out (`unsent`) changed nothing, on any harness, and runs again as at
+ * first. Says whether it did.
  */
-async function requeueCut(context: Room, notice: string): Promise<boolean> {
+async function requeueCut(context: Room, notice: string, unsent = false): Promise<boolean> {
 	let { chat, room, server } = context;
 	let request = chat.activeRequest;
 	if (!request || chat.lineClosed) return false;
@@ -874,7 +875,8 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 	if (!entry || entry.author.kind !== "member" || (entry.recovery?.attempts ?? 0) >= 1) {
 		return false;
 	}
-	let kind = recoveryOf(context, entry);
+	// A turn that sent nothing changed nothing, whatever its harness: it runs again as at first.
+	let kind = unsent ? "retry" : recoveryOf(context, entry);
 	if (!kind) return false;
 	let item: Queued = {
 		entry: entry.id,
@@ -892,6 +894,7 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 		console.error("[chat] could not send a message a restart cut off back to wait in line:", err);
 		return false;
 	}
+	if (unsent) delete entry.turnWrote;
 	let since = entry.turnRunning
 		?? (chat.turn && chat.turn.entryOffset > 0
 			? chat.entries[chat.turn.entryOffset - 1]?.id
@@ -5071,7 +5074,7 @@ async function repositorySession(
 			|| binding.repository.id !== repository.id
 			|| chat.lifecycle !== lifecycle || chat.openingOwner !== openingOwner
 		) {
-			throw new PlannerOwnerUnavailableError(
+			throw new OwnerChangedWhileOpening(
 				`${PLANNER_NAME}'s owner changed while opening. Try again.`,
 			);
 		}
@@ -5157,8 +5160,14 @@ async function repositorySession(
 			if (binding.signal.aborted) {
 				throw new PlannerOwnerUnavailableError("Chopin's owner is unavailable");
 			}
-			// A session refused for whoever caused the turn says why, in their name.
 			let cause = (result.error as { cause?: unknown }).cause;
+			// The binding failed its recheck as the session began to open: as the check below.
+			if (cause instanceof OwnerRecheckFailed) {
+				throw new OwnerChangedWhileOpening(
+					`${PLANNER_NAME}'s session changed while opening. Try again.`,
+				);
+			}
+			// A session refused for whoever caused the turn says why, in their name.
 			let code = (cause as { code?: unknown } | undefined)?.code;
 			if (
 				cause instanceof Error
@@ -5172,7 +5181,7 @@ async function repositorySession(
 			chat.lifecycle !== lifecycle || chat.openingOwner !== openingOwner
 			|| binding.signal.aborted || !await binding.revalidate()
 		) {
-			throw new PlannerOwnerUnavailableError(
+			throw new OwnerChangedWhileOpening(
 				`${PLANNER_NAME}'s session changed while opening. Try again.`,
 			);
 		}
@@ -5258,6 +5267,9 @@ function claimant(context: Room): string | undefined {
 }
 
 class PlannerOwnerUnavailableError extends ChopinTurnError {}
+
+/** The owner, or its binding, changed between the turn's checks while its session opened. */
+class OwnerChangedWhileOpening extends PlannerOwnerUnavailableError {}
 
 /**
  * The channel's Planner owner, claimed for the claimant when it has none.
@@ -5620,27 +5632,45 @@ async function run(
 		// their fresh sessions are told what the room said in their instructions instead.
 		let command = jobTurn || reader ? undefined : commandReference(references);
 		await context.sessionForks?.load?.();
-		let opening = repositorySession(
-			context,
-			claimantSessionId,
-			member?.entryId,
-			references,
-			!!member?.retry,
-			!jobTurn && command === undefined,
-			adopted?.handed.sessionId,
-			turnController.signal,
-		);
-		// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
-		// open beside the next turn's.
-		void opening.then(late => {
-			if (!giveUp.done) return;
-			if (chat.agent === late.session) chat.agent = undefined;
-			late.binding.release();
-			return late.session.destroy();
-		}, () => {}).catch(err =>
-			console.error("[chat] could not end a session that opened late:", err)
-		);
-		let { bootstrap, ...repositoryOpened } = await untilStopped(giveUp, opening);
+		let openSession = () => {
+			let opening = repositorySession(
+				context,
+				claimantSessionId,
+				member?.entryId,
+				references,
+				!!member?.retry,
+				!jobTurn && command === undefined,
+				adopted?.handed.sessionId,
+				turnController.signal,
+			);
+			// A session that opens only after the turn gave up on it is nobody's: it is ended, never left
+			// open beside the next turn's.
+			void opening.then(late => {
+				if (!giveUp.done) return;
+				if (chat.agent === late.session) chat.agent = undefined;
+				late.binding.release();
+				return late.session.destroy();
+			}, () => {}).catch(err =>
+				console.error("[chat] could not end a session that opened late:", err)
+			);
+			return untilStopped(giveUp, opening);
+		};
+		let lifecycle = chat.lifecycle;
+		let sessionOpened: Awaited<ReturnType<typeof openSession>>;
+		try {
+			sessionOpened = await openSession();
+		} catch (err) {
+			// An owner or session that changed while the session opened is a race, not a refusal: the
+			// turn opens once more, every check made again. Not once the Chat was reset or closed, the
+			// turn was stopped or given up on, or the process began stopping, which opens nothing new;
+			// and not for a background job, which waits for its owner to be available again instead.
+			if (
+				!(err instanceof OwnerChangedWhileOpening) || jobTurn || startsHeld || chat.closed
+				|| chat.lifecycle !== lifecycle || turnController.signal.aborted || giveUp.done
+			) throw err;
+			sessionOpened = await openSession();
+		}
+		let { bootstrap, ...repositoryOpened } = sessionOpened;
 		opened = repositoryOpened;
 		// Given once, with the session's first prompt.
 		let withBootstrap = (text: string) => {
@@ -5865,6 +5895,10 @@ async function run(
 				console.error("[chat] could not give back an unsent turn's thread notes:", error)
 			);
 		}
+		// A turn whose owner or session could not be had because this process began stopping as it
+		// opened sent nothing: the restart cut it off before it began, as it cuts a running turn.
+		let cut = chat.restartCut
+			|| (startsHeld && !sendStarted && err instanceof PlannerOwnerUnavailableError);
 		// A job that gave way to a person's turn did not fail: it runs again later.
 		if (!jobTurn?.preempted) console.error("[chat] turn failed:", loggedFailure(err));
 		// A stop the room asked for is not a failure; an interruption is.
@@ -5872,7 +5906,7 @@ async function run(
 		turnController.abort();
 		if (jobTurn) {
 			// A restart's cut takes nothing from the job: it runs again later, its attempts unspent.
-			outcome = chat.restartCut && startsHeld && !chat.closed
+			outcome = cut && startsHeld && !chat.closed
 				? PREEMPTED
 				: chat.closed
 				? { status: "failed", reason: DOCUMENT_CLOSED }
@@ -5903,8 +5937,8 @@ async function run(
 			let notice = ulid();
 			// A person's message a restart cut off waits in line again, in the same commit as the notice,
 			// for the next process to pick up; one that cannot says so, and offers Retry.
-			let requeued = chat.restartCut && startsHeld && member && !member.orchestrated
-				&& await requeueCut(context, notice);
+			let requeued = cut && startsHeld && member && !member.orchestrated
+				&& await requeueCut(context, notice, !sendStarted && !adopted);
 			if (requeued) {
 				let { request: _request, ...waits } = failure;
 				failure = waits;
