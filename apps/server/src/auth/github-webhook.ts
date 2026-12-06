@@ -25,6 +25,7 @@ export const WEBHOOK_READS_AT_ONCE = 8;
 export const WEBHOOK_DELIVERY_KEPT_MS = 7 * 24 * 60 * 60 * 1_000;
 
 const SIGNATURE = /^sha256=([0-9a-f]{64})$/i;
+const COMMIT = /^[0-9a-f]{40}$/;
 const EVENT = /^[a-z_]{1,64}$/;
 const DELIVERY = /^[A-Za-z0-9-]{1,100}$/;
 
@@ -46,7 +47,10 @@ type Dependencies = {
 	 * bases are built again. Resolves once they are asked for, with how many; `undefined` where base
 	 * builds are off.
 	 */
-	onBaseChanged?: (repository: { id: string; owner: string; name: string }) => Promise<
+	onBaseChanged?: (
+		repository: { id: string; owner: string; name: string },
+		head: string,
+	) => Promise<
 		number | undefined
 	>;
 	/** `WEBHOOK_READ_MS` and `WEBHOOK_ANSWER_MS`, unless given. */
@@ -137,6 +141,8 @@ export const PUSH_COMMITS_LISTED = 2048;
 /** A push GitHub delivered, as `basePush` reads it. */
 export type BasePush = {
 	repository: { id: string; owner: string; name: string };
+	/** The commit the branch points at after the push (`after`), from the signed body. */
+	head: string;
 	/** Whether it changes what the repository's bases are made from, as far as the delivery says. */
 	changesBase: boolean;
 };
@@ -156,15 +162,21 @@ export function basePush(body: Uint8Array): BasePush | undefined {
 		return undefined;
 	}
 	if (!payload || typeof payload !== "object") return undefined;
-	let { ref, deleted, forced, created, commits, repository } = payload as Record<string, unknown>;
-	if (typeof ref !== "string" || !repository || typeof repository !== "object") return undefined;
+	let { ref, after, deleted, forced, created, commits, repository } = payload as Record<
+		string,
+		unknown
+	>;
+	if (
+		typeof ref !== "string" || typeof after !== "string" || !COMMIT.test(after) || !repository
+		|| typeof repository !== "object"
+	) return undefined;
 	let { node_id: id, name, owner, default_branch: branch } = repository as Record<string, unknown>;
 	let login = owner && typeof owner === "object" ? (owner as { login?: unknown }).login : undefined;
 	if (
 		typeof id !== "string" || !id || typeof name !== "string" || !name || typeof login !== "string"
 		|| !login || typeof branch !== "string" || !branch
 	) return undefined;
-	let found = { repository: { id, owner: login, name } };
+	let found = { repository: { id, owner: login, name }, head: after };
 	if (deleted === true || ref !== `refs/heads/${branch}`) return { ...found, changesBase: false };
 	if (
 		forced === true || created === true || !Array.isArray(commits)
@@ -196,6 +208,8 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 	let readMs = dependencies.readMs ?? WEBHOOK_READ_MS;
 	let answerMs = dependencies.answerMs ?? WEBHOOK_ANSWER_MS;
 	let reading = 0;
+	/** Verified pushes being acted on; one more is answered 503 untaken. */
+	let pushing = 0;
 
 	/**
 	 * GitHub's word that `person` revoked the App, which Chopin couldn't confirm as asked at `at`
@@ -310,20 +324,22 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 	 * A verified `push` delivery: a push that changed what a repository's bases are made from builds
 	 * them again, on the writer, which holds the builds. Anything else is answered and ignored.
 	 */
-	async function pushed(body: Uint8Array): Promise<Response> {
-		let push = basePush(body);
-		if (!push?.changesBase || !dependencies.onBaseChanged) return json({ result: "ignored" }, 202);
-		if (dependencies.writer?.() === false) {
-			return json({ error: "this process no longer holds the writer lease" }, 503, {
-				"retry-after": "1",
-			});
-		}
+	async function pushed(push: BasePush, onBaseChanged: NonNullable<Dependencies["onBaseChanged"]>) {
 		try {
-			let asked = await dependencies.onBaseChanged(push.repository);
+			let asked = await onBaseChanged(push.repository, push.head);
 			return json({ result: asked ? "rebuilding" : "ignored" }, 202);
-		} catch {
-			console.error("[github] could not ask for a repository's bases after a push");
-			return json({ error: "delivery failed" }, 500);
+		} catch (err) {
+			let answerless = unavailable(err);
+			console.error(
+				`[github] could not ask for a repository's bases after a push - ${
+					answerless ? "storage is unavailable" : "it failed"
+				}`,
+			);
+			return json(
+				{ error: answerless ? "unavailable" : "delivery failed" },
+				answerless ? 503 : 500,
+				answerless ? { "retry-after": "1" } : {},
+			);
 		}
 	}
 
@@ -353,12 +369,29 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 		if (!signedBy(secret, body, signature)) {
 			return json({ error: "signature does not match" }, 401);
 		}
-		if (event === "push") return await pushed(body);
-		let person = event === "github_app_authorization" ? revokedBy(body) : undefined;
-		if (!person) return json({ result: "ignored" }, 202);
 		// What it has come to once the delivery is taken, which the answer then says.
 		let taking = { recorded: false };
-		let acting = act(person, delivery, taking);
+		let acting: Promise<Response>;
+		if (event === "push") {
+			let push = basePush(body);
+			let onBaseChanged = dependencies.onBaseChanged;
+			if (!push?.changesBase || !onBaseChanged) return json({ result: "ignored" }, 202);
+			// The builds are the writer's.
+			if (dependencies.writer?.() === false) {
+				return json({ error: "this process no longer holds the writer lease" }, 503, {
+					"retry-after": "1",
+				});
+			}
+			if (pushing >= WEBHOOK_READS_AT_ONCE) {
+				return json({ error: "too many deliveries at once" }, 503, { "retry-after": "1" });
+			}
+			pushing++;
+			acting = pushed(push, onBaseChanged).finally(() => pushing--);
+		} else {
+			let person = event === "github_app_authorization" ? revokedBy(body) : undefined;
+			if (!person) return json({ result: "ignored" }, 202);
+			acting = act(person, delivery, taking);
+		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let answer = await Promise.race([
 			acting,

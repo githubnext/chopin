@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 
 import {
 	attestedBase,
+	BASE_PUSH_EVERY_MS,
 	BASE_REFRESH_MS,
 	BASE_RETRY_MS,
 	BaseBuilds,
@@ -279,45 +280,100 @@ describe("the base builds Chopin wants", () => {
 		expect(await wanted.request(KEY, REPOSITORY, "doc-2")).toEqual({ building: true });
 	});
 
-	test("builds a fresh base again after a change, while the current one serves, and once more after a build that began before it", async () => {
+	/** A push's head commit: the default branch after it. */
+	let head = (n: number) => n.toString(16).padStart(40, "0");
+
+	test("builds a fresh base again after a push, while the current one serves, and once more after a build that began before it", async () => {
 		let fresh = recorded(NOW - 1);
-		let { wanted } = builds([fresh]);
+		let { wanted, clock } = builds([fresh]);
 		// A day hasn't passed, so a Planner's ask builds nothing.
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({
 			base: fresh,
 			building: false,
 		});
-		wanted.rebuild(KEY, REPOSITORY);
+		expect(wanted.rebuild(KEY, REPOSITORY, head(1))).toBe(true);
 		expect(wanted.waiting().map(wait => wait.key)).toEqual([KEY]);
-		// More changes before a builder takes it build the same, latest commit once.
-		wanted.rebuild(KEY, { owner: "octo-org", name: "renamed" });
+		// More pushes before a builder takes it build the same, latest commit once.
+		expect(wanted.rebuild(KEY, { owner: "octo-org", name: "renamed" }, head(2))).toBe(true);
 		expect(wanted.waiting().map(wait => wait.repository.name)).toEqual(["renamed"]);
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ base: fresh, building: true });
-		wanted.take(wanted.waiting()[0]!, "lease-1");
-		// A change while it builds may come after the commit it builds: one more build follows it.
-		wanted.rebuild(KEY, REPOSITORY);
-		wanted.rebuild(KEY, REPOSITORY);
+		let wait = wanted.waiting()[0]!;
+		wanted.take(wait, "lease-1", wait.pushes);
+		// A push while it builds may come after the commit it builds: one more build follows it, no
+		// sooner than 15 minutes after the last a push asked for.
+		wanted.rebuild(KEY, REPOSITORY, head(3));
+		wanted.rebuild(KEY, REPOSITORY, head(4));
 		expect(wanted.waiting()).toEqual([]);
 		wanted.ended("lease-1", "recorded");
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting().map(wait => [wait.key, [...wait.documents]])).toEqual([[KEY, []]]);
-		wanted.take(wanted.waiting()[0]!, "lease-2");
+		let next = wanted.waiting()[0]!;
+		wanted.take(next, "lease-2", next.pushes);
 		wanted.ended("lease-2", "recorded");
+		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toEqual([]);
 	});
 
-	test("tries a build that left no base again at once after a change, and follows one that fails after a change with another", async () => {
+	test("builds nothing more for a push delivered again: waiting, after a builder took it, after it built, or after it failed", async () => {
+		let { wanted, clock } = builds();
+		expect(wanted.rebuild(KEY, REPOSITORY, head(1))).toBe(true);
+		expect(wanted.rebuild(KEY, REPOSITORY, head(1))).toBe(false);
+		let wait = wanted.waiting()[0]!;
+		wanted.take(wait, "lease-1", wait.pushes);
+		expect(wanted.rebuild(KEY, REPOSITORY, head(1))).toBe(false);
+		wanted.ended("lease-1", "none");
+		clock.now += BASE_PUSH_EVERY_MS;
+		// Delivered again after the build failed, it neither builds nor lifts the hour's wait.
+		expect(wanted.rebuild(KEY, REPOSITORY, head(1))).toBe(false);
+		expect(wanted.waiting()).toEqual([]);
+		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
+	});
+
+	test("starts a build pushes ask for at most once every 15 minutes, with every push between built together", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, head(1));
+		let first = wanted.waiting()[0]!;
+		wanted.take(first, "lease-1", first.pushes);
+		wanted.ended("lease-1", "recorded");
+		clock.now += 60_000;
+		wanted.rebuild(KEY, REPOSITORY, head(2));
+		wanted.rebuild(KEY, REPOSITORY, head(3));
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += BASE_PUSH_EVERY_MS - 60_000 - 1;
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += 1;
+		expect(wanted.waiting()).toHaveLength(1);
+	});
+
+	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, head(1));
+		let wait = wanted.waiting()[0]!;
+		// The builder reads the default branch's head, then a push arrives before it takes the build.
+		let pushes = wait.pushes;
+		wanted.rebuild(KEY, REPOSITORY, head(2));
+		wanted.take(wait, "lease-1", pushes);
+		wanted.ended("lease-1", "recorded");
+		clock.now += BASE_PUSH_EVERY_MS;
+		expect(wanted.waiting()).toHaveLength(1);
+	});
+
+	test("tries a build that left no base again after a push, and follows one that fails after a push with another", async () => {
 		let { wanted, clock } = builds();
 		await wanted.request(KEY, REPOSITORY, "doc-1");
 		wanted.take(wanted.waiting()[0]!, "lease-1");
 		wanted.ended("lease-1", "none");
 		clock.now += 1;
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
-		// The change may be the fix: no hour's wait.
-		wanted.rebuild(KEY, REPOSITORY);
+		// The push may be the fix: no hour's wait.
+		wanted.rebuild(KEY, REPOSITORY, head(1));
 		expect(wanted.waiting()).toHaveLength(1);
-		wanted.take(wanted.waiting()[0]!, "lease-2");
-		wanted.rebuild(KEY, REPOSITORY);
+		let wait = wanted.waiting()[0]!;
+		wanted.take(wait, "lease-2", wait.pushes);
+		wanted.rebuild(KEY, REPOSITORY, head(2));
 		wanted.ended("lease-2", "none");
+		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toHaveLength(1);
 	});
 

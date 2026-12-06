@@ -69,7 +69,10 @@ type Dependencies = {
 	/** A person signed in in this process: work that waited for their sign-in can go on. */
 	onSignedIn?: (userId: string) => void;
 	/** A push changed what a repository's bases are made from: see `registerGitHubWebhook`. */
-	onBaseChanged?: (repository: { id: string; owner: string; name: string }) => Promise<
+	onBaseChanged?: (
+		repository: { id: string; owner: string; name: string },
+		head: string,
+	) => Promise<
 		number | undefined
 	>;
 	/**

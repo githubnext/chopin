@@ -917,6 +917,78 @@ describe("a push to the GitHub App's webhook", () => {
 		expect(asked).toEqual([SCORE]);
 	});
 
+	it("passes the push's head commit on, and ignores a delivery without one", async () => {
+		let heads: string[] = [];
+		let storage = new MemoryStorage();
+		let router = new Router();
+		registerGitHubWebhook(router, {
+			secret: SECRET,
+			storage,
+			sessions: new Sessions(storage, true),
+			clock: () => new Date(),
+			onBaseChanged: async (_repository, head) => {
+				heads.push(head);
+				return 1;
+			},
+		});
+		let deliver = async (payload: unknown) => {
+			let body = JSON.stringify(payload);
+			return (await router.handle(
+				new Request(`${ORIGIN}/api/github/webhook`, {
+					method: "POST",
+					headers: {
+						"x-github-event": "push",
+						"x-github-delivery": DELIVERY,
+						"x-hub-signature-256": signature(body),
+					},
+					body,
+				}),
+			))!.status;
+		};
+		expect(await deliver(push())).toBe(202);
+		expect(await deliver(push({ after: "not-a-commit" }))).toBe(202);
+		expect(heads).toEqual(["b".repeat(40)]);
+	});
+
+	it("answers within GitHub's wait, asking again to come back, when storage is slow or unavailable", async () => {
+		let storage = new MemoryStorage();
+		let router = new Router();
+		let slow = Promise.withResolvers<number>();
+		let unavailable = false;
+		registerGitHubWebhook(router, {
+			secret: SECRET,
+			storage,
+			sessions: new Sessions(storage, true),
+			clock: () => new Date(),
+			answerMs: 50,
+			onBaseChanged: async () => {
+				if (unavailable) throw new StorageError("unavailable", "read the bases asked for");
+				return await slow.promise;
+			},
+		});
+		let deliver = async () => {
+			let body = JSON.stringify(push());
+			let response = (await router.handle(
+				new Request(`${ORIGIN}/api/github/webhook`, {
+					method: "POST",
+					headers: {
+						"x-github-event": "push",
+						"x-github-delivery": DELIVERY,
+						"x-hub-signature-256": signature(body),
+					},
+					body,
+				}),
+			))!;
+			return { status: response.status, retry: response.headers.get("retry-after") };
+		};
+		let started = performance.now();
+		expect(await deliver()).toEqual({ status: 503, retry: "1" });
+		expect(performance.now() - started).toBeLessThan(1_000);
+		slow.resolve(1);
+		unavailable = true;
+		expect(await deliver()).toEqual({ status: 503, retry: "1" });
+	});
+
 	it("answers 503 to come back, asking for nothing, on a process that no longer holds the writer lease", async () => {
 		let { asked, deliver, writer } = pushes();
 		writer.is = false;

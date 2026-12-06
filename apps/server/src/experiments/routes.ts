@@ -6576,18 +6576,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Planner asked for in the last 7 days is built again (`BaseBuilds.rebuild`), the current one
 	 * serving meanwhile. Resolves with how many; `undefined` where base builds are off.
 	 */
-	async function rebuildBases(repository: { id: string; owner: string; name: string }) {
+	async function rebuildBases(
+		repository: { id: string; owner: string; name: string },
+		head: string,
+	) {
 		if (!baseBuilds) return undefined;
 		let since = new Date(auth.clock().getTime() - BASE_ACTIVE_MS);
 		let asks = await auth.storage.machines.baseAsks(since, repository.id);
+		let asked = 0;
 		for (let ask of asks) {
-			baseBuilds.rebuild(
+			let built = baseBuilds.rebuild(
 				{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
 				{ owner: repository.owner, name: repository.name },
+				head,
 			);
+			if (built) asked++;
 		}
-		if (asks.length) connections.wakePool();
-		return asks.length;
+		if (asked) connections.wakePool();
+		return asked;
 	}
 	/**
 	 * Once an hour at most: each base a Planner asked for in the last 7 days is built again once it is
@@ -6787,6 +6793,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (builderOf(runnerOf(machine.id)) !== undefined) return undefined;
 			return baseBuilds!.waiting().find(value => buildsFor(machine, value.key));
 		});
+		// A push while the head is read may come after it: its build follows this one (`take`).
+		let pushes = offered?.pushes ?? 0;
 		let commit = offered && await baseCommit(offered);
 		if (offered && !commit) baseBuilds!.unbuildable(offered);
 		let lease = await connections.locked("pool", async () => {
@@ -6813,7 +6821,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				leasingBuilders.delete(record.id);
 			}
 			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
-			baseBuilds!.take(wait, record.id);
+			baseBuilds!.take(wait, record.id, pushes);
 			// As storage keeps it, its times those of the step that leased it.
 			let leased = await auth.storage.machines.builderLease(record.id);
 			if (!leased) return undefined;
