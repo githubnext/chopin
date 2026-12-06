@@ -670,7 +670,7 @@ The snapshot engine seals each saved point's manifest, the list of what it saved
 
 Turn snapshot images and encryption on together, before Planners save files. A Planner's saved files are sealed, or not, as encryption was when its chain started. After you turn encryption on, a Planner whose files were saved without it can't restore them; after you turn it off, neither can one whose files were sealed. Its wake answers `409 snapshot-encryption-changed`, and Chat says so once. Reset the Planner to start again from the repository's base, or turn encryption back the way it was.
 
-Each repository has a base key too, which its starting images (bases) are sealed under. Chopin hands it to the repository's builder, which makes the base, and to the pool machines that run the repository's Planners, which read it, never to another repository's. It is bound to the repository's ID and to a deployment ID that Chopin makes once, at random, and keeps in its database. Restoring the database restores the deployment ID. A backup of the wrapping key opens nothing without the database, and the database opens nothing without the wrapping key. If the database keeps snapshot keys but its deployment ID is gone, as after a partial restore, Chopin refuses to start and says to restore `snapshot_deployment` from the same backup.
+Each repository has a base key too, which its starting images (bases) are sealed under. Chopin hands it to the repository's builder, which makes the base, and to the pool machines that run the repository's Planners, which read it, never to another repository's. It is bound to the repository's ID and to a deployment ID that Chopin makes once, at random, and keeps in its database. Restoring the database restores the deployment ID. A backup of the wrapping key opens nothing without the database, and the database opens nothing without the wrapping key. If the database keeps base keys but its deployment ID is gone, as after a partial restore, Chopin refuses to start and says to restore `snapshot_deployment` from the same backup. Documents' keys aren't bound to the deployment ID, so a database that kept only documents' keys before base keys existed starts, and gets its ID with its next key.
 
 > [!CAUTION]
 > If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
@@ -712,14 +712,16 @@ To rotate the wrapping key:
      ```
 
      In Docker, give the new file to UID `1000` again. Set `SNAPSHOT_PREVIOUS_KEY_FILE=/etc/chopin/snapshot-keys/key.previous`, keep `SNAPSHOT_KEY_FILE` as it is, and deploy. Chopin refuses to start if the two files hold the same secret, as they would if the new secret overwrote the old one.
-2. Wait while Chopin rewraps every key under the new one: up to 500 keys every 5 minutes, in the server that holds the writer lease, so 10,000 keys take about 100 minutes. No data key changes, so no saved file is lost.
-3. Confirm that no key is left under the old one. Run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
+2. Wait while Chopin rewraps every key under the new one, documents' keys first and then repositories' base keys: up to 500 keys of both kinds together every 5 minutes, in the server that holds the writer lease, so 10,000 keys take about 100 minutes. No key itself changes, so no saved file or base is lost.
+3. Confirm that no key of either kind is left under the old one. Run this query against Chopin's database, such as with `psql "$DATABASE_URL"`:
 
    ```sql
-   SELECT wrapper_id, count(*) FROM snapshot_keys GROUP BY wrapper_id;
+   SELECT wrapper_id, count(*)
+   FROM (SELECT wrapper_id FROM snapshot_keys UNION ALL SELECT wrapper_id FROM snapshot_base_keys) AS keys
+   GROUP BY wrapper_id;
    ```
 
-   It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID.
+   It shows exactly one row, carrying the new `wrapper_id`: the newest Key Vault key version, or the new secret's `local:` ID. Until it does, a base key may still be under the old one, and retiring the old one would leave every base sealed under it unreadable.
 4. Retire the old key:
    - **A Key Vault key:** disable its older versions.
    - **A local secret:** unset `SNAPSHOT_PREVIOUS_KEY_FILE`, deploy, and then delete the old secret: `rm /etc/chopin/snapshot-keys/key.previous`.

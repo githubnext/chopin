@@ -246,17 +246,18 @@ export function snapshotBaseKeyContext(deployment: string, repositoryId: string,
 	return `chopin:snapshot-base-key:v1\0${deployment}\0${repositoryId}\0base\0${version}`;
 }
 
-/** The refusal of a deployment whose ID is lost while its snapshot keys are kept. */
+/** The refusal of a deployment whose ID is lost while the base keys bound to it are kept. */
 export const DEPLOYMENT_LOST =
-	"Chopin's database keeps snapshot keys (in snapshot_keys or snapshot_base_keys) but no deployment ID (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.";
+	"Chopin's database keeps repositories' snapshot base keys (snapshot_base_keys) but not the deployment ID they are bound to (snapshot_deployment): a new ID would leave every base unreadable. Restore snapshot_deployment from the backup this database came from.";
 
 /**
- * Refuses to start where snapshot keys are kept but the deployment's ID isn't, as after a partial
- * restore: never minting a new one in its place.
+ * Refuses to start where base keys are kept but the deployment's ID isn't, as after a partial restore:
+ * never minting a new one in its place. Documents' keys alone, as a database from before base keys
+ * keeps them, aren't bound to it: the first base key mints it.
  */
 export async function checkSnapshotDeployment(store: Pick<MachineStore, "snapshotDeployment">) {
 	let found = await store.snapshotDeployment();
-	if (found.id === undefined && found.keys) throw new Error(DEPLOYMENT_LOST);
+	if (found.id === undefined && found.baseKeys) throw new Error(DEPLOYMENT_LOST);
 }
 
 /** A document's data key for one purpose, opened, with its version. */
@@ -283,8 +284,8 @@ export class SnapshotKeys {
 	) {}
 
 	/**
-	 * The deployment's ID, minted at random the first time any key is made, so no key is ever kept
-	 * without it. Rejects where keys are kept but it is lost.
+	 * The deployment's ID, minted at random the first time any key is made, so no base key is ever
+	 * kept without it. Rejects where base keys are kept but it is lost.
 	 */
 	async #deployment(lease: Lease): Promise<string> {
 		let id = await this.store.mintSnapshotDeployment(lease, randomUUID());

@@ -712,8 +712,11 @@ export type StoredSnapshotBaseKey = {
 	wrapperId: string;
 	wrapped: Uint8Array;
 };
-/** The deployment's ID, or none yet, and whether any snapshot key is kept all the same. */
-export type SnapshotDeployment = { id: string } | { id?: undefined; keys: boolean };
+/**
+ * The deployment's ID, or none yet, and then whether any repository's base key, which is bound to it,
+ * is kept all the same. Documents' keys aren't bound to it.
+ */
+export type SnapshotDeployment = { id: string } | { id?: undefined; baseKeys: boolean };
 /** What starting a document's Planner from another document's saved point came to. */
 export type ForkStarted = "forked" | "unknown" | "started" | "busy";
 /** What a document's prefix held when its last collection listed it, after that collection's deletes. */

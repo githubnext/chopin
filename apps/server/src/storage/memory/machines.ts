@@ -927,15 +927,13 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async snapshotDeployment(): Promise<SnapshotDeployment> {
 		if (this.#deployment !== undefined) return { id: this.#deployment };
-		return { keys: [...this.#keys.values()].some(kept => kept.length) || this.#baseKeys.size > 0 };
+		return { baseKeys: this.#baseKeys.size > 0 };
 	}
 	async mintSnapshotDeployment(lease: Lease, id: string) {
 		this.assertLease(lease);
 		// Read and written with no wait between, as two servers' mints are one at a time.
 		if (this.#deployment !== undefined) return this.#deployment;
-		if ([...this.#keys.values()].some(kept => kept.length) || this.#baseKeys.size > 0) {
-			return undefined;
-		}
+		if (this.#baseKeys.size > 0) return undefined;
 		this.#deployment = id;
 		return id;
 	}

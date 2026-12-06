@@ -1675,11 +1675,11 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	snapshotDeployment() {
 		return this.run("read the deployment's ID", async (): Promise<SnapshotDeployment> => {
-			let [row] = await this.sql<{ id: string | null; keys: boolean }[]>`
+			let [row] = await this.sql<{ id: string | null; base_keys: boolean }[]>`
 				SELECT (SELECT id FROM snapshot_deployment) AS id,
-					EXISTS (SELECT 1 FROM snapshot_keys) OR EXISTS (SELECT 1 FROM snapshot_base_keys) AS keys
+					EXISTS (SELECT 1 FROM snapshot_base_keys) AS base_keys
 			`;
-			return row!.id === null ? { keys: row!.keys } : { id: row!.id };
+			return row!.id === null ? { baseKeys: row!.base_keys } : { id: row!.id };
 		});
 	}
 	mintSnapshotDeployment(lease: Lease, id: string) {
@@ -1688,13 +1688,13 @@ export class PostgresMachineStore implements MachineStore {
 			() =>
 				this.sql.begin(async (transaction): Promise<string | undefined> => {
 					await this.fence(transaction, lease);
-					// One minting at a time, so a key written meanwhile can't slip between the read and the write.
+					// One minting at a time, so a base key written meanwhile can't slip between the read and the
+					// write. Documents' keys, which a database from before base keys keeps, aren't bound to it.
 					await transaction`LOCK TABLE snapshot_deployment IN EXCLUSIVE MODE`;
 					let [kept] = await transaction<{ id: string }[]>`SELECT id FROM snapshot_deployment`;
 					if (kept) return kept.id;
 					let [keys] = await transaction<{ any: boolean }[]>`
-					SELECT EXISTS (SELECT 1 FROM snapshot_keys) OR EXISTS (SELECT 1 FROM snapshot_base_keys)
-						AS any
+					SELECT EXISTS (SELECT 1 FROM snapshot_base_keys) AS any
 				`;
 					if (keys!.any) return undefined;
 					await transaction`INSERT INTO snapshot_deployment (id) VALUES (${id})`;
