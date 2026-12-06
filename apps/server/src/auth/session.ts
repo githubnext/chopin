@@ -265,6 +265,11 @@ type MemorySession = {
 	 * no later than its sign-in. Refreshing it keeps it.
 	 */
 	authorizedAt: Date;
+	/**
+	 * Whether its times were taken on the refusals' clock (`Sessions.stamp`) from its sign-in on.
+	 * One sealed before that keeps its times from a process's clock however often it is sealed again.
+	 */
+	stampedOn: "database" | "process";
 	/** A delegated login's GitHub token comes from here instead of its own refresh token. */
 	source?: DelegatedSource;
 };
@@ -922,8 +927,8 @@ export class Sessions {
 					refreshToken: current.refreshToken,
 					refreshExpiresAt: current.refreshExpiresAt.getTime(),
 					authorizedAt: current.authorizedAt.getTime(),
-					// Its times are taken on the refusals' clock (`stamp`).
-					clock: "database",
+					// Its times were taken on the refusals' clock (`stamp`), unless it was sealed before then.
+					...(current.stampedOn === "database" ? { clock: "database" } : {}),
 				},
 			),
 		};
@@ -1295,6 +1300,7 @@ export class Sessions {
 					? value.authorizedAt
 					: session.createdAt.getTime(),
 			),
+			stampedOn: value.clock === "database" ? "database" : "process",
 		};
 		// Made or authorized later than the refusals' clock reads as this process takes the writer
 		// lease: a process whose clock ran ahead made it, before its times were taken on that clock. It
@@ -1317,7 +1323,7 @@ export class Sessions {
 		// Sealed before its times were taken on the refusals' clock, for a person GitHub has refused:
 		// which came first, the refusal or its authorization, can't be told, so it is never restored, and
 		// they sign in again.
-		if (lastRefused && value.clock !== "database") {
+		if (lastRefused && current.stampedOn === "process") {
 			this.#sealedBefore.add(`${id}.${base64(proof)}`);
 			return undefined;
 		}
@@ -1977,6 +1983,7 @@ export class Sessions {
 				refreshedAt,
 			);
 			replacement.authorizedAt = current.authorizedAt;
+			replacement.stampedOn = current.stampedOn;
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			replacement.validAt = new Date(askedAt);
 			if (this.#key) {
@@ -2671,6 +2678,7 @@ export class Sessions {
 			revision,
 			validAt: new Date(now),
 			authorizedAt: new Date(now),
+			stampedOn: "database",
 		};
 	}
 
