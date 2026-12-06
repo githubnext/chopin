@@ -3332,6 +3332,28 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		}
 	});
 
+	it("a VM that doesn't connect again is lost once the recovery time is up though nothing else polls: the server's periodic sweep ends its wait", async () => {
+		let env = await poolServer();
+		try {
+			let { m1, link } = await idleUnsaved(env);
+			await connectorStops(m1, link);
+			// No machine polls and nobody asks: only the periodic sweep runs.
+			env.advance(POOL_RUNNER_RECOVERY_MS - 1_000);
+			await env.runtime.sweep();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			env.advance(2_000);
+			await env.runtime.sweep();
+			await Bun.sleep(20);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+			// And spent, with nothing of it left live: its VM is the pool's to retire.
+			await env.runtime.sweep();
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("a VM that doesn't connect again within the recovery time is lost: what its Planner hadn't saved is dropped, saying so, and the Planner goes to another VM", async () => {
 		let env = await poolServer();
 		try {

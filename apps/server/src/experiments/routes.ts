@@ -10082,6 +10082,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await service.recover(false, resumingInvestigation);
 		await readPoolPaired();
 		await readPoolRunners();
+		// Runners hear the time here too, not only as machines poll or launches are admitted: one whose
+		// machine went away, with nothing else of the pool asking, is lost once its recovery time is up,
+		// and what it held ends with it.
+		if (runners().size) {
+			await connections.locked("pool", () => settlePool()).catch(error =>
+				console.error("chopin: could not settle the pool on its sweep -", error)
+			);
+		}
 		logUnplaceable();
 		await takeBasePushes().catch(error =>
 			console.error("chopin: could not take the pushes kept for bases -", error)
