@@ -79,6 +79,7 @@ type MachineRow = {
 	leasedTo: string | null;
 	leasedAt: Date | string | null;
 	spentAt: Date | string | null;
+	deletedAt: Date | string | null;
 	plannerSaved: boolean | null;
 	plannerTurn: number | null;
 	plannerTurnId: string | null;
@@ -97,7 +98,7 @@ const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS
 	snapshot_signer_revoked_at AS "snapshotSignerRevokedAt",
 	snapshot_mode_chain AS "snapshotModeChain", snapshot_mode AS "snapshotMode",
 	runner_key AS "runnerKey", leased_document AS "leasedDocument",
-	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt",
+	leased_to AS "leasedTo", leased_at AS "leasedAt", spent_at AS "spentAt", deleted_at AS "deletedAt",
 	planner_saved AS "plannerSaved", planner_turn AS "plannerTurn",
 	planner_turn_id AS "plannerTurnId", planner_jobs AS "plannerJobs",
 	planner_unsaved AS "plannerUnsaved"`;
@@ -167,6 +168,7 @@ function machine(row: MachineRow): StoredMachine {
 			? { builder: { id: row.runnerKey.slice(BUILDER_KEY.length), at: new Date(row.leasedAt) } }
 			: {}),
 		...(row.spentAt ? { spentAt: new Date(row.spentAt) } : {}),
+		...(row.deletedAt ? { deletedAt: new Date(row.deletedAt) } : {}),
 		...(row.plannerSaved === null ? {} : { plannerSaved: row.plannerSaved }),
 		...(row.plannerTurn === null ? {} : { plannerTurn: row.plannerTurn }),
 		...(row.plannerTurnId === null ? {} : { plannerTurnId: row.plannerTurnId }),
@@ -1199,6 +1201,26 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return updated.length > 0;
 			}));
+	}
+	markMachineDeleted(lease: Lease, id: string, _now: Date) {
+		return this.run(
+			"record a pool machine's VM gone",
+			() =>
+				this.sql.begin(async (transaction): Promise<"recorded" | "not-retired" | undefined> => {
+					await this.fence(transaction, lease);
+					let [found] = await transaction<{ retired: boolean }[]>`
+					SELECT revoked_at IS NOT NULL OR spent_at IS NOT NULL AS retired FROM machines
+					WHERE id = ${id} AND kind = 'pool' FOR UPDATE
+				`;
+					if (!found) return undefined;
+					if (!found.retired) return "not-retired";
+					await transaction`
+					UPDATE machines SET deleted_at = statement_timestamp()
+					WHERE id = ${id} AND deleted_at IS NULL
+				`;
+					return "recorded";
+				}),
+		);
 	}
 	plannerRecord(lease: Lease, id: string, record: PlannerRecord, ifTurn: number | undefined) {
 		let jobs = record.plannerJobs && Object.keys(record.plannerJobs).length

@@ -4436,6 +4436,46 @@ test("a pool machine past its own connections is told when to connect again, nev
 	expect(await refused.json()).toMatchObject({ error: "connection-limit" });
 });
 
+test("the pool scaler alone says a retired pool machine's VM is gone, once, and never of one still in service", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
+	let { token } = await scaler(context);
+	let deleted = (by: { token?: string; cookie?: string }, id = machine.id) =>
+		send(context, "POST", `/api/pool/machines/${id}/deleted`, { body: {}, ...by });
+	let answer = async (response: Response) => [
+		response.status,
+		response.status === 204 ? undefined : (await response.json()).error,
+	];
+	expect(await answer(await deleted({ token }))).toEqual([409, "machine-not-retired"]);
+	expect((await context.storage.machines.get(machine.id))?.deletedAt).toBeUndefined();
+	let drain = `/api/pool/machines/${machine.id}/drain`;
+	expect((await send(context, "POST", drain, { body: {}, token })).status).toBe(204);
+	expect(
+		(await send(context, "POST", `/api/pool/machines/${machine.id}/retire`, { body: {}, token }))
+			.status,
+	).toBe(204);
+	// Only the scaler, which deleted it, says so: not an operator.
+	expect(await answer(await deleted({ cookie: context.alice.cookie }))).toEqual([
+		403,
+		"scaler-required",
+	]);
+	expect(await answer(await deleted({ token }))).toEqual([204, undefined]);
+	let at = (await context.storage.machines.get(machine.id))?.deletedAt;
+	expect(at).toBeInstanceOf(Date);
+	// Said again, as a scaler retrying does: the same answer, the first time kept.
+	expect(await answer(await deleted({ token }))).toEqual([204, undefined]);
+	expect((await context.storage.machines.get(machine.id))?.deletedAt).toEqual(at);
+	// No such pool machine has a code of its own, which a Chopin without the route never answers; the
+	// route is said in the connector's version answer.
+	expect(await answer(await deleted({ token }, crypto.randomUUID()))).toEqual([
+		404,
+		"pool-machine-not-found",
+	]);
+	expect(await (await context.request("/api/connector/version")).json()).toMatchObject({
+		poolMachineDeleted: true,
+	});
+});
+
 test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
@@ -7270,7 +7310,11 @@ test("the connector versions this server wants are public", async () => {
 	let { request } = await setup();
 	let response = await request("/api/connector/version");
 	expect(response.status).toBe(200);
-	expect(await response.json()).toEqual({ protocol: CONNECTOR_PROTOCOLS, version: "0.1.3" });
+	expect(await response.json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
+		poolMachineDeleted: true,
+	});
 });
 
 test("stopping the waits wakes every connector that waits for work, and none waits again", async () => {
