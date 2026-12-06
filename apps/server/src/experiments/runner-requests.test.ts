@@ -195,6 +195,25 @@ test("a wake typing started takes one machine: one it missed moves to no other, 
 	}
 });
 
+test("a wake typing started whose machine missed its start takes one machine again the next time someone types", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		let first = await env.connectPool("pool-1", LINUX);
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		expect((await first.poll([])).planners).toHaveLength(1);
+		env.advance(POOL_RUNNER_START_DEADLINE_MS);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(first.id).closeWhy).toBe("start-deadline");
+		// That wake let go: the next typing is a new wake, with its own one machine.
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		let second = await env.connectPool("pool-2", LINUX);
+		expect((await second.poll([])).planners).toHaveLength(1);
+	} finally {
+		await env.cleanup();
+	}
+});
+
 test("typing turned down keeps no earlier request alive past its idle time", async () => {
 	let env = await poolServer();
 	try {
