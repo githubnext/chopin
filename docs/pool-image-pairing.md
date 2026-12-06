@@ -96,7 +96,7 @@ If pairing returns `attestation-issuer-unpinned`, compare the issuer and authori
 
 A successful pair-challenge response means the requested resource has an unused scaler mapping. A refusal doesn't distinguish missing, fenced, and already-paired resources. Chopin doesn't write a reservation for a pair challenge. When pairing, Chopin matches the signed resource to the managed identity token and the Azure document's VM ID to the scaler's mapping. It records the nonce only if pairing succeeds.
 
-If the mapping isn't ready, the server returns `503 attestation-not-registered` with `Retry-After: 60`. Before contacting the helper, the connector waits up to two minutes for a challenge when the mapping isn't ready or the server returns `429`.
+If the mapping isn't ready, the server returns `503 attestation-not-registered` with `Retry-After: 60`. Before contacting the helper, the connector waits up to two minutes for a challenge when the mapping isn't ready or the server returns `429` or `503 attestation-busy`.
 
 After obtaining the proof, the connector sends the same proof again on a network failure, a timeout, or HTTP `429`, `502`, `503`, or `504`. It honors `Retry-After` in seconds or as a standard GMT date, such as `Sun, 06 Dec 2026 12:00:00 GMT`. It stops if it can't read the value or if the requested wait outlasts the challenge. It doesn't follow redirects; set `CHOPIN_URL` to the server's final HTTPS origin. It doesn't ask the helper for a second proof. If the Azure document's timestamps differ by more than two minutes, the server returns `503 attestation-clock` with `Retry-After: 5`. Check server clock synchronization if this persists. The two-minute tolerance doesn't extend the signed challenge's expiry.
 
