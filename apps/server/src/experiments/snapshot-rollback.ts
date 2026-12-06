@@ -105,7 +105,7 @@ export function finishRollback(
 			},
 			notices: [...rest.notices ?? [], {
 				id: `snapshot-rollback:${document}:${chain}:${read.generation}`,
-				text: `The Planner's files were restored to the saved point of ${
+				text: `The Planner's files were restored to saved point ${intent.record.generation}, from ${
 					savedAt(intent.record.recordedAt)
 				}. Later saved points are kept.`,
 			}],
