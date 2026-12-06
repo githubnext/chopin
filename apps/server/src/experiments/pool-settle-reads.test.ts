@@ -1,4 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import {
+	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_GUESTS_HEADER,
+	CONNECTOR_PLANNER_COMMAND_HEADER,
+} from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 
 /**
@@ -77,6 +82,48 @@ describe("a settle of the pool", () => {
 
 			expect((await env.req("GET", "/api/pool/demand", { login: "member" })).status).toBe(200);
 
+			let state = env.runtime.runnerState(machine.id);
+			expect(state.vm).toBe("open");
+			expect(state.lease?.document).toBe(env.channel.id);
+		} finally {
+			await env.cleanup();
+		}
+	});
+	it("reads a machine's capabilities after the document it checks them against, so a reconnect during that read counts", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await env.connectPool("pool-1", "os:linux,arch:x64,size:8");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([env.channel.id]);
+			// The document needs a tool the machine's connection doesn't report yet. While its runner's
+			// coverage is checked against storage, the machine reconnects reporting it.
+			let get = env.storage.channels.get.bind(env.storage.channels);
+			let reconnected = false;
+			env.storage.channels.get = (async (id: string) => {
+				let channel = await get(id);
+				if (id !== env.channel.id || !channel) return channel;
+				let stack = new Error().stack ?? "";
+				if (!stack.includes("settlePool")) return channel;
+				if (stack.includes("runnerCovers") && !reconnected) {
+					reconnected = true;
+					let res = await env.req("POST", "/api/connector/connections", {
+						token: machine.token,
+						body: { label: "pool-1", checkouts: [] },
+						headers: {
+							[CONNECTOR_GUESTS_HEADER]: "1",
+							[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
+							[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,tool:x",
+						},
+					});
+					expect(res.status).toBe(200);
+				}
+				return { ...channel, needs: ["tool:x"] };
+			}) as typeof env.storage.channels.get;
+
+			expect((await env.req("GET", "/api/pool/demand", { login: "member" })).status).toBe(200);
+
+			expect(reconnected).toBe(true);
 			let state = env.runtime.runnerState(machine.id);
 			expect(state.vm).toBe("open");
 			expect(state.lease?.document).toBe(env.channel.id);
