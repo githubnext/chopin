@@ -792,7 +792,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						], saveSignal);
 					},
 				});
-				if (snapshotService) options.sandbox.allow?.(new URL(snapshotService.url).host);
+				// Guests reach the service only while this launch runs.
+				let closePort = snapshotService
+					&& options.sandbox.allowLaunchPort?.(Number(new URL(snapshotService.url).port));
 				try {
 					outcome = await launch(
 						{
@@ -817,6 +819,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						mcp,
 					);
 				} finally {
+					closePort?.();
 					await snapshotService?.close();
 				}
 				if (lapsed.aborted && !signal.aborted) {
