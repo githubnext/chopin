@@ -4496,6 +4496,61 @@ describe("the pool", () => {
 		]);
 	});
 
+	it("hands no key to a machine that doesn't say it keeps keys in memory alone, with encryption on", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(6));
+		let unwrapped = 0;
+		let world = await forkable({
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					unwrapped++;
+					return await local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { runtime, channel, fork, send, second, visit } = world;
+		let unfit = { ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" };
+		let said =
+			"This pool machine doesn't keep Chopin's encryption keys in memory alone: its swap is on, it has no private folder in memory to hand them over in, or its snapshot engine can't read them from files. Chopin hands it no key.";
+		await visit();
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		// Counted from here: what the saved point's own save opened is no key handed to this machine.
+		unwrapped = 0;
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: unfit,
+			body: { planner: await second.credential() },
+		});
+		expect([wake.status, await wake.json()]).toEqual([409, {
+			error: "snapshot-keys-unfit",
+			message: said,
+		}]);
+		let copier = await world.machine("copier", {
+			headers: {
+				[CONNECTOR_CAPABILITIES_HEADER]:
+					`os:linux,arch:x64,size:8,image:test-image,${COPIER_ROLE},${SNAPSHOT_FORK_CAPABILITY}`,
+			},
+		});
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		let claim = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: unfit,
+			body: {},
+		});
+		expect([claim.status, (await claim.json()).error]).toEqual([409, "snapshot-keys-unfit"]);
+		// Nothing was leased to it, and no key was opened for either.
+		expect(await world.storage.machines.forkCopies(fork)).toEqual([]);
+		expect(unwrapped).toBe(0);
+		// A fit copier is handed its keys.
+		let fit = await send("/api/connector/fork-copy", {
+			bearer: copier.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		expect([fit.status, typeof (await fit.json()).source.key.key]).toEqual([200, "string"]);
+		expect(unwrapped).toBeGreaterThan(0);
+	});
+
 	it("hands nothing to a copier whose token changed while its keys open", async () => {
 		let local = localWrapper(new Uint8Array(32).fill(6));
 		let opened: (() => Promise<void>) | undefined;
