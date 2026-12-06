@@ -798,10 +798,31 @@ export class Sessions {
 				);
 			}
 		});
+		// When GitHub last refused each person whose logins were opened, read again after every open,
+		// right before any is held: a refusal recorded meanwhile, even one a newer sign-in has lifted
+		// since, keeps out the logins it covers. A person it can't be read for has none held.
+		let people = [...new Set(opened.flatMap(current => current ? [current.session.userId] : []))];
+		let cutoffs = new Map(
+			await Promise.all(
+				people.map(async userId => {
+					try {
+						return [userId, { last: await this.#storage.githubRefusals.lastRefusedAt(userId) }];
+					} catch (error) {
+						console.warn(
+							"[sessions] could not read when GitHub last refused a person whose sign-ins were being restored -",
+							error instanceof Error ? error.message : String(error),
+						);
+						return [userId, undefined];
+					}
+				}),
+			) as Array<[string, { last?: Date } | undefined]>,
+		);
 		let restored: string[] = [];
 		for (let current of opened) {
 			if (!current) continue;
 			let id = current.session.id;
+			let cutoff = cutoffs.get(current.session.userId);
+			if (!cutoff || (cutoff.last && cutoff.last >= current.authorizedAt)) continue;
 			// A browser's own restore, or a sign-out, came first: that stands.
 			let present = this.#sessions.get(id);
 			if (present && present !== current) continue;

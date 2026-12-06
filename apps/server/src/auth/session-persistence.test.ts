@@ -329,6 +329,32 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 	});
 
+	it("holds no restored login a refusal recorded while it was opened covers, though a newer sign-in lifted that refusal before it was held", async () => {
+		let { storage, sessions, issued, clock, advance } = await fixture();
+		advance(1_000);
+		// The takeover reads when GitHub last refused mona, finds nothing, and opens her login; as it
+		// does, GitHub's refusal of her is recorded, and her newer sign-in lifts it.
+		let read = storage.githubRefusals.lastRefusedAt.bind(storage.githubRefusals);
+		let newer: { id: string } | undefined;
+		storage.githubRefusals.lastRefusedAt = async userId => {
+			let before = await read(userId);
+			if (!newer) {
+				expect(await storage.githubRefusals.refuse(userId, clock(), clock())).toBe(true);
+				advance(1_000);
+				newer = await sessions.issue(userId, { ...grant, accessToken: "ghu_newer" });
+			}
+			return before;
+		};
+		let next = new Sessions(storage, true, clock, { persistence });
+		expect(await next.restoreSealed()).toBe(0);
+		expect(next.isLive(issued.id)).toBe(false);
+		// The next takeover finds her newer login, which rests on an authorization given since.
+		let after = new Sessions(storage, true, clock, { persistence });
+		expect(await after.restoreSealed()).toBe(1);
+		expect(after.isLive(newer!.id)).toBe(true);
+		expect(after.isLive(issued.id)).toBe(false);
+	});
+
 	it("never takes back a login whose authorization GitHub refused, after a newer sign-in lifted the refusal", async () => {
 		let { storage, sessions, issued, request, clock, advance } = await fixture();
 		advance(1_000);
