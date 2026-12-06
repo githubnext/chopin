@@ -35,6 +35,18 @@ Network access and host services follow these rules:
 
 `chopin` never runs host Node.js or Git. During `chopin init`, it builds a read-only tools folder (`C:\ProgramData\chopin-APP_ID\tools\ready\KEY`) inside a staging isolation session (`tools\stage\`) containing SHA-256-verified x64 Node.js `24.22.3` (`NODE_WINDOWS_RELEASE`), x64 Git for Windows `2.56.1.2` (`GIT_WINDOWS_RELEASE`), and the pinned agent (`@github/copilot@1.0.114`, `@bastani/atomic@0.10.31` with `@bastani/atomic-acp@0.0.30`, or PowerShell 5.1 `--install` commands). Only verified regular files (no symlinks, reparse points, or external hard links) copy into `ready\KEY`. Large multi-toolchain recipes (about 80,000 files) take about 9 minutes on first publish under Windows Defender; if you add a Defender exclusion, scope it strictly to `tools\ready\`, never `tools\stage\` or `launches\`.
 
+### Computer use in a session
+
+agent-desktop, the computer-use tool, keeps each account's interaction lock in a folder of that account's own, `C:\ProgramData\agent-desktop\SID` on Windows' own drive. It makes the folder on first use and refuses one that isn't the account's alone, and no setting moves it. A launch account may create nothing machine-wide, so it can't make its own:
+
+- **The parent:** `chopin windows setup` makes `C:\ProgramData\agent-desktop` the Administrators', which every account may read and no one else may add to. It also makes the folder of the person chopin runs as.
+- **A launch's folder:** the session helper makes it as the launch attaches, for the account Windows recorded for it: owned by that account, with the access agent-desktop gives a folder of its own (SYSTEM, the Administrators and the account). Whatever was at that name goes first, never followed if it's a link.
+- **Clean-up:** once the launch has ended, the helper removes its folder with what is in it, removing any link inside as the link. Every 10 seconds it also removes the folder of any launch account no live launch has, and of any account that is gone.
+
+If the parent folder is missing, launches still start, but agent-desktop's actions fail in them ("lock directory is not trustworthy"). If it is a link, isn't the Administrators', or lets another account add to it, the helper makes no folder in it and refuses the launch, saying so. In either case, run `chopin windows setup --for LOCAL_USER` again as an administrator.
+
+On Windows, agent-desktop's `type` and `press` don't move keyboard focus: focus the element first with `focus REF --headed`.
+
 ### CPU and memory share
 
 Resource limits combine per-launch Windows job objects with a machine-wide pool coordinator:
@@ -67,7 +79,7 @@ You need the following:
    chopin windows setup --for LOCAL_USER
    ```
 
-   Replace `LOCAL_USER` with the dedicated non-administrator local username (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares, and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010`; restart Windows, then run the same command again.
+   Replace `LOCAL_USER` with the dedicated non-administrator local username (domain, Microsoft, unknown, and Administrator accounts are refused). Setup hardens `C:\Program Files\Chopin`, makes `C:\ProgramData\agent-desktop` (see [Computer use in a session](#computer-use-in-a-session)), verifies and installs the bundled `chopin-session-helper` and `chopin-checkout-projection`, enables `Containers-HNS` and `Client-ProjFS`, blocks NTLM file shares, and verifies HNS network creation. If a Windows feature requires a reboot, setup exits `3010`; restart Windows, then run the same command again.
 3. Signed in interactively as `LOCAL_USER`, stage the image by running `chopin init` with `CHOPIN_URL` and your agent, Planner, and tool flags. The command installs MXC (`BASE_DIR\mxc`), builds tools directories, and saves settings without pairing.
 4. At VM boot, run the connector as `LOCAL_USER` with attestation, name, size capability, and service installation flags:
 

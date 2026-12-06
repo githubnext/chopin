@@ -1,5 +1,6 @@
 //! The helper on Windows: its service, its pipe, and what it does to Windows.
 
+mod agent_locks;
 mod endpoints;
 mod groups;
 mod jobs;

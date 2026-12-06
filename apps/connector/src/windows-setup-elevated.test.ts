@@ -94,6 +94,7 @@ test("setup names its steps in order, so a failure can say what is left, and alw
 		"check",
 		"lock",
 		"folder",
+		"locks",
 		"stage",
 		"programs",
 		"helper",
@@ -109,6 +110,17 @@ test("setup names its steps in order, so a failure can say what is left, and alw
 		/-BlockNTLM \$false|Reset-SmbClientConfiguration|BlockNTLMServerExceptionList/,
 	);
 	expect(SETUP_SCRIPT).not.toMatch(/function (Restore|Exception|Uninstall)\b/);
+});
+
+test("setup makes agent-desktop's lock folder the administrators' before it installs the helper, and gives the person chopin runs as theirs", () => {
+	// Every account may read it and none but SYSTEM and the Administrators may add to it, so no launch
+	// account makes its own lock there: the session helper makes each one's as its launch starts.
+	expect(SETUP_SCRIPT).toContain("Seal $locks '(A;;0x1200a9;;;BU)'");
+	expect(SETUP_SCRIPT).toContain(
+		'Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"',
+	);
+	// Made before the helper that relies on it is installed.
+	expect(SETUP_SCRIPT).toContain("function Install {\n\tLocks\n\tStage");
 });
 
 test("the setup script never runs what a value says: no Invoke-Expression, no command strings", () => {

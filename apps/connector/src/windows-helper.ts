@@ -30,11 +30,11 @@ const HELPER_FIX =
 	"Run `chopin windows setup --for <the local user chopin runs as>` as an administrator.";
 
 /**
- * The least version of the helper this chopin works with: the first that says whether Windows gives
- * a launch a network of its own here (`probe`), after the first that held each launch's session to
- * its share of the machine (`attach` with a share, and `pool`).
+ * The least version of the helper this chopin works with: the first that makes each launch's
+ * agent-desktop lock folder (setup making their parent before it installs it), after the first that
+ * says whether Windows gives a launch a network of its own here (`probe`).
  */
-export const HELPER_VERSION = "0.3.0";
+export const HELPER_VERSION = "0.4.0";
 
 /** A version's numbers, major first, or undefined if it isn't one. */
 function versionParts(text: string) {
