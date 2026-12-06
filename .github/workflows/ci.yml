@@ -145,19 +145,24 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      # The tests' temporary repositories and state folders are kept in memory.
-      # On the runner's disk, every git ref, index and config update, and every
-      # file chopin writes whole, waits behind the other workers' writes: a
-      # connector test that runs about twenty git commands and takes a second
+      # The tests' temporary repositories and state folders are kept in memory,
+      # in a tmpfs of their own that TMPDIR names; the rest of /tmp is left as
+      # it is. On the runner's disk, every git ref, index and config update, and
+      # every file chopin writes whole, waits behind the other workers' writes:
+      # a connector test that runs about twenty git commands and takes a second
       # passed its 5 s limit while the disk was busy.
       - name: Temporary files in memory
-        run: sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp
+        run: |
+          sudo mkdir -p /tmp/unit
+          sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp/unit
 
       # No browser, no agent. `AGENT=off` is set by the tests that spawn a
       # server; nothing here needs a token.
       - run: >-
           bun test --shard=${{ matrix.shard }}/${{ env.UNIT_SHARDS }}
           --timings=.github/bun-test-timings.json --parallel --no-isolate
+        env:
+          TMPDIR: /tmp/unit
 
   # Every durable provider passes the same behavioral contract. The ordinary
   # unit command leaves this one skipped so it stays usable without Docker.
