@@ -168,7 +168,10 @@ pub fn lowered(old: &[Limits], new: &[Limits]) -> Vec<Limits> {
 				(Cpu::Rate(old), Cpu::Rate(new)) => Cpu::Rate(old.min(new)),
 				(_, new) => new,
 			},
-			notice: new.notice,
+			notice: match (old.notice, new.notice) {
+				(Some(old), Some(new)) => Some(old.min(new)),
+				(_, new) => new,
+			},
 		})
 		.collect()
 }
@@ -208,15 +211,19 @@ pub struct Member {
 /// Each shared pool member's memory limit, and the commit past which the helper hears of it, from one
 /// reading of `cap` and what each uses. The builds (and a launch of no kind) share what the Planners'
 /// use, its margin and its floor leave, each given what it uses and the rest shared out as
-/// `memory_limits` does; an ended one gets no more than it uses. A Planner may grow into every byte
-/// the builds don't hold (Planners share it evenly), and the helper hears of it a margin before, while
-/// there is a build to end (`victims`). A build is heard of at its limit, where its next allocation
-/// fails.
+/// `memory_limits` does; an ended one gets no more than it uses. The Planners share what the builds'
+/// limits leave of the pool, so the limits together never pass it while what they use doesn't, and a
+/// Planner always has its margin, or its floor, to grow into. The helper hears of a Planner half its
+/// margin before its limit, while there is a build to make room from (one ended still holds memory
+/// until it has gone): then it moves room the builds don't use to the Planner, or ends builds that
+/// use it (`victims`). A build is heard of at its limit,
+/// where its next allocation fails.
 pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 	let planner = |m: &Member| m.kind == Some(Kind::Planner);
-	let endable = members.iter().any(|m| m.kind == Some(Kind::Build) && !m.ended);
+	// A build to make room from: one live, or one ended whose memory hasn't gone yet.
+	let endable =
+		members.iter().any(|m| (m.kind == Some(Kind::Build) && !m.ended) || (m.ended && m.used > 0 && !planner(m)));
 	let planners: u64 = members.iter().filter(|m| planner(m)).map(|m| m.used).sum();
-	let builds: u64 = members.iter().filter(|m| !planner(m)).map(|m| m.used).sum();
 	let margin = planner_margin(cap);
 	let room = cap.saturating_sub((planners + margin).max(planner_floor(cap)));
 	let wanted: Vec<(u64, u64)> = members
@@ -224,15 +231,18 @@ pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 		.filter(|m| !planner(m))
 		.map(|m| (if m.ended { m.used } else { cap.max(m.used) }, m.used))
 		.collect();
-	let mut build_limits = memory_limits(room, &wanted).into_iter();
-	// Shared out evenly where there is more than one Planner, as while one is ending and another
-	// starts, so they never take the same room twice.
-	let free = cap.saturating_sub(planners + builds) / (members.iter().filter(|m| planner(m)).count().max(1) as u64);
+	let build_limits = memory_limits(room, &wanted);
+	// What the builds' limits leave, shared out evenly where there is more than one Planner, as while
+	// one is ending and another starts, so they never take the same room twice.
+	let count = members.iter().filter(|m| planner(m)).count().max(1) as u64;
+	let left = cap.saturating_sub(build_limits.iter().sum::<u64>() + planners) / count;
+	let mut build_limits = build_limits.into_iter();
 	members
 		.iter()
 		.map(|m| {
 			if planner(m) {
-				(m.used + free, endable.then(|| m.used + free.saturating_sub(margin)))
+				let limit = m.used + left;
+				(limit, endable.then(|| limit.saturating_sub(margin / 2).max(m.used)))
 			} else {
 				let limit = build_limits.next().unwrap_or(m.used);
 				let heard = m.kind == Some(Kind::Build) && !m.ended;
@@ -455,36 +465,41 @@ mod tests {
 		// A pool of 28 GiB: the Planner's floor is 4 GiB, its margin 512 MiB.
 		let cap = 28 * GIB;
 		assert_eq!((planner_floor(cap), planner_margin(cap)), (4 * GIB, 512 * MIB));
-		// A Planner of 2 GiB and a build of 3: the build may grow to 28 - 4 = 24 GiB, the Planner into
-		// all the build doesn't hold, and the helper hears of the Planner a margin before that.
+		// A Planner of 2 GiB and a build of 3: the build may grow to 28 - 4 = 24 GiB, and the Planner
+		// to the 4 GiB its limit leaves, the helper hearing of it 256 MiB before.
 		let limits = shared_limits(cap, &[planner(2 * GIB), build(3 * GIB)]);
-		assert_eq!(limits, [(25 * GIB, Some(25 * GIB - 512 * MIB)), (24 * GIB, Some(24 * GIB - AT_LIMIT))]);
-		// A Planner of 10 GiB: the build keeps 10 GiB and a margin out of its reach.
+		assert_eq!(limits, [(4 * GIB, Some(4 * GIB - 256 * MIB)), (24 * GIB, Some(24 * GIB - AT_LIMIT))]);
+		// A Planner of 10 GiB: the build keeps 10 GiB and a margin out of its reach, which the Planner
+		// may grow into.
 		let limits = shared_limits(cap, &[planner(10 * GIB), build(3 * GIB)]);
-		assert_eq!(limits[1].0, 28 * GIB - 10 * GIB - 512 * MIB);
-		// Two builds share what is left, as a person's own machine's launches do.
+		assert_eq!((limits[0].0, limits[1].0), (10 * GIB + 512 * MIB, 28 * GIB - 10 * GIB - 512 * MIB));
+		// Two builds share what is left, as in any pool.
 		let limits = shared_limits(cap, &[planner(GIB), build(2 * GIB), build(6 * GIB)]);
 		assert_eq!((limits[1].0, limits[2].0), (2 * GIB + 8 * GIB, 6 * GIB + 8 * GIB));
 		// An ended build grows no more, and isn't heard of again; a launch of no kind is held as a build
-		// but never heard of as one.
+		// but never heard of as one. The Planner is heard of while the ended build's memory is going.
 		let ended = Member { kind: Some(Kind::Build), used: 3 * GIB, ended: true };
 		let unknown = Member { kind: None, used: GIB, ended: false };
 		let limits = shared_limits(cap, &[planner(GIB), ended, unknown]);
-		assert_eq!(limits[1], (3 * GIB, None));
-		assert_eq!(limits[2], (GIB + 20 * GIB, None));
+		assert_eq!(limits, [(4 * GIB, Some(4 * GIB - 256 * MIB)), (3 * GIB, None), (GIB + 20 * GIB, None)]);
+		// With no build to make room from, the helper needn't hear of the Planner.
+		let gone = Member { kind: Some(Kind::Build), used: 0, ended: true };
+		assert_eq!(shared_limits(cap, &[planner(GIB), gone, unknown])[0], (4 * GIB, None));
 		// No Planner yet: its floor is kept for it all the same.
 		assert_eq!(shared_limits(cap, &[build(0)]), [(24 * GIB, Some(24 * GIB - AT_LIMIT))]);
-		// Two Planners, as while one ends and the next starts, share the room the builds don't hold.
+		// Two Planners, as while one ends and the next starts, share what the build's limit leaves.
 		let limits = shared_limits(cap, &[planner(2 * GIB), planner(4 * GIB), build(6 * GIB)]);
-		// Together they may grow by the 16 GiB free, not each by all of it.
-		assert_eq!((limits[0].0, limits[1].0), (2 * GIB + 8 * GIB, 4 * GIB + 8 * GIB));
-		// No build left to end: the Planner may take the whole pool, and the helper needn't hear of it.
-		assert_eq!(shared_limits(cap, &[planner(2 * GIB), ended]), [(25 * GIB, None), (3 * GIB, None)]);
+		assert_eq!((limits[0].0, limits[1].0), (2 * GIB + 256 * MIB, 4 * GIB + 256 * MIB));
+		// No build left but one going: the Planner may take all the rest.
+		assert_eq!(
+			shared_limits(cap, &[planner(2 * GIB), ended]),
+			[(25 * GIB, Some(25 * GIB - 256 * MIB)), (3 * GIB, None)]
+		);
 		assert_eq!(shared_limits(cap, &[planner(2 * GIB)]), [(cap, None)]);
 	}
 
 	#[test]
-	fn a_shared_pools_builds_never_hold_the_planners_use_margin_or_floor_and_its_planner_may_take_the_rest() {
+	fn a_shared_pools_limits_never_pass_it_and_leave_its_planner_its_margin_or_floor() {
 		let values = [0u64, 1, 2, 3, 5, 9, 16];
 		for cap in [4u64, 12, 28, 64] {
 			let cap = cap * GIB;
@@ -501,10 +516,16 @@ mod tests {
 							assert!(limit.0 >= member.used, "a launch is never held below what it uses");
 							assert!(limit.0 <= cap.max(member.used), "none is given more than the pool");
 						}
-						// The Planner may grow into every byte the builds don't hold.
-						assert_eq!(limits[0].0 + used, cap.max(p * GIB + used));
+						// The jobs' limits together never pass the pool, while what they use doesn't.
+						assert!(limits[0].0 + builds <= cap.max(p * GIB + used), "{cap} {members:?} {limits:?}");
+						// While the builds fit the room it leaves them, the Planner has its margin, or its
+						// floor, to grow into, and the pool is all given out.
+						if used <= cap.saturating_sub(kept) {
+							assert!(limits[0].0 >= kept.min(cap), "{cap} {members:?} {limits:?}");
+							assert_eq!(limits[0].0 + builds, cap.max(p * GIB + used));
+						}
 						let notice = limits[0].1.unwrap();
-						assert_eq!(notice, (p * GIB).max(cap.saturating_sub(used + planner_margin(cap))));
+						assert_eq!(notice, limits[0].0.saturating_sub(planner_margin(cap) / 2).max(p * GIB));
 					}
 				}
 			}
@@ -528,7 +549,8 @@ mod tests {
 		// A pool made smaller under a build leaves it holding the Planner's floor: it goes, though
 		// together they're inside the pool less the margin. Without a Planner, nothing goes.
 		assert_eq!(victims(cap, &[planner(GIB), build(26 * GIB)]), [1]);
-		assert_eq!(shared_limits(cap, &[planner(GIB), build(0)])[0].0, cap);
+		let gone = Member { kind: Some(Kind::Build), used: 0, ended: true };
+		assert_eq!(shared_limits(cap, &[planner(GIB), gone])[0], (cap, None));
 		assert_eq!(victims(cap, &[build(27 * GIB)]), Vec::<usize>::new());
 		// An ended build isn't counted, and a launch of no kind is never ended.
 		let ended = Member { kind: Some(Kind::Build), used: 20 * GIB, ended: true };

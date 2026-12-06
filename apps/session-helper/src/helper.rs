@@ -434,10 +434,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					.iter()
 					.filter_map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name)))
 					.sum();
-				// Shared only while every launch is known for what it is: one of no kind may be the
-				// Planner, which the helper can't keep priority for.
-				let shared_budget =
-					pool.shared && members.iter().all(|r| r.job.as_ref().is_some_and(|job| job.kind.is_some()));
+				// Shared only while every live launch of the Chopin's is held by a job and known for what it
+				// is: one with no job (a tools build) isn't held to the budget at all, and one of no kind
+				// may be the Planner, which the helper can't keep priority for.
+				let shared_budget = pool.shared
+					&& self
+						.store
+						.records()
+						.iter()
+						.filter(|r| r.app_id == app_id && r.owner == caller && r.attached && !r.deleting)
+						.all(|r| r.job.as_ref().is_some_and(|job| job.kind.is_some()));
 				Response::Pooled { ok: true, memory_used, launches: members.len(), shared_budget }
 			}
 			Request::Detach { agent } => {
@@ -873,7 +879,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			.collect();
 		let cap = u64::from(pool.memory_mib) * MIB;
 		if pool.shared {
-			self.end_for_memory_locked(cap, &mut members, &used, heard);
+			let joining = joining.map(|(job, _)| Member { kind: job.kind, used: 0, ended: false });
+			self.end_for_memory_locked(cap, &mut members, &used, joining, heard);
 		}
 		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
 		let new: Vec<Limits> = if pool.shared {
@@ -945,14 +952,17 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// of what each of `members` uses (`used`): the build `heard` names, where its limit stopped one of
 	/// its allocations, or where it passed its notice with no room left in the pool for it to grow; then
 	/// those the pool must lose so its Planner has room (`crate::jobs::victims`), largest first. Never
-	/// a Planner, nor a launch the connector didn't say was a build. Each is marked ended for memory,
-	/// in its record, before its job is ended, so its end always says why; one whose mark can't be
-	/// written isn't ended here, and the next pass tries again. Caller must hold `self.lock`.
+	/// a Planner, nor a launch the connector didn't say was a build. A launch `joining` counts as one of
+	/// the pool's, so a Planner that joins a pool whose builds hold its floor has them ended first. Each
+	/// is marked ended for memory, in its record, before its job is ended, so its end always says why;
+	/// one whose mark can't be written isn't ended here, and the next pass tries again. Caller must
+	/// hold `self.lock`.
 	fn end_for_memory_locked(
 		&self,
 		cap: u64,
 		members: &mut [Record],
 		used: &[u64],
+		joining: Option<Member>,
 		heard: Option<(&str, MemoryEvent)>,
 	) {
 		let build = |r: &Record| r.ended.is_none() && r.job.as_ref().is_some_and(|j| j.kind == Some(Kind::Build));
@@ -961,6 +971,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				.iter()
 				.zip(used)
 				.map(|(r, &used)| Member { kind: r.job.as_ref().and_then(|j| j.kind), used, ended: r.ended.is_some() })
+				.chain(joining)
 				.collect()
 		};
 		let mut ending: Vec<usize> = Vec::new();
@@ -979,7 +990,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		for &i in &ending {
 			left[i].ended = true;
 		}
-		ending.extend(victims(cap, &left));
+		// The one joining isn't made yet: it uses nothing, so it is never needed to go.
+		ending.extend(victims(cap, &left).into_iter().filter(|&i| i < members.len()));
 		for i in ending {
 			let mut record = members[i].clone();
 			record.ended = Some(OUT_OF_MEMORY.into());
@@ -2791,17 +2803,18 @@ mod tests {
 		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
 		assert_eq!(fake.lock().calls[0], "make job1 for S-1-5-21-1-2-3-1006 at 28672 MiB weight 9");
 		// A build joins beside it, using 2 GiB: the build may grow to all but the Planner's floor of
-		// 4 GiB; the Planner to all the build doesn't hold, the helper hearing of it 512 MiB before.
+		// 4 GiB, and the Planner to the 4 GiB that leaves, the helper hearing of it 256 MiB before.
 		fake.lock().job_memory.insert("job1".into(), 2048 * MIB);
 		fake.lock().calls.clear();
 		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Build)));
 		{
 			let calls = &fake.lock().calls;
-			assert_eq!(calls[0], "hold job1 to 28672 MiB weight 9 notice 28160");
+			assert_eq!(calls[0], "hold job1 to 4096 MiB weight 9 notice 3840");
 			assert_eq!(calls[1], "make job2 for S-1-5-21-1-2-3-1007 at 24576 MiB weight 5 notice 24575");
 		}
 		// Planner 6 GiB and build 10: together 16 of 28, so both run. The build keeps clear of the
-		// Planner's use and 512 MiB above it; the Planner may take the 12 GiB free.
+		// Planner's use and 512 MiB above it, which the Planner may grow into: the build's limit falls
+		// before the Planner's rises.
 		fake.lock().job_memory.insert("job1".into(), 6 * 1024 * MIB);
 		fake.lock().job_memory.insert("job2".into(), 10 * 1024 * MIB);
 		fake.lock().calls.clear();
@@ -2809,7 +2822,7 @@ mod tests {
 		helper.memory_event("job1", MemoryEvent::Notice);
 		assert_eq!(
 			fake.lock().calls,
-			["hold job1 to 18432 MiB weight 9 notice 17920", "hold job2 to 22016 MiB weight 5 notice 22015"]
+			["hold job2 to 22016 MiB weight 5 notice 22015", "hold job1 to 6656 MiB weight 9 notice 6400"]
 		);
 		assert_eq!(
 			helper.handle(OWNER, shared_pool()),
@@ -2940,6 +2953,38 @@ mod tests {
 		fake.lock().calls.clear();
 		helper.pool_tick();
 		assert!(fake.lock().calls.contains(&"hold job1 to 22528 MiB weight 9".to_string()), "{:?}", fake.lock().calls);
+	}
+
+	#[test]
+	fn a_planner_joining_a_pool_whose_builds_hold_its_floor_has_them_ended_before_its_job_is_made() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_pool());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Build)));
+		// The build holds 26 of the pool's 28 GiB, as one can where the pool was larger before.
+		fake.lock().job_memory.insert("job1".into(), 26 * 1024 * MIB);
+		fake.lock().calls.clear();
+		helper.handle(OWNER, shared_launch("K7-A8", Some(Kind::Planner)));
+		let calls = fake.lock().calls.clone();
+		let at = |call: &str| calls.iter().position(|c| c.starts_with(call)).unwrap_or_else(|| panic!("{calls:?}"));
+		assert!(at("end job1") < at("make job2"), "{calls:?}");
+		// It is made with what the ending build leaves, and heard of before it reaches that.
+		assert_eq!(calls[at("make job2")], "make job2 for S-1-5-21-1-2-3-1007 at 2048 MiB weight 9 notice 1792");
+	}
+
+	#[test]
+	fn a_pool_isnt_said_to_share_its_budget_while_a_launch_no_job_holds_runs() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, shared_launch("E3-M6", Some(Kind::Planner)));
+		helper.handle(OWNER, attach("K7-A8"));
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: false, .. }));
+		helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() });
+		assert!(matches!(helper.handle(OWNER, shared_pool()), Response::Pooled { shared_budget: true, .. }));
 	}
 
 	#[test]
