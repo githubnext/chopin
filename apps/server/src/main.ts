@@ -362,7 +362,7 @@ const writerLease = new WriterLease(storage.leases, {
 	safetyMs: LEASE_SAFETY_MS,
 	retryMs: LEASE_RETRY_MS,
 }, () => stops().leaseLost());
-const readiness = new Readiness(() => writerLease.held !== undefined, {
+const readiness = new Readiness(() => writerLease.holds(), {
 	standby: config.handover.wait,
 });
 /** The paths that need no lease, so a process waiting for it answers them at once. */

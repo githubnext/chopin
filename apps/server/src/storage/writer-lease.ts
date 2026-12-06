@@ -31,6 +31,12 @@ export class WriterLease {
 	 * wall clock neither ends the lease early nor lets this process hold it past its deadline.
 	 */
 	#renewedAt = 0;
+	/**
+	 * When the last renewal was sent, by the wall clock. The deadline it sets is measured by the same
+	 * clock, so how far this machine's clock is from the database's doesn't matter; a suspend, which
+	 * the monotonic clock doesn't count, does move it.
+	 */
+	#renewedWall = 0;
 	#renewalStartedAt: number | undefined;
 	#renewalError: unknown;
 	/** Set once the owner stops renewing to release the lease; a later `hold` takes it back. */
@@ -46,23 +52,23 @@ export class WriterLease {
 	hold(lease: Lease): void {
 		this.held = lease;
 		this.#renewedAt = performance.now();
+		this.#renewedWall = Date.now();
 		this.#stopped = false;
 	}
 
 	/**
 	 * Whether this process holds the lease now: held, not stopped on its way to being released, and
-	 * before the deadline its safety margin sets by each of two clocks, whether or not the watchdog
-	 * has run yet. By the monotonic clock, measured from when the last renewal was sent, which a step
-	 * of the wall clock doesn't move; and by the wall clock against the expiry the database gave the
-	 * lease, which time this process spent suspended doesn't hide, as it hides it from the monotonic
-	 * clock. So neither clock alone keeps a lease past its deadline.
+	 * before the deadline its safety margin sets, measured from when the last renewal was sent by
+	 * each of two clocks, whether or not the watchdog has run yet. The monotonic clock doesn't move
+	 * when the wall clock steps; the wall clock counts time this process spent suspended, which the
+	 * monotonic clock doesn't. So neither alone keeps a lease past its deadline.
 	 */
 	holds(): boolean {
-		let held = this.held;
-		return held !== undefined
+		let deadline = this.#timing.ttlMs - this.#timing.safetyMs;
+		return this.held !== undefined
 			&& !this.#stopped
-			&& performance.now() < this.#renewedAt + this.#timing.ttlMs - this.#timing.safetyMs
-			&& Date.now() < held.expiresAt.getTime() - this.#timing.safetyMs;
+			&& performance.now() < this.#renewedAt + deadline
+			&& Date.now() < this.#renewedWall + deadline;
 	}
 
 	/** Arms the safety deadline and starts renewing. */
@@ -85,13 +91,17 @@ export class WriterLease {
 		if (!this.held || this.#renewing) return;
 		if (this.#retry) clearTimeout(this.#retry);
 		let started = performance.now();
+		let startedWall = Date.now();
 		this.#renewalStartedAt = started;
 		this.#renewing = this.#store.renew(this.held, this.#timing.ttlMs).then(renewed => {
 			if (renewed) {
 				this.held = renewed;
 				this.#renewalError = undefined;
 				// Once stopped, the owner is shutting down and has cleared the deadline for good.
-				if (this.#renewal) this.#armWatchdog(started);
+				if (this.#renewal) {
+					this.#renewedWall = startedWall;
+					this.#armWatchdog(started);
+				}
 			} else {
 				console.error("chopin: lost the storage writer lease");
 				this.held = undefined;

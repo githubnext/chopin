@@ -74,6 +74,26 @@ describe("waiting for the database", () => {
 		expect(databaseHost("not a url hunter2")).toBe("the configured URL");
 	});
 
+	it(
+		"takes a database that accepts the connection but never answers as one it can't reach, within seconds",
+		async () => {
+			let silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+			let storage = new PostgresStorage(
+				`postgresql://chopin:chopin@127.0.0.1:${silent.port}/chopin?sslmode=disable`,
+			);
+			try {
+				let started = performance.now();
+				let failure = await storage.health().then(() => undefined, (err: unknown) => err);
+				expect(failure).toBeInstanceOf(StorageUnreachable);
+				expect(performance.now() - started).toBeLessThan(6_000);
+			} finally {
+				await storage.close().catch(() => {});
+				silent.stop(true);
+			}
+		},
+		10_000,
+	);
+
 	it("takes a port nothing listens on as a database it can't reach", async () => {
 		let storage = new PostgresStorage(
 			"postgresql://chopin:chopin@127.0.0.1:1/chopin?sslmode=disable",
