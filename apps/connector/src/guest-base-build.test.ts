@@ -362,6 +362,50 @@ test("a guest step stopped by its signal is killed, then forgotten", async () =>
 	]);
 });
 
+test("a guest step's output is counted in bytes, read whole, and not read at all when part of it was lost", async () => {
+	let run = async (chunks: Buffer[], skip = false) => {
+		let fake: GuestLaunches = {
+			start: async () => {},
+			async attach(_launch, _from, handlers) {
+				queueMicrotask(() => {
+					let offset = 0;
+					for (let chunk of chunks) {
+						handlers.output("stdout", chunk, offset);
+						offset += chunk.byteLength;
+					}
+					if (skip) handlers.skipped?.("stdout", offset, offset + 10);
+					handlers.exit({ code: 0, signal: null });
+				});
+			},
+			signal: async () => {},
+			put: async () => {},
+			forget: async () => {},
+		};
+		return runInGuest(
+			fake,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		);
+	};
+	// 2,500 two-byte characters in each chunk: 5,000 bytes in all, past the 4,096 read.
+	let wide = Buffer.from("é".repeat(1_250));
+	expect(await run([wide, wide])).toEqual({ code: 0, stdout: "", truncated: true });
+	// A character split across two chunks is read whole.
+	let split = Buffer.from('{"ok":true,"x":"é"}\n');
+	let at = split.indexOf(0xc3) + 1;
+	expect(await run([split.subarray(0, at), split.subarray(at)])).toEqual({
+		code: 0,
+		stdout: '{"ok":true,"x":"é"}\n',
+		truncated: false,
+	});
+	expect(await run([Buffer.from('{"ok":true}\n')], true)).toEqual({
+		code: 0,
+		stdout: "",
+		truncated: true,
+	});
+});
+
 test("a guest step's environment reaches the network only through the proxy", () => {
 	expect(guestEnv({ proxy: "http://172.29.0.5:3128" })).toEqual({
 		PATH: GUEST_PATH,

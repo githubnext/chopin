@@ -85,7 +85,9 @@ export async function runInGuest(
 	let stopped = Promise.withResolvers<never>();
 	// The race below reads it; until then a stop must not count as unhandled.
 	stopped.promise.catch(() => {});
-	let stdout = "";
+	let kept: Buffer[] = [];
+	let bytes = 0;
+	// Past STDOUT_BYTES, or with any of it lost, stdout isn't whole, so nothing of it is read.
 	let truncated = false;
 	let aborted = () => stopped.reject(signal.reason);
 	try {
@@ -94,14 +96,22 @@ export async function runInGuest(
 		await launcher.start(launch, step);
 		await launcher.attach(launch, { stdout: 0, stderr: 0 }, {
 			output(stream, data) {
-				if (stream !== "stdout") return;
-				if (stdout.length + data.byteLength > STDOUT_BYTES) truncated = true;
-				else if (!truncated) stdout += data.toString("utf8");
+				if (stream !== "stdout" || truncated) return;
+				bytes += data.byteLength;
+				if (bytes > STDOUT_BYTES) truncated = true;
+				else kept.push(Buffer.from(data));
+			},
+			skipped(stream) {
+				if (stream === "stdout") truncated = true;
 			},
 			exit: end => exited.resolve(end),
 		});
 		let end = await Promise.race([exited.promise, stopped.promise]);
-		return { code: end.code, stdout: truncated ? "" : stdout, truncated };
+		return {
+			code: end.code,
+			stdout: truncated ? "" : Buffer.concat(kept).toString("utf8"),
+			truncated,
+		};
 	} catch (error) {
 		if (signal.aborted) {
 			await launcher.signal(launch, "SIGKILL").catch(() => {});
