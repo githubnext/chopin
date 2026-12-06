@@ -26,10 +26,11 @@ Use this guide if you contribute to Chopin and need to verify, open, or hand off
    stack of dependent PRs.
 3. **Audit changed documentation.** Audit changed docs, READMEs, skills, and command-line help, as
    well as the PR description. Check each page against
-   [Local style](../../../AGENTS.md#local-style) and the
-   [technical-documentation skill's](../technical-documentation/SKILL.md)
-   `references/audit-checklist.md`. Fix every Blocking and High finding before handoff, and include
-   the report's `Shippable` and score lines in the PR description.
+   [Local style](../../../AGENTS.md#local-style) and the audit checklist of the
+   technical-documentation skill that Atomic bundles
+   (`skill://technical-documentation/references/audit-checklist.md`). Fix every Blocking and High
+   finding before handoff, and include the report's `Shippable` and score lines in the PR
+   description.
 4. **Run formatting, design checks, and type checks.** After code edits, run
    `bun run fix` and inspect its changes. Then run `bun run ci` and `bun run types` on
    the final source. Don't rely on standalone `dprint` or `oxlint` runs; `bun run ci` also checks
