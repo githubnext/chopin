@@ -474,12 +474,13 @@ export function implementationConnector(
 	/**
 	 * Move a queued build whose connection is gone, or isn't its machine's newest, to the newest live
 	 * connection of its machine that may take it, in line by when it was asked for. Without one, it
-	 * waits as long as a running build's machine may come back, then ends as one would.
+	 * waits as long as a running build's machine may come back, then ends as one would. One waiting in
+	 * the pool's line has no connection to lose: it stays there until a pool machine admits it.
 	 */
 	let rehome = (id: string) =>
 		withPlan(id, async plan => {
 			let build = plan.builds.at(-1);
-			if (!build || build.state !== "queued") return;
+			if (!build || build.state !== "queued" || build.connectionId === POOL_CHOICE) return;
 			let from = build.connectionId;
 			let newest = build.machineId ? connections.newest(build.machineId) : undefined;
 			if (newest?.id === from) return;
