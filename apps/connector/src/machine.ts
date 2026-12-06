@@ -903,40 +903,76 @@ export async function machineMcpToken(
 	return { token: value.token, expiresAt: value.expiresAt };
 }
 
-/** Whether each Chopin, by its URL, takes token exchange, as its metadata said when last read. */
+/** Whether each Chopin, by its URL, takes token exchange, as last learned. */
 let exchanging = new Map<string, boolean>();
+/** The read of each Chopin's metadata under way, which every launch asking meanwhile waits for. */
+let reading = new Map<string, Promise<boolean | undefined>>();
+/**
+ * How many times each Chopin's answer was learned or forgotten. A metadata read writes what it
+ * read only if nothing was learned since it began, so an older read never undoes a rollback.
+ */
+let learnings = new Map<string, number>();
+
+function learn(url: string, takes: boolean | undefined) {
+	if (takes === undefined) exchanging.delete(url);
+	else exchanging.set(url, takes);
+	learnings.set(url, (learnings.get(url) ?? 0) + 1);
+}
 
 /**
  * Whether the Chopin at `url` takes token exchange at `/oauth/token` (RFC 8693), as its
- * authorization server metadata says (RFC 8414). Read once; an answer that couldn't be read is
- * read again next time, and meanwhile the connector's own route is used.
+ * authorization server metadata says (RFC 8414). Read once, by one read that every launch asking
+ * meanwhile shares; an answer that couldn't be read, or wasn't metadata, is read again next time,
+ * and meanwhile the connector's own route is used.
  */
 async function exchanges(url: string, signal?: AbortSignal) {
 	let known = exchanging.get(url);
 	if (known !== undefined) return known;
+	let pending = reading.get(url);
+	if (!pending) {
+		let since = learnings.get(url) ?? 0;
+		let read = metadataTakesExchange(url).then(takes => {
+			if (takes !== undefined && (learnings.get(url) ?? 0) === since) learn(url, takes);
+			return takes;
+		}).finally(() => {
+			if (reading.get(url) === read) reading.delete(url);
+		});
+		reading.set(url, read);
+		pending = read;
+	}
+	signal?.throwIfAborted();
+	let aborted = signal && new Promise<never>((_, reject) => {
+		signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+	});
+	return (await (aborted ? Promise.race([pending, aborted]) : pending)) ?? false;
+}
+
+/** What the Chopin at `url` says of token exchange; undefined when it didn't say, or said nothing readable. */
+async function metadataTakesExchange(url: string): Promise<boolean | undefined> {
 	try {
 		let response = await fetch(url + "/.well-known/oauth-authorization-server", {
-			signal,
+			signal: AbortSignal.timeout(METADATA_MS),
 			redirect: "error",
 		});
-		if (response.status === 404) {
-			exchanging.set(url, false);
-			return false;
-		}
-		if (!response.ok) return false;
-		let grants = (await jsonObject(response)).grant_types_supported;
-		let takes = Array.isArray(grants) && grants.includes(TOKEN_EXCHANGE);
-		exchanging.set(url, takes);
-		return takes;
-	} catch (error) {
-		if (signal?.aborted) throw error;
-		return false;
+		if (response.status === 404) return false;
+		if (!response.ok) return undefined;
+		let metadata: unknown = await response.json().catch(() => undefined);
+		if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
+		let grants = (metadata as Record<string, unknown>).grant_types_supported;
+		return Array.isArray(grants) && grants.includes(TOKEN_EXCHANGE);
+	} catch {
+		return undefined;
 	}
 }
+
+/** How long one read of a Chopin's metadata, shared by every launch waiting on it, may take. */
+const METADATA_MS = 10_000;
 
 /** Forgets what each Chopin's metadata said of token exchange, as a restart does. */
 export function forgetExchanges() {
 	exchanging.clear();
+	reading.clear();
+	learnings.clear();
 }
 
 /**
@@ -976,7 +1012,16 @@ async function exchangeMcpToken(
 	});
 	let value = await jsonObject(response);
 	if (response.status === 404 || value.error === "unsupported_grant_type") {
-		exchanging.set(url, false);
+		learn(url, false);
+		return undefined;
+	}
+	// A Chopin from before token exchange takes this for a client it doesn't know. Every refusal
+	// of an exchange Chopin does take names its own code, so this one is asked at its own route,
+	// and its metadata read again next time.
+	if (
+		response.status === 401 && value.error === "invalid_client" && value.chopin_error === undefined
+	) {
+		learn(url, undefined);
 		return undefined;
 	}
 	if (!response.ok) {

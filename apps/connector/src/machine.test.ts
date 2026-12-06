@@ -1058,8 +1058,8 @@ test("while its agents run in sandboxes of their own here, every request for a c
 
 /** A Chopin that says, in its metadata, whether it exchanges tokens, and records what it is asked. */
 function exchangingChopin(options: {
-	metadata: Response | (() => Response);
-	exchange?: (form: Record<string, string>) => Response;
+	metadata: Response | (() => Response | Promise<Response>);
+	exchange?: (form: Record<string, string>) => Response | Promise<Response>;
 }) {
 	let asked: Array<
 		{ path: string; form?: Record<string, string>; headers: Record<string, string> }
@@ -1072,7 +1072,7 @@ function exchangingChopin(options: {
 			if (path === "/.well-known/oauth-authorization-server") {
 				asked.push({ path, headers: {} });
 				let metadata = options.metadata;
-				return typeof metadata === "function" ? metadata() : metadata.clone();
+				return typeof metadata === "function" ? await metadata() : metadata.clone();
 			}
 			let headers = {
 				...sandboxHeaders(request.headers),
@@ -1082,7 +1082,7 @@ function exchangingChopin(options: {
 			if (path === "/oauth/token") {
 				let form = Object.fromEntries(new URLSearchParams(await request.text()));
 				asked.push({ path, form, headers });
-				return options.exchange?.(form) ?? new Response(null, { status: 404 });
+				return await options.exchange?.(form) ?? new Response(null, { status: 404 });
 			}
 			asked.push({ path, headers });
 			return Response.json({ token: "chopin_mcp2_route", expiresAt: 1_900_000_000_000 });
@@ -1219,6 +1219,154 @@ test("a Chopin whose metadata names no token exchange, or that has none, gets as
 		"/.well-known/oauth-authorization-server",
 		"/oauth/token",
 	]);
+});
+
+/** A promise a test settles when it chooses. */
+function gate<T = void>() {
+	let open!: (value: T) => void;
+	let opened = new Promise<T>(resolve => (open = resolve));
+	return { open, opened };
+}
+
+const EXCHANGED = () => Response.json({ access_token: "chopin_mcp2_exchanged", expires_in: 3_600 });
+
+test("a Chopin from before token exchange, which takes an exchange for a client it doesn't know, is asked at its own route, and its metadata read again", async () => {
+	let metadata = [
+		TAKES_EXCHANGE.clone(),
+		Response.json({ grant_types_supported: ["refresh_token"] }),
+	];
+	let { url, asked } = exchangingChopin({
+		metadata: () => metadata.shift()!,
+		exchange: () =>
+			Response.json({ error: "invalid_client", error_description: "Unknown client_id" }, {
+				status: 401,
+			}),
+	});
+	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+		.toBe("chopin_mcp2_route");
+	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+		.toBe("chopin_mcp2_route");
+	expect(asked.map(item => item.path)).toEqual([
+		"/.well-known/oauth-authorization-server",
+		"/oauth/token",
+		"/api/connector/mcp-token",
+		"/.well-known/oauth-authorization-server",
+		"/api/connector/mcp-token",
+	]);
+});
+
+test("a machine token Chopin refuses at the exchange is a refusal, not a Chopin to ask at its own route", async () => {
+	let { url, asked } = exchangingChopin({
+		metadata: TAKES_EXCHANGE,
+		exchange: () =>
+			Response.json({
+				error: "invalid_client",
+				error_description: "That machine's token was replaced.",
+				chopin_error: "machine-revoked",
+			}, { status: 401 }),
+	});
+	let refused = await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" }).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	expect((refused as ConnectorError).code).toBe("machine-revoked");
+	expect(asked.map(item => item.path)).toEqual([
+		"/.well-known/oauth-authorization-server",
+		"/oauth/token",
+	]);
+});
+
+test("metadata a Chopin answers that isn't metadata is read again next time", async () => {
+	let metadata = [
+		new Response("<html>starting</html>", { headers: { "content-type": "text/html" } }),
+		Response.json(["authorization_code"]),
+		TAKES_EXCHANGE.clone(),
+	];
+	let { url, asked } = exchangingChopin({ metadata: () => metadata.shift()!, exchange: EXCHANGED });
+	for (let expected of ["chopin_mcp2_route", "chopin_mcp2_route", "chopin_mcp2_exchanged"]) {
+		expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-credential" })).token)
+			.toBe(expected);
+	}
+	expect(asked.filter(item => item.path.startsWith("/.well-known")).length).toBe(3);
+});
+
+test("launches that ask at once share one read of a Chopin's metadata", async () => {
+	let slow = gate();
+	let { url, asked } = exchangingChopin({
+		metadata: async () => {
+			await slow.opened;
+			return TAKES_EXCHANGE.clone();
+		},
+		exchange: EXCHANGED,
+	});
+	let three = Promise.all(
+		[1, 2, 3].map(n => machineMcpToken(url, MACHINE_TOKEN, { run: `run-${n}` })),
+	);
+	await Bun.sleep(50);
+	slow.open();
+	expect((await three).map(token => token.token)).toEqual(Array(3).fill("chopin_mcp2_exchanged"));
+	expect(asked.filter(item => item.path.startsWith("/.well-known")).length).toBe(1);
+	// A launch that stops waiting stops alone; the read goes on for the others.
+	let again = exchangingChopin({
+		metadata: async () => {
+			await Bun.sleep(100);
+			return TAKES_EXCHANGE.clone();
+		},
+		exchange: EXCHANGED,
+	});
+	let stopping = new AbortController();
+	let stopped = machineMcpToken(again.url, MACHINE_TOKEN, { run: "run-1" }, stopping.signal);
+	let waiting = machineMcpToken(again.url, MACHINE_TOKEN, { run: "run-2" });
+	stopping.abort();
+	expect(await stopped.then(() => "answered", () => "stopped")).toBe("stopped");
+	expect((await waiting).token).toBe("chopin_mcp2_exchanged");
+});
+
+test("a metadata read that began before a rollback was learned doesn't undo what was learned", async () => {
+	// Chopin rolls back while two exchanges are under way: the first answer to arrive sends the
+	// next launch to read the metadata, which still said the exchange when it was answered; the
+	// second answer, that this Chopin takes none, comes before that read ends.
+	let first = gate();
+	let second = gate();
+	let metadataAnswered = gate();
+	let reads = 0;
+	let exchanges = 0;
+	let { url, asked } = exchangingChopin({
+		metadata: async () => {
+			if (reads++ === 0) return TAKES_EXCHANGE.clone();
+			metadataAnswered.open();
+			await second.opened;
+			await Bun.sleep(20);
+			return TAKES_EXCHANGE.clone();
+		},
+		exchange: async () => {
+			let n = exchanges++;
+			if (n === 0) return EXCHANGED();
+			if (n === 1) {
+				await first.opened;
+				return Response.json({ error: "invalid_client" }, { status: 401 });
+			}
+			if (n === 2) {
+				await second.opened;
+				return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+			}
+			return EXCHANGED();
+		},
+	});
+	await machineMcpToken(url, MACHINE_TOKEN, { run: "run-0" });
+	let a = machineMcpToken(url, MACHINE_TOKEN, { run: "run-a" });
+	let b = machineMcpToken(url, MACHINE_TOKEN, { run: "run-b" });
+	await Bun.sleep(20);
+	first.open();
+	await a;
+	let c = machineMcpToken(url, MACHINE_TOKEN, { run: "run-c" });
+	await metadataAnswered.opened;
+	second.open();
+	await Promise.all([b, c]);
+	asked.length = 0;
+	expect((await machineMcpToken(url, MACHINE_TOKEN, { run: "run-d" })).token)
+		.toBe("chopin_mcp2_route");
+	expect(asked.map(item => item.path)).toEqual(["/api/connector/mcp-token"]);
 });
 
 test("an exchange that Chopin redirects is never followed, so the machine's token goes nowhere else", async () => {
