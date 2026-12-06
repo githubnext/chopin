@@ -927,9 +927,14 @@ export class MemoryMachineStore implements MachineStore {
 		});
 		return "forked";
 	}
+	/** Whether the machine that signed a saved point is gone, or its signing revoked. */
+	#signerRevoked(signerMachineId: string) {
+		let signer = this.#machines.get(signerMachineId);
+		return !signer || !!signer.snapshotSignerRevokedAt;
+	}
 	async leaseCopier(
 		lease: Lease,
-		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+		copy: { id: string; destination: string; machineId: string; forMs: number },
 	): Promise<"leased" | "busy"> {
 		this.assertLease(lease);
 		let state = this.#snapshotState.get(copy.destination);
@@ -943,11 +948,15 @@ export class MemoryMachineStore implements MachineStore {
 				|| (found.destination === copy.destination && !found.outcome)
 			)
 			|| !machine || machine.owner.kind !== "pool" || machine.revokedAt || machine.spentAt
+			|| this.#signerRevoked(state.fork.record.signerMachineId)
 		) return "busy";
+		let leasedAt = new Date();
 		this.#copies.set(copy.id, {
-			...copy,
-			expiresAt: new Date(copy.expiresAt),
-			leasedAt: new Date(),
+			id: copy.id,
+			destination: copy.destination,
+			machineId: copy.machineId,
+			leasedAt,
+			expiresAt: new Date(leasedAt.getTime() + copy.forMs),
 		});
 		return "leased";
 	}
@@ -956,7 +965,14 @@ export class MemoryMachineStore implements MachineStore {
 			copy.machineId === machineId && !copy.outcome
 		);
 		let fork = found && this.#snapshotState.get(found.destination)?.fork;
-		return found && fork ? { ...structuredClone(found), fork: structuredClone(fork) } : undefined;
+		return found && fork
+			? {
+				...structuredClone(found),
+				fork: structuredClone(fork),
+				leftMs: Math.max(0, found.expiresAt.getTime() - Date.now()),
+				signerRevoked: this.#signerRevoked(fork.record.signerMachineId),
+			}
+			: undefined;
 	}
 	async copiesWaiting() {
 		let open = new Set(
@@ -965,6 +981,7 @@ export class MemoryMachineStore implements MachineStore {
 		return [...this.#snapshotState].flatMap(([destination, state]) =>
 			state.fork && !state.head && state.sealed && !open.has(destination)
 				&& this.snapshotChain(destination) === state.chain
+				&& !this.#signerRevoked(state.fork.record.signerMachineId)
 				? [{ destination, fork: structuredClone(state.fork) }]
 				: []
 		);
@@ -983,10 +1000,15 @@ export class MemoryMachineStore implements MachineStore {
 	) {
 		this.assertLease(lease);
 		let copy = this.#copies.get(id);
-		if (!copy || copy.outcome || copy.machineId !== machineId) return false;
+		if (!copy || copy.outcome || copy.machineId !== machineId) return undefined;
+		let state = this.#snapshotState.get(copy.destination);
 		if (outcome === "recorded") {
-			let state = this.#snapshotState.get(copy.destination);
-			if (!state?.fork || state.head || !head || head.generation !== 1) return false;
+			if (!state?.fork || state.head || !head || head.generation !== 1) return undefined;
+			// Past its time, or its saved point's signer revoked meanwhile: no copy is recorded.
+			if (copy.expiresAt.getTime() <= Date.now()) outcome = "expired";
+			else if (this.#signerRevoked(state.fork.record.signerMachineId)) outcome = "failed";
+		}
+		if (outcome === "recorded" && state?.fork && head) {
 			let { fork, ...rest } = state;
 			this.#snapshotState.set(copy.destination, {
 				...rest,
@@ -1000,7 +1022,7 @@ export class MemoryMachineStore implements MachineStore {
 		copy.outcome = outcome;
 		let machine = this.#machines.get(machineId);
 		if (machine && !machine.spentAt) machine.spentAt = new Date();
-		return true;
+		return outcome;
 	}
 	async forkCopies(destination: string) {
 		// Kept in the order they were leased.

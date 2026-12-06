@@ -423,13 +423,12 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(await waiting()).toEqual([sealed]);
 				let copier = async () => (await helper(storage, userId)).machine.id;
 				let [one, two, three] = [await copier(), await copier(), await copier()];
-				let until = new Date(Date.now() + 30 * 60_000);
-				let copy = (destination: string, machineId: string, expiresAt = until) =>
+				let copy = (destination: string, machineId: string, forMs = 30 * 60_000) =>
 					storage.machines.leaseCopier(lease, {
 						id: crypto.randomUUID(),
 						destination,
 						machineId,
-						expiresAt,
+						forMs,
 					});
 				expect(await copy(plain, one)).toBe("busy");
 				expect(await copy(sealed, one)).toBe("leased");
@@ -440,9 +439,13 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(open).toMatchObject({ destination: sealed, machineId: one });
 				expect(open.fork).toMatchObject({ document: channelId, by: userId });
 				expect(open.fork.record.generation).toBe(1);
+				// Its time left, by storage's clock, and its saved point's signer standing.
+				expect(open.leftMs).toBeGreaterThan(29 * 60_000);
+				expect(open.leftMs).toBeLessThanOrEqual(30 * 60_000);
+				expect(open.signerRevoked).toBe(false);
 				// A copy that fails spends its machine, and the fork waits for another.
-				expect(await storage.machines.endCopy(lease, open.id, two, "failed")).toBe(false);
-				expect(await storage.machines.endCopy(lease, open.id, one, "failed")).toBe(true);
+				expect(await storage.machines.endCopy(lease, open.id, two, "failed")).toBeUndefined();
+				expect(await storage.machines.endCopy(lease, open.id, one, "failed")).toBe("failed");
 				expect((await storage.machines.get(one))?.spentAt).toBeInstanceOf(Date);
 				expect(await storage.machines.openCopy(one)).toBeUndefined();
 				expect(await waiting()).toEqual([sealed]);
@@ -467,8 +470,11 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					manifestSha256: "c".repeat(64),
 					recordedAt: Date.now(),
 				};
-				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head)).toBe(true);
-				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head)).toBe(false);
+				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head)).toBe(
+					"recorded",
+				);
+				expect(await storage.machines.endCopy(lease, second.id, two, "recorded", head))
+					.toBeUndefined();
 				let forked = await storage.machines.editSnapshots(lease, sealed, undefined, view => ({
 					result: view.state,
 				}));
@@ -490,12 +496,48 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(await storage.machines.startFork(lease, late, channelId, 1, { sealed: true })).toBe(
 					"forked",
 				);
-				expect(await copy(late, three, new Date(Date.now() - 1_000))).toBe("leased");
+				expect(await copy(late, three, 0)).toBe("leased");
 				let expired = (await storage.machines.expiredCopies(new Date())).map(found =>
 					found.machineId
 				);
 				expect(expired).toContain(three);
 				expect(expired).not.toContain(two);
+				// Past its time by storage's clock, a copy records nothing, though no sweep ended it yet.
+				let lateCopy = (await storage.machines.openCopy(three))!;
+				expect(lateCopy.leftMs).toBe(0);
+				expect(
+					await storage.machines.endCopy(lease, lateCopy.id, three, "recorded", {
+						...head,
+						signerMachineId: three,
+					}),
+				).toBe("expired");
+				let stateOf = (document: string) =>
+					storage.machines.editSnapshots(lease, document, undefined, view => ({
+						result: view.state,
+					}));
+				expect((await stateOf(late))?.head).toBeUndefined();
+				expect((await storage.machines.get(three))?.spentAt).toBeInstanceOf(Date);
+				// The saved point's signer revoked: a copy leased before records nothing, and no copier
+				// takes the fork again.
+				let revoked = await document();
+				expect(await storage.machines.startFork(lease, revoked, channelId, 1, { sealed: true }))
+					.toBe("forked");
+				let [four, five] = [await copier(), await copier()];
+				expect(await copy(revoked, four)).toBe("leased");
+				await storage.machines.revokeSnapshotSigner(lease, runner.machine.id, new Date());
+				let held = (await storage.machines.openCopy(four))!;
+				expect(held.signerRevoked).toBe(true);
+				expect(
+					await storage.machines.endCopy(lease, held.id, four, "recorded", {
+						...head,
+						signerMachineId: four,
+					}),
+				).toBe("failed");
+				expect((await stateOf(revoked))?.head).toBeUndefined();
+				expect((await storage.machines.get(four))?.spentAt).toBeInstanceOf(Date);
+				expect((await storage.machines.copiesWaiting()).map(found => found.destination)).not
+					.toContain(revoked);
+				expect(await copy(revoked, five)).toBe("busy");
 			} finally {
 				await storage.close();
 			}

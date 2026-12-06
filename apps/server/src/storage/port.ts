@@ -1191,29 +1191,43 @@ export interface MachineStore {
 		options?: { by?: string; sealed?: boolean },
 	): Promise<ForkStarted | undefined>;
 	/**
-	 * Lease pool machine `machineId` as the copier of fork `destination` until `expiresAt`, written
-	 * under `lease`: `leased` only where the fork waits on its first generation, no copy of it is open,
-	 * and the machine is unspent, unrevoked and never copied before. A copy is single use.
+	 * Lease pool machine `machineId` as the copier of fork `destination` for `forMs`, by storage's
+	 * clock, written under `lease`: `leased` only where the fork waits on its first generation, no copy
+	 * of it is open, the machine is unspent, unrevoked and never copied before, and the saved point's
+	 * signer is kept and unrevoked. A copy is single use.
 	 */
 	leaseCopier(
 		lease: Lease,
-		copy: { id: string; destination: string; machineId: string; expiresAt: Date },
+		copy: { id: string; destination: string; machineId: string; forMs: number },
 	): Promise<"leased" | "busy">;
-	/** The copy machine `machineId` holds open, and the fork it copies for, if it holds one. */
-	openCopy(
-		machineId: string,
-	): Promise<(ForkCopy & { fork: NonNullable<SnapshotState["fork"]> }) | undefined>;
-	/** Forks whose saved files are sealed, waiting on their first generation with no copy open. */
+	/**
+	 * The copy machine `machineId` holds open, the fork it copies for, the milliseconds it has left by
+	 * storage's clock (none past its time), and whether the saved point's signer is gone or revoked.
+	 */
+	openCopy(machineId: string): Promise<
+		| (ForkCopy & {
+			fork: NonNullable<SnapshotState["fork"]>;
+			leftMs: number;
+			signerRevoked: boolean;
+		})
+		| undefined
+	>;
+	/**
+	 * Forks whose saved files are sealed, waiting on their first generation with no copy open, whose
+	 * saved point's signer is kept and unrevoked.
+	 */
 	copiesWaiting(): Promise<
 		Array<{ destination: string; fork: NonNullable<SnapshotState["fork"]> }>
 	>;
 	/** The copies open past their time. */
 	expiredCopies(now: Date): Promise<ForkCopy[]>;
 	/**
-	 * End open copy `id` of machine `machineId` under `lease`, spending the machine in the same write:
-	 * `recorded` keeps `head` as the fork's first generation, its fork ended; `failed` and `expired`
-	 * leave the fork waiting for another copier. False where the copy isn't open, or `head` isn't the
-	 * fork's next generation.
+	 * End open copy `id` of machine `machineId` under `lease`, spending the machine in the same write,
+	 * and say how it ended. `recorded` keeps `head` as the fork's first generation, its fork ended,
+	 * only while the copy's time isn't up by storage's clock (else it ends `expired`) and the saved
+	 * point's signer is kept and unrevoked (else `failed`). `failed` and `expired` leave the fork
+	 * waiting for another copier. None where the copy isn't open, or `head` isn't the fork's next
+	 * generation, which ends nothing.
 	 */
 	endCopy(
 		lease: Lease,
@@ -1221,7 +1235,7 @@ export interface MachineStore {
 		machineId: string,
 		outcome: "recorded" | "failed" | "expired",
 		head?: SnapshotGeneration,
-	): Promise<boolean>;
+	): Promise<ForkCopy["outcome"]>;
 	/**
 	 * Every copy of fork `destination`, in the order they were leased, each with whether its
 	 * machine's VM is reported gone.
