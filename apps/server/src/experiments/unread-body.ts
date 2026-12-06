@@ -87,8 +87,13 @@ export function unreadBody(error: unknown, schema?: z.ZodType) {
 	if (error instanceof SyntaxError) return "The request body isn't JSON.";
 	if (!(error instanceof z.ZodError)) return undefined;
 	let said = error.issues.flatMap(issue => found(issue, schema)).slice(0, 3).map(
-		({ issue, named, forms }) => {
-			if (issue.code === "unrecognized_keys") return "it has a field this route doesn't take";
+		({ issue, named, forms, takes }) => {
+			if (issue.code === "unrecognized_keys") {
+				let where = named && issue.path.length && issue.path.length <= 3
+					? `\`${issue.path.join(".")}\` has a field it doesn't take`
+					: "it has a field this route doesn't take";
+				return takes === undefined ? where : `${where} (it takes ${takes})`;
+			}
 			let what = forms ? `needs one of these forms: ${forms}` : fieldNeeds(issue);
 			if (!issue.path.length) return `the body ${what}`;
 			return named && issue.path.length <= 3
@@ -108,8 +113,16 @@ export function unreadBody(error: unknown, schema?: z.ZodType) {
 function found(
 	issue: z.core.$ZodIssue,
 	schema: z.core.$ZodType | undefined,
-): Array<{ issue: z.core.$ZodIssue; named: boolean; forms?: string }> {
+): Array<{ issue: z.core.$ZodIssue; named: boolean; forms?: string; takes?: string }> {
 	let at = declared(schema, issue.path);
+	if (issue.code === "unrecognized_keys") {
+		// The fields the object that has one too many takes, by the schema's own names.
+		let def = unwrapped(at)?._zod.def;
+		let takes = def?.type === "object"
+			? fieldsOf(Object.keys((def as z.core.$ZodObjectDef).shape))
+			: undefined;
+		return [{ issue, named: at !== undefined, ...takes === undefined ? {} : { takes } }];
+	}
 	if (issue.code === "invalid_union") {
 		let forms = unwrapped(at)?._zod.def;
 		let options = forms?.type === "union" ? (forms as z.core.$ZodUnionDef).options : [];
@@ -129,6 +142,19 @@ function found(
 		}
 	}
 	return [{ issue, named: at !== undefined }];
+}
+
+/**
+ * An object's fields as a refusal names them: "only `title` and `os`", or "no fields". Undefined
+ * where that would be longer than a message should say.
+ */
+function fieldsOf(keys: readonly string[]) {
+	if (!keys.length) return "no fields";
+	let named = keys.map(key => `\`${key}\``);
+	let said = `only ${
+		named.length > 2 ? `${named.slice(0, -1).join(", ")}, and ${named.at(-1)}` : named.join(" and ")
+	}`;
+	return said.length <= 200 ? said : undefined;
 }
 
 /**
