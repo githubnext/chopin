@@ -428,7 +428,6 @@ export function registerAuthRoutes(
 				secret: config.webhookSecret,
 				storage,
 				sessions,
-				clock,
 				...(dependencies.writer ? { writer: dependencies.writer } : {}),
 				...(dependencies.onGitHubRevoked ? { onRevoked: dependencies.onGitHubRevoked } : {}),
 				...(dependencies.onBaseChanged ? { onBaseChanged: dependencies.onBaseChanged } : {}),
@@ -464,8 +463,9 @@ export function registerAuthRoutes(
 				if (!code || !state || !stored || stored.state !== state) {
 					return json({ error: "OAuth state is missing or invalid" }, 400, clear);
 				}
-				// A refusal Chopin records from here on may be of the authorization this code gives.
-				let exchanging = clock();
+				// A refusal Chopin records from here on may be of the authorization this code gives: as of
+				// now on the clock refusals are ordered by.
+				let exchanging = await sessions.stamp();
 				let grant = await github.exchange({
 					clientId: config.clientId,
 					clientSecret: config.clientSecret!,

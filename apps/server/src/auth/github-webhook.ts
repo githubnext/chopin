@@ -33,13 +33,13 @@ type Dependencies = {
 	/** GITHUB_APP_WEBHOOK_SECRET, which GitHub signs each delivery's body with. */
 	secret: string;
 	storage: StorageAdapter;
+	/** Whose `stamp` every time this records is taken on. */
 	sessions: Sessions;
-	clock: () => Date;
 	/** Whether this process holds the writer lease now (`Sessions`' `writer`). */
 	writer?: () => boolean;
 	/**
-	 * A delivery GitHub's webhook recorded refused the person at `before`, and the refusal still
-	 * stands: what was minted on their word by then ends too.
+	 * A delivery GitHub's webhook recorded refused the person at `before`, on this process's clock,
+	 * and the refusal still stands: what was minted here on their word by then ends too.
 	 */
 	onRevoked?: (userId: string, before: Date) => void;
 	/**
@@ -212,7 +212,7 @@ export function basePush(body: Uint8Array): BasePush | undefined {
  * ignored.
  */
 export function registerGitHubWebhook(router: Router, dependencies: Dependencies): void {
-	let { secret, storage, sessions, clock } = dependencies;
+	let { secret, storage, sessions } = dependencies;
 	let readMs = dependencies.readMs ?? WEBHOOK_READ_MS;
 	let answerMs = dependencies.answerMs ?? WEBHOOK_ANSWER_MS;
 	let reading = 0;
@@ -253,8 +253,9 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 			let first = false;
 			let taken: GitHubRevocation | undefined = await storage.githubRefusals.revocation(delivery);
 			if (!taken) {
-				// Taken as of now, before GitHub is asked: a sign-in while it answers began after it.
-				let now = clock();
+				// Taken as of now, before GitHub is asked, on the clock refusals are ordered by: a sign-in
+				// while it answers began after it.
+				let now = await sessions.stamp();
 				let checked: Awaited<ReturnType<Sessions["authorization"]>>;
 				try {
 					checked = await sessions.authorization(person);
@@ -293,9 +294,11 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 				return json({ result: "already handled" }, 200);
 			}
 			// What this delivery ends stops at its own time, even while a newer refusal stands: what
-			// came after is that refusal's to end (Sessions' recheck), not this delivery's.
-			dependencies.onRevoked?.(person, taken.at);
-			await sessions.revokedAtGitHub(person, taken.at, taken.at);
+			// came after is that refusal's to end (Sessions' recheck), not this delivery's. What was
+			// minted here is timed on this process's clock.
+			let before = await sessions.onThisClock(taken.at);
+			dependencies.onRevoked?.(person, before);
+			await sessions.revokedAtGitHub(person, before, taken.at);
 			// Past its lease, a process only let go of what it held; the writer may hold sign-ins of
 			// theirs, which a redelivery of this delivery ends.
 			if (dependencies.writer?.() === false) {

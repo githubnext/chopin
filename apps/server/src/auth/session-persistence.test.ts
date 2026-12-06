@@ -11,7 +11,7 @@ import { AuthorizationEnded, plannerWork, REST_QUIET_MS, Sessions } from "./sess
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
 import type { CredentialVault } from "./sealing";
-import type { LeaseStore } from "../storage/port";
+import type { LeaseStore, StorageAdapter } from "../storage/port";
 
 let persistence = {
 	key: new Uint8Array(32).fill(7),
@@ -3499,8 +3499,11 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		let asking = 0;
 		let overlapped = false;
 		let { storage, clock, advance, github } = await laptopAndPhone();
-		// Settles at the next reading of the clock: the one a sweep takes as it begins to decide for a
-		// person, right before its decision waits its turn.
+		// The database's clock, read apart from this process's.
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => clock();
+		// Settles at the next reading of this process's clock: the one a sweep takes as it begins to
+		// decide for a person, right before its decision waits its turn.
 		let reading: (() => void) | undefined;
 		let deciding = () => {
 			let told = Promise.withResolvers<void>();
@@ -3658,5 +3661,223 @@ describe("what a refusal GitHub can't confirm leaves, and when GitHub is asked a
 		await Promise.all([checking, using]);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(clock());
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
+	});
+});
+
+describe("GitHub's refusals, ordered on the database's clock", () => {
+	/** What `work` says on `console.info` and `console.warn`, in order. */
+	async function logged(work: () => Promise<unknown>): Promise<string[]> {
+		let lines: string[] = [];
+		let info = spyOn(console, "info").mockImplementation((...parts) =>
+			void lines.push(parts.join(" "))
+		);
+		let warn = spyOn(console, "warn").mockImplementation((...parts) =>
+			void lines.push(parts.join(" "))
+		);
+		try {
+			await work();
+		} finally {
+			info.mockRestore();
+			warn.mockRestore();
+		}
+		return lines;
+	}
+
+	it("keeps a refusal pending that began after GitHub was asked for a refresh, though this process's clock runs a minute ahead", async () => {
+		let { storage, clock, advance, github, phone } = await laptopAndPhone();
+		// The database's clock, which every process reads alike, a minute behind this one's.
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(clock().getTime() - 60_000);
+		let answer = Promise.withResolvers<void>();
+		let asked = Promise.withResolvers<void>();
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			// GitHub takes the phone's refresh token, and answers late.
+			refresh: async token => {
+				asked.resolve();
+				await answer.promise;
+				return github.refresh(token);
+			},
+			checkToken: github.checkToken,
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		// Five minutes after the leaving writer's last refresh of it, the phone is refreshed here.
+		advance(5 * 60_000);
+		let using = taking.use((await taking.resolve(phone.id))!, async token => {
+			if (token === "ghu_rotated_1") throw new GitHubError("Bad credentials", 401);
+			return token;
+		});
+		await asked.promise;
+		// Ten seconds after GitHub was asked, GitHub's webhook says they revoked the App, which GitHub
+		// can't confirm yet: pending as of then, on the database's clock.
+		advance(10_000);
+		await storage.githubRefusals.pend("U_test", await adapter.now(), "webhook-unconfirmed");
+		answer.resolve();
+		expect((await using).value).toBe("ghu_rotated_2");
+		// GitHub took the refresh token before the revocation it reported: that says nothing of it.
+		expect((await storage.githubRefusals.pending("U_test"))?.cause).toBe("webhook-unconfirmed");
+	});
+
+	it("ends alone, recording no refusal, a login GitHub last took before they signed in again elsewhere, though this process's clock runs a minute ahead", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		// The database's clock, which every process reads alike, a minute behind this one's.
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(now.getTime() - 60_000);
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let here = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: github.refresh,
+			checkToken: github.checkToken,
+		});
+		let tab = await here.issue("U_test", github.grant("tab"));
+		// GitHub takes the tab's refresh token as its access token nears its end.
+		now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+		expect((await here.resolve(tab.id))?.access.token).toBe("ghu_rotated_1");
+		// Thirty seconds later they sign in again through another process.
+		now = new Date(now.getTime() + 30_000);
+		let elsewhere = new Sessions(storage, true, clock, { persistence });
+		let laptop = await elsewhere.issue("U_test", github.grant("laptop"), await adapter.now());
+		// The tab, left open, is refused next: the last writer spent its refresh token.
+		await github.refresh("ghr_rotated_1");
+		await here.use((await here.resolve(tab.id))!, async () => {
+			throw new GitHubError("Bad credentials", 401);
+		}).catch(() => undefined);
+		expect(await storage.sessions.get(tab.id, clock())).toBeUndefined();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		expect(await storage.sessions.get(laptop.id, clock())).toBeDefined();
+	});
+
+	it("reads the database's clock for admission checks at most every 30 seconds, and no sooner where it can't", async () => {
+		for (let answering of [true, false]) {
+			let storage = new MemoryStorage();
+			let now = new Date("2026-08-13T12:00:00.000Z");
+			let reads = 0;
+			let adapter: StorageAdapter = storage;
+			adapter.now = async () => {
+				reads++;
+				if (!answering && reads > 1) throw new StorageError("unavailable", "database unavailable");
+				return now;
+			};
+			await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+			let sessions = new Sessions(storage, true, () => now, {
+				persistence,
+				authorize: async () => true,
+			});
+			let issued = await sessions.issue("U_test", grant);
+			let monotonic = 1_000_000;
+			let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+			try {
+				reads = 1;
+				for (let at of [0, 1, 29_999, 30_000, 30_001]) {
+					monotonic = 1_000_000 + at;
+					expect(await sessions.resolve(issued.id)).toBeDefined();
+				}
+				// At the first, and 30 seconds on.
+				expect({ answering, reads: reads - 1 }).toEqual({ answering, reads: 2 });
+			} finally {
+				elapsed.mockRestore();
+			}
+		}
+	});
+
+	it("dates an admission check between its reads of the database's clock by counting on from the last, so a sign-in authorized before that check keeps no refusal of the login from being recorded", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		let monotonic = 1_000_000;
+		let later = (ms: number) => {
+			now = new Date(now.getTime() + ms);
+			monotonic += ms;
+		};
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => now;
+		let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+		try {
+			await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+			let github = new GitHubTokens();
+			let here = new Sessions(storage, true, clock, {
+				persistence,
+				refresh: github.refresh,
+				checkToken: github.checkToken,
+				authorize: async () => true,
+			});
+			let tab = await here.issue("U_test", github.grant("tab"));
+			expect(await here.resolve(tab.id)).toBeDefined();
+			// Twenty seconds on, the tab passes an admission check without the database's clock read.
+			later(20_000);
+			expect(await here.resolve(tab.id)).toBeDefined();
+			// They sign in again through another process, on a code whose exchange began 10 seconds
+			// before that check; then GitHub refuses the tab's refresh token: they revoked the App.
+			let elsewhere = new Sessions(storage, true, clock, { persistence });
+			await elsewhere.issue("U_test", github.grant("laptop"), new Date(now.getTime() - 10_000));
+			github.revokeAuthorization();
+			await here.use((await here.resolve(tab.id))!, async () => {
+				throw new GitHubError("Bad credentials", 401);
+			}).catch(() => undefined);
+			expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+		} finally {
+			elapsed.mockRestore();
+		}
+	});
+
+	it("takes a login and a sign-in a process whose clock ran ahead recorded as made when the next writer takes over, so a refusal recorded after covers them", async () => {
+		let storage = new MemoryStorage();
+		let start = new Date("2026-08-13T12:00:00.000Z");
+		let at = (minutes: number) => new Date(start.getTime() + minutes * 60_000);
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now: start });
+		// Before times were taken on the database's clock, a process ten minutes ahead signed them in.
+		let ahead = await new Sessions(storage, true, () => at(10), { persistence }).issue(
+			"U_test",
+			grant,
+		);
+		// The database's clock, which every process reads alike, as the next writer takes over.
+		let db = at(1);
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => db;
+		let lines = await logged(async () => {
+			expect(await new Sessions(storage, true, () => db, { persistence }).restoreSealed()).toBe(1);
+		});
+		expect(lines).toEqual(expect.arrayContaining([
+			"[sessions] moved the GitHub refusal times of 1 person, recorded ahead of the database's clock, back to it",
+			"[sessions] moved 1 sign-in, made ahead of the database's clock, back to it",
+		]));
+		expect((await storage.sessions.get(ahead.id, db))?.createdAt).toEqual(at(1));
+		// GitHub's refusal of them is recorded a minute on, though they signed in ten minutes ahead,
+		// and a sign-in a minute later lifts it.
+		db = at(2);
+		expect(await storage.githubRefusals.refuse("U_test", db, db)).toBe(true);
+		await storage.githubRefusals.signedIn("U_test", at(3));
+		// The writer after that doesn't take back the login the refusal covers.
+		db = at(4);
+		expect(await new Sessions(storage, true, () => db, { persistence }).restoreSealed()).toBe(0);
+	});
+
+	it("records a refusal pending 24 hours by the database's clock, though this process's clock runs an hour ahead", async () => {
+		let { storage, clock, advance } = await laptopAndPhone();
+		// The database's clock, which every process reads alike, an hour behind this one's.
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(clock().getTime() - 60 * 60_000);
+		let taking = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => {
+				throw new GitHubError("GitHub OAuth is unavailable");
+			},
+			checkToken: async () => {
+				throw new GitHubError("GitHub's token check is unavailable");
+			},
+		});
+		expect(await taking.restoreSealed()).toBe(2);
+		advance(2 * 60 * 60_000);
+		await storage.githubRefusals.pend("U_test", await adapter.now(), "github-unanswered");
+		// Pending 23.5 hours on the database's clock, which this process's clock reads as 24.5.
+		advance(23.5 * 60 * 60_000);
+		await taking.settlePending();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		advance(30 * 60_000);
+		await taking.settlePending();
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(await adapter.now());
 	});
 });

@@ -4,6 +4,7 @@ import type { CredentialVault } from "./sealing";
 import { keyVaultKeyId } from "../azure/key-vault";
 import { Router } from "../http/router";
 import { GitHubError, GitHubTokenError } from "../github/client";
+import type { StorageAdapter } from "../storage/port";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerAuthRoutes } from "./routes";
 
@@ -392,6 +393,73 @@ describe("hosted authentication routes", () => {
 		expect((await callback(router)).status).toBe(409);
 		now = new Date("2026-09-01T09:00:01.001Z");
 		expect((await callback(router)).status).toBe(303);
+	});
+
+	it("refuses a sign-in whose authorization GitHub ended while it was exchanged, though this process's clock stepped back a minute meanwhile", async () => {
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		// The database's clock, which every process reads alike, keeps time as this one's steps back.
+		let db = new Date("2026-09-01T09:00:00.000Z");
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => db;
+		let router = new Router();
+		let auth = registerAuthRoutes(router, { config: CONFIG, storage, github, clock: () => now });
+		expect((await callback(router)).status).toBe(303);
+		let first = (await auth.sessions.forUser("U_octocat"))!;
+		let exchange = github.exchange.bind(github);
+		github.exchange = async input => {
+			// As the code is exchanged, this process's clock steps back a minute while 20 seconds pass,
+			// and GitHub refuses the first sign-in's refresh token: they revoked the App.
+			now = new Date("2026-09-01T08:59:20.000Z");
+			db = new Date("2026-09-01T09:00:20.000Z");
+			github.refuseRefresh = true;
+			await auth.sessions.use(first, async () => {
+				throw new GitHubError("Bad credentials", 401);
+			}).catch(() => undefined);
+			return exchange(input);
+		};
+		let refused = await callback(router);
+		expect(refused.status).toBe(409);
+		expect(await storage.githubRefusals.refusedAt("U_octocat")).toEqual(
+			new Date("2026-09-01T09:00:20.000Z"),
+		);
+	});
+
+	it("keeps pending a refusal GitHub couldn't confirm while a sign-in was exchanged, though this process's clock stepped back a minute meanwhile", async () => {
+		let storage = new MemoryStorage();
+		let github = new FakeGitHub();
+		let now = new Date("2026-09-01T09:00:00.000Z");
+		// The database's clock, which every process reads alike, keeps time as this one's steps back.
+		let db = new Date("2026-09-01T09:00:00.000Z");
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => db;
+		let router = new Router();
+		let auth = registerAuthRoutes(router, { config: CONFIG, storage, github, clock: () => now });
+		expect((await callback(router)).status).toBe(303);
+		expect((await callback(router)).status).toBe(303);
+		let one = (await auth.sessions.forUser("U_octocat"))!;
+		let exchange = github.exchange.bind(github);
+		github.exchange = async input => {
+			// As the code is exchanged, this process's clock steps back a minute while 20 seconds pass.
+			// GitHub refuses one sign-in's refresh token and can't say whether it takes the other's.
+			now = new Date("2026-09-01T08:59:20.000Z");
+			db = new Date("2026-09-01T09:00:20.000Z");
+			github.refuseRefresh = true;
+			github.checkToken = async () => {
+				throw new GitHubError("GitHub's token check is unavailable");
+			};
+			await auth.sessions.use(one, async () => {
+				throw new GitHubError("Bad credentials", 401);
+			}).catch(() => undefined);
+			return exchange(input);
+		};
+		expect((await callback(router)).status).toBe(303);
+		// Asked after the exchange began: this sign-in doesn't answer it.
+		expect(await storage.githubRefusals.pending("U_octocat")).toEqual({
+			since: new Date("2026-09-01T09:00:20.000Z"),
+			cause: "github-unanswered",
+		});
 	});
 
 	it("rechecks identity and current admission when restoring a persisted login", async () => {

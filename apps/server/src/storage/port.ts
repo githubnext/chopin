@@ -194,13 +194,15 @@ export interface SessionStore {
 	/**
 	 * Replaces a login's credentials if storage still keeps `expectedRevision` of them. With `lease`, it
 	 * does so only while that lease is held, checked in the same transaction; once the lease has passed,
-	 * it rotates nothing and throws unavailable.
+	 * it rotates nothing and throws unavailable. With `createdAt`, the login is taken as made then too,
+	 * in the same write: an earlier time than it had, for one a process whose clock ran ahead made.
 	 */
 	rotate(
 		id: string,
 		expectedRevision: number,
 		credentials: SessionCredentials,
 		lease?: Lease,
+		createdAt?: Date,
 	): Promise<boolean>;
 	/**
 	 * Deletes a login as it ends. Unless it has expired by `now` (when given), which isn't its
@@ -1239,6 +1241,15 @@ export interface GitHubRefusalStore {
 	settle(userId: string, authorizedAt: Date, lease?: Lease): Promise<void>;
 	/** Every pending refusal, oldest first. */
 	pendingPeople(): Promise<Array<PendingGitHubRefusal & { userId: string }>>;
+	/**
+	 * Moves back to storage's own clock every time kept here that is later than it (`now` only for
+	 * storage with no clock of its own): when a refusal was recorded and last recorded, a sign-in
+	 * began, a pending refusal began, and GitHub last took a token of theirs. Such a time was recorded
+	 * on the clock of a process that ran ahead, before every one was taken on storage's clock; moved
+	 * back, it is no later than any time recorded from now on. A time no later than storage's clock
+	 * stays. Returns how many people's were moved.
+	 */
+	clampFuture(now: Date): Promise<number>;
 	/**
 	 * Records GitHub refusing them at `at` in place of their pending refusal begun at `since`, if that
 	 * one is still pending: true where it was. With `lease`, only while that lease is held, checked in

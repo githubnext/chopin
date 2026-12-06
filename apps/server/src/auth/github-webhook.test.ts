@@ -18,6 +18,7 @@ import { Sessions } from "./session";
 import type { AuthConfig } from "./config";
 import type { SessionEnd } from "./session";
 import type { GitHub, GitHubTokenGrant, GitHubUser } from "../github/client";
+import type { StorageAdapter } from "../storage/port";
 
 const ORIGIN = "https://chopin.test";
 const SECRET = "a-webhook-secret-of-at-least-32-characters";
@@ -247,6 +248,27 @@ describe("the GitHub App's webhook", () => {
 		}
 	});
 
+	it("records a refusal on the database's clock, and ends what was minted here by then on this process's clock, a minute ahead of it", async () => {
+		let { storage, github, ended, revoked, signIn, deliver, clock } = setup();
+		// The database's clock, which every process reads alike, a minute behind this one's.
+		let adapter: StorageAdapter = storage;
+		adapter.now = async () => new Date(clock.now.getTime() - 60_000);
+		let laptop = await signIn("alice");
+		github.revoke("alice");
+		expect((await deliver("github_app_authorization", revocation("alice"))).status).toBe(200);
+		expect(await storage.githubRefusals.refusedAt("U_alice")).toEqual(
+			new Date("2026-09-01T08:59:00.000Z"),
+		);
+		let here = new Date("2026-09-01T09:00:00.000Z");
+		expect(revoked).toEqual([{ userId: "U_alice", before: here }]);
+		expect(ended).toEqual([{
+			id: idOf(laptop),
+			userId: "U_alice",
+			because: "refused",
+			before: here,
+		}]);
+	});
+
 	it("changes nothing, reading nothing, for a delivery without a well-formed signature", async () => {
 		let { storage, github, handle, signIn, deliver, auth } = setup();
 		await signIn("alice");
@@ -341,7 +363,6 @@ describe("the GitHub App's webhook", () => {
 			secret: SECRET,
 			storage,
 			sessions: new Sessions(storage, true),
-			clock: () => new Date(),
 			readMs: 300,
 		});
 		let post = (stream: ReadableStream<Uint8Array>) =>
@@ -437,7 +458,6 @@ describe("the GitHub App's webhook", () => {
 			secret: SECRET,
 			storage,
 			sessions,
-			clock: () => now,
 			answerMs: 50,
 		});
 		let post = async () => {

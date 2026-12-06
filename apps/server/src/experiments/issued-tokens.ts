@@ -2,6 +2,17 @@
 const RETRY_MS = 5_000;
 /** The longest wait between revocations GitHub keeps not answering. */
 const RETRY_MAX_MS = 5 * 60_000;
+/**
+ * How far this process's wall clock may move against its monotonic clock, as it slews, before it
+ * counts as having stepped: a token's mint time from before a step can't be compared with one after.
+ * An end as of a time also takes in the tokens minted up to this much after it.
+ */
+const WALL_STEP_MS = 1_000;
+
+/** This process's wall clock less its monotonic clock, which moves only as the wall clock steps. */
+export function wallOffset(): number {
+	return Date.now() - performance.now();
+}
 
 /** A GitHub App installation token handed to a paired machine, and what it was for. */
 export type IssuedToken = {
@@ -34,6 +45,11 @@ export type IssuedToken = {
 	 * kept here, without one.
 	 */
 	issuedAt?: number;
+	/**
+	 * This process's wall clock less its monotonic clock as `issuedAt` was read (`wallOffset`), so a
+	 * step of the wall clock since shows. Read as it is kept, where not given.
+	 */
+	wallOffset?: number;
 };
 
 /** What a token is for, as the ends that revoke it name it: all of an issued token but itself. */
@@ -98,9 +114,14 @@ export function issuedTokens(options: {
 		);
 	let plannerEnded = (machineId: string, documentId: string) =>
 		revokeAll(item => item.machineId === machineId && item.planner === documentId);
+	// A token kept before this process's wall clock stepped can't be told minted after `before`, which
+	// is read on the clock as it is now: it is revoked. One that moved it by less, as it slews, is
+	// within `WALL_STEP_MS`, which `before` is taken that much later for.
 	let userEnded = (userId: string, before?: Date) =>
 		revokeAll(item =>
-			item.user === userId && (!before || (item.issuedAt ?? 0) <= before.getTime())
+			item.user === userId
+			&& (!before || (item.issuedAt ?? 0) <= before.getTime() + WALL_STEP_MS
+				|| Math.abs(wallOffset() - (item.wallOffset ?? wallOffset())) > WALL_STEP_MS)
 		);
 	return {
 		/**
@@ -116,7 +137,11 @@ export function issuedTokens(options: {
 					&& other.requester !== item.requester
 				);
 			}
-			held.set(item.token, { ...item, issuedAt: item.issuedAt ?? Date.now() });
+			held.set(item.token, {
+				...item,
+				issuedAt: item.issuedAt ?? Date.now(),
+				wallOffset: item.wallOffset ?? wallOffset(),
+			});
 		},
 		/**
 		 * Whether `token` is still kept: added, and not revoked since by an end of what it was for (its

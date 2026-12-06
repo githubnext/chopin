@@ -339,4 +339,22 @@ export class PostgresGitHubRefusalStore implements GitHubRefusalStore {
 			}));
 		});
 	}
+	clampFuture(_now: Date) {
+		return this.run("move refusal times later than the database's clock back to it", async () => {
+			let rows = await this.sql<{ userId: string }[]>`
+				WITH now AS (SELECT clock_timestamp() AS at)
+				UPDATE github_refusals SET
+					refused_at = CASE WHEN refused_at > now.at THEN now.at ELSE refused_at END,
+					last_refused_at = CASE WHEN last_refused_at > now.at THEN now.at ELSE last_refused_at END,
+					signed_in_at = CASE WHEN signed_in_at > now.at THEN now.at ELSE signed_in_at END,
+					pending_since = CASE WHEN pending_since > now.at THEN now.at ELSE pending_since END,
+					confirmed_at = CASE WHEN confirmed_at > now.at THEN now.at ELSE confirmed_at END
+				FROM now
+				WHERE refused_at > now.at OR last_refused_at > now.at OR signed_in_at > now.at
+					OR pending_since > now.at OR confirmed_at > now.at
+				RETURNING user_id AS "userId"
+			`;
+			return rows.length;
+		});
+	}
 }
