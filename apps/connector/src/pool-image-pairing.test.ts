@@ -680,6 +680,78 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"a pairing conflict after a gateway's error stops the boot for replacement without a second proof",
+	async () => {
+		for (let status of [502, 503, 504]) {
+			let attempts = 0;
+			let image = await poolImage({
+				connectTimeoutMs: 14_000,
+				pair: () => {
+					if (++attempts > 1) {
+						return Response.json({ error: "attestation-in-use" }, { status: 409 });
+					}
+					// A gateway answers in its own words, not Chopin's JSON.
+					return new Response("upstream timed out", { status, headers: { "Retry-After": "1" } });
+				},
+			});
+			let result = await image.connect();
+			expect(result.code, `${status}: ${result.stderr}`).toBe(3);
+			expect(result.stderr).toContain(
+				"Chopin refused to pair this VM again, and the connector did not receive a machine token",
+			);
+			let posts = image.calls.filter(call => call.path === PAIR_PATH);
+			expect(posts).toHaveLength(2);
+			expect(posts[1]!.body).toBe(posts[0]!.body);
+			expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+		}
+	},
+	45_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an unpinned Azure issuer is named in fixed words, and no other reply text is shown",
+	async () => {
+		for (
+			let [error, said] of [
+				["attestation-issuer-unpinned", "rotate the server's IMDS certificate pins"],
+				["attestation-invalid", "Check the scaler registration and VM identity settings"],
+			] as const
+		) {
+			let image = await poolImage({
+				pair: () => Response.json({ error, message: "<reply text>" }, { status: 403 }),
+			});
+			let result = await image.connect();
+			expect(result.code).not.toBe(0);
+			expect(result.stderr).toContain(said);
+			expect(result.stdout + result.stderr).not.toContain("<reply text>");
+		}
+	},
+	15_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"Chopin's own refusal before pairing doesn't count as a pairing it may have made",
+	async () => {
+		let attempts = 0;
+		let image = await poolImage({
+			connectTimeoutMs: 14_000,
+			pair: () =>
+				++attempts > 1
+					? Response.json({ error: "attestation-in-use" }, { status: 409 })
+					: Response.json({ error: "attestation-clock" }, {
+						status: 503,
+						headers: { "Retry-After": "1" },
+					}),
+		});
+		let result = await image.connect();
+		expect(result.code).not.toBe(0);
+		expect(result.stderr).not.toContain("Chopin refused to pair this VM again");
+		expect(image.helperRequests.map(request => request.op)).toEqual(["identity-token"]);
+	},
+	15_000,
+);
+
+test.skipIf(process.platform !== "linux")(
 	"key registration replays the same proof on a clock or busy refusal before connecting",
 	async () => {
 		let refusals = ["attestation-clock", "attestation-busy"];
