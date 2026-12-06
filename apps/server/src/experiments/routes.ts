@@ -1138,7 +1138,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Read a machine's row back, apart from the line's lock, so a slow database holds no other
 	 * machine's admission. Then, under the lock, and only while the machine still waits for this read
-	 * back, its runner, where it has no lease here, becomes what storage holds; its next poll takes
+	 * back, its runner, where it is a spare here, becomes what storage holds; its next poll takes
 	 * work again. A runner that changed here since the read began, or whose machine was lost or
 	 * revoked, or is being revoked, keeps what it is now, and the machine waits for a read back begun
 	 * after that. A read that fails leaves it waiting: the next poll reads again.
@@ -1152,9 +1152,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			await connections.locked("pool", async () => {
 				if (unread.get(machineId) !== waiting) return;
 				if ((runnerChanges.get(machineId) ?? 0) !== before || revoking.has(machineId)) return;
-				// Never over a runner holding a lease, or owing anything, here.
-				let now = runnerOf(machineId);
-				if (live && !now.lease && now.pending.length === 0) {
+				// Only over a spare here: never one holding a lease, owing anything, draining or gone.
+				if (live && spare(runnerOf(machineId))) {
 					runners().set(machineId, storedRunner(live));
 					runnerChanged(machineId);
 				}

@@ -305,7 +305,8 @@ test(
 
 /**
  * What the server keeps of each runner's Planner's turns is a copy of what storage has: it changes
- * where storage is read back (`readPoolRunners`), or in its one writer (`plannerRecord`) once that
+ * where storage is read back (`storedRunner`, as the pool's runners are read, or a machine is read
+ * back after a lease write that may have landed), or in its one writer (`plannerRecord`) once that
  * awaited storage, never before.
  */
 test(
@@ -314,13 +315,13 @@ test(
 		let routes = sources(ROOT).filter(({ file }) => file === "experiments/routes.ts");
 		let sites = mirrorWriteSites(routes, new Set(["plannerTurns"]));
 		let early = sites.filter(site =>
-			!(site.scope === "readPoolRunners()"
+			!(site.scope === "storedRunner()"
 				|| (site.scope === "plannerRecord()" || site.scope === "runnerSnapshotFlushed()")
 					&& site.afterAwait)
 		).map(site => `${site.file}:${site.line}: ${site.written} (in ${site.scope})`);
 		expect(early).toEqual([]);
 		expect(new Set(sites.map(site => site.scope))).toEqual(
-			new Set(["readPoolRunners()", "plannerRecord()", "runnerSnapshotFlushed()"]),
+			new Set(["storedRunner()", "plannerRecord()", "runnerSnapshotFlushed()"]),
 		);
 	},
 	60_000,
