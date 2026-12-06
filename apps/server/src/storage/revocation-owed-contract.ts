@@ -155,8 +155,9 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 					ciphertext: new Uint8Array(64).fill(4),
 					revision: 2,
 				};
-				expect(await storage.revocationsOwed.restage(sessionId, other, moved, lease)).toBe(false);
-				expect(await storage.revocationsOwed.restage(sessionId, mark, moved, lease)).toBe(true);
+				// Kept by its exact claim alone, whatever holds the writer lease meanwhile.
+				expect(await storage.revocationsOwed.restage(sessionId, other, moved)).toBe(false);
+				expect(await storage.revocationsOwed.restage(sessionId, mark, moved)).toBe(true);
 				expect((await owedFor(storage, sessionId))?.credentials).toEqual(moved);
 				expect((await owedFor(storage, sessionId))?.presented).toBeUndefined();
 				// What was owed before it was kept in its place is done with nothing: the grant kept
@@ -166,6 +167,13 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 				expect(await storage.revocationsOwed.done(sessionId, { revision: 1 }, lease)).toBe(false);
 				expect(await storage.revocationsOwed.present(sessionId, 1, other, lease)).toBe(false);
 				expect((await owedFor(storage, sessionId))?.credentials).toEqual(moved);
+				// A claim nothing recorded the outcome of is taken over by its exact bytes, at its revision.
+				expect(await storage.revocationsOwed.present(sessionId, 2, other, lease)).toBe(true);
+				expect(await storage.revocationsOwed.reclaim(sessionId, 1, other, mark, lease)).toBe(false);
+				expect(await storage.revocationsOwed.reclaim(sessionId, 2, mark, other, lease)).toBe(false);
+				expect(await storage.revocationsOwed.reclaim(sessionId, 2, other, mark, lease)).toBe(true);
+				expect((await owedFor(storage, sessionId))?.presented).toEqual(mark);
+				await storage.revocationsOwed.unpresent(sessionId, mark);
 				// Claimed again, then cleared by that claim alone.
 				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease)).toBe(true);
 				await storage.revocationsOwed.unpresent(sessionId, other);
