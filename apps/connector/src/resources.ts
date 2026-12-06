@@ -72,7 +72,9 @@ export type PoolJoin = { procs: string };
 export type LaunchShare = PoolJoin & {
 	/**
 	 * What its shell writes to its own `oom_score_adj` before it starts anything, which every process
-	 * it starts inherits and none in its sandbox may lower: a build's, so the kernel ends it first.
+	 * it starts inherits: a build's, so the kernel picks it first when the pool's memory runs out. A
+	 * process may set its own back down, as far as `oom_score_adj_min`, which only a writer with
+	 * `CAP_SYS_RESOURCE` sets, so it orders the kernel's choice only for a build that leaves it be.
 	 */
 	oomScoreAdj?: number;
 	/**
@@ -95,10 +97,11 @@ export type PoolCap = {
 	/** How a launch's process joins the pool, where it does so itself. */
 	join?: PoolJoin;
 	/**
-	 * A share of its own for a launch of `kind`, where the pool gives each launch one: a Planner's
-	 * keeps a floor of memory and the larger CPU weight; a build's (or an investigation's) is ended
-	 * whole, and first, when the pool's memory runs out. Undefined where it gives none, when the
-	 * launch joins the pool as a whole (`join`).
+	 * A share of its own for a launch of `kind`, where the pool gives each launch one: a Planner's is
+	 * the last the kernel reclaims from below its floor (`memory.low`, best-effort, not memory set
+	 * aside) and has the larger CPU weight; a build's (or an investigation's) is ended whole, and is
+	 * the kernel's first choice when the pool's memory runs out (`oomScoreAdj`). Undefined where it
+	 * gives none, when the launch joins the pool as a whole (`join`).
 	 */
 	share?(kind: AgentKind): LaunchShare | undefined;
 	/** Whether every launch it holds now has its own share (`share`), as Chopin hears it. */
@@ -594,11 +597,15 @@ function errorText(error: unknown) {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The most memory a Planner's own share of the pool keeps from what its builds would reclaim. */
+/**
+ * The most of a Planner's memory its share of the pool protects from reclaim (`memory.low`): the
+ * kernel reclaims from it last, best-effort. It sets nothing aside, and orders no out-of-memory end.
+ */
 export const PLANNER_FLOOR_BYTES = 4 * 1024 * MIB;
 /**
- * What a build's processes add to their `oom_score_adj`: the most, so when the pool's memory runs
- * out the kernel ends a build, whole (`memory.oom.group`), before its document's Planner.
+ * What a build's processes' `oom_score_adj` is raised to: the most, so when the pool's memory runs
+ * out the kernel ends a build, whole (`memory.oom.group`), before its document's Planner, unless
+ * the build set its own score back down (`LaunchShare.oomScoreAdj`).
  */
 export const BUILD_OOM_SCORE_ADJ = 1000;
 /** The CPU weight of a launch's share of the pool, by kind: a Planner's twice a build's. */
