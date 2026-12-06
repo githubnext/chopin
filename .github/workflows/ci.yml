@@ -878,9 +878,9 @@ jobs:
           context: .
           push: false
           tags: chopin:test
-          # As a first deploy builds, with no image before it.
+          # As the guide's first deploy builds, with no image before it.
           build-args: |
-            PREVIOUS_IMAGE=
+            PREVIOUS_IMAGE=no-previous
           cache-from: type=gha
           # Exporting every layer takes most of the job, so only main's pushes refresh the cache
           # that pull requests build from.

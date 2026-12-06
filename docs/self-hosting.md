@@ -161,12 +161,12 @@ When `DECISIONS_MODEL` is unset, Chopin picks `typesafe/jev-latest` if `JEV_API_
 
 ## Deploy the Docker image
 
-The `Dockerfile` builds frontend and server into one container running as user `bun` (UID `1000`) and runs pending migrations on startup. On an upgrade, the build copies the previous JS/CSS chunks from the image the `chopin` container runs, so open browser tabs keep loading them (up to 2 prior builds or 30 days). Pass that image as `PREVIOUS_IMAGE` by a tag, such as `chopin:previous`: BuildKit doesn't take an image ID there. On a first deploy, leave `PREVIOUS_IMAGE` empty.
+The `Dockerfile` builds frontend and server into one container running as user `bun` (UID `1000`) and runs pending migrations on startup. On an upgrade, the build copies the previous JS/CSS chunks from the image the `chopin` container runs, so open browser tabs keep loading them (up to 2 prior builds or 30 days). Pass that image as `PREVIOUS_IMAGE` by a tag, such as `chopin:previous`: BuildKit doesn't take an image ID there. On a first deploy, pass `no-previous`, or leave `PREVIOUS_IMAGE` out; an empty value fails the build.
 
 To build the image, run these commands from the repository root. They work for a first deploy and for an upgrade:
 
 ```bash
-previous=
+previous=no-previous
 if running=$(docker container inspect --format '{{.Image}}' chopin 2>/dev/null); then
   docker tag "$running" chopin:previous
   previous=chopin:previous
