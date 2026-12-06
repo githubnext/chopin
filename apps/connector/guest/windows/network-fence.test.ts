@@ -6,12 +6,13 @@ import { join } from "node:path";
 /**
  * network-fence.sh, the guest network device and firewall of convert-guest.sh, run in Bash against shims for iptables,
  * ip6tables, ip and sysctl that keep the rules, devices, addresses and settings in files, and that fail a command on
- * request.
+ * request, and a shim for awk that fails on request.
  */
 let scratch = await mkdtemp(join(tmpdir(), "chopin-fence-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
 
 let module = join(import.meta.dir, "network-fence.sh");
+let realAwk = Bun.which("awk");
 let machines = 0;
 
 // A rule listing shows a single address as ADDRESS/32, as iptables does.
@@ -57,6 +58,10 @@ case "$1" in
   -qw) [[ ! -e "$STATE/fail-sysctl" ]] || exit 255; echo "\${2#*=}" > "$settings/\${2%%=*}" ;;
 esac`;
 
+let awk = `
+[[ ! -e "$STATE/fail-awk" ]] || { echo "awk: out of memory" >&2; exit 2; }
+exec "${realAwk}" "$@"`;
+
 /** A machine with IPv6 whose forwarding is `forwarding`, and a function that runs Bash steps with the module loaded. */
 async function machine(forwarding = "0") {
 	let dir = join(scratch, `machine-${machines++}`);
@@ -65,12 +70,8 @@ async function machine(forwarding = "0") {
 	await mkdir(shims, { recursive: true });
 	await mkdir(join(state, "sysctl"), { recursive: true });
 	await writeFile(join(state, "sysctl", "net.ipv4.ip_forward"), `${forwarding}\n`);
-	for (
-		let [name, body] of [["iptables", iptables], ["ip6tables", iptables], ["ip", ip], [
-			"sysctl",
-			sysctl,
-		]]
-	) {
+	let shimmed = { iptables, ip6tables: iptables, ip, sysctl, awk };
+	for (let [name, body] of Object.entries(shimmed)) {
 		await writeFile(join(shims, name), `#!/usr/bin/env bash\n${body}\n`);
 		await chmod(join(shims, name), 0o755);
 	}
@@ -146,6 +147,7 @@ fence_down && echo "fence down" || echo "fence kept"`);
 	for (
 		let [what, broken, message] of [
 			["a rule listing that fails", "iptables-S", "couldn't list the FORWARD rules"],
+			["a rule listing that can't be read", "awk", "couldn't read the FORWARD rules"],
 			[
 				"an address that can't be removed",
 				"addr-flush",
@@ -181,6 +183,17 @@ fence_down && echo "fence down" || echo "fence kept"`);
 fence_down && echo "fence down" || echo "fence kept"`);
 		expect(result.stdout).toBe("fence kept\n");
 		expect(await host.read("iptables/filter")).toBe(deny);
+	});
+
+	test("a device listing that can't be read keeps the device's rules", async () => {
+		let host = await machine();
+		let result = host.run(
+			`fence_up; rm "$STATE/links/cg7"; touch "$STATE/fail-link-delete" "$STATE/fail-awk"
+fence_down && echo "fence down" || echo "fence kept"`,
+		);
+		expect(result.stdout).toBe("fence kept\n");
+		expect(await host.read("iptables/filter")).toBe(deny);
+		expect(await host.read("ip6tables/filter")).toBe(deny);
 	});
 
 	test("a device a listing shows gone loses its rules even when deleting it fails", async () => {
