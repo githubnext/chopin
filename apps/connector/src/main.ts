@@ -1274,6 +1274,61 @@ const HELP = [
 	"        and re-run the same command.",
 ].join("\n");
 
+/** A help block's lines as `command`'s help shows them: init pairs nothing, so no pairing key. */
+function shownFor(command: string, title: string, blocks: Map<string, string[]>) {
+	let lines = blocks.get(title) ?? [];
+	let key = lines.findIndex(line => line.startsWith("  CHOPIN_POOL_KEY"));
+	return command === "init" && title === "Environment:" && key >= 0 ? lines.slice(0, key) : lines;
+}
+
+/** The help's blocks, each a titled section ("Commands:", "Exit codes:") with its lines. */
+function helpBlocks() {
+	let blocks = new Map<string, string[]>();
+	for (let block of HELP.split("\n\n")) {
+		let [title, ...lines] = block.split("\n");
+		blocks.set(title!, lines);
+	}
+	return blocks;
+}
+
+/**
+ * The help for one command: its usage and what it does, the options and environment it takes,
+ * an example where there is one, and the exit codes. `help`, `version` and anything else get the
+ * whole help.
+ */
+export function commandHelp(command: string) {
+	let blocks = helpBlocks();
+	let entries = blocks.get("Commands:") ?? [];
+	let at = entries.findIndex(line => line.startsWith(`  ${command} `) || line === `  ${command}`);
+	if (at < 0 || command === "help" || command === "version") return HELP;
+	let next = entries.findIndex((line, index) => index > at && /^ {2}\S/.test(line));
+	let [usage, ...about] = entries.slice(at, next < 0 ? undefined : next);
+	let sections: Record<string, string[]> = {
+		init: ["Options for init and connect:", "Environment:"],
+		connect: ["Options for init and connect:", "Options for connect only:", "Environment:"],
+		windows: ["Windows setup options:"],
+	};
+	// The help's examples are blocks of their own: staging an image, then booting a prepared VM.
+	let boot = [...blocks].find(([title]) => title.includes("Boot and register"));
+	let example = command === "init"
+		? blocks.get("Examples:") ?? []
+		: command === "connect" && boot
+		? [boot[0], ...boot[1]]
+		: [];
+	return [
+		`Usage: ${SELF} ${usage!.trim()}`,
+		"",
+		...about.map(line => line.trim()),
+		...(sections[command] ?? []).flatMap(title => ["", title, ...shownFor(command, title, blocks)]),
+		...example.length ? ["", "Example:", ...example] : [],
+		"",
+		"Exit codes:",
+		...blocks.get("Exit codes:") ?? [],
+		"",
+		`Run \`${SELF} help\` for every command.`,
+	].join("\n");
+}
+
 /** Runs the `chopin` command `argv` names; `injected` stands in for this machine in tests. */
 /** One of `chopin`'s commands (`COMMANDS`). */
 type Command = {
@@ -1303,7 +1358,7 @@ export const COMMANDS: Record<string, Command> = {
 		run: async args => {
 			// `chopin windows` alone asks what it does.
 			if (!args.length) {
-				console.log(HELP);
+				console.log(commandHelp("windows"));
 				return;
 			}
 			refuseUnderTest(
@@ -1364,7 +1419,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		}
 		// `--help` or `-h` with any command shows the help, and does nothing else.
 		if (askedForHelp(args)) {
-			console.log(HELP);
+			console.log(commandHelp(ALIASES[mode!] ?? mode!));
 			return;
 		}
 		// Words wrong on their own are refused before the state folder is touched.

@@ -237,7 +237,7 @@ export async function collectStatus(options: {
 
 const SOURCES: Record<ServerSource, string> = {
 	CHOPIN_URL: "from CHOPIN_URL",
-	config: "saved by chopin connect",
+	config: "saved by chopin init or connect",
 	default: "the default; CHOPIN_URL changes it",
 };
 

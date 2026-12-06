@@ -542,7 +542,7 @@ test.skipIf(process.platform === "win32")(
 		});
 		let [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 		expect(code).toBe(0);
-		expect(stdout).toContain(`Server:     ${server.url} (saved by chopin connect)\n`);
+		expect(stdout).toContain(`Server:     ${server.url} (saved by chopin init or connect)\n`);
 		expect(stdout).toContain("Machine:    paired as build-box (ada); Chopin accepts it\n");
 	},
 );
