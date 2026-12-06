@@ -13,7 +13,6 @@ import * as Chat from "./service";
 import { harness, installJobCleanup, member, until } from "./job.test-fixtures";
 import { queueRows } from "./job-harness.test-fixtures";
 import { PlannerLinkClosedError } from "../harness/remote/link";
-import { SteerUnsent } from "../harness/turn-errors";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -319,26 +318,47 @@ test("a person's MCP instruction whose running row can't be kept, killed at the 
 	expect(next.line.rows.size).toBe(0);
 });
 
-test("a message the running turn never took, started as a turn of its own whose row can't be kept, killed before it starts, isn't left unanswered with nothing to say so", async () => {
+test("a message given to a turn that ends before it could take it, which then starts a turn of its own whose row can't be kept, killed before that turn starts, isn't left unanswered with nothing to say so", async () => {
 	let h = recorded();
+	// The first turn's first model call waits, so a message sent meanwhile is given to it then.
+	let calling = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		h.context.openPlannerSession = open;
+		let opened = await open(...args);
+		if (!opened.ok) return opened;
+		let { stream } = opened.value;
+		return {
+			ok: true,
+			value: {
+				...opened.value,
+				async stream(..._call: Parameters<typeof stream>) {
+					await calling.promise;
+					throw new Error("503 Service Unavailable");
+				},
+			},
+		};
+	};
 	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
-	await until(() => h.prompts.length === 1);
-	// The turn ended on the machine just before the message reached it: the machine refused it unread.
-	h.context.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	await until(() => h.chat.steering !== undefined);
 	let ask = member("@chopin keep it short");
 	let frames: Frame[] = [];
 	await Chat.send(h.context, speaking("ana", frames), ask);
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
-	// Its own turn's row can't be kept.
+	expect(h.chat.queue).toEqual([]);
+	// Its own turn's row can't be kept; the first turn fails before its first model call, so the
+	// message starts a turn of its own, held at its start. (It goes through the line here, which marks
+	// it as it starts; `markRunning`'s own start, for a Chat already free, isn't reached by a test.)
 	let put = h.line.put;
 	h.line.put = async () => {
 		throw new Error("the row can't be written now");
 	};
 	let launch = holdLaunch(h);
-	h.emit("session.idle");
+	calling.resolve();
 	await launch.reached;
+	expect([...h.line.rows.values()].map(row => row.entryId)).not.toContain(ask.requestId);
 	expect(h.saved().find(entry => entry.id === ask.requestId)).toHaveProperty("turnRunning");
 	h.line.put = put;
 	let next = await nextProcess(h);
-	await endsOneOfTwoWays(next, ask.requestId, 0);
+	expect(await endsOneOfTwoWays(next, ask.requestId, 0)).toBe("stands");
 });
