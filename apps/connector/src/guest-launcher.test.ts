@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -348,6 +349,46 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(outside.refusal).toBe("bad-request");
 		await client.signal("revoked", "SIGKILL");
 		await hear(client, "revoked").ended;
+	});
+
+	test.skipIf(process.getuid?.() === 0)(
+		"a remove that can't overwrite the file is refused, and the next remove finishes it",
+		async () => {
+			let { root, socket } = launcher();
+			let client = await channel(socket);
+			let folder = join(root, "launches", "stuck");
+			await client.put("stuck", "github", new TextEncoder().encode("secret-token"));
+			let held = await open(join(folder, "github"), "r");
+			cleanups.push(() => held.close());
+			chmodSync(join(folder, "github"), 0o400);
+			let refused = await client.remove("stuck", "github").catch(error => error);
+			expect(refused.refusal).toBe("failed");
+			expect(refused.message).toContain(
+				"Couldn't remove launch stuck's credential file github: EACCES",
+			);
+			chmodSync(join(folder, ".github.removed"), 0o600);
+			expect(await client.remove("stuck", "github")).toBe(true);
+			expect(readdirSync(folder)).toEqual([]);
+			let left = Buffer.alloc(12);
+			await held.read(left, 0, 12, 0);
+			expect(left.equals(Buffer.alloc(12))).toBe(true);
+		},
+	);
+
+	test("a remove finishes one an earlier remove left under the hidden name", async () => {
+		let { root, socket } = launcher();
+		let client = await channel(socket);
+		let folder = join(root, "launches", "left");
+		await client.put("left", "kept", new TextEncoder().encode("other"));
+		writeFileSync(join(folder, ".github.removed"), "secret-token", { mode: 0o600 });
+		let held = await open(join(folder, ".github.removed"), "r");
+		cleanups.push(() => held.close());
+		expect(await client.remove("left", "github")).toBe(true);
+		expect(readdirSync(folder)).toEqual(["kept"]);
+		let left = Buffer.alloc(12);
+		await held.read(left, 0, 12, 0);
+		expect(left.equals(Buffer.alloc(12))).toBe(true);
+		expect(await client.remove("left", "github")).toBe(false);
 	});
 
 	test("a credential file put again is replaced whole: a reader of the old one reads it to its end, and the next open reads the new one", async () => {
