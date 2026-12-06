@@ -8,8 +8,8 @@
 #     file systems around a save;
 #   - the kernel's VM Generation ID driver (from linux-modules-extra), which reseeds the guest's
 #     random number generator each time a checkpoint of its memory is restored;
-#   - no vsock loopback transport, so no process inside the guest can connect to those two ports:
-#     only the host can;
+#   - no vsock loopback transport, so a process inside the guest that isn't root can't connect to
+#     those two ports (root in the guest could load it, and has nothing to gain: launches run as root);
 #   - the Chopin launcher on vsock port 1002, run from the read-only tools disk the host attaches
 #     (serial chopin-tools), which starts Planners and writes their credentials to /run/chopin;
 #   - a fixed address for each of the pool VM's two guest slots, chosen by the network card's MAC
@@ -41,10 +41,15 @@ units=/etc/systemd/system
 say "keeping the vsock loopback transport from loading"
 cat > /etc/modprobe.d/chopin-vsock.conf <<'EOF'
 # Chopin: with this transport a process inside the guest could connect to the guest agent (vsock
-# port 1001) and the launcher (port 1002), which only the host may reach.
+# port 1001) and the launcher (port 1002), which only the host and root in the guest may reach.
 install vsock_loopback /bin/false
 EOF
-modprobe -r vsock_loopback 2>/dev/null || true
+if grep -q '^vsock_loopback ' /proc/modules; then
+	if ! modprobe -r vsock_loopback; then
+		say "vsock_loopback is loaded and in use; stop what uses it, then run this script again." >&2
+		exit 1
+	fi
+fi
 
 say "writing the guest agent, tools disk and launcher units"
 cat > "$units/chopin-guest-agent.service" <<'EOF'

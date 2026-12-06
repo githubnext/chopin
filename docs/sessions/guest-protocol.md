@@ -6,7 +6,7 @@ This page is for contributors who work on the connector's side of a Planner's vi
 
 Each guest has one virtio-vsock device with the guest address (CID) `3`. The host reaches a guest port through the unix socket that Cloud Hypervisor creates for `cloud-hypervisor --vsock cid=3,socket=PATH`, where `PATH` is the socket's path: the host connects to that socket, writes a line such as `CONNECT 1002`, and reads a line that starts with `OK` before the stream to that guest port starts. `openVsock` in `apps/connector/src/guest-channel.ts` does this.
 
-The guest listens on the following ports, bound to its own address `3`. The guest image keeps the vsock loopback transport (`vsock_loopback`) from loading, so no process inside the guest can connect to them; only the host can. Both ports are below 1024, so only root in the guest can listen on them:
+The guest listens on the following ports, bound to its own address `3`. The guest image keeps the vsock loopback transport (`vsock_loopback`) from loading, so a process inside the guest that isn't root can't connect to them. Root in the guest could load the transport and connect, which gives it nothing it doesn't have already: launches run as root. Both ports are below 1024, so only root in the guest can listen on them:
 
 | Port   | Service                            | What the host uses it for                                                                           |
 | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -17,7 +17,7 @@ The guest listens on the following ports, bound to its own address `3`. The gues
 
 Run `apps/connector/guest/linux/prepare-guest.sh` once, as root, inside an Ubuntu 24.04 guest while its base disk is built, for example as the cloud-init user data of its first boot. The script:
 
-- Keeps the `vsock_loopback` kernel module from loading (`/etc/modprobe.d/chopin-vsock.conf`), so processes in the guest can't connect to the guest agent or the launcher.
+- Keeps the `vsock_loopback` kernel module from loading (`/etc/modprobe.d/chopin-vsock.conf`), so processes in the guest that aren't root can't connect to the guest agent or the launcher. If the module is already loaded and can't be removed, the script stops.
 - Installs `qemu-guest-agent` and runs it on vsock port `1001` with only the commands in [Guest agent commands](#guest-agent-commands) allowed.
 - Installs `linux-modules-extra` for the running kernel and loads `vmgenid`, the driver that reseeds the kernel's random number generator each time a memory checkpoint of the guest is restored.
 - Mounts the read-only tools disk the host attaches with serial `chopin-tools` at `/opt/chopin`, and runs the launcher from it: `/opt/chopin/node/bin/node /opt/chopin/guest/launcher.mjs`.
@@ -75,7 +75,7 @@ The host sends the following requests:
 | `op`       | Fields                                                                                            | Reply                                                                                                                                                      | Refused with                    |
 | ---------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
 | `hello`    | `version`: `1`                                                                                    | `version`, `boot` (the guest's boot ID, which a reboot changes and a restored checkpoint keeps), and `reseeds` (`true` when the `vmgenid` driver is bound) | `version`                       |
-| `start`    | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`                  |
+| `start`    | `launch`, `argv`, `env`, `cwd`                                                                    | `launch`: the launch's state                                                                                                                               | `spawn-failed`, `ended`         |
 | `attach`   | `launch`, `from` (the next byte offset of each stream, for example `{"stdout": 69, "stderr": 0}`) | `launch`: the launch's state; then events                                                                                                                  | `unknown-launch`, `bad-request` |
 | `signal`   | `launch`, `signal`: `SIGTERM`, `SIGKILL`, `SIGINT`, or `SIGHUP`                                   | `{}`                                                                                                                                                       | `unknown-launch`                |
 | `put`      | `launch`, `name`, `data` (base64)                                                                 | `{}`                                                                                                                                                       | `ended`, `not-tmpfs`, `failed`  |
@@ -93,6 +93,8 @@ The launcher handles requests as follows:
 - **`put`** writes the file `/run/chopin/launches/LAUNCH/NAME`, where `LAUNCH` is the launch ID and `NAME` is the file name. See [Credentials](#credentials).
 - **`forget`** drops an ended launch with its output. The host signals a running launch first.
 - **`identity`** makes the guest the machine of `chain`. See [Guest identity](#guest-identity).
+
+A launch ID is used once: after its launch ends, `start` with that ID answers the ended launch, and after `forget`, `start` and `put` with that ID are refused with `ended`.
 
 Launch IDs and file names are 1-64 characters of letters, digits, `.`, `_`, and `-`, and don't start with `.`.
 
