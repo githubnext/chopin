@@ -273,6 +273,10 @@ function Locks {
 	if (Exists $locks) { if (Link $locks) { throw "$locks is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($locks, (Private '(A;;0x1200a9;;;BU)')) }
 	Seal $locks '(A;;0x1200a9;;;BU)'
 	$mine = [IO.Path]::Combine($locks, $owner)
+	# One already there must be the owner's own folder; anything else is refused, never used or followed.
+	if ((Exists $mine) -and ((Link $mine) -or -not (Item $mine).PSIsContainer -or (Microsoft.PowerShell.Security\Get-Acl -LiteralPath $mine).GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $owner)) {
+		throw "$mine isn't the folder of the person chopin runs as: it is a link, a file, or someone else's. Have an administrator remove it, then run the same command again."
+	}
 	if (-not (Exists $mine)) {
 		[void][IO.Directory]::CreateDirectory($mine, (Private ''))
 		# The owner's, with the access agent-desktop gives a folder of its own: SYSTEM's, the Administrators' and theirs.

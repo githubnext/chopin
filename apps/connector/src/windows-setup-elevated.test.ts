@@ -119,6 +119,10 @@ test("setup makes agent-desktop's lock folder the administrators' before it inst
 	expect(SETUP_SCRIPT).toContain(
 		'Secure $h "O:$($owner)G:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$owner)"',
 	);
+	// A folder of the person's already there is kept only if it is theirs and no link.
+	expect(SETUP_SCRIPT).toContain(
+		"isn't the folder of the person chopin runs as: it is a link, a file, or someone else's.",
+	);
 	// Made before the helper that relies on it is installed.
 	expect(SETUP_SCRIPT).toContain("function Install {\n\tLocks\n\tStage");
 });
