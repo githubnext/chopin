@@ -280,11 +280,10 @@ export class MemoryMachineStore implements MachineStore {
 		scaleSet?: string,
 	) {
 		if (!this.scalerLive(scaler)) return "unauthorized" as const;
+		if (this.#poolVmTombstones.has(vmId)) return "vm-used" as const;
 		let prior = this.#attestations.get(resourceId);
 		let previous = prior?.machineId ? this.#machines.get(prior.machineId) : undefined;
-		if (
-			prior?.windowsFenced || this.#poolVmTombstones.has(vmId) || (previous && !previous.revokedAt)
-		) return false;
+		if (prior?.windowsFenced || (previous && !previous.revokedAt)) return false;
 		let legacyFence = previous?.vmId
 			? 0
 			: Math.max(prior?.fencedAt?.getTime() ?? 0, previous?.revokedAt?.getTime() ?? 0);
@@ -292,8 +291,8 @@ export class MemoryMachineStore implements MachineStore {
 		let found = this.#poolVmMappings.get(resourceId);
 		if (found) {
 			if (found.vmId !== vmId || found.consumed) return false;
-			// Said again before it paired: the scale set as said now.
-			if (scaleSet !== undefined) found.scaleSet = scaleSet;
+			// Fixed when first said: a repeat says the same, or is refused.
+			if (found.scaleSet !== scaleSet) return "scale-set-fixed" as const;
 		} else {
 			if ([...this.#poolVmMappings.values()].some(mapping => mapping.vmId === vmId)) return false;
 			this.#poolVmMappings.set(resourceId, {

@@ -1687,6 +1687,13 @@ test("the scaler says which scale set a VM belongs to, by its resource ID, kept 
 			"The request doesn't fit this route: `scaleSet` needs a scale set's resource ID: /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachineScaleSets/NAME.",
 		]);
 		expect((await map(scaleSet)).status).toBe(204);
+		// The first said is fixed: the same again is taken, another is refused and changes nothing.
+		expect((await map(scaleSet)).status).toBe(204);
+		let changed = await map(scaleSet.replace("Copiers", "Runners"));
+		expect([changed.status, (await changed.json()).message]).toEqual([
+			409,
+			"This VM was first mapped with another scale set, or none, and a mapping's scale set never changes. Send exactly what the first mapping sent.",
+		]);
 		// A scaler sends it only where the version answer says this Chopin takes it.
 		expect(await (await context.request("/api/connector/version")).json()).toMatchObject({
 			poolVmScaleSet: true,
@@ -1713,6 +1720,12 @@ test("the scaler says which scale set a VM belongs to, by its resource ID, kept 
 		expect(paired.status).toBe(200);
 		let machine = await context.auth.machines.authenticate((await paired.json()).token);
 		expect(await context.storage.machines.poolVmScaleSet(machine.id)).toBe(scaleSet.toLowerCase());
+		// Once its VM paired, no mapping of it changes.
+		let again = await map(scaleSet);
+		expect([again.status, (await again.json()).message]).toEqual([
+			409,
+			"This VM paired or was removed already, so its mapping can't change. Map a new VM instead.",
+		]);
 	}));
 
 test("the trusted scaler's exact VM mapping must still be available when pairing commits", () =>

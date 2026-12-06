@@ -5185,6 +5185,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					? await store.registerPoolVm(scaler, vm.resourceId, vmId, createdAt, scaleSet)
 					: await store.removePoolVm(scaler, vm.resourceId, vmId);
 				if (changed === "unauthorized") fail("authentication-required");
+				if (changed !== true && method === "PUT") {
+					let why = changed === "vm-used"
+						? "its VM UUID paired or was removed already, so its mapping never changes"
+						: changed === "scale-set-fixed"
+						? "its scale set was fixed when it was first mapped, and this asks for another"
+						: "its resource has a live machine, a fence or another VM's mapping, or the VM is mapped at another resource";
+					console.error(
+						`chopin: refused the scaler's mapping of VM ${vm.resourceId} (vmId ${vmId}): ${why}`,
+					);
+					fail(
+						"attestation-in-use",
+						changed === "scale-set-fixed"
+							? "This VM was first mapped with another scale set, or none, and a mapping's scale set never changes. Send exactly what the first mapping sent."
+							: changed === "vm-used"
+							? "This VM paired or was removed already, so its mapping can't change. Map a new VM instead."
+							: "This VM can't be mapped: its resource has a live machine, a fence or another VM's mapping, or the VM is mapped at another resource.",
+					);
+				}
 				if (!changed) fail("attestation-in-use");
 				return new Response(null, { status: 204 });
 			});
