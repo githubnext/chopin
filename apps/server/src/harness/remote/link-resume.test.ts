@@ -476,6 +476,20 @@ describe("a resumable link that drops", () => {
 		expect(h.planner.suspended).toBe(false);
 	});
 
+	it("says a link that takes a same-account link's work over attached once its resume is answered", async () => {
+		let h = await held({ proxied: true });
+		h.proxy!.hold();
+		let changes: string[] = [];
+		cleanups.push(h.server.attachments.onChange((_, planner) => changes.push(planner.state)));
+		let next = await h.reattach();
+		await next.next("attached");
+		next.send({ type: "resume", sessions: [{ session: h.sessionId, requests: ["ask-1"] }] });
+		await next.next("resumed");
+		await until(() => changes.at(-1) === "attached");
+		expect(h.server.links.at(-1)!.settling).toBe(false);
+		expect(await h.server.attachments.confirmed(h.channel.id)).toBe(true);
+	});
+
 	it("does not take a link over for a resume that names nothing it holds, another first message, or another account", async () => {
 		let h = await held();
 		let nothing = await h.reattach();
