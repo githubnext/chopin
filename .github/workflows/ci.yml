@@ -145,6 +145,14 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      # The tests' temporary repositories and state folders are kept in memory.
+      # On the runner's disk, every git ref, index and config update, and every
+      # file chopin writes whole, waits behind the other workers' writes: a
+      # connector test that runs about twenty git commands and takes a second
+      # passed its 5 s limit while the disk was busy.
+      - name: Temporary files in memory
+        run: sudo mount -t tmpfs -o size=6g,mode=1777 tmpfs /tmp
+
       # No browser, no agent. `AGENT=off` is set by the tests that spawn a
       # server; nothing here needs a token.
       - run: >-
