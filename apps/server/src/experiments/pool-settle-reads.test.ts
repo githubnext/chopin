@@ -131,4 +131,28 @@ describe("a settle of the pool", () => {
 			await env.cleanup();
 		}
 	});
+	it("judges a runner's coverage by what its machine's live connection reports, over what storage last recorded", async () => {
+		let env = await poolServer();
+		try {
+			let machine = await env.connectPool("pool-1", "os:linux,arch:x64,size:8,tool:x");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await machine.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([env.channel.id]);
+			// The document now needs a tool the machine's live connection reports, while storage's
+			// record of the machine is older and lacks it.
+			await env.storage.channels.setNeeds({ id: env.channel.id, needs: ["tool:x"] });
+			await env.storage.machines.reportCapabilities(machine.id, ["os:linux", "arch:x64", "size:8"]);
+			expect((await env.storage.channels.get(env.channel.id))?.needs).toContain("tool:x");
+			expect((await env.storage.machines.get(machine.id))?.capabilities).not.toContain("tool:x");
+			expect(env.runtime.connections.newest(machine.id)?.about?.capabilities).toContain("tool:x");
+
+			expect((await env.req("GET", "/api/pool/demand", { login: "member" })).status).toBe(200);
+
+			let state = env.runtime.runnerState(machine.id);
+			expect(state.vm).toBe("open");
+			expect(state.lease?.document).toBe(env.channel.id);
+		} finally {
+			await env.cleanup();
+		}
+	});
 });
