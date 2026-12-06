@@ -269,9 +269,33 @@ test("a publish with values to scan reads them from a private file; without any,
 	]);
 	expect(seen).toEqual({ values: ["ghs_guestBaseCloneToken0123456789"], mode: 0o600 });
 
-	let plain = await checkpointed(scratch.path, { secrets: [] });
+	let scanFile: boolean | undefined;
+	let plain = await checkpointed(scratch.path, {
+		secrets: [],
+		publish: async () => {
+			scanFile = existsSync(join(scratch.path, "scan.json"));
+			return { base: { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA } };
+		},
+	});
 	await plain.checkpoint.upload(new AbortController().signal);
 	expect(plain.calls[1]).not.toContain("--scan-secrets-file");
+	expect(scanFile, "no scan file is written without values to scan").toBe(false);
+	expect(readdirSync(scratch.path)).toEqual([]);
+});
+
+test("a publish whose engine has already removed its credential file still answers the base", async () => {
+	using scratch = folder("base-scratch");
+	let { checkpoint } = await checkpointed(scratch.path, {
+		publish: async args => {
+			rmSync(args[args.indexOf("--credential-file") + 1]!);
+			return { base: { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA } };
+		},
+	});
+	expect(await checkpoint.upload(new AbortController().signal)).toEqual({
+		contentId: CONTENT,
+		rawSha256: SHA,
+		compactSha256: SHA,
+	});
 	expect(readdirSync(scratch.path)).toEqual([]);
 });
 

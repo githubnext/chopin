@@ -670,6 +670,11 @@ test("a step the guest can't finish fails the build saying which", async () => {
 			[{ checkout: { code: 1 } }, "clone", "The repository wasn't checked out in the guest."],
 			[{ setup: { code: 1 } }, "setup", "The guest couldn't run the repository's setup."],
 			[{ setup: SETUP_OK, trim: { code: 1 } }, "setup", "The guest couldn't flush its disk."],
+			[
+				{ setup: { code: 0, stdout: `${"installing...\n".repeat(400)}{"ok":true}\n` } },
+				"setup",
+				"The repository's setup printed more than 4096 bytes where only its result goes, so its result couldn't be read.",
+			],
 		] as Array<[Record<string, Step>, "clone" | "setup", string]>
 	) {
 		let log: string[] = [];
@@ -837,6 +842,7 @@ async function wholeBuild(options: { publish: number; result: "confirm" | "taken
 		[
 			"#!/bin/sh",
 			`printf '%s\\n' "$*" >> '${join(dir, "engine.log")}'`,
+			`pwd >> '${join(dir, "cwd.log")}'`,
 			'case "$3" in',
 			`  checkpoint) n=$(($(cat '${join(dir, "n")}' 2>/dev/null || echo 0) + 1)); echo $n > '${
 				join(dir, "n")
@@ -916,7 +922,8 @@ async function wholeBuild(options: { publish: number; result: "confirm" | "taken
 				}),
 			));
 		let engineCalls = readFileSync(join(dir, "engine.log"), "utf8").trim().split("\n");
-		return { dir, text, asked, reports, engineCalls, log, staging: readdirSync(staging) };
+		let folders = readFileSync(join(dir, "cwd.log"), "utf8").trim().split("\n");
+		return { dir, text, asked, reports, engineCalls, folders, log, staging: readdirSync(staging) };
 	} finally {
 		await chopin.stop(true);
 		server.close();
@@ -956,6 +963,9 @@ test.skipIf(process.platform !== "linux")(
 			setup: { ok: true },
 		});
 		expect(built.staging, "the build's private folder goes").toEqual([]);
+		// Every engine call ran in the build's one private folder, made in the staging folder for this build.
+		expect(new Set(built.folders).size).toBe(1);
+		expect(built.folders[0]).toMatch(new RegExp(`^${built.dir}/staging/base-[^/]+$`));
 		expect(built.log).toContain("stop");
 	},
 	20_000,
