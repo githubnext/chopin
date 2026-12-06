@@ -19,6 +19,10 @@ import { BUILDER_SETUP, setupOutcome } from "./builder-blueprint";
 import { errorCode } from "./machine";
 import { gitCredentials, revokeGitHubToken } from "./github-token";
 import { delay } from "./reconnect";
+
+/** How often a failed start's cleanup is tried at the build's end, and how far apart, growing. */
+const CLEANUP_TRIES = 4;
+const CLEANUP_WAIT_MS = 2_000;
 import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
 import { askImageHelper } from "./pool-image-helper";
 import {
@@ -265,8 +269,24 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 		async detach() {
 			try {
 				await session?.stop(AbortSignal.timeout(CLEANUP_MS));
-				// The helper lets no disk go while its machine may still run.
-				await cleanup?.(AbortSignal.timeout(CLEANUP_MS));
+				// The helper lets no disk go while its machine may still run: a start that couldn't confirm
+				// its machine down is cleaned up first, a few times, as this teardown is the build's only one.
+				for (let attempt = 1; cleanup; attempt++) {
+					try {
+						await cleanup(AbortSignal.timeout(CLEANUP_MS));
+						cleanup = undefined;
+					} catch (error) {
+						if (attempt >= CLEANUP_TRIES) {
+							throw new VmRefused(
+								"cleanup-unconfirmed",
+								"The base build's guest machine isn't confirmed down, so its disk is kept.",
+								undefined,
+								{ cause: error },
+							);
+						}
+						await delay(CLEANUP_WAIT_MS * attempt, AbortSignal.timeout(CLEANUP_MS));
+					}
+				}
 				if (created) {
 					await askHelper({ op: "detach", imageId: slot }, AbortSignal.timeout(CLEANUP_MS));
 				}

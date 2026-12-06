@@ -85,6 +85,7 @@ function steps(
 		launches?: GuestLaunches;
 		disk?: string;
 		startVm?: "refused" | "unconfirmed";
+		cleanupFailures?: number;
 		cloneLeft?: number;
 		revoke?: "refused" | "github";
 	} = {},
@@ -114,8 +115,10 @@ function steps(
 						"The machine the start may have started isn't confirmed down.",
 						async () => {
 							log.push("cleanup");
-							// The first try still can't confirm it; the next one does.
-							if (++tries === 1) throw new VmRefused("busy", "The helper is busy.");
+							// The first tries still can't confirm it.
+							if (++tries <= (options.cleanupFailures ?? 1)) {
+								throw new VmRefused("busy", "The helper is busy.");
+							}
 						},
 					);
 				}
@@ -355,29 +358,27 @@ test("a disk the helper names otherwise, or a machine that won't start, still ha
 	expect(log.some(entry => entry.startsWith("startVm"))).toBe(false);
 });
 
-test("a start that couldn't confirm its machine down has that cleaned up before the disk is let go, and never after it fails", async () => {
-	let log: string[] = [];
-	let { built } = steps(log, { startVm: "unconfirmed" });
-	let runtime = guestBaseRuntime(built);
-	expect(
-		await runBaseBuild({
-			leaseId: LEASE,
-			deadline: performance.now() + 60 * 60_000,
-			signal: new AbortController().signal,
-			runtime,
-		}),
-	).toBe("failed");
-	// Its first cleanup failed: the disk is kept, as the helper would refuse to let it go.
-	expect(log).toContain("cleanup");
-	expect(log).not.toContain("helper detach");
-	// The next teardown tries the cleanup again, then lets the disk go.
-	log.length = 0;
-	await runtime.detach();
-	expect(log.filter(entry => entry === "cleanup" || entry === "helper detach")).toEqual([
-		"cleanup",
-		"helper detach",
-	]);
-});
+test(
+	"a start that couldn't confirm its machine down is cleaned up at the build's end before the disk is let go, or the disk is kept",
+	async () => {
+		for (let [failures, released] of [[2, true], [9, false]] as const) {
+			let log: string[] = [];
+			let { built } = steps(log, { startVm: "unconfirmed", cleanupFailures: failures });
+			expect(await build(built), String(failures)).toBe("failed");
+			let tried = log.filter(entry => entry === "cleanup").length;
+			if (released) {
+				// Tried again within the build's one teardown, until confirmed, then the disk goes.
+				expect(tried).toBe(3);
+				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("cleanup"));
+			} else {
+				// Never confirmed: a bounded number of tries, and the disk is kept, as the helper would refuse.
+				expect(tried).toBe(4);
+				expect(log).not.toContain("helper detach");
+			}
+		}
+	},
+	60_000,
+);
 
 test("a checkout credential that has run out puts nothing in the guest", async () => {
 	let log: string[] = [];
