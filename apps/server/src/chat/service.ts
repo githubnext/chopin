@@ -763,6 +763,11 @@ export function adopt(
 				);
 			})();
 			chat.running = running;
+			// Cleared as it settles, as any run is: what waits for the Planner to go quiet waits on no
+			// run that has ended.
+			void running.finally(() => {
+				if (chat.running === running) chat.running = undefined;
+			}).catch(() => {});
 			void running.catch(err => console.error("[chat] a turn taken back failed:", err));
 		},
 		why => void endAdopting(context, adopting, why),
