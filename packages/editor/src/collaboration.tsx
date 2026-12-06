@@ -24,7 +24,6 @@ import {
 	initLocalState,
 	setLocalStateFocus,
 	syncCursorPositions,
-	syncLexicalUpdateToYjs,
 	syncYjsChangesToLexical,
 } from "@lexical/yjs";
 import { $getNodeByKey, BLUR_COMMAND, COMMAND_PRIORITY_EDITOR, FOCUS_COMMAND } from "lexical";
@@ -36,6 +35,7 @@ import { registerPlanHistory } from "./history";
 import { withIdentity } from "./identity";
 import { labels } from "./labels";
 import { PlanProvider } from "./provider";
+import { registerSync } from "./save-limits";
 
 import type {
 	BaseBinding,
@@ -55,6 +55,8 @@ export type CollaborationOptions = Omit<PlanProviderOptions, "doc"> & {
 	onBinding?: (binding: Binding | undefined) => void;
 	/** An undo or redo this person asked for could not be applied safely. */
 	onUndoRefused?: (reason: Refusal) => void;
+	/** An edit this person made was too large to be saved, and was undone (`registerSync`). */
+	onTooLarge?: () => void;
 };
 
 const DOC = "plan";
@@ -168,21 +170,7 @@ function Collaboration(options: CollaborationOptions) {
 		options.onBinding?.(binding);
 		let stopReading = registerStateReading(editor);
 
-		let stopLocal = editor.registerUpdateListener(
-			({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
-				if (tags.has("skip-collab")) return;
-				syncLexicalUpdateToYjs(
-					binding,
-					provider,
-					prevEditorState,
-					editorState,
-					dirtyElements,
-					dirtyLeaves,
-					normalizedNodes,
-					tags,
-				);
-			},
-		);
+		let stopLocal = registerSync(editor, binding, provider, () => options.onTooLarge?.());
 
 		let history = registerPlanHistory(editor, binding, {
 			onRefused: reason => options.onUndoRefused?.(reason),

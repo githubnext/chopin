@@ -375,7 +375,7 @@
 				2
 			]
 		],
-		"sourceHash": "917f39e235087269bd43960ae18f9260f3d519ab238a2ddb58e3a119a48744a0"
+		"sourceHash": "0addae12803ff437afb626da2ac046908031feb6ef85635e1d2a70631257744a"
 	},
 	{
 		"file": "packages/editor/src/collaboration.tsx",
@@ -396,7 +396,7 @@
 				1
 			]
 		],
-		"sourceHash": "8960de7bc1a2b2d302a6c695ec823b6feca51d61f7308b401dbe9f5cb06f024b"
+		"sourceHash": "37d1343d5e9832c7c0f22ecc8eb46ec8d91219b91ca52e3f00c270e1854ed482"
 	},
 	{
 		"file": "packages/editor/src/widgets/questionnaire.tsx",

@@ -3,98 +3,138 @@
  *
  * The provider pauses past `PAUSE_BYTES` unsaved (`PlanProvider.paused`), and the document is
  * locked while it does. The lock is React state, applied after a render, so it is also applied here
- * at once, before any further input reaches the document. And one edit can carry more than any
- * lock can stop: a paste or a drop is a single update, and the server refuses one larger than
- * `MAX_UPDATE_BYTES` for good. Such a paste is refused here, before it touches the document, and the
- * clipboard keeps it.
+ * at once, before any further input reaches the document.
+ *
+ * And one edit can carry more than any lock can stop: a paste, a drop or a Markdown conversion is a
+ * single update, and the server refuses one larger than `MAX_UPDATE_BYTES` for good, after which
+ * nothing this tab sends again can be saved. What an edit adds is known only once the editor has
+ * made it, from whichever form of the clipboard it took; it reaches the shared document only when
+ * `registerSync` hands it over. So that is where it is measured, and one too large is undone in
+ * the editor before the shared document, or anyone else, ever has it.
  */
 
-import { COMMAND_PRIORITY_CRITICAL, DROP_COMMAND, mergeRegister, PASTE_COMMAND } from "lexical";
+import { syncLexicalUpdateToYjs } from "@lexical/yjs";
+import {
+	$getNodeByKey,
+	COLLABORATION_TAG,
+	COMMAND_PRIORITY_CRITICAL,
+	DROP_COMMAND,
+	mergeRegister,
+	PASTE_COMMAND,
+} from "lexical";
 import { limits } from "@chopin/dialect";
 
-import type { LexicalEditor } from "lexical";
+import type { Binding, Provider } from "@lexical/yjs";
+import type { EditorState, LexicalEditor, NodeKey } from "lexical";
 import type { PlanProvider } from "./provider";
 
-/**
- * What one block or text run adds to an edit's update, beyond its text: Lexical's binding keeps
- * every node's type and properties beside it. Measured through the real binding at 165 bytes for an
- * empty paragraph, 289 for a paragraph of one letter and 296 for one from Lexical's own clipboard,
- * so each line, tag or node a transfer counts is taken at more than any of them.
- */
-const NODE_BYTES = 330;
+/** The update that undoes an edit too large to share, which is not itself measured. */
+const UNDONE_TAG = "plan-too-large";
 
-function count(text: string, mark: string): number {
-	let found = 0;
-	for (let at = text.indexOf(mark); at >= 0; at = text.indexOf(mark, at + mark.length)) found++;
+/**
+ * What a node adds to an update beyond what it says of itself (`exportJSON`): Lexical's binding
+ * keeps its type and each property as attributes. Measured through the real binding, an empty
+ * paragraph costs 55 bytes more than its JSON and a line of one letter 40 more, so each new node
+ * is taken at more than either.
+ */
+const NODE_BYTES = 100;
+
+const encoder = new TextEncoder();
+
+/** The size of each of `keys` in `state`, as its JSON in UTF-8, or nothing for a node it lacks. */
+function sizes(state: EditorState, keys: NodeKey[]): Map<NodeKey, number> {
+	let found = new Map<NodeKey, number>();
+	state.read(() => {
+		for (let key of keys) {
+			let node = $getNodeByKey(key);
+			if (node) found.set(key, encoder.encode(JSON.stringify(node.exportJSON())).byteLength);
+		}
+	});
 	return found;
 }
 
 /**
- * How large the update for a paste or drop of `data` can be, whichever of its forms the editor
- * takes: Lexical's own, HTML or plain text. Each is its text and a node for each line, tag or node
- * it holds, which counts every block and run at least once.
+ * How much an update from `before` to `after` adds to the shared document, at most: each node it
+ * made, in full, and what each node it changed grew by, each with what the binding keeps beside it.
+ * Removing adds next to nothing.
  */
-function updateBytes(data: DataTransfer | null | undefined): number {
-	if (!data) return 0;
-	let forms: Array<[string, string]> = [
-		["application/x-lexical-editor", '"type"'],
-		["text/html", "<"],
-		["text/plain", "\n"],
-	];
-	let most = 0;
-	let encoder = new TextEncoder();
-	for (let [type, mark] of forms) {
-		let text = data.getData(type);
-		if (!text) continue;
-		most = Math.max(most, encoder.encode(text).byteLength + (count(text, mark) + 1) * NODE_BYTES);
+function addedBytes(
+	before: EditorState,
+	after: EditorState,
+	dirtyLeaves: Set<NodeKey>,
+	dirtyElements: Map<NodeKey, boolean>,
+): number {
+	let keys = [...dirtyLeaves, ...dirtyElements.keys()];
+	let was = sizes(before, keys);
+	let added = 0;
+	for (let [key, size] of sizes(after, keys)) {
+		let previous = was.get(key);
+		if (previous === undefined) added += size + NODE_BYTES;
+		else if (size > previous) added += size - previous + NODE_BYTES;
 	}
-	return most;
+	return added;
 }
 
 /**
- * Lock `editor` as soon as `provider` pauses, and refuse a paste or drop while it is paused, or one
- * whose update would be too large to be saved, telling `tooLarge` of the second. Returns what undoes
- * both.
+ * Hand each of this editor's own updates to the shared document (`syncLexicalUpdateToYjs`), unless
+ * it would add more than the server takes in one update: then the editor goes back to where it was,
+ * and `tooLarge` is told. Returns what stops it.
+ */
+export function registerSync(
+	editor: LexicalEditor,
+	binding: Binding,
+	provider: Provider,
+	tooLarge: () => void,
+): () => void {
+	return editor.registerUpdateListener(
+		({ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags }) => {
+			if (tags.has("skip-collab")) return;
+			// What came from the shared document is in it already, and what undoes an edit adds nothing.
+			let local = !tags.has(COLLABORATION_TAG) && !tags.has(UNDONE_TAG);
+			if (
+				local
+				&& addedBytes(prevEditorState, editorState, dirtyLeaves, dirtyElements)
+					> limits.MAX_UPDATE_BYTES
+			) {
+				editor.setEditorState(prevEditorState, { tag: UNDONE_TAG });
+				tooLarge();
+				return;
+			}
+			syncLexicalUpdateToYjs(
+				binding,
+				provider,
+				prevEditorState,
+				editorState,
+				dirtyElements,
+				dirtyLeaves,
+				normalizedNodes,
+				tags,
+			);
+		},
+	);
+}
+
+/**
+ * Lock `editor` as soon as `provider` pauses, and refuse a paste or drop while it is paused, before
+ * anything of it is read. Returns what undoes both.
  */
 export function registerSaveLimits(
 	editor: LexicalEditor,
 	provider: Pick<PlanProvider, "paused" | "on" | "off">,
-	tooLarge: () => void,
 ): () => void {
 	let paused = (value: boolean) => {
 		if (value) editor.setEditable(false);
 	};
-	let admit = (event: Event, data: DataTransfer | null | undefined): boolean => {
-		if (provider.paused) {
-			// The host already says why nothing goes in.
-			event.preventDefault();
-			return true;
-		}
-		if (updateBytes(data) <= limits.MAX_UPDATE_BYTES) return false;
+	// The host already says why nothing goes in.
+	let refuse = (event: Event): boolean => {
+		if (!provider.paused) return false;
 		event.preventDefault();
-		tooLarge();
 		return true;
 	};
 	provider.on("paused", paused);
 	return mergeRegister(
 		() => provider.off("paused", paused),
-		editor.registerCommand(
-			PASTE_COMMAND,
-			event =>
-				admit(
-					event,
-					"clipboardData" in event
-						? event.clipboardData
-						: "dataTransfer" in event
-						? event.dataTransfer
-						: undefined,
-				),
-			COMMAND_PRIORITY_CRITICAL,
-		),
-		editor.registerCommand(
-			DROP_COMMAND,
-			event => admit(event, event.dataTransfer),
-			COMMAND_PRIORITY_CRITICAL,
-		),
+		editor.registerCommand(PASTE_COMMAND, refuse, COMMAND_PRIORITY_CRITICAL),
+		editor.registerCommand(DROP_COMMAND, refuse, COMMAND_PRIORITY_CRITICAL),
 	);
 }
