@@ -8620,6 +8620,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (osOf(source.needs) === "windows") {
 			return "Chopin can't start a document from a Windows document's saved point yet.";
 		}
+		// Files sealed while encryption was on can't be read with it off, by a fork or by their own.
+		let sealed = await auth.storage.machines.editSnapshots(
+			options.lease(),
+			source.id,
+			undefined,
+			view => ({ result: view.state?.chain === view.chain ? view.state.sealed : undefined }),
+		);
+		if (sealed) {
+			return "Chopin can't start a document from that saved point: its files were saved with snapshot encryption on, which is off now.";
+		}
 		return undefined;
 	}
 	/**
