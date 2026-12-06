@@ -126,7 +126,7 @@ export function DocumentsSheet(
 		/** Set where people connect apps with OAuth: opens Connected apps. */
 		onConnectedApps?: () => void;
 		onSignOut: () => void;
-		/** Set where people sign in with GitHub: asks first, then signs out of every browser. */
+		/** Set where people sign in with GitHub: asks first, then ends every sign-in of the person. */
 		onSignOutEverywhere?: () => void;
 		open: boolean;
 		opener: RefObject<HTMLButtonElement | null>;

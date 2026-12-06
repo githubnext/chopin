@@ -65,7 +65,7 @@ export function waitLine(milliseconds: number): string {
 }
 
 /**
- * Asks before signing the person out of every browser, saying what ends with it. Cancel, Escape or
+ * Asks before ending every sign-in of the person, saying what ends with it. Cancel, Escape or
  * the backdrop back out while nothing runs; the red button signs out everywhere, says each wait
  * while Chopin restarts, and lands on the sign-in page once a server signed out.
  */
@@ -117,10 +117,12 @@ export function SignOutEverywhereDialog(
 			title="Sign out everywhere?"
 		>
 			<p className="mt-2 text-sm text-text-secondary [overflow-wrap:anywhere]">
+				Every Chopin sign-in of{" "}
 				<strong className="font-semibold text-text-primary">@{login}</strong>{" "}
-				is signed out of Chopin in every browser, this one included, and every app you approved is
-				disconnected. Your Planners' running turns stop, and so do the builds, investigations and
-				runner launches you started. Work you start after you sign in again runs as usual.
+				ends: in every browser, this one included, and any kept for work still running. Every app
+				you approved is disconnected. Your Planners stop, with their running turns, and so do the
+				builds, investigations and AI launches you started. Work you start after you sign in again
+				runs as usual.
 			</p>
 			{waiting !== undefined && (
 				<p className="mt-3 text-sm text-text-secondary" role="status">{waitLine(waiting)}</p>
