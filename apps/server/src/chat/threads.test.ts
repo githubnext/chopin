@@ -2028,11 +2028,13 @@ describe("a thread's messages waiting in line", () => {
 			// Chat is saved with the answer's first words; the thread, as its turn started.
 			await Plan.persist(w.plan);
 			let told = w.broadcasts.length;
+			let greetedSeq = snapshotSeq({ entries: structuredClone(w.plan.chat.entries) });
 			let { fresh, thread } = await reopen(w, rootId);
-			// Whoever was already shown Chat's history is told the cut copy went.
-			expect(w.broadcasts.slice(told)).toContainEqual(
-				expect.objectContaining({ kind: "chat:removed", ids: [cut] }),
-			);
+			// Whoever was already shown Chat's history is told the cut copy went, and only that.
+			let removed = w.broadcasts.slice(told).filter(frame => frame.kind === "chat:removed");
+			expect(removed[0]).toMatchObject({ ids: [cut] });
+			// A copy of Chat taken from now on says it is newer than one that still had it.
+			expect(snapshotSeq(fresh)).toBeGreaterThan(greetedSeq);
 			await settle(() => w.prompts.length === 2 && !thread.busy);
 			await Bun.sleep(20);
 			expect(w.prompts).toHaveLength(2);

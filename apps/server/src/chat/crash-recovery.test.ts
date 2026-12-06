@@ -762,3 +762,29 @@ test("a Retry where nothing keeps rows runs, but isn't marked as running: nothin
 	await until(() => h.prompts.length === 2);
 	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
 });
+
+test("a reply nobody's message marked as running, cut off by a process that died, is still said to have been cut off", () => {
+	for (
+		let cut of [
+			{ id: "a", author: { kind: "agent" as const }, text: "Draft", ts: 2, streaming: true },
+			{
+				id: "a",
+				author: { kind: "agent" as const },
+				text: "",
+				ts: 2,
+				tools: [{ id: "call", name: "read_plan", status: "running" as const, args: "{}" }],
+			},
+		]
+	) {
+		let chat = Chat.restore([cut] as Wire.Entry[]);
+		expect(chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+	}
+});
+
+test("a message sent while nothing ran, where nothing keeps rows, runs, but isn't marked as running", async () => {
+	let h = recorded();
+	(h.context.auth.storage as { chatQueue?: unknown }).chatQueue = undefined;
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	expect(h.saved().some(entry => "turnRunning" in entry)).toBe(false);
+});
