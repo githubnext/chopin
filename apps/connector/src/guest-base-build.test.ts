@@ -20,11 +20,13 @@ import {
 	guestBaseRuntime,
 	type GuestBaseSteps,
 	guestEnv,
+	GuestStepUnconfirmed,
 	revokeUntilEnded,
 	runGuestBase,
 	runInGuest,
 } from "./guest-base-build";
 import { revokeGitHubToken } from "./github-token";
+import { GuestChannelError } from "./guest-channel";
 import { ConnectorError } from "./mcp";
 import { createOutput } from "./output";
 import { GUEST_NO_PROXY } from "./launch-spec";
@@ -1088,4 +1090,156 @@ test("a step the launcher started but whose start answer was lost is killed by i
 		`forget ${id("setup")}`,
 	]);
 	expect(performance.now() - begun, "no end is waited for that can't be seen").toBeLessThan(1_000);
+});
+
+/** A launcher stand-in: each step's own behaviour, every call logged with `name`. */
+function stand(log: string[], name: string, steps: Partial<GuestLaunches> = {}) {
+	let named = (what: string) => (launch: string, extra?: string) =>
+		log.push(`${name} ${what} ${launch}${extra ? ` ${extra}` : ""}`);
+	let fake: GuestLaunches & { close(): void } = {
+		start: steps.start ?? (async launch => void named("start")(launch)),
+		attach: steps.attach ?? (async launch => void named("attach")(launch)),
+		signal: steps.signal ?? (async (launch, signal) => void named("signal")(launch, signal)),
+		put: async () => {},
+		forget: steps.forget ?? (async launch => void named("forget")(launch)),
+		close: () => void log.push(`${name} close`),
+	};
+	return fake;
+}
+
+const lostStart = () =>
+	new GuestChannelError("timeout", "The guest launcher didn't answer start within 10000 ms.");
+const broken = () => new GuestChannelError("closed", "The guest launcher's connection closed.");
+
+test("a killed step the launcher still reports running is forgotten once it has ended", async () => {
+	let log: string[] = [];
+	let running = false;
+	let forgets = 0;
+	let own = stand(log, "own", {
+		async start(launch) {
+			log.push(`own start ${launch}`);
+			running = true;
+			throw lostStart();
+		},
+		async signal(launch, signal) {
+			log.push(`own signal ${launch} ${signal}`);
+			// The launcher answers at once; the process ends a moment later.
+			void Bun.sleep(150).then(() => running = false);
+		},
+		async forget(launch) {
+			forgets++;
+			if (running) {
+				throw new GuestChannelError("refused", `Launch ${launch} still runs.`, "running");
+			}
+			log.push(`own forget ${launch}`);
+		},
+	});
+	await expect(
+		runInGuest(
+			own,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+		),
+	)
+		.rejects.toThrow("The guest launcher didn't answer start within 10000 ms.");
+	expect(log).toEqual([
+		`own start ${id("setup")}`,
+		`own signal ${id("setup")} SIGKILL`,
+		`own forget ${id("setup")}`,
+	]);
+	expect(forgets).toBeGreaterThan(1);
+});
+
+test("a step whose launcher connection broke is killed and forgotten over a fresh connection, and the step's own failure is what the call says", async () => {
+	let log: string[] = [];
+	let own = stand(log, "own", {
+		async start(launch) {
+			log.push(`own start ${launch}`);
+			throw lostStart();
+		},
+		signal: async () => {
+			throw broken();
+		},
+		forget: async () => {
+			throw broken();
+		},
+	});
+	let fresh = stand(log, "fresh");
+	await expect(
+		runInGuest(
+			own,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+			async () => fresh,
+		),
+	).rejects.toThrow("The guest launcher didn't answer start within 10000 ms.");
+	expect(log).toEqual([
+		`own start ${id("setup")}`,
+		`fresh signal ${id("setup")} SIGKILL`,
+		`fresh forget ${id("setup")}`,
+		"fresh close",
+	]);
+});
+
+test("a step no connection can confirm was killed and forgotten makes the call say the guest must be stopped", async () => {
+	let own = () =>
+		stand([], "own", {
+			start: async () => {
+				throw lostStart();
+			},
+			signal: async () => {
+				throw broken();
+			},
+			forget: async () => {
+				throw broken();
+			},
+		});
+	for (
+		let relaunch of [
+			undefined,
+			async () => {
+				throw new Error("The helper couldn't reach the guest's launcher.");
+			},
+		]
+	) {
+		let call = runInGuest(
+			own(),
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+			relaunch,
+		);
+		let error = await call.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(GuestStepUnconfirmed);
+		expect((error as GuestStepUnconfirmed).launch).toBe(id("setup"));
+		expect(String((error as GuestStepUnconfirmed).failure)).toContain("didn't answer start");
+		expect((error as Error).message).toBe(
+			`The guest's launcher couldn't confirm step ${
+				id("setup")
+			} was killed and forgotten. Stop the guest machine before anything else runs in it.`,
+		);
+	}
+	// The launcher's own refusal is final: no other connection would hear otherwise.
+	let log: string[] = [];
+	let refusing = stand(log, "own", {
+		start: async () => {
+			throw lostStart();
+		},
+		forget: async launch => {
+			throw new GuestChannelError("refused", `The launcher can't forget ${launch}.`, "failed");
+		},
+	});
+	let fresh = stand(log, "fresh");
+	await expect(
+		runInGuest(
+			refusing,
+			id("setup"),
+			{ argv: ["true"], env: {}, cwd: "/" },
+			new AbortController().signal,
+			async () => fresh,
+		),
+	).rejects.toBeInstanceOf(GuestStepUnconfirmed);
+	expect(log.some(entry => entry.startsWith("fresh"))).toBe(false);
 });
