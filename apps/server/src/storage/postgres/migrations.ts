@@ -317,21 +317,25 @@ const MIGRATIONS = [{
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
 const LEGACY_MIGRATION_IDS = new Map([["002_user_navigation", "003_user_navigation"]]);
 
-/** The one number two migrations share, as both shipped before the rule: applied by id, in order. */
-const SHARED_NUMBERS = new Set(["017_experiments"]);
+/**
+ * The one pair of migrations that share a number, as both shipped before the rule: the second id
+ * (the key) may come right after the first (its value), and nothing else repeats a number.
+ */
+const SHARED_NUMBERS = new Map([["017_experiments", "017_unanswered_decisions"]]);
 
 /**
  * What is wrong with a list of migrations, or nothing: each id is a three-digit number and a name,
  * used once, its SQL file named for it, and each number greater than the one before (two branches
  * that took the same number would otherwise both land, and a database that applied either one would
- * be asked to apply the other out of order). `SHARED_NUMBERS` names the only id that repeats the
- * number before it.
+ * be asked to apply the other out of order). `SHARED_NUMBERS` names the only pair that repeats a
+ * number: its second id, right after its first.
  */
 export function migrationListProblem(
 	migrations: readonly { id: string; path: string }[],
 ): string | undefined {
 	let seen = new Set<string>();
 	let last = 0;
+	let lastId: string | undefined;
 	for (let { id, path } of migrations) {
 		let number = /^(\d{3})_[a-z0-9_]+$/.exec(id)?.[1];
 		if (!number) return `migration ${id} isn't named as NNN_name`;
@@ -341,12 +345,13 @@ export function migrationListProblem(
 			return `migration ${id} doesn't run ${id}.sql`;
 		}
 		let at = Number(number);
-		if (at < last || (at === last && !SHARED_NUMBERS.has(id))) {
+		if (at < last || (at === last && SHARED_NUMBERS.get(id) !== lastId)) {
 			return `migration ${id} doesn't come after the number before it (${
 				String(last).padStart(3, "0")
 			}): give it the next free number`;
 		}
 		last = at;
+		lastId = id;
 	}
 	return undefined;
 }
