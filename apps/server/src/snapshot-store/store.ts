@@ -148,6 +148,25 @@ const PROBES_AT_ONCE = 4;
  */
 export class SnapshotStoreError extends Error {
 	override name = "SnapshotStoreError";
+	/**
+	 * What is wrong, apart from the request that met it, so the same misconfiguration met by two
+	 * requests is told once.
+	 */
+	readonly trouble: string;
+
+	constructor(message: string, trouble = message) {
+		super(message);
+		this.trouble = trouble;
+	}
+}
+
+/** The misconfiguration `error` reports, as `SnapshotStoreError.trouble`, or its text. */
+function troubleOf(error: unknown): string {
+	return error instanceof SnapshotStoreError
+		? error.trouble
+		: error instanceof Error
+		? error.message
+		: String(error);
 }
 
 /** A probe asked for too soon after the last of its name, or while this server runs its most. */
@@ -167,6 +186,8 @@ export class SnapshotProbeBusy extends Error {
 export class SnapshotStore {
 	#key: DelegationKey | undefined;
 	#nextSweep = 0;
+	/** The misconfiguration last logged, until the store works again: each is logged once. */
+	#logged: string | undefined;
 	/**
 	 * When each sweep in this process first found a document gone, by its prefix: its files go only
 	 * once no SAS handed out for it before then can still write there. A restart starts the wait again.
@@ -297,12 +318,14 @@ export class SnapshotStore {
 	async check(): Promise<{ ready: boolean; line: string }> {
 		try {
 			await this.probe(SERVER_PROBE);
+			this.#logged = undefined;
 			return {
 				ready: true,
 				line:
 					`chopin: snapshot store ready: Chopin signed a credential for ${this.config.url} and wrote and read a blob with it`,
 			};
 		} catch (error) {
+			this.#logged = troubleOf(error);
 			return {
 				ready: false,
 				line: `chopin: snapshot store can't hand out credentials: ${
@@ -365,7 +388,21 @@ export class SnapshotStore {
 		for (let prefix of this.#goneSince.keys()) {
 			if (!seen.has(prefix)) this.#goneSince.delete(prefix);
 		}
+		this.#logged = undefined;
 		return deleted;
+	}
+
+	/**
+	 * The one line to log for a sweep that failed with `error`, or nothing when the startup check or
+	 * the last sweep already logged the same misconfiguration and the store hasn't worked since.
+	 */
+	sweepFailed(error: unknown): string | undefined {
+		let trouble = troubleOf(error);
+		if (trouble === this.#logged) return undefined;
+		this.#logged = trouble;
+		return `chopin: could not sweep the snapshot store: ${
+			error instanceof Error ? error.message : String(error)
+		}`;
 	}
 
 	/** Every blob under `prefix`, or with `delimiter` the next level's prefixes, page by page. */
@@ -496,10 +533,11 @@ export class SnapshotStore {
 			? `Create the container ${container} in the storage account ${account}, or correct SNAPSHOT_STORE_URL.`
 			: "";
 		let why = code ?? (/^[A-Za-z ]{1,64}$/.test(answer.statusText) ? answer.statusText : "");
+		let refused = `${answer.status}${why ? ` ${why}` : ""}`;
 		return new SnapshotStoreError(
-			`Azure refused ${what} on ${this.host} (${answer.status}${why ? ` ${why}` : ""}).${
-				fix ? ` ${fix}` : ""
-			}`,
+			`Azure refused ${what} on ${this.host} (${refused}).${fix ? ` ${fix}` : ""}`,
+			// The same refusal and fix is the same misconfiguration, whichever request met it.
+			`Azure refused Chopin on ${this.host} (${refused}).${fix ? ` ${fix}` : ""}`,
 		);
 	}
 

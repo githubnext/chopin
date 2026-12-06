@@ -493,7 +493,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - Names the machine and document in storage's logs.
 
   The answer also names the chain the Planner saves to. Resetting a Planner starts a new chain, so its files start afresh. If Chopin can't get a credential from Azure, the route answers `503 snapshot-store-unavailable`, and the Planner runs without saving there.
-- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later. These rules keep it from deleting what could still be written, or what isn't a document's:
+- **Cleanup:** once an hour at most, Chopin deletes the prefixes of documents that no longer exist, and probe prefixes older than a day. If a cleanup fails, Chopin logs one line, `chopin: could not sweep the snapshot store:` and the reason, and tries again an hour later. Chopin logs each misconfiguration once: a cleanup that meets the problem the startup check, or the last cleanup, already logged adds no line, until a cleanup works again. These rules keep it from deleting what could still be written, or what isn't a document's:
   - A gone document's files go only after 20 minutes have passed since a sweep first found it gone, longer than any SAS handed out before then lasts. A restart starts the wait again.
   - A prefix written in the last 20 minutes stays; a later sweep catches anything written after.
   - Each blob goes only with the ETag it was listed with, so one written since stays.
