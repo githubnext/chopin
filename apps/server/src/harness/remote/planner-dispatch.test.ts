@@ -1695,6 +1695,97 @@ describe("a document's Planner, placed by the line", () => {
 		).toEqual([]);
 	});
 
+	it("after a restart, ends the copy on a machine back within its time that left and came back only after it", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Back within its time, it leaves again before the pool looks, and is back only after its time:
+		// what it ran was unheard across the end of the wait, so its copy there ends first.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		await laptop.reconnect();
+		await laptop.disconnect();
+		skew.ms += 20_000;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
+			.toEqual([]);
+	});
+
+	it("after a restart, counts no connection refused as it opened as the machine's return, and ends its copy on a later one after its time", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url, restart, skew, storage } = dispatch;
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Within its time, a connection whose token was replaced as it opened is refused: the machine
+		// wasn't back then.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		// Storage no longer knows the token it opened with: the token was replaced meanwhile.
+		spyOn(dispatch.machines, "current").mockImplementationOnce(async () =>
+			undefined as unknown as Awaited<ReturnType<typeof dispatch.machines.current>>
+		);
+		await expect(laptop.reconnect()).rejects.toThrow();
+		skew.ms += 20_000;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
+			.toEqual([]);
+	});
+
+	it("after a restart, counts a connection still being accepted as no return yet, not a late one", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, url, restart, skew, storage } = dispatch;
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Within its time the laptop's connection opens, and while it is still being accepted the pool
+		// looks: the laptop isn't back yet, nor late, so nothing of its Planner ends.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		let accept!: () => void;
+		let accepted = new Promise<void>(resolve => (accept = resolve));
+		let current = dispatch.machines.current.bind(dispatch.machines);
+		spyOn(dispatch.machines, "current").mockImplementationOnce(async id => {
+			await accepted;
+			return current(id);
+		});
+		let reconnecting = laptop.reconnect();
+		await new Promise(resolve => setTimeout(resolve, 50));
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		accept();
+		await reconnecting;
+		expect(await laptop.poll([channel.id], 300)).toEqual({ waiting: true });
+		expect(await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date()))
+			.toHaveLength(1);
+	});
+
 	it("runs nowhere while no machine can run Planners", async () => {
 		let { machine, visit, choice, channel, runtime } = await dispatchServer();
 		let plain = await machine("plain", { plannerCommand: false });
