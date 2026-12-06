@@ -175,7 +175,7 @@ export type OwedRevocation = {
 	/** The ended login, as its credentials are sealed for. */
 	session: WebSession;
 	credentials: SessionCredentials;
-	/** The SHA-256 of a refresh token already presented to GitHub, which isn't presented again. */
+	/** The claim of an attempt that presented its refresh token to GitHub (`SessionStore.present`). */
 	presented?: Uint8Array;
 	endedAt: Date;
 	/** How many times revoking it failed so far. */
@@ -187,16 +187,24 @@ export interface RevocationOwedStore {
 	/** Up to `limit` owed revocations due by `now`, the oldest first. */
 	due(now: Date, limit: number): Promise<OwedRevocation[]>;
 	/**
-	 * Records `presented`, the SHA-256 of the refresh token about to be presented to GitHub to revoke
-	 * `sessionId`'s grant, unless one is recorded already. Under the writer lease; true where it wrote.
+	 * Claims, as `SessionStore.present` does, that an attempt to revoke `sessionId`'s grant presents
+	 * its refresh token to GitHub, unless a claim is recorded already. Under the writer lease; true
+	 * where it recorded it.
 	 */
-	present(sessionId: string, presented: Uint8Array, lease: Lease): Promise<boolean>;
+	present(sessionId: string, claim: Uint8Array, lease: Lease): Promise<boolean>;
+	/** Clears `claim` where it is still exactly what `sessionId` records. */
+	unpresent(sessionId: string, claim: Uint8Array): Promise<void>;
 	/**
-	 * Clears `presented` where it is still what is recorded for `sessionId`: a renewal that recorded
-	 * it asked GitHub nothing after all, as the login ended meanwhile. Under any lease or none, as the
-	 * renewal's own records are.
+	 * Keeps `credentials`, the grant GitHub gave the attempt that recorded `claim`, sealed in place of
+	 * what was owed, with no claim, before that grant is revoked: a revocation that fails then is tried
+	 * again with it. Only while `claim` is still what is recorded; under the writer lease.
 	 */
-	unpresent(sessionId: string, presented: Uint8Array): Promise<void>;
+	restage(
+		sessionId: string,
+		claim: Uint8Array,
+		credentials: SessionCredentials,
+		lease: Lease,
+	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
 	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
 	/** `sessionId`'s grant is revoked, or nothing is left to revoke. Under the writer lease. */
@@ -253,18 +261,18 @@ export interface SessionStore {
 	 */
 	delete(id: string, lease?: Lease, now?: Date): Promise<boolean>;
 	/**
-	 * Records that a renewal of login `id` at `revision` presents `presented`, its refresh token's
-	 * SHA-256, to GitHub, before GitHub is asked: only while storage keeps that revision and records
-	 * no token presented for it, so a token GitHub may have spent is never presented again. Cleared
-	 * as the next revision is stored (`rotate`). With `presented` null, it clears what it recorded,
-	 * for a renewal that asked GitHub nothing after all. Under the writer lease; true where it wrote.
+	 * Claims, for a renewal of login `id` at `revision`, that it presents a refresh token to GitHub:
+	 * `claim` begins with that token's SHA-256 and is unique to the attempt. Recorded before GitHub is
+	 * asked, only while storage keeps that revision and records no claim for it, so a token GitHub may
+	 * have spent is never presented again. Cleared as the next revision is stored (`rotate`). True
+	 * where it recorded it.
 	 */
-	present(
-		id: string,
-		revision: number,
-		presented: Uint8Array | null,
-		lease?: Lease,
-	): Promise<boolean>;
+	present(id: string, revision: number, claim: Uint8Array, lease?: Lease): Promise<boolean>;
+	/**
+	 * Clears `claim` where it is still exactly what login `id` records, for an attempt that asked
+	 * GitHub nothing after all, or that GitHub refused outright.
+	 */
+	unpresent(id: string, claim: Uint8Array): Promise<void>;
 	/**
 	 * Deletes every login of `userId`'s that GitHub's refusal of them covers, begun no later than it
 	 * was recorded, only while that refusal still stands, checked in the same transaction, so a
