@@ -4,6 +4,8 @@ This guide explains how `chopin` isolates every launch on a Windows x64 pool VM 
 
 On a Windows pool VM (Windows 11 26H2 build `26300.9550` or later on x64), `chopin` runs every Planner, build, investigation, startup check, and tools build inside its own **Windows isolation session**: a separate Windows sign-in with a temporary local account (`BUILTIN\Agent Users`), private desktop, and isolated network compartment created through MXC (`wxc-exec.exe`, pinned `@microsoft/mxc-sdk` `1.1.0`). When a launch ends, its account, desktop, and network are deleted.
 
+A Linux pool VM can also run a Windows document's sessions in a Windows virtual machine of its own, and keep that machine's whole disk and memory from one wake to the next. See [Windows sessions in their own virtual machines](#windows-sessions-in-their-own-virtual-machines).
+
 ## What a launch gets
 
 Every Windows isolation session enforces strict filesystem, network, tool, and resource boundaries (where `APP_ID` is the `chopin-HEX8` instance identifier, `SESSION` is the launch session ID, `PLANNER_ID` is the Planner identifier, `BASE_DIR` is the connector state directory, `LAUNCH_ID` is the launch ID, `KEY` is the recipe hash, and `PORT` is a host service port).
@@ -106,6 +108,30 @@ Windows isolation sessions have these platform boundaries:
 - **Windows 11 26H2 or later on x64 only:** Older builds lack isolation sessions; bundled Node.js, Git for Windows, and released `chopin-windows-x64.exe` are x64 only.
 - **Shared host folders follow standard Windows ACLs:** `chopin` seals `C:\ProgramData\chopin-APP_ID`, and Windows' default Access Control List (ACL) protects `%USERPROFILE%` (including `CHOPIN_HOME` inside it). Folders Windows opens to all signed-in accounts (such as directories at `C:\` root, which inherit `Authenticated Users: Modify`) remain writable unless closed in the pool image. A pool VM serves only one document at a time and is deleted after it is spent.
 - **250 ms job sweep window:** Out-of-band COM and WMI spawns run outside the job for up to 250 ms; Windows-protected processes can't join; nothing sweeps while the helper is stopped.
+
+## Windows sessions in their own virtual machines
+
+A Linux pool VM whose image supports it runs a Windows document's sessions in a Windows virtual machine of its own: a Windows 11 Enterprise 26H2 guest booted by Cloud Hypervisor under KVM, from a guest image built as [Build a Windows guest image](guest-image-windows.md) describes. Inside the guest, `chopin` runs each launch in a Windows isolation session, as on a Windows pool VM. A Windows document whose virtual machine has been saved always runs on such a Linux pool VM, never on a Windows pool VM, so it never starts without its saved machine.
+
+### What a wake keeps
+
+When a Windows session goes to sleep, `chopin` saves its whole virtual machine: the `C:` drive, with the registry, `Program Files`, `ProgramData`, every profile, and the services and Windows features it set up, and its memory and processor state, all from one instant. Its running programs continue when it wakes from the save it took as it went to sleep, the first time only; otherwise it starts from its disk, with every file and its programs started again. The rules are the same as for a Linux Planner; see [When a Planner starts from its disk](linux.md#when-a-planner-starts-from-its-disk).
+
+A copy of a document starts from the copied disk with a cold boot: before it reaches the network, Windows takes a computer name, SSH host keys, and machine GUID of its own, and restarts once so the new computer name applies. It keeps none of the original's running programs. The machine's security identifier (SID) doesn't change, so don't join a guest to a domain.
+
+### The page file and memory on disk
+
+The page file stays on `C:` and is saved with the disk and memory from the same instant, so restored memory and the pages it refers to always match. Windows encrypts the page file with a key it makes at each boot and keeps only in memory, so paged-out memory never reaches the saved disk in the clear. The guest writes no hibernation file, crash dump, or Windows Error Reporting dump.
+
+### Activation and licenses
+
+Every guest starts activated against Azure's Key Management Service (KMS) and renews there every 7 days, so a guest needs TCP port 1688 out to `20.118.99.224`. Activating Windows doesn't license it: each person who uses a Windows guest needs a Windows license that covers that use. Check Microsoft's Product Terms for your deployment.
+
+### Limits of Windows guests
+
+- **Containers:** Windows containers run with process isolation. Linux containers through WSL 2, Hyper-V, and Docker Desktop don't, because the guest has no virtualization of its own.
+- **No display adapter:** Cloud Hypervisor has none.
+- **No TPM:** BitLocker and Windows Hello need one, and the guest has none.
 
 ## Implementation files
 
