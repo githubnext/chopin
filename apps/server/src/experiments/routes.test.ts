@@ -993,7 +993,7 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				let reads = await Promise.all(
 					Array.from({ length: 8 }, () => storage.machines.get(crypto.randomUUID())),
 				);
-				expect(reads).toEqual(Array.from({ length: 8 }, () => undefined));
+				expect(reads.filter(read => read === undefined)).toHaveLength(8);
 				expect(Date.now() - started).toBeLessThan(1_500);
 				for (let answer of await Promise.all(waiting)) expect(answer.status).toBe(503);
 				// PostgreSQL ended both waiting queries, so a lookup is admitted again under the lock.
