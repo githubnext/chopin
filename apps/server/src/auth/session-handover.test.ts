@@ -18,19 +18,19 @@ function body(signature: string): { start: number; end: number } {
 }
 
 describe("a login's credentials", () => {
-	it("leave Sessions for a use only through #handOver's decision, or the writer's own token()", () => {
+	it("leave Sessions for a use only through #handOver's decision", () => {
 		let decision = body("\t#handedOver(");
 		let made = [...SOURCE.matchAll(/this\.#authenticated\(/g)].map(match => match.index);
 		expect(made.length).toBeGreaterThan(0);
 		expect(made.filter(at => at < decision.start || at > decision.end)).toEqual([]);
-		// The only token handed out without a decision is token(), which only the writer serves.
-		let token = body("\ttoken(id: string, revision: number)");
-		expect(SOURCE.slice(token.start, token.end)).toContain(
-			"if (!this.#writing()) return undefined;",
+		// token(), which can't wait to read storage, is served only on the writer, and decided there.
+		let token = SOURCE.slice(...Object.values(body("\ttoken(id: string, revision: number")));
+		expect(token).toContain("if (!this.#writing()) return undefined;");
+		expect(token).toContain("this.#handedOver(");
+		// No token leaves without a decision.
+		expect([...SOURCE.matchAll(/\?\s*current\.accessToken|return [a-z]+\.accessToken/g)]).toEqual(
+			[],
 		);
-		let handedTokens = [...SOURCE.matchAll(/\?\s*current\.accessToken|return [a-z]+\.accessToken/g)]
-			.map(match => match.index);
-		expect(handedTokens.filter(at => at < token.start || at > token.end)).toEqual([]);
 		// Every public way to a login's credentials hands them over through it.
 		for (
 			let method of [

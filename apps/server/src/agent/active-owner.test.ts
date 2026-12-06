@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
 
 import { Admission } from "../auth/admission";
-import { Sessions } from "../auth/session";
+import { plannerWork, Sessions } from "../auth/session";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { ActiveOwnerBindings } from "./active-owner";
 
+import type { ActiveOwnerBinding } from "./active-owner";
+
 import type { AuthConfig } from "../auth/config";
+import type { LoginRest } from "../storage/model";
 import type { GitHub, GitHubTokenGrant, Repository } from "../github/client";
 
 function grant(token: string): GitHubTokenGrant {
@@ -20,6 +23,8 @@ function grant(token: string): GitHubTokenGrant {
 async function context(options: {
 	repositoryId?: string;
 	push?: boolean;
+	/** Whether a turn resting on a login still runs (`Sessions`' `workRunning`). */
+	workRunning?: (rest: LoginRest) => boolean;
 } = {}) {
 	let now = new Date("2026-08-21T12:00:00.000Z");
 	let storage = new MemoryStorage();
@@ -35,8 +40,17 @@ async function context(options: {
 		createdBy: userId,
 		now,
 	});
-	let sessions = new Sessions(storage, true, () => now);
+	let sessions = new Sessions(storage, true, () => now, {
+		persistence: {
+			key: new Uint8Array(32).fill(7),
+			origin: "https://chopin.test",
+			clientId: "client",
+		},
+		revokeToken: async () => {},
+		...(options.workRunning ? { workRunning: options.workRunning } : {}),
+	});
 	let issued = await sessions.issue(userId, grant("ghu_owner"));
+	let cookie = issued.cookie.split(";", 1)[0]!;
 	let repository: Repository = {
 		id: options.repositoryId ?? "R_repository",
 		owner: "githubnext",
@@ -71,7 +85,9 @@ async function context(options: {
 		sessions,
 		bindings,
 		channelId,
+		userId,
 		sessionId: issued.id,
+		request: new Request("https://chopin.test/api/session", { headers: { cookie } }),
 		now,
 		advance(ms: number) {
 			now = new Date(now.getTime() + ms);
@@ -160,6 +176,49 @@ describe("active Planner owner bindings", () => {
 			} finally {
 				await value.storage.close();
 			}
+		}
+	});
+
+	it("serves a binding kept through its owner's sign-out only while its own document's turn runs", async () => {
+		let running = new Set<string>();
+		let value = await context({ workRunning: rest => running.has(rest.work) });
+		try {
+			let other = crypto.randomUUID();
+			await value.storage.channels.create({
+				id: other,
+				repositoryId: "R_repository",
+				repositoryOwner: "githubnext",
+				repositoryName: "chopin",
+				title: "Other work",
+				createdBy: value.userId,
+				now: value.now,
+			});
+			let bindings = [];
+			for (
+				let [channelId, session] of [[value.channelId, "S_first"], [other, "S_second"]] as const
+			) {
+				await value.storage.channels.claimAgentOwner(channelId, value.sessionId, value.now);
+				bindings.push((await value.bindings.resolve(channelId))!);
+				running.add(plannerWork(channelId));
+				expect(
+					await value.sessions.rest(value.sessionId, plannerWork(channelId), {
+						session,
+						turn: "T_1",
+					}),
+				).toBe(true);
+			}
+			let [first, second] = bindings as [ActiveOwnerBinding, ActiveOwnerBinding];
+			expect(await value.sessions.revoke(value.request)).toBe(value.sessionId);
+			value.bindings.revokeSession(value.sessionId, new Set([value.channelId, other]));
+			expect([first.currentToken(), second.currentToken()]).toEqual(["ghu_owner", "ghu_owner"]);
+			// The first document's turn ends; the second's still rests on the login, which stays.
+			running.delete(plannerWork(value.channelId));
+			expect(first.currentToken()).toBeUndefined();
+			expect(second.currentToken()).toBe("ghu_owner");
+			// Nothing names the login without its document's work.
+			expect(value.sessions.token(value.sessionId, 1)).toBeUndefined();
+		} finally {
+			await value.storage.close();
 		}
 	});
 

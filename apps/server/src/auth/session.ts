@@ -516,6 +516,13 @@ export class Sessions {
 	readonly #held = new Map<string, Date>();
 	/** Sign-outs under way here, or owed, whose login no browser request uses meanwhile. */
 	readonly #signingOut = new Set<string>();
+	/** How many times this process has finished signing someone out everywhere. */
+	#everywhereCount = 0;
+	/**
+	 * Each person signed out everywhere here: which of those times was their last, and how many of
+	 * their sign-outs everywhere are under way.
+	 */
+	readonly #everywhere = new Map<string, { last: number; underWay: number }>();
 	/**
 	 * Sign-outs whose write failed while this process held the writer lease: its clean-up makes them
 	 * (`cleanupExpired`), as the browser's own retry would.
@@ -861,11 +868,21 @@ export class Sessions {
 	}
 
 	async #restore(id: string, proof: Uint8Array, retry = true): Promise<MemorySession | undefined> {
+		let read = this.#everywhereCount;
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || !equal(proof, stored.credentials.secretHash)) return undefined;
 		// Its browser signed out of it: only the work resting on it uses it, never a cookie.
 		if (stored.signedOutAt) return undefined;
-		return this.#unseal(stored, proof, retry);
+		return this.#unseal(stored, proof, retry, undefined, true, undefined, read);
+	}
+
+	/**
+	 * Whether `userId` is being signed out everywhere here, or was since `read`, `#everywhereCount`
+	 * as a read of their logins began: what that read found is gone, though storage kept it then.
+	 */
+	#endedSince(userId: string, read: number): boolean {
+		let everywhere = this.#everywhere.get(userId);
+		return !!everywhere && (everywhere.underWay > 0 || everywhere.last > read);
 	}
 
 	/**
@@ -878,6 +895,7 @@ export class Sessions {
 	 */
 	async restoreSealed(only?: ReadonlySet<string>): Promise<number> {
 		if (!this.#key) return 0;
+		let read = this.#everywhereCount;
 		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
 		let sealed = (await this.#storage.sessions.sealed(this.#clock())).toReversed()
 			.filter(stored =>
@@ -916,6 +934,7 @@ export class Sessions {
 					await user(stored.userId),
 					false,
 					{ last: await lastRefused(stored.userId) },
+					read,
 				);
 			} catch (error) {
 				// Key Vault couldn't open it now: kept to try again, for `forUser`, and told once a
@@ -958,6 +977,8 @@ export class Sessions {
 			let present = this.#sessions.get(id);
 			if (present && present !== current) continue;
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) continue;
+			// Its person was signed out everywhere since it was read: it is gone.
+			if (this.#endedSince(current.session.userId, read)) continue;
 			// In the order storage gave, oldest first, whatever order they were opened in.
 			this.#sessions.delete(current.session.id);
 			this.#sessions.set(current.session.id, current);
@@ -1061,11 +1082,13 @@ export class Sessions {
 	async #unseal(
 		stored: StoredWebSession,
 		proof: Uint8Array,
-		retry = true,
-		known?: UserRecord,
-		keep = true,
+		retry: boolean,
+		known: UserRecord | undefined,
+		keep: boolean,
 		/** When GitHub last refused its person, as already read. */
-		refused?: { last?: Date },
+		refused: { last?: Date } | undefined,
+		/** `#everywhereCount` as `stored` was read. */
+		read: number,
 	): Promise<MemorySession | undefined> {
 		let id = stored.id;
 		if (!stored.credentials) return undefined;
@@ -1130,7 +1153,9 @@ export class Sessions {
 			// and a loser reads whatever the winner stored.
 			let next = { ...current, revision: current.revision + 1 };
 			if (!await this.#storage.sessions.rotate(id, current.revision, await this.#encrypt(next))) {
-				return retry ? this.#restore(id, proof, false) : undefined;
+				return retry && !this.#endedSince(session.userId, read)
+					? this.#restore(id, proof, false)
+					: undefined;
 			}
 			if (!this.#migrated) {
 				this.#migrated = true;
@@ -1143,6 +1168,7 @@ export class Sessions {
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 			current = next;
 		}
+		if (this.#endedSince(session.userId, read)) return undefined;
 		if (keep) this.#sessions.set(id, current);
 		return current;
 	}
@@ -1336,8 +1362,17 @@ export class Sessions {
 	 * Returns how many logins ended.
 	 */
 	async signOutEverywhere(userId: string): Promise<number> {
-		let fence = this.#fence();
-		let stored = await this.#storage.sessions.deleteForUser(userId, this.#clock(), fence);
+		// From here, no read of their logins under way keeps what it found.
+		let everywhere = this.#everywhere.get(userId) ?? { last: 0, underWay: 0 };
+		this.#everywhere.set(userId, everywhere);
+		everywhere.underWay++;
+		let stored;
+		try {
+			stored = await this.#storage.sessions.deleteForUser(userId, this.#clock(), this.#fence());
+		} finally {
+			everywhere.underWay--;
+			everywhere.last = ++this.#everywhereCount;
+		}
 		let ids = new Set(stored);
 		for (let current of this.#sessions.values()) {
 			if (current.session.userId === userId) ids.add(current.session.id);
@@ -1434,19 +1469,32 @@ export class Sessions {
 		return handed && handed.access.expiresAt > this.#clock() ? handed : undefined;
 	}
 
-	/** Resolve a copied agent credential without yielding before its request starts. */
-	token(id: string, revision: number): string | undefined {
+	/**
+	 * A login's access token at `revision`, for work bound to it (`ActiveOwnerBindings`), without
+	 * yielding before that work's request starts, handed over as `#handOver` decides. Signed out of,
+	 * it reaches only `document`'s work still resting on it.
+	 */
+	token(id: string, revision: number, document?: string): string | undefined {
 		if (this.#refreshes.has(id) || this.#revocations.has(id)) return undefined;
 		// Without yielding, storage can't be read again: only the writer, which alone ends a login,
 		// hands a login's token out of its memory.
 		if (!this.#writing()) return undefined;
 		let current = this.#sessions.get(id);
-		return current
-				&& current.revision === revision
-				&& current.session.expiresAt > this.#clock()
-				&& current.accessExpiresAt > this.#clock()
-			? current.accessToken
-			: undefined;
+		if (!current || current.revision !== revision || current.accessExpiresAt <= this.#clock()) {
+			return undefined;
+		}
+		let scopes: UseScope[] = this.#browsed(id)
+			? [{ kind: "id" }]
+			: (this.#rests.get(id) ?? []).flatMap(rest =>
+				document !== undefined && workDocument(rest.work) === document
+					? [{ kind: "rest" as const, rest }]
+					: []
+			);
+		for (let scope of scopes) {
+			let handed = this.#handedOver(current, scope);
+			if (handed) return handed.access.token;
+		}
+		return undefined;
 	}
 
 	/** Wait for any in-flight refresh on `id` to settle without starting one. */
@@ -1501,17 +1549,22 @@ export class Sessions {
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
 		}
-		let refreshed = await this.#rotate(current.session.id, current.revision);
+		// GitHub refused the revision sent, which the handover may have taken from storage.
+		let refreshed = await this.#rotate(current.session.id, handed.access.revision);
 		if (!refreshed || this.#sessions.get(current.session.id) !== refreshed) {
 			throw new GitHubError("GitHub authorization expired", 401);
 		}
 		let again = await this.#handOver(refreshed.session.id, scope);
-		if (!again) throw new GitHubError("GitHub authorization expired", 401);
+		// Unchanged, it was renewed by nobody, as on a process that can't renew it: the refused token
+		// isn't sent again. A delegated login's source was asked, and answered with it again.
+		if (!again || again.access.revision === handed.access.revision && !refreshed.source) {
+			throw new GitHubError("GitHub authorization expired", 401);
+		}
 		try {
 			return { value: await operation(again.access.token), authenticated: again };
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
-			let rejected = await this.#reject(refreshed.session.id, refreshed.revision, "refused");
+			let rejected = await this.#reject(again.session.id, again.access.revision, "refused");
 			if (rejected === "changed") {
 				throw new GitHubError("GitHub credentials changed; retry the request", 503);
 			}
@@ -1663,10 +1716,9 @@ export class Sessions {
 			if (grant === SUPERSEDED) {
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
-				// nothing with a refresh token that writer spent.
-				// Another writer rotated it since: what it stored is the login now. One it ended is
-				// gone here too, and one it signed out of is kept only for its resting work: the callers
-				// refuse browsers and new work it no longer reaches (`#browsed`).
+				// nothing with a refresh token that writer spent. One it ended is gone here too, and one
+				// it signed out of is kept only for its resting work: the callers refuse browsers and new
+				// work it no longer reaches (`#browsed`).
 				let served = await this.#servable(current, true, "kept");
 				if (served !== current) return served;
 				// This process no longer renews it: its token serves until it expires, and then the
@@ -1750,10 +1802,19 @@ export class Sessions {
 	async #storedSince(current: MemorySession): Promise<MemorySession | undefined> {
 		if (!this.#key || current.source) return undefined;
 		let id = current.session.id;
+		let read = this.#everywhereCount;
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || stored.credentials.revision <= current.revision) return undefined;
 		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
-		let newer = await this.#unseal(stored, current.secretHash, true, current.user);
+		let newer = await this.#unseal(
+			stored,
+			current.secretHash,
+			true,
+			current.user,
+			true,
+			undefined,
+			read,
+		);
 		if (!newer) {
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			// Not knowing what it holds isn't knowing that nothing newer was stored.
@@ -1833,9 +1894,15 @@ export class Sessions {
 		if ((scope.kind === "browser" || scope.kind === "person") && !this.#browsed(id)) {
 			return undefined;
 		}
-		// A login kept after sign-out only for the work resting on it is that work's alone.
-		if (scope.kind === "id" && this.#held.has(id)) return undefined;
-		if (scope.kind === "rest" && !held(scope.rest)) return undefined;
+		// A login kept after sign-out only for the work resting on it is that work's alone, and only
+		// while that very turn still runs.
+		if (scope.kind === "id" && !this.#browsed(id)) return undefined;
+		if (scope.kind === "rest") {
+			let rest = (this.#rests.get(id) ?? []).find(other =>
+				other.restId === scope.rest.restId && other.work === scope.rest.work
+			);
+			if (!rest || !(this.#options.workRunning?.(rest) ?? true)) return undefined;
+		}
 		let handed = this.#authenticated(current);
 		this.#scopes.set(handed, scope);
 		return handed;
