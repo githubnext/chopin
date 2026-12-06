@@ -78,11 +78,10 @@ export type BuildHoldDeps = {
 	/** The document's hold changed: its people read its build again. */
 	changed: (channelId: string) => void;
 	/**
-	 * The person's sign-in here now: whether they have a live Chopin login, and their last sign-out
-	 * everywhere as stored (none if never). That record is compared as it is, never by its time, as
-	 * processes' clocks differ: any other one than when a request was kept means they signed out since.
+	 * Whether the Chopin login `sessionId` is still signed in: a sign-out, of it or everywhere, ends
+	 * it for good, and a later sign-in is another login, so nothing compares any clock.
 	 */
-	signIn: (userId: string) => Promise<{ live: boolean; signedOutAt?: Date }>;
+	sessionLive: (sessionId: string) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
 	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
@@ -176,13 +175,13 @@ export function buildHolds(deps: BuildHoldDeps) {
 	}
 
 	/**
-	 * For an agent's request: whether its caller has a live sign-in and the same last sign-out
-	 * everywhere as when it was kept, so one since, even followed by a new sign-in, refuses it.
+	 * For an agent's request: whether the very login its caller asked under is still signed in, so a
+	 * sign-out since, even one followed by a new sign-in, refuses it.
 	 */
 	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
 		if (!hold.options?.signIn) return true;
-		let now = await deps.signIn(hold.userId);
-		return now.live && now.signedOutAt?.toISOString() === hold.options.signedOutAt;
+		let sessionId = hold.options.sessionId;
+		return sessionId !== undefined && await deps.sessionLive(sessionId);
 	}
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
@@ -491,10 +490,11 @@ export function buildHolds(deps: BuildHoldDeps) {
 			},
 		): Promise<StartPlanBuildResult> {
 			let channelId = input.channel.id;
-			// Its caller's sign-in as it asks, read before anything waits: a sign-out everywhere while
-			// it is admitted, even one followed by a new sign-in, leaves it unkept.
+			// The login it was asked under, as it arrived, before anything waits: it is kept on that
+			// login alone, so a sign-out while it is admitted, even one followed by a new sign-in,
+			// leaves it unkept.
 			let anchor = deps.now();
-			let signedIn = await deps.signIn(input.user.id);
+			let sessionId = input.session?.session.id;
 			let before = await around.read();
 			// Only a request kept for the revision this one asks for answers it.
 			let asked = input.planRevision ?? before.revision;
@@ -518,13 +518,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 			) {
 				return result;
 			}
-			// What lets it run later is its caller's sign-in here: with none, or a sign-out since it
-			// asked, nothing is kept.
-			let cutoff = signedIn.signedOutAt?.toISOString();
-			let after = await deps.signIn(input.user.id);
-			if (!signedIn.live || !after.live || after.signedOutAt?.toISOString() !== cutoff) {
-				return result;
-			}
+			// What lets it run later is the login it was asked under: with none, or one signed out
+			// since, nothing is kept.
+			if (sessionId === undefined || !await deps.sessionLive(sessionId)) return result;
 			let admitted = await admit({
 				press: {
 					channelId,
@@ -542,7 +538,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 						...(input.idempotencyKey !== undefined ? { operationKey: input.idempotencyKey } : {}),
 						retry: input.retry ?? false,
 						signIn: true,
-						...(cutoff ? { signedOutAt: cutoff } : {}),
+						sessionId,
 					},
 				},
 				current: async () => (await around.read()).revision,

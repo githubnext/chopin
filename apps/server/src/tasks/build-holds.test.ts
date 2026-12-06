@@ -37,9 +37,8 @@ async function world() {
 	let state = {
 		attached: false,
 		writes: true as boolean | undefined,
-		signedIn: true,
-		/** When the person was last signed out everywhere. */
-		signedOutAt: undefined as Date | undefined,
+		/** The Chopin logins signed in now, by id: an agent's requests ask under `login-1`. */
+		logins: new Set(["login-1"]),
 		archived: false,
 		/** The document's build history, by id, in the order builds were asked for. */
 		builds: [] as string[],
@@ -68,10 +67,7 @@ async function world() {
 			asks.push({ channelId: id, userId });
 		},
 		writes: async () => state.writes,
-		signIn: async () => ({
-			live: state.signedIn,
-			...(state.signedOutAt ? { signedOutAt: state.signedOutAt } : {}),
-		}),
+		sessionLive: async sessionId => state.logins.has(sessionId),
 		channel: async id =>
 			({
 				id,
@@ -625,6 +621,8 @@ describe("an agent's build request while the Planner sleeps", () => {
 		repository: REPOSITORY,
 		user: { id: "U_ana", login: "ana" },
 		...(key ? { idempotencyKey: key } : {}),
+		// The Chopin login the agent's call was made under.
+		session: { session: { id: "login-1" } } as never,
 	});
 
 	test("is kept and answered held, like a click, and asking again starts nothing", async () => {
@@ -664,13 +662,13 @@ describe("an agent's build request while the Planner sleeps", () => {
 	test("isn't kept for a caller with no Chopin sign-in, and starts nothing once its caller signs out", async () => {
 		let w = await world();
 		w.state.answer = notAttached;
-		w.state.signedIn = false;
+		w.state.logins.delete("login-1");
 		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toEqual(notAttached());
 		expect(await w.holds.view(w.channelId)).toBeUndefined();
-		w.state.signedIn = true;
+		w.state.logins.add("login-1");
 		await w.holds.startOrKeep(request(w), around(() => 4));
 		await settled();
-		w.state.signedIn = false;
+		w.state.logins.delete("login-1");
 		w.state.attached = true;
 		await w.holds.run(w.channelId);
 		expect(w.starts).toHaveLength(2);
@@ -713,7 +711,7 @@ describe("an agent's build request while the Planner sleeps", () => {
 		expect(await check()).toBe(true);
 		// The caller signs out while the final access read is under way; that read still says yes.
 		w.deps.writes = async () => {
-			w.state.signedIn = false;
+			w.state.logins.delete("login-1");
 			return true;
 		};
 		expect(await check()).toBe(false);
@@ -724,11 +722,11 @@ describe("an agent's build request while the Planner sleeps", () => {
 		w.state.answer = notAttached;
 		await w.holds.startOrKeep(request(w), around(() => 4));
 		await settled();
-		// Signed out everywhere a minute after it was kept, then signed in again.
+		// Signed out everywhere a minute after it was kept, then signed in again: another login.
 		await w.pass(60_000);
-		w.state.signedOutAt = new Date("2026-03-01T10:01:00.000Z");
+		w.state.logins.delete("login-1");
 		await w.pass(60_000);
-		w.state.signedIn = true;
+		w.state.logins.add("login-2");
 		w.state.attached = true;
 		let before = w.starts.length;
 		await w.holds.run(w.channelId);
@@ -746,7 +744,8 @@ describe("an agent's build request while the Planner sleeps", () => {
 		w.deps.start = async input => {
 			// Half a minute in, a sign-out everywhere; then a new sign-in; then the answer.
 			await w.pass(30_000);
-			w.state.signedOutAt = new Date("2026-03-01T10:00:30.000Z");
+			w.state.logins.delete("login-1");
+			w.state.logins.add("login-2");
 			await w.pass(30_000);
 			return start(input);
 		};
@@ -775,15 +774,14 @@ describe("an agent's build request while the Planner sleeps", () => {
 		});
 	});
 
-	test("compares its caller's sign-out record, not times from two processes' clocks", async () => {
+	test("ends once its login is signed out by another process, whatever that process's clock says", async () => {
 		let w = await world();
 		w.state.answer = notAttached;
 		await w.holds.startOrKeep(request(w), around(() => 4));
 		await settled();
-		// Another process, whose clock runs an hour behind, records a sign-out everywhere; then the
-		// caller signs in again.
-		w.state.signedOutAt = new Date("2026-03-01T09:00:00.000Z");
-		w.state.signedIn = true;
+		// A process whose clock runs an hour behind signs the login out; the caller signs in anew.
+		w.state.logins.delete("login-1");
+		w.state.logins.add("login-2");
 		w.state.attached = true;
 		let before = w.starts.length;
 		await w.holds.run(w.channelId);
@@ -794,10 +792,9 @@ describe("an agent's build request while the Planner sleeps", () => {
 		]);
 	});
 
-	test("keeps a request whose caller signed out everywhere long before, and still is signed in", async () => {
+	test("runs while the login it was asked under stays signed in", async () => {
 		let w = await world();
 		w.state.answer = notAttached;
-		w.state.signedOutAt = new Date("2026-02-01T00:00:00.000Z");
 		expect(await w.holds.startOrKeep(request(w), around(() => 4))).toMatchObject({
 			status: "held",
 		});
