@@ -370,7 +370,7 @@ describe("the base builds Chopin wants", () => {
 	});
 
 	test("carries the revision it read from the wait to its build's end, and waits again as of the latest when its machine is lost", async () => {
-		let { wanted } = builds();
+		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 3);
 		let wait = wanted.waiting()[0]!;
 		// A later revision during the head read: the build is for the one it read.
@@ -379,9 +379,10 @@ describe("the base builds Chopin wants", () => {
 		wanted.take(wait, "lease-1", { pushes: 1, wanted: read });
 		expect(wanted.carried("lease-1")).toBe(3);
 		wanted.ended("lease-1", "lost");
-		// It reads the head afresh: as of the latest revision.
-		expect(wanted.waiting().map(value => value.wanted)).toEqual([4]);
+		// It reads the head afresh: as of the latest revision, 15 minutes after the lost one started.
 		expect(wanted.carries(KEY, 4)).toBe(true);
+		clock.now += BASE_PUSH_EVERY_MS;
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([4]);
 	});
 
 	test("builds once more after a build no push asked for when the first push came during its head read", async () => {
@@ -400,12 +401,36 @@ describe("the base builds Chopin wants", () => {
 	});
 
 	test("waits again as of the latest revision when the machine of a build at an earlier one is lost", async () => {
-		let { wanted } = builds();
+		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY, undefined, 8);
 		wanted.take(wanted.waiting()[0]!, "lease-1");
 		wanted.rebuild(KEY, REPOSITORY, undefined, 9);
 		wanted.ended("lease-1", "lost");
+		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting().map(value => value.wanted)).toEqual([9]);
+	});
+
+	test("waits 15 minutes from a push's lost build's start before its build is taken again, as a push's", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 8);
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		clock.now += 60_000;
+		wanted.ended("lease-1", "lost");
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += BASE_PUSH_EVERY_MS - 60_000;
+		let [again] = wanted.waiting();
+		// Still a push's build, which storage holds to the same spacing.
+		expect(again?.wanted).toBe(8);
+		expect(again?.notBefore).toBeDefined();
+	});
+
+	test("waits again at once when the machine of a Planner's build is lost", async () => {
+		let { wanted } = builds();
+		await wanted.request(KEY, REPOSITORY, "doc-1");
+		wanted.take(wanted.waiting()[0]!, "lease-1");
+		wanted.ended("lease-1", "lost");
+		expect(wanted.waiting().map(value => [...value.documents])).toEqual([["doc-1"]]);
+		expect(wanted.waiting()[0]?.notBefore).toBeUndefined();
 	});
 
 	test("reads the current base again when a build of it ends during the read, so a Planner's ask doesn't build it twice", async () => {
@@ -463,6 +488,9 @@ describe("the base builds Chopin wants", () => {
 		});
 		expect(wanted.carried("lease-1")).toBe(4);
 		expect(wanted.carries(KEY, 4)).toBe(true);
+		// Lost, it waits again as a push's build, which storage spaces.
+		wanted.ended("lease-1", "lost");
+		expect(wanted.waiting()[0]?.notBefore).toBeDefined();
 	});
 
 	test("keeps an ended build's revision until storage stops wanting it, and after, so a read from before isn't asked for again", async () => {

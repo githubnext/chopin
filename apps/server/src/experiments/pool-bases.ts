@@ -228,7 +228,8 @@ export function attestedBase(
  */
 export class BaseBuilds {
 	#waits = new Map<string, BaseWait>();
-	#building = new Map<string, Omit<BaseWait, "at">>();
+	/** The builds builders hold, by builder lease; `spaced` for a build a push asked for. */
+	#building = new Map<string, Omit<BaseWait, "at" | "notBefore"> & { spaced?: true }>();
 	#failed = new Map<string, number>();
 	/** Keys whose build running now started before a change asked for another (`rebuild`). */
 	#again = new Set<string>();
@@ -441,6 +442,7 @@ export class BaseBuilds {
 			repository: wait.repository,
 			documents: wait.documents,
 			...wanted === undefined ? {} : { wanted },
+			...wait.notBefore === undefined ? {} : { spaced: true as const },
 		});
 	}
 
@@ -455,7 +457,10 @@ export class BaseBuilds {
 			key: { repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
 			repository: { owner: lease.repositoryOwner, name: lease.repositoryName },
 			documents: new Set(),
-			...lease.wantedRevision === undefined ? {} : { wanted: lease.wantedRevision },
+			// One for a revision a push asked for is taken as a push's, spaced if it waits again.
+			...lease.wantedRevision === undefined
+				? {}
+				: { wanted: lease.wantedRevision, spaced: true as const },
 		});
 	}
 
@@ -506,10 +511,12 @@ export class BaseBuilds {
 				? latest
 				: held.wanted;
 			if (!this.#waits.has(text)) {
-				let { wanted: _carried, ...rest } = held;
+				let { wanted: _carried, spaced, ...rest } = held;
 				this.#waits.set(text, {
 					...rest,
 					at: this.now(),
+					// A push's build is still one: spaced from the lost one's start, here and by storage.
+					...spaced ? { notBefore: this.#nextPush(text) } : {},
 					...wanted === undefined ? {} : { wanted },
 				});
 			}
