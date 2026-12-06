@@ -149,9 +149,15 @@ export type StartPlanBuildInput = {
 
 /**
  * Where a build waits for a slot on its machine, which runs as many builds at once as it can: its
- * place in line (1 is next) and the machine's name.
+ * place in line (1 is next) and the machine's name. `waitingForPlanner` while it waits only for the
+ * room its document's Planner holds on the document's machine, which the Planner gives up once it
+ * is idle with its work saved (`unsaved` while it keeps files it hasn't saved there).
  */
-export type BuildWaiting = { position: number; machine: string };
+export type BuildWaiting = {
+	position: number;
+	machine: string;
+	waitingForPlanner?: { unsaved?: true };
+};
 
 export type StartPlanBuildResult =
 	| { status: "started"; build: BuildRequest }
@@ -229,6 +235,8 @@ export type BuildStarterDeps = {
 		admitNow?(): Promise<void>;
 		/** Where a waiting launch stands in the line, from 1. */
 		position?(id: string): number | undefined;
+		/** Whether a launch waiting in the line waits only for its document's Planner's room. */
+		waitingForPlanner?(id: string): { unsaved?: true } | undefined;
 	};
 };
 
@@ -316,10 +324,19 @@ export type BuildStarter = {
 		}
 	>;
 	startPlanBuild(input: StartPlanBuildInput): Promise<StartPlanBuildResult>;
+	/** Where a document's latest build stands in the pool's line, while it waits there. */
+	waiting(documentId: string): Promise<BuildWaiting | undefined>;
 };
 
 export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	let takers = deps.takers ?? (async () => []);
+
+	/** Where a build waiting in the pool's line stands there, and for what, while it waits there. */
+	function poolWaiting(id: string, position = deps.pool?.position?.(id)): BuildWaiting | undefined {
+		if (!position) return undefined;
+		let planner = deps.pool?.waitingForPlanner?.(id);
+		return { position, machine: POOL_LABEL, ...(planner ? { waitingForPlanner: planner } : {}) };
+	}
 
 	/** The pool's line, where a build of `id` waits for a pool machine, while one could take it. */
 	async function line(owner: string, repositoryId: string, id: string) {
@@ -388,8 +405,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		);
 		let { waiting: _waiting, ...rest } = queued;
 		if (now && now.connectionId !== POOL_CHOICE) return { ...rest, build: now };
-		let position = deps.pool.position?.(queued.build.id);
-		return { ...rest, ...(position ? { waiting: { position, machine: POOL_LABEL } } : {}) };
+		let waiting = poolWaiting(queued.build.id);
+		return { ...rest, ...(waiting ? { waiting } : {}) };
 	}
 
 	async function queueInLine(
@@ -475,8 +492,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	/** A build queued in the pool's line is watched from its commit, and its place there. */
 	async function waits(build: BuildRequest, id: string) {
 		deps.connector.track(id);
-		let position = await deps.pool?.asked(build, id);
-		return position ? { waiting: { position, machine: POOL_LABEL } } : {};
+		let waiting = poolWaiting(build.id, await deps.pool?.asked(build, id));
+		return waiting ? { waiting } : {};
 	}
 
 	async function queueExplicitRebuild(
@@ -838,10 +855,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (inspection.kind === "immediate") {
 			let { result } = inspection;
 			if (result.status !== "already-building" || result.build.state !== "queued") return result;
-			let position = result.build.connectionId === POOL_CHOICE
-				? deps.pool?.position?.(result.build.id)
+			let waiting = result.build.connectionId === POOL_CHOICE
+				? poolWaiting(result.build.id)
 				: undefined;
-			return position ? { ...result, position, machine: POOL_LABEL } : result;
+			return waiting ? { ...result, ...waiting } : result;
 		}
 
 		if (inspection.kind === "rebuild") {
@@ -942,10 +959,18 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		};
 	}
 
+	async function waiting(documentId: string) {
+		let build = await deps.withPlan(documentId, async plan => plan.builds.at(-1));
+		return build?.state === "queued" && build.connectionId === POOL_CHOICE
+			? poolWaiting(build.id)
+			: undefined;
+	}
+
 	return {
 		unavailable,
 		queueExplicitBuild,
 		queueExplicitRebuild,
 		startPlanBuild,
+		waiting,
 	};
 }

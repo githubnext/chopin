@@ -199,6 +199,12 @@ export type ImplementationSnapshot = {
 	 */
 	waitingForDocument?: { title?: string; ahead?: number; running?: number };
 	/**
+	 * `build` waits in the line only for the room its document's Planner holds on the document's
+	 * machine, which the Planner gives up once it is idle with its work saved. `unsaved` while the
+	 * Planner keeps files it hasn't saved there: it keeps its room until it saves them.
+	 */
+	waitingForPlanner?: { unsaved?: true };
+	/**
 	 * Whether the plan is a draft or ready to build, as a pull request is a draft or ready for
 	 * review; absent while the document's plan was never marked, which builds as it always did.
 	 * Ready belongs to the revision it was marked on: `changedSince` is set when the document

@@ -195,7 +195,12 @@ async function setupBuildFixture(options: {
 		expiresAt: Number.MAX_SAFE_INTEGER,
 		about: { guests: true },
 	};
-	let line = { ahead: 0, places: new Map<string, number>() };
+	let line = {
+		ahead: 0,
+		places: new Map<string, number>(),
+		/** The builds that wait only for their document's Planner's room on its runner. */
+		planner: new Map<string, { unsaved?: true }>(),
+	};
 
 	/** The documents builds reach, by id: this one, and any a test adds. */
 	let plans = new Map([[channel.id, opened.plan]]);
@@ -234,6 +239,7 @@ async function setupBuildFixture(options: {
 				return line.ahead + 1;
 			},
 			position: id => line.places.get(id),
+			waitingForPlanner: id => line.planner.get(id),
 		},
 		draftBuild: options.draftBuild,
 		refusedNotice: async (_id, text) => {
@@ -285,6 +291,7 @@ async function setupBuildFixture(options: {
 					)
 					: starter.startPlanBuild(input),
 			...(holds ? { heldBuild: (id: string) => holds!.view(id) } : {}),
+			buildWaiting: id => starter.waiting(id),
 			// A launch's MCP token: the Planner's own agent, for alice's machine, or one of another
 			// document's launches, which reaches none of this one.
 			launchCaller: async token =>
@@ -679,6 +686,47 @@ describe("MCP build_plan and shared build starter", () => {
 			build: { id: buildId, state: "running", connectionId: machine.id },
 		});
 		expect(ctx.opened.plan.builds.at(-1)).toMatchObject({ id: buildId, state: "running" });
+	});
+
+	it("says a build in the pool's line waits for its document's Planner, in build_plan and read_implementation", async () => {
+		let ctx = await setupBuildFixture();
+		// Made by create_document, which records where it came from: read_implementation needs it.
+		ctx.opened.plan.creation = {
+			brief: {
+				goal: "Build the feature.",
+				constraints: [],
+				settledDecisions: [],
+				openQuestions: [],
+				repositoryFindings: [],
+			},
+			origin: {
+				idempotencyKey: "create-1",
+				fingerprint: "f".repeat(64),
+				repository: `${ctx.channel.repositoryOwner}/${ctx.channel.repositoryName}`,
+				baseBranch: "main",
+				baseCommit: HEAD,
+				title: "Shipping plan",
+			},
+		};
+		await ctx.draftGraph();
+		ctx.line.ahead = 1;
+		let queued = await ctx.call({ id: ctx.channel.id });
+		expect(queued.result?.structuredContent).not.toHaveProperty("waitingForPlanner");
+		let buildId = ctx.opened.plan.builds.at(-1)!.id;
+		ctx.line.planner.set(buildId, { unsaved: true });
+		let repeat = await ctx.call({ id: ctx.channel.id });
+		expect(repeat.result?.structuredContent).toMatchObject({
+			status: "already-building",
+			position: 2,
+			machine: "Chopin pool",
+			waitingForPlanner: { unsaved: true },
+		});
+		let read = await ctx.tool("read_implementation", { id: ctx.channel.id });
+		expect(read.result?.structuredContent?.waiting).toEqual({
+			position: 2,
+			machine: "Chopin pool",
+			waitingForPlanner: { unsaved: true },
+		});
 	});
 
 	it("enforces revision-conflict, optional requireSettledDecisions gate, and readiness blockers", async () => {

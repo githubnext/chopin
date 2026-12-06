@@ -750,6 +750,27 @@ describe("living document sync", () => {
 		expect(startingHint(snapshot({ build: line }))).toBe("Starts when a machine is free");
 	});
 
+	it("explains a first build waiting in the line for its document's Planner to give it room", () => {
+		let line = { ...build("queued"), connectionId: "pool" };
+		let waiting = { ahead: 0 };
+		expect(
+			startingHint(snapshot({ build: line, waitingForDocument: waiting, waitingForPlanner: {} })),
+		)
+			.toBe("Starts when this document’s Planner gives it room on its machine");
+		expect(
+			startingHint(
+				snapshot({
+					build: line,
+					waitingForDocument: waiting,
+					waitingForPlanner: { unsaved: true },
+				}),
+			),
+		).toBe(
+			"Starts when this document’s Planner saves its files. Files it never saves are dropped "
+				+ "when its machine closes, 12 hours after the machine started",
+		);
+	});
+
 	it("explains a first build queued behind a prototype", () => {
 		let queued = snapshot({ build: build("queued"), waitingForPrototype: true });
 		expect(firstBuildStep(queued, { stage: "idle" }).view).toBe("working");

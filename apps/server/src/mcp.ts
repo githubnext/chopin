@@ -58,7 +58,7 @@ import type {
 import type { DecisionCounts, DecisionSnapshot } from "./questions/read-decisions";
 import type { OrchestrateArguments, OrchestrateResult } from "./agent/orchestrate";
 import type { CreatedView } from "./agent/reading-output";
-import type { StartPlanBuildResult } from "./tasks/start-build";
+import type { BuildWaiting, StartPlanBuildResult } from "./tasks/start-build";
 import type { HeldBuild, PlanStateView } from "@chopin/protocol/implementation";
 import type { Run, Version } from "./tasks/graphs";
 import type { unapprovedContext } from "./tasks/open-decisions";
@@ -144,6 +144,8 @@ export type Implementation = {
 	unapprovedDecisions?: NonNullable<ReturnType<typeof unapprovedContext>>["unapprovedDecisions"];
 	/** Where the graph's plan revision's files were pushed, which a build of it starts from. */
 	planSource?: { revision: number; branch: string; commit: string };
+	/** Where the document's latest build stands in the pool's line, and for what, while it waits. */
+	waiting?: BuildWaiting;
 	/** A build request kept until the document's session runs, and how the last one ended. */
 	buildHeld?: HeldBuild;
 };
@@ -727,8 +729,10 @@ export const TOOLS: Tool[] = [
 			+ "is taken (a machine runs as many builds at once as its owner allows; a queued build "
 			+ "starts by itself as one finishes). Returns `already-building` idempotently when the "
 			+ "caller already has an active build for the revision, with `position` and `machine` "
-			+ "while it waits. When the document's Planner isn't running, the request is kept until it "
-			+ "runs and answered `held`; `read_implementation` then reports it as `buildHeld` "
+			+ "while it waits. A build that waits only for the room its document's Planner holds on "
+			+ "the runner also carries `waitingForPlanner` (`unsaved: true` while that Planner keeps "
+			+ "files it hasn't saved). When the document's Planner isn't running, the request is kept "
+			+ "until it runs and answered `held`; `read_implementation` then reports it as `buildHeld` "
 			+ "(`waiting`, `drafting`, `built`, or `ended` with the reason).",
 		inputSchema: {
 			type: "object",
@@ -1346,7 +1350,9 @@ export const TOOLS: Tool[] = [
 	{
 		name: "read_implementation",
 		description:
-			"Read the approved implementation graph, plan and repository context by document ID or canonical URL.",
+			"Read the approved implementation graph, plan and repository context by document ID or "
+			+ "canonical URL, with `waiting` (`position`, `machine`, `waitingForPlanner`) while the "
+			+ "document's latest build waits in the pool's line.",
 		inputSchema: {
 			type: "object",
 			properties: {

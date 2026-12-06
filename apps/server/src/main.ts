@@ -5144,6 +5144,7 @@ registerMcpRoutes(router, hostedAuth, {
 					),
 			})
 			: implementations!.startPlanBuild(input),
+	buildWaiting: async id => implementations?.waiting(id),
 	plannerState: plannerStateOf,
 	planStateMarked: announcePlanStateMark,
 	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),

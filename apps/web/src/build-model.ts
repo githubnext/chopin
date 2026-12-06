@@ -315,13 +315,20 @@ export function liveTaskGroups<T extends { id: string }>(tasks: T[]): { first: T
 
 /**
  * Why a first build has not started yet: it waits in the line every machine takes from for one
- * with room, the work the line serves first included; or, on a machine already, that machine is
- * finishing a prototype, or other documents' builds hold it, the builds queued before this one
- * included.
+ * with room, the work the line serves first included, or for the room its document's Planner holds
+ * on the document's machine; or, on a machine already, that machine is finishing a prototype, or
+ * other documents' builds hold it, the builds queued before this one included.
  */
 export function startingHint(snapshot: Snapshot | undefined): string | undefined {
 	if (snapshot?.build?.state !== "queued") return;
 	let other = snapshot.waitingForDocument;
+	let planner = snapshot.waitingForPlanner;
+	if (snapshot.build.connectionId === POOL_CHOICE && planner) {
+		return planner.unsaved
+			? "Starts when this document’s Planner saves its files. Files it never saves are dropped "
+				+ "when its machine closes, 12 hours after the machine started"
+			: "Starts when this document’s Planner gives it room on its machine";
+	}
 	if (snapshot.build.connectionId === POOL_CHOICE) {
 		return other?.ahead
 			? `Starts when a machine is free (${other.ahead} ahead)`
