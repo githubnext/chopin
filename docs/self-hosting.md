@@ -371,11 +371,11 @@ You need the following:
     chopin: snapshot store ready: Chopin signed a credential for https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots and wrote and read a blob with it
     ```
 
-    For this check, Chopin asks Azure for a signing key once, then writes, reads, and deletes one blob under `_probe/_chopin/`. Readiness doesn't wait for it. If the log says `chopin: snapshot store can't hand out credentials:` instead, the rest of that line names what to change (see [Snapshot store errors](#snapshot-store-errors)).
+    For this check, Chopin asks Azure for a signing key once, then writes and reads one blob under `_probe/_chopin/` and tries to delete it; one it couldn't delete goes with the cleanup a day later. Readiness doesn't wait for the check. If the log says `chopin: snapshot store can't hand out credentials:` instead, the rest of that line names what to change (see [Snapshot store errors](#snapshot-store-errors)).
 
 #### Confirm that a pool machine reaches the store
 
-Chopin's startup check runs from Chopin's VM. Pool machines reach the store from their own subnet, so check from one of them too.
+Chopin's startup check runs from Chopin's VM. Pool machines reach the store from their own subnet, so check from one of them too. These steps pass the machine's token and the probe credential to `curl` on standard input, so neither appears in the process list. Run them with shell tracing off (`set +x`).
 
 1. On a pool machine, as the account that runs `chopin`, set Chopin's address and read the machine's token:
 
@@ -391,39 +391,49 @@ Chopin's startup check runs from Chopin's VM. Pool machines reach the store from
 
    ```bash
    PROTOCOL=$(curl -sS "$CHOPIN_URL/api/connector/version" | jq .protocol.max)
-   PROBE=$(curl -sS --fail-with-body -X POST \
-     "$CHOPIN_URL/api/connector/snapshot-probe" \
-     -H "authorization: Bearer $TOKEN" \
-     -H "chopin-connector-protocol: $PROTOCOL")
+   PROBE=$(printf 'authorization: Bearer %s\n' "$TOKEN" |
+     curl -sS --fail-with-body -X POST -H @- \
+       -H "chopin-connector-protocol: $PROTOCOL" \
+       "$CHOPIN_URL/api/connector/snapshot-probe")
    jq 'del(.credential.sas)' <<<"$PROBE"
    ```
 
    The answer, shown without its credential's signature, names the machine's probe prefix and when the credential ends, 15 minutes later:
 
-   ```json
+   ```text
    {
-   	"url": "https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots/_probe/MACHINE_ID",
-   	"host": "STORAGE_ACCOUNT_NAME.blob.core.windows.net",
-   	"credential": {
-   		"type": "azure-sas",
-   		"expiresAt": "2026-12-06T04:15:00Z"
-   	}
+     "url": "https://STORAGE_ACCOUNT_NAME.blob.core.windows.net/planner-snapshots/_probe/MACHINE_ID",
+     "host": "STORAGE_ACCOUNT_NAME.blob.core.windows.net",
+     "credential": {
+       "type": "azure-sas",
+       "expiresAt": "2026-12-06T04:15:00Z"
+     }
    }
    ```
 
-   An error shows as `error` and `message` instead (see [Snapshot store errors](#snapshot-store-errors)).
+   An error shows as `error` and `message` instead (see [Snapshot store errors](#snapshot-store-errors)). Chopin checks one machine's prefix at most once every 10 seconds.
 
 3. Write a blob with the credential, then read it back:
 
    ```bash
    URL=$(jq -r .url <<<"$PROBE")
    SAS=$(jq -r .credential.sas <<<"$PROBE")
-   curl -sS --fail-with-body -X PUT "$URL/check.txt?$SAS" \
-     -H "x-ms-blob-type: BlockBlob" --data-binary "ok"
-   curl -sS --fail-with-body "$URL/check.txt?$SAS"
+   printf 'url = "%s/check.txt?%s"\n' "$URL" "$SAS" |
+     curl -sS --fail --config - -X PUT -H "x-ms-blob-type: BlockBlob" \
+       --data-binary "ok" -o /dev/null -w '%{http_code}\n'
+   printf 'url = "%s/check.txt?%s"\n' "$URL" "$SAS" |
+     curl -sS --fail --config - -w '\n%{http_code}\n'
    ```
 
-   The write prints nothing, and the read prints `ok`. Chopin's cleanup deletes the blob after a day.
+   The write prints its status, and the read prints the blob, then its status:
+
+   ```text
+   201
+   ok
+   200
+   ```
+
+   A refused request prints only its status, such as `403` (see [Snapshot store errors](#snapshot-store-errors)). Chopin's cleanup deletes the blob after a day.
 
 A `200` from the probe proves the following:
 
@@ -443,6 +453,7 @@ The following table lists what the snapshot store's routes answer, and the serve
 | `404 not-found`, "Only a pool machine has a probe prefix"                                        | The token is a person's machine's.                                                                                                | Run the probe on a pool machine.                                                                                                                        |
 | `409 connector-update-required`, "sent no chopin-connector-protocol header"                      | The request has no protocol header, or one outside the range Chopin takes.                                                        | Send `chopin-connector-protocol` with `protocol.max` from `GET /api/connector/version`.                                                                 |
 | `409 invalid-request`, "This route takes no fields"                                              | The probe's body isn't empty or `{}`.                                                                                             | Send no body, or `{}`.                                                                                                                                  |
+| `429 snapshot-probe-busy`, with a `Retry-After` header                                           | Chopin checked this machine's prefix less than 10 seconds ago, is checking it now, or is running its most checks at once.         | Wait the seconds `Retry-After` names, then ask again.                                                                                                   |
 | `401 machine-revoked`                                                                            | The token isn't the machine's current token, or the machine was revoked.                                                          | Read the token from `machine.json` again, or pair the machine again.                                                                                    |
 | `503 snapshot-store-unavailable`                                                                 | Chopin couldn't hand out a credential.                                                                                            | Read the line `chopin: could not hand out a snapshot probe credential:` (or `snapshot store credential:`) in the server log, and follow the rows below. |
 | Log: `Chopin couldn't reach ACCOUNT.blob.core.windows.net (its name doesn't resolve: ENOTFOUND)` | The account name in `SNAPSHOT_STORE_URL` is wrong, or Chopin's VM can't resolve it.                                               | Correct the account name.                                                                                                                               |

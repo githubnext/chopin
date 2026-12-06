@@ -122,7 +122,7 @@ type Listed = {
 	sound: boolean;
 };
 
-type Fetch = (input: string, init?: RequestInit) => Promise<Response>;
+type Fetch = (input: string, init?: BunFetchRequestInit) => Promise<Response>;
 
 /** An answer from Azure, read whole. */
 type Answer = { status: number; statusText: string; headers: Headers; text: string };
@@ -137,12 +137,25 @@ const IMDS = "169.254.169.254";
 const DELEGATOR = "Storage Blob Delegator";
 const DATA = "Storage Blob Data Contributor";
 
+/** How long after a probe of one name starts before that name may be probed again. */
+export const SNAPSHOT_PROBE_EVERY_MS = 10_000;
+/** How many probes this server runs at once, whoever asks. */
+const PROBES_AT_ONCE = 4;
+
 /**
  * Why Chopin can't hand out a snapshot credential, saying what to change. Its message never holds a
  * URL, a SAS or a token.
  */
 export class SnapshotStoreError extends Error {
 	override name = "SnapshotStoreError";
+}
+
+/** A probe asked for too soon after the last of its name, or while this server runs its most. */
+export class SnapshotProbeBusy extends Error {
+	override name = "SnapshotProbeBusy";
+	constructor(readonly retryAfterMs: number) {
+		super("Chopin is already checking the snapshot store, or checked it moments ago.");
+	}
 }
 
 /**
@@ -161,6 +174,9 @@ export class SnapshotStore {
 	#goneSince = new Map<string, number>();
 	#keyEnds = 0;
 	#asking: Promise<DelegationKey> | undefined;
+	/** When each name was last probed, for `SNAPSHOT_PROBE_EVERY_MS`, and the names being probed. */
+	#probed = new Map<string, number>();
+	#probing = new Set<string>();
 
 	constructor(
 		readonly config: SnapshotStoreConfig,
@@ -207,11 +223,34 @@ export class SnapshotStore {
 	/**
 	 * A 15-minute credential for the scratch prefix `_probe/<name>/`, where `name` is a pool machine's
 	 * ID. Chopin hands it out only after it wrote a blob there with that credential and read the same
-	 * bytes back with it, from its own network. It then deletes that blob with its own identity; one
-	 * it couldn't delete goes with the sweep a day later. Rejects with a `SnapshotStoreError` naming
-	 * what to change.
+	 * bytes back with it, from its own network. Once it wrote one, it tries to delete it with its own
+	 * identity, whatever the read found; one it couldn't delete goes with the sweep a day later. A name
+	 * is probed at most once every `SNAPSHOT_PROBE_EVERY_MS`, one probe at a time, and the server runs
+	 * `PROBES_AT_ONCE` at most: one asked beyond that is `SnapshotProbeBusy` before Azure is asked
+	 * anything. Rejects with a `SnapshotStoreError` naming what to change.
 	 */
 	async probe(name: string, correlationId?: string): Promise<SnapshotGrant> {
+		let now = this.#now();
+		for (let [probed, at] of this.#probed) {
+			if (now - at >= SNAPSHOT_PROBE_EVERY_MS) this.#probed.delete(probed);
+		}
+		let last = this.#probed.get(name);
+		if (this.#probing.has(name) || last !== undefined) {
+			throw new SnapshotProbeBusy(
+				last === undefined ? SNAPSHOT_PROBE_EVERY_MS : last + SNAPSHOT_PROBE_EVERY_MS - now,
+			);
+		}
+		if (this.#probing.size >= PROBES_AT_ONCE) throw new SnapshotProbeBusy(5_000);
+		this.#probed.set(name, now);
+		this.#probing.add(name);
+		try {
+			return await this.#probe(name, correlationId);
+		} finally {
+			this.#probing.delete(name);
+		}
+	}
+
+	async #probe(name: string, correlationId?: string): Promise<SnapshotGrant> {
 		let grant = await this.grant([PROBE, name], this.#now() + SNAPSHOT_SAS_MS, correlationId);
 		let blob = `chopin-check-${randomUUID()}`;
 		let signed = `${grant.url}/${blob}?${grant.credential.sas}`;
@@ -228,20 +267,24 @@ export class SnapshotStore {
 		if (put.status !== 201) {
 			throw this.#refused("a write with a credential Chopin signed", put, DATA);
 		}
-		let read = await this.#ask(signed, { headers: { "x-ms-version": SAS_VERSION } });
-		if (read.status !== 200) {
-			throw this.#refused("a read with a credential Chopin signed", read, DATA);
-		}
-		if (read.text !== written) {
-			throw new SnapshotStoreError(
-				`${this.host} answered a read under ${PROBE}/${name}/ with other bytes than Chopin wrote there.`,
-			);
-		}
-		let etag = put.headers.get("etag");
-		if (etag) {
-			await managedIdentityToken(this.#fetch(), this.config.clientId)
-				.then(token => this.#delete(token, { name: `${PROBE}/${name}/${blob}`, etag }))
-				.catch(() => 0);
+		try {
+			let read = await this.#ask(signed, { headers: { "x-ms-version": SAS_VERSION } });
+			if (read.status !== 200) {
+				throw this.#refused("a read with a credential Chopin signed", read, DATA);
+			}
+			if (read.text !== written) {
+				throw new SnapshotStoreError(
+					`${this.host} answered a read under ${PROBE}/${name}/ with other bytes than Chopin wrote there.`,
+				);
+			}
+		} finally {
+			// Only as written: a blob written there since stays (412).
+			let etag = put.headers.get("etag");
+			if (etag) {
+				await managedIdentityToken(this.#fetch(), this.config.clientId)
+					.then(token => this.#delete(token, { name: `${PROBE}/${name}/${blob}`, etag }))
+					.catch(() => 0);
+			}
 		}
 		return grant;
 	}
@@ -423,7 +466,7 @@ export class SnapshotStore {
 	}
 
 	/** Asks the store's host, which answers or is a `SnapshotStoreError` saying it couldn't be reached. */
-	#ask(url: string, init: RequestInit, ms = 30_000): Promise<Answer> {
+	#ask(url: string, init: BunFetchRequestInit, ms = 30_000): Promise<Answer> {
 		return ask(
 			this.#fetch(),
 			url,
@@ -521,27 +564,40 @@ function errorCode(text: string): string | undefined {
 }
 
 /**
- * Asks `host` and reads its whole answer. One that doesn't come, such as a name that doesn't
- * resolve, a refused connection or no answer within `ms`, is a `SnapshotStoreError` naming the host,
- * why, and `fix`. It never repeats the URL or the error's own message, as a SAS's URL holds its
- * signature.
+ * Asks `host` and reads its whole answer, never following a redirect. One that doesn't come, such as
+ * a name that doesn't resolve, a refused connection or no answer within `ms`, or a redirect, is a
+ * `SnapshotStoreError` naming the host, why, and `fix`. It never repeats the URL or the error's own
+ * message, as a SAS's URL holds its signature.
  */
 async function ask(
 	fetch: Fetch,
 	url: string,
-	init: RequestInit,
+	init: BunFetchRequestInit,
 	to: { host: string; ms: number },
 	fix: string,
 ): Promise<Answer> {
+	let answer: Answer;
 	try {
-		let response = await fetch(url, { ...init, signal: AbortSignal.timeout(to.ms) });
+		let response = await fetch(url, {
+			...init,
+			redirect: "manual",
+			signal: AbortSignal.timeout(to.ms),
+		});
 		let { status, statusText, headers } = response;
-		return { status, statusText, headers, text: await response.text() };
+		answer = { status, statusText, headers, text: await response.text() };
 	} catch (error) {
 		throw new SnapshotStoreError(
 			`Chopin couldn't reach ${to.host} (${unreached(error, to.ms)}). ${fix}`,
 		);
 	}
+	// What answers is the host asked, or nothing: a redirect would send the request, and its body,
+	// elsewhere.
+	if (answer.status >= 300 && answer.status < 400) {
+		throw new SnapshotStoreError(
+			`${to.host} answered with a redirect (${answer.status}), which Chopin doesn't follow. ${fix}`,
+		);
+	}
+	return answer;
 }
 
 /** Why a request got no answer, from its error's code or name alone. */
@@ -566,7 +622,8 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 	let answer = await ask(
 		fetch,
 		`http://${IMDS}/metadata/identity/oauth2/token?${query}`,
-		{ headers: { metadata: "true" } },
+		// Straight to the VM's own metadata service, never through a proxy the environment names.
+		{ headers: { metadata: "true" }, proxy: false },
 		{ host: `Azure's instance metadata service at ${IMDS}`, ms: 10_000 },
 		"Chopin signs in to Azure Storage as the managed identity of the Azure VM it runs on.",
 	);
