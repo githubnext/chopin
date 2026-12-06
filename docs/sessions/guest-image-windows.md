@@ -27,6 +27,8 @@ A Planner's Windows guest runs Windows 11 Enterprise 26H2, build 26300.9550 or l
 
 ## Before you begin
 
+Activating Windows doesn't license it: each person who uses a Planner's Windows guest needs a Windows license that covers that use. Check Microsoft's Product Terms for your deployment.
+
 You need the following:
 
 - A Windows 11 Enterprise 26H2 machine whose disk you turn into the image, booting from an NVMe disk with UEFI. On Azure, create the virtual machine from the marketplace image `MicrosoftWindowsDesktop:windows-11:win11-26h2-ent:latest` with `az vm create --disk-controller-type NVMe --security-type Standard --license-type Windows_Client`.
@@ -166,6 +168,7 @@ The machine's security identifier (SID) never changes. Windows outside a domain 
 - BitLocker and Windows Hello need a TPM, which these boots don't give the guest.
 - Linux containers through WSL 2, Hyper-V, and Docker Desktop need virtualization inside the guest, which the guest doesn't have. Windows containers run with process isolation.
 - A guest that gets new hardware, such as another serial port, installs it at that boot.
+- Every copy of the image keeps the image's KMS client machine ID (CMID). A KMS host uses the CMID only to count its clients toward its activation threshold. In testing, separate copies each activated against Azure's KMS.
 
 ## What's next
 
