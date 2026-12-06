@@ -12,7 +12,7 @@ import {
 	upgradeRequest,
 } from "../../testing/agent-link";
 
-import { AuthorizationPending } from "../../oauth/server";
+import { AuthorizationPending, TokenCheckUnavailable } from "../../oauth/server";
 import type { OAuthPerson, OAuthServer } from "../../oauth/server";
 
 const ORIGIN = "https://chopin.test";
@@ -42,6 +42,7 @@ function grants(delayMs = 0) {
 		read: 0,
 		delayMs,
 		pending: false,
+		storageDown: false,
 	};
 	let person = (grantId: string, scopes: string[]): OAuthPerson => ({
 		grantId,
@@ -57,6 +58,7 @@ function grants(delayMs = 0) {
 		async accept(token, resource = MCP) {
 			state.accepted++;
 			if (state.pending) throw new AuthorizationPending();
+			if (state.storageDown) throw new TokenCheckUnavailable();
 			let found = issued.get(token);
 			if (!found || found.resource !== resource || ended.has(found.grantId)) return undefined;
 			return person(found.grantId, found.scopes);
@@ -248,6 +250,20 @@ describe("the agent link as a protected resource", () => {
 		expect(held.status).toBe(503);
 		expect(held.headers.get("retry-after")).toBe("60");
 		expect(server.links).toEqual([]);
+	});
+
+	it("asks an app to come back later when storage doesn't answer while its token is checked", async () => {
+		let { server, state, channel } = await setup();
+		state.storageDown = true;
+		let held = await upgradeRequest(server.url, { authorization: `Bearer ${AGENT_TOKEN}` });
+		expect(held.status).toBe(503);
+		expect(held.headers.get("retry-after")).toBe("5");
+		expect(held.headers.get("www-authenticate")).toBeNull();
+		expect(server.links).toEqual([]);
+		state.storageDown = false;
+		let raw = await attached(server.url, AGENT_TOKEN, channel.id);
+		expect(server.links.map(link => link.channelId)).toEqual([channel.id]);
+		raw.socket.close();
 	});
 
 	it("refuses a token issued for /mcp, and one without planner:attach", async () => {

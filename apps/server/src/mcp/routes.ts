@@ -3,7 +3,12 @@ import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { claimsMcpToken } from "../experiments/mcp-token";
 import { BASELINE } from "../oauth/scopes";
-import { AuthorizationPending, PENDING_RETRY_S } from "../oauth/server";
+import {
+	AuthorizationPending,
+	PENDING_RETRY_S,
+	STORAGE_RETRY_S,
+	TokenCheckUnavailable,
+} from "../oauth/server";
 import { claimsAccessToken } from "../oauth/tokens";
 import { GitHubError } from "../github/client";
 import { BEARER, hosted } from "./hosted";
@@ -19,6 +24,13 @@ function failure(err: unknown): Response {
 		return new Response(err.message, {
 			status: 503,
 			headers: { "retry-after": String(PENDING_RETRY_S) },
+		});
+	}
+	// The app's token may still be good: it keeps it and calls again, rather than signing in anew.
+	if (err instanceof TokenCheckUnavailable) {
+		return new Response(err.message, {
+			status: 503,
+			headers: { "retry-after": String(STORAGE_RETRY_S) },
 		});
 	}
 	if (err instanceof GitHubError) {
