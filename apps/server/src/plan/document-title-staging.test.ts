@@ -143,4 +143,38 @@ describe("product title staging deltas", () => {
 			}
 		});
 	}
+
+	it("keeps the title as written when a staged copy was opened without its title", async () => {
+		let c = await fixture();
+		// As a Planner tool stages one: restored from the document, its title not yet tracked.
+		let document = await Room.restore(
+			c.plan.document.epoch,
+			Y.encodeStateAsUpdate(c.plan.document.doc),
+			Service.source(c.plan),
+			[],
+		);
+		document.seq = c.plan.document.seq;
+		try {
+			let mutation = Room.insertResearch(document, RESEARCH)!;
+			await Service.exclusive(
+				c.plan,
+				() =>
+					Service.publishStaged(
+						c.plan,
+						c.plan.server,
+						c.plan.id,
+						{ ...c.plan, document },
+						mutation,
+					),
+			);
+			// The trailing space typed into the title stays: it is not normalized away.
+			expect(Service.source(c.plan)).toBe(
+				`# Title&#x20;\n\nBody.\n\n<Research id="${RESEARCH}" />\n`,
+			);
+		} finally {
+			document.doc.destroy();
+			c.peer.doc.destroy();
+			await Service.close(c.plan);
+		}
+	});
 });

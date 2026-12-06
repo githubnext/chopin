@@ -14,11 +14,12 @@ import {
 } from "lexical";
 import * as Y from "yjs";
 
-import type { ElementNode } from "lexical";
+import type { ElementNode, LexicalNode } from "lexical";
 
 import * as dialect from "@chopin/dialect";
 
 import { peer, REGISTRY } from "../testing/peer";
+import * as projections from "./projections";
 import * as room from "./room";
 
 /** Lexical's link node, as the dialect registers it. */
@@ -215,13 +216,22 @@ describe("converting a document after an edit", () => {
 					written.push(value.length);
 					return value;
 				});
+				// Nor is the whole document checked: only the paragraph's own links are.
+				let wholeChecks = [
+					spyOn(dialect, "assertIntroducedUrls"),
+					spyOn(projections, "newResearchProjections"),
+					spyOn(projections, "removedResearchProjections"),
+					spyOn(projections, "protectProjections"),
+				];
 				try {
 					expect((await type("second")).ok).toBe(true);
 					room.digests(document);
 					room.project(document);
+					for (let check of wholeChecks) expect(check).not.toHaveBeenCalled();
 				} finally {
 					parse.mockRestore();
 					serialize.mockRestore();
+					for (let check of wholeChecks) check.mockRestore();
 				}
 				expect(room.project(document)).toBe((await fresh(document)).source);
 				return { parsed, written, size: source.length };
@@ -280,7 +290,7 @@ describe("converting a document after an edit", () => {
 
 	const MIXED = [
 		"# Title",
-		"Words with **strength**, ~~struck~~, `code` and a [link](https://example.com/a).",
+		"Words with *emphasis*, **strength**, ~~struck~~, `code` and a [link](https://example.com/a).",
 		"- One\n- Two",
 		"| a | b |\n| - | - |\n| c | d |",
 		"```\ncode\n```",
@@ -331,6 +341,16 @@ describe("converting a document after an edit", () => {
 						let text = $isElementNode(heading) ? heading.getFirstChild() : undefined;
 						if (!$isTextNode(text)) throw new Error("expected the title's text");
 						text.setTextContent("Retitled");
+					},
+				},
+				{
+					// An image is not plain prose, though the words around it are.
+					source: `${MIXED}\nWords around ![an image](https://example.com/i.png) and after.\n`,
+					change: () => {
+						let paragraph = $getRoot().getChildren().filter($isParagraphNode).at(-1)!;
+						let text = paragraph.getLastChild();
+						if (!$isTextNode(text)) throw new Error("expected text");
+						text.setTextContent(`${text.getTextContent()} more`);
 					},
 				},
 				{
@@ -479,4 +499,129 @@ describe("converting a document after an edit", () => {
 		},
 		120_000,
 	);
+
+	it("writes words as they are only for one unformatted run of them", async () => {
+		let cases: Array<{ source: string; text: (paragraph: ElementNode) => LexicalNode | null }> = [
+			// One run of words, but bold.
+			{
+				source: "# Title\n\n**ab cd**\n",
+				text: paragraph => paragraph.getAllTextNodes()[0] ?? null,
+			},
+			// Words, then a bold run after them.
+			{ source: "# Title\n\nab**cd**\n", text: paragraph => paragraph.getFirstChild() },
+		];
+		for (let { source, text: textOf } of cases) {
+			let { document, client, edit } = await editing(source);
+			try {
+				let outcome = await edit(() => {
+					let text = textOf($getRoot().getChildren().find($isParagraphNode)!);
+					if (!$isTextNode(text)) throw new Error("expected text");
+					text.setTextContent(`${text.getTextContent()} ef`);
+				});
+				expect(outcome.ok).toBe(true);
+				let expected = await fresh(document);
+				expect({ source, projected: room.project(document) }).toEqual({
+					source,
+					projected: expected.source,
+				});
+				expect(room.parsed(document)).toEqual(expected.tree);
+				expect(room.digests(document)).toEqual(expected.digests);
+			} finally {
+				client.doc.destroy();
+				document.doc.destroy();
+			}
+		}
+	}, 20_000);
+
+	it("refuses a styled run of words, as converting the whole document does", async () => {
+		let { document, client, edit } = await editing("# Title\n\nab cd\n\nOther words.\n");
+		try {
+			let outcome = await edit(() => {
+				let text = $getRoot().getChildren().find($isParagraphNode)!.getFirstChild();
+				if (!$isTextNode(text)) throw new Error("expected text");
+				text.setStyle("color: red");
+			});
+			// MDX has no inline style, so the whole document's conversion refuses it too.
+			expect(outcome).toEqual({ ok: false, issues: ["unknown-component"] });
+		} finally {
+			client.doc.destroy();
+			document.doc.destroy();
+		}
+	}, 20_000);
+
+	it(
+		"keeps a link the document already had while any paragraph holds it, and no longer",
+		async () => {
+			// Created trusted, so the document holds a link a person could not put in now.
+			let source = "First [a](//evil.example/x) words.\n\nSecond [b](//evil.example/x) words.\n";
+			let document = await room.create(source, true);
+			let client = peer();
+			Y.applyUpdate(client.doc, room.sync(document), "remote");
+			await room.settle();
+			let edit = async (change: () => void) => {
+				let before = Y.encodeStateVector(client.doc);
+				client.editor.update(change, { discrete: true });
+				return room.apply(document, [Y.encodeStateAsUpdate(client.doc, before)]);
+			};
+			let type = (index: number, word: string) =>
+				edit(() => {
+					let text = $getRoot().getChildren().filter($isParagraphNode)[index]!.getLastChild();
+					if (!$isTextNode(text)) throw new Error("expected text");
+					text.setTextContent(`${text.getTextContent()} ${word}`);
+				});
+			try {
+				expect((await type(0, "one")).ok).toBe(true);
+				expect((await type(0, "two")).ok).toBe(true);
+				// The first paragraph lets its link go; the second still holds the same one.
+				expect(
+					(await edit(() => {
+						let first = $getRoot().getChildren()[0];
+						if (!$isElementNode(first)) throw new Error("expected a paragraph");
+						first.clear();
+						first.append($createTextNode("First, without a link."));
+					})).ok,
+				).toBe(true);
+				expect((await type(1, "three")).ok).toBe(true);
+				expect(room.project(document)).toBe(
+					"First, without a link.\n\nSecond [b](//evil.example/x) words. three\n",
+				);
+				// Once the last paragraph that held it lets it go, putting it back is checked again.
+				expect(
+					(await edit(() => {
+						let second = $getRoot().getChildren()[1];
+						if (!$isElementNode(second)) throw new Error("expected a paragraph");
+						second.clear();
+						second.append($createTextNode("Second, without a link."));
+					})).ok,
+				).toBe(true);
+				let outcome = await edit(() => {
+					let paragraph = $getRoot().getChildren()[0];
+					if (!$isElementNode(paragraph)) throw new Error("expected a paragraph");
+					paragraph.append($createLinkNode("//evil.example/x").append($createTextNode("back")));
+				});
+				expect(outcome).toEqual({ ok: false, issues: ["bad-link"] });
+			} finally {
+				client.doc.destroy();
+				document.doc.destroy();
+			}
+		},
+		20_000,
+	);
+
+	it("accepts typing below a damaged title the document already had", async () => {
+		// Titles with a replacement character are refused when written, kept when already there.
+		let { document, client, edit } = await editing("# Bad\uFFFDtitle\n\nWords here.\n");
+		try {
+			let outcome = await edit(() => {
+				let text = $getRoot().getChildren().find($isParagraphNode)!.getFirstChild();
+				if (!$isTextNode(text)) throw new Error("expected text");
+				text.setTextContent(`${text.getTextContent()} more`);
+			});
+			expect(outcome.ok).toBe(true);
+			expect(room.project(document)).toBe("# Bad\uFFFDtitle\n\nWords here. more\n");
+		} finally {
+			client.doc.destroy();
+			document.doc.destroy();
+		}
+	}, 20_000);
 });
