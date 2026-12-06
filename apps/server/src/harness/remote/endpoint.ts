@@ -331,7 +331,7 @@ const SUPPORTED_FEATURES = new Set<string>(Object.values(AGENT_FEATURES));
  * The supported features the request's `Chopin-Agent-Features` header names, if it has one. A turn
  * is handed over only to a client whose sessions outlive its link, so `turn-handover` is named only
  * beside `resumable-sessions`, and a turn is armed only for a client that takes handed-over turns
- * back, so `turn-reattach` only beside `turn-handover`.
+ * back, so `turn-reattach` only beside `turn-handover`; `steer-unsent` only beside `steer-turn`.
  */
 function requestedFeatures(request: Request): { features?: string[] } {
 	let header = request.headers.get(AGENT_FEATURES_HEADER);
@@ -339,6 +339,7 @@ function requestedFeatures(request: Request): { features?: string[] } {
 	let named = new Set(header.split(",").map(feature => feature.trim()));
 	if (!named.has(AGENT_FEATURES.resumableSessions)) named.delete(AGENT_FEATURES.turnHandover);
 	if (!named.has(AGENT_FEATURES.turnHandover)) named.delete(AGENT_FEATURES.turnReattach);
+	if (!named.has(AGENT_FEATURES.steerTurn)) named.delete(AGENT_FEATURES.steerUnsent);
 	return { features: [...SUPPORTED_FEATURES].filter(feature => named.has(feature)) };
 }
 

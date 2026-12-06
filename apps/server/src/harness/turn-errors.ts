@@ -35,3 +35,15 @@ export class OwnerRecheckFailed extends Error {
 		this.name = "OwnerRecheckFailed";
 	}
 }
+
+/**
+ * A person's message for the running turn that never reached it: the turn had ended, on this server
+ * or on the machine, before it took the message (`steer-unsent`). Unlike any other failure to give
+ * it, the message may start as a turn of its own without being read twice.
+ */
+export class SteerUnsent extends Error {
+	constructor(message = "The turn has ended.") {
+		super(message);
+		this.name = "SteerUnsent";
+	}
+}

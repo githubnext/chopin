@@ -27,25 +27,26 @@ Every connection follows these transport rules:
 
 The server ignores unknown feature names and lists negotiated features in `attached.features` (omitted if the header isn't sent). The following table lists every supported feature name:
 
-| Feature                    | Enables                                                                                                                              |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                                                     |
-| `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.                                       |
-| `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                                                    |
-| `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.                                        |
-| `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                                                   |
-| `session-forks`            | `fork` frame branching Chat threads from an existing session or turn.                                                                |
-| `steer-turn`               | `steer` frame for mid-turn messages from the turn's payer.                                                                           |
-| `retry-turn`               | `message` and `retry: true` on `turn` for clean retries.                                                                             |
-| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start` and `fork`.                                                        |
-| `ai-credentials`           | Per-session [AI launches](#models-through-chopin) on `start`, `fork`, and `ai`.                                                      |
-| `ai-catalog`               | With `ai-credentials`: read-only `ai-catalog` launch on attach.                                                                      |
-| `catalog-launches`         | With `ai-catalog`: `catalogLaunch` IDs correlating catalog grants and `capabilities`.                                                |
-| `account-ids`              | With `ai-credentials`: opaque per-connection `account` IDs on grants.                                                                |
-| `turn-handover`            | With `resumable-sessions`: `seq`-numbered frames and [live turn handover](#a-turn-across-a-restart).                                 |
-| `turn-reattach`            | With `turn-handover`: [armed turns](#a-turn-when-the-server-stops-without-warning) that outlive a server that stops without warning. |
-| `turn-launches`            | With `ai-credentials`: per-turn `payer` launches for each turn's own person (required on pool runners).                              |
-| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn so saved idle Planners can move between pool VMs.                               |
+| Feature                    | Enables                                                                                                                                 |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `decision-option-previews` | Option `preview` Markdown and the `upload_plan_image` host tool.                                                                        |
+| `resumable-sessions`       | [Resuming](#resuming-after-a-dropped-link) sessions and open Decisions after unexpected drops.                                          |
+| `restart-notice`           | [`restarting`](#when-the-server-is-restarting) frame before `1012` restart close.                                                       |
+| `capability-catalog`       | [`capabilities`](#capability-catalog) report (models, levels, commands) and per-turn choices.                                           |
+| `attachments`              | Structured [`attachments`](#images-and-files-in-a-turn) on `turn`.                                                                      |
+| `session-forks`            | `fork` frame branching Chat threads from an existing session or turn.                                                                   |
+| `steer-turn`               | `steer` frame for mid-turn messages from the turn's payer.                                                                              |
+| `steer-unsent`             | With `steer-turn`: `unsent: true` on a `control-result` refusing a `steer` whose turn has ended, so Chopin runs the message on its own. |
+| `retry-turn`               | `message` and `retry: true` on `turn` for clean retries.                                                                                |
+| `session-choice`           | With `capability-catalog`: `model` and `thinkingLevel` on `start` and `fork`.                                                           |
+| `ai-credentials`           | Per-session [AI launches](#models-through-chopin) on `start`, `fork`, and `ai`.                                                         |
+| `ai-catalog`               | With `ai-credentials`: read-only `ai-catalog` launch on attach.                                                                         |
+| `catalog-launches`         | With `ai-catalog`: `catalogLaunch` IDs correlating catalog grants and `capabilities`.                                                   |
+| `account-ids`              | With `ai-credentials`: opaque per-connection `account` IDs on grants.                                                                   |
+| `turn-handover`            | With `resumable-sessions`: `seq`-numbered frames and [live turn handover](#a-turn-across-a-restart).                                    |
+| `turn-reattach`            | With `turn-handover`: [armed turns](#a-turn-when-the-server-stops-without-warning) that outlive a server that stops without warning.    |
+| `turn-launches`            | With `ai-credentials`: per-turn `payer` launches for each turn's own person (required on pool runners).                                 |
+| `portable-idle`            | [`flushed`](#moving-an-idle-planner) after each turn so saved idle Planners can move between pool VMs.                                  |
 
 ## Frames and handshake
 
@@ -99,7 +100,7 @@ The client sends the following JSON frames:
 { "type": "input-request", "request": "", "session": "", "block?": { "index": 0, "digest": "sha256:HEX64" }, "input": {} }
 { "type": "input-cancel", "request": "" }
 { "type": "input-received", "request": "" }
-{ "type": "control-result", "request": "", "ok": true, "message?": "" }
+{ "type": "control-result", "request": "", "ok": true, "message?": "", "unsent?": true }
 { "type": "capabilities", "catalog": {}, "catalogLaunch?": "" }
 { "type": "ai-catalog" }
 { "type": "resume", "sessions": [{ "session": "", "requests": [""] }], "turns?": [{ "session": "", "turn": "" }] }
@@ -113,7 +114,7 @@ In `input-request`, `HEX64` is a 64-character lowercase hexadecimal SHA-256 bloc
 Each frame group enforces these timing and protocol constraints:
 
 - **`start` and `fork`:** Answer `started` or `start-failed` within 10 seconds (30 seconds with `portable-idle`, which restores saved snapshots first). `code: "session-held"` (with `portable-idle`) retries up to three times every 30 seconds while another VM releases its Atomic session lock. `isolated` sessions allow zero client tools and zero questions.
-- **`turn`, `abort`, and `steer`:** Chopin counts a turn received when the client sends any frame for it. Answer `abort` with `turn-end` within 10 seconds and fail pending host calls locally. Answer `steer` with `control-result` within 10 seconds (at-most-once delivery; only the turn's payer can steer).
+- **`turn`, `abort`, and `steer`:** Chopin counts a turn received when the client sends any frame for it. Answer `abort` with `turn-end` within 10 seconds and fail pending host calls locally. Answer `steer` with `control-result` within 10 seconds (at-most-once delivery; only the turn's payer can steer). With `steer-unsent`, when the turn the `steer` names is no longer running, answer `ok: false` with `unsent: true`: nothing of the message reached the turn, and Chopin then runs it as a turn of its own. Don't set `unsent` when your turn had the message, even if it failed to take it: Chopin then shows the message as possibly unread and never sends it again.
 - **`seq` (`turn-handover`):** Strictly increasing integers starting at `1` per turn on `tools`, `part`, `host-tool-call`, and `turn-end`.
 - **Legacy workflow fields:** `runs`, `run-stage-deltas`, `workflowRunId`, `workflowStageId`, and `rootRunId` are rejected as `malformed-message`.
 

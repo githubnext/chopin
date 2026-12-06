@@ -723,6 +723,42 @@ describe("Agent connection client", () => {
 		expect(steered).toEqual([]);
 	});
 
+	it("says a steer for a turn that has ended never reached it, where the server takes steer-unsent, and not when its handler refused it", async () => {
+		let server = fakeServer({ features: ["steer-turn", "steer-unsent"] });
+		let running = Promise.withResolvers<void>();
+		await connect(server, {
+			async turn(context) {
+				if (context.message.turn === "over") return context.end("finished");
+				await running.promise;
+			},
+			steer() {
+				throw new Error("The model is between steps.");
+			},
+		});
+		expect(server.asked[0]).toContain("steer-unsent");
+		server.send(turn("over"));
+		await server.next("turn-end");
+		server.send({ type: "steer", request: "late", session: "s", turn: "over", prompt: "too late" });
+		expect(await server.next("control-result")).toEqual({
+			type: "control-result",
+			request: "late",
+			ok: false,
+			message: "The turn has ended.",
+			unsent: true,
+		});
+		// A turn that runs but whose handler refuses: the message may have been read in part.
+		server.send(turn("running"));
+		await Bun.sleep(10);
+		server.send({ type: "steer", request: "busy", session: "s", turn: "running", prompt: "now" });
+		expect(await server.next("control-result")).toEqual({
+			type: "control-result",
+			request: "busy",
+			ok: false,
+			message: "The model is between steps.",
+		});
+		running.resolve();
+	});
+
 	it("leaves out of a result too large for one message the images that do not fit, largest first, and says how big each was", async () => {
 		let server = fakeServer();
 		let content = [

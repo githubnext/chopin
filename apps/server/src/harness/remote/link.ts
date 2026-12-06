@@ -23,7 +23,7 @@ import {
 	plannerOutdatedFor,
 } from "../../ai/payer";
 import { READ_TOOLS } from "../../agent/job-scope";
-import { ChopinTurnError } from "../turn-errors";
+import { ChopinTurnError, SteerUnsent } from "../turn-errors";
 import { EDIT_SETTLE_MS } from "../../agent/document-ops";
 
 import type {
@@ -2094,7 +2094,7 @@ class RemoteSession {
 				? {
 					submitUserMessage: async (text: string) => {
 						if (turn.ended || turn.stopped || this.#current !== turn) {
-							throw new Error("The turn is not running.");
+							throw new SteerUnsent("The turn is not running.");
 						}
 						await this.#port.steer(this.id, turn.id, text);
 					},
@@ -4033,6 +4033,7 @@ export class AgentLink {
 				let control = this.#controls.get(message.request);
 				this.#controls.delete(message.request);
 				if (message.ok) control?.resolve();
+				else if (message.unsent) control?.reject(new SteerUnsent(message.message));
 				else control?.reject(new Error(message.message ?? "The machine refused."));
 				return;
 			}
