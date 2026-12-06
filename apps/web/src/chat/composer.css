@@ -722,6 +722,28 @@
 		scale: 1;
 	}
 }
+/*
+ * A saved point in the saved points menu: its time, then what it is beside it, quieter: the saved
+ * point it restored, `Latest`, or `Next message` for the one the Planner continues from next.
+ */
+.composer-os-menu .composer-saved-point {
+	justify-content: flex-start;
+}
+/* Names of one width, so each row's time starts in the same column. */
+.composer-saved-point-name {
+	min-inline-size: 15ch;
+	font-variant-numeric: tabular-nums;
+}
+.composer-saved-point-time,
+.composer-saved-point-detail {
+	padding-inline-start: var(--menu-item-padding-inline-normal);
+	color: var(--color-text-tertiary);
+}
+/* The time follows the name in every row; the tags after it sit at the end. */
+.composer-saved-point-time + .composer-saved-point-detail {
+	margin-inline-start: auto;
+}
+
 .composer-os-check {
 	display: inline-flex;
 	margin-inline-start: auto;
