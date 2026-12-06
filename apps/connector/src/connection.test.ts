@@ -120,6 +120,89 @@ test("a server restart mid-wait reconnects after a backoff and receives the next
 	expect(text()).toContain("✓ Reconnected.");
 });
 
+test("a connector that takes a base build sends heartbeats without taking document work", async () => {
+	let heartbeat = Promise.withResolvers<void>();
+	let fake = chopin({
+		wait_for_work: args => {
+			expect(args.planners).toBeUndefined();
+			heartbeat.resolve();
+			return { id: "a-build", kind: "implementation" };
+		},
+	});
+	let claims = 0;
+	let builds = 0;
+	let { output } = terminal();
+	await serveWork({
+		connect: () => remote(fake.url, "token"),
+		signal: AbortSignal.timeout(3000),
+		output,
+		async claimBuilder() {
+			claims++;
+			return async () => {
+				await heartbeat.promise;
+				builds++;
+			};
+		},
+		planners: {
+			running: () => [],
+			assign: () => {
+				throw new Error("A builder started a Planner.");
+			},
+		},
+		run: async () => {
+			throw new Error("A builder started document work.");
+		},
+	});
+	expect(claims).toBe(1);
+	expect(builds).toBe(1);
+	expect(fake.calls).toEqual(["wait_for_work", "disconnect_workspace"]);
+});
+
+test("a base build claimed after work polling starts leaves both document polls", async () => {
+	let ordinary = Promise.withResolvers<void>();
+	let hold = Promise.withResolvers<void>();
+	let fake = chopin({
+		wait_for_work: args => {
+			if (Array.isArray(args.planners)) return hold.promise;
+			if (claims === 1) return hold.promise;
+			ordinary.resolve();
+			return { waiting: true };
+		},
+	});
+	let abort = AbortSignal.timeout(3000);
+	let claims = 0;
+	let builds = 0;
+	let { output } = terminal();
+	try {
+		await serveWork({
+			connect: () => remote(fake.url, "token"),
+			signal: abort,
+			output,
+			sleep: () => Bun.sleep(5),
+			async claimBuilder() {
+				if (++claims === 1) return;
+				return async () => {
+					await ordinary.promise;
+					builds++;
+				};
+			},
+			planners: {
+				running: () => [],
+				assign: () => {
+					throw new Error("A builder started a Planner.");
+				},
+			},
+			run: async () => {
+				throw new Error("A builder started document work.");
+			},
+		});
+		expect(claims).toBe(2);
+		expect(builds).toBe(1);
+	} finally {
+		hold.resolve();
+	}
+});
+
 test("revocation, an upgrade and lost access stop at once with a message for the terminal", async () => {
 	let refusals: Array<[Tool, string]> = [
 		[() => {

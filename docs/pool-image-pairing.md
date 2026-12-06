@@ -119,6 +119,25 @@ Pair nonces start with 0–4. Key registration nonces start with 5–9. Chopin k
 
 Register the key before the connector takes work. There is no re-enrollment after the first lease. If a leased machine tries either key registration request, Chopin revokes it and ends its work as it would for a lost VM. Before the first lease, a fresh proof for the same key can recover a lost `204` without changing the key. Use a new challenge for that retry; a consumed challenge never works again. Don't re-enroll when a connector with a registered key restarts after taking work.
 
+## Prepare a pool image for repository base builds
+
+To let a prepared Linux pool machine build repository bases, give it one `image:` capability label. Use the VM image version as the label value, such as `image:2026.1205.1345`. Supply these settings to the connector service:
+
+| Setting                       | Value                                                                                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CHOPIN_HOST_ATOMIC`          | The absolute path to the installed snapshot engine launcher. The launcher must be a root-owned executable file.                                                    |
+| `CHOPIN_HOST_ATOMIC_MODULES`  | The absolute path to the dedicated, root-owned `node_modules` directory for that same release.                                                                     |
+| `CHOPIN_HOST_ATOMIC_PACKAGE`  | The `@bastani/atomic` package directory inside `CHOPIN_HOST_ATOMIC_MODULES`.                                                                                       |
+| `CHOPIN_SNAPSHOT_ROOT`        | The absolute path to the root-owned snapshot directory, with `images`, `exports`, and `staging` folders. The connector service must be able to write to `staging`. |
+| `CHOPIN_SNAPSHOT_IMAGE_BYTES` | The size of the base image in bytes, at least 1 GiB and a multiple of 4096 bytes.                                                                                  |
+| `CHOPIN_IMAGE_HELPER`         | The local Unix socket for the image helper, if you don't pass `--image-helper`.                                                                                    |
+
+Confirm that `GET /api/connector/version` returns `baseBuilds: true` and `snapshotImages: true`. Without both set, the connector doesn't ask for a base build. Windows machines don't take builder leases.
+
+While a Linux pool machine is idle, it asks Chopin whether a base is waiting. After the machine accepts a build, it stops asking for document work. It clones the commit in the job using a read-only credential for that repository. It then runs the repository's own blueprint commands in the image's sandbox, without adding install flags. The sandbox receives neither the checkout credential nor the upload credential.
+
+If setup fails or runs into the last 15 minutes of the builder lease, the connector uploads the copy it took before setup. The published base then contains a plain clone, without partial setup changes. If the connector can't upload by the end of the lease, Chopin records no base.
+
 ## What's next
 
-To see how Chopin builds each repository's base on a paired machine with a registered key, see [Build repository bases on pool builders](pool-image-bases.md).
+To see how Chopin records a base and what its builder reports, see [Build repository bases on pool builders](pool-image-bases.md).

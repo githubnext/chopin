@@ -217,6 +217,7 @@ export async function serveWork(options: {
 	limits?: (saved: ResourceLimits) => boolean;
 	/** How many builds may run at once now; one if not said. */
 	builds?: () => number;
+	claimBuilder?: (signal: AbortSignal) => Promise<BaseBuild | undefined>;
 	/**
 	 * Connects, and leaves at once without asking for work or Planners: what proves the machine
 	 * pairs and reaches Chopin before its service takes over (`connect --install-service`). Work it
@@ -541,10 +542,9 @@ export type Planners = {
 	unchanged?(asked: string[]): void;
 };
 
-/**
- * The work poll and, with `planners`, the Planner poll beside it on the same connection. A
- * failure that retrying cannot help ends both and is thrown; runs started meanwhile go on.
- */
+type BaseBuild = (signal: AbortSignal) => Promise<void>;
+const BUILDER_POLL_MS = 20_000;
+
 async function serveBoth(
 	link: Link,
 	options: {
@@ -565,6 +565,7 @@ async function serveBoth(
 		answered: () => void;
 		signal: AbortSignal;
 		planners?: Planners;
+		claimBuilder?: (signal: AbortSignal) => Promise<BaseBuild | undefined>;
 		classify: Classify;
 		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 		random?: () => number;
@@ -592,24 +593,86 @@ async function serveBoth(
 		heard,
 	};
 	let planners = options.planners;
-	if (!planners) return serve(link, work);
-	let failed = new AbortController();
-	let signal = AbortSignal.any([options.signal, failed.signal]);
+	if (!planners && !options.claimBuilder) return serve(link, work);
+	let ordinary = new AbortController();
+	let signal = AbortSignal.any([options.signal, ordinary.signal]);
 	let failure: { error: unknown } | undefined;
 	let fail = (error: unknown) => {
 		failure ??= { error };
-		failed.abort();
+		ordinary.abort();
 	};
-	await Promise.all([
-		serve(link, { ...work, signal }).catch(fail),
-		pollPlanners(link, planners, signal, {
-			classify: options.classify,
-			ending: options.ending,
-			answered: options.answered,
-			...(options.random ? { random: options.random } : {}),
-		}).catch(fail),
-	]);
+	let claim = options.claimBuilder;
+	let take = async () => {
+		if (
+			!claim || signal.aborted || options.ending() || options.busy() || planners?.running().length
+		) {
+			return;
+		}
+		return claim(signal);
+	};
+	let builder = await take();
+	if (!builder && !signal.aborted) {
+		let pollBuilder = async () => {
+			if (!claim) return;
+			while (!signal.aborted && !options.ending()) {
+				await options.sleep(BUILDER_POLL_MS, signal);
+				builder = await take();
+				if (builder) {
+					ordinary.abort();
+					return;
+				}
+			}
+		};
+		await Promise.all([
+			serve(link, { ...work, signal }).catch(fail),
+			planners && pollPlanners(link, planners, signal, {
+				classify: options.classify,
+				ending: options.ending,
+				answered: options.answered,
+				...(options.random ? { random: options.random } : {}),
+			}).catch(fail),
+			pollBuilder().catch(fail),
+		]);
+	}
+	if (builder) return serveBuilder(link, builder, options);
 	if (failure && !options.signal.aborted) throw failure.error;
+}
+
+async function serveBuilder(
+	link: Link,
+	build: BaseBuild,
+	options: { signal: AbortSignal; classify: Classify; answered: () => void },
+) {
+	let stop = new AbortController();
+	let signal = AbortSignal.any([options.signal, stop.signal]);
+	let terminal: { error: unknown } | undefined;
+	let heartbeats = async () => {
+		while (!signal.aborted) {
+			try {
+				await link.call("wait_for_work", {}, signal);
+				options.answered();
+			} catch (error) {
+				if (signal.aborted) return;
+				if (!transient(options.classify(error))) {
+					terminal = { error };
+					stop.abort();
+					return;
+				}
+			}
+			await delay(1_000, signal);
+		}
+	};
+	let connection = heartbeats();
+	try {
+		await build(signal);
+	} finally {
+		stop.abort();
+		await connection;
+	}
+	if (terminal && !options.signal.aborted) {
+		let kind = options.classify(terminal.error);
+		if (kind !== "retry" && kind !== "forgotten") throw stopped(kind, terminal.error);
+	}
 }
 
 /**
