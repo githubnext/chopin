@@ -4249,6 +4249,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let elapsed = performance.now() - startedMonotonic;
 			let now = await storedNow();
 			let startedAt = now.getTime() - elapsed;
+			// What the pool itself times, the wait for a machine to come back and each item's place in
+			// line, is on this process's clock, the one `claimPool` and the line read them by.
+			let here = auth.clock().getTime();
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
@@ -4295,10 +4298,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						userId: requester,
 						documentId,
 						repositoryId: channel.repositoryId,
-						at: now.getTime(),
+						at: here,
 						needs: channel.needs ?? [],
 					},
-					until: now.getTime() + POOL_RECOVERY_MS,
+					until: here + POOL_RECOVERY_MS,
 				});
 			}
 		})().catch(error => {
