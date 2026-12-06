@@ -24,7 +24,7 @@ Each check reads Chopin's records as they are at that moment, within these bound
 - A person removed from Chopin's admission is refused within 30 seconds, as at `/mcp`.
 - A person who can no longer push to the repository on GitHub is refused within 30 seconds: Chopin keeps GitHub's answer about their access for that long.
 
-The proxy holds the git audience's public keys and the installation tokens it fetches with. It doesn't hold `SESSION_ENCRYPTION_KEY`, the database URL, the GitHub App's private key, or any key that signs tokens. It refuses to start if any of these is in its environment.
+The proxy holds the git audience's public keys and the installation tokens it fetches with. It doesn't hold `SESSION_ENCRYPTION_KEY`, the database URL, the GitHub App's private key, the pool signing key, or any key that signs tokens. It refuses to start if any of these is in its environment.
 
 ## Before you begin
 

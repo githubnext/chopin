@@ -24,7 +24,12 @@ Complete these prerequisites before enabling snapshot pairing:
    (umask 077 && openssl genpkey -algorithm ED25519 -out pool-signing.pem)
    ```
 
-2. Set `POOL_SIGNING_KEY` to the contents of `pool-signing.pem` in every server slot's secret environment. Don't put the private key in the pool image.
+2. Give every server slot the key through one of these settings in its secret environment:
+
+   - `POOL_SIGNING_KEY_FILE`: the path to `pool-signing.pem` as the server sees it. Use this setting when your environment file can't hold a value of several lines, such as a Docker Compose `env_file`. In Docker, mount the key read-only with `-v /etc/chopin/pool-signing.pem:/run/secrets/pool-signing.pem:ro` and set `POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem`.
+   - `POOL_SIGNING_KEY`: the contents of `pool-signing.pem`.
+
+   Set only one of them: with both, or with a key the server can't read, the server refuses to start and names the setting to fix. Don't put the private key in the pool image.
 3. Export the public key as 32 raw bytes in base64url without padding. Run this command on the host that holds `pool-signing.pem`:
 
    ```sh

@@ -23,6 +23,8 @@ export const FORBIDDEN_ENV = [
 	"GITHUB_APP_PRIVATE_KEY",
 	"GITHUB_APP_PRIVATE_KEY_FILE",
 	"GITHUB_APP_CLIENT_SECRET",
+	"POOL_SIGNING_KEY",
+	"POOL_SIGNING_KEY_FILE",
 ] as const;
 
 /** How often the public keys are read again. */

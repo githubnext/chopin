@@ -401,16 +401,7 @@ function snapshotImages(
 	if (!operators?.size) {
 		throw new Error("SNAPSHOT_IMAGES requires CHOPIN_OPERATORS for scaler registration");
 	}
-	let pem = process.env.POOL_SIGNING_KEY;
-	if (!pem?.startsWith("-----BEGIN PRIVATE KEY-----")) {
-		throw new Error("SNAPSHOT_IMAGES requires POOL_SIGNING_KEY as an Ed25519 PKCS#8 PEM");
-	}
-	let signing;
-	try {
-		signing = signer(pem);
-	} catch {
-		throw new Error("POOL_SIGNING_KEY must be an Ed25519 PKCS#8 PEM");
-	}
+	let signing = poolSigningKey(process.env);
 	let openssl = Bun.which("openssl", { PATH: process.env.PATH });
 	if (!openssl) throw new Error("SNAPSHOT_IMAGES requires openssl on the server's PATH");
 	if (!attestation.windowsResources?.length) {
@@ -419,6 +410,53 @@ function snapshotImages(
 		);
 	}
 	return { snapshotImages: { signing, openssl } };
+}
+
+/**
+ * The pool's signing key, an Ed25519 PKCS#8 PEM, from POOL_SIGNING_KEY or from the file named by
+ * POOL_SIGNING_KEY_FILE: exactly one of the two. The file suits an environment file, which can't
+ * hold a value of several lines. Neither the key nor the file's path is ever part of an error.
+ */
+export function poolSigningKey(env: Record<string, string | undefined>): Signer {
+	let inline = env.POOL_SIGNING_KEY;
+	let file = env.POOL_SIGNING_KEY_FILE?.trim();
+	if (inline && file) {
+		throw new Error(
+			"Set only one of POOL_SIGNING_KEY and POOL_SIGNING_KEY_FILE: remove POOL_SIGNING_KEY to read the key from the file",
+		);
+	}
+	if (!inline && !file) {
+		throw new Error(
+			"SNAPSHOT_IMAGES requires the pool's Ed25519 PKCS#8 private key: set POOL_SIGNING_KEY_FILE to the path of its PEM file, or POOL_SIGNING_KEY to the PEM text",
+		);
+	}
+	let name = file ? "POOL_SIGNING_KEY_FILE" : "POOL_SIGNING_KEY";
+	let pem = inline;
+	if (file) {
+		let reason: string | undefined;
+		try {
+			pem = readFileSync(file, "utf8");
+		} catch (error) {
+			reason = unreadable(error);
+		}
+		if (reason) throw new Error(`POOL_SIGNING_KEY_FILE can't be read: ${reason}`);
+	}
+	let invalid = `${name} must be an Ed25519 PKCS#8 PEM`;
+	if (!pem?.startsWith("-----BEGIN PRIVATE KEY-----")) throw new Error(invalid);
+	try {
+		return signer(pem);
+	} catch {
+		throw new Error(invalid);
+	}
+}
+
+/** Why a file couldn't be read, in words that never repeat its path. */
+function unreadable(error: unknown): string {
+	let code = (error as NodeJS.ErrnoException | undefined)?.code;
+	if (code === "ENOENT") return "no file at that path";
+	if (code === "EACCES" || code === "EPERM") return "permission denied";
+	if (code === "EISDIR") return "the path is a folder";
+	return code ? `error ${code}` : "unknown error";
 }
 
 /** The git proxy's settings on this server's side: GIT_PROXY, and the secret the two share. */
