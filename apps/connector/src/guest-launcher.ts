@@ -3,7 +3,9 @@ import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
+	constants,
 	existsSync,
+	fstatSync,
 	fsyncSync,
 	lstatSync,
 	mkdirSync,
@@ -15,6 +17,7 @@ import {
 	statfsSync,
 	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -554,8 +557,8 @@ export function serveLauncher(
 
 /**
  * Removes the credential file `name` from the folder `into`: it leaves its name at once for the hidden
- * name `.NAME.removed`, so a process opens the whole file or none, then it is overwritten with zeros
- * and unlinked. A file a remove left there because it couldn't finish is finished first. Throws when
+ * name `.NAME.removed`, so no process opens it after that, then it is overwritten with zeros and
+ * unlinked. A file a remove left there because it couldn't finish is finished first. Throws when
  * the file can't be overwritten or unlinked, leaving it there for the next remove. Answers whether
  * there was one.
  */
@@ -572,27 +575,45 @@ function removeCredential(into: string, name: string) {
 	return true;
 }
 
-/**
- * Overwrites the file at `path` with zeros, if it is a file, then unlinks it; answers whether there
- * was one.
- */
+/** Overwrites the file at `path` with zeros, then unlinks it; answers whether there was one. */
 function scrub(path: string) {
-	let found;
+	if (!zero(path)) return false;
+	unlinkSync(path);
+	return true;
+}
+
+/**
+ * Overwrites the regular file at `path` with zeros through a handle opened without following a link,
+ * so what is overwritten is what was checked. A link, a folder or a pipe there holds no bytes of
+ * ours and is left as it is. Answers whether anything is at `path`; throws when a file there can't
+ * be overwritten.
+ */
+function zero(path: string) {
+	let fd;
 	try {
-		found = lstatSync(path);
+		fd = openSync(path, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		let code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return false;
+		if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") return true;
 		throw error;
 	}
-	if (found.isFile()) writeFileSync(path, Buffer.alloc(found.size), { flag: "r+" });
-	unlinkSync(path);
+	try {
+		let found = fstatSync(fd);
+		if (!found.isFile()) return true;
+		let zeros = Buffer.alloc(found.size);
+		for (let at = 0; at < zeros.length;) at += writeSync(fd, zeros, at, zeros.length - at, at);
+	} finally {
+		closeSync(fd);
+	}
 	return true;
 }
 
 /**
  * Removes a launch's credential folder, each file overwritten with zeros first, so the tmpfs pages
  * that held a credential don't keep it once they are freed. Throws when the folder is there but
- * can't be read or removed: only a folder that is gone counts as forgotten.
+ * can't be read or removed, or a file in it can't be overwritten: only a folder that is gone counts
+ * as forgotten.
  */
 function forgetCredentials(into: string) {
 	let names: string[];
@@ -602,15 +623,7 @@ function forgetCredentials(into: string) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
-	for (let name of names) {
-		let path = join(into, name);
-		try {
-			let found = lstatSync(path);
-			if (found.isFile()) writeFileSync(path, Buffer.alloc(found.size), { flag: "r+" });
-		} catch {
-			// Gone already, or not a file of ours: removed below all the same.
-		}
-	}
+	for (let name of names) zero(join(into, name));
 	rmSync(into, { recursive: true, force: true });
 }
 
