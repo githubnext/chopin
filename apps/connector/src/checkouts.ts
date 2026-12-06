@@ -33,7 +33,12 @@ function githubUrl(repository: string) {
  * machine's or the system's git configuration, which could name credentials or a filter to run,
  * and no filter. A failure says what of it failed, without any credential.
  */
-async function cloned(repository: string, env: Record<string, string>, args: string[]) {
+async function cloned(
+	repository: string,
+	env: Record<string, string>,
+	args: string[],
+	signal?: AbortSignal,
+) {
 	try {
 		await gitAsync(["clone", "--quiet", ...args], {
 			alone: true,
@@ -41,6 +46,7 @@ async function cloned(repository: string, env: Record<string, string>, args: str
 			env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
 			timeout: 30 * 60_000,
 			maxBuffer: 16 * 1024 * 1024,
+			signal,
 		});
 	} catch (error) {
 		let stderr = String((error as { stderr?: unknown }).stderr ?? "").trim();
@@ -85,6 +91,37 @@ export function checkouts() {
 			return { root: await realpath(path), env };
 		},
 	};
+}
+
+export async function cloneBaseSource(
+	repository: string,
+	commit: string,
+	file: string,
+	path: string,
+	signal: AbortSignal,
+) {
+	checkedRepository(repository);
+	if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("The base job did not name a commit.");
+	let origin = githubUrl(repository);
+	let env = gitCredentials(file, repository, [["http.followRedirects", "false"]]);
+	await cloned(repository, env, ["--no-checkout", "--", origin, path], signal);
+	let options = {
+		cwd: path,
+		alone: true,
+		noFilters: true,
+		signal,
+		timeout: 120_000,
+		env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
+	};
+	try {
+		await gitAsync(["cat-file", "-e", `${commit}^{commit}`], options);
+	} catch {
+		signal.throwIfAborted();
+		await gitAsync(["fetch", "--quiet", "origin", commit], options);
+	}
+	await gitAsync(["update-ref", "refs/heads/chopin-base", commit], options);
+	let { stdout } = await gitAsync(["rev-parse", "--absolute-git-dir"], options);
+	return { source: String(stdout).trim(), origin };
 }
 
 export type Checkouts = ReturnType<typeof checkouts>;

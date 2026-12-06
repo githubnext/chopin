@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { checkouts } from "./checkouts";
+import { checkouts, cloneBaseSource } from "./checkouts";
 import { gitCredentials, type GitHubToken } from "./github-token";
 import { BOT } from "./testing/github-grant";
 import { git } from "./workspace";
@@ -149,6 +149,33 @@ test.skipIf(process.platform === "win32")(
 		let planner = join(folder, "planner");
 		await machine.guest("org/repo", async () => launchToken, planner, true);
 		expect(await readFile(join(planner, "README.md"), "utf8")).toBe("org/repo\n");
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a pool base clone keeps the pinned commit available without saving its credential",
+	async () => {
+		await using fixture = await localGitHub();
+		let source = join(fixture.scratch, "sources", "org", "repo");
+		let pinned = git(source, "rev-parse", "HEAD");
+		await writeFile(join(source, "new-file"), "later\n");
+		git(source, "add", "new-file");
+		git(source, "commit", "--quiet", "-m", "a later version");
+		git(source, "push", "--quiet", join(fixture.scratch, "remotes", "org", "repo.git"), "main");
+		let target = join(fixture.scratch, "checkout");
+		let base = await cloneBaseSource(
+			"org/repo",
+			pinned,
+			fixture.token.file,
+			target,
+			AbortSignal.timeout(3000),
+		);
+		expect(base.origin).toBe("https://github.com/org/repo.git");
+		expect(base.source).toBe(join(target, ".git"));
+		expect(git(target, "rev-parse", "refs/heads/chopin-base")).toBe(pinned);
+		expect(git(target, "rev-parse", "HEAD")).not.toBe(pinned);
+		expect(await readFile(join(base.source, "config"), "utf8")).not.toContain(TOKEN);
+		expect((await fixture.log()).join("\n")).not.toContain(TOKEN);
 	},
 );
 

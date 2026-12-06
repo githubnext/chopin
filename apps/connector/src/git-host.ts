@@ -374,6 +374,7 @@ type Options = {
 	/** Where the command runs; for a working tree the connector has recorded, that is the repository. */
 	cwd?: string;
 	timeout?: number;
+	signal?: AbortSignal;
 	env?: NodeJS.ProcessEnv;
 	maxBuffer?: number;
 	repository?: Repository;

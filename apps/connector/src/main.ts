@@ -64,6 +64,7 @@ import {
 	systemSupportHost,
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
+import { poolBaseBuilder } from "./base-builder";
 import type { SupportHost } from "./launch-spec";
 import { provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
@@ -945,6 +946,17 @@ export async function connect(
 		let agentStore = store.state === "ready" ? store.store : undefined;
 		if (agentStore) sandbox.allow?.(agentStore.host);
 		let storeProblem = store.state === "failed" ? store.reason : undefined;
+		let claimBuilder = !installing
+			? poolBaseBuilder({
+				url,
+				machine,
+				env: process.env,
+				helper: helperPath,
+				capabilities,
+				sandbox,
+				output,
+			})
+			: undefined;
 		let announced = false;
 		/** Chopin refused the machine token: what its launches left goes once they stopped. */
 		let revoked = false;
@@ -1014,6 +1026,7 @@ export async function connect(
 				output,
 				connectOnly: installing,
 				...(dispatched ? { planners: dispatched } : {}),
+				...(claimBuilder ? { claimBuilder } : {}),
 				limits,
 				// Never into room a launch it couldn't end still holds.
 				builds: () => Math.max(0, pool.builds().count - pool.held().builds),

@@ -1,0 +1,205 @@
+import { expect, test } from "bun:test";
+import { type BaseBuildRuntime, runBaseBuild } from "./base-build";
+
+let clean = { signed: "clean checkout" };
+let prepared = { signed: "checkout with setup" };
+let base = {
+	contentId: "base-0123456789abcdef0123456789abcdef",
+	rawSha256: "a".repeat(64),
+	compactSha256: "b".repeat(64),
+};
+let leaseId = "2ade5f62-05e8-4b8c-b623-e12ce574d809";
+
+function builder(setup: Awaited<ReturnType<BaseBuildRuntime["setup"]>>) {
+	let events: string[] = [];
+	let reports: unknown[] = [];
+	let open = false;
+	let runtime: BaseBuildRuntime = {
+		async mount() {
+			events.push("mount");
+		},
+		async clone() {
+			events.push("clone");
+		},
+		async checkpoint() {
+			expect(open).toBe(false);
+			open = true;
+			let image = events.includes("setup") ? "prepared" : "clean";
+			events.push(`checkpoint:${image}`);
+			return {
+				attestation: image === "clean" ? clean : prepared,
+				position: image === "clean" ? 1 : 2,
+				async upload() {
+					expect(open).toBe(true);
+					events.push(`upload:${image}`);
+					return base;
+				},
+				async release() {
+					events.push(`release:${image}`);
+					open = false;
+				},
+			};
+		},
+		async setup() {
+			events.push("setup");
+			return setup;
+		},
+		async detach() {
+			events.push("detach");
+		},
+		async report(report) {
+			events.push("report");
+			reports.push(report);
+		},
+	};
+	return { runtime, events, reports };
+}
+
+function run(runtime: BaseBuildRuntime, signal = new AbortController().signal) {
+	return runBaseBuild({ leaseId, expiresAt: Date.now() + 60 * 60_000, runtime, signal });
+}
+
+test("failed repository setup publishes only the clean checkout and its attestation", async () => {
+	let { runtime, events, reports } = builder({ ok: false, step: 2, exitCode: 7 });
+	await expect(run(runtime)).resolves.toBe("reported");
+	expect(events).toEqual([
+		"mount",
+		"clone",
+		"checkpoint:clean",
+		"setup",
+		"upload:clean",
+		"release:clean",
+		"detach",
+		"report",
+	]);
+	expect(reports).toEqual([
+		{ ...base, lease: leaseId, attestation: clean, setup: { ok: false, step: 2, exitCode: 7 } },
+	]);
+});
+
+test("successful setup releases the clean checkpoint before taking the prepared one", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	await expect(run(runtime)).resolves.toBe("reported");
+	expect(events).toEqual([
+		"mount",
+		"clone",
+		"checkpoint:clean",
+		"setup",
+		"release:clean",
+		"checkpoint:prepared",
+		"upload:prepared",
+		"release:prepared",
+		"detach",
+		"report",
+	]);
+	expect(reports).toEqual([{
+		...base,
+		lease: leaseId,
+		attestation: prepared,
+		setup: { ok: true },
+	}]);
+});
+
+test("setup does not start when the lease has only the upload reserve left", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	await expect(runBaseBuild({
+		leaseId,
+		expiresAt: Date.now() + 60_000,
+		runtime,
+		signal: new AbortController().signal,
+	})).resolves.toBe("reported");
+	expect(events).not.toContain("setup");
+	expect(events).toContain("upload:clean");
+	expect(reports).toEqual([
+		{ ...base, lease: leaseId, attestation: clean, setup: { ok: false, timedOut: true } },
+	]);
+});
+
+test("a running setup gets stopped before the clean checkpoint is uploaded", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	runtime.setup = async signal => {
+		await new Promise<void>(resolve => {
+			signal.addEventListener("abort", () => resolve(), { once: true });
+		});
+		events.push("setup-stopped");
+		return { ok: true };
+	};
+	let keepAlive = setInterval(() => {}, 100);
+	try {
+		await expect(runBaseBuild({
+			leaseId,
+			expiresAt: Date.now() + 15 * 60_000 + 100,
+			runtime,
+			signal: new AbortController().signal,
+		})).resolves.toBe("reported");
+	} finally {
+		clearInterval(keepAlive);
+	}
+	expect(events).toContain("setup-stopped");
+	expect(events.indexOf("setup-stopped")).toBeLessThan(events.indexOf("upload:clean"));
+	expect(reports).toEqual([
+		{ ...base, lease: leaseId, attestation: clean, setup: { ok: false, timedOut: true } },
+	]);
+});
+
+test("cancellation during upload still releases the checkpoint and never reports a base", async () => {
+	let abort = new AbortController();
+	let { runtime, events, reports } = builder({ ok: false, step: 1, exitCode: 7 });
+	let checkpoint = runtime.checkpoint;
+	runtime.checkpoint = async signal => {
+		let copy = await checkpoint(signal);
+		return {
+			...copy,
+			async upload(signal) {
+				let id = await copy.upload(signal);
+				abort.abort();
+				return id;
+			},
+		};
+	};
+	await expect(run(runtime, abort.signal)).resolves.toBe("stopped");
+	expect(events.slice(-3)).toEqual(["upload:clean", "release:clean", "detach"]);
+	expect(reports).toEqual([]);
+});
+
+test("a lost successful report is not followed by a contradictory failure report", async () => {
+	let { runtime, reports } = builder({ ok: true });
+	let report = runtime.report;
+	runtime.report = async (result, signal) => {
+		await report(result, signal);
+		throw new Error("The response was lost.");
+	};
+	await expect(run(runtime)).resolves.toBe("unconfirmed");
+	expect(reports).toEqual([{
+		...base,
+		lease: leaseId,
+		attestation: prepared,
+		setup: { ok: true },
+	}]);
+});
+
+test("a prepared checkpoint cannot replace the clean copy before setup", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	let checkpoint = runtime.checkpoint;
+	runtime.checkpoint = async signal => ({ ...await checkpoint(signal), position: 2 });
+	await expect(run(runtime)).resolves.toBe("failed");
+	expect(events).toEqual([
+		"mount",
+		"clone",
+		"checkpoint:clean",
+		"release:clean",
+		"detach",
+		"report",
+	]);
+	expect(reports).toEqual([{ lease: leaseId, failed: true }]);
+});
+
+test("a checkpoint refusal ends the build without an upload", async () => {
+	let { runtime, events, reports } = builder({ ok: true });
+	runtime.checkpoint = async () => {
+		throw new Error("Checkpoint refused.");
+	};
+	await expect(run(runtime)).resolves.toBe("failed");
+	expect(events).toEqual(["mount", "clone", "detach", "report"]);
+	expect(reports).toEqual([{ lease: leaseId, failed: true }]);
+});
