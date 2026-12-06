@@ -4,7 +4,13 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 import { INTERNAL } from "@chopin/protocol/plain-words";
 
 import { offersSavedPoints } from "./chat";
-import { restoreSaid, SAVED_POINTS_NOTE, SavedPointsList } from "./saved-points";
+import {
+	recheckSavedPoints,
+	restoreSaid,
+	SAVED_POINTS_NOTE,
+	SAVED_POINTS_RECHECK_MS,
+	SavedPointsList,
+} from "./saved-points";
 
 import type { ReactElement } from "react";
 
@@ -51,6 +57,15 @@ test("a restore asked for says the Planner continues from it at its next message
 	expect(words(menu)).toContain("chopin starts again from saved point 1 at its next message.");
 	expect(menu).toContain('role="status"');
 	expect([...menu.matchAll(/aria-disabled="true"/g)]).toHaveLength(0);
+});
+
+test("the chip asks again while there is no saved point yet, or the list couldn't be read, so the first one shows with the composer open", () => {
+	expect(SAVED_POINTS_RECHECK_MS).toBe(30_000);
+	expect(recheckSavedPoints({ savedPoints: [] })).toBe(30_000);
+	expect(recheckSavedPoints("unreadable")).toBe(30_000);
+	// Once there is one, opening the menu reads it again; where this Chopin keeps none, nothing asks.
+	expect(recheckSavedPoints(points)).toBeUndefined();
+	expect(recheckSavedPoints(undefined)).toBeUndefined();
 });
 
 test("each refusal says what happened and what to do, in plain words", () => {
