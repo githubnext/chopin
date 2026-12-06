@@ -2932,6 +2932,24 @@ describe("the pool", () => {
 		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
 	});
 
+	it("refuses a fork's first wake once an operator revokes the machine that signed the saved point it starts from", async () => {
+		let world = await forkable();
+		let { runtime, channel, fork, grant, visit, second, send, first } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.startFork(fork, channel.id, 1)).toBeUndefined();
+		expect(
+			(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+		).toBe(200);
+		await visit(fork);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(forker, fork);
+		let body = await answer.json();
+		expect([answer.status, body.error]).toEqual([409, "snapshot-signer-revoked"]);
+		expect(body.fork).toBeUndefined();
+		expect(body.record).toBeUndefined();
+	});
+
 	it("gives a fork's first wake only to a machine whose engine forks, and refuses forks of encrypted saved files", async () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second } = world;
