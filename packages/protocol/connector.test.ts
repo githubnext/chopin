@@ -314,6 +314,13 @@ test("a connector that holds a runner's launches under one budget says so with i
 			headers({ ...resourcesHeaders(host), [CONNECTOR_SHARED_BUDGET_HEADER]: "1" }),
 		),
 	).toEqual(host);
+	// Nor with limits it says it doesn't hold: an uncapped machine shares no budget.
+	let uncapped = { ...report, applied: { ...applied, capped: false } };
+	expect(
+		parseResourcesReport(
+			headers({ ...resourcesHeaders(uncapped), [CONNECTOR_SHARED_BUDGET_HEADER]: "1" }),
+		),
+	).toEqual(uncapped);
 });
 
 test("a connector that can't hold its agents together says why", () => {

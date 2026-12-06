@@ -580,7 +580,8 @@ export function parseResourcesReport(
 	let builds = count(header(CONNECTOR_BUILDS_HEADER));
 	let runs = applied && builds !== undefined && builds <= BUILDS_MAX ? builds : undefined;
 	let held = applied && heldResources(header(CONNECTOR_HELD_HEADER));
-	let shared = applied && header(CONNECTOR_SHARED_BUDGET_HEADER) === "1";
+	// Only limits it holds its agents under are shared: an uncapped machine's say-so is none.
+	let shared = applied?.capped && header(CONNECTOR_SHARED_BUDGET_HEADER) === "1";
 	return {
 		host,
 		...(applied
