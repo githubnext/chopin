@@ -748,13 +748,15 @@ export class Sessions {
 	async authenticate(request: Request): Promise<AuthenticatedSession | undefined> {
 		let parsed = this.#parse(request);
 		if (!parsed) return undefined;
-		let current = await this.#find(parsed);
+		let found = await this.#find(parsed);
 		if (
-			!current
-			|| current.session.expiresAt <= this.#clock()
-			|| !equal(hash(parsed.secret), current.secretHash)
-			|| !this.#browsed(current.session.id)
+			!found
+			|| found.session.expiresAt <= this.#clock()
+			|| !equal(hash(parsed.secret), found.secretHash)
+			|| !this.#browsed(found.session.id)
 		) return undefined;
+		let current = await this.#servable(found);
+		if (!current) return undefined;
 		let resolved = await this.#resolve(current);
 		// Its browser may have signed out while it was checked: no browser request uses it then.
 		return resolved && this.#browsed(resolved.session.id) ? resolved : undefined;
@@ -1174,10 +1176,12 @@ export class Sessions {
 	}
 
 	async #liveFor(userId: string): Promise<AuthenticatedSession | undefined> {
-		for (let current of [...this.#sessions.values()].toReversed()) {
-			if (
-				current.session.userId !== userId || current.source || !this.#browsed(current.session.id)
-			) continue;
+		for (let held of [...this.#sessions.values()].toReversed()) {
+			if (held.session.userId !== userId || held.source || !this.#browsed(held.session.id)) {
+				continue;
+			}
+			let current = await this.#servable(held);
+			if (!current) continue;
 			let resolved = await this.resolve(current.session.id);
 			// Its browser may have signed out while it was checked: then it starts nothing new.
 			if (resolved && this.#browsed(resolved.session.id)) return resolved;
@@ -1638,8 +1642,10 @@ export class Sessions {
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
 				// nothing with a refresh token that writer spent.
-				let since = await this.#storedSince(current);
-				if (since) return since;
+				// Another writer rotated it since: what it stored is the login now. One it ended is
+				// gone here too.
+				let served = await this.#servable(current, true);
+				if (served !== current) return served;
 				// This process no longer renews it: its token serves until it expires, and then the
 				// writer that renews it now does.
 				return current.accessExpiresAt > this.#clock() ? current : undefined;
@@ -1739,6 +1745,27 @@ export class Sessions {
 			}… as the writer before this one stored it`,
 		);
 		return newer;
+	}
+
+	/**
+	 * `current` as a request may be served it. The writer's memory is the login: only the writer
+	 * ends a login. Another process, past or not yet holding the writer lease, or `checked`, serves it
+	 * only as storage still keeps it: a login the writer deleted or signed out of is forgotten here
+	 * and served to nobody, and one it rotated since is taken as stored (`#storedSince`).
+	 */
+	async #servable(current: MemorySession, checked = false): Promise<MemorySession | undefined> {
+		if (!this.#key || current.source) return current;
+		if (!checked && this.#options.writer?.() !== false && this.#refreshing) return current;
+		let id = current.session.id;
+		let stored = await this.#storage.sessions.get(id, this.#clock());
+		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
+		if (!stored?.credentials || stored.signedOutAt) {
+			this.#sessions.delete(id);
+			this.#options.invalidate?.(current.accessToken);
+			return undefined;
+		}
+		if (stored.credentials.revision > current.revision) return this.#storedSince(current);
+		return current;
 	}
 
 	/**

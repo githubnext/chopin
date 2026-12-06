@@ -164,6 +164,7 @@ async function dispatchServer(
 				runtime.machineMay(machine, purpose, documentId, requester),
 		});
 		stores = storesServer && new RepositoryStores({
+			writer: () => true,
 			storage,
 			lease: () => lease,
 			server: storesServer,

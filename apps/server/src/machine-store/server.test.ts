@@ -804,6 +804,7 @@ if (!database) {
 			let lease = await testLease(storage);
 			let ended = new Set<string>();
 			let stores = new RepositoryStores({
+				writer: () => true,
 				storage,
 				lease: () => lease,
 				machineMay: storedMachineMay(storage.machines),
