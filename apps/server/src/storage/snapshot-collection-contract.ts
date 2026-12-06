@@ -355,6 +355,31 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 			}
 		});
 
+		it("wakes no fork whose saved point's signer an operator revoked since", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, repositoryId, lease, base, runner } = await wokenDocument(storage);
+				expect(await save(storage, lease, channelId, runner, base, 1)).toBe(true);
+				expect(await storage.machines.spend(lease, runner.machine.id, new Date())).toBe(true);
+				let fork = id("forked");
+				await storage.channels.create({
+					id: fork,
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Started from a revoked saved point",
+					createdBy: userId,
+					now: new Date(),
+				});
+				expect(await storage.machines.startFork(lease, fork, channelId, 1)).toBe("forked");
+				await storage.machines.revokeSnapshotSigner(lease, runner.machine.id, new Date());
+				let next = await leasedRunner(storage, lease, userId, fork);
+				expect(await wake(storage, lease, fork, next.machine.id, base)).toBe("revoked");
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps an archived document's chain, and nothing of a deleted one", async () => {
 			let storage = await openedStorage(factory);
 			try {

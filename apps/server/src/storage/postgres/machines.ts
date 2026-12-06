@@ -1395,6 +1395,8 @@ export class PostgresMachineStore implements MachineStore {
 					access?.baseSignerId,
 					state?.chain === chain ? state.head?.signerMachineId : undefined,
 					state?.chain === chain ? state.rollback?.record.signerMachineId : undefined,
+					// The saved point a fork starts from, signed in another document's chain.
+					state?.chain === chain ? state.fork?.record.signerMachineId : undefined,
 				]);
 				for (let originId of signers) {
 					if (!originId) continue;
