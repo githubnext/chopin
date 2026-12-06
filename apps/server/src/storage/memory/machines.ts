@@ -9,6 +9,7 @@ import {
 } from "../model";
 import type {
 	BaseAsk,
+	BasePush,
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
@@ -73,6 +74,7 @@ export class MemoryMachineStore implements MachineStore {
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
 	#asks = new Map<string, BaseAsk>();
+	#pushes = new Map<string, BasePush & { takenAt?: Date }>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -494,6 +496,39 @@ export class MemoryMachineStore implements MachineStore {
 				ask.askedAt >= since && (repositoryId === undefined || ask.repositoryId === repositoryId)
 			)
 			.map(ask => structuredClone(ask));
+	}
+	async basePushed(push: BasePush, since: Date) {
+		let key = `${push.repositoryId}\n${push.push}`;
+		if (this.#pushes.has(key)) return "duplicate" as const;
+		let asked = [...this.#asks.values()].some(ask =>
+			ask.repositoryId === push.repositoryId && ask.askedAt >= since
+		);
+		if (!asked) return "unasked" as const;
+		this.#pushes.set(key, structuredClone(push));
+		return "recorded" as const;
+	}
+	async takeBasePushes(lease: Lease, now: Date, forgetBefore: Date) {
+		this.assertLease(lease);
+		for (let [key, push] of this.#pushes) {
+			if (push.takenAt && push.receivedAt < forgetBefore) this.#pushes.delete(key);
+		}
+		let taken = [...this.#pushes.values()]
+			.filter(push => !push.takenAt)
+			.toSorted((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
+		for (let push of taken) push.takenAt = new Date(now);
+		return taken.map(({ takenAt: _taken, ...push }) => structuredClone(push));
+	}
+	async baseStarts(repositoryId: string) {
+		let starts = new Map<string, { os: PoolOs; image: string; startedAt: Date }>();
+		for (let lease of this.#builderLeases.values()) {
+			if (lease.repositoryId !== repositoryId) continue;
+			let key = `${lease.os}\n${lease.image}`;
+			let found = starts.get(key);
+			if (!found || found.startedAt < lease.leasedAt) {
+				starts.set(key, { os: lease.os, image: lease.image, startedAt: new Date(lease.leasedAt) });
+			}
+		}
+		return [...starts.values()];
 	}
 	async baseBuilds(now: Date) {
 		let bases = [...this.#bases.values()];

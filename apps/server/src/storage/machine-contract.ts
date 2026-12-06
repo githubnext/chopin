@@ -1219,6 +1219,12 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.machines.builderHolds(failing.id, failingToken, later))
 					.toBeUndefined();
 
+				// When each OS and image of a repository last had a build start, from its leases.
+				expect(await storage.machines.baseStarts(built.repositoryId)).toEqual([
+					{ os: "linux", image: "2026.1205.1345", startedAt: at },
+				]);
+				expect(await storage.machines.baseStarts(id("repository"))).toEqual([]);
+
 				// Every builder lease, with how its build came out.
 				let builds = await storage.machines.baseBuilds(later);
 				let of = (id: string) => builds.find(value => value.lease.id === id);
@@ -1295,6 +1301,60 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.leases.release(lease);
 				await expect(storage.machines.baseAsked(lease, { ...other, askedAt: at(40) })).rejects
 					.toThrow();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps a push once, for a repository whose bases a Planner asked for, and hands each to the writer once", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let repository = id("repository");
+				let at = (minutes: number) => new Date(Date.UTC(2026, 11, 6, 12, minutes));
+				await storage.machines.baseAsked(lease, {
+					repositoryId: repository,
+					os: "linux",
+					image: "chopin-pool-1",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					askedAt: at(10),
+				});
+				let push = (before: string, after: string, minutes: number) => ({
+					repositoryId: repository,
+					push: `${before.repeat(40)}..${after.repeat(40)}`,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					receivedAt: at(minutes),
+				});
+				let first = push("a", "b", 20);
+				expect(await storage.machines.basePushed(first, at(0))).toBe("recorded");
+				expect(await storage.machines.basePushed({ ...first, receivedAt: at(21) }, at(0))).toBe(
+					"duplicate",
+				);
+				// No Planner asked since then, or ever, for this repository's bases: nothing is kept.
+				expect(await storage.machines.basePushed(push("b", "c", 22), at(11))).toBe("unasked");
+				expect(
+					await storage.machines.basePushed(
+						{ ...push("b", "c", 22), repositoryId: id("repository") },
+						at(0),
+					),
+				).toBe("unasked");
+				// Back to an earlier commit is another push.
+				let back = push("b", "a", 23);
+				expect(await storage.machines.basePushed(back, at(0))).toBe("recorded");
+				let ours = async (now: Date, forgetBefore: Date) =>
+					(await storage.machines.takeBasePushes(lease, now, forgetBefore)).filter(value =>
+						value.repositoryId === repository
+					);
+				expect(await ours(at(30), at(0))).toEqual([first, back]);
+				expect(await ours(at(31), at(0))).toEqual([]);
+				// A taken push is forgotten once older than asked, and then kept again.
+				await ours(at(40), at(21));
+				expect(await storage.machines.basePushed(first, at(0))).toBe("recorded");
+				expect(await storage.machines.basePushed(back, at(0))).toBe("duplicate");
+				await storage.leases.release(lease);
+				await expect(storage.machines.takeBasePushes(lease, at(50), at(0))).rejects.toThrow();
 			} finally {
 				await storage.close();
 			}

@@ -43,9 +43,10 @@ type Dependencies = {
 	 */
 	onRevoked?: (userId: string, before: Date) => void;
 	/**
-	 * A push to a repository's default branch changed what its bases are made from (`basePush`): its
-	 * bases are built again. Resolves once they are asked for, with how many; `undefined` where base
-	 * builds are off.
+	 * A push to a repository's default branch changed what its bases are made from (`basePush`): it
+	 * is kept for the writer to build its bases again, on any process. Resolves with 1 where this
+	 * delivery kept it, 0 where it was kept before or no Planner uses the repository's bases, and
+	 * `undefined` where base builds are off.
 	 */
 	onBaseChanged?: (
 		repository: { id: string; owner: string; name: string },
@@ -326,8 +327,8 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 	}
 
 	/**
-	 * A verified `push` delivery: a push that changed what a repository's bases are made from builds
-	 * them again, on the writer, which holds the builds. Anything else is answered and ignored.
+	 * A verified `push` delivery: a push that changed what a repository's bases are made from is kept
+	 * for the writer to build them again. Anything else is answered and ignored.
 	 */
 	async function pushed(push: BasePush, onBaseChanged: NonNullable<Dependencies["onBaseChanged"]>) {
 		try {
@@ -381,12 +382,6 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 			let push = basePush(body);
 			let onBaseChanged = dependencies.onBaseChanged;
 			if (!push?.changesBase || !onBaseChanged) return json({ result: "ignored" }, 202);
-			// The builds are the writer's.
-			if (dependencies.writer?.() === false) {
-				return json({ error: "this process no longer holds the writer lease" }, 503, {
-					"retry-after": "1",
-				});
-			}
 			if (pushing >= WEBHOOK_READS_AT_ONCE) {
 				return json({ error: "too many deliveries at once" }, 503, { "retry-after": "1" });
 			}

@@ -7,7 +7,7 @@ import {
 	READ_BY_0_0_67,
 	REPOSITORY_STORE_ANSWER,
 } from "@chopin/protocol/machine-store.test-fixtures";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,7 @@ import type { AgentLink } from "../harness/remote/link";
 import type { PlannerAttachments } from "../harness/remote/attachments";
 import type { GitHub, GitHubTeamIds } from "../github/client";
 import { Router } from "../http/router";
+import { registerGitHubWebhook } from "../auth/github-webhook";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { PostgresStorage } from "../storage/postgres/adapter";
 import type { StorageAdapter } from "../storage/port";
@@ -2648,6 +2649,74 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 		expect((await older.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
+/** A push to a repository's default branch, by the commits it moved the branch from and to. */
+const PUSH = `${"a".repeat(40)}..${"b".repeat(40)}`;
+
+test("the same push delivered to two processes builds one base", () =>
+	withImds(async fixture => {
+		let first = await builderPool(fixture);
+		let second = await builderPool(fixture, {
+			shared: { storage: first.context.storage, lease: first.context.lease },
+		});
+		await first.context.storage.machines.baseAsked(first.context.lease, {
+			repositoryId: "repo",
+			os: "linux",
+			image: IMAGE,
+			repositoryOwner: "org",
+			repositoryName: "repo",
+			askedAt: new Date(),
+		});
+		// Each process answers GitHub's webhook, as a deployment behind one address does.
+		let secret = "a-webhook-secret-of-at-least-32-characters";
+		let webhooks = [first, second].map(({ context }) => {
+			let router = new Router();
+			registerGitHubWebhook(router, {
+				secret,
+				storage: context.storage,
+				sessions: new Sessions(context.storage, true),
+				clock: () => new Date(),
+				onBaseChanged: (repository, push) => context.runtime.recordBasePush(repository, push),
+			});
+			return router;
+		});
+		let body = JSON.stringify({
+			ref: "refs/heads/main",
+			before: "a".repeat(40),
+			after: "b".repeat(40),
+			commits: [{ added: [], removed: [], modified: [".atomic/blueprint.yaml"] }],
+			repository: {
+				node_id: "repo",
+				name: "repo",
+				owner: { login: "org" },
+				default_branch: "main",
+			},
+		});
+		let deliver = async (router: Router) =>
+			await (await router.handle(
+				new Request("https://chopin.test/api/github/webhook", {
+					method: "POST",
+					headers: {
+						"x-github-event": "push",
+						"x-github-delivery": crypto.randomUUID(),
+						"x-hub-signature-256": `sha256=${
+							createHmac("sha256", secret).update(body).digest("hex")
+						}`,
+					},
+					body,
+				}),
+			))!.json();
+		let answers = await Promise.all(webhooks.map(deliver));
+		expect(answers.map(answer => answer.result).toSorted()).toEqual(["ignored", "rebuilding"]);
+		// One process took the push, and one base build waits there: one builder in all is leased.
+		let builders = [
+			await first.builder("vm-builder-1", crypto.randomUUID()),
+			await second.builder("vm-builder-2", crypto.randomUUID()),
+		];
+		let statuses = [];
+		for (let { ask } of builders) statuses.push((await ask("/api/connector/base-build")).status);
+		expect(statuses.toSorted()).toEqual([200, 204]);
+	}));
+
 test("a push builds again the bases a repository's Planners asked for this week, one build at a time, and none of another repository", () =>
 	withImds(async fixture => {
 		let { context, builder } = await builderPool(fixture);
@@ -2667,19 +2736,17 @@ test("a push builds again the bases a repository's Planners asked for this week,
 		expect((await ask("/api/connector/base-build")).status).toBe(200);
 		// A push while that build runs asks for one more, after it: never a second at once.
 		expect(
-			await context.runtime.rebuildBases(
-				{ id: "repo", owner: "org", name: "repo" },
-				"1".repeat(40),
-			),
+			await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
 		).toBe(1);
+		// The same push delivered again is kept once: nothing more is built.
+		expect(
+			await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH),
+		).toBe(0);
 		let other = await builder("vm-builder-2", crypto.randomUUID());
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 		// No Planner asked for this one's bases: a push builds nothing.
 		expect(
-			await context.runtime.rebuildBases(
-				{ id: "repo-2", owner: "org", name: "repo-2" },
-				"1".repeat(40),
-			),
+			await context.runtime.recordBasePush({ id: "repo-2", owner: "org", name: "repo-2" }, PUSH),
 		).toBe(0);
 		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
 	}));
@@ -2698,10 +2765,7 @@ test("a push while a builder reads the head it builds is built by one more build
 			let head = await read(...args);
 			if (!pushed) {
 				pushed = true;
-				await context.runtime.rebuildBases(
-					{ id: "repo", owner: "org", name: "repo" },
-					"2".repeat(40),
-				);
+				await context.runtime.recordBasePush({ id: "repo", owner: "org", name: "repo" }, PUSH);
 			}
 			return head;
 		};
