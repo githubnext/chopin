@@ -4805,6 +4805,16 @@ describe("Chopin's OAuth authorization page, to the letter and at its edges", ()
 		expect(fields.consent).toBe(signed);
 	});
 
+	it("posts only the request's fields from its consent form, with nothing between them", async () => {
+		let { register, authorizePath, signIn, handle } = setup();
+		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
+		let { cookie } = await signIn(path);
+		let html = await (await handle(path, { headers: { cookie } })).text();
+		let start = '<form method="post" action="/oauth/authorize">';
+		let fields = html.slice(html.indexOf(start) + start.length, html.indexOf("\n<button"));
+		expect(fields).toMatch(/^(<input type="hidden" name="[a-z_]+" value="[^"]*">){9}$/);
+	});
+
 	it("sets no cookie on a consent page reached without a sign-in round", async () => {
 		let { register, authorizePath, signIn, handle } = setup();
 		let path = authorizePath(await register(), {}, await challengeOf(VERIFIER));
