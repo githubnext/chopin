@@ -184,6 +184,17 @@ const ATTEMPT_TTL_MS = 10 * 60 * 1_000;
 const REFRESH_EARLY_MS = 5 * 60 * 1_000;
 const SECRET_BYTES = 32;
 const SESSION_CONTEXT = "chopin:hosted-session:v1";
+/**
+ * What a login's credentials are handed over for (`#handOver`): a browser's request, its cookie's
+ * secret checked; a person's grant or work (`forUser`); the work resting on a signed-out login, for
+ * that very rest; or a caller naming the login by its ID (`resolve`, `inspect`, `use`).
+ */
+type UseScope =
+	| { kind: "browser" }
+	| { kind: "person" }
+	| { kind: "rest"; rest: LoginRest }
+	| { kind: "id" };
+
 /** How often `forUser` tries again a person's stored login Key Vault couldn't open, at most. */
 const REOPEN_EVERY_MS = 30_000;
 
@@ -449,6 +460,8 @@ export class Sessions {
 	readonly #clock: Clock;
 	readonly #options: SessionOptions;
 	readonly #key: Promise<CryptoKey> | undefined;
+	/** What each login handed over was handed over for, as `use` hands it over again. */
+	readonly #scopes = new WeakMap<AuthenticatedSession, UseScope>();
 	/** What seals and opens stored logins' GitHub tokens. */
 	readonly #sealer: CredentialSealer | undefined;
 	/**
@@ -755,11 +768,8 @@ export class Sessions {
 			|| !equal(hash(parsed.secret), found.secretHash)
 			|| !this.#browsed(found.session.id)
 		) return undefined;
-		let current = this.#writing() ? found : await this.#servable(found);
-		if (!current) return undefined;
-		let resolved = await this.#resolve(current);
 		// Its browser may have signed out while it was checked: no browser request uses it then.
-		return resolved && this.#browsed(resolved.session.id) ? resolved : undefined;
+		return this.#resolveId(found.session.id, { kind: "browser" });
 	}
 
 	/**
@@ -1139,24 +1149,20 @@ export class Sessions {
 
 	/** Resolve an already-authorized internal owner from this process. */
 	async resolve(id: string): Promise<AuthenticatedSession | undefined> {
-		return this.#resolveId(id);
+		return this.#resolveId(id, { kind: "id" });
 	}
 
-	/** `resolve`, or for `forRest`, the work resting on a signed-out login that asks for it. */
-	async #resolveId(id: string, forRest?: LoginRest): Promise<AuthenticatedSession | undefined> {
+	/** Login `id` made fresh, then handed over for `scope` (`#handOver`). */
+	async #resolveId(id: string, scope: UseScope): Promise<AuthenticatedSession | undefined> {
 		let held = this.#sessions.get(id);
 		if (!held || held.session.expiresAt <= this.#clock()) return undefined;
-		let wasHeld = this.#held.has(id);
-		let resolved: AuthenticatedSession | undefined;
-		// The writer's memory is the login, as it was: storage is read only by another process.
-		if (this.#writing()) resolved = await this.#resolve(held);
-		else {
-			let current = await this.#servable(held, false, forRest);
-			resolved = current && await this.#resolve(current);
-		}
-		// Learned signed out while it was resolved: only the work resting on it is served it.
-		if (resolved && !forRest && !wasHeld && this.#held.has(id)) return undefined;
-		return resolved;
+		// Another process renews nothing for a login storage no longer keeps for this use.
+		let current = this.#writing()
+			? held
+			: await this.#servable(held, false, scope.kind === "rest" ? scope.rest : undefined);
+		if (!current) return undefined;
+		let fresh = await this.#resolve(current);
+		return fresh && this.#handOver(fresh.session.id, scope);
 	}
 
 	/**
@@ -1194,11 +1200,9 @@ export class Sessions {
 			if (held.session.userId !== userId || held.source || !this.#browsed(held.session.id)) {
 				continue;
 			}
-			let current = this.#writing() ? held : await this.#servable(held);
-			if (!current) continue;
-			let resolved = await this.resolve(current.session.id);
 			// Its browser may have signed out while it was checked: then it starts nothing new.
-			if (resolved && this.#browsed(resolved.session.id)) return resolved;
+			let resolved = await this.#resolveId(held.session.id, { kind: "person" });
+			if (resolved) return resolved;
 		}
 		return undefined;
 	}
@@ -1240,7 +1244,7 @@ export class Sessions {
 			let current = this.#sessions.get(id);
 			let rest = current?.session.userId === userId ? this.#rests.get(id)?.find(serves) : undefined;
 			if (!rest) continue;
-			let resolved = await this.#resolveId(id, rest);
+			let resolved = await this.#resolveId(id, { kind: "rest", rest });
 			// That very rest still serves once it is resolved: its turn may have ended, or let go of it,
 			// meanwhile, and then it serves nothing.
 			let still = this.#rests.get(id)?.find(other => other.restId === rest.restId);
@@ -1425,14 +1429,9 @@ export class Sessions {
 	async inspect(id: string): Promise<AuthenticatedSession | undefined> {
 		if (this.#refreshes.has(id) || this.#revocations.has(id)) return undefined;
 		let held = this.#sessions.get(id);
-		if (!held) return undefined;
-		let current = this.#writing() ? held : await this.#servable(held);
-		if (
-			!current
-			|| current.session.expiresAt <= this.#clock()
-			|| current.accessExpiresAt <= this.#clock()
-		) return undefined;
-		return this.#authenticated(current);
+		if (!held || held.accessExpiresAt <= this.#clock()) return undefined;
+		let handed = await this.#handOver(id, { kind: "id" });
+		return handed && handed.access.expiresAt > this.#clock() ? handed : undefined;
 	}
 
 	/** Resolve a copied agent credential without yielding before its request starts. */
@@ -1493,11 +1492,12 @@ export class Sessions {
 	): Promise<{ value: T; authenticated: AuthenticatedSession }> {
 		let current = this.#current(authenticated);
 		if (!current) throw new GitHubError("GitHub authorization expired", 401);
+		// Handed over again, for what it was handed over for, right before each use.
+		let scope = this.#scopes.get(authenticated) ?? { kind: "id" };
+		let handed = await this.#handOver(current.session.id, scope);
+		if (!handed) throw new GitHubError("GitHub authorization expired", 401);
 		try {
-			return {
-				value: await operation(current.accessToken),
-				authenticated: this.#authenticated(current),
-			};
+			return { value: await operation(handed.access.token), authenticated: handed };
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
 		}
@@ -1505,11 +1505,10 @@ export class Sessions {
 		if (!refreshed || this.#sessions.get(current.session.id) !== refreshed) {
 			throw new GitHubError("GitHub authorization expired", 401);
 		}
+		let again = await this.#handOver(refreshed.session.id, scope);
+		if (!again) throw new GitHubError("GitHub authorization expired", 401);
 		try {
-			return {
-				value: await operation(refreshed.accessToken),
-				authenticated: this.#authenticated(refreshed),
-			};
+			return { value: await operation(again.access.token), authenticated: again };
 		} catch (err) {
 			if (!(err instanceof GitHubError) || err.status !== 401) throw err;
 			let rejected = await this.#reject(refreshed.session.id, refreshed.revision, "refused");
@@ -1520,7 +1519,11 @@ export class Sessions {
 		}
 	}
 
-	async #resolve(current: MemorySession): Promise<AuthenticatedSession | undefined> {
+	/**
+	 * `current` made fresh (renewed where due, its person's admission checked where asked), as
+	 * memory: what it hands over is `#handOver`'s to decide.
+	 */
+	async #resolve(current: MemorySession): Promise<MemorySession | undefined> {
 		let fresh = await this.#fresh(current);
 		if (!fresh) return undefined;
 		let authorize = this.#options.authorize;
@@ -1557,7 +1560,7 @@ export class Sessions {
 		}
 		if (this.#sessions.get(fresh.session.id) !== fresh) return undefined;
 		this.#unvetted.delete(fresh.session.id);
-		return this.#authenticated(fresh);
+		return fresh;
 	}
 
 	async #fresh(current: MemorySession): Promise<MemorySession | undefined> {
@@ -1765,6 +1768,77 @@ export class Sessions {
 			}… as the writer before this one stored it`,
 		);
 		return newer;
+	}
+
+	/**
+	 * The one place a login's credentials leave this process for a use. Called after the last wait
+	 * before that use, it decides from what holds at that moment: on the writer, its memory, which
+	 * is the login (only the writer ends one); on any other process, storage, read here, with nothing
+	 * else awaited before the decision. A login storage no longer keeps is forgotten here, one
+	 * rotated since is taken as stored and decided again, and one storage keeps signed out reaches
+	 * only the work resting on that very rest.
+	 */
+	async #handOver(id: string, scope: UseScope): Promise<AuthenticatedSession | undefined> {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			let current = this.#sessions.get(id);
+			if (!current) return undefined;
+			if (!this.#key || current.source || this.#writing()) return this.#handedOver(current, scope);
+			let stored = await this.#storage.sessions.get(id, this.#clock());
+			if (this.#sessions.get(id) !== current) continue;
+			if (stored?.credentials && stored.credentials.revision > current.revision) {
+				if (!await this.#storedSince(current)) return undefined;
+				continue;
+			}
+			return this.#handedOver(current, scope, stored ?? null);
+		}
+		return undefined;
+	}
+
+	/**
+	 * `#handOver`'s decision, with nothing awaited: from `stored`, as storage keeps the login read
+	 * right before (null: it keeps none), or from memory where it is undefined, as the writer.
+	 */
+	#handedOver(
+		current: MemorySession,
+		scope: UseScope,
+		stored?: StoredWebSession | null,
+	): AuthenticatedSession | undefined {
+		let id = current.session.id;
+		if (
+			this.#sessions.get(id) !== current || current.session.expiresAt <= this.#clock()
+			|| this.#pendingDeletes.has(id) || this.#revocations.has(id)
+		) return undefined;
+		let held = (rest: LoginRest) =>
+			(this.#rests.get(id) ?? []).some(other =>
+				other.restId === rest.restId && other.work === rest.work
+			);
+		if (stored !== undefined) {
+			let kept = (rest: LoginRest) =>
+				!!stored?.rests?.some(other => other.restId === rest.restId && other.work === rest.work)
+				&& held(rest);
+			if (
+				!stored?.credentials
+				|| (stored.signedOutAt && !(this.#rests.get(id) ?? []).some(kept))
+			) {
+				this.#sessions.delete(id);
+				this.#options.invalidate?.(current.accessToken);
+				return undefined;
+			}
+			if (stored.credentials.revision !== current.revision) return undefined;
+			if (stored.signedOutAt) {
+				if (!this.#held.has(id)) this.#held.set(id, new Date(stored.signedOutAt));
+				if (scope.kind !== "rest" || !kept(scope.rest)) return undefined;
+			}
+		}
+		if ((scope.kind === "browser" || scope.kind === "person") && !this.#browsed(id)) {
+			return undefined;
+		}
+		// A login kept after sign-out only for the work resting on it is that work's alone.
+		if (scope.kind === "id" && this.#held.has(id)) return undefined;
+		if (scope.kind === "rest" && !held(scope.rest)) return undefined;
+		let handed = this.#authenticated(current);
+		this.#scopes.set(handed, scope);
+		return handed;
 	}
 
 	/** Whether this process is the writer now: it holds the writer lease, and still renews logins. */
@@ -2591,7 +2665,11 @@ export class Sessions {
 				if (this.#pendingDeletes.has(parsed.id) || this.#sessions.has(parsed.id)) continue;
 				// The sign-out is decided as it is asked; an end decided here earlier stands.
 				let decided = this.#clock();
-				if (!await this.#kept(parsed)) return undefined;
+				let kept = await this.#kept(parsed);
+				if (!kept) return undefined;
+				// Signed out of already, by this process or another, its work still resting on it: as
+				// on a process that holds it, a second sign-out changes nothing.
+				if (kept === "held") return parsed.id;
 				if (!this.#sessions.has(parsed.id)) this.#owe(parsed.id, decided);
 				continue;
 			}
@@ -2646,11 +2724,17 @@ export class Sessions {
 		return "held";
 	}
 
-	/** Whether storage keeps a login under this cookie's id and secret. */
-	async #kept(parsed: { id: string; secret: Uint8Array }): Promise<boolean> {
+	/**
+	 * Whether storage keeps a login under this cookie's id and secret: "held" where it keeps it
+	 * signed out of, for the work resting on it.
+	 */
+	async #kept(parsed: { id: string; secret: Uint8Array }): Promise<boolean | "held"> {
 		if (!this.#key) return false;
 		let stored = await this.#storage.sessions.get(parsed.id, this.#clock());
-		return !!stored?.credentials && equal(hash(parsed.secret), stored.credentials.secretHash);
+		if (!stored?.credentials || !equal(hash(parsed.secret), stored.credentials.secretHash)) {
+			return false;
+		}
+		return stored.signedOutAt ? "held" : true;
 	}
 
 	/**
