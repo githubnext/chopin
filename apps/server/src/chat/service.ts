@@ -3118,8 +3118,10 @@ export type Placed =
  * It answers nothing (`undefined`) once the instruction's turn has started, it has been handed to
  * the turn running, or it waits in line; `invoked.delivered` then hears whether it reached a turn.
  * A turn it starts holds the Chat from before its entry is saved, so no other turn takes the Chat
- * meanwhile. A stopping process keeps nothing new and answers `planner-unavailable`, so its caller
- * asks the next one.
+ * meanwhile. A stopping process starts no turn and gives nothing to a running one: an instruction
+ * waits in line there, saved, for the next process to start, since an MCP caller doesn't ask again.
+ * An automatic follow-up, which needs a turn now, and an orchestrated instruction that interrupts are
+ * refused with `planner-unavailable` instead, and their callers ask the next one.
  */
 export async function invoke(
 	context: Room,
@@ -3159,8 +3161,12 @@ export async function invoke(
 			return "planner-owner-unavailable" as const;
 		}
 		if (chat.closed) return "planner-unavailable" as const;
-		// A process that is stopping starts no turn: its caller asks again, of the next one.
-		if (startsHeld && !chat.busy && !chat.starting) return "planner-unavailable" as const;
+		// A process that is stopping starts no turn: an automatic follow-up or an instruction that
+		// interrupts is refused, and its caller asks again, of the next one.
+		if (
+			startsHeld && (notice !== undefined || invoked.orchestrated?.interrupt) && !chat.busy
+			&& !chat.starting
+		) return "planner-unavailable" as const;
 		let posted = chat.entries.find(value => value.id === invoked.entryId);
 		// The turn holds the Chat from here, as a message's does, so no other turn starts while its
 		// entry is saved; one that would have waits behind it. People are told it runs once the
@@ -3226,14 +3232,15 @@ export async function invoke(
 		let own = behindOwn(chat, user.id);
 		let idle = !occupied(chat) && !own;
 		// An orchestrated instruction that interrupts is never given to a turn mid-run.
+		// Nor is any given to a turn while the process stops: that turn may be cut off.
 		let steer = !idle && !interrupt && canSteer(context, user.id) && !lineAhead(chat) && !own
-			&& !chat.lining;
+			&& !chat.lining && !startsHeld;
 		// The turn it may be given to, as checked now: a turn that starts while it is saved is not it.
 		let way = steer ? chat.steering : undefined;
 		if (!idle && !steer) {
-			// A stopping process starts no turn and keeps nothing new: its caller asks again, of the
-			// next one.
-			if (startsHeld) return "planner-unavailable" as const;
+			// A stopping process starts no turn: one that interrupts is refused, and its caller asks
+			// again, of the next one. Any other waits in line, saved, for the next process to start.
+			if (startsHeld && interrupt) return "planner-unavailable" as const;
 			if (chat.queue.length >= MAX_QUEUED_MESSAGES) return "queue-full" as const;
 		}
 		if (idle) reserve();

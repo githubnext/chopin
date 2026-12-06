@@ -485,12 +485,12 @@ test("an idle Chat starts a turn for the message, as it always did, and nothing 
 	await until(() => !h.chat.busy);
 });
 
-test("an invoke_planner call while the process is stopping and idle is answered planner-unavailable, for its caller to ask the next process", async () => {
+test("an invoke_planner call while the process is stopping and idle waits in line for the next process, and an automatic follow-up is answered planner-unavailable", async () => {
 	let h = harness();
 	Chat.holdStarts();
 	try {
 		expect(await Chat.invoke(h.context, { id: "U_ana", login: "ana" }, "Review the plan")).toBe(
-			"planner-unavailable",
+			undefined,
 		);
 		expect(
 			await Chat.invoke(
@@ -506,7 +506,7 @@ test("an invoke_planner call while the process is stopping and idle is answered 
 	} finally {
 		Chat.holdStarts(false);
 	}
-	expect(h.chat.entries).toEqual([]);
-	expect(h.chat.waiting).toEqual([]);
+	expect(h.chat.entries.map(entry => entry.text)).toEqual(["Review the plan"]);
+	expect(h.chat.queue.map(item => item.text)).toEqual(["Review the plan"]);
 	expect(h.prompts).toEqual([]);
 });

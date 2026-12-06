@@ -91,6 +91,74 @@ test("an instruction that waits in line behind a job is answered and recorded at
 	expect(call.posted()).toHaveLength(1);
 });
 
+test("an instruction that reaches a stopping process whose Chat is idle waits in line, answered and recorded at once, and the next process starts it without a retry posting it again", async () => {
+	let h = harness();
+	let instruction = "Keep this for the next process.";
+	let call = keyed(h, instruction);
+	Chat.holdStarts();
+	try {
+		expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+		expect((await call.record())?.invokedAt).toBeInstanceOf(Date);
+		expect(await savedLine(h)).toEqual([instruction]);
+		expect(h.prompts).toHaveLength(0);
+	} finally {
+		Chat.holdStarts(false);
+	}
+
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	Chat.resume(h.context);
+	await until(() => h.prompts.length === 1);
+	expect(h.prompts[0]).toContain(instruction);
+	expect(call.posted()).toHaveLength(1);
+});
+
+test("an instruction that reaches a stopping process while a turn runs is not given to that turn: it waits in line, and the next process starts it", async () => {
+	let h = harness();
+	let instruction = "Hold this for a turn of its own.";
+	let call = keyed(h, instruction);
+	let prompts: string[] = [];
+	let steered: string[] = [];
+	let gate = Promise.withResolvers<void>();
+	let session = {
+		activeTools: ["read_plan"],
+		async stream(prompt: string) {
+			prompts.push(prompt);
+			return {
+				fullStream: (async function*() {
+					yield* await gate.promise.then(() => []);
+				})(),
+			};
+		},
+		async steer(text: string) {
+			steered.push(text);
+		},
+		async destroy() {
+			gate.resolve();
+		},
+	};
+	h.context.openPlannerSession = async () => ({ ok: true, value: session }) as never;
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => prompts.length === 1);
+	Chat.holdStarts();
+	try {
+		expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+		expect(h.chat.queue.map(item => item.text)).toEqual([instruction]);
+		expect(await savedLine(h)).toContain(instruction);
+		gate.resolve();
+		await until(() => !h.chat.busy);
+		await h.chat.running;
+		expect(prompts).toHaveLength(1);
+	} finally {
+		Chat.holdStarts(false);
+	}
+	expect(steered).toEqual([]);
+	Chat.resume(h.context);
+	await until(() => prompts.length === 2);
+	expect(prompts[1]).toContain(instruction);
+	expect(call.posted()).toHaveLength(1);
+});
+
 test("an instruction whose running turn ends while it is saved, with a job taking the Chat, waits in line, and the job gives way to it", async () => {
 	let h = harness();
 	let instruction = "Read my instruction.";
