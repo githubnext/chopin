@@ -3569,8 +3569,11 @@ function cleanSessions(): void {
 			new Date(now.getTime() - WEBHOOK_DELIVERY_KEPT_MS),
 		);
 		if (writerLease.held) await pendingSystemInstructions.expire(now);
+		// Planner credentials are stamped on the database's clock: forgotten as of the earlier of the
+		// two clocks, so neither one running ahead forgets one early.
+		let stored = storage.now ? (await storage.now()).getTime() : now.getTime();
 		await storage.plannerCredentials.deleteExpired(
-			new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
+			new Date(Math.min(stored, now.getTime()) - PLANNER_CREDENTIAL_KEPT_MS),
 		);
 		await aiCredentials?.sweep();
 		// Once this process serves, so its holds are rebuilt and its runs recovered: a launch nothing

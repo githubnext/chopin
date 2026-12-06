@@ -8679,6 +8679,45 @@ test("a run or Planner reads its repository as its requester may, never with a m
 	expect(await plannerReaches()).toBe(false);
 });
 
+test("a Planner credential is judged on storage's clock at /mcp: past its expiry there, it mints nothing and its MCP token reaches nothing, however far behind this process's clock is", async () => {
+	let { documentId, request, pairRunner, runtime, storage, auth } = await setup();
+	let connection = await pairRunner(documentId);
+	// Storage's own clock, the database's that every process shares.
+	let database = { offsetMs: 0 };
+	(storage as { now?: () => Promise<Date> }).now = async () =>
+		new Date(Date.now() + database.offsetMs);
+	let credential = "chopin_p_" + "d".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "alice",
+	});
+	let mint = async () =>
+		(await request(
+			"/api/connector/mcp-token",
+			{ planner: credential },
+			undefined,
+			connection.machineToken,
+		))
+			.json();
+	let minted = await mint();
+	expect(minted.token).toStartWith("chopin_mcp2_");
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = () =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: `Bearer ${minted.token}` },
+			}),
+		);
+	expect((await caller())?.user).toMatchObject({ id: "alice" });
+	// The database's clock passes the credential's end; this process's clock (real time) is behind it.
+	database.offsetMs = 900_001;
+	expect(await caller()).toBeUndefined();
+	expect(await mint()).toMatchObject({ error: "credential-invalid" });
+});
+
 test("what Chopin reads on GitHub for a launch it reads with the App, never with a machine's grant", async () => {
 	let { app } = fakeApp(new Set(["bob"]));
 	let { runtime } = await setup(undefined, { app });

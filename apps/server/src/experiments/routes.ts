@@ -948,6 +948,11 @@ function answerOf(effects: RunnerEffect[] | false) {
 }
 
 export function registerExperimentRoutes(router: Router, auth: HostedAuth, options: Options) {
+	/**
+	 * The time Planner credentials are judged by: the database's clock, which every process sharing
+	 * storage reads alike, or this process's when storage is kept in it.
+	 */
+	let storedNow = async () => auth.storage.now ? await auth.storage.now() : auth.clock();
 	/** What mints every token a launch is handed or used for, with the App: the signer alone. */
 	let signer = options.signer ?? (options.app
 		? new AppSigner({
@@ -4057,7 +4062,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function recoverPool() {
 		poolRecovery ??= (async () => {
-			let now = auth.clock();
+			let now = await storedNow();
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
@@ -5208,8 +5213,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return mcpTokens ??= new McpTokens(auth.config.encryptionKey, auth.config.origin);
 		},
 		now: () => auth.clock().getTime(),
-		plannerCredential: (digest: Uint8Array) =>
-			auth.storage.plannerCredentials.find(digest, auth.clock()),
+		// Judged on the database's clock, as it was stamped: a process whose clock is behind takes no
+		// credential past its expiry.
+		plannerCredential: async (digest: Uint8Array) =>
+			auth.storage.plannerCredentials.find(digest, await storedNow()),
 		runCredential(token: string): ReturnType<McpTokenSources["runCredential"]> {
 			try {
 				let { grant, connection } = connections.lookup(token);
@@ -5753,7 +5760,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let live = await auth.storage.plannerCredentials.forDocument(
 			machineId,
 			documentId,
-			auth.clock(),
+			await storedNow(),
 		);
 		if (new Set(live.map(value => value.requester)).size > 1) {
 			fail("unavailable", "This document's Planner is moving between people on this machine.");
