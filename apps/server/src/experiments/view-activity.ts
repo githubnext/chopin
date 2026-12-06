@@ -21,6 +21,14 @@ export const TYPING_WAKE_EXPIRY_MS = 5 * 60_000;
  */
 export const FOCUS_KEEPALIVE_MS = 30 * 60_000;
 
+/**
+ * The clock focus reports and typing wakes are timed on: this process's monotonic clock, so a step of
+ * the wall clock, back or forward, neither stretches nor cuts how long a report counts.
+ */
+export function viewNow(): number {
+	return performance.now();
+}
+
 /** Whether a focus report at `now`, from a socket that last reported one at `last`, is taken. */
 export function focusTaken(last: number | undefined, now: number): boolean {
 	return last === undefined || now - last >= FOCUS_TAKEN_MS || now < last;

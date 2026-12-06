@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
 import {
 	FOCUS_FRESH_MS,
@@ -9,6 +9,7 @@ import {
 	TYPING_WAKE_MS,
 	TypingWakes,
 	typingWakes,
+	viewNow,
 } from "./view-activity";
 
 describe("a page's focus and typing, as they bear on a runner", () => {
@@ -65,5 +66,23 @@ describe("a page's focus and typing, as they bear on a runner", () => {
 		expect(wakes.take("a", 15_000)).toBe(true);
 		// A clock that stepped back asks again rather than never.
 		expect(wakes.take("b", 1_000)).toBe(true);
+	});
+
+	test("a focus report counts on the monotonic clock: a wall clock stepped back doesn't stretch it", () => {
+		let socket: { focusedAt?: number; focusTakenAt?: number } = {};
+		let reported = viewNow();
+		focusReport(socket, reported);
+		// The wall clock steps two hours back after the report.
+		let wall = Date.now() - 2 * 60 * 60_000;
+		let stepped = spyOn(Date, "now").mockImplementation(() => wall);
+		try {
+			let now = viewNow();
+			expect(now).toBeGreaterThanOrEqual(reported);
+			expect(inView(socket.focusedAt, now)).toBe(true);
+			// Once FOCUS_FRESH_MS has passed on the clock the report is timed on, it no longer counts.
+			expect(inView(socket.focusedAt, reported + FOCUS_FRESH_MS)).toBe(false);
+		} finally {
+			stepped.mockRestore();
+		}
 	});
 });
