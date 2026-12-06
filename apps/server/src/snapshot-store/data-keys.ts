@@ -251,9 +251,14 @@ export class SnapshotKeys {
 
 	/**
 	 * `document`'s current data key for `purpose`, made the first time it is asked for. Two servers
-	 * asking at once end up with the same key: storage keeps the first one written.
+	 * asking at once end up with the same key: storage keeps the first one written. A memory key is only
+	 * ever issued to one runner, by `memoryWriteKey`.
 	 */
-	async key(lease: Lease, document: string, purpose: SnapshotKeyPurpose): Promise<SnapshotDataKey> {
+	async key(
+		lease: Lease,
+		document: string,
+		purpose: Exclude<SnapshotKeyPurpose, "memory">,
+	): Promise<SnapshotDataKey> {
 		let stored = await this.store.snapshotKey(document, purpose);
 		if (!stored) {
 			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
@@ -285,7 +290,7 @@ export class SnapshotKeys {
 	 * The version of `document`'s memory key issued to the runner `machineId` as its lease's write key: the key
 	 * its one sleep checkpoint is encrypted with. A runner's first wake gets a fresh version and every later
 	 * wake of its lease the same one; no version is issued twice, nor ever again once its image was resumed and
-	 * its key deleted.
+	 * its key deleted. A runner whose key is gone that way gets none again.
 	 */
 	async memoryWriteKey(
 		lease: Lease,
@@ -294,7 +299,12 @@ export class SnapshotKeys {
 	): Promise<SnapshotDataKey> {
 		for (let attempt = 0; attempt < 5; attempt++) {
 			let issued = await this.store.memoryWriteKeyOf(document, machineId);
-			if (issued) return this.open(issued);
+			if (issued?.key) return this.open(issued.key);
+			if (issued) {
+				throw new SnapshotKeyRefused(
+					"This runner's memory key was used up, so its lease can't save memory again.",
+				);
+			}
 			let version = await this.store.nextMemoryKeyVersion(document);
 			let fresh = new Uint8Array(randomBytes(DATA_KEY_BYTES));
 			let { wrapperId, wrapped } = await this.wrapper.wrap(
@@ -302,9 +312,9 @@ export class SnapshotKeys {
 				snapshotKeyContext(document, "memory", version),
 			);
 			let key = { document, purpose: "memory" as const, version, wrapperId, wrapped };
-			if (await this.store.issueMemoryWriteKey(lease, key, machineId)) {
-				return { purpose: "memory", version, key: fresh };
-			}
+			let outcome = await this.store.issueMemoryWriteKey(lease, key, machineId);
+			if (outcome === "issued") return { purpose: "memory", version, key: fresh };
+			if (outcome === "gone") throw new SnapshotKeyRefused("The document is gone.");
 		}
 		throw new SnapshotKeyRefused("Another server kept issuing the same memory key version.");
 	}

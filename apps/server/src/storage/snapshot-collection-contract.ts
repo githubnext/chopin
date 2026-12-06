@@ -549,16 +549,19 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					wrapped: new Uint8Array(48).fill(fill),
 				});
 				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(1);
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 1), "M_a")).toBe(true);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 1), "M_a")).toBe("issued");
 				// The same version again, to anyone: refused, so one version is one lease's.
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 2), "M_b")).toBe(false);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(1, 2), "M_b")).toBe("taken");
 				expect(await storage.machines.memoryWriteKeyIssuedTo(channelId, 1)).toBe("M_a");
 				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(2);
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 3), "M_b")).toBe(true);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 3), "M_b")).toBe("issued");
 				expect(await storage.machines.memoryWriteKeyIssuedTo(channelId, 3)).toBeUndefined();
 				// One version per runner: M_a's lease writes under version 1 alone, however often it wakes.
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(3, 5), "M_a")).toBe(false);
-				expect((await storage.machines.memoryWriteKeyOf(channelId, "M_a"))?.version).toBe(1);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(3, 5), "M_a")).toBe("taken");
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_a")).toEqual({
+					version: 1,
+					key: key(1, 1),
+				});
 				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_none")).toBeUndefined();
 				// Unique to this run: consumption is kept for good, across documents.
 				let digest = createHash("sha256").update(channelId).digest("hex");
@@ -589,7 +592,21 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(await consume(digest, 2)).toEqual({ made: false });
 				// Its version is never issued again, though its key is gone.
 				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(3);
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 4), "M_c")).toBe(false);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2, 4), "M_c")).toBe("taken");
+				// Its runner still reads as issued that version, with no key to write under.
+				expect(await storage.machines.memoryWriteKeyOf(channelId, "M_b")).toEqual({ version: 2 });
+				// A memory key kept with no runner it was issued to still counts: the next version is past it.
+				await storage.machines.addSnapshotKey(lease, key(7, 7));
+				expect(await storage.machines.nextMemoryKeyVersion(channelId)).toBe(8);
+				// A document that doesn't exist is told apart from a version or runner already issued.
+				expect(
+					await storage.machines.issueMemoryWriteKey(
+						lease,
+						{ ...key(1, 1), document: "gone" },
+						"M_a",
+					),
+				)
+					.toBe("gone");
 				// A stale writer issues nothing.
 				let stale = { ...lease, fencing: lease.fencing - 1 };
 				await expect(storage.machines.issueMemoryWriteKey(stale, key(3, 5), "M_c")).rejects
@@ -619,9 +636,9 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 						.sort();
 				// Version 1 goes to the leased runner; version 2 to a runner no longer there.
 				expect(await storage.machines.issueMemoryWriteKey(lease, key(1), runner.machine.id)).toBe(
-					true,
+					"issued",
 				);
-				expect(await storage.machines.issueMemoryWriteKey(lease, key(2), "M_gone")).toBe(true);
+				expect(await storage.machines.issueMemoryWriteKey(lease, key(2), "M_gone")).toBe("issued");
 				expect(await storage.machines.eraseUnresumableMemoryKeys(lease)).toBeGreaterThanOrEqual(1);
 				expect(await kept()).toEqual([1]);
 				// The runner saves its image under version 1 and is spent: the head's image keeps its key.
@@ -682,7 +699,7 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 					wrapped: new Uint8Array(48).fill(1),
 				};
 				expect(await storage.machines.issueMemoryWriteKey(lease, key, runner.machine.id)).toBe(
-					true,
+					"issued",
 				);
 				expect(
 					await storage.machines.editSnapshots(

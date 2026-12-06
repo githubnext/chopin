@@ -891,11 +891,13 @@ export class MemoryMachineStore implements MachineStore {
 		let issued = [...this.#memoryWriteKeys.keys()]
 			.filter(key => key.startsWith(`${document}\u0000`))
 			.map(key => Number(key.slice(document.length + 1)));
-		return Math.max(0, ...issued) + 1;
+		let kept = (this.#keys.get(document) ?? []).filter(key => key.purpose === "memory")
+			.map(key => key.version);
+		return Math.max(0, ...issued, ...kept) + 1;
 	}
 	async issueMemoryWriteKey(lease: Lease, key: StoredSnapshotKey, machineId: string) {
 		this.assertLease(lease);
-		if (!this.documentOf(key.document)) return false;
+		if (!this.documentOf(key.document)) return "gone" as const;
 		let issue = `${key.document}\u0000${key.version}`;
 		let kept = this.#keys.get(key.document) ?? [];
 		let hasOne = [...this.#memoryWriteKeys].some(([found, runner]) =>
@@ -904,11 +906,11 @@ export class MemoryMachineStore implements MachineStore {
 		if (
 			hasOne || this.#memoryWriteKeys.has(issue)
 			|| kept.some(found => found.purpose === "memory" && found.version === key.version)
-		) return false;
+		) return "taken" as const;
 		this.#memoryWriteKeys.set(issue, machineId);
 		kept.push(structuredClone({ ...key, purpose: "memory" as const }));
 		this.#keys.set(key.document, kept);
-		return true;
+		return "issued" as const;
 	}
 	async memoryWriteKeyOf(document: string, machineId: string) {
 		for (let [issue, runner] of this.#memoryWriteKeys) {
@@ -917,7 +919,7 @@ export class MemoryMachineStore implements MachineStore {
 			let key = (this.#keys.get(document) ?? []).find(found =>
 				found.purpose === "memory" && found.version === version
 			);
-			return key && structuredClone(key);
+			return { version, ...(key ? { key: structuredClone(key) } : {}) };
 		}
 		return undefined;
 	}

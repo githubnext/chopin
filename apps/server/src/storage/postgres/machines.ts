@@ -1742,7 +1742,10 @@ export class PostgresMachineStore implements MachineStore {
 	nextMemoryKeyVersion(document: string) {
 		return this.run("read the next memory key version", async () => {
 			let [row] = await this.sql<{ version: number | null }[]>`
-				SELECT max(version) AS version FROM snapshot_memory_write_keys WHERE document = ${document}
+				SELECT GREATEST(
+					(SELECT max(version) FROM snapshot_memory_write_keys WHERE document = ${document}),
+					(SELECT max(version) FROM snapshot_keys WHERE document = ${document} AND purpose = 'memory')
+				) AS version
 			`;
 			return (row?.version ?? 0) + 1;
 		});
@@ -1758,7 +1761,10 @@ export class PostgresMachineStore implements MachineStore {
 					ON CONFLICT DO NOTHING
 					RETURNING version
 				`;
-				if (issued.length === 0) return false;
+				if (issued.length === 0) {
+					let [exists] = await transaction`SELECT 1 FROM channels WHERE id = ${key.document}`;
+					return exists ? "taken" as const : "gone" as const;
+				}
 				let kept = await transaction<{ version: number }[]>`
 					INSERT INTO snapshot_keys (document, purpose, version, wrapper_id, wrapped)
 					VALUES (${key.document}, 'memory', ${key.version}, ${key.wrapperId}, ${key.wrapped})
@@ -1767,9 +1773,9 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				// A key of that version kept already wasn't issued here: issue none.
 				if (kept.length === 0) throw new IssueConflict();
-				return true;
+				return "issued" as const;
 			}).catch((error: unknown) => {
-				if (error instanceof IssueConflict) return false;
+				if (error instanceof IssueConflict) return "taken" as const;
 				throw error;
 			}));
 	}
@@ -1804,13 +1810,22 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	memoryWriteKeyOf(document: string, machineId: string) {
 		return this.run("read a runner's memory write key", async () => {
-			let [row] = await this.sql<KeyRow[]>`
-				SELECT ${this.sql.unsafe(K_KEY_COLUMNS)}
+			// The key's columns are null once its image was resumed or the key erased.
+			let [row] = await this.sql<
+				(Omit<KeyRow, "wrapped"> & { issued: number; wrapped: KeyRow["wrapped"] | null })[]
+			>`
+				SELECT w.version AS issued, ${this.sql.unsafe(K_KEY_COLUMNS)}
 				FROM snapshot_memory_write_keys w
-				JOIN snapshot_keys k ON k.document = w.document AND k.purpose = 'memory' AND k.version = w.version
+				LEFT JOIN snapshot_keys k
+					ON k.document = w.document AND k.purpose = 'memory' AND k.version = w.version
 				WHERE w.document = ${document} AND w.machine_id = ${machineId}
 			`;
-			return row && snapshotKey(row);
+			if (!row) return undefined;
+			let { issued, wrapped, ...key } = row;
+			return {
+				version: issued,
+				...(wrapped !== null ? { key: snapshotKey({ ...key, wrapped }) } : {}),
+			};
 		});
 	}
 	memoryWriteKeyIssuedTo(document: string, version: number) {
