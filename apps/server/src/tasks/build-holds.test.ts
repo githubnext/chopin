@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 
 import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { BUILD_HOLD_MS, buildHolds, builtAfter, HOLD_TIMED_OUT } from "./build-holds";
+import {
+	BUILD_HOLD_MS,
+	buildHolds,
+	builtAfter,
+	HOLD_TIMED_OUT,
+	KEPT_OTHERWISE,
+} from "./build-holds";
 import { NO_TASKS } from "./start-build";
 
 import type { ChannelRecord } from "../storage/model";
@@ -32,6 +38,8 @@ async function world() {
 		attached: false,
 		writes: true as boolean | undefined,
 		signedIn: true,
+		/** When the person was last signed out everywhere. */
+		signedOutAt: undefined as Date | undefined,
 		archived: false,
 		/** The document's build history, by id, in the order builds were asked for. */
 		builds: [] as string[],
@@ -60,7 +68,8 @@ async function world() {
 			asks.push({ channelId: id, userId });
 		},
 		writes: async () => state.writes,
-		signedIn: async () => state.signedIn,
+		signedIn: async (_userId, since) =>
+			state.signedIn && !(state.signedOutAt && state.signedOutAt >= since),
 		channel: async id =>
 			({
 				id,
@@ -669,6 +678,65 @@ describe("an agent's build request while the Planner sleeps", () => {
 		]);
 	});
 
+	test("refuses a request on other terms than the kept one of its revision, rather than claim it", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		let strict = await w.holds.startOrKeep(
+			{ ...request(w), requireSettledDecisions: true },
+			around(() => 4),
+		);
+		expect(strict).toEqual({
+			status: "refused",
+			code: "implementation-active",
+			message: KEPT_OTHERWISE,
+		});
+		expect(await w.holds.startOrKeep({ ...request(w), retry: true }, around(() => 4)))
+			.toMatchObject({ status: "refused", code: "implementation-active" });
+		expect(w.starts).toHaveLength(1);
+		// The same terms, another key: the kept one answers it.
+		expect(await w.holds.startOrKeep(request(w, "other-key"), around(() => 4)))
+			.toMatchObject({ status: "held" });
+	});
+
+	test("reads its caller's sign-in again after the final access read, as the App can still answer", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await settled();
+		w.state.answer = () => ({ status: "drafting", planRevision: 4 });
+		w.state.attached = true;
+		await w.holds.run(w.channelId);
+		let check = w.starts.at(-1)!.mayQueue!;
+		expect(await check()).toBe(true);
+		// The caller signs out while the final access read is under way; that read still says yes.
+		w.deps.writes = async () => {
+			w.state.signedIn = false;
+			return true;
+		};
+		expect(await check()).toBe(false);
+	});
+
+	test("isn't brought back by a sign-in after its caller signed out everywhere", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await settled();
+		// Signed out everywhere a minute after it was kept, then signed in again.
+		await w.pass(60_000);
+		w.state.signedOutAt = new Date("2026-03-01T10:01:00.000Z");
+		await w.pass(60_000);
+		w.state.signedIn = true;
+		w.state.attached = true;
+		let before = w.starts.length;
+		await w.holds.run(w.channelId);
+		expect(w.starts).toHaveLength(before);
+		expect(w.notices).toEqual([
+			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
+			+ "They can sign in again and ask again.",
+		]);
+	});
+
 	test("answers a request for a newer revision by starting it, not with the kept older one", async () => {
 		let w = await world();
 		w.state.answer = notAttached;
@@ -709,7 +777,8 @@ describe("an agent's build request while the Planner sleeps", () => {
 });
 
 describe("a kept request's draft that stops answering", () => {
-	let silent = "Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
+	let silent =
+		"Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. "
 		+ "Select Build to try again.";
 
 	test("goes on while its turn says anything, however slowly", async () => {
