@@ -376,7 +376,9 @@ type VmLaunches = ReturnType<typeof vmCleanups>;
  * The `vm` engine's guest machines, each start written down in the connector's own `folder`: what
  * the connector opens them with, once, before it takes any work. Every cleanup still owed there, a
  * machine a connector before this one handed off and left running included, is run through
- * `helper` first; a machine still owed after that keeps its disk from any other start.
+ * `helper` first; a machine still owed after that keeps its disk from any other start. They start
+ * only through that same helper, which alone knows the machines this record names: a start that
+ * names another is refused (`helper-mismatch`), asking nothing.
  */
 export async function openGuestMachines(options: {
 	folder: string;
@@ -386,7 +388,20 @@ export async function openGuestMachines(options: {
 }): Promise<GuestMachines> {
 	let launches = vmCleanups(options.folder);
 	await launches.settle(options.helper);
-	return { startVm: createStartVm(launches), cpus: options.cpus, memoryMiB: options.memoryMiB };
+	let start = createStartVm(launches);
+	return {
+		startVm: async (helper, request, signal) => {
+			if (helper !== options.helper) {
+				throw new VmRefused(
+					"helper-mismatch",
+					"A guest machine starts only through the pool image helper its connector opened them with.",
+				);
+			}
+			return await start(helper, request, signal);
+		},
+		cpus: options.cpus,
+		memoryMiB: options.memoryMiB,
+	};
 }
 
 /**

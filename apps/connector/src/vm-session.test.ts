@@ -342,6 +342,16 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 				new AbortController().signal,
 			);
 			expect(next.asked.filter(item => item.op === "start-vm")).toHaveLength(1);
+			// Only through the helper they were opened with: one that never knew these machines is
+			// asked nothing.
+			let other = helper([started]);
+			let error = await reopened.startVm(
+				other.path,
+				{ ...request, imageId: "builder-2", launchId: "launch-3" },
+				new AbortController().signal,
+			).catch(e => e);
+			expect((error as VmRefused).code).toBe("helper-mismatch");
+			expect(other.asked).toEqual([]);
 			await again.stop(new AbortController().signal);
 			// The stand-in for the stopped connector's own streams.
 			await session.stop(AbortSignal.abort());
