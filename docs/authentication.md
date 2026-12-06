@@ -75,7 +75,7 @@ Follow these configuration rules:
 - Set `GITHUB_APP_CLIENT_ID` to the OAuth Client ID, not the numeric `GITHUB_APP_ID`.
 - Generate `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32` and store it outside PostgreSQL and Git.
 - Set `APP_ORIGIN` to one exact `https://` origin with no path or trailing slash (`http://` is allowed only on loopback). Callbacks never trust `Host` or proxy headers.
-- List prior origins in `PREVIOUS_ORIGINS` during [domain migrations](self-hosting.md#moving-to-a-new-origin).
+- List prior origins in `PREVIOUS_ORIGINS` during [domain migrations](self-hosting.md#move-to-a-new-origin).
 
 ## Instance admission
 
