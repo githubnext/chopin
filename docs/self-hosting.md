@@ -375,7 +375,7 @@ You need the following:
 
 #### Confirm that a pool machine reaches the store
 
-Chopin's startup check runs from Chopin's VM. Pool machines reach the store from their own subnet, so check from one of them too. These steps pass the machine's token and the probe credential to `curl` on standard input, so neither appears in the process list. Run them with shell tracing off (`set +x`).
+Chopin's startup check runs from Chopin's VM. Pool machines reach the store from their own subnet, so check from one of them too. These steps pass the machine's token and the probe credential to `curl` on standard input, so neither appears in the process list, and start those `curl` commands with `-q`, so no `.curlrc` adds tracing or redirects. Run them with shell tracing off (`set +x`).
 
 1. On a pool machine, as the account that runs `chopin`, set Chopin's address and read the machine's token:
 
@@ -392,7 +392,7 @@ Chopin's startup check runs from Chopin's VM. Pool machines reach the store from
    ```bash
    PROTOCOL=$(curl -sS "$CHOPIN_URL/api/connector/version" | jq .protocol.max)
    PROBE=$(printf 'authorization: Bearer %s\n' "$TOKEN" |
-     curl -sS --fail-with-body -X POST -H @- \
+     curl -q -sS --fail-with-body -X POST -H @- \
        -H "chopin-connector-protocol: $PROTOCOL" \
        "$CHOPIN_URL/api/connector/snapshot-probe")
    jq 'del(.credential.sas)' <<<"$PROBE"
@@ -419,10 +419,10 @@ Chopin's startup check runs from Chopin's VM. Pool machines reach the store from
    URL=$(jq -r .url <<<"$PROBE")
    SAS=$(jq -r .credential.sas <<<"$PROBE")
    printf 'url = "%s/check.txt?%s"\n' "$URL" "$SAS" |
-     curl -sS --fail --config - -X PUT -H "x-ms-blob-type: BlockBlob" \
+     curl -q -sS --fail --config - -X PUT -H "x-ms-blob-type: BlockBlob" \
        --data-binary "ok" -o /dev/null -w '%{http_code}\n'
    printf 'url = "%s/check.txt?%s"\n' "$URL" "$SAS" |
-     curl -sS --fail --config - -w '\n%{http_code}\n'
+     curl -q -sS --fail --config - -w '\n%{http_code}\n'
    ```
 
    The write prints its status, and the read prints the blob, then its status:
