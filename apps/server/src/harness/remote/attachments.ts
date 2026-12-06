@@ -456,6 +456,21 @@ export class PlannerAttachments {
 		return link !== undefined && await this.verify(channelId, link);
 	}
 
+	/**
+	 * Whether the document's Planner takes a turn now: a client attached and confirmed
+	 * (`confirmed`), nothing holding its turns back (`held`, as a pool runner that closes does), and
+	 * the same link still attached once `held` is answered, as a link can close while it is asked.
+	 */
+	async turnReady(
+		channelId: string,
+		held: () => Promise<boolean>,
+	): Promise<"ready" | "held" | "unattached"> {
+		let link = this.#holds.get(channelId)?.link;
+		if (link === undefined || !await this.verify(channelId, link)) return "unattached";
+		if (await held()) return "held";
+		return this.#holds.get(channelId)?.link === link ? "ready" : "unattached";
+	}
+
 	/** The GitHub login holding the document's Planner, attached or within its grace period. */
 	holder(channelId: string): string | undefined {
 		return this.#holds.get(channelId)?.login;
