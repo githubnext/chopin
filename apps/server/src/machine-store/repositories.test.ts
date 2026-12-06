@@ -14,6 +14,7 @@ import {
 import { runnerKey } from "../experiments/runner-key";
 import { storedMachineMay } from "../testing/machine-may";
 import { StorageError } from "../storage/errors";
+import { UNWRAPPED_FOR_MS } from "../auth/sealing";
 import { MachineStoreRefusal } from "./server";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
@@ -391,14 +392,17 @@ describe("repository database logins", () => {
 	});
 
 	test("give a launch its login sealed under Key Vault from any process, and never refuse it for good while Key Vault can't open it", async () => {
-		let { storage, server, paired, launch, now, lease } = await setup();
+		let { storage, server, paired, launch, now, lease, advance } = await setup();
 		let state = { up: true, kept: new Map<string, Uint8Array>() };
 		let key: CredentialVault["key"] = {
 			wrap: async (_algorithm, dataKey) => {
 				if (!state.up) throw new Error("Key Vault refused");
 				let handle = crypto.getRandomValues(new Uint8Array(16));
 				state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
-				return { keyId: "https://chopin.vault.azure.net/keys/credentials/v1", value: handle };
+				return {
+					keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",
+					value: handle,
+				};
 			},
 			unwrap: async (_algorithm, wrapped, keyId) => {
 				if (!state.up) throw new Error("Key Vault refused");
@@ -420,8 +424,12 @@ describe("repository database logins", () => {
 		let laptop = await paired("doc-1");
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let first = await process().open(planner);
+		let stored = await storage.repositoryLogins.list();
+		// Past the time a process keeps the data keys it made or unwrapped, and its login's renewal.
+		advance(UNWRAPPED_FOR_MS + 1);
 		state.up = false;
 		let down = await process().open(planner).catch(err => err);
+		expect(await storage.repositoryLogins.list()).toEqual(stored);
 		expect(down).toBeInstanceOf(StorageError);
 		expect(down).not.toBeInstanceOf(MachineStoreRefusal);
 		expect((down as StorageError).failure).toBe("unavailable");

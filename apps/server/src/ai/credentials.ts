@@ -8,8 +8,9 @@ import {
 
 import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
-import { imported, signedOutSince } from "../auth/session";
-import { CredentialKeyUnavailable, CredentialSealer } from "../auth/sealing";
+import { signedOutSince } from "../auth/session";
+import { CredentialSealer } from "../auth/sealing";
+import { StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
 import {
 	COPILOT_ANSWER_MS,
@@ -31,7 +32,7 @@ import {
 	SUBSCRIPTION_NAMES,
 } from "./subscriptions";
 
-import type { CredentialVault } from "../auth/sealing";
+import type { CredentialVault, PreparedSeal } from "../auth/sealing";
 import type {
 	AiCredentialSummary,
 	AiProvider,
@@ -679,9 +680,10 @@ export class AiCredentials {
 	constructor(options: AiCredentialsOptions) {
 		this.#storage = options.storage;
 		this.#sealer = new CredentialSealer(
-			imported(new Uint8Array(hkdfSync("sha256", options.key, "", CREDENTIAL_CONTEXT, 32))),
+			options.key,
 			CREDENTIAL_CONTEXT,
 			options.vault,
+			() => this.#clock().getTime(),
 		);
 		this.#accountKey = new Uint8Array(hkdfSync("sha256", options.key, "", ACCOUNT_CONTEXT, 32));
 		this.#origin = options.origin;
@@ -1978,8 +1980,9 @@ export class AiCredentials {
 			let secret = (opened as { secret?: unknown }).secret;
 			return typeof secret === "string" && secret ? secret : undefined;
 		} catch (err) {
-			// Sealed under Key Vault, which can't open it now: the key may still be good.
-			if (err instanceof CredentialKeyUnavailable) throw err;
+			// Sealed under Key Vault, which can't open it now, or not by this deployment: the key may
+			// still be good, so it isn't read as unusable.
+			if (err instanceof StorageError) throw err;
 			return undefined;
 		}
 	}
@@ -1996,8 +1999,9 @@ export class AiCredentials {
 				? tokens as SubscriptionTokens
 				: undefined;
 		} catch (err) {
-			// Sealed under Key Vault, which can't open it now: the sign-in may still be good.
-			if (err instanceof CredentialKeyUnavailable) throw err;
+			// Sealed under Key Vault, which can't open it now, or not by this deployment: the sign-in
+			// may still be good, so it isn't read as unusable.
+			if (err instanceof StorageError) throw err;
 			return undefined;
 		}
 	}
@@ -2086,6 +2090,15 @@ export class AiCredentials {
 		if (!tokens) return undefined;
 		if (seen !== tokens.access && this.#current(tokens)) return tokens;
 		if (!this.#writer()) return "unavailable";
+		// Ready to seal before the provider is asked: once it has rotated the refresh token, only
+		// local work is left, so no Key Vault outage can lose the renewed pair. Where Key Vault fails
+		// here, the provider was asked nothing.
+		let sealing: PreparedSeal;
+		try {
+			sealing = await this.#sealer.prepare();
+		} catch {
+			return "unavailable";
+		}
 		let renewed: SubscriptionTokens;
 		try {
 			renewed = await refreshSignIn(record.provider as SubscriptionProvider, tokens, {
@@ -2103,9 +2116,7 @@ export class AiCredentials {
 		}
 		let pending: UnsavedTokens = {
 			tokens: renewed,
-			sealed: await this.#sealer.seal(aad(record.userId, record.provider), {
-				tokens: renewed,
-			}),
+			sealed: await sealing.seal(aad(record.userId, record.provider), { tokens: renewed }),
 		};
 		this.#hold(identity, pending);
 		return await this.#save(current, identity, pending) === "lost" ? undefined : renewed;

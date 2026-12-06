@@ -7,8 +7,10 @@
  * Key Vault wraps, so the server never holds a key that opens every stored credential.
  */
 
-import { KeyVaultError } from "../azure/key-vault";
-import { StorageError } from "../storage/errors";
+import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+
+import { KeyVaultError, keyVaultKeyId } from "../azure/key-vault";
+import { corrupt, StorageError } from "../storage/errors";
 
 import type { KeyVaultKey } from "../azure/key-vault";
 
@@ -16,10 +18,18 @@ const LOCAL_VERSION = 1;
 const VAULT_VERSION = 2;
 const NONCE_BYTES = 12;
 const DATA_KEY_BYTES = 32;
-/** What every version-2 payload is bound to besides its kind and its record. */
+/** What every version-2 outer envelope is bound to besides its kind. */
 const VAULT_CONTEXT = "chopin:credential-envelope:v2";
+/** What the key of version-2 envelopes' MAC is derived for, from SESSION_ENCRYPTION_KEY. */
+const MAC_CONTEXT = "chopin:credential-envelope:v2:mac";
+const MAC_BYTES = 32;
 /** How many unwrapped data keys a process keeps, newest first, so a credential opens without a call. */
 const UNWRAPPED_KEPT = 512;
+/**
+ * How long a process keeps a data key it unwrapped. Disabling a key version stops new unwraps at
+ * once; credentials a process already opened keep opening there until this runs out.
+ */
+export const UNWRAPPED_FOR_MS = 10 * 60_000;
 /** How often each kind of credential logs that Key Vault couldn't seal or open one, at most. */
 const REPORT_EVERY_MS = 60_000;
 
@@ -34,6 +44,10 @@ function random(bytes: number): Uint8Array {
 
 function buffer(value: Uint8Array): ArrayBuffer {
 	return value.slice().buffer as ArrayBuffer;
+}
+
+function equal(left: Uint8Array, right: Uint8Array): boolean {
+	return left.length === right.length && timingSafeEqual(left, right);
 }
 
 export async function imported(value: Uint8Array): Promise<CryptoKey> {
@@ -100,36 +114,70 @@ export type CredentialVault = {
 	seal: "local" | "key-vault";
 };
 
+/** A seal made ready by `CredentialSealer.prepare`: it seals one credential, with local work alone. */
+export type PreparedSeal = { seal(aad: string, value: unknown): Promise<Uint8Array> };
+
 /**
- * Seals and opens one kind of stored credential, `context`. Without a vault, or with
- * CREDENTIAL_SEAL=local, it seals as `encrypted` does with `local`, byte for byte. With
- * CREDENTIAL_SEAL=key-vault, each credential gets a new random data key and nonce; Key Vault wraps
- * the data key, and the envelope keeps the wrapped key and the key version that wrapped it:
- * `[2][key ID length, 2 bytes][key ID][wrapped length, 2 bytes][wrapped data key][nonce][AES-GCM]`.
- * The payload is bound to `context` and the caller's `aad`, never to the key version, so moving the
- * data key to another version leaves the payload as it was. Both versions always open.
+ * Seals and opens one kind of stored credential, `context`, from the deployment's
+ * SESSION_ENCRYPTION_KEY, `secret`.
+ *
+ * It always seals with today's envelope first, under the key derived from `secret` for `context`
+ * and bound to the caller's `aad`; without a vault, or with CREDENTIAL_SEAL=local, that is the whole
+ * envelope, byte for byte. With CREDENTIAL_SEAL=key-vault, that envelope is sealed again under a
+ * new random data key, which Key Vault wraps, and the outer envelope keeps the wrapped key and the
+ * key version that wrapped it, then a MAC under a key derived from `secret`:
+ * `[2][key ID length, 2 bytes][key ID][wrapped length, 2 bytes][wrapped data key][nonce][AES-GCM][MAC]`.
+ *
+ * So a credential sealed under Key Vault opens only with both Key Vault and `secret`, and only
+ * whoever holds `secret` can make one: Key Vault's public key alone makes nothing that opens. The
+ * MAC is checked before Key Vault is asked anything. The outer layer is bound to `context`, and the
+ * inner one to the record, so moving a credential between the formats, or its data key to another
+ * key version, needs nothing of the record. Both formats always open.
  */
 export class CredentialSealer {
 	readonly #local: Promise<CryptoKey>;
+	readonly #mac: Uint8Array;
 	readonly #context: string;
 	readonly #vault: CredentialVault | undefined;
-	/** Data keys unwrapped by this process, by key ID and wrapped key: each opens one credential. */
-	readonly #unwrapped = new Map<string, Promise<CryptoKey>>();
+	/** Data keys unwrapped by this process, by key ID and wrapped key, each until it expires. */
+	readonly #unwrapped = new Map<string, { key: Promise<CryptoKey>; until: number }>();
+	readonly #clock: () => number;
 	#reportedAt = -Infinity;
 
-	constructor(local: Promise<CryptoKey>, context: string, vault?: CredentialVault) {
-		this.#local = local;
+	constructor(
+		secret: Uint8Array,
+		context: string,
+		vault?: CredentialVault,
+		clock: () => number = Date.now,
+	) {
+		this.#clock = clock;
+		this.#local = imported(new Uint8Array(hkdfSync("sha256", secret, "", context, 32)));
+		this.#mac = new Uint8Array(hkdfSync("sha256", secret, "", MAC_CONTEXT, 32));
 		this.#context = context;
 		this.#vault = vault;
 	}
 
 	async seal(aad: string, value: unknown): Promise<Uint8Array> {
-		if (this.#vault?.seal !== "key-vault") return encrypted(await this.#local, aad, value);
+		return (await this.prepare()).seal(aad, value);
+	}
+
+	/**
+	 * Gets ready to seal one credential, with every call to Key Vault made now: a credential that
+	 * only exists once something can't be undone, such as a refresh token its provider rotated, is
+	 * then sealed with local work alone, so a Key Vault outage can't lose it. Throws
+	 * `CredentialKeyUnavailable`, before anything was asked of the provider, when Key Vault fails.
+	 */
+	async prepare(): Promise<PreparedSeal> {
+		let local = this.#local;
+		if (this.#vault?.seal !== "key-vault") {
+			return { seal: async (aad, value) => encrypted(await local, aad, value) };
+		}
 		let dataKey = random(DATA_KEY_BYTES);
 		let wrapped: { keyId: string; value: Uint8Array };
 		try {
 			wrapped = await this.#vault.key.wrap("RSA-OAEP-256", dataKey);
 		} catch (err) {
+			dataKey.fill(0);
 			throw this.#reported(
 				new CredentialKeyUnavailable(
 					`Key Vault didn't wrap a new credential's key, so it wasn't stored.${
@@ -141,51 +189,85 @@ export class CredentialSealer {
 		}
 		let key = await imported(dataKey);
 		dataKey.fill(0);
+		let used = false;
+		return {
+			seal: async (aad, value) => {
+				// One data key seals one credential.
+				if (used) throw new Error("A prepared seal seals one credential");
+				used = true;
+				let envelope = await this.#outer(key, wrapped, await encrypted(await local, aad, value));
+				// This process made the data key, so it opens what it sealed without asking Key Vault.
+				this.#keep(
+					`${wrapped.keyId}\n${Buffer.from(wrapped.value).toString("base64")}`,
+					Promise.resolve(key),
+				);
+				return envelope;
+			},
+		};
+	}
+
+	/** `inner`, today's envelope, sealed again under `key`, which Key Vault wrapped as `wrapped`. */
+	async #outer(
+		key: CryptoKey,
+		wrapped: { keyId: string; value: Uint8Array },
+		inner: Uint8Array,
+	): Promise<Uint8Array> {
 		let keyId = encoder.encode(wrapped.keyId);
 		let nonce = random(NONCE_BYTES);
 		let sealed = new Uint8Array(
 			await crypto.subtle.encrypt(
-				{ name: "AES-GCM", iv: buffer(nonce), additionalData: buffer(this.#bound(aad)) },
+				{ name: "AES-GCM", iv: buffer(nonce), additionalData: buffer(this.#bound()) },
 				key,
-				buffer(encoder.encode(JSON.stringify(value))),
+				buffer(inner),
 			),
 		);
-		let envelope = new Uint8Array(
+		let body = new Uint8Array(
 			1 + 2 + keyId.length + 2 + wrapped.value.length + NONCE_BYTES + sealed.length,
 		);
-		let view = new DataView(envelope.buffer);
+		let view = new DataView(body.buffer);
 		let at = 0;
-		envelope[at++] = VAULT_VERSION;
+		body[at++] = VAULT_VERSION;
 		view.setUint16(at, keyId.length);
-		envelope.set(keyId, at += 2);
+		body.set(keyId, at += 2);
 		view.setUint16(at += keyId.length, wrapped.value.length);
-		envelope.set(wrapped.value, at += 2);
-		envelope.set(nonce, at += wrapped.value.length);
-		envelope.set(sealed, at + NONCE_BYTES);
+		body.set(wrapped.value, at += 2);
+		body.set(nonce, at += wrapped.value.length);
+		body.set(sealed, at + NONCE_BYTES);
+		let envelope = new Uint8Array(body.length + MAC_BYTES);
+		envelope.set(body);
+		envelope.set(this.#tag(body), body.length);
 		return envelope;
 	}
 
 	/**
 	 * What `envelope` holds, if it was sealed for this kind of credential with `aad`. Throws an
-	 * ordinary error when it wasn't, as `decrypted` does, and `CredentialKeyUnavailable` when it was
-	 * sealed under Key Vault and can't be opened now.
+	 * ordinary error when it wasn't, as `decrypted` does; `StorageError` "corrupt" when it is in
+	 * Key Vault's format but this deployment didn't make it; and `CredentialKeyUnavailable` when it
+	 * was sealed under Key Vault and can't be opened now.
 	 */
 	async open(aad: string, envelope: Uint8Array): Promise<unknown> {
 		if (envelope[0] !== VAULT_VERSION) return decrypted(await this.#local, aad, envelope);
-		let parts = parsed(envelope);
-		if (!parts) throw new Error("bad envelope");
+		let body = envelope.subarray(0, envelope.length - MAC_BYTES);
+		let parts = envelope.length > MAC_BYTES ? parsed(body) : undefined;
+		if (!parts || !equal(this.#tag(body), envelope.subarray(body.length))) {
+			throw corrupt(
+				`a stored ${this.#context} credential is in Key Vault's format, but this deployment didn't seal it`,
+			);
+		}
 		let key = await this.#unwrap(parts.keyId, parts.wrapped);
-		let plaintext = await crypto.subtle.decrypt(
-			{ name: "AES-GCM", iv: buffer(parts.nonce), additionalData: buffer(this.#bound(aad)) },
-			key,
-			buffer(parts.sealed),
+		let inner = new Uint8Array(
+			await crypto.subtle.decrypt(
+				{ name: "AES-GCM", iv: buffer(parts.nonce), additionalData: buffer(this.#bound()) },
+				key,
+				buffer(parts.sealed),
+			),
 		);
-		return JSON.parse(decoder.decode(plaintext));
+		return decrypted(await this.#local, aad, inner);
 	}
 
 	/** `error`, logged for the operator at most once a minute for this kind of credential. */
 	#reported(error: CredentialKeyUnavailable): CredentialKeyUnavailable {
-		let now = Date.now();
+		let now = this.#clock();
 		if (now - this.#reportedAt >= REPORT_EVERY_MS) {
 			this.#reportedAt = now;
 			console.error(`[credentials] ${this.#context}: ${error.message}`);
@@ -193,54 +275,91 @@ export class CredentialSealer {
 		return error;
 	}
 
-	#bound(aad: string): Uint8Array {
-		return encoder.encode(JSON.stringify([VAULT_CONTEXT, this.#context, aad]));
+	#bound(): Uint8Array {
+		return encoder.encode(JSON.stringify([VAULT_CONTEXT, this.#context]));
+	}
+
+	/** The MAC of an outer envelope's `body`, for this kind of credential. */
+	#tag(body: Uint8Array): Uint8Array {
+		return new Uint8Array(
+			createHmac("sha256", this.#mac).update(this.#bound()).update(new Uint8Array([0])).update(body)
+				.digest(),
+		);
 	}
 
 	#unwrap(keyId: string, wrapped: Uint8Array): Promise<CryptoKey> {
 		let vault = this.#vault;
+		let named = keyNamed(keyId);
 		if (!vault) {
 			return Promise.reject(
 				this.#reported(
 					new CredentialKeyUnavailable(
-						`A stored credential is sealed under the Key Vault key ${keyId}, but CREDENTIAL_KEY_VAULT_KEY isn't set. Set it to that key to open it.`,
+						`A stored credential is sealed under the Key Vault key ${named}, but CREDENTIAL_KEY_VAULT_KEY isn't set. Set it to that key to open it.`,
 					),
 				),
 			);
 		}
 		let name = `${keyId}\n${Buffer.from(wrapped).toString("base64")}`;
+		let now = this.#clock();
 		let kept = this.#unwrapped.get(name);
-		if (kept) {
+		if (kept && kept.until > now) {
 			this.#unwrapped.delete(name);
 			this.#unwrapped.set(name, kept);
-			return kept;
+			return kept.key;
 		}
 		let key = vault.key.unwrap("RSA-OAEP-256", wrapped, keyId).then(
 			async opened => {
 				let dataKey = opened.value;
 				try {
+					if (dataKey.length !== DATA_KEY_BYTES) {
+						throw new KeyVaultError(
+							`Key Vault answered an unwrapped key of ${dataKey.length} bytes, not ${DATA_KEY_BYTES}.`,
+							undefined,
+							false,
+						);
+					}
 					return await imported(dataKey);
 				} finally {
 					dataKey.fill(0);
 				}
 			},
-			err => {
-				throw this.#reported(
-					new CredentialKeyUnavailable(
-						`Key Vault didn't unwrap a stored credential's key, sealed with ${keyId}.${
-							why(err)
-						} The server's managed identity must be allowed to unwrap with that key, and that version must be enabled.`,
-						{ cause: err },
-					),
-				);
-			},
-		);
-		this.#unwrapped.set(name, key);
-		key.catch(() => this.#unwrapped.delete(name));
+		).catch(err => {
+			throw this.#reported(
+				new CredentialKeyUnavailable(
+					`Key Vault didn't unwrap a stored credential's key, sealed with ${named}.${
+						why(err)
+					} The server's managed identity must be allowed to unwrap with that key, and that version must be enabled.`,
+					{ cause: err },
+				),
+			);
+		});
+		this.#keep(name, key);
+		key.catch(() => {
+			if (this.#unwrapped.get(name)?.key === key) this.#unwrapped.delete(name);
+		});
+		return key;
+	}
+
+	/** Keeps a data key for `UNWRAPPED_FOR_MS`, the newest `UNWRAPPED_KEPT` of them. */
+	#keep(name: string, key: Promise<CryptoKey>) {
+		this.#unwrapped.delete(name);
+		this.#unwrapped.set(name, { key, until: this.#clock() + UNWRAPPED_FOR_MS });
 		while (this.#unwrapped.size > UNWRAPPED_KEPT) {
 			this.#unwrapped.delete(this.#unwrapped.keys().next().value!);
 		}
-		return key;
+	}
+}
+
+/**
+ * A stored key ID as diagnostics may name it: the Key Vault key identifier it parses as, or a
+ * description, never the stored text itself.
+ */
+function keyNamed(keyId: string): string {
+	try {
+		let parsed = keyVaultKeyId(keyId, "A stored key ID");
+		return parsed.version ? parsed.url : "with no version (not one Chopin seals with)";
+	} catch {
+		return "that isn't a Key Vault key identifier";
 	}
 }
 

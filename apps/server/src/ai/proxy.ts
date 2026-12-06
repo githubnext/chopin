@@ -1,5 +1,6 @@
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
 
+import { StorageError } from "../storage/errors";
 import { COPILOT_MODEL_API, copilotRefusal } from "./copilot";
 import { modelCatalog } from "./model-catalog";
 
@@ -709,7 +710,19 @@ export function aiProxy(options: AiProxyOptions) {
 		if (standInDropped(request, dropped)) return droppedStandIn();
 		let launchToken = request.headers.get(AI_LAUNCH_HEADER)?.trim() || undefined;
 		let listing = request.method === "GET" && LISTS[provider].test(path);
-		let checked = await options.credentials.authorize(key, provider, launchToken, listing);
+		let checked: Awaited<ReturnType<typeof options.credentials.authorize>>;
+		try {
+			checked = await options.credentials.authorize(key, provider, launchToken, listing);
+		} catch (err) {
+			// The account's credential can't be read now, as when Key Vault isn't answering: it may well
+			// be good, so the request is to be sent again, not taken as refused.
+			if (!(err instanceof StorageError) || err.failure !== "unavailable") throw err;
+			return failure(
+				503,
+				"Chopin can't read this account's credentials now, so the request wasn't sent. Send it again in a moment.",
+				"credential-unavailable",
+			);
+		}
 		if ("refused" in checked) return refused(checked.refused);
 		let body = request.method === "GET" ? undefined : await boundedBody(request);
 		if (body === undefined && request.method !== "GET") {
