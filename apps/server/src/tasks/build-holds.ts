@@ -329,42 +329,96 @@ export function buildHolds(deps: BuildHoldDeps) {
 		};
 	}
 
+	/**
+	 * Admits a press on a document whose Planner isn't attached: what is kept is consent to build
+	 * the revision the presser saw (`press.planRevision`), checked against the document's
+	 * (`current`) before anything waits, and kept as it is, however the document moves on while
+	 * the press asks for its runner (`ask`) and reads its session's reason (`refusal`); the build's
+	 * own revision check ends the hold once the document has. A press nothing would ever start (no
+	 * machine for the session, or no agent client on a server without machines) is refused with
+	 * the session's reason.
+	 */
+	async function admit(input: {
+		press: BuildPress;
+		current: () => number | Promise<number>;
+		ask: () => Promise<void>;
+		refusal: () => Promise<Refusal | undefined>;
+	}): Promise<Admission> {
+		let { press } = input;
+		if (press.planRevision !== await input.current()) return { kind: "stale" };
+		await input.ask();
+		let refused = await input.refusal();
+		if (refused?.reason === "no-machine" || refused?.reason === "no-client") {
+			return { kind: "refused", refusal: refused };
+		}
+		let hold = await pressHold(press);
+		return {
+			kind: "held",
+			held: await view(press.channelId) ?? {
+				id: hold.id,
+				seq: hold.seq,
+				by: hold.userId,
+				until: hold.expiresAt.toISOString(),
+				state: "waiting",
+			},
+		};
+	}
+
 	return {
 		press: pressHold,
 
+		admit,
+
 		/**
-		 * Admits a press on a document whose Planner isn't attached: what is kept is consent to build
-		 * the revision the presser saw (`press.planRevision`), checked against the document's
-		 * (`current`) before anything waits, and kept as it is, however the document moves on while
-		 * the press asks for its runner (`ask`) and reads its session's reason (`refusal`); the build's
-		 * own revision check ends the hold once the document has. A press nothing would ever start (no
-		 * machine for the session, or no agent client on a server without machines) is refused with
-		 * the session's reason.
+		 * Starts a build for an agent's request (MCP `build_plan`, `orchestrate build`) as `start` does,
+		 * except that a request refused only because its session isn't running is kept until it runs,
+		 * as a Build plan press is, and answered `held`; asking again while one is kept answers it
+		 * without starting anything. `read` gives the document's revision and last build now.
 		 */
-		async admit(input: {
-			press: BuildPress;
-			current: () => number;
-			ask: () => Promise<void>;
-			refusal: () => Promise<Refusal | undefined>;
-		}): Promise<Admission> {
-			let { press } = input;
-			if (press.planRevision !== input.current()) return { kind: "stale" };
-			await input.ask();
-			let refused = await input.refusal();
-			if (refused?.reason === "no-machine" || refused?.reason === "no-client") {
-				return { kind: "refused", refusal: refused };
+		async startOrKeep(
+			input: StartPlanBuildInput,
+			around: {
+				read: () => Promise<{ revision: number; lastBuild?: string }>;
+				refusal: () => Promise<Refusal | undefined>;
+			},
+		): Promise<StartPlanBuildResult> {
+			let channelId = input.channel.id;
+			let kept = await view(channelId);
+			if (kept?.state === "waiting" || kept?.state === "drafting") {
+				return { status: "held", held: kept };
 			}
-			let hold = await pressHold(press);
-			return {
-				kind: "held",
-				held: await view(press.channelId) ?? {
-					id: hold.id,
-					seq: hold.seq,
-					by: hold.userId,
-					until: hold.expiresAt.toISOString(),
-					state: "waiting",
+			let before = await around.read();
+			let result = await deps.start(input);
+			if (
+				result.status !== "refused" || result.code !== "planner-not-attached"
+				|| result.planRevision === undefined
+			) {
+				return result;
+			}
+			let admitted = await admit({
+				press: {
+					channelId,
+					id: input.idempotencyKey ?? crypto.randomUUID(),
+					userId: input.user.id,
+					handle: input.user.login,
+					repository: input.repository,
+					planRevision: result.planRevision,
+					...(before.lastBuild ? { afterBuild: before.lastBuild } : {}),
 				},
-			};
+				current: async () => (await around.read()).revision,
+				// Its start asked for the runner already, as the request's own cause.
+				ask: async () => {},
+				refusal: around.refusal,
+			});
+			if (admitted.kind === "held") return { status: "held", held: admitted.held };
+			if (admitted.kind === "stale") {
+				return {
+					status: "refused",
+					code: "revision-conflict",
+					revision: (await around.read()).revision,
+				};
+			}
+			return result;
 		},
 
 		run,

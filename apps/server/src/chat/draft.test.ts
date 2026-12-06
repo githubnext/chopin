@@ -168,6 +168,50 @@ test("a task draft runs a Planner turn with no member message and says who asked
 	expect(retry).toMatchObject({ ok: true, existing: false });
 });
 
+test("a task draft whose turn fails tells whoever waits on it what Chat said", async () => {
+	let { context } = await setup();
+	context.openPlannerSession = async () => ({
+		ok: true,
+		value: {
+			async stream() {
+				throw new Error("The model is out of reach.");
+			},
+			destroy: async () => {},
+		},
+	});
+	let told = Promise.withResolvers<string | undefined>();
+	let result = await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare the tasks.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	expect(result).toMatchObject({ ok: true });
+	let failure = await told.promise;
+	expect(failure).toBeDefined();
+	// The same words as the failure line Chat shows.
+	expect(context.chat.entries.at(-1)?.text).toBe(failure);
+});
+
+test("a task draft whose turn finishes tells whoever waits on it nothing went wrong", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let started = turnOpened();
+	let told = Promise.withResolvers<string | undefined>();
+	await Chat.draftTasks(
+		context,
+		"ana",
+		3,
+		"Prepare.",
+		"@ana asked.",
+		failure => told.resolve(failure),
+	);
+	await started;
+	releases[0]!();
+	expect(await told.promise).toBeUndefined();
+});
+
 test("a task draft asked while another turn runs is refused, not held, and runs when asked again", async () => {
 	let { context, events, prompts, releases, turnOpened } = await setup();
 	let first = turnOpened();

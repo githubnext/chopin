@@ -59,7 +59,7 @@ import type { DecisionCounts, DecisionSnapshot } from "./questions/read-decision
 import type { OrchestrateArguments, OrchestrateResult } from "./agent/orchestrate";
 import type { CreatedView } from "./agent/reading-output";
 import type { StartPlanBuildResult } from "./tasks/start-build";
-import type { PlanStateView } from "@chopin/protocol/implementation";
+import type { HeldBuild, PlanStateView } from "@chopin/protocol/implementation";
 import type { Run, Version } from "./tasks/graphs";
 import type { unapprovedContext } from "./tasks/open-decisions";
 import type { LifecycleArguments } from "./mcp/lifecycle";
@@ -144,7 +144,12 @@ export type Implementation = {
 	unapprovedDecisions?: NonNullable<ReturnType<typeof unapprovedContext>>["unapprovedDecisions"];
 	/** Where the graph's plan revision's files were pushed, which a build of it starts from. */
 	planSource?: { revision: number; branch: string; commit: string };
+	/** A build request kept until the document's session runs, and how the last one ended. */
+	buildHeld?: HeldBuild;
 };
+
+/** No approved graph to read, but a build request kept for the document says where it stands. */
+export type ImplementationHeld = { unavailable: true; buildHeld: HeldBuild };
 
 export type ImplementationInput = {
 	id: string;
@@ -158,7 +163,10 @@ export type ImplementationInput = {
 };
 
 export type Implementations<Caller> = {
-	readImplementation(caller: Caller, id: string): Promise<Implementation | undefined | "forbidden">;
+	readImplementation(
+		caller: Caller,
+		id: string,
+	): Promise<Implementation | ImplementationHeld | undefined | "forbidden">;
 	startImplementation(
 		caller: Caller,
 		input: ImplementationInput,
@@ -719,7 +727,9 @@ export const TOOLS: Tool[] = [
 			+ "is taken (a machine runs as many builds at once as its owner allows; a queued build "
 			+ "starts by itself as one finishes). Returns `already-building` idempotently when the "
 			+ "caller already has an active build for the revision, with `position` and `machine` "
-			+ "while it waits.",
+			+ "while it waits. When the document's Planner isn't running, the request is kept until it "
+			+ "runs and answered `held`; `read_implementation` then reports it as `buildHeld` "
+			+ "(`waiting`, `drafting`, `built`, or `ended` with the reason).",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -2331,6 +2341,15 @@ export function handler<Caller>(
 					);
 					if (implementation === "forbidden") {
 						return respond(text({ code: "repository-forbidden" }, true));
+					}
+					// Its tasks aren't approved yet, but the build kept for it says where it stands.
+					if (implementation && "unavailable" in implementation) {
+						return respond(
+							text(
+								{ code: "implementation-unavailable", buildHeld: implementation.buildHeld },
+								true,
+							),
+						);
 					}
 					return implementation
 						? respond(text(implementation))

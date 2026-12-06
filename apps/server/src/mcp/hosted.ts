@@ -50,7 +50,7 @@ import { buildState, orchestrate as runOrchestrate } from "../agent/orchestrate"
 import { writeIndex } from "../agent/orchestrate-index";
 
 import type { Server } from "bun";
-import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { BuildRequest, HeldBuild } from "@chopin/protocol/implementation";
 import type { HostedAuth } from "../auth/routes";
 import type { KeyedInvocation } from "./invoke";
 import type { Orchestrated } from "../chat/service";
@@ -186,6 +186,8 @@ export type HostedCallbacks = {
 	decisionAnswers?: IdempotentDecisionAnswers;
 	/** Shared build starter for MCP `build_plan` and `orchestrate build`. */
 	startBuild?: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
+	/** A build request kept for a document until its session runs, as `read_implementation` shows it. */
+	heldBuild?: (channelId: string) => Promise<HeldBuild | undefined>;
 	/** Reports the live Planner state of a document for `orchestrate list` / `instruct`. */
 	plannerState?: (channelId: string) => PlannerState;
 	/** Inherits a source document's Planner model choice when `orchestrate open` creates documents. */
@@ -236,6 +238,30 @@ function document(value: Document): PublicDocument & { url?: string } {
 		...(value.archivedAt ? { archivedAt: value.archivedAt.toISOString() } : {}),
 		...(value.url ? { url: value.url } : {}),
 	};
+}
+
+/** A document's approved graph as `read_implementation` gives it, from its open room or storage. */
+async function readExposed(
+	channel: ChannelRecord,
+	storage: Parameters<typeof Plan.loadStored>[0],
+	now: Date,
+): Promise<Implementation | undefined> {
+	let live = Rooms.get(channel.id)?.plan;
+	if (live) {
+		return Plan.exclusive(live, async () =>
+			exposed(channel, {
+				source: Plan.source(live),
+				revision: live.revision,
+				records: [...live.records.values()],
+				...(live.creation ? { creation: live.creation } : {}),
+				...(live.graph ? { graph: live.graph } : {}),
+				...(live.execution ? { execution: live.execution } : {}),
+				lifecycle: live.lifecycle,
+				planSources: live.planSources,
+			}));
+	}
+	let stored = await Plan.loadStored(storage, channel.id, now);
+	return stored ? exposed(channel, await Plan.readStored(stored)) : undefined;
 }
 
 function exposed(
@@ -1769,22 +1795,12 @@ export function hosted(
 						if (located === "forbidden") return "forbidden" as const;
 						if (!located) return undefined;
 						let { channel } = located;
-						let live = Rooms.get(channel.id)?.plan;
-						if (live) {
-							return Plan.exclusive(live, async () =>
-								exposed(channel, {
-									source: Plan.source(live),
-									revision: live.revision,
-									records: [...live.records.values()],
-									...(live.creation ? { creation: live.creation } : {}),
-									...(live.graph ? { graph: live.graph } : {}),
-									...(live.execution ? { execution: live.execution } : {}),
-									lifecycle: live.lifecycle,
-									planSources: live.planSources,
-								}));
-						}
-						let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
-						return stored ? exposed(channel, await Plan.readStored(stored)) : undefined;
+						let implementation = await readExposed(channel, auth.storage, auth.clock());
+						let buildHeld = await callbacks.heldBuild?.(channel.id);
+						if (!buildHeld) return implementation;
+						return implementation
+							? { ...implementation, buildHeld }
+							: { unavailable: true as const, buildHeld };
 					},
 					async startImplementation(caller: HostedCaller, input: ImplementationInput) {
 						return serializeDocument(input.id, async () => {
