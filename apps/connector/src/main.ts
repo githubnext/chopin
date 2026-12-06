@@ -20,6 +20,7 @@ import {
 	machineToken,
 	machineTokenToUse,
 	pair,
+	pairedServers,
 	poolKey,
 	register,
 	registerPendingImageKey,
@@ -653,7 +654,26 @@ export async function connect(
 		...(installFrom === undefined ? {} : { installFrom }),
 	});
 	if (service && process.platform === "win32") appendOutput(logPath("win32", directory));
-	let url = given?.server ?? await server();
+	// The service runs on the server it was installed with. Any other connect takes CHOPIN_URL first,
+	// then the server saved, a prepared image's included, then Chopin's own: one image serves any server.
+	let url = saved?.server ?? await server();
+	// A pool machine stays with the Chopin it paired with: one that would connect it to another is
+	// refused, before anything is opened, rather than pair it a second time.
+	if (!preparing) {
+		let paired = await pairedServers(directory);
+		if (paired.length && !paired.includes(url)) {
+			let named = !saved && !!process.env.CHOPIN_URL;
+			throw new Error(
+				`This machine is paired with ${
+					paired.join(" and ")
+				}, and this connect would connect it to ${url}${
+					named ? " (CHOPIN_URL)" : ""
+				}. A pool machine stays with the Chopin it paired with: ${
+					named ? `connect it to ${paired[0]} without CHOPIN_URL, or ` : ""
+				}pair a new machine with ${url}.`,
+			);
+		}
+	}
 	// A pool machine names the one size it was made for, whatever ran it: a connect or its service.
 	// An image serves every size: `init` needs none, and its boot gives it.
 	if (!preparing) checkPoolSize(capabilities);
@@ -696,6 +716,11 @@ export async function connect(
 	/** This connection's token, once it has registered, to tell Chopin about the agent later. */
 	let connectionToken: string | undefined;
 	let output = createOutput();
+	if (prepared && url !== prepared.server) {
+		output.say(
+			`This image was prepared for ${prepared.server}, and CHOPIN_URL names ${url}: it connects to ${url}.`,
+		);
+	}
 	/**
 	 * Where every launch runs: a sandbox of its own. A machine that can't run one says why, tells
 	 * Chopin when it is paired already, and pairs, connects and starts nothing. Each host its proxy
