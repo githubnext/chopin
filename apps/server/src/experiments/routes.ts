@@ -1440,6 +1440,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (!ok) return false;
 			}
 		}
+		// The OS of the Planner this runner had, read before what this step carries out takes its line
+		// item, and maybe its machine's last connection, away: the start breaker its miss or try is of.
+		let starting = runnerDocument(from);
+		let startingOs = starting === undefined ? undefined : plannerOs(starting, machineId);
+		let osBefore = (documentId: string | undefined) =>
+			documentId === starting && startingOs ? startingOs : plannerOs(documentId, machineId);
 		runners().set(machineId, state);
 		runnerChanged(machineId);
 		for (let effect of effects) {
@@ -1468,7 +1474,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							+ `notice=${effect.notice}${effect.why ? ` reason=${effect.why}` : ""}`,
 					);
 					if (effect.notice === "start-deadline" || effect.notice === "start-failed") {
-						runnerStartMissed(effect.document, machineId, effect.notice);
+						runnerStartMissed(effect.document, machineId, effect.notice, osBefore(effect.document));
 					} else if (effect.notice === "signed-out") {
 						let person = plannerPerson(machineId, effect.document);
 						let user = person === undefined ? undefined : await auth.storage.users.get(person);
@@ -1500,7 +1506,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						forgetStart(effect.document);
 						toldLost.delete(effect.document);
 					}
-					plannerStartedOnPool(plannerOs(effect.document, machineId));
+					plannerStartedOnPool(osBefore(effect.document));
 					break;
 				case "closed":
 					if (effect.builder !== undefined) {
@@ -1545,9 +1551,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A Planner that stopped starting here without attaching or missing (its runner went, or
 		// closed for its document's sake): if it was the start breaker's try, another may try. One
 		// that attached or missed has already told the breaker so.
-		let starting = runnerDocument(from);
 		if (starting !== undefined && startingDispatched(from) && !startingDispatched(state)) {
-			breakerStep({ type: "probe-ended", document: starting }, plannerOs(starting, machineId));
+			breakerStep({ type: "probe-ended", document: starting }, osBefore(starting));
 		}
 		// One that waits for its person to sign in again tells nothing of the pool: if it was the
 		// start breaker's try, the next Planner to take a runner is.
@@ -1763,16 +1768,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		documentId: string,
 		machineId: string,
 		how: "start-deadline" | "start-failed",
+		os: RunnerOs,
 	) {
 		if (
 			snapshotStartWaiters.has(machineId) || snapshotRestoreStages.get(machineId) === documentId
 		) return;
 		let said = startFailures.get(documentId)?.get(machineId);
 		if (!said || START_FAILURE_SIDE[said.kind] === "machine") {
-			breakerStep(
-				{ type: "miss", document: documentId, machine: machineId },
-				plannerOs(documentId, machineId),
-			);
+			breakerStep({ type: "miss", document: documentId, machine: machineId }, os);
 		}
 		let missed = (starts.get(documentId)?.missed ?? 0) + 1;
 		let why = said ? { why: said.reason } : {};
