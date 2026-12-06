@@ -1059,6 +1059,19 @@ export async function endWaitingForMachine(
 	return ended;
 }
 
+/**
+ * Starts the lines of a document's Chat and its threads, as each stands (`Chat.resume`): its
+ * threads loaded first.
+ */
+export async function resumeLines(topContext: Chat.Room, override?: ThreadPersistence) {
+	let boundTop = bindTopLevel(topContext, override);
+	let state = await ensureLoaded(boundTop, override);
+	Chat.resume(boundTop);
+	for (let managed of state.threads.values()) {
+		if (managed.chat.queue.length) Chat.resume(buildThreadRoom(boundTop, managed, override));
+	}
+}
+
 export function waitingMessage(topChat: Chat.Chat) {
 	for (let thread of channelState(topChat).threads.values()) {
 		if (thread.chat.queue[0]) return thread.chat.queue[0];

@@ -85,7 +85,16 @@ export function refusalWords<C extends RefusalCode>(
 	let { why, todo } = (REFUSALS[reason] as (...values: unknown[]) => { why: string; todo: string })(
 		...values,
 	);
-	return `${why}, so this message wasn't sent. ${todo}`;
+	return `${why}${NOT_SENT}${todo}`;
+}
+
+/** What follows a refusal's why in its words (`refusalWords`). */
+const NOT_SENT = ", so this message wasn't sent. ";
+
+/** A refusal's why alone (`REFUSALS`' `why`), for words that go on from it differently. */
+export function refusalWhy(refusal: Refusal): string {
+	let end = refusal.message.indexOf(NOT_SENT);
+	return end === -1 ? refusal.message : refusal.message.slice(0, end);
 }
 
 /** The refusal `reason`, in its words. */
