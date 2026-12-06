@@ -716,7 +716,7 @@ ${
 				? `<p class="warn">That address is on this computer: approve only if you just started this from an app you trust here.</p>`
 				: ""
 		}
-<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. It also disconnects when you sign out of this browser session or sign out everywhere, when this sign-in ends early (as when Chopin no longer admits you or GitHub stops taking it), and after 30 days unused or 90 days after you approve, whichever comes first.</p>
+<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. It also disconnects when you sign out of this browser session, when this sign-in ends early (as when Chopin no longer admits you or GitHub stops taking it), and after 30 days unused or 90 days after you approve, whichever comes first.</p>
 <form method="post" action="/oauth/authorize">${hidden}
 <button type="submit" name="decision" value="deny">Cancel</button>
 <button type="submit" name="decision" value="approve" class="primary">Approve</button>
@@ -1424,7 +1424,7 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 <ul>${waiting.scopes.map(scope => `<li>${escaped(SCOPE_WORDS[scope] ?? scope)}</li>`).join("")}</ul>
 <p>Approve only if you started this sign-in yourself, on a device you control, and it shows <strong>${shown}</strong>.</p>
 <p class="warn">Never approve a code someone else sent you: it would let their device act as you.</p>
-<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. It also disconnects when you sign out of this browser session or sign out everywhere, when this sign-in ends early (as when Chopin no longer admits you or GitHub stops taking it), and after 30 days unused or 90 days after you approve, whichever comes first.</p>
+<p class="muted">You can disconnect it at any time under Connected apps in your Chopin account menu. It also disconnects when you sign out of this browser session, when this sign-in ends early (as when Chopin no longer admits you or GitHub stops taking it), and after 30 days unused or 90 days after you approve, whichever comes first.</p>
 <form method="post" action="/oauth/device/decide">
 <input type="hidden" name="user_code" value="${escaped(code)}">
 <input type="hidden" name="consent" value="${
