@@ -234,16 +234,21 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 		documents = await seedDocuments(env, options);
 		step(`${documents.length} documents seeded`);
 		sample = sampling(env);
-		// Opening a document is what asks its owner's machine for a Planner, so the editors come first.
 		await startEditors(documents);
 		step(`${options.editors} editors open and typing`);
-		planners = await startPlanners(env, documents, options.turnMs);
-		step(`${planners.backends.length} Planners attached`);
 		mcpClients = Array.from(
 			{ length: options.mcpClients },
 			() => new McpClient(env.origin, "mona"),
 		);
 		for (let client of mcpClients) await client.initialize();
+		// Opening a document asks for no Planner (apps/server/src/experiments/lease-cause.ts); its
+		// owner's first Chat message does. With no pool machine paired yet, the message is refused and
+		// the document waits in the pool's line, so each machine paired next takes one.
+		let firstMessages = new Requests(mcpClients[0]!, "f");
+		await Promise.all(documents.map(document => firstMessages.composer(document, "first message")));
+		step(`${documents.length} first Chat messages sent`);
+		planners = await startPlanners(env, documents, options.turnMs);
+		step(`${planners.backends.length} Planners attached`);
 		reads = mcpClients.map(client => client.read(documents.map(document => document.id), 200));
 		if (!options.skipBuild) {
 			build = await startBuild(env);

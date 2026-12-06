@@ -262,10 +262,11 @@ export class Requests {
 	readonly #pending: Promise<unknown>[] = [];
 	#counter = 0;
 
-	constructor(private readonly mcp: McpClient) {}
+	/** `prefix` starts each tag, so requests made apart from the run's own never share one. */
+	constructor(private readonly mcp: McpClient, private readonly prefix = "x") {}
 
 	tag(): string {
-		return `x${this.#counter++}`;
+		return `${this.prefix}${this.#counter++}`;
 	}
 
 	#track(request: Promise<Request>): Promise<Request> {
