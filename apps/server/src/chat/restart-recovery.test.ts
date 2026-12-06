@@ -157,6 +157,17 @@ test("a reply whose write was called but has not reported is not run again, thou
 	expect(await savedLine(h)).toEqual([]);
 });
 
+test("a background job whose owner can't be had because its process began stopping as it opened goes back to wait, its attempts unspent", async () => {
+	let h = harness();
+	h.context.activeOwner = async () => {
+		Chat.holdStarts();
+		return undefined;
+	};
+	let job = Chat.job(h.context, JOB, "job prompt", "session");
+	expect(await job).toMatchObject({ status: "preempted" });
+	expect(h.prompts).toEqual([]);
+});
+
 test("a background job a restart cuts off goes back to wait, its attempts unspent", async () => {
 	let h = harness();
 	let job = Chat.job(h.context, JOB, "job prompt", "session");
