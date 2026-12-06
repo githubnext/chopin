@@ -36,6 +36,13 @@ export const CONNECTOR_POOL_HEADER = "chopin-connector-pool";
  */
 export const CONNECTOR_DRAINING_HEADER = "chopin-connector-draining";
 /**
+ * Sent, as `memory`, on each request of a connector that keeps Chopin's snapshot keys in memory alone at
+ * that moment: its machine has no swap on, a private folder in memory to hand them to its snapshot
+ * engine in, and an engine that reads them from files. With snapshot encryption on, Chopin hands a key
+ * only to a request that says so.
+ */
+export const CONNECTOR_SNAPSHOT_KEYS_HEADER = "chopin-snapshot-keys";
+/**
  * The machine choice and favorite that mean any pool machine. No real machine has this id: theirs
  * are UUIDs.
  */
