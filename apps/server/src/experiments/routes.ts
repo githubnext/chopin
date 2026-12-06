@@ -3514,12 +3514,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				try {
 					asked = await body(request, 2048);
 				} catch (error) {
-					if (error instanceof SyntaxError) return json({ error: "invalid-request" }, 400);
+					if (error instanceof SyntaxError) {
+						return json({ error: "invalid-request", message: unreadBody(error) }, 400);
+					}
 					throw error;
 				}
 				let input = (method === "PUT" ? mappingPut : mappingSchema).safeParse(asked);
-				let vm = input.success && virtualMachine(input.data.resourceId);
-				if (!input.success || !vm) return json({ error: "invalid-request" }, 400);
+				if (!input.success) {
+					return json({ error: "invalid-request", message: unreadBody(input.error) }, 400);
+				}
+				let vm = virtualMachine(input.data.resourceId);
+				if (!vm) {
+					return json({
+						error: "invalid-request",
+						message: NOT_A_VM,
+					}, 400);
+				}
 				let vmId = input.data.vmId.toLowerCase();
 				let createdAt = "createdAt" in input.data && typeof input.data.createdAt === "string"
 					? new Date(input.data.createdAt)
@@ -5535,7 +5545,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				asked,
 			);
 		let vm = virtualMachine(parsed.resourceId);
-		if (!vm) fail("invalid-request");
+		if (!vm) fail("invalid-request", NOT_A_VM);
 		if (windowsMode) {
 			if (who.kind !== "scaler") {
 				fail("scaler-required", "Use the scaler's bearer token to fence a Windows VM by name.");
@@ -7918,6 +7928,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	};
 }
 
+/** What a resource ID that names no virtual machine is told. */
+const NOT_A_VM =
+	"resourceId isn't a virtual machine's Azure resource ID: give /subscriptions/SUBSCRIPTION/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachines/NAME.";
+
 /** What each kind of field a request got wrong needs, in fixed words that quote nothing sent. */
 const UNFIT_FIELD: Record<string, string> = {
 	invalid_type: "is missing or has the wrong type",
@@ -7930,8 +7944,9 @@ const UNFIT_FIELD: Record<string, string> = {
 };
 
 /**
- * Why a request was refused, in words a caller can act on: up to three fields that didn't fit and
- * what each needs, or that it wasn't JSON. Nothing the request sent is quoted: a field is named only
+ * Why a request was refused, in words a caller can act on: what didn't fit, up to three things,
+ * each a field and what it needs or that there is a field the route doesn't take; or that it wasn't
+ * JSON. Nothing the request sent is quoted: a field is named only
  * by a path of plain identifiers and indexes, and a field the route doesn't take is never named.
  */
 function unreadBody(error: unknown) {
