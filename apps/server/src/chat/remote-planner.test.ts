@@ -639,10 +639,15 @@ test("an ask that fails answers its requests at once, as if no machine were star
 });
 
 test("a request that did not run out is refused with the reason the lookups give, such as no machine", async () => {
-	let wait = new RequestWait();
-	await wait.starting(async () => true);
 	let attachments = { attached: () => false, unavailable: () => refusal("reconnecting") };
-	expect(await wait.refusal(attachments, "doc", async () => refusal("no-machine"))).toMatchObject({
+	let diagnose = async () => refusal("no-machine");
+	let waited = new RequestWait();
+	await waited.starting(async () => true);
+	expect(await waited.refusal(attachments, "doc", diagnose)).toMatchObject({
+		reason: "no-machine",
+	});
+	// Nor did one that never waited.
+	expect(await new RequestWait().refusal(attachments, "doc", diagnose)).toMatchObject({
 		reason: "no-machine",
 	});
 });
