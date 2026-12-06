@@ -125,6 +125,7 @@ import { type ImdsVerifier, verifyImdsDocument } from "./pool-imds";
 import { publicKeyFromRaw, SignedObjectRefused, verifyPoolKeyProof } from "./pool-signed";
 import {
 	attestedBase,
+	BASE_ACTIVE_MS,
 	BASE_DESCRIPTOR_BYTES,
 	BASE_REFRESH_MS,
 	BaseBuilds,
@@ -135,7 +136,7 @@ import {
 	SHA256,
 	signBuilderLease,
 } from "./pool-bases";
-import type { BaseKey, BaseWait } from "./pool-bases";
+import type { BaseKey, BaseWait, RepositoryName } from "./pool-bases";
 import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
 import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
 import { readAliasCandidate, readAliasPreparation } from "../snapshot-store/checkpoint-head";
@@ -287,6 +288,10 @@ import {
 import type { SnapshotStore } from "../snapshot-store/store";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
+
+/** How often one process writes a base's ask to storage at most, and runs the daily base pass. */
+const BASE_ASK_WRITE_MS = 60 * 60_000;
+const BASE_REFRESH_CHECK_MS = 60 * 60_000;
 type Options = {
 	/** GitHub's pull request endpoints for `/mcp`'s pull request tools; GitHub's own unless a test gives another. */
 	pullRequestApi?: PullRequestApi;
@@ -995,6 +1000,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			() => auth.clock().getTime(),
 		)
 		: undefined;
+	/**
+	 * When this process last wrote each base's ask (`noteBaseAsk`), so storage gets at most one an
+	 * hour per repository, OS and image; and when the daily pass (`refreshActiveBases`) last ran.
+	 */
+	let baseAsksWritten = new Map<string, number>();
+	let basesRefreshedAt: number | undefined;
 	/**
 	 * Each builder lease being written to storage as its machine is leased (`persist-lease`), with
 	 * the token its machine asked with, which must still be its own as it is written.
@@ -6531,13 +6542,73 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let image = poolImage(machine?.capabilities);
 		if (machine && image === undefined) saysImage(machine, machine.capabilities);
 		if (!channel || !labels.ok || image === undefined) return undefined;
-		let asked = await baseBuilds.request(
-			{ repositoryId: channel.repositoryId, os: labels.labels.os, image },
-			{ owner: channel.repositoryOwner, name: channel.repositoryName },
-			documentId,
-		);
+		let key = { repositoryId: channel.repositoryId, os: labels.labels.os, image };
+		let repository = { owner: channel.repositoryOwner, name: channel.repositoryName };
+		let asked = await baseBuilds.request(key, repository, documentId);
+		noteBaseAsk(key, repository);
 		connections.wakePool();
 		return asked;
+	}
+	/**
+	 * Records that a Planner asked for `key`'s base now, so a push to its repository or the daily
+	 * pass builds it again: once an hour at most per key from this process, without waiting.
+	 */
+	function noteBaseAsk(key: BaseKey, repository: RepositoryName) {
+		let now = auth.clock().getTime();
+		let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
+		let written = baseAsksWritten.get(text);
+		if (written !== undefined && now - written < BASE_ASK_WRITE_MS) return;
+		baseAsksWritten.set(text, now);
+		void (async () => {
+			await auth.storage.machines.baseAsked(options.lease(), {
+				...key,
+				repositoryOwner: repository.owner,
+				repositoryName: repository.name,
+				askedAt: new Date(now),
+			});
+		})().catch(error => {
+			baseAsksWritten.delete(text);
+			console.error("chopin: could not record a Planner's ask for a base -", error);
+		});
+	}
+	/**
+	 * A push to `repository`'s default branch changed what its bases are made from: each base of it a
+	 * Planner asked for in the last 7 days is built again (`BaseBuilds.rebuild`), the current one
+	 * serving meanwhile. Resolves with how many; `undefined` where base builds are off.
+	 */
+	async function rebuildBases(repository: { id: string; owner: string; name: string }) {
+		if (!baseBuilds) return undefined;
+		let since = new Date(auth.clock().getTime() - BASE_ACTIVE_MS);
+		let asks = await auth.storage.machines.baseAsks(since, repository.id);
+		for (let ask of asks) {
+			baseBuilds.rebuild(
+				{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
+				{ owner: repository.owner, name: repository.name },
+			);
+		}
+		if (asks.length) connections.wakePool();
+		return asks.length;
+	}
+	/**
+	 * Once an hour at most: each base a Planner asked for in the last 7 days is built again once it is
+	 * a day old, as a Planner's ask would build it, so the first Planner of a day doesn't start from
+	 * yesterday's. A base nobody asks for stops being built after 7 days.
+	 */
+	async function refreshActiveBases() {
+		if (!baseBuilds) return;
+		let now = auth.clock().getTime();
+		if (basesRefreshedAt !== undefined && now - basesRefreshedAt < BASE_REFRESH_CHECK_MS) return;
+		basesRefreshedAt = now;
+		let asks = await auth.storage.machines.baseAsks(new Date(now - BASE_ACTIVE_MS));
+		let asked = false;
+		for (let ask of asks) {
+			let { building } = await baseBuilds.request(
+				{ repositoryId: ask.repositoryId, os: ask.os, image: ask.image },
+				{ owner: ask.repositoryOwner, name: ask.repositoryName },
+			);
+			asked ||= building;
+		}
+		if (asked) connections.wakePool();
 	}
 	/**
 	 * Whether a pool machine may be leased as a builder for `key`'s base now: a spare whose helper
@@ -9613,6 +9684,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await readPoolPaired();
 		await readPoolRunners();
 		logUnplaceable();
+		await refreshActiveBases().catch(error =>
+			console.error("chopin: could not ask for the day's base builds -", error)
+		);
 		await options.implementations?.()?.sweep();
 		let active = await service.store.active();
 		for (let id of uploads.keys()) {
@@ -9736,6 +9810,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		 * and whether one is being built.
 		 */
 		requestBase,
+		rebuildBases,
 		machineMay,
 		/**
 		 * A build of a document ended: that build's (`buildId`) run logins and GitHub tokens end at

@@ -2181,6 +2181,7 @@ if (url) {
 				"091_investigation_claim",
 				"092_planner_unsaved",
 				"093_planner_system_instruction_tries",
+				"094_snapshot_base_asks",
 				"095_build_holds",
 				"096_build_hold_options",
 			]);

@@ -26,6 +26,11 @@ export const BUILDER_LEASE_MS = POOL_BUILDER_LIFE_MS;
 export const BASE_REFRESH_MS = 24 * 60 * 60_000;
 /** How long a repository, OS and image waits for another build after one that left no base. */
 export const BASE_RETRY_MS = 60 * 60_000;
+/**
+ * How recently a Planner must have asked for a base for a push to its repository, or the daily pass,
+ * to build it again: a repository nobody works in stops being built.
+ */
+export const BASE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -211,6 +216,8 @@ export class BaseBuilds {
 	#waits = new Map<string, BaseWait>();
 	#building = new Map<string, Omit<BaseWait, "at">>();
 	#failed = new Map<string, number>();
+	/** Keys whose build running now started before a change asked for another (`rebuild`). */
+	#again = new Set<string>();
 
 	constructor(
 		/**
@@ -266,6 +273,35 @@ export class BaseBuilds {
 		return answer(true);
 	}
 
+	/**
+	 * Something the current base was made from changed, such as a push to `key`'s repository that
+	 * changed its blueprint or a lockfile: `key`'s base is built again, however recent, and a build
+	 * that left no base is tried again at once. One waiting already builds the latest commit, as its
+	 * builder reads the default branch's head as it takes it; a build running now is followed by one
+	 * more. The current base serves meanwhile.
+	 */
+	rebuild(key: BaseKey, repository: RepositoryName) {
+		let text = keyText(key);
+		this.#failed.delete(text);
+		let waiting = this.#waits.get(text);
+		if (waiting) {
+			waiting.repository = { ...repository };
+			return;
+		}
+		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
+		if (held) {
+			held.repository = { ...repository };
+			this.#again.add(text);
+			return;
+		}
+		this.#waits.set(text, {
+			key: { ...key },
+			repository: { ...repository },
+			at: this.now(),
+			documents: new Set(),
+		});
+	}
+
 	/** The builds waiting for a builder, oldest first. */
 	waiting(): BaseWait[] {
 		return [...this.#waits.values()].toSorted((a, b) => a.at - b.at);
@@ -318,14 +354,25 @@ export class BaseBuilds {
 		if (!held) return [];
 		this.#building.delete(lease);
 		let text = keyText(held.key);
+		let again = this.#again.delete(text);
 		if (how === "lost") {
 			if (!this.#waits.has(text)) {
 				this.#waits.set(text, { ...held, at: this.now() });
 			}
 			return [];
 		}
-		if (how === "none") this.#failed.set(text, this.now());
+		if (how === "none" && !again) this.#failed.set(text, this.now());
 		else this.#failed.delete(text);
+		// It began before a change it couldn't have built: one more build follows, with no document
+		// waiting on it, as the base it recorded, if any, serves meanwhile.
+		if (again && !this.#waits.has(text)) {
+			this.#waits.set(text, {
+				key: held.key,
+				repository: held.repository,
+				at: this.now(),
+				documents: new Set(),
+			});
+		}
 		return [...held.documents];
 	}
 }

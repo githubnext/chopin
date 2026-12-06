@@ -9,6 +9,7 @@ import {
 	POOL_IMAGE_NONCE_QUARANTINE_MS,
 } from "../model";
 import type {
+	BaseAsk,
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
@@ -929,6 +930,35 @@ export class PostgresMachineStore implements MachineStore {
 				let found = recorded.get(row.id);
 				return { lease: builderLease(row), ...found ? { base: found } : {}, open };
 			});
+		});
+	}
+	baseAsked(lease: Lease, ask: BaseAsk) {
+		return this.run("record a Planner's ask for a base", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				await transaction`
+					INSERT INTO snapshot_base_asks
+						(repository_id, os, image, repository_owner, repository_name, asked_at)
+					VALUES (${ask.repositoryId}, ${ask.os}, ${ask.image}, ${ask.repositoryOwner},
+						${ask.repositoryName}, ${ask.askedAt})
+					ON CONFLICT (repository_id, os, image) DO UPDATE
+					SET repository_owner = EXCLUDED.repository_owner,
+						repository_name = EXCLUDED.repository_name, asked_at = EXCLUDED.asked_at
+					WHERE snapshot_base_asks.asked_at < EXCLUDED.asked_at
+				`;
+			}));
+	}
+	baseAsks(since: Date, repositoryId?: string) {
+		return this.run("read the bases Planners asked for", async () => {
+			let rows = await this.sql<(Omit<BaseAsk, "askedAt"> & { askedAt: Date | string })[]>`
+				SELECT repository_id AS "repositoryId", os, image, repository_owner AS "repositoryOwner",
+					repository_name AS "repositoryName", asked_at AS "askedAt"
+				FROM snapshot_base_asks
+				WHERE asked_at >= ${since}
+					AND (${repositoryId ?? null}::text IS NULL OR repository_id = ${repositoryId ?? null})
+				ORDER BY repository_id, os, image
+			`;
+			return rows.map(row => ({ ...row, askedAt: new Date(row.askedAt) }));
 		});
 	}
 	currentBase(repositoryId: string, os: PoolOs, image: string) {

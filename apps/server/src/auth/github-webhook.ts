@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
+import { changesBase } from "../experiments/base-inputs";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
 
@@ -40,6 +41,14 @@ type Dependencies = {
 	 * stands: what was minted on their word by then ends too.
 	 */
 	onRevoked?: (userId: string, before: Date) => void;
+	/**
+	 * A push to a repository's default branch changed what its bases are made from (`basePush`): its
+	 * bases are built again. Resolves once they are asked for, with how many; `undefined` where base
+	 * builds are off.
+	 */
+	onBaseChanged?: (repository: { id: string; owner: string; name: string }) => Promise<
+		number | undefined
+	>;
 	/** `WEBHOOK_READ_MS` and `WEBHOOK_ANSWER_MS`, unless given. */
 	readMs?: number;
 	answerMs?: number;
@@ -120,6 +129,56 @@ function revokedBy(body: Uint8Array): string | undefined {
 	if (action !== "revoked" || !sender || typeof sender !== "object") return undefined;
 	let id = (sender as { node_id?: unknown }).node_id;
 	return typeof id === "string" && id ? id : undefined;
+}
+
+/** The most commits GitHub lists in a push delivery: one with as many may list them only in part. */
+export const PUSH_COMMITS_LISTED = 2048;
+
+/** A push GitHub delivered, as `basePush` reads it. */
+export type BasePush = {
+	repository: { id: string; owner: string; name: string };
+	/** Whether it changes what the repository's bases are made from, as far as the delivery says. */
+	changesBase: boolean;
+};
+
+/**
+ * The repository a `push` delivery names, and whether the push changed what its bases are made from:
+ * a push to its default branch that adds, changes or removes a blueprint or a lockfile
+ * (`changesBase`), or whose changed files the delivery doesn't list whole (a forced push, a branch
+ * created, or `PUSH_COMMITS_LISTED` commits). A push to any other branch or tag, or one that deletes
+ * a branch, changes nothing. Undefined for a body that isn't a push GitHub sends.
+ */
+export function basePush(body: Uint8Array): BasePush | undefined {
+	let payload: unknown;
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body));
+	} catch {
+		return undefined;
+	}
+	if (!payload || typeof payload !== "object") return undefined;
+	let { ref, deleted, forced, created, commits, repository } = payload as Record<string, unknown>;
+	if (typeof ref !== "string" || !repository || typeof repository !== "object") return undefined;
+	let { node_id: id, name, owner, default_branch: branch } = repository as Record<string, unknown>;
+	let login = owner && typeof owner === "object" ? (owner as { login?: unknown }).login : undefined;
+	if (
+		typeof id !== "string" || !id || typeof name !== "string" || !name || typeof login !== "string"
+		|| !login || typeof branch !== "string" || !branch
+	) return undefined;
+	let found = { repository: { id, owner: login, name } };
+	if (deleted === true || ref !== `refs/heads/${branch}`) return { ...found, changesBase: false };
+	if (
+		forced === true || created === true || !Array.isArray(commits)
+		|| commits.length >= PUSH_COMMITS_LISTED
+	) return { ...found, changesBase: true };
+	let changed = commits.some(commit =>
+		!!commit && typeof commit === "object"
+		&& ["added", "removed", "modified"].some(list => {
+			let paths = (commit as Record<string, unknown>)[list];
+			return Array.isArray(paths)
+				&& paths.some(path => typeof path === "string" && changesBase(path));
+		})
+	);
+	return { ...found, changesBase: changed };
 }
 
 /**
@@ -247,6 +306,27 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 		}
 	}
 
+	/**
+	 * A verified `push` delivery: a push that changed what a repository's bases are made from builds
+	 * them again, on the writer, which holds the builds. Anything else is answered and ignored.
+	 */
+	async function pushed(body: Uint8Array): Promise<Response> {
+		let push = basePush(body);
+		if (!push?.changesBase || !dependencies.onBaseChanged) return json({ result: "ignored" }, 202);
+		if (dependencies.writer?.() === false) {
+			return json({ error: "this process no longer holds the writer lease" }, 503, {
+				"retry-after": "1",
+			});
+		}
+		try {
+			let asked = await dependencies.onBaseChanged(push.repository);
+			return json({ result: asked ? "rebuilding" : "ignored" }, 202);
+		} catch {
+			console.error("[github] could not ask for a repository's bases after a push");
+			return json({ error: "delivery failed" }, 500);
+		}
+	}
+
 	router.on("POST", "/api/github/webhook", async request => {
 		let answerBy = performance.now() + answerMs;
 		let signature = request.headers.get("x-hub-signature-256");
@@ -273,6 +353,7 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 		if (!signedBy(secret, body, signature)) {
 			return json({ error: "signature does not match" }, 401);
 		}
+		if (event === "push") return await pushed(body);
 		let person = event === "github_app_authorization" ? revokedBy(body) : undefined;
 		if (!person) return json({ result: "ignored" }, 202);
 		// What it has come to once the delivery is taken, which the answer then says.

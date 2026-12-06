@@ -8,6 +8,7 @@ import {
 	POOL_IMAGE_NONCE_QUARANTINE_MS,
 } from "../model";
 import type {
+	BaseAsk,
 	BaseRecorded,
 	BuilderLeaseRecord,
 	CreateMachine,
@@ -71,6 +72,7 @@ export class MemoryMachineStore implements MachineStore {
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
+	#asks = new Map<string, BaseAsk>();
 	constructor(
 		private userExists: (id: string) => boolean,
 		/** Throws unless `lease` is held now, as a revocation must be written under it. */
@@ -479,6 +481,19 @@ export class MemoryMachineStore implements MachineStore {
 	async base(id: string) {
 		let found = this.#bases.get(id);
 		return found && structuredClone(found);
+	}
+	async baseAsked(lease: Lease, ask: BaseAsk) {
+		this.assertLease(lease);
+		let key = `${ask.repositoryId}\n${ask.os}\n${ask.image}`;
+		let found = this.#asks.get(key);
+		if (!found || found.askedAt < ask.askedAt) this.#asks.set(key, structuredClone(ask));
+	}
+	async baseAsks(since: Date, repositoryId?: string) {
+		return [...this.#asks.values()]
+			.filter(ask =>
+				ask.askedAt >= since && (repositoryId === undefined || ask.repositoryId === repositoryId)
+			)
+			.map(ask => structuredClone(ask));
 	}
 	async baseBuilds(now: Date) {
 		let bases = [...this.#bases.values()];

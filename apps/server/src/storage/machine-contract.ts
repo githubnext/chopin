@@ -4,7 +4,7 @@ import { contractId as id, openedStorage, testLease, userAndChannel } from "./co
 import { StorageError } from "./errors";
 
 import type { StorageFactory } from "./contract-support";
-import type { CreateMachine } from "./model";
+import type { BaseAsk, CreateMachine } from "./model";
 import type { StorageAdapter } from "./port";
 
 function bytes(length: number, fill = Math.floor(Math.random() * 256)): Uint8Array {
@@ -1239,6 +1239,62 @@ export function machineContract(name: string, factory: StorageFactory) {
 						value.lease.id === newer.id
 					),
 				).toMatchObject({ open: false, base: { id: newer.baseId } });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps each base's last ask, moving it only forward, and lists those since a time", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				// Its own repositories, as a shared database holds other tests' asks.
+				let repository = id("repository");
+				let at = (minutes: number) => new Date(Date.UTC(2026, 11, 6, 12, minutes));
+				let linux = {
+					repositoryId: repository,
+					os: "linux" as const,
+					image: "chopin-pool-1",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					askedAt: at(10),
+				};
+				let windows = { ...linux, os: "windows" as const, askedAt: at(5) };
+				let other = {
+					...linux,
+					repositoryId: id("repository"),
+					repositoryName: "other",
+					askedAt: at(20),
+				};
+				await storage.machines.baseAsked(lease, linux);
+				await storage.machines.baseAsked(lease, windows);
+				await storage.machines.baseAsked(lease, other);
+				// An earlier ask changes nothing; a later one moves the time on and takes the new name.
+				await storage.machines.baseAsked(lease, {
+					...linux,
+					repositoryName: "old",
+					askedAt: at(1),
+				});
+				let renamed = { ...linux, repositoryName: "score-renamed", askedAt: at(30) };
+				await storage.machines.baseAsked(lease, renamed);
+				let byKey = (asks: BaseAsk[]) =>
+					asks.toSorted((a, b) =>
+						`${a.repositoryId}${a.os}`.localeCompare(`${b.repositoryId}${b.os}`)
+					);
+				let ours = async (since: Date) =>
+					byKey(
+						(await storage.machines.baseAsks(since)).filter(ask =>
+							ask.repositoryId === repository || ask.repositoryId === other.repositoryId
+						),
+					);
+				expect(await ours(at(0))).toEqual(byKey([other, renamed, windows]));
+				expect(await ours(at(6))).toEqual(byKey([other, renamed]));
+				expect(byKey(await storage.machines.baseAsks(at(0), repository))).toEqual(
+					byKey([renamed, windows]),
+				);
+				await storage.leases.release(lease);
+				await expect(storage.machines.baseAsked(lease, { ...other, askedAt: at(40) })).rejects
+					.toThrow();
 			} finally {
 				await storage.close();
 			}

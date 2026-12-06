@@ -590,6 +590,15 @@ export type BaseRecorded = "recorded" | "already" | "refused";
  * still its builder, unspent and unrevoked).
  */
 export type BaseBuild = { lease: BuilderLeaseRecord; base?: SnapshotBase; open: boolean };
+/** A Planner's last ask for a repository's base on one OS and pool image, and the repository's name then. */
+export type BaseAsk = {
+	repositoryId: string;
+	os: PoolOs;
+	image: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	askedAt: Date;
+};
 export const POOL_IMAGE_CHALLENGE_CAP = 2_000;
 export const POOL_IMAGE_MACHINE_CHALLENGE_CAP = 4;
 export const POOL_IMAGE_NONCE_QUARANTINE_MS = (6 * 60 + 5) * 60_000;

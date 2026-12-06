@@ -68,6 +68,10 @@ type Dependencies = {
 	onMachineRevoked?: (machineId: string) => Promise<void>;
 	/** A person signed in in this process: work that waited for their sign-in can go on. */
 	onSignedIn?: (userId: string) => void;
+	/** A push changed what a repository's bases are made from: see `registerGitHubWebhook`. */
+	onBaseChanged?: (repository: { id: string; owner: string; name: string }) => Promise<
+		number | undefined
+	>;
 	/**
 	 * GitHub's webhook said a person revoked the App, a refusal found standing at `before`: what was
 	 * minted on their word by then ends, signed in here or not.
@@ -424,6 +428,7 @@ export function registerAuthRoutes(
 				clock,
 				...(dependencies.writer ? { writer: dependencies.writer } : {}),
 				...(dependencies.onGitHubRevoked ? { onRevoked: dependencies.onGitHubRevoked } : {}),
+				...(dependencies.onBaseChanged ? { onBaseChanged: dependencies.onBaseChanged } : {}),
 			});
 		}
 	}

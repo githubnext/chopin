@@ -18,6 +18,7 @@ import type {
 	BackgroundJobCursor,
 	BackgroundJobDetail,
 	BackgroundJobPage,
+	BaseAsk,
 	BaseBuild,
 	BaseRecorded,
 	BuilderLeaseRecord,
@@ -493,6 +494,13 @@ export interface MachineStore {
 	base(id: string): Promise<SnapshotBase | undefined>;
 	/** Every builder lease, with its base if one was recorded, and whether it is open at `now`. */
 	baseBuilds(now: Date): Promise<BaseBuild[]>;
+	/**
+	 * Record, under `lease`, that a Planner asked for `ask`'s base at `ask.askedAt`: a later ask moves
+	 * the time on and takes the repository's name then; an earlier one changes nothing.
+	 */
+	baseAsked(lease: Lease, ask: BaseAsk): Promise<void>;
+	/** The bases asked for at or after `since`, of `repositoryId` only where it is given. */
+	baseAsks(since: Date, repositoryId?: string): Promise<BaseAsk[]>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/**

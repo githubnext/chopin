@@ -307,6 +307,9 @@ const MIGRATIONS = [{
 	id: "093_planner_system_instruction_tries",
 	path: join(import.meta.dir, "migrations/093_planner_system_instruction_tries.sql"),
 }, {
+	id: "094_snapshot_base_asks",
+	path: join(import.meta.dir, "migrations/094_snapshot_base_asks.sql"),
+}, {
 	id: "095_build_holds",
 	path: join(import.meta.dir, "migrations/095_build_holds.sql"),
 }, {
