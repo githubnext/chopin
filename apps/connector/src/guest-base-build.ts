@@ -17,7 +17,8 @@ import {
 } from "./base-engine";
 import { BUILDER_SETUP, setupOutcome } from "./builder-blueprint";
 import { errorCode } from "./machine";
-import { gitCredentials } from "./github-token";
+import { gitCredentials, revokeGitHubToken } from "./github-token";
+import { delay } from "./reconnect";
 import { GUEST_NO_PROXY, guestRepositoryPath } from "./launch-spec";
 import { askImageHelper } from "./pool-image-helper";
 import type { GuestEnded, GuestLaunches, GuestMachines, VmSession } from "./vm-session";
@@ -27,6 +28,9 @@ export const GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 
 /** How much of a guest step's stdout the builder reads: the setup's one result line. */
 const STDOUT_BYTES = 4096;
+
+/** How long GitHub may take to answer one revocation of the checkout credential. */
+const REVOKE_MS = 10_000;
 
 /** How long a guest step stopped by the lease may take to end before the builder goes on. */
 const STOP_MS = 10_000;
@@ -97,7 +101,7 @@ export async function runInGuest(
 			exit: end => exited.resolve(end),
 		});
 		let end = await Promise.race([exited.promise, stopped.promise]);
-		return { code: end.code, stdout: truncated ? "" : stdout };
+		return { code: end.code, stdout: truncated ? "" : stdout, truncated };
 	} catch (error) {
 		if (signal.aborted) {
 			await launcher.signal(launch, "SIGKILL").catch(() => {});
@@ -121,6 +125,11 @@ export type GuestBaseSteps = {
 	askHelper(request: { op: string } & Record<string, unknown>, signal: AbortSignal): Promise<
 		Record<string, unknown>
 	>;
+	/**
+	 * Ends GitHub's token for good, once the clone step that used it is over: the repository's own code,
+	 * which runs as root in the guest next, could read a copy of it the guest's memory still holds.
+	 */
+	revokeToken(token: string, signal: AbortSignal): Promise<void>;
 	/** The helper's checkpoint of the machine's disk; its publish reads the base for `secrets` first. */
 	checkpoint(signal: AbortSignal, secrets: readonly string[]): Promise<BaseCheckpoint>;
 	/** Makes the build's private folder on the host, and removes it. */
@@ -188,6 +197,7 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 				cwd: "/",
 			}, AbortSignal.any([signal, AbortSignal.timeout(cloneTime)]));
 			if (cloned.code !== 0) throw new Error(`Couldn't clone ${job.repository} in the guest.`);
+			await steps.revokeToken(job.clone.token, signal);
 			let checkedOut = await runInGuest(vm.launcher, launch("checkout"), {
 				argv: ["git", "-C", repository, "checkout", "-q", "--detach", job.commit],
 				env: guestEnv(vm),
@@ -213,6 +223,11 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 				cwd: repository,
 			}, signal);
 			if (result.code !== 0) throw new Error("The guest couldn't run the repository's setup.");
+			if (result.truncated) {
+				throw new Error(
+					`The repository's setup printed more than ${STDOUT_BYTES} bytes where only its result goes, so its result couldn't be read.`,
+				);
+			}
 			let setup = setupOutcome(result.stdout);
 			if (!setup.ok) return setup;
 			let trimmed = await runInGuest(vm.launcher, launch("trim"), {
@@ -240,6 +255,31 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 	};
 }
 
+/**
+ * Revokes GitHub's token at GitHub, trying three times; a token GitHub doesn't confirm ended fails the
+ * build before anything else runs in the guest.
+ */
+async function revokeUntilEnded(token: string, signal: AbortSignal) {
+	for (let attempt = 0;; attempt++) {
+		try {
+			return await revokeGitHubToken(
+				token,
+				AbortSignal.any([signal, AbortSignal.timeout(REVOKE_MS)]),
+			);
+		} catch (error) {
+			if (attempt >= 2 || signal.aborted) {
+				throw new Error(
+					"GitHub didn't confirm the checkout credential ended, so the repository's setup didn't run.",
+					{
+						cause: error,
+					},
+				);
+			}
+			await delay(1_000 * (attempt + 1), signal);
+		}
+	}
+}
+
 /** Builds the base of `job` inside one of `options.guests`' machines, and reports it to Chopin. */
 export async function runGuestBase(
 	options: GuestBaseOptions,
@@ -257,6 +297,7 @@ export async function runGuestBase(
 		guests,
 		helper: host.helper,
 		askHelper: (request, signal) => askImageHelper(host.helper, request, signal),
+		revokeToken: revokeUntilEnded,
 		checkpoint: (signal, secrets) =>
 			engineCheckpoint(
 				{ host, imagePath, job, scratch: () => scratch, runEngine, renew, secrets },

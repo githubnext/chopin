@@ -79,8 +79,13 @@ function session(log: string[], launches: GuestLaunches): VmSession {
 /** A guest base build's steps against stand-ins, logging every host step in `log`. */
 function steps(
 	log: string[],
-	options: { launches?: GuestLaunches; disk?: string; startVm?: "refused"; cloneLeft?: number } =
-		{},
+	options: {
+		launches?: GuestLaunches;
+		disk?: string;
+		startVm?: "refused";
+		cloneLeft?: number;
+		revoke?: "refused";
+	} = {},
 ) {
 	let launches = options.launches ?? launcher(log).fake;
 	let positions = 0;
@@ -104,6 +109,10 @@ function steps(
 			},
 		},
 		helper: "/run/pool/helper.sock",
+		async revokeToken(token) {
+			log.push(`revoke ${token === TOKEN ? "clone token" : "another token"}`);
+			if (options.revoke === "refused") throw new Error("GitHub answered 503 to revoking a token.");
+		},
 		async askHelper(request) {
 			log.push(`helper ${request.op}`);
 			return request.op === "create-disk" ? { imageId: options.disk ?? BASE } : {};
@@ -173,6 +182,46 @@ test("the clone's token is put only for the clone step, which is forgotten befor
 	expect(JSON.stringify([...guest.started.values()])).not.toContain(TOKEN);
 	expect(guest.started.get(id("checkout"))!.env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
 	expect(guest.started.get(id("setup"))!.env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
+});
+
+test("the clone's token is revoked at GitHub once the clone step is over, before the repository's code runs", async () => {
+	let log: string[] = [];
+	let { built } = steps(log, { launches: launcher(log, { setup: SETUP_OK }).fake });
+
+	expect(await build(built)).toBe("reported");
+
+	let at = (entry: string) => log.indexOf(entry);
+	expect(log.filter(entry => entry.startsWith("revoke "))).toEqual(["revoke clone token"]);
+	expect(at(`forget ${id("clone")}`)).toBeLessThan(at("revoke clone token"));
+	expect(at("revoke clone token")).toBeLessThan(at(`start ${id("checkout")}`));
+	expect(at("revoke clone token")).toBeLessThan(at(`start ${id("setup")}`));
+});
+
+test("a token GitHub doesn't confirm ended fails the build before the repository's code runs", async () => {
+	let log: string[] = [];
+	let { built } = steps(log, {
+		launches: launcher(log, { setup: SETUP_OK }).fake,
+		revoke: "refused",
+	});
+
+	expect(await build(built)).toBe("failed");
+
+	expect(log.some(entry => entry.startsWith(`start ${id("checkout")}`))).toBe(false);
+	expect(log.some(entry => entry.startsWith(`start ${id("setup")}`))).toBe(false);
+	expect(log).toContain("stop");
+	expect(log.at(-1)).toBe(`report ${JSON.stringify({ lease: LEASE, failed: true })}`);
+});
+
+test("a setup that prints more than its result where the result goes fails the build", async () => {
+	let log: string[] = [];
+	let noisy = { code: 0, stdout: `${"installing...\n".repeat(400)}{"ok":true}\n` };
+	let { built } = steps(log, { launches: launcher(log, { setup: noisy }).fake });
+
+	expect(await build(built)).toBe("failed");
+
+	expect(log).not.toContain(`start ${id("trim")}`);
+	expect(log.some(entry => entry.startsWith("upload"))).toBe(false);
+	expect(log.indexOf("stop")).toBeLessThan(log.indexOf("helper detach"));
 });
 
 test("a setup that succeeds trims, flushes and stops the guest before the prepared base is cloned", async () => {
