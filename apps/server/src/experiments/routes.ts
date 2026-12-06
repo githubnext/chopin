@@ -7036,9 +7036,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		});
 		if (!grants) return snapshotStoreUnavailable();
-		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
-		// out. In one read: the machine's token, the Planner's credential, and its document's archive
-		// and reset.
+		// The document's disk key opens here, for this wake's answer alone, and is never kept: before the
+		// checks below, so that what storage withdrew while Key Vault answered is refused like what it
+		// withdrew while Azure did.
+		let disk: SnapshotDataKey | undefined;
+		if (options.snapshotKeys) {
+			try {
+				disk = await options.snapshotKeys.key(options.lease(), channel.id, "disk");
+			} catch (error) {
+				console.error(
+					`chopin: could not open the snapshot key of document ${channel.id}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+				let unavailable = json({
+					error: "snapshot-keys-unavailable",
+					message:
+						"Chopin can't open this document's snapshot key just now. Its server's log says why.",
+				}, 503);
+				unavailable.headers.set("retry-after", "30");
+				return unavailable;
+			}
+		}
+		// Withdrawn, archived, moved or no longer this runner's while Azure or Key Vault answered:
+		// nothing is handed out. In one read: the machine's token, the Planner's credential, and its
+		// document's archive and reset.
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
@@ -7105,27 +7127,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (wake?.kind !== "ready") {
 			fail("run-unknown", "The files or machine changed while Chopin prepared the wake.");
-		}
-		// The document's disk key opens here, for this wake's answer alone: only once every check of the
-		// machine, its lease and its Planner's credential passed, and never kept.
-		let disk: SnapshotDataKey | undefined;
-		if (options.snapshotKeys) {
-			try {
-				disk = await options.snapshotKeys.key(options.lease(), channel.id, "disk");
-			} catch (error) {
-				console.error(
-					`chopin: could not open the snapshot key of document ${channel.id}: ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
-				let unavailable = json({
-					error: "snapshot-keys-unavailable",
-					message:
-						"Chopin can't open this document's snapshot key just now. Its server's log says why.",
-				}, 503);
-				unavailable.headers.set("retry-after", "30");
-				return unavailable;
-			}
 		}
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
