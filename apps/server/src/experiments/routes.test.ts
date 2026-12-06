@@ -23,6 +23,8 @@ import {
 	CONNECTOR_VERSION_HEADER,
 	resourcesHeaders,
 } from "@chopin/protocol/connector";
+import { runOwner } from "../ai/launches";
+import { runClaimValue } from "../auth/launch-token-read";
 import { Admission } from "../auth/admission";
 import { AllowedTeams } from "../auth/teams";
 import type { AllowedTeam, AuthConfig } from "../auth/config";
@@ -5676,6 +5678,101 @@ test("a run's MCP calls get the pull request tools for its document's repository
 	let plain = await off.runtime.mcpCaller(minted.token);
 	expect(plain?.launch).toBeDefined();
 	expect(plain?.launch?.github).toBeUndefined();
+});
+
+/**
+ * Bob's investigation on a pool machine, claimed, failed, retried and claimed again on the same
+ * connection: the claims of its first and second attempts, and what the first held before it ended
+ * (`held`, an MCP token unless said otherwise), asked for while it ran.
+ */
+async function bobsRetriedRunOnPool(
+	world: Awaited<ReturnType<typeof setup>>,
+	held = "/api/connector/mcp-token",
+) {
+	let { bob, documentId, request, tool } = world;
+	let { id, claim: first, machine, connection } = await bobsRunOnPool(world);
+	let path = `/api/documents/${documentId}/experiments/${id}`;
+	let early = await machine(held, { run: first.runToken });
+	await tool(connection.token, "fail_experiment", {
+		id,
+		generation: first.generation,
+		error: "Stopped before finishing.",
+	});
+	await request(`${path}/retry`, {}, bob.cookie);
+	await request(`${path}/run`, {}, bob.cookie);
+	expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
+	let second = text(await tool(connection.token, "claim_experiment", { id }));
+	expect(second.generation).toBe(first.generation + 1);
+	return { id, first, second, early, machine };
+}
+
+test("a retried investigation's earlier attempt's run credential gets no MCP token, and the next attempt's does", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { first, second, machine } = await bobsRetriedRunOnPool(world);
+	expect(await machine("/api/connector/mcp-token", { run: first.runToken })).toMatchObject({
+		error: "run-unknown",
+	});
+	let { token } = await machine("/api/connector/mcp-token", { run: second.runToken });
+	expect(await world.runtime.mcpCaller(token)).toBeDefined();
+});
+
+test("an MCP token minted for a retried investigation's earlier attempt no longer works once the next attempt runs", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { early, second, machine } = await bobsRetriedRunOnPool(world);
+	expect(await world.runtime.mcpCaller(early.token)).toBeUndefined();
+	let { token } = await machine("/api/connector/mcp-token", { run: second.runToken });
+	expect(await world.runtime.mcpCaller(token)).toBeDefined();
+});
+
+test("a retried investigation's earlier attempt gets no AI launch, and the launch it was handed is not the next attempt's", async () => {
+	let launched: AiLaunch[] = [];
+	let credentials = {
+		async launch(input: AiLaunch) {
+			launched.push(input);
+			return {
+				launchId: `launch-${launched.length}`,
+				launchToken: `chopin_launch_${launched.length}`,
+				grants: [{
+					provider: "openai",
+					baseUrl: "https://chopin.test/api/v1/ai/openai/v1",
+					placeholder: `chopin_ai_${launched.length}`,
+					keyVariable: "OPENAI_API_KEY",
+				}],
+				withheld: [],
+			};
+		},
+	} as unknown as AiCredentials;
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app, ai: () => credentials });
+	let { id, first, second, machine } = await bobsRetriedRunOnPool(
+		world,
+		"/api/connector/ai-launch",
+	);
+	let { documentId, runtime } = world;
+	expect(await machine("/api/connector/ai-launch", { run: first.runToken })).toMatchObject({
+		error: "run-unknown",
+	});
+	expect(await machine("/api/connector/ai-launch", { run: second.runToken })).toMatchObject({
+		launch: "chopin_launch_2",
+	});
+	expect(launched.map(launch => launch.owner)).toEqual([
+		runOwner(id, first.generation),
+		runOwner(id, second.generation),
+	]);
+	// What the proxy asks of each launch's owner as it serves the launch.
+	expect(await runtime.ownerRunLive(launched[0]!.owner!, documentId)).toBe(false);
+	expect(await runtime.ownerRunLive(launched[1]!.owner!, documentId)).toBe(true);
+	// One handed out before attempts were named stands for the first attempt alone; a malformed one
+	// for none.
+	expect(await runtime.ownerRunLive(`run:${id}`, documentId)).toBe(false);
+	expect(await runtime.ownerRunLive(`run:${id}#0`, documentId)).toBe(false);
+});
+
+test("a run named with its attempt, as a token now names it, is no run to a lookup that reads the whole name, as a server from before does", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { id, claim } = await bobsRunOnPool(world);
+	let { documentId, runtime } = world;
+	expect(await runtime.runLive(id, documentId)).toBe(true);
+	expect(await runtime.runLive(runClaimValue(id, claim.generation), documentId)).toBe(false);
 });
 
 test("a person Chopin no longer vouches for has the App tokens minted on their word revoked at once", async () => {

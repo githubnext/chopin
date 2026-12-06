@@ -1,3 +1,4 @@
+import { runClaim, runClaimValue } from "../auth/launch-token-read";
 import { ChopinTurnError } from "../harness/turn-errors";
 
 import { WriterLeaseLost } from "../storage/errors";
@@ -29,6 +30,25 @@ export const CATALOG_OWNER = "link:";
  */
 export function catalogOnly(owner: string | undefined): boolean {
 	return owner?.startsWith(CATALOG_OWNER) === true;
+}
+
+/**
+ * The owner of a run's launch: `run:` and the run with the attempt of it the launch was handed to,
+ * as a token's run claim names them (`runClaimValue`), so a launch of an earlier attempt of a run
+ * that started again under its ID is not the next attempt's.
+ */
+export function runOwner(runId: string, attempt?: number): string {
+	return `run:${runClaimValue(runId, attempt)}`;
+}
+
+/**
+ * The run, and the attempt of it, a launch's owner names (`runOwner`); undefined for an owner that
+ * is no run's, or a malformed one. One from before attempts were named names none.
+ */
+export function ownedRun(
+	owner: string | undefined,
+): { runId: string; attempt?: number } | undefined {
+	return owner?.startsWith("run:") ? runClaim(owner.slice("run:".length)) : undefined;
 }
 
 /** What a runner is handed for one launch, and the id the launch is ended by. */

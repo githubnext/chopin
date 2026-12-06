@@ -13,7 +13,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { runnerKey } from "../experiments/runner-key";
 import { AiCredentials } from "./credentials";
 import { McpTokens } from "../experiments/mcp-token";
-import { endLaunch } from "./launches";
+import { endLaunch, runOwner } from "./launches";
 import { aiProxy } from "./proxy";
 import { storedMachineMay } from "../testing/machine-may";
 
@@ -443,12 +443,15 @@ test("a run taken from its machine ends its launches there, and none it was give
 	});
 	let elsewhere = await runner(other.id);
 	let old = await launch({ owner: "run:run-1" });
+	// The same run's launch on that machine for its second attempt, as after it was retried.
+	let retried = await launch({ owner: runOwner("run-1", 2) });
 	let moved = await launch({ owner: "run:run-1", machineId: elsewhere.id, channelId: other.id });
 	let second = await launch({ owner: "run:run-2" });
 	let from = (await storage.aiPlaceholders.owned(new Date()))
 		.find(value => value.launchId === old.launchId)!.machineId!;
-	expect(await credentials.endOwnedBy("run:run-1", from)).toBe(1);
+	expect(await credentials.endOwnedBy("run:run-1", from)).toBe(2);
 	expect((await ask(proxy, old, "openai")).status).toBe(401);
+	expect((await ask(proxy, retried, "openai")).status).toBe(401);
 	expect((await ask(proxy, moved, "openai")).status).toBe(200);
 	expect((await ask(proxy, second, "openai")).status).toBe(200);
 	// One storage refuses to end is refused to the caller, and admits nothing here meanwhile.

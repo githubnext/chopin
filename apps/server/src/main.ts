@@ -422,7 +422,12 @@ let repositoryStores = machineStoreServer
 		live: async record => {
 			if (record.slot.kind === "run") {
 				try {
-					return await experiments?.runLive(record.slot.runId, record.slot.documentId);
+					// A login of an earlier attempt of a run that started again is not the next one's.
+					return await experiments?.runLive(
+						record.slot.runId,
+						record.slot.documentId,
+						record.slot.attempt === undefined ? undefined : record.slot,
+					);
 				} catch {
 					return undefined;
 				}
@@ -5072,7 +5077,7 @@ let connectedAi = new AiCredentials({
 	// that link is attached to this process.
 	ownerLive: async ({ launchId, owner, channelId }) => {
 		if (owner?.startsWith("run:")) {
-			return await experiments?.runLive(owner.slice("run:".length), channelId) ?? false;
+			return await experiments?.ownerRunLive(owner, channelId) ?? false;
 		}
 		if (owner?.startsWith("session:") || catalogOnly(owner)) {
 			return heldPlannerLaunches.has(launchId);

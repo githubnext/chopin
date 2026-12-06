@@ -27,7 +27,7 @@ const tokens = new McpTokens(KEY, ORIGIN);
 let state: {
 	machine: "live" | "revoked" | "replaced";
 	planner: boolean;
-	run: { starter: string; documentId?: string; machineId?: string } | undefined;
+	run: { starter: string; documentId?: string; machineId?: string; attempt?: number } | undefined;
 	archived: boolean;
 	admitted: Admitted;
 	may: boolean;
@@ -188,6 +188,20 @@ describe("a git token's access", () => {
 		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
 		state.run = { starter: "U_mallory", machineId: "M_1" };
 		expect(refusal(await gitAccess(sources, run))).toEqual([403, "launch-ended"]);
+	});
+
+	it("reaches its repository only while its run is at the attempt it was minted for", async () => {
+		let first = runToken({ attempt: 1 });
+		let earlier = runToken();
+		state.run = { starter: "U_alice", documentId: "D_1", machineId: "M_1", attempt: 1 };
+		expect((await gitAccess(sources, first)).ok).toBe(true);
+		// One minted before attempts were named stands for the run's first attempt.
+		expect((await gitAccess(sources, earlier)).ok).toBe(true);
+		// The run is retried under its ID, on the same machine, for the same person.
+		state.run = { ...state.run, attempt: 2 };
+		expect(refusal(await gitAccess(sources, first))).toEqual([403, "launch-ended"]);
+		expect(refusal(await gitAccess(sources, earlier))).toEqual([403, "launch-ended"]);
+		expect((await gitAccess(sources, runToken({ attempt: 2 }))).ok).toBe(true);
 	});
 
 	it("is refused for another document's or another person's claims on the same credential", async () => {
