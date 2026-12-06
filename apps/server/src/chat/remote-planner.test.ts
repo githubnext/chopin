@@ -5,7 +5,13 @@ import { ActiveOwnerBindings } from "../agent/active-owner";
 import { createPlannerAgent } from "../harness/agents";
 import { createRemoteAdapter } from "../harness/remote/adapter";
 import { refusal } from "@chopin/protocol/reasons";
-import { notAttachedRefusal, PlannerAttachments } from "../harness/remote/attachments";
+import {
+	answerBy,
+	notAttachedRefusal,
+	PlannerAttachments,
+	startingRefusal,
+	untilAnswer,
+} from "../harness/remote/attachments";
 import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
 import { configured } from "../testing/config";
@@ -413,6 +419,88 @@ test("@chopin and invoke_planner wait for a Planner that is starting, then run o
 	// A message to the room never waits for the Planner.
 	expect(await room.send("Just talking", "room")).toMatchObject({ kind: "chat:send" });
 	expect(started).toBe(2);
+});
+
+test("@chopin and invoke_planner are refused as still starting within the bound when the Planner a machine is starting never attaches", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	// A machine is starting the document's Planner, as the pool says, and it never attaches. The
+	// bound is a test's, so the wait it allows is short.
+	let bound = 200;
+	context.plannerStarting = () =>
+		untilAnswer(
+			room.server.attachments,
+			room.channel.id,
+			async () => true,
+			answerBy(performance.now(), bound),
+		);
+	context.plannerNotAttached = async () => startingRefusal();
+
+	let start = performance.now();
+	let refused = await room.send("@chopin draft the plan");
+	let sent = performance.now() - start;
+	expect(refused).toMatchObject({
+		kind: "session:error",
+		code: "planner-not-attached",
+		reason: "still-starting",
+		message: "This session is still starting, so this message wasn't sent. Send it again in a "
+			+ "moment.",
+	});
+	start = performance.now();
+	expect(await Chat.invoke(context, RIVAL, "Run the review")).toBe("planner-not-attached");
+	let invoked = performance.now() - start;
+	for (let waited of [sent, invoked]) {
+		expect(waited).toBeGreaterThanOrEqual(bound - 20);
+		expect(waited).toBeLessThan(bound + 800);
+	}
+	expect(context.chat.entries).toEqual([]);
+});
+
+test("time a Planner request spent before it asked counts against its bound", async () => {
+	let room = await remoteRoom();
+	// It began 180 ms ago, of a 200 ms bound: only what is left is waited.
+	let start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		async () => true,
+		answerBy(performance.now() - 180, 200),
+	);
+	expect(performance.now() - start).toBeLessThan(150);
+	// Already past it: nothing is waited at all.
+	start = performance.now();
+	await untilAnswer(
+		room.server.attachments,
+		room.channel.id,
+		async () => true,
+		answerBy(performance.now() - 500, 200),
+	);
+	expect(performance.now() - start).toBeLessThan(50);
+});
+
+test("a Planner request waits for a Planner coming back in its hand-over window no longer than its bound", async () => {
+	let room = await remoteRoom();
+	let { channel, context, server } = room;
+	let member = await attach(server.url, channel.id, scriptedPlanner().handlers);
+	cleanups.push(() => member.detach());
+	// The cut froze the hold with a window far longer than the bound; the machine never comes back.
+	let rows = server.attachments.freeze(60_000);
+	let next = new PlannerAttachments(context.auth as never, GRACE_MS, {
+		machineMay: holdsMachineMay(context.auth.storage),
+	});
+	cleanups.push(() => next.close());
+	await next.restore(rows.map(row => ({ ...row, fencing: 1 })));
+	expect(next.reconnecting(channel.id)).toBe(true);
+
+	let start = performance.now();
+	expect(await next.resumed(channel.id, 150)).toBe(false);
+	let waited = performance.now() - start;
+	expect(waited).toBeGreaterThanOrEqual(130);
+	expect(waited).toBeLessThan(1_000);
+	// Its bound already spent, it does not wait at all.
+	start = performance.now();
+	expect(await next.resumed(channel.id, 0)).toBe(false);
+	expect(performance.now() - start).toBeLessThan(50);
 });
 
 test("saving a decision the Planner left open starts one turn on the attached Planner carrying the answer", async () => {

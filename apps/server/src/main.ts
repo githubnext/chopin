@@ -52,9 +52,11 @@ import {
 	openAgentSocket,
 } from "./harness/remote/endpoint";
 import {
+	answerBy,
 	notAttachedRefusal,
 	PlannerAttachments,
 	startingRefusal,
+	untilAnswer,
 } from "./harness/remote/attachments";
 import { refusal, refusalWords } from "@chopin/protocol/reasons";
 import type { Refusal } from "@chopin/protocol/reasons";
@@ -358,8 +360,6 @@ const PENDING_SWEEP_MS = 5 * 60_000;
 const REST_SWEEP_MS = 15_000;
 const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
-/** How long `@chopin` and `invoke_planner` wait for a Planner a machine is starting. */
-const PLANNER_START_MS = 30_000;
 
 let server: Server<SocketData>;
 const writerLease = new WriterLease(storage.leases, {
@@ -1843,11 +1843,16 @@ async function plannerReady(channelId: string): Promise<boolean> {
 	) === "ready";
 }
 
-type RequestStarted = (channelId: string, at: Date) => void;
+/** Told as a request asks for the document's Planner; `since` is when the request began (`performance.now()`). */
+type RequestStarted = ((channelId: string, at: Date) => void) & { since?: number };
 
-/** Runs a person's action that may ask for the document's Planner: see `during`. */
+/**
+ * Runs a person's action that may ask for the document's Planner: see `during`. The time it began
+ * goes with it, so its wait for a Planner counts from then (`PLANNER_ANSWER_MS`).
+ */
 function afterPlannerRequest<T>(run: (started: RequestStarted) => Promise<T>): Promise<T> {
-	return pendingSystemInstructions.during(run);
+	let since = performance.now();
+	return pendingSystemInstructions.during(requested => run(Object.assign(requested, { since })));
 }
 
 /**
@@ -1903,8 +1908,9 @@ async function holdBuildPress(
 }
 
 /**
- * Asks for the document's Planner for `cause`, then, while a machine is starting it, waits up to
- * `PLANNER_START_MS` for it to attach.
+ * Asks for the document's Planner for `cause`, then, while a machine is starting it, waits for it to
+ * attach, never past `PLANNER_ANSWER_MS` from when the request began (`requested.since`), so it is
+ * answered, refused as still starting if need be, before its caller gives up.
  */
 async function plannerStarting(
 	channelId: string,
@@ -1912,9 +1918,13 @@ async function plannerStarting(
 	by?: string,
 	requested?: RequestStarted,
 ): Promise<void> {
-	if (await askPlanner(channelId, cause, by, requested)) {
-		await plannerAttachments!.attachedWithin(channelId, PLANNER_START_MS);
-	}
+	if (!plannerAttachments) return;
+	await untilAnswer(
+		plannerAttachments,
+		channelId,
+		left => askPlanner(channelId, cause, by, requested, left),
+		answerBy(requested?.since ?? performance.now()),
+	);
 }
 
 /**
@@ -1926,6 +1936,7 @@ async function askPlanner(
 	cause: LeaseCause,
 	by?: string,
 	requested?: RequestStarted,
+	left: () => number = answerBy(requested?.since ?? performance.now()),
 ): Promise<boolean> {
 	if (!plannerAttachments || !mayLease(cause)) return false;
 	requested?.(channelId, hostedAuth.clock());
@@ -1940,7 +1951,10 @@ async function askPlanner(
 	}
 	// A Planner a cut closed is shown as attached through its window and is on its way back: the
 	// request waits for it there, never refused for arriving first.
-	if (plannerAttachments.reconnecting(channelId) && await plannerAttachments.resumed(channelId)) {
+	if (
+		plannerAttachments.reconnecting(channelId)
+		&& await plannerAttachments.resumed(channelId, left())
+	) {
 		await experiments?.plannerAsked(channelId, cause, by);
 		return false;
 	}
