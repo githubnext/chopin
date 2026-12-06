@@ -603,9 +603,9 @@ export type BasePush = {
 	receivedAt: Date;
 };
 /**
- * A base a taken push asks the writer to build again: its key, the repository's name, the store's
- * time of the latest push it took (`wantedAt`), and how long ago, by the store's clock, its last build
- * started, if one did (`sinceStartMs`).
+ * A base a taken push asks the writer to build again: its key, the repository's name, the revision
+ * of the latest take that wanted it (`revision`, unique and increasing), when (`wantedAt`), and how
+ * long ago, by the store's clock, its last build started, if one did (`sinceStartMs`).
  */
 export type WantedBase = {
 	repositoryId: string;
@@ -613,6 +613,7 @@ export type WantedBase = {
 	image: string;
 	repositoryOwner: string;
 	repositoryName: string;
+	revision: number;
 	wantedAt: Date;
 	sinceStartMs?: number;
 };

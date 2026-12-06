@@ -524,13 +524,13 @@ export interface MachineStore {
 	wantedBases(now: Date): Promise<WantedBase[]>;
 	/**
 	 * Under `lease`, a builder lease was written for a build of `key` that read its repository after
-	 * the push of `wantedAt` (as `wantedBases` gave it): the base is no longer wanted for it, or any
-	 * push before. A later push keeps it wanted.
+	 * the take of `revision` (as `wantedBases` gave it): the base is no longer wanted, unless a later
+	 * take moved its revision on.
 	 */
 	fulfilBase(
 		lease: Lease,
 		key: { repositoryId: string; os: PoolOs; image: string },
-		wantedAt: Date,
+		revision: number,
 	): Promise<void>;
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(lease: Lease, id: string, now: Date): Promise<boolean>;

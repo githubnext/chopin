@@ -997,20 +997,20 @@ export class PostgresMachineStore implements MachineStore {
 					WHERE taken_at IS NULL
 					RETURNING repository_id AS "repositoryId", repository_owner AS owner, repository_name AS name
 				`;
-				// Each push's repository's bases asked for, wanted at the store's time, in this write: a
-				// push is taken only with what it asks for. Kept to the millisecond, as a caller hands the
-				// time back (`fulfilBase`).
+				// Each push's repository's bases asked for, wanted under a new revision, in this write: a
+				// push is taken only with what it asks for.
 				for (let push of taken) {
 					await transaction`
 						INSERT INTO snapshot_base_wanted
-							(repository_id, os, image, repository_owner, repository_name, wanted_at)
+							(repository_id, os, image, repository_owner, repository_name, revision, wanted_at)
 						SELECT repository_id, os, image, ${push.owner}, ${push.name},
-							date_trunc('milliseconds', now())
+							nextval('snapshot_base_wanted_revision'), now()
 						FROM snapshot_base_asks
 						WHERE repository_id = ${push.repositoryId} AND asked_at >= ${since}
 						ON CONFLICT (repository_id, os, image) DO UPDATE
 						SET repository_owner = EXCLUDED.repository_owner,
-							repository_name = EXCLUDED.repository_name, wanted_at = EXCLUDED.wanted_at
+							repository_name = EXCLUDED.repository_name, revision = EXCLUDED.revision,
+							wanted_at = EXCLUDED.wanted_at
 					`;
 				}
 				return taken.length;
@@ -1024,21 +1024,23 @@ export class PostgresMachineStore implements MachineStore {
 				image: string;
 				repositoryOwner: string;
 				repositoryName: string;
+				revision: number | string;
 				wantedAt: Date | string;
 				sinceStartMs: number | string | null;
 			}[]>`
 				SELECT w.repository_id AS "repositoryId", w.os, w.image,
 					w.repository_owner AS "repositoryOwner", w.repository_name AS "repositoryName",
-					w.wanted_at AS "wantedAt",
+					w.revision, w.wanted_at AS "wantedAt",
 					(SELECT floor(extract(epoch FROM now() - max(l.started_at)) * 1000)
 						FROM builder_leases l
 						WHERE l.repository_id = w.repository_id AND l.os = w.os AND l.image = w.image
 					) AS "sinceStartMs"
 				FROM snapshot_base_wanted w
-				ORDER BY w.wanted_at
+				ORDER BY w.revision
 			`;
 			return rows.map(({ sinceStartMs, ...row }) => ({
 				...row,
+				revision: Number(row.revision),
 				wantedAt: new Date(row.wantedAt),
 				...sinceStartMs === null ? {} : { sinceStartMs: Number(sinceStartMs) },
 			}));
@@ -1047,7 +1049,7 @@ export class PostgresMachineStore implements MachineStore {
 	fulfilBase(
 		lease: Lease,
 		key: { repositoryId: string; os: PoolOs; image: string },
-		wantedAt: Date,
+		revision: number,
 	) {
 		return this.run("mark a wanted base built", () =>
 			this.sql.begin(async transaction => {
@@ -1055,7 +1057,7 @@ export class PostgresMachineStore implements MachineStore {
 				await transaction`
 					DELETE FROM snapshot_base_wanted
 					WHERE repository_id = ${key.repositoryId} AND os = ${key.os} AND image = ${key.image}
-						AND wanted_at <= ${wantedAt}
+						AND revision = ${revision}
 				`;
 			}));
 	}

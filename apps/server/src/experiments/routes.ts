@@ -1005,7 +1005,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * hour per repository, OS and image; and when the daily pass (`refreshActiveBases`) last ran.
 	 */
 	let baseAsksWritten = new Map<string, number>();
-	/** Each wanted base's push this process asked for (`takeBasePushes`), by key. */
+	/** Each wanted base's revision this process asked for last (`takeBasePushes`), by key. */
 	let wantedSeen = new Map<string, number>();
 	let basesRefreshedAt: number | undefined;
 	/**
@@ -1446,8 +1446,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							`chopin: pool builder closed machine=${machineId} lease=${effect.builder} `
 								+ `reason=${effect.why} leased=${seconds(effect.leasedMs)}`,
 						);
-						// A build that ended any way but with its base recorded left none.
-						baseBuilds?.ended(effect.builder, effect.why === "gone" ? "lost" : "none");
+						// A build that ended any way but with its base recorded left none. One that ended is no
+						// longer wanted at the revision it read; one whose machine was lost waits again with it.
+						let lost = effect.why === "gone";
+						let carried = baseBuilds?.carried(effect.builder);
+						baseBuilds?.ended(effect.builder, lost ? "lost" : "none");
+						if (!lost && carried !== undefined) fulfilWanted(effect.builder, carried);
 						break;
 					}
 					console.info(
@@ -6616,17 +6620,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let wanted of await auth.storage.machines.wantedBases(now)) {
 			let key = { repositoryId: wanted.repositoryId, os: wanted.os, image: wanted.image };
 			let text = `${key.repositoryId}\n${key.os}\n${key.image}`;
-			if (wantedSeen.get(text) === wanted.wantedAt.getTime()) continue;
-			wantedSeen.set(text, wanted.wantedAt.getTime());
+			// A revision a wait or a build carries is under way; one asked for before that none carries
+			// now, as its repository couldn't be read, is asked for again after the hour's wait.
+			if (baseBuilds.carries(key, wanted.revision)) continue;
+			let again = wantedSeen.get(text) === wanted.revision;
+			wantedSeen.set(text, wanted.revision);
 			baseBuilds.rebuild(
 				key,
 				{ owner: wanted.repositoryOwner, name: wanted.repositoryName },
 				wanted.sinceStartMs,
-				wanted.wantedAt,
+				wanted.revision,
+				again,
 			);
 			asked = true;
 		}
 		if (asked) connections.wakePool();
+	}
+	/**
+	 * Builder lease `id`'s build ended, recorded or not, at revision `wanted` of its base: storage no
+	 * longer wants the base at that revision, but still does at a later one. Not for a lost machine's
+	 * build, which waits again; a writer that stops first leaves the base wanted for the next.
+	 */
+	function fulfilWanted(id: string, wanted: number) {
+		void (async () => {
+			let lease = await auth.storage.machines.builderLease(id);
+			if (!lease) return;
+			await auth.storage.machines.fulfilBase(
+				options.lease(),
+				{ repositoryId: lease.repositoryId, os: lease.os, image: lease.image },
+				wanted,
+			);
+		})().catch(error => console.error("chopin: could not record a wanted base as built -", error));
 	}
 	/**
 	 * Once an hour at most: each base a Planner asked for in the last 7 days is built again once it is
@@ -6828,6 +6852,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		// A push while the head is read may come after it: its build follows this one (`take`).
 		let pushes = offered?.pushes ?? 0;
+		// The revision storage wanted when the head was read: the one this build is for.
 		let wanted = offered?.wanted;
 		let commit = offered && await baseCommit(offered);
 		if (offered && !commit) baseBuilds!.unbuildable(offered, pushes);
@@ -6855,14 +6880,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				leasingBuilders.delete(record.id);
 			}
 			if (builderOf(runnerOf(machine.id)) !== record.id) return undefined;
-			baseBuilds!.take(wait, record.id, pushes);
-			// Built from a head read after that push: no longer wanted for it. A writer that stops before
-			// this leaves the base wanted, built once more by the next.
-			if (wanted) {
-				await auth.storage.machines.fulfilBase(options.lease(), wait.key, wanted).catch(error =>
-					console.error("chopin: could not record a wanted base as built -", error)
-				);
-			}
+			baseBuilds!.take(wait, record.id, pushes, wanted);
 			// As storage keeps it, its times those of the step that leased it.
 			let leased = await auth.storage.machines.builderLease(record.id);
 			if (!leased) return undefined;
@@ -7037,7 +7055,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				machine.tokenHash,
 			);
 			if (recorded === "refused") return { recorded, documents: [] };
+			let carried = baseBuilds!.carried(lease.id);
 			let documents = baseBuilds!.ended(lease.id, "recorded");
+			if (carried !== undefined) fulfilWanted(lease.id, carried);
 			await runnerEvent(machine.id, { type: "run-ended" });
 			// Only the report that recorded it tells anyone; another for the same lease says what was.
 			return { recorded, documents: recorded === "recorded" ? documents : [] };

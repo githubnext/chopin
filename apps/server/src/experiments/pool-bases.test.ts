@@ -350,6 +350,39 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting()).toEqual([]);
 	});
 
+	test("asks again for a revision no wait carries after a failed read, after the hour's wait", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 7);
+		let wait = wanted.waiting()[0]!;
+		expect(wanted.carries(KEY, 7)).toBe(true);
+		wanted.unbuildable(wait, wait.pushes);
+		expect(wanted.carries(KEY, 7)).toBe(false);
+		// Asked again for the same revision: not before the hour passes.
+		wanted.rebuild(KEY, REPOSITORY, undefined, 7, true);
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += BASE_RETRY_MS;
+		wanted.rebuild(KEY, REPOSITORY, undefined, 7, true);
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([7]);
+		// Taken, its build carries the revision.
+		let next = wanted.waiting()[0]!;
+		wanted.take(next, "lease-1", next.pushes);
+		expect(wanted.carries(KEY, 7)).toBe(true);
+	});
+
+	test("carries the revision storage wanted from the wait to its build's end, and back to a wait when its machine is lost", async () => {
+		let { wanted } = builds();
+		wanted.rebuild(KEY, REPOSITORY, undefined, 3);
+		let wait = wanted.waiting()[0]!;
+		// A later revision during the head read: the build is for the one it read.
+		let read = wait.wanted;
+		wanted.rebuild(KEY, REPOSITORY, undefined, 4);
+		wanted.take(wait, "lease-1", wait.pushes, read);
+		expect(wanted.carried("lease-1")).toBe(3);
+		wanted.ended("lease-1", "lost");
+		expect(wanted.waiting().map(value => value.wanted)).toEqual([3]);
+		expect(wanted.carries(KEY, 3)).toBe(true);
+	});
+
 	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
 		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY);

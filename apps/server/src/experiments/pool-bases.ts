@@ -127,10 +127,10 @@ export type BaseWait = {
 	/** Counts the pushes that asked for it, so one during a builder's read of the head is seen. */
 	pushes?: number;
 	/**
-	 * The latest push it builds, as storage wants the base (`MachineStore.wantedBases`): the builder
-	 * that takes it tells storage the base is no longer wanted for it (`fulfilBase`).
+	 * The revision storage wants the base built at (`MachineStore.wantedBases`): the builder that
+	 * takes it tells storage the base is no longer wanted for it (`fulfilBase`).
 	 */
-	wanted?: Date;
+	wanted?: number;
 };
 
 function keyText(key: BaseKey) {
@@ -234,8 +234,8 @@ export class BaseBuilds {
 	#again = new Set<string>();
 	/** When a builder last took a build, by key: a build a push asks for starts 15 minutes after. */
 	#started = new Map<string, number>();
-	/** The latest push storage wants each key built for (`rebuild`), for the build that follows one. */
-	#wanted = new Map<string, Date>();
+	/** The latest revision storage wants each key built at (`rebuild`), for the build that follows one. */
+	#wanted = new Map<string, number>();
 
 	constructor(
 		/**
@@ -298,21 +298,31 @@ export class BaseBuilds {
 	 * builder reads the default branch's head as it takes it; a build running now is followed by one
 	 * more. A new build starts no sooner than `BASE_PUSH_EVERY_MS` after the last build of `key`
 	 * started, here or, `sinceStartMs` ago by storage's clock, on any process. The current base serves
-	 * meanwhile. `wanted` is the push as storage wants the base for it (`MachineStore.wantedBases`).
+	 * meanwhile. `wanted` is the revision storage wants the base built at (`MachineStore.wantedBases`).
+	 * Asked again for a revision it was asked for before (`again`), as after a build whose repository
+	 * couldn't be read, it honours that build's hour's wait.
 	 */
-	rebuild(key: BaseKey, repository: RepositoryName, sinceStartMs?: number, wanted?: Date) {
+	rebuild(
+		key: BaseKey,
+		repository: RepositoryName,
+		sinceStartMs?: number,
+		wanted?: number,
+		again = false,
+	) {
 		let text = keyText(key);
 		if (sinceStartMs !== undefined) {
 			let started = this.now() - sinceStartMs;
 			if (started > (this.#started.get(text) ?? -Infinity)) this.#started.set(text, started);
 		}
+		let failed = this.#failed.get(text);
+		if (again && failed !== undefined && this.now() - failed < BASE_RETRY_MS) return;
 		this.#failed.delete(text);
-		if (wanted) this.#wanted.set(text, wanted);
+		if (wanted !== undefined) this.#wanted.set(text, wanted);
 		let waiting = this.#waits.get(text);
 		if (waiting) {
 			waiting.repository = { ...repository };
 			waiting.pushes = (waiting.pushes ?? 0) + 1;
-			if (wanted) waiting.wanted = wanted;
+			if (wanted !== undefined) waiting.wanted = wanted;
 			return;
 		}
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
@@ -328,8 +338,17 @@ export class BaseBuilds {
 			documents: new Set(),
 			notBefore: this.#nextPush(text),
 			pushes: 1,
-			...wanted ? { wanted } : {},
+			...wanted === undefined ? {} : { wanted },
 		});
+	}
+
+	/** Whether a wait or a running build carries revision `wanted` of `key` (`rebuild`). */
+	carries(key: BaseKey, wanted: number): boolean {
+		let text = keyText(key);
+		return this.#waits.get(text)?.wanted === wanted
+			|| [...this.#building.values()].some(held =>
+				keyText(held.key) === text && held.wanted === wanted
+			);
 	}
 
 	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */
@@ -361,10 +380,11 @@ export class BaseBuilds {
 
 	/**
 	 * A builder took `wait`'s build, under builder lease `lease`, at the default branch's head it read
-	 * while the wait had `pushes` pushes: a push since may be newer than that head, so one more build
-	 * follows this one.
+	 * while the wait had `pushes` pushes and carried revision `wanted`: a push since may be newer than
+	 * that head, so one more build follows this one. The build carries `wanted` to its end
+	 * (`carried`), when storage stops wanting the base at it.
 	 */
-	take(wait: BaseWait, lease: string, pushes = wait.pushes ?? 0) {
+	take(wait: BaseWait, lease: string, pushes = wait.pushes ?? 0, wanted = wait.wanted) {
 		let text = keyText(wait.key);
 		if ((wait.pushes ?? 0) !== (pushes ?? 0)) this.#again.add(text);
 		this.#waits.delete(text);
@@ -374,6 +394,7 @@ export class BaseBuilds {
 			key: wait.key,
 			repository: wait.repository,
 			documents: wait.documents,
+			...wanted === undefined ? {} : { wanted },
 		});
 	}
 
@@ -385,6 +406,11 @@ export class BaseBuilds {
 			repository: { owner: lease.repositoryOwner, name: lease.repositoryName },
 			documents: new Set(),
 		});
+	}
+
+	/** The revision storage wanted that builder lease `lease`'s build carries (`fulfilBase`), if any. */
+	carried(lease: string): number | undefined {
+		return this.#building.get(lease)?.wanted;
 	}
 
 	/** What builder lease `lease` builds, if a builder holds it. */
@@ -423,7 +449,7 @@ export class BaseBuilds {
 				documents: new Set(),
 				notBefore: this.#nextPush(text),
 				pushes: 1,
-				...wanted ? { wanted } : {},
+				...wanted === undefined ? {} : { wanted },
 			});
 		}
 		return [...held.documents];

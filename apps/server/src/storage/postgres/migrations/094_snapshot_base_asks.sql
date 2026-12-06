@@ -28,15 +28,17 @@ CREATE TABLE snapshot_base_pushes (
 CREATE INDEX snapshot_base_pushes_untaken ON snapshot_base_pushes (received_at) WHERE taken_at IS NULL;
 
 -- The bases a taken push asks the writer to build again, one row per repository, OS and image, with
--- the store's time of the latest push it took (`wanted_at`). A row stays until a builder lease is
--- written for a build that read the repository after that push (`fulfilBase`), so a writer that stops
--- first leaves it for the next.
+-- a revision each take moves on (`revision`, from the sequence, so no two takes share one). A row
+-- stays until a builder lease is written for a build that read the repository after that revision
+-- (`fulfilBase`), so a writer that stops first leaves it for the next.
+CREATE SEQUENCE snapshot_base_wanted_revision;
 CREATE TABLE snapshot_base_wanted (
 	repository_id text NOT NULL,
 	os text NOT NULL CHECK (os IN ('linux', 'windows')),
 	image text NOT NULL,
 	repository_owner text NOT NULL,
 	repository_name text NOT NULL,
+	revision bigint NOT NULL,
 	wanted_at timestamptz NOT NULL,
 	PRIMARY KEY (repository_id, os, image)
 );
