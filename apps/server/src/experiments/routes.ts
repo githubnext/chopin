@@ -6183,17 +6183,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (!auth.config.snapshotImages || !options.snapshotStore) fail("not-found");
 		let commit = z.string().regex(/^[0-9a-f]{40}$/);
-		let { planner, state, baseCommit, head } = z.object({
-			planner: z.string().min(1).max(1024),
-			state: z.enum(["restoring", "store-unavailable", "base-unavailable", "ready"]),
-			// A Planner woken from its repository's base, whose branch moved on since the base was built.
-			baseCommit: commit.optional(),
-			head: commit.optional(),
-		}).strict().refine(
-			({ state, baseCommit, head }) =>
-				(baseCommit === undefined) === (head === undefined)
-				&& (baseCommit === undefined || state === "ready" && baseCommit !== head),
-		).parse(await body(request));
+		let { planner, state, baseCommit, head } = fit(
+			z.object({
+				planner: z.string().min(1).max(1024),
+				state: z.enum(["restoring", "store-unavailable", "base-unavailable", "ready"]),
+				// A Planner woken from its repository's base, whose branch moved on since the base was built.
+				baseCommit: commit.optional(),
+				head: commit.optional(),
+			}).strict().refine(
+				({ state, baseCommit, head }) =>
+					(baseCommit === undefined) === (head === undefined)
+					&& (baseCommit === undefined || state === "ready" && baseCommit !== head),
+			),
+			await body(request),
+		);
 		if (machine.owner.kind !== "pool" || !machine.helperPublicKey) fail("run-unknown");
 		let { channel, issued } = await snapshotPlanner(machine, planner);
 		let document = channel.id;
