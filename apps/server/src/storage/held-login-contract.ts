@@ -4,6 +4,7 @@ import { contractId as id, openedStorage, testLease, userAndChannel } from "./co
 
 import type { Investigation } from "@chopin/experiment/records";
 import type { StorageFactory } from "./contract-support";
+import { StandingEnded } from "./model";
 import type { OAuthGrantRecord, RestTurn } from "./model";
 import type { StorageAdapter } from "./port";
 
@@ -451,6 +452,49 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				expect((await storage.oauth.grant(strangers.id))?.endedAt).toBeUndefined();
 				expect(await storage.sessions.signedOutEverywhereAt(userId)).toBe("pending");
 				expect(await storage.sessions.signedOutEverywhereAt(strangerId)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a commit resting on a person's standing stores nothing while their sign-out everywhere is pending or once it came after they asked, and stores one asked after it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, lease } = await userAndChannel(storage);
+				let revision = 0;
+				let commit = async (since: Date) => {
+					let committed = await storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: revision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						sidecar: { builds: [{ id: id("build") }] },
+						events: [],
+						now: NOW,
+						standing: { userId, since },
+					});
+					revision = committed.revision;
+					return committed.revision;
+				};
+				let refused = async (since: Date) => {
+					let error = await commit(since).then(() => undefined, (caught: unknown) => caught);
+					expect(error).toBeInstanceOf(StandingEnded);
+					// Nothing was stored: the next commit is still at the same revision.
+					expect((await storage.channels.get(channelId))?.revision).toBe(revision);
+				};
+				// Never signed out everywhere: it lands.
+				expect(await commit(NOW)).toBe(1);
+				let operation = crypto.randomUUID();
+				await storage.sessions.deleteForUser(userId, NOW, lease, operation);
+				// Pending: refused, whenever it was asked for.
+				await refused(new Date(LATER.getTime() + 60_000));
+				expect(await storage.sessions.finishSignOutEverywhere(userId, operation, LATER, lease))
+					.toBe(true);
+				// Asked for at or before the sign-out: refused; after it: lands.
+				await refused(NOW);
+				await refused(LATER);
+				expect(await commit(new Date(LATER.getTime() + 1))).toBe(2);
 			} finally {
 				await storage.close();
 			}

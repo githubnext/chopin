@@ -1267,8 +1267,7 @@ describe("MCP build_plan and shared build starter", () => {
 			expect(asked).toBe(0);
 			draftEnded.resolve();
 			let settled = await outcome.promise;
-			// Asked just before the build is recorded, and, once one is, again before anyone sees it.
-			expect(asked).toBe(allowed === true ? 2 : 1);
+			expect(asked).toBe(1);
 			return { settled, plan: ctx.opened.plan };
 		};
 		for (let [allowed, kind] of [[false, "not-allowed"], [undefined, "unchecked"]] as const) {
@@ -1301,7 +1300,7 @@ describe("MCP build_plan and shared build starter", () => {
 					return allowed;
 				},
 			});
-			expect(asked).toBe(allowed === true ? 2 : 1);
+			expect(asked).toBe(1);
 			return result;
 		};
 		expect(await start(false)).toMatchObject({ status: "refused", code: "build-not-allowed" });
@@ -1312,26 +1311,6 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(ctx.opened.plan.builds).toHaveLength(0);
 		expect((await start(true)).status).toMatch(/^(started|queued)$/);
 		expect(ctx.opened.plan.builds).toHaveLength(1);
-	});
-
-	it("takes a build back when a caller's mayQueue says no once it is stored, as a person signed out while it was recorded", async () => {
-		let ctx = await setupBuildFixture();
-		await ctx.draftGraph(ctx.opened.plan.revision);
-		let answers = [true, false];
-		let result = await ctx.starter.startPlanBuild({
-			channel: ctx.channel,
-			repository: {
-				id: ctx.channel.repositoryId,
-				owner: ctx.channel.repositoryOwner,
-				name: ctx.channel.repositoryName,
-				defaultBranch: "main",
-			},
-			user: { id: "U_alice", login: "alice" },
-			mayQueue: async () => answers.shift(),
-		});
-		expect(result).toMatchObject({ status: "refused", code: "build-not-allowed" });
-		expect(ctx.opened.plan.builds).toEqual([]);
-		expect(ctx.opened.plan.graph?.versions.at(-1)?.state).not.toBe("approved");
 	});
 
 	it("reads a caller's mayQueue after the checkout lookup, so access lost during it is seen", async () => {
