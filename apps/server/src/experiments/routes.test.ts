@@ -3221,6 +3221,37 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 );
 
 test.skipIf(!process.env.TEST_DATABASE_URL)(
+	"a builder whose lease ends while the server's clock has stepped back is still let go when the database says so",
+	() =>
+		withImds(fixture =>
+			builderRestart(
+				fixture,
+				0,
+				async (sql, job) => {
+					// Its lease has two seconds left by the database's clock.
+					await sql`
+						UPDATE builder_leases SET expires_at = clock_timestamp() + interval '2 seconds'
+						WHERE id = ${job.leaseId}
+					`;
+				},
+				async ({ b, first, job }) => {
+					expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+						vm: "open",
+						builder: { id: job.leaseId },
+					});
+					// This server's clock steps two hours back; the database's runs on.
+					b.context.clock.offset = -2 * 60 * 60_000;
+					await Bun.sleep(2_500);
+					await send(b.context, "GET", "/api/pool/demand", { cookie: b.context.alice.cookie });
+					expect(b.context.runtime.runnerState(first.machine.id)).toMatchObject({
+						closeWhy: "max-life",
+					});
+				},
+			)
+		),
+);
+
+test.skipIf(!process.env.TEST_DATABASE_URL)(
 	"a builder whose base was recorded before a restart spent its machine comes back built",
 	() =>
 		withImds(fixture =>

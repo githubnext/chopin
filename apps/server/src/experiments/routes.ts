@@ -531,6 +531,8 @@ const MAX_BODY_BYTES = limits.resultBytes + 64 * 1024;
 export const SPIKE_DEADLINE_MS = 20 * 60_000;
 /** Screenshots an investigation may upload; distinct images, so a repeated upload is free. */
 export const MAX_INVESTIGATION_IMAGES = 3;
+/** How often a running builder's lease is read from storage at the least, on the monotonic clock. */
+const BUILDER_RECHECK_MS = 5 * 60_000;
 /**
  * A document has its Planner run on a machine the line places it on while someone uses it: it is
  * open in Chopin, its Planner waits on a question, or either was so within this long: a runner's
@@ -955,6 +957,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * the token its machine asked with, which must still be its own as it is written.
 	 */
 	let leasingBuilders = new Map<string, { builder: BuilderLeaseRecord; tokenHash: Uint8Array }>();
+	/**
+	 * When each builder's lease is next read from storage, on this process's monotonic clock: at the
+	 * end storage gave it, and at least every `BUILDER_RECHECK_MS`, so no step of this process's wall
+	 * clock, forward or back, decides when it ends.
+	 */
+	let builderChecks = new Map<string, number>();
 	function readPoolRunners() {
 		poolRunnersRead ??= (async () => {
 			let [machines, sizes, scaled] = await Promise.all([
@@ -971,6 +979,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// says: one whose base was recorded ends as built; one still open runs to the end storage
 				// gives it, counted from before it was asked; any other ends, holding no base build.
 				let asked = auth.clock().getTime();
+				let checked = performance.now();
 				let found = machine.builder
 					? await auth.storage.machines.builderLeaseState(machine.builder.id, auth.clock())
 					: undefined;
@@ -1020,6 +1029,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				read.set(machine.id, state);
 				// A builder still building holds its base build: no other is leased for it meanwhile.
 				let building = builderOf(state);
+				if (building !== undefined && left !== undefined) {
+					builderChecks.set(machine.id, checked + Math.min(left, BUILDER_RECHECK_MS));
+				}
 				if (building !== undefined && left !== undefined && baseBuilds) {
 					let held = await auth.storage.machines.builderLease(building);
 					if (held) baseBuilds.restore(held);
@@ -1187,6 +1199,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						return false;
 					});
 				if (!ok) return false;
+				builderChecks.set(machineId, performance.now() + BUILDER_RECHECK_MS);
 			} else if (effect.type === "persist-lease") {
 				let lease = effect.lease;
 				let ok = !!lease && await auth.storage.machines.lease(options.lease(), machineId, {
@@ -3219,7 +3232,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function settleRunners() {
 		for (let [machineId, state] of Array.from(runners())) {
 			let building = builderOf(state);
-			if (building !== undefined && builderDue(state, auth.clock().getTime())) {
+			if (
+				building !== undefined && (
+					builderDue(state, auth.clock().getTime())
+					|| performance.now() >= (builderChecks.get(machineId) ?? 0)
+				)
+			) {
 				await builderLeaseNow(machineId, building);
 			}
 			if (runnerDocument(state) !== undefined || building !== undefined) {
@@ -3228,17 +3246,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * Tells a builder whose time is up by this process's clock what storage's clock says of its lease
-	 * (`builder-lease`): the time it still has, counted from before storage was asked, or how it
-	 * ended. Nothing where storage can't be read: the next settle asks again.
+	 * Tells a builder whose time is up by this process's clock, or whose check is due on its monotonic
+	 * one (`builderChecks`), what storage's clock says of its lease (`builder-lease`): the time it
+	 * still has, counted from before storage was asked, or how it ended. Nothing where storage can't
+	 * be read: the next settle asks again.
 	 */
 	async function builderLeaseNow(machineId: string, lease: string) {
 		let asked = auth.clock().getTime();
+		let checked = performance.now();
 		let found = await auth.storage.machines.builderLeaseState(lease, auth.clock()).catch(error => {
 			console.error("chopin: could not read a builder's lease -", error);
 			return null;
 		});
 		if (found === null) return;
+		if (found && "leftMs" in found) {
+			builderChecks.set(machineId, checked + Math.min(found.leftMs, BUILDER_RECHECK_MS));
+		} else builderChecks.delete(machineId);
 		await runnerEvent(
 			machineId,
 			found && "leftMs" in found
