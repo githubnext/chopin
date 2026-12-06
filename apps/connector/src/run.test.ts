@@ -211,29 +211,54 @@ test("a build whose connector stops other than by a Ctrl-C at its terminal, as w
 	expect(reasonOf(String(report![1].error))).toBe("machine-lost");
 });
 
-test("a build its machine ended because the pool's memory ran out tells Chopin so, in the sentence that says what to do", async () => {
-	let host = hostSandbox();
-	let memoryFull = hostSandbox({
-		spawn(launch) {
-			let child = host.spawn(launch);
-			// The machine ends its whole share as the pool's memory runs out, and says so as it exits.
-			child.once("workload", () => {
-				child.prependOnceListener(
-					"exit",
-					() => child.emit("out-of-memory", new OutOfMemory("the pool's memory ran out")),
-				);
-				setTimeout(() => child.kill("SIGKILL"), 50);
+for (let order of ["its exit is heard first", "its output ends first"] as const) {
+	test.skipIf(process.platform === "win32")(
+		`a build its machine ended because the pool's memory ran out tells Chopin so, in the sentence that says what to do, when ${order}`,
+		async () => {
+			let host = hostSandbox();
+			let memoryFull = hostSandbox({
+				spawn(launch) {
+					let child = host.spawn(launch);
+					// The machine ends its whole share as the pool's memory runs out, once its turn is under
+					// way, and says so as its exit is heard.
+					child.prependOnceListener(
+						"exit",
+						() => child.emit("out-of-memory", new OutOfMemory("the pool's memory ran out")),
+					);
+					let write = child.stdin!.write.bind(child.stdin!);
+					let ended = false;
+					child.stdin!.write = ((chunk: unknown, ...rest: never[]) => {
+						if (!ended && Buffer.from(chunk as Uint8Array).toString().includes("session/prompt")) {
+							ended = true;
+							if (order === "its exit is heard first") child.kill("SIGKILL");
+							else {
+								// The agent's output ends, as the kernel closes it, before its exit is heard.
+								child.stdout!.push(null);
+								setTimeout(() => child.kill("SIGKILL"), 200);
+							}
+						}
+						return write(chunk as never, ...rest);
+					}) as typeof write;
+					return child;
+				},
 			});
-			return child;
+			let implementer = fileURLToPath(new URL("./testing/fake-implementer.ts", import.meta.url));
+			let { id, calls } = await run({}, [], () => ({}), undefined, {
+				sandbox: memoryFull,
+				// What the agent started keeps its output open after the agent is ended, so its exit is heard
+				// before its output ends.
+				command: order === "its exit is heard first"
+					? ["/bin/sh", "-c", 'sleep 30 & exec "$0" "$1" --hang', process.execPath, implementer]
+					: [process.execPath, implementer, "--hang"],
+			});
+			expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
+				"report_implementation_build",
+				{ id, state: "failed", error: OUT_OF_MEMORY },
+			]);
+			expect<string>(OUT_OF_MEMORY).toBe(OUT_OF_MEMORY_RUN);
 		},
-	});
-	let { id, calls } = await run({}, ["--hang"], () => ({}), undefined, { sandbox: memoryFull });
-	expect(calls.findLast(([name]) => name === "report_implementation_build")).toEqual([
-		"report_implementation_build",
-		{ id, state: "failed", error: OUT_OF_MEMORY },
-	]);
-	expect<string>(OUT_OF_MEMORY).toBe(OUT_OF_MEMORY_RUN);
-});
+	);
+}
 
 test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
 	let abort = new AbortController();

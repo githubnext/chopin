@@ -228,6 +228,8 @@ function startAgent(
 		noRoom: () => noRoom,
 		/** Why it ended, where its machine ended it because the pool's memory ran out. */
 		outOfMemory: () => outOfMemory,
+		/** Resolves once its exit is heard, or a second has passed. */
+		exit: () => atMost(exited, 1000),
 		kill,
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
@@ -470,6 +472,8 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		});
 	};
 	options.signal.addEventListener("abort", cancel, { once: true });
+	/** What failed the run, said once the agent is stopped. */
+	let failed: { error: unknown } | undefined;
 	try {
 		let initialized = await initialize(connection);
 		if (initialized.protocolVersion !== PROTOCOL_VERSION) {
@@ -513,9 +517,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		if (!sessionId && !options.signal.aborted && options.onStart) {
 			options.onStart(await agent.failure(error));
 		}
-		// A pool with no room for it in time, or whose memory ran out under it, is said so, not as an
-		// agent's failure.
-		throw agent.outOfMemory() ?? agent.noRoom() ?? agentFailure(error, Date.now());
+		failed = { error };
 	} finally {
 		finished = true;
 		options.signal.removeEventListener("abort", cancel);
@@ -523,4 +525,9 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		clearTimeout(deadline);
 		await agent.stop();
 	}
+	// What its machine said of its end is heard as it exits, which can come after its output ended and
+	// failed the run: so a pool with no room for it in time, or whose memory ran out under it, is said
+	// so once it is stopped and its exit heard, not as an agent's failure.
+	await agent.exit();
+	throw agent.outOfMemory() ?? agent.noRoom() ?? agentFailure(failed!.error, Date.now());
 }
