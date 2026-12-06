@@ -1334,7 +1334,7 @@ test("a metadata read that began before a rollback was learned doesn't undo what
 	let reading = gate();
 	let readEnds = gate();
 	let reads = 0;
-	let exchanges = 0;
+	let arrived = new Set<string>();
 	let { url, asked } = exchangingChopin({
 		metadata: async () => {
 			if (reads++ === 0) return TAKES_EXCHANGE.clone();
@@ -1342,15 +1342,15 @@ test("a metadata read that began before a rollback was learned doesn't undo what
 			await readEnds.opened;
 			return TAKES_EXCHANGE.clone();
 		},
-		exchange: async () => {
-			let n = exchanges++;
-			if (n === 0) return EXCHANGED();
-			if (n === 2) both.open();
-			if (n === 1) {
+		exchange: async form => {
+			let run = form.subject_token!;
+			arrived.add(run);
+			if (arrived.has("run-a") && arrived.has("run-b")) both.open();
+			if (run === "run-a") {
 				await first.opened;
 				return Response.json({ error: "invalid_client" }, { status: 401 });
 			}
-			if (n === 2) {
+			if (run === "run-b") {
 				await second.opened;
 				return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
 			}
