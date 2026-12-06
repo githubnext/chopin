@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { keyVaultKeyId } from "../azure/key-vault";
 import { UNWRAPPED_FOR_MS } from "../auth/sealing";
 import { createHash } from "node:crypto";
 
@@ -85,7 +86,7 @@ function chatgptCallback(url: URL, code = "chatgpt-code", clientId = "app_issued
 
 type TokenReply = (fields: Record<string, string>) => Response | Promise<Response>;
 
-async function setup(options: { vault?: CredentialVault } = {}) {
+async function setup(options: { vault?: CredentialVault; writer?: () => boolean } = {}) {
 	let now = new Date("2026-10-09T12:00:00.000Z");
 	let clock = () => now;
 	let storage = new MemoryStorage();
@@ -159,6 +160,7 @@ async function setup(options: { vault?: CredentialVault } = {}) {
 		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		...(options.vault ? { vault: options.vault } : {}),
+		...(options.writer ? { writer: options.writer } : {}),
 		origin: ORIGIN,
 		clock,
 		githubToken: githubSignIn(auth),
@@ -1081,6 +1083,10 @@ describe("a subscription's stand-ins", () => {
 	it("renew a sign-in sealed under Key Vault only once Key Vault can seal the renewed pair, and never lose it", async () => {
 		let state = { wraps: true, unwraps: true, kept: new Map<string, Uint8Array>() };
 		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
 			wrap: async (_algorithm, dataKey) => {
 				if (!state.wraps) throw new Error("Key Vault refused");
 				let handle = crypto.getRandomValues(new Uint8Array(256));
@@ -1137,6 +1143,10 @@ describe("a subscription's stand-ins", () => {
 		let wrapping = Promise.withResolvers<void>();
 		let started = Promise.withResolvers<void>();
 		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
 			wrap: async (_algorithm, dataKey) => {
 				if (slow.now) {
 					started.resolve();
@@ -1169,10 +1179,57 @@ describe("a subscription's stand-ins", () => {
 		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
 	});
 
+	it("ask the provider nothing once this process stops being the writer while the sign-in is read again", async () => {
+		let writer = { now: true };
+		let wrapped = { now: false };
+		let kept = new Map<string, Uint8Array>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				wrapped.now = true;
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return { keyId: KEY_ID, value: handle };
+			},
+			unwrap: async (_algorithm, handle, keyId) => ({
+				keyId,
+				value: kept.get(Buffer.from(handle).toString("hex"))!.slice(),
+			}),
+		};
+		let world = await setup({ vault: { key, seal: "key-vault" }, writer: () => writer.now });
+		await world.signInChatgpt();
+		let { chatgpt } = await world.launch();
+		world.advance(3600_000);
+		world.chatgptReply.current = rotating("chatgpt", { scope: CHATGPT_SCOPE });
+		// The next writer takes over during the last read before the provider would be asked, which
+		// comes after Key Vault wrapped the renewed pair's key.
+		let store = world.storage.aiCredentials;
+		let get = store.get.bind(store);
+		wrapped.now = false;
+		store.get = async (...args) => {
+			let found = await get(...args);
+			if (wrapped.now) writer.now = false;
+			return found;
+		};
+		let answer = await world.call(chatgpt!, "/responses", {
+			authorization: `Bearer ${chatgpt!.placeholder}`,
+		});
+		expect(answer.status).not.toBe(200);
+		expect(world.chatgptAuth.seen).toHaveLength(1);
+		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
+	});
+
 	it("answer a request whose account Key Vault can't open now with 503, sending nothing", async () => {
 		let up = { now: true };
 		let kept = new Map<string, Uint8Array>();
 		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
 			wrap: async (_algorithm, dataKey) => {
 				let handle = crypto.getRandomValues(new Uint8Array(256));
 				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());

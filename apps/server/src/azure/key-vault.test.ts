@@ -219,6 +219,40 @@ describe("a key in Key Vault", () => {
 		expect(error.message).not.toContain("secret-token");
 	});
 
+	it("names Key Vault's own cause of a refusal, and the fix that matches it", async () => {
+		let refusing = (error: Record<string, unknown>) =>
+			new KeyVaultKey(keyVaultKeyId(KEY, "SETTING"), async () => "t", {
+				fetch: async () => Response.json({ error }, { status: 403 }),
+				wait: async () => {},
+			});
+		let firewall = await failure<KeyVaultError>(
+			refusing({
+				code: "Forbidden",
+				message: "Client address is not authorized",
+				innererror: { code: "ForbiddenByFirewall" },
+			}).sign("RS256", new Uint8Array(32)),
+		);
+		expect(firewall.message).toBe(
+			"Azure Key Vault chopin-prod.vault.azure.net refused to sign with key github-app (HTTP 403, Forbidden, ForbiddenByFirewall). "
+				+ "Allow the server's network or outbound address in the vault's Networking settings, or reach the vault through a private endpoint.",
+		);
+		let disabled = await failure<KeyVaultError>(
+			refusing({ code: "Forbidden", message: "Operation sign is not allowed on a disabled key." })
+				.sign("RS256", new Uint8Array(32)),
+		);
+		expect(disabled.message).toBe(
+			"Azure Key Vault chopin-prod.vault.azure.net refused to sign with key github-app (HTTP 403, Forbidden, key disabled). "
+				+ "Enable that key version in the vault.",
+		);
+		let policy = await failure<KeyVaultError>(
+			refusing({ code: "Forbidden", message: "denied", innererror: { code: "ForbiddenByPolicy" } })
+				.sign("RS256", new Uint8Array(32)),
+		);
+		expect(policy.message).toContain(
+			"(HTTP 403, Forbidden, ForbiddenByPolicy). Give the server's managed identity the sign permission",
+		);
+	});
+
 	it("unwraps only with a version of its own key in its own vault, whatever storage names", async () => {
 		let { fetch, asked } = vault();
 		let key = new KeyVaultKey(

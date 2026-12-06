@@ -112,7 +112,7 @@ export class CredentialKeyUnavailable extends StorageError {
  * sealed as without it.
  */
 export type CredentialVault = {
-	key: Pick<KeyVaultKey, "wrap" | "unwrap">;
+	key: Pick<KeyVaultKey, "id" | "wrap" | "unwrap">;
 	seal: "local" | "key-vault";
 };
 
@@ -189,15 +189,15 @@ export class CredentialSealer {
 				),
 			);
 		}
-		// What will be stored must open later: a versioned key ID and a wrapped key the size of an RSA
-		// key's modulus, or nothing is sealed at all.
-		if (!wrappedFits(wrapped)) {
+		// What will be stored must open later: a version of the configured key and a wrapped key the
+		// size of an RSA key's modulus, or nothing is sealed at all.
+		if (!wrappedFits(wrapped, this.#vault.key.id)) {
 			dataKey.fill(0);
 			throw this.#reported(
 				new CredentialKeyUnavailable(
 					`Key Vault answered a wrapped key Chopin couldn't open again (key ID ${
 						keyNamed(wrapped.keyId)
-					}, ${wrapped.value.length} bytes), so the credential wasn't stored. CREDENTIAL_KEY_VAULT_KEY must name an RSA key of 2048, 3072 or 4096 bits.`,
+					}, ${wrapped.value.length} bytes), so the credential wasn't stored. CREDENTIAL_KEY_VAULT_KEY must name an RSA key of 2048, 3072 or 4096 bits, and Key Vault must answer with a version of that key.`,
 				),
 			);
 		}
@@ -364,15 +364,22 @@ export class CredentialSealer {
 	}
 }
 
-/** Whether Key Vault's answer to a wrap can be stored and unwrapped later. */
-function wrappedFits(wrapped: { keyId: string; value: Uint8Array }): boolean {
+/**
+ * Whether Key Vault's answer to a wrap can be stored and unwrapped later: a version of the configured
+ * key itself, `configured`, and a wrapped key the size of an RSA key's modulus.
+ */
+function wrappedFits(
+	wrapped: { keyId: string; value: Uint8Array },
+	configured: { host: string; name: string },
+): boolean {
 	let id: ReturnType<typeof keyVaultKeyId> | undefined;
 	try {
 		id = keyVaultKeyId(wrapped.keyId, "A wrapped key's key ID");
 	} catch {
 		id = undefined;
 	}
-	return !!id?.version && encoder.encode(wrapped.keyId).length <= 0xffff
+	return !!id?.version && id.host === configured.host && id.name === configured.name
+		&& encoder.encode(wrapped.keyId).length <= 0xffff
 		&& RSA_WRAPPED_BYTES.has(wrapped.value.length);
 }
 

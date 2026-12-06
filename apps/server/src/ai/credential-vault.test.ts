@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { keyVaultKeyId } from "../azure/key-vault";
 import { testLease } from "../storage/contract-support";
 import { StorageError } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -12,6 +13,10 @@ import type { CredentialVault } from "../auth/sealing";
 function heldKeys() {
 	let state = { up: true, kept: new Map<string, Uint8Array>() };
 	let key: CredentialVault["key"] = {
+		id: keyVaultKeyId(
+			"https://chopin.vault.azure.net/keys/credentials",
+			"CREDENTIAL_KEY_VAULT_KEY",
+		),
 		wrap: async (_algorithm, dataKey) => {
 			if (!state.up) throw new Error("Key Vault refused");
 			let handle = crypto.getRandomValues(new Uint8Array(256));

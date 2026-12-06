@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
+import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
@@ -546,14 +547,20 @@ describe("encrypted hosted sessions", () => {
 
 	it("a stopping process waits for a refresh under way only so long, and names the sign-in it gave up on", async () => {
 		let { storage, issued, clock, advance } = await fixture();
+		let asked = Promise.withResolvers<void>();
 		let leaving = new Sessions(storage, true, clock, {
 			persistence,
-			refresh: () => new Promise<GitHubTokenGrant>(() => {}),
+			refresh: () => {
+				asked.resolve();
+				return new Promise<GitHubTokenGrant>(() => {});
+			},
 		});
 		expect(await leaving.settled(0)).toEqual([]);
 		expect(await leaving.restoreSealed()).toBe(1);
 		advance(grant.accessExpiresIn * 1_000 - 60_000);
 		void leaving.forUser("U_test");
+		// GitHub has the refresh token: the process is asked to stop.
+		await asked.promise;
 		leaving.stopRefreshing();
 		let started = performance.now();
 		expect(await leaving.settled(20)).toEqual([issued.id]);
@@ -562,9 +569,13 @@ describe("encrypted hosted sessions", () => {
 
 	it("a stopping process names a sign-in whose refreshed tokens storage couldn't keep, nor end", async () => {
 		let { storage, issued, clock, advance } = await fixture();
+		let asked = Promise.withResolvers<void>();
 		let leaving = new Sessions(storage, true, clock, {
 			persistence,
-			refresh: async () => ({ ...grant, accessToken: "ghu_rotated", refreshToken: "ghr_rotated" }),
+			refresh: async () => {
+				asked.resolve();
+				return { ...grant, accessToken: "ghu_rotated", refreshToken: "ghr_rotated" };
+			},
 		});
 		expect(await leaving.restoreSealed()).toBe(1);
 		storage.sessions.rotate = async () => {
@@ -575,6 +586,8 @@ describe("encrypted hosted sessions", () => {
 		};
 		advance(grant.accessExpiresIn * 1_000 - 60_000);
 		let using = leaving.forUser("U_test").catch(() => undefined);
+		// GitHub has the refresh token: the process is asked to stop.
+		await asked.promise;
 		leaving.stopRefreshing();
 		expect(await leaving.settled(5_000)).toEqual([issued.id]);
 		expect(await using).toBeUndefined();
@@ -693,7 +706,7 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
 	});
 
-	it("leaves a login whose refresh token GitHub refused as it is, ending nothing and recording nothing, where storage can't say whether a newer one was kept", async () => {
+	it("leaves a login another writer rotated as it is, asking GitHub nothing, ending nothing and recording nothing, where storage can't say whether a newer one was kept", async () => {
 		for (
 			let unsure of [
 				"storage can't be read",
@@ -707,9 +720,13 @@ describe("encrypted hosted sessions", () => {
 			let github = new GitHubTokens();
 			let leaving = new Sessions(storage, true, clock, { persistence, refresh: github.refresh });
 			let laptop = await leaving.issue("U_test", github.grant("laptop"));
+			let asked = 0;
 			let taking = new Sessions(storage, true, clock, {
 				persistence,
-				refresh: github.refresh,
+				refresh: refreshToken => {
+					asked++;
+					return github.refresh(refreshToken);
+				},
 				checkToken: github.checkToken,
 			});
 			expect(await taking.restoreSealed()).toBe(1);
@@ -732,9 +749,10 @@ describe("encrypted hosted sessions", () => {
 					}),
 				).toBe(true);
 			}
-			await expect(taking.resolve(laptop.id)).rejects.toBeInstanceOf(StorageError);
-			expect({ unsure, refused: await storage.githubRefusals.refusedAt("U_test") })
-				.toEqual({ unsure, refused: undefined });
+			// Its token serves while it lasts, and its spent refresh token goes nowhere.
+			expect((await taking.resolve(laptop.id))?.access.token).toBe("ghu_laptop");
+			expect({ unsure, asked, refused: await storage.githubRefusals.refusedAt("U_test") })
+				.toEqual({ unsure, asked: 0, refused: undefined });
 			expect(await get(laptop.id, clock())).toBeDefined();
 			if (unsure === "storage can't be read") {
 				// Storage answers again: the login goes on with what the leaving writer stored.
@@ -2333,6 +2351,10 @@ describe("encrypted hosted sessions", () => {
 function heldKeys() {
 	let state = { up: true, wraps: true, kept: new Map<string, Uint8Array>() };
 	let key = {
+		id: keyVaultKeyId(
+			"https://chopin.vault.azure.net/keys/credentials",
+			"CREDENTIAL_KEY_VAULT_KEY",
+		),
 		wrap: async (_algorithm: "RSA-OAEP-256", dataKey: Uint8Array) => {
 			if (!state.up || !state.wraps) throw new Error("Key Vault refused");
 			let handle = crypto.getRandomValues(new Uint8Array(256));
@@ -2457,6 +2479,10 @@ describe("a login sealed under Key Vault", () => {
 		let started = Promise.withResolvers<void>();
 		let slow = { now: false };
 		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
 			wrap: async (algorithm, dataKey) => {
 				if (slow.now) {
 					started.resolve();
@@ -2488,6 +2514,51 @@ describe("a login sealed under Key Vault", () => {
 		await sessions.end(issued.id);
 		wrapping.resolve();
 		await resolving.catch(() => undefined);
+		expect(asked).toBe(0);
+		expect(await github.checkToken("ghu_phone")).toBe(true);
+	});
+
+	it("asks GitHub nothing for a login whose process stopped renewing while Key Vault was wrapping", async () => {
+		let { key: keys } = heldKeys();
+		let wrapping = Promise.withResolvers<void>();
+		let started = Promise.withResolvers<void>();
+		let slow = { now: false };
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (algorithm, dataKey) => {
+				if (slow.now) {
+					started.resolve();
+					await wrapping.promise;
+				}
+				return keys.wrap(algorithm, dataKey);
+			},
+			unwrap: keys.unwrap,
+		};
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked = 0;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+			refresh: async refreshToken => {
+				asked++;
+				return github.refresh(refreshToken);
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		now = new Date(now.getTime() + 8 * 60 * 60_000 - 4 * 60_000);
+		slow.now = true;
+		let resolving = sessions.resolve(issued.id);
+		await started.promise;
+		// The next writer took over while Key Vault was still wrapping.
+		sessions.stopRefreshing();
+		wrapping.resolve();
+		expect((await resolving)?.access.token).toBe("ghu_phone");
 		expect(asked).toBe(0);
 		expect(await github.checkToken("ghu_phone")).toBe(true);
 	});

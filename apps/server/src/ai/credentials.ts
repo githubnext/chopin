@@ -10,6 +10,7 @@ import { sameToken } from "../auth/machines";
 import { McpTokens } from "../experiments/mcp-token";
 import { signedOutSince } from "../auth/session";
 import { CredentialSealer } from "../auth/sealing";
+import { SUPERSEDED, whileStill } from "../external-calls";
 import { StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
 import {
@@ -2104,22 +2105,28 @@ export class AiCredentials {
 		} catch {
 			return "unavailable";
 		}
-		// What was checked before Key Vault was asked, checked again right before the provider is:
-		// the writer, and the same connection with the same pair, neither refused nor renewed since.
-		if (!this.#writer()) return "unavailable";
-		let again = await this.#record(record.userId, record.provider);
-		if (!again || connection(again) !== identity || again.rejectedAt) return undefined;
-		if (
-			!this.#unsaved.has(identity)
-			&& (!unchanged(current, again) || !sameBytes(current.tokens, again.tokens))
-		) return undefined;
 		let renewed: SubscriptionTokens;
 		try {
-			renewed = await refreshSignIn(record.provider as SubscriptionProvider, tokens, {
-				fetch: this.#fetch,
-				now: () => this.#clock().getTime(),
-				endpoints: this.#signInEndpoints,
-			});
+			// What was checked before Key Vault was asked, checked again right before the provider is:
+			// the writer, and the same connection with the same pair, neither refused nor renewed since.
+			let answer = await whileStill("ai-renewal", {
+				stored: async () => {
+					let again = await this.#record(record.userId, record.provider);
+					if (!again || connection(again) !== identity || again.rejectedAt) return false;
+					return this.#unsaved.has(identity)
+						|| (unchanged(current, again) && sameBytes(current.tokens, again.tokens));
+				},
+				writer: () => this.#writer(),
+				// No renewal here held another pair meanwhile: the pair sent is the one this holds.
+				current: () => (this.#unsaved.get(identity)?.tokens ?? tokens) === tokens,
+			}, () =>
+				refreshSignIn(record.provider as SubscriptionProvider, tokens, {
+					fetch: this.#fetch,
+					now: () => this.#clock().getTime(),
+					endpoints: this.#signInEndpoints,
+				}));
+			if (answer === SUPERSEDED) return this.#writer() ? undefined : "unavailable";
+			renewed = answer;
 		} catch (err) {
 			if (!(err instanceof RefreshRefused)) return "unavailable";
 			this.#forget(identity);

@@ -316,11 +316,17 @@ export class KeyVaultKey {
 			);
 		}
 		if (!response.ok) {
-			let code = (body?.error as Record<string, unknown> | undefined)?.code;
+			let error = body?.error as Record<string, unknown> | undefined;
+			let code = typeof error?.code === "string" ? error.code : undefined;
+			let inner = (error?.innererror as Record<string, unknown> | undefined)?.code;
+			let cause = typeof inner === "string" ? inner : undefined;
+			let disabled = typeof error?.message === "string" && /\bdisabled\b/i.test(error.message);
 			throw new KeyVaultError(
 				`Azure Key Vault ${this.id.host} refused to ${what} key ${this.id.name} (HTTP ${response.status}${
-					typeof code === "string" ? `, ${code}` : ""
-				}). ${fix(response.status, operation)}`,
+					code ? `, ${code}` : ""
+				}${cause ? `, ${cause}` : ""}${disabled ? ", key disabled" : ""}). ${
+					fix(response.status, operation, cause, disabled)
+				}`,
 				response.status,
 				RETRYABLE.has(response.status),
 			);
@@ -338,12 +344,20 @@ export class KeyVaultKey {
 	}
 }
 
-function fix(status: number, operation: string): string {
+/**
+ * What the operator can do about a refusal: by Key Vault's own cause where it names one (its
+ * firewall, a disabled key), else by the status.
+ */
+function fix(status: number, operation: string, cause?: string, disabled = false): string {
 	let [action, permission] = operation === "sign"
 		? ["sign", "sign"]
 		: operation === "wrapkey"
 		? ["wrap", "wrapKey"]
 		: ["unwrap", "unwrapKey"];
+	if (cause === "ForbiddenByFirewall" || cause === "ForbiddenByConnection") {
+		return "Allow the server's network or outbound address in the vault's Networking settings, or reach the vault through a private endpoint.";
+	}
+	if (disabled) return "Enable that key version in the vault.";
 	if (status === 401 || status === 403) {
 		return `Give the server's managed identity the ${permission} permission on that key, and nothing more: a custom role with Microsoft.KeyVault/vaults/keys/${action}/action, or an access policy granting only ${permission}.`;
 	}
