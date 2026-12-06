@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { serveWork } from "./connection";
+import { ConnectorStopped, serveWork } from "./connection";
 import { createOutput } from "./output";
 import { shellWord } from "./images";
 import { processesIn } from "./processes";
@@ -1623,6 +1623,31 @@ test("a build whose agent's model reached its output limit says so", async () =>
 	}]);
 });
 
+test("a failed build's report that Chopin didn't hear is sent again until it lands", async () => {
+	let reports: Array<Record<string, unknown>> = [];
+	let { id, calls } = await run(
+		{},
+		["--refusal"],
+		(name, args) => {
+			if (name !== "report_implementation_build" || args.state !== "failed") return {};
+			reports.push(args);
+			// Chopin is out of reach for the first try.
+			if (reports.length === 1) throw unreachable();
+			return {};
+		},
+		undefined,
+		{ random: () => 0.01 },
+	);
+	expect(reports).toHaveLength(2);
+	// The same report, which Chopin takes once whichever try it hears.
+	expect(reports[1]!.idempotencyKey).toBe(reports[0]!.idempotencyKey);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model refused to go on (openai).",
+	}]);
+});
+
 test("a build whose agent's model refused to go on says so", async () => {
 	let { id, calls } = await run({}, ["--refusal"]);
 	expect(calls.at(-1)).toEqual(["report_implementation_build", {
@@ -1817,7 +1842,7 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 		let stream = { isTTY: false, write: () => {} };
 		let output = createOutput(stream, stream, {});
 		let signal = new AbortController().signal;
-		await expect(serveWork({
+		let stopped = await serveWork({
 			connect: () => remote(server.url, "token"),
 			signal,
 			output,
@@ -1841,7 +1866,13 @@ test("a run whose connection a restarted server forgot stops its agent and the c
 					random: () => 0.01,
 					forgetMs: 300,
 				}),
-		})).rejects.toThrow("Chopin no longer recognizes this connection (it may have restarted).");
+		}).catch((error: unknown) => error);
+		expect(stopped).toBeInstanceOf(ConnectorStopped);
+		// As a connection Chopin forgot, never one it revoked, which ends what the machine ran.
+		expect((stopped as ConnectorStopped).reason).toBe("forgotten");
+		expect((stopped as ConnectorStopped).message).toStartWith(
+			"Chopin no longer recognizes this connection (it may have restarted).",
+		);
 		expect(await processesIn(join(state, "runs", id))).toEqual([]);
 	} finally {
 		await server.stop();

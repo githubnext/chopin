@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./testing/host-sandbox";
 import { machineRecipes } from "./machine-sandbox";
+import { lstatSync, mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +11,14 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { readConfig } from "./config";
 import { shellWord } from "./images";
 import { connect, type Injected } from "./main";
+import type { StateAccess } from "./machine";
+import type { Reach } from "./windows-acl";
 import type { Outcome, ServiceHost } from "./service";
 
 /**
- * `chopin connect --install-service` in this process, against a fake Chopin, with a service
- * manager runner that records every call instead of running systemctl or loginctl.
+ * `chopin connect`, with `--install-service` or serving work, in this process, against a fake
+ * Chopin, with a service manager runner that records every call instead of running systemctl or
+ * loginctl.
  */
 let scratch = await mkdtemp(join(tmpdir(), "chopin-install-service-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
@@ -135,6 +139,26 @@ async function setup(
 				recipes: machineRecipes,
 				openSandbox,
 			}),
+		/**
+		 * A pool machine's connect that serves work until it stops, with what `injected` stands in
+		 * for besides its service manager.
+		 */
+		serve: (injected: Omit<Injected, "host"> = {}) =>
+			connect(["--capability", "size:8", "--", "agent", "--acp"], {
+				executable: "/opt/chopin/bin/chopin",
+				support: SUPPORTED_HOST,
+				recipes: hostRecipes,
+				openSandbox: async () => hostSandbox(),
+				...injected,
+				host,
+			}),
+		/** Until the connect asks Chopin for work. */
+		async waiting() {
+			for (let tries = 0; !tools.includes("wait_for_work"); tries++) {
+				if (tries === 500) throw new Error("connect never asked Chopin for work");
+				await Bun.sleep(20);
+			}
+		},
 		/** As `run`, with `agent` as the ACP command instead. */
 		runAgent: (...agent: string[]) =>
 			connect([...pool, "--", ...agent], {
@@ -389,3 +413,132 @@ test.skipIf(process.platform === "win32")(
 	},
 	20_000,
 );
+
+/** The process's listeners for what `connect` listens to while it serves. */
+function listening() {
+	return {
+		SIGINT: process.listeners("SIGINT"),
+		SIGTERM: process.listeners("SIGTERM"),
+		uncaughtException: process.listeners("uncaughtException"),
+		unhandledRejection: process.listeners("unhandledRejection"),
+	};
+}
+
+/**
+ * Whether `serving` ended within 10 s, and how. A stop that doesn't end it would leave it serving
+ * past the test.
+ */
+function ended(serving: Promise<void>) {
+	return Promise.race([
+		serving.then(() => "returned", (error: unknown) => error),
+		Bun.sleep(10_000).then(() => "still serving"),
+	]);
+}
+
+/**
+ * Takes away what a stop leaves on `SIGINT` since `before`: a second Ctrl-C ending chopin at once,
+ * which stays until its process ends.
+ */
+function forgetSecondCtrlC(before: ReturnType<typeof listening>) {
+	for (let left of process.listeners("SIGINT")) {
+		if (!before.SIGINT.includes(left)) process.removeListener("SIGINT", left);
+	}
+}
+
+for (
+	let [signal, as] of [["SIGTERM", "its service stopping or restarting"], [
+		"SIGINT",
+		"a Ctrl-C",
+	]] as const
+) {
+	test.skipIf(process.platform === "win32")(
+		`connect stops serving on ${signal}, as ${as} sends it, tells Chopin, and leaves nothing listening`,
+		async () => {
+			await using machine = await setup(systemd);
+			let before = listening();
+			let serving = machine.serve();
+			await machine.waiting();
+			process.emit(signal);
+			let end = await ended(serving);
+			forgetSecondCtrlC(before);
+			expect(end).toBe("returned");
+			expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+			expect(listening()).toEqual(before);
+		},
+		20_000,
+	);
+}
+
+test.skipIf(process.platform === "win32")(
+	"a failure nothing caught stops connect as a stop does, telling Chopin, and then is what connect throws",
+	async () => {
+		await using machine = await setup(systemd);
+		let before = listening();
+		let serving = machine.serve();
+		await machine.waiting();
+		let failure = new Error("a timer's callback failed");
+		process.emit("unhandledRejection", failure, Promise.resolve());
+		let end = await ended(serving);
+		forgetSecondCtrlC(before);
+		expect(end).toBe(failure);
+		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+		expect(listening()).toEqual(before);
+	},
+	20_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"connect stops serving once another account could change its state folder, telling Chopin, and says why",
+	async () => {
+		await using machine = await setup(systemd);
+		let opened = false;
+		let serving = machine.serve({ state: trusting(() => opened ? "write" : "none") });
+		await machine.waiting();
+		// Others are let in once it serves; its next check of the folder, within 5 s, finds it.
+		opened = true;
+		let end = await Promise.race([
+			serving.then(() => "returned", (error: unknown) => error),
+			Bun.sleep(15_000).then(() => "still serving"),
+		]);
+		expect(end).toBeInstanceOf(Error);
+		expect((end as Error).message).toStartWith(
+			`Other Windows accounts could change ${machine.directory}`,
+		);
+		expect(machine.tools.at(-1)).toBe("disconnect_workspace");
+	},
+	30_000,
+);
+
+/**
+ * What stands in for Windows' access to the state folder (`StateAccess`): this account's alone,
+ * with others reaching it as `reach` says when chopin checks it again.
+ */
+function trusting(reach: () => Reach): StateAccess {
+	let id = (path: string) => {
+		let found = lstatSync(path, { throwIfNoEntry: false });
+		return found && `${found.dev}:${found.ino}`;
+	};
+	return {
+		check() {},
+		protect: (path, before) => {
+			before("none", id(path)!);
+			return "none";
+		},
+		make: path => void mkdirSync(path, { recursive: true, mode: 0o700 }),
+		recall: () => ({ reach: reach() }),
+		remember() {},
+		forget() {},
+		aside: path => `${path}.aside`,
+		id,
+		move: path => id(path)!,
+		fresh: path => {
+			mkdirSync(path, { mode: 0o700 });
+			return id(path);
+		},
+		entry(path) {
+			let found = lstatSync(path, { throwIfNoEntry: false });
+			return found
+				&& { owned: true, links: found.nlink, folder: found.isDirectory(), reach: "none" };
+		},
+	};
+}
