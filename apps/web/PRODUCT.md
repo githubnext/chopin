@@ -35,7 +35,7 @@ Product design and interface changes must respect these boundaries:
 
 - The document is collaborative rich text stored as restricted, readable MDX. People and the Planner edit the same artifact.
 - Decisions retain attributed answers and accepted comments separately from document prose, so later edits don't silently change what the team agreed.
-- The Planner has bounded, repository-fixed read access; it can't edit a checkout, write to GitHub, or implement code.
+- Under the default `copilot-sdk` harness, the Planner has bounded, repository-fixed read access and can't edit a checkout, write to GitHub, or implement code; under `remote`, it runs inside an isolated sandbox on a pool runner, and under `atomic`, it runs in-process with direct file-writing tools blocked.
 - Browser access depends on GitHub sign-in, instance admission, a matching GitHub App installation, and repository permissions.
 - Chopin is experimental research software; the implementation handoff is not a complete production workflow.
 - Use **document** for the authored artifact, **Planner** for the hosted agent, and **coding agent** for an external MCP client. Use **plan** for the planning workflow or a literal interface label.
