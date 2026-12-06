@@ -567,14 +567,18 @@ describe("a key in Key Vault, used strictly", () => {
 		expect(asked).toHaveLength(0);
 	});
 
-	it("waits longer before each try again, from about a fifth of a second", async () => {
-		let random = spyOn(Math, "random").mockReturnValue(0.5);
-		try {
-			let { key, waits } = keyAnswering(() => new Response("{}", { status: 503 }));
-			await failure(key.sign("RS256", new Uint8Array(32)));
-			expect(waits).toEqual([200, 400]);
-		} finally {
-			random.mockRestore();
+	it("waits longer before each try again, from a fifth of a second give or take half of it", async () => {
+		for (
+			let [drawn, expected] of [[0, [100, 200]], [0.5, [200, 400]], [0.75, [250, 500]]] as const
+		) {
+			let random = spyOn(Math, "random").mockReturnValue(drawn);
+			try {
+				let { key, waits } = keyAnswering(() => new Response("{}", { status: 503 }));
+				await failure(key.sign("RS256", new Uint8Array(32)));
+				expect({ drawn, waits }).toEqual({ drawn, waits: [...expected] });
+			} finally {
+				random.mockRestore();
+			}
 		}
 	});
 
