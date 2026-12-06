@@ -16,7 +16,7 @@
  */
 
 import type { HostedRepository } from "../agent/repository";
-import type { BuildHold, ChannelRecord, Lease } from "../storage/model";
+import type { BuildHold, BuildHoldOptions, ChannelRecord, Lease } from "../storage/model";
 import type { BuildHoldStore } from "../storage/port";
 import type { DraftedBuild, StartPlanBuildInput, StartPlanBuildResult } from "./start-build";
 import type { HeldBuild } from "@chopin/protocol/implementation";
@@ -26,11 +26,18 @@ import type { Refusal } from "@chopin/protocol/reasons";
 export const BUILD_HOLD_MS = 60 * 60_000;
 /** How soon a hold whose presser's access couldn't be read is looked at again. */
 export const BUILD_HOLD_RETRY_MS = 60_000;
+/**
+ * How long a kept request's draft turn may go without any output before the request ends, as a CI
+ * job with no output for that long does. Any output starts it again, so a slow draft goes on.
+ */
+export const DRAFT_SILENCE_MS = 10 * 60_000;
 
 /** Why a hold ended without a build, each a clause that follows "Build didn’t start: ". */
 export const HOLD_TIMED_OUT =
 	"it waited an hour without starting. Build again once this session is running";
 export const HOLD_ARCHIVED = "the document was archived";
+export const DRAFT_SILENT =
+	"Chopin stopped answering while drafting tasks; nothing was built. Select Build to try again";
 
 /** Why a Build plan press was refused when the document changed between its read and the press. */
 export const DOCUMENT_CHANGED_AS_PRESSED = "The document changed as you pressed Build plan. "
@@ -70,8 +77,12 @@ export type BuildHoldDeps = {
 	notice: (channelId: string, text: string) => Promise<void>;
 	/** The document's hold changed: its people read its build again. */
 	changed: (channelId: string) => void;
+	/** Whether the person has a live Chopin sign-in here now. */
+	signedIn: (userId: string) => Promise<boolean>;
 	/** Runs `action` after `ms`; the function it returns stops it. */
 	after?: (ms: number, action: () => void) => () => void;
+	/** A clock that only moves forward, in milliseconds, that a draft's silence is timed on. */
+	monotonic?: () => number;
 };
 
 export type BuildPress = {
@@ -82,6 +93,8 @@ export type BuildPress = {
 	handle: string;
 	repository: HostedRepository;
 	planRevision: number;
+	/** What the request asks of its build; a Build plan press builds a stopped build's tasks again. */
+	options?: BuildHoldOptions;
 };
 
 /** How a Build plan press on a document whose Planner isn't attached was admitted (`admit`). */
@@ -106,6 +119,63 @@ export function buildHolds(deps: BuildHoldDeps) {
 	let drafting = new Map<string, string>();
 	/** Each live hold's expiry, or its next look after an unread access, by document. */
 	let timers = new Map<string, () => void>();
+	let monotonic = deps.monotonic ?? (() => performance.now());
+	/**
+	 * Each drafting hold's silence watch, by document: when its draft last produced output, on the
+	 * monotonic clock, and how to stop the watch.
+	 */
+	let silences = new Map<string, { hold: string; heard: number; stop: () => void }>();
+
+	/**
+	 * Watches a hold's draft for silence: one that produces no output for `DRAFT_SILENCE_MS` ends
+	 * the hold, saying so; any output starts the time again (`heard`).
+	 */
+	function watch(hold: BuildHold): void {
+		let { channelId } = hold;
+		silences.get(channelId)?.stop();
+		let watching = { hold: hold.id, heard: monotonic(), stop: () => {} };
+		let check = () => {
+			if (silences.get(channelId) !== watching) return;
+			let quiet = monotonic() - watching.heard;
+			if (quiet < DRAFT_SILENCE_MS) {
+				watching.stop = after(DRAFT_SILENCE_MS - quiet, check);
+				return;
+			}
+			silences.delete(channelId);
+			void serial(channelId, async () => {
+				let kept = await deps.store.get(channelId);
+				if (!kept || kept.endedAt || kept.id !== hold.id) return;
+				if (drafting.get(channelId) === hold.id) drafting.delete(channelId);
+				await end(kept, DRAFT_SILENT);
+			}).catch(err => {
+				console.error(`chopin: a held Build of ${channelId} could not end -`, err);
+				arm(channelId, BUILD_HOLD_RETRY_MS);
+			});
+		};
+		watching.stop = after(DRAFT_SILENCE_MS, check);
+		silences.set(channelId, watching);
+	}
+
+	/**
+	 * Whether the hold's person may still start its work: write access to the document, and, for an
+	 * agent's request, a live Chopin sign-in, without which nothing new starts for them.
+	 */
+	async function mayStart(hold: BuildHold): Promise<boolean | undefined> {
+		if (hold.options?.signIn && !await deps.signedIn(hold.userId)) return false;
+		return deps.writes(hold);
+	}
+
+	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
+	async function notAllowed(hold: BuildHold): Promise<string> {
+		return hold.options?.signIn && !await deps.signedIn(hold.userId)
+			? signedOut(hold)
+			: lostAccess(hold);
+	}
+
+	function unwatch(channelId: string): void {
+		silences.get(channelId)?.stop();
+		silences.delete(channelId);
+	}
 
 	/**
 	 * Runs `action` after every step for the document before it, answering its own outcome; a step
@@ -154,6 +224,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 		if (reason !== undefined && await deps.forget(hold) === "built") reason = undefined;
 		if (!await deps.store.end(deps.lease(), channelId, hold.id, deps.now(), reason)) return "gone";
 		disarm(channelId);
+		unwatch(channelId);
 		deps.changed(channelId);
 		if (!keepRunner) {
 			await deps.withdraw(channelId).catch(err =>
@@ -171,12 +242,13 @@ export function buildHolds(deps: BuildHoldDeps) {
 	function settle(hold: BuildHold, outcome: DraftedBuild): Promise<void> {
 		return serial(hold.channelId, async () => {
 			if (drafting.get(hold.channelId) === hold.id) drafting.delete(hold.channelId);
+			if (silences.get(hold.channelId)?.hold === hold.id) unwatch(hold.channelId);
 			let kept = await deps.store.get(hold.channelId);
 			if (!kept || kept.endedAt) return;
 			// Another press replaced it meanwhile: that one may draft now.
 			if (kept.id !== hold.id) return void run(hold.channelId);
 			if (outcome.kind === "queued") return void await end(kept);
-			if (outcome.kind === "not-allowed") return void await end(kept, lostAccess(kept));
+			if (outcome.kind === "not-allowed") return void await end(kept, await notAllowed(kept));
 			if (outcome.kind === "unchecked") {
 				// Its tasks are drafted: once its presser's access can be read, its build starts.
 				arm(kept.channelId, BUILD_HOLD_RETRY_MS);
@@ -205,10 +277,10 @@ export function buildHolds(deps: BuildHoldDeps) {
 		if (channel.archivedAt) return void await end(hold, HOLD_ARCHIVED);
 		let left = () => hold.expiresAt.getTime() - deps.now().getTime();
 		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
-		let writes = await deps.writes(hold);
+		let writes = await mayStart(hold);
 		// The read can take a while: the hour is looked at again just before acting on it.
 		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
-		if (writes === false) return void await end(hold, lostAccess(hold));
+		if (writes === false) return void await end(hold, await notAllowed(hold));
 		if (writes === undefined) {
 			arm(channelId, Math.min(BUILD_HOLD_RETRY_MS, left()));
 			return;
@@ -222,6 +294,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 		if (left() <= 0) return void await end(hold, HOLD_TIMED_OUT);
 		drafting.set(channelId, hold.id);
 		deps.changed(channelId);
+		// A press made before requests kept their options builds stopped tasks again, as Build plan.
+		let options = hold.options ?? { retry: true };
 		let result: StartPlanBuildResult;
 		try {
 			result = await deps.start({
@@ -230,17 +304,28 @@ export function buildHolds(deps: BuildHoldDeps) {
 				user: { id: hold.userId, login: hold.handle },
 				// What was pressed is that revision of the document: a later one isn't built for it.
 				planRevision: hold.planRevision,
-				// As Build plan does, a build of these tasks that stopped is built again.
-				retry: true,
+				// What the request asked of its build, as it asked it.
+				...(options.requireSettledDecisions !== undefined
+					? { requireSettledDecisions: options.requireSettledDecisions }
+					: {}),
+				...(options.operationKey !== undefined ? { idempotencyKey: options.operationKey } : {}),
+				...(options.retry !== undefined ? { retry: options.retry } : {}),
 				settled: outcome => void settle(hold, outcome),
-				mayQueue: () => deps.writes(hold),
+				mayQueue: () => mayStart(hold),
 			});
 		} catch (err) {
 			drafting.delete(channelId);
 			console.error("chopin: a held Build could not start -", err);
 			return void await end(hold, "the build couldn’t start. Build again to try once more");
 		}
-		if (result.status === "drafting") return;
+		if (result.status === "drafting") {
+			// Kept, so a restart still times the draft's silence; then watched for it here.
+			await deps.store.drafting(deps.lease(), channelId, hold.id, deps.now()).catch(err =>
+				console.error("chopin: could not record that a held Build's draft started -", err)
+			);
+			watch(hold);
+			return;
+		}
 		drafting.delete(channelId);
 		deps.changed(channelId);
 		if (result.status !== "refused") return void await end(hold);
@@ -250,7 +335,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 				arm(channelId, left());
 				return;
 			case "build-not-allowed":
-				await end(hold, lostAccess(hold));
+				await end(hold, await notAllowed(hold));
 				return;
 			case "build-access-unchecked":
 				// Its tasks are ready: once its presser's access can be read, its build starts.
@@ -258,7 +343,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 				return;
 			case "graph-required":
 			case "graph-stale": {
-				// Its Planner is busy with another turn: the hold drafts once that ends.
+				// Its Planner is busy with another turn: the hold drafts once that ends. One whose draft
+				// started before a restart may be that turn, so its silence is timed from now.
+				if (hold.draftedAt && !silences.has(channelId)) watch(hold);
 				let busy = deps.busy(channelId) ?? new Promise(done => after(1_000, () => done(undefined)));
 				void busy.catch(() => {}).then(() => run(channelId));
 				return;
@@ -383,11 +470,14 @@ export function buildHolds(deps: BuildHoldDeps) {
 			},
 		): Promise<StartPlanBuildResult> {
 			let channelId = input.channel.id;
-			let kept = await view(channelId);
-			if (kept?.state === "waiting" || kept?.state === "drafting") {
-				return { status: "held", held: kept };
-			}
 			let before = await around.read();
+			// Only a request kept for the revision this one asks for answers it.
+			let asked = input.planRevision ?? before.revision;
+			let kept = await deps.store.get(channelId);
+			if (kept && !kept.endedAt && kept.planRevision === asked && asked === before.revision) {
+				let shown = await view(channelId);
+				if (shown) return { status: "held", held: shown };
+			}
 			let result = await deps.start(input);
 			if (
 				result.status !== "refused" || result.code !== "planner-not-attached"
@@ -395,15 +485,25 @@ export function buildHolds(deps: BuildHoldDeps) {
 			) {
 				return result;
 			}
+			// What lets it run later is its caller's sign-in here: with none, nothing is kept.
+			if (!await deps.signedIn(input.user.id)) return result;
 			let admitted = await admit({
 				press: {
 					channelId,
-					id: input.idempotencyKey ?? crypto.randomUUID(),
+					id: crypto.randomUUID(),
 					userId: input.user.id,
 					handle: input.user.login,
 					repository: input.repository,
 					planRevision: result.planRevision,
 					...(before.lastBuild ? { afterBuild: before.lastBuild } : {}),
+					options: {
+						...(input.requireSettledDecisions !== undefined
+							? { requireSettledDecisions: input.requireSettledDecisions }
+							: {}),
+						...(input.idempotencyKey !== undefined ? { operationKey: input.idempotencyKey } : {}),
+						retry: input.retry ?? false,
+						signIn: true,
+					},
 				},
 				current: async () => (await around.read()).revision,
 				// Its start asked for the runner already, as the request's own cause.
@@ -419,6 +519,12 @@ export function buildHolds(deps: BuildHoldDeps) {
 				};
 			}
 			return result;
+		},
+
+		/** The document's Planner turn produced output: a draft watched for silence goes on. */
+		heard(channelId: string): void {
+			let watching = silences.get(channelId);
+			if (watching) watching.heard = monotonic();
 		},
 
 		run,
@@ -452,6 +558,12 @@ export function buildHolds(deps: BuildHoldDeps) {
 /** Its presser can no longer edit the document. */
 function lostAccess(hold: BuildHold): string {
 	return `@${hold.handle} can no longer edit this document`;
+}
+
+/** The agent's caller it was kept for has no Chopin sign-in here any more. */
+function signedOut(hold: BuildHold): string {
+	return `@${hold.handle} signed out of Chopin, so nothing new starts for them. `
+		+ "They can sign in again and ask again";
 }
 
 /**

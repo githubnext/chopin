@@ -239,6 +239,8 @@ export type ExplicitBuildInput = {
 	requireBuildRequestedBy?: string;
 	/** Asked last, after every lookup, just before the build is committed (`StartPlanBuildInput`). */
 	mayQueue?: () => Promise<boolean | undefined>;
+	/** Refuses `open-decisions` while a decision is open, as the build is recorded. */
+	requireSettledDecisions?: boolean;
 };
 
 export type ExplicitRebuildInput = {
@@ -441,12 +443,13 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						: {}),
 					// The person's access is read last, inside the plan's lock, just before the record.
 					...(input.mayQueue ? { mayCommit: input.mayQueue } : {}),
+					...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
 				});
 				return { ok: true as const, build, ...await waits(build, id) };
 			} catch (error) {
 				let message = error instanceof Error ? error.message : "build refused";
 				let code: BuildPlanRefusalCode = message === "build-not-allowed"
-						|| message === "build-access-unchecked"
+						|| message === "build-access-unchecked" || message === "open-decisions"
 					? message
 					: message === "implementation is already active"
 					? "implementation-active"
@@ -566,7 +569,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					let version = plan.graph?.versions.at(-1);
 					if (!version || version.planRevision !== plan.revision) {
 						// A draft turn that failed says why, in Chat's own words.
-						return ended(failure ? `${PLANNER_NAME} couldn’t draft the tasks: ${lowered(failure)}` : NO_TASKS);
+						return ended(
+							failure ? `${PLANNER_NAME} couldn’t draft the tasks: ${lowered(failure)}` : NO_TASKS,
+						);
 					}
 					if (
 						input.requireSettledDecisions
@@ -612,6 +617,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 				requireBuildRequestedBy: user.id,
 				...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
+				...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
 			});
 			if (queued.ok) {
 				outcome = { kind: "queued", build: queued.build };
@@ -912,6 +918,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			approvedBy: user.login,
 			...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 			...(input.mayQueue ? { mayQueue: input.mayQueue } : {}),
+			...(input.requireSettledDecisions ? { requireSettledDecisions: true } : {}),
 		});
 		if (queued.ok) {
 			return queued.waiting

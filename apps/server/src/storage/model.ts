@@ -111,10 +111,25 @@ export type BuildHold = {
 	createdAt: Date;
 	/** When it gives up waiting for the Planner. */
 	expiresAt: Date;
+	/** What its request asked for, used when it runs; none for a press made before they were kept. */
+	options?: BuildHoldOptions;
+	/** When its draft started, so the draft's silence limit applies after a restart too. */
+	draftedAt?: Date;
 	/** When it ended. */
 	endedAt?: Date;
 	/** Why it ended without a build, in the words people read; none when its build was queued. */
 	ended?: string;
+};
+
+/** What a kept build request asked of its build, as `startPlanBuild` takes it. */
+export type BuildHoldOptions = {
+	requireSettledDecisions?: boolean;
+	/** The caller's operation key, recorded on the graph's approval. */
+	operationKey?: string;
+	/** Whether a stopped or failed build of the same tasks is built again. */
+	retry?: boolean;
+	/** An agent's request: it starts nothing once its person has no live Chopin sign-in here. */
+	signIn?: boolean;
 };
 
 export type PutChatAttachment =

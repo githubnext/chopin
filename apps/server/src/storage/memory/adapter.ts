@@ -288,6 +288,7 @@ export class MemoryStorage implements StorageAdapter {
 				let next: BuildHold = { ...structuredClone(hold), seq: (kept?.seq ?? 0) + 1 };
 				delete next.endedAt;
 				delete next.ended;
+				delete next.draftedAt;
 				kept = next;
 				this.#buildHolds.set(hold.channelId, kept);
 			}
@@ -296,6 +297,13 @@ export class MemoryStorage implements StorageAdapter {
 		get: async channelId => {
 			let kept = this.#buildHolds.get(channelId);
 			return kept && structuredClone(kept);
+		},
+		drafting: async (lease, channelId, id, at) => {
+			this.#assertLease(lease);
+			let kept = this.#buildHolds.get(channelId);
+			if (kept?.id !== id || kept.endedAt) return false;
+			kept.draftedAt = new Date(at);
+			return true;
 		},
 		end: async (lease, channelId, id, at, ended) => {
 			this.#assertLease(lease);

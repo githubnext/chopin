@@ -176,7 +176,7 @@ When the document's Planner isn't running, `build_plan` doesn't fail: Chopin ask
 {
 	"status": "held",
 	"held": {
-		"id": "release-build-1",
+		"id": "0f8b6c2e-7d1a-4a39-9d51-3c2f7e9b1a44",
 		"seq": 1,
 		"by": "U_kgDOB",
 		"until": "2026-03-01T11:00:00.000Z",
@@ -185,9 +185,10 @@ When the document's Planner isn't running, `build_plan` doesn't fail: Chopin ask
 }
 ```
 
-- `held.id` is your `idempotencyKey`, or a new id without one. Calling `build_plan` again while the request is kept answers the same `held` and starts nothing.
-- After the Planner attaches, Chopin drafts the tasks and queues the build as your request. To follow it, call `read_implementation`: until the tasks are approved it answers `implementation-unavailable` with `buildHeld`, whose `state` is `waiting`, `drafting`, `built`, or `ended`; `ended` carries the reason in `ended`, such as **Build didn’t start: it waited an hour without starting. Build again once this session is running.** Once the build is queued, `read_implementation` answers the task graph, with `buildHeld` in state `built`.
-- A kept request gives up an hour after the call if its tasks haven't started drafting.
+- `held.id` is Chopin's own id for the kept request. Calling `build_plan` again for the same revision while the request is kept answers the same `held` and starts nothing. A call for a newer revision starts that one instead, and the older request ends, saying why.
+- The kept request runs with what you asked: its revision, `requireSettledDecisions`, `retry`, and your `idempotencyKey` for the approval record. Chopin keeps it only while you're signed in to Chopin in a browser; when you're not, `build_plan` refuses `planner-not-attached` as before. If you sign out before it runs, it ends without starting anything.
+- After the Planner attaches, Chopin drafts the tasks and queues the build as your request. To follow it, call `read_implementation`. Until the tasks are approved, it answers `implementation-unavailable` with `buildHeld`, whose `state` is `waiting`, `drafting`, `built`, or `ended`. An `ended` request carries its reason in `ended`, such as **Build didn’t start: it waited an hour without starting. Build again once this session is running.** Once the build is queued, `read_implementation` answers the task graph, with `buildHeld` in state `built`.
+- A kept request gives up an hour after the call if its tasks haven't started drafting. A draft that produces no output for 10 minutes ends it with **Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. Select Build to try again.**
 
 `build_plan` still refuses `planner-not-attached` when nothing would ever start the session: the pool has no runner for it, or, on a server without a pool, no agent client is connected.
 

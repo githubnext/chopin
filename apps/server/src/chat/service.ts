@@ -1758,6 +1758,8 @@ export type Room = {
 	 * Planner ownership.
 	 */
 	plannerNotAttached?: () => Promise<Refusal | undefined>;
+	/** Told as a Planner turn of this Chat produces any output: a part of its reply or a tool call. */
+	turnOutput?: () => void;
 	/**
 	 * Why a person's own message to the Planner, or their Retry, cannot start work for them: they
 	 * have no AI account it can use, or their accounts could not be read just now. Undefined when
@@ -5304,7 +5306,10 @@ async function run(
 						existingDecisions.has(record.id) && chat.captured?.has(record.id)
 						&& record.origin === "planner" && !!record.followUp && holdsQuestion(record.status)
 					).length,
-				publish: part => translate(context, part),
+				publish: part => {
+					context.turnOutput?.();
+					translate(context, part);
+				},
 				quiet: quiet => quieten(chat, server, room, quiet),
 				beginAttempt: () => {
 					chat.toolEntries = new Map();
