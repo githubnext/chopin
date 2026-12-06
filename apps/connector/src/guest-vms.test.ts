@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -352,3 +352,41 @@ test("a record folder no start could write turns guest machines off at start, ne
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
+
+test.skipIf(process.platform === "win32")(
+	"a record folder that isn't the connector's own is never read or acted on, and keeps base builds off",
+	async () => {
+		for (let made of ["a link to a folder", "a folder others can write"] as const) {
+			let elsewhere = leftRunning({ "base-1": "launch-1" });
+			let directory = mkdtempSync(join(tmpdir(), "chopin-guest-untrusted-"));
+			if (made === "a link to a folder") {
+				symlinkSync(join(elsewhere, "vm-launches"), join(directory, "vm-launches"));
+			} else {
+				renameSync(join(elsewhere, "vm-launches"), join(directory, "vm-launches"));
+				chmodSync(join(directory, "vm-launches"), 0o777);
+			}
+			let helper = helperAnswering(request => `${JSON.stringify({ ok: true, op: request.op })}\n`);
+			let errors: string[] = [];
+			try {
+				let decided = await poolGuests({
+					env: {},
+					directory,
+					helper: helper.path,
+					size: 8,
+					limits: { cpus: 8, memoryMib: 32_768 },
+					log: { say: () => {}, error: line => errors.push(line) },
+				});
+				// Nothing it names is stopped, and no base is built, on the host or in a guest.
+				expect(helper.asked, made).toEqual([]);
+				expect(await decided.ready(), made).toBe(false);
+				expect(errors, made).toEqual([
+					"Guest VMs: the guest machine record (vm-launches in the connector's folder) isn't a private folder of its own it can read, so this machine builds no repository bases until it is.",
+				]);
+			} finally {
+				await helper.close();
+				rmSync(directory, { recursive: true, force: true });
+				rmSync(elsewhere, { recursive: true, force: true });
+			}
+		}
+	},
+);
