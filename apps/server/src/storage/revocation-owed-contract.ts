@@ -108,17 +108,17 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 				let sessionId = await login(storage, userId, 2);
 				let mark = new Uint8Array(48).fill(9);
 				let other = new Uint8Array(48).fill(7);
-				expect(await storage.sessions.present(sessionId, 1, mark, lease)).toBe(true);
+				expect(await storage.sessions.present(sessionId, 1, mark, lease, NOW)).toBe(true);
 				// Once claimed, not again, by any attempt; nor at a revision storage doesn't keep.
-				expect(await storage.sessions.present(sessionId, 1, other, lease)).toBe(false);
-				expect(await storage.sessions.present(sessionId, 2, other, lease)).toBe(false);
+				expect(await storage.sessions.present(sessionId, 1, other, lease, NOW)).toBe(false);
+				expect(await storage.sessions.present(sessionId, 2, other, lease, NOW)).toBe(false);
 				expect((await storage.sessions.get(sessionId, NOW))?.presented).toEqual(mark);
 				// Another attempt's claim clears nothing; this one's does.
 				await storage.sessions.unpresent(sessionId, other);
 				expect((await storage.sessions.get(sessionId, NOW))?.presented).toEqual(mark);
 				await storage.sessions.unpresent(sessionId, mark);
 				expect((await storage.sessions.get(sessionId, NOW))?.presented).toBeUndefined();
-				expect(await storage.sessions.present(sessionId, 1, mark, lease)).toBe(true);
+				expect(await storage.sessions.present(sessionId, 1, mark, lease, NOW)).toBe(true);
 				// The next revision is stored: its refresh token is presented to nobody yet.
 				expect(
 					await storage.sessions.rotate(sessionId, 1, {
@@ -128,7 +128,7 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 					}, lease),
 				).toBe(true);
 				expect((await storage.sessions.get(sessionId, NOW))?.presented).toBeUndefined();
-				expect(await storage.sessions.present(sessionId, 2, mark, lease)).toBe(true);
+				expect(await storage.sessions.present(sessionId, 2, mark, lease, NOW)).toBe(true);
 				// Deleted, the owed revocation carries it.
 				expect(await storage.sessions.delete(sessionId, lease, NOW)).toBe(true);
 				expect((await owedFor(storage, sessionId))?.presented).toEqual(mark);
@@ -146,9 +146,9 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 				let mark = new Uint8Array(48).fill(8);
 				let other = new Uint8Array(48).fill(6);
 				// Claimed only at the revision storage owes, and only once.
-				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease)).toBe(false);
-				expect(await storage.revocationsOwed.present(sessionId, 1, mark, lease)).toBe(true);
-				expect(await storage.revocationsOwed.present(sessionId, 1, other, lease)).toBe(false);
+				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease, NOW)).toBe(false);
+				expect(await storage.revocationsOwed.present(sessionId, 1, mark, lease, NOW)).toBe(true);
+				expect(await storage.revocationsOwed.present(sessionId, 1, other, lease, NOW)).toBe(false);
 				// Another attempt's claim keeps nothing in its place; this one's keeps the grant it got.
 				let moved = {
 					secretHash: new Uint8Array(32).fill(1),
@@ -165,22 +165,26 @@ export function revocationOwedContract(name: string, factory: StorageFactory) {
 				expect(await storage.revocationsOwed.done(sessionId, { revision: 1, claim: mark }, lease))
 					.toBe(false);
 				expect(await storage.revocationsOwed.done(sessionId, { revision: 1 }, lease)).toBe(false);
-				expect(await storage.revocationsOwed.present(sessionId, 1, other, lease)).toBe(false);
+				expect(await storage.revocationsOwed.present(sessionId, 1, other, lease, NOW)).toBe(false);
 				expect((await owedFor(storage, sessionId))?.credentials).toEqual(moved);
 				// A claim nothing recorded the outcome of is taken over by its exact bytes, at its revision.
-				expect(await storage.revocationsOwed.present(sessionId, 2, other, lease)).toBe(true);
-				expect(await storage.revocationsOwed.reclaim(sessionId, 1, other, mark, lease)).toBe(false);
-				expect(await storage.revocationsOwed.reclaim(sessionId, 2, mark, other, lease)).toBe(false);
-				expect(await storage.revocationsOwed.reclaim(sessionId, 2, other, mark, lease)).toBe(true);
+				expect(await storage.revocationsOwed.present(sessionId, 2, other, lease, NOW)).toBe(true);
+				let reclaim = (revision: number, from: Uint8Array, to: Uint8Array, olderThanMs: number) =>
+					storage.revocationsOwed.reclaim(sessionId, revision, from, to, olderThanMs, lease, NOW);
+				expect(await reclaim(1, other, mark, 0)).toBe(false);
+				expect(await reclaim(2, mark, other, 0)).toBe(false);
+				// Not before it is as old as asked, by storage's clock.
+				expect(await reclaim(2, other, mark, 60 * 60_000)).toBe(false);
+				expect(await reclaim(2, other, mark, 0)).toBe(true);
 				expect((await owedFor(storage, sessionId))?.presented).toEqual(mark);
 				await storage.revocationsOwed.unpresent(sessionId, mark);
 				// Claimed again, then cleared by that claim alone.
-				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease)).toBe(true);
+				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease, NOW)).toBe(true);
 				await storage.revocationsOwed.unpresent(sessionId, other);
 				expect((await owedFor(storage, sessionId))?.presented).toEqual(mark);
 				await storage.revocationsOwed.unpresent(sessionId, mark);
 				expect((await owedFor(storage, sessionId))?.presented).toBeUndefined();
-				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease)).toBe(true);
+				expect(await storage.revocationsOwed.present(sessionId, 2, mark, lease, NOW)).toBe(true);
 				// Put off until FAR: not due a moment before.
 				await storage.revocationsOwed.failed(sessionId, FAR, lease);
 				expect(await owedFor(storage, sessionId, new Date(FAR.getTime() - 1))).toBeUndefined();

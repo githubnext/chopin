@@ -189,9 +189,16 @@ export interface RevocationOwedStore {
 	/**
 	 * Claims, as `SessionStore.present` does, that an attempt to revoke `sessionId`'s grant presents
 	 * its refresh token to GitHub: only while storage owes the `revision` of its credentials the
-	 * attempt read, and records no claim. Under the writer lease; true where it recorded it.
+	 * attempt read, and records no claim. Under the writer lease; true where it recorded it. When it
+	 * was recorded is storage's clock: `now` for storage kept in one process, the database's own.
 	 */
-	present(sessionId: string, revision: number, claim: Uint8Array, lease: Lease): Promise<boolean>;
+	present(
+		sessionId: string,
+		revision: number,
+		claim: Uint8Array,
+		lease: Lease,
+		now: Date,
+	): Promise<boolean>;
 	/** Clears `claim` where it is still exactly what `sessionId` records. */
 	unpresent(sessionId: string, claim: Uint8Array): Promise<void>;
 	/**
@@ -205,14 +212,17 @@ export interface RevocationOwedStore {
 	/**
 	 * Takes over `from`, a claim on `sessionId`'s refresh token at `revision` that an attempt made and
 	 * recorded no outcome of, for `to`, a new attempt's: only while `from` is still exactly what is
-	 * recorded. Under the writer lease; true where it took it over.
+	 * recorded, and was recorded at least `olderThanMs` before, both by storage's clock alone, so no
+	 * process's clock decides it. Under the writer lease; true where it took it over.
 	 */
 	reclaim(
 		sessionId: string,
 		revision: number,
 		from: Uint8Array,
 		to: Uint8Array,
+		olderThanMs: number,
 		lease: Lease,
+		now: Date,
 	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
 	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
@@ -283,9 +293,16 @@ export interface SessionStore {
 	 * `claim` begins with that token's SHA-256 and is unique to the attempt. Recorded before GitHub is
 	 * asked, only while storage keeps that revision and records no claim for it, so a token GitHub may
 	 * have spent is never presented again. Cleared as the next revision is stored (`rotate`). True
-	 * where it recorded it.
+	 * where it recorded it. When it was recorded is storage's clock: `now` for storage kept in one
+	 * process, the database's own; a delete carries it into what is owed.
 	 */
-	present(id: string, revision: number, claim: Uint8Array, lease?: Lease): Promise<boolean>;
+	present(
+		id: string,
+		revision: number,
+		claim: Uint8Array,
+		lease: Lease | undefined,
+		now: Date,
+	): Promise<boolean>;
 	/**
 	 * Clears `claim` where it is still exactly what login `id` records, for an attempt that asked
 	 * GitHub nothing after all, or that GitHub refused outright.

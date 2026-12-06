@@ -594,9 +594,10 @@ export class MemoryStorage implements StorageAdapter {
 					...(createdAt ? { createdAt: new Date(createdAt) } : {}),
 				}),
 			);
+			this.#presentedAt.delete(id);
 			return true;
 		},
-		present: async (id, revision, claim, lease) => {
+		present: async (id, revision, claim, lease, now) => {
 			if (lease) {
 				try {
 					this.#assertLease(lease);
@@ -607,6 +608,7 @@ export class MemoryStorage implements StorageAdapter {
 			let current = this.#sessions.get(id);
 			if (current?.credentials?.revision !== revision || current.presented) return false;
 			this.#sessions.set(id, session({ ...current, presented: claim }));
+			this.#presentedAt.set(id, new Date(now));
 			return true;
 		},
 		unpresent: async (id, claim) => {
@@ -614,6 +616,7 @@ export class MemoryStorage implements StorageAdapter {
 			if (!current?.presented || !Buffer.from(current.presented).equals(claim)) return;
 			let { presented: _, ...rest } = current;
 			this.#sessions.set(id, session(rest));
+			this.#presentedAt.delete(id);
 		},
 		delete: async (id, lease, now) => {
 			this.#signOutLease(lease);
@@ -761,19 +764,25 @@ export class MemoryStorage implements StorageAdapter {
 	/** Owes the revocation of login `id`'s grant, if it holds credentials, as it is deleted. */
 	#owe(id: string): void {
 		let value = this.#sessions.get(id);
+		let presentedAt = this.#presentedAt.get(id);
+		this.#presentedAt.delete(id);
 		if (!value?.credentials || this.#owed.has(id)) return;
 		this.#owed.set(id, {
 			session: { id, userId: value.userId, createdAt: value.createdAt, expiresAt: value.expiresAt },
 			credentials: value.credentials,
 			...(value.presented ? { presented: value.presented } : {}),
+			...(presentedAt ? { presentedAt } : {}),
 			endedAt: new Date(),
 			attempts: 0,
 			nextAt: new Date(0),
 		});
 	}
 
+	/** When each login's claim (`SessionStore.present`) was recorded, by the `now` it was given. */
+	#presentedAt = new Map<string, Date>();
+
 	/** Revocations owed for ended logins, by login. */
-	#owed = new Map<string, OwedRevocation & { nextAt: Date }>();
+	#owed = new Map<string, OwedRevocation & { nextAt: Date; presentedAt?: Date }>();
 
 	readonly revocationsOwed: RevocationOwedStore = {
 		due: async (now, limit) =>
@@ -781,7 +790,7 @@ export class MemoryStorage implements StorageAdapter {
 				.filter(owed => owed.nextAt <= now)
 				.toSorted((a, b) => a.endedAt.getTime() - b.endedAt.getTime())
 				.slice(0, limit)
-				.map(({ nextAt: _, ...owed }) => ({
+				.map(({ nextAt: _, presentedAt: __, ...owed }) => ({
 					...owed,
 					session: { ...owed.session },
 					credentials: {
@@ -791,21 +800,26 @@ export class MemoryStorage implements StorageAdapter {
 					},
 					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
 				})),
-		present: async (sessionId, revision, claim, lease) => {
+		present: async (sessionId, revision, claim, lease, now) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
 			if (!owed || owed.credentials.revision !== revision || owed.presented) return false;
 			owed.presented = bytes(claim);
+			owed.presentedAt = new Date(now);
 			return true;
 		},
 		unpresent: async (sessionId, claim) => {
 			let owed = this.#owed.get(sessionId);
-			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) delete owed.presented;
+			if (owed?.presented && Buffer.from(owed.presented).equals(claim)) {
+				delete owed.presented;
+				delete owed.presentedAt;
+			}
 		},
 		restage: async (sessionId, claim, credentials) => {
 			let owed = this.#owed.get(sessionId);
 			if (!owed?.presented || !Buffer.from(owed.presented).equals(claim)) return false;
 			delete owed.presented;
+			delete owed.presentedAt;
 			owed.credentials = {
 				...credentials,
 				secretHash: bytes(credentials.secretHash),
@@ -813,16 +827,18 @@ export class MemoryStorage implements StorageAdapter {
 			};
 			return true;
 		},
-		reclaim: async (sessionId, revision, from, to, lease) => {
+		reclaim: async (sessionId, revision, from, to, olderThanMs, lease, now) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);
 			if (
 				owed?.credentials.revision !== revision || !owed.presented
 				|| !Buffer.from(owed.presented).equals(from)
+				|| (owed.presentedAt && owed.presentedAt.getTime() > now.getTime() - olderThanMs)
 			) {
 				return false;
 			}
 			owed.presented = bytes(to);
+			owed.presentedAt = new Date(now);
 			return true;
 		},
 		failed: async (sessionId, nextAt, lease) => {

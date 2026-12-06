@@ -1010,7 +1010,7 @@ export class PostgresStorage implements StorageAdapter {
 							END,
 							created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at),
 							-- The next revision's refresh token is presented to nobody yet.
-							presented = NULL
+							presented = NULL, presented_at = NULL
 						WHERE id = ${id}
 							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
 						RETURNING id
@@ -1029,7 +1029,7 @@ export class PostgresStorage implements StorageAdapter {
 			this.#run("claim a renewal's refresh token", async () => {
 				let present = async (sql: SQL) => {
 					let updated = await sql<{ id: string }[]>`
-						UPDATE web_sessions SET presented = ${claim}
+						UPDATE web_sessions SET presented = ${claim}, presented_at = clock_timestamp()
 						WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${revision}
 							AND presented IS NULL
 						RETURNING id
@@ -1047,7 +1047,10 @@ export class PostgresStorage implements StorageAdapter {
 		unpresent: (id, claim) =>
 			this.#run("clear a renewal's claim", async () => {
 				await this
-					.#sql`UPDATE web_sessions SET presented = NULL WHERE id = ${id} AND presented = ${claim}`;
+					.#sql`
+						UPDATE web_sessions SET presented = NULL, presented_at = NULL
+						WHERE id = ${id} AND presented = ${claim}
+					`;
 			}),
 		delete: (id, lease, now) =>
 			this.#run("delete login session", () =>
@@ -1358,7 +1361,7 @@ export class PostgresStorage implements StorageAdapter {
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
 					let updated = await transaction<{ sessionId: string }[]>`
-						UPDATE revocations_owed SET presented = ${claim}
+						UPDATE revocations_owed SET presented = ${claim}, presented_at = clock_timestamp()
 						WHERE session_id = ${sessionId} AND revision = ${revision} AND presented IS NULL
 						RETURNING session_id AS "sessionId"
 					`;
@@ -1367,7 +1370,7 @@ export class PostgresStorage implements StorageAdapter {
 		unpresent: (sessionId, claim) =>
 			this.#run("clear an owed revocation's claim", async () => {
 				await this.#sql`
-					UPDATE revocations_owed SET presented = NULL
+					UPDATE revocations_owed SET presented = NULL, presented_at = NULL
 					WHERE session_id = ${sessionId} AND presented = ${claim}
 				`;
 			}),
@@ -1376,19 +1379,24 @@ export class PostgresStorage implements StorageAdapter {
 				let updated = await this.#sql<{ sessionId: string }[]>`
 					UPDATE revocations_owed
 					SET secret_hash = ${credentials.secretHash}, ciphertext = ${credentials.ciphertext},
-						revision = ${credentials.revision}, presented = NULL
+						revision = ${credentials.revision}, presented = NULL, presented_at = NULL
 					WHERE session_id = ${sessionId} AND presented = ${claim}
 					RETURNING session_id AS "sessionId"
 				`;
 				return updated.length > 0;
 			}),
-		reclaim: (sessionId, revision, from, to, lease) =>
+		reclaim: (sessionId, revision, from, to, olderThanMs, lease) =>
 			this.#run("take over a revocation's claim", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
+					// Its age by the database's clock alone, in the statement that takes it over.
 					let updated = await transaction<{ sessionId: string }[]>`
-						UPDATE revocations_owed SET presented = ${to}
+						UPDATE revocations_owed SET presented = ${to}, presented_at = clock_timestamp()
 						WHERE session_id = ${sessionId} AND revision = ${revision} AND presented = ${from}
+							AND (presented_at IS NULL
+								OR presented_at <= clock_timestamp() - make_interval(secs => ${
+						olderThanMs / 1_000
+					}))
 						RETURNING session_id AS "sessionId"
 					`;
 					return updated.length > 0;

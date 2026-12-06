@@ -252,6 +252,7 @@ if (url) {
 				"held_secret_hash",
 				"id",
 				"presented",
+				"presented_at",
 				"secret_hash",
 				"signed_out_at",
 				"user_id",
@@ -288,6 +289,59 @@ if (url) {
 				.find(found => found.session.id === id);
 			expect(owed?.session.userId).toBe(userId);
 			expect(owed?.credentials.ciphertext).toEqual(new Uint8Array(64).fill(2));
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("takes a claim on an owed revocation over only by its age on the database's clock, whatever the caller's clock says", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let now = new Date();
+			let userId = contractId("user");
+			await storage.users.put({ id: userId, login: userId, avatarUrl: "", now });
+			let lease = await testLease(storage);
+			let id = contractId("session");
+			await storage.sessions.create({
+				id,
+				userId,
+				createdAt: now,
+				expiresAt: new Date(now.getTime() + 60 * 60_000),
+				credentials: {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				},
+			});
+			expect(await storage.sessions.delete(id, lease, now)).toBe(true);
+			let first = new Uint8Array(48).fill(3);
+			let second = new Uint8Array(48).fill(4);
+			expect(await storage.revocationsOwed.present(id, 1, first, lease, now)).toBe(true);
+			// Claimed 30 seconds ago by the database's clock: not taken over, though the caller's clock
+			// is ten minutes ahead.
+			await sql`
+				UPDATE revocations_owed SET presented_at = clock_timestamp() - interval '30 seconds'
+				WHERE session_id = ${id}
+			`;
+			let ahead = new Date(Date.now() + 10 * 60_000);
+			expect(await storage.revocationsOwed.reclaim(id, 1, first, second, 2 * 60_000, lease, ahead))
+				.toBe(false);
+			// Three minutes old by that clock: taken over, whatever the caller's clock says.
+			await sql`
+				UPDATE revocations_owed SET presented_at = clock_timestamp() - interval '3 minutes'
+				WHERE session_id = ${id}
+			`;
+			let behind = new Date(Date.now() - 10 * 60_000);
+			expect(await storage.revocationsOwed.reclaim(id, 1, first, second, 2 * 60_000, lease, behind))
+				.toBe(true);
+			let [row] = await sql<{ fresh: boolean }[]>`
+				SELECT presented_at > clock_timestamp() - interval '5 seconds' AS fresh
+				FROM revocations_owed WHERE session_id = ${id}
+			`;
+			expect(row?.fresh).toBe(true);
 		} finally {
 			await sql.close();
 			await storage.close();

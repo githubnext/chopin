@@ -8,11 +8,14 @@
 -- before GitHub is asked, and cleared as the next revision is stored, or by that attempt alone where
 -- it asked GitHub nothing or GitHub refused the token: a refresh token GitHub may have spent is never
 -- presented again. A revocation that gets a grant from GitHub keeps it here, sealed, in place of
--- what was owed, before revoking it.
+-- what was owed, before revoking it. `presented_at` is when the claim was recorded, by the
+-- database's clock: a claim whose attempt recorded no outcome for a while is taken over by its age
+-- on that clock alone, whatever any process's clock says.
 --
 -- An earlier release never reads or deletes these rows, and nothing it deletes removes them: no
 -- foreign key ties them to a login or a person. They wait for a release that revokes them.
 ALTER TABLE web_sessions ADD COLUMN presented bytea;
+ALTER TABLE web_sessions ADD COLUMN presented_at timestamptz;
 
 CREATE TABLE revocations_owed (
 	session_id text PRIMARY KEY,
@@ -23,6 +26,7 @@ CREATE TABLE revocations_owed (
 	ciphertext bytea NOT NULL,
 	revision bigint NOT NULL,
 	presented bytea,
+	presented_at timestamptz,
 	ended_at timestamptz NOT NULL DEFAULT now(),
 	attempts integer NOT NULL DEFAULT 0,
 	next_at timestamptz NOT NULL DEFAULT now()
@@ -34,14 +38,16 @@ CREATE FUNCTION revocations_owed_on_delete() RETURNS trigger LANGUAGE plpgsql AS
 BEGIN
 	IF COALESCE(OLD.credential_ciphertext, OLD.held_ciphertext) IS NOT NULL THEN
 		INSERT INTO revocations_owed (
-			session_id, user_id, created_at, expires_at, secret_hash, ciphertext, revision, presented
+			session_id, user_id, created_at, expires_at, secret_hash, ciphertext, revision, presented,
+			presented_at
 		)
 		VALUES (
 			OLD.id, OLD.user_id, OLD.created_at, OLD.expires_at,
 			COALESCE(OLD.secret_hash, OLD.held_secret_hash),
 			COALESCE(OLD.credential_ciphertext, OLD.held_ciphertext),
 			COALESCE(OLD.credential_revision, OLD.held_revision),
-			OLD.presented
+			OLD.presented,
+			OLD.presented_at
 		)
 		ON CONFLICT (session_id) DO NOTHING;
 	END IF;
