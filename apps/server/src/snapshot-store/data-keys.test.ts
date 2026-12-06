@@ -144,6 +144,50 @@ describe("the settings", () => {
 			).toThrow("a Key Vault key rotates by its versions");
 			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_FILE: file }))
 				.toBeDefined();
+			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: vault }))
+				.toBeDefined();
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	});
+
+	test("refuse a Key Vault key pinned to one version, which a new version would never rotate", () => {
+		let on = (key: string) => () =>
+			snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: key });
+		expect(on(`https://v.vault.azure.net/keys/k/${"a".repeat(32)}`)).toThrow(
+			"SNAPSHOT_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in https://VAULT.vault.azure.net/keys/NAME.",
+		);
+		expect(on("https://v.example.com/keys/k")).toThrow(
+			"SNAPSHOT_KEY_VAULT_KEY must be a Key Vault key identifier without a version, such as https://VAULT.vault.azure.net/keys/NAME",
+		);
+	});
+
+	test("refuse a rotation whose previous secret is the current one, as after overwriting it", async () => {
+		let folder = await mkdtemp(join(tmpdir(), "snapshot-secret-"));
+		try {
+			let file = join(folder, "key");
+			let copy = join(folder, "copy");
+			await writeFile(file, Buffer.from(SECRET).toString("hex"));
+			await writeFile(copy, Buffer.from(SECRET).toString("base64"));
+			for (let previous of [file, copy]) {
+				expect(() =>
+					snapshotKeyWrapper({
+						SNAPSHOT_ENCRYPTION: "on",
+						SNAPSHOT_KEY_FILE: file,
+						SNAPSHOT_PREVIOUS_KEY_FILE: previous,
+					})
+				).toThrow(
+					`SNAPSHOT_PREVIOUS_KEY_FILE holds the same secret as SNAPSHOT_KEY_FILE, so nothing rotates. Set it to the file of the secret you rotate away from: move that secret aside before you make a new one (mv ${file} ${file}.previous), then set SNAPSHOT_PREVIOUS_KEY_FILE=${file}.previous`,
+				);
+			}
+			await writeFile(copy, Buffer.alloc(32, 9).toString("hex"));
+			expect(
+				snapshotKeyWrapper({
+					SNAPSHOT_ENCRYPTION: "on",
+					SNAPSHOT_KEY_FILE: file,
+					SNAPSHOT_PREVIOUS_KEY_FILE: copy,
+				}),
+			).toBeDefined();
 		} finally {
 			await rm(folder, { recursive: true, force: true });
 		}
