@@ -90,7 +90,6 @@ export class PostgresDocumentVersionStore implements DocumentVersionStore {
 					ORDER BY revision DESC, updated_at DESC, id DESC
 					LIMIT 1
 				`;
-				if (latest?.sourceHash === input.sourceHash) return undefined;
 				// A late record, such as one from a writer that handed the document over, never takes its
 				// history back to an earlier document.
 				if (latest && Number(latest.revision) > input.revision) return undefined;
@@ -101,13 +100,32 @@ export class PostgresDocumentVersionStore implements DocumentVersionStore {
 					&& now - new Date(latest.updatedAt).getTime() <= input.idleMs
 					&& (input.spanMs === undefined
 						|| now - new Date(latest.startedAt).getTime() < input.spanMs);
+				let earlier = !latest
+					? []
+					: latest.authorIds.length > 0
+					? latest.authorIds
+					: latest.authorId
+					? [latest.authorId]
+					: [];
+				if (latest?.sourceHash === input.sourceHash) {
+					// Back to what the newest session holds: nothing new to keep, but its revision moves on,
+					// so an earlier record stays refused, and whoever continued it is credited.
+					await (continues
+						? transaction`
+							UPDATE document_versions
+							SET revision = GREATEST(revision, ${input.revision}),
+								author_ids = ${[...new Set([...earlier, ...authors])]}::text[],
+								updated_at = GREATEST(updated_at, ${input.now})
+							WHERE id = ${latest.id}
+						`
+						: transaction`
+							UPDATE document_versions SET revision = GREATEST(revision, ${input.revision})
+							WHERE id = ${latest.id}
+						`);
+					return undefined;
+				}
 				let id = continues ? latest.id : crypto.randomUUID();
 				if (continues) {
-					let earlier = latest.authorIds.length > 0
-						? latest.authorIds
-						: latest.authorId
-						? [latest.authorId]
-						: [];
 					await transaction`
 						UPDATE document_versions
 						SET revision = ${input.revision}, source = ${input.source},
@@ -152,7 +170,7 @@ export class PostgresDocumentVersionStore implements DocumentVersionStore {
 					${this.sql.unsafe(AUTHORS)} AS authors
 				FROM document_versions v LEFT JOIN users u ON u.id = v.author_id
 				WHERE v.channel_id = ${channelId}
-				ORDER BY v.updated_at DESC, v.id DESC
+				ORDER BY v.revision DESC, v.updated_at DESC, v.id DESC
 				LIMIT ${limit}
 			`;
 			return rows.map(version);
@@ -186,8 +204,8 @@ export class PostgresDocumentVersionStore implements DocumentVersionStore {
 				LEFT JOIN users u ON u.id = v.author_id
 				JOIN document_versions anchor ON anchor.id = ${id} AND anchor.channel_id = ${channelId}
 				WHERE v.channel_id = ${channelId}
-					AND (v.updated_at, v.id) < (anchor.updated_at, anchor.id)
-				ORDER BY v.updated_at DESC, v.id DESC
+					AND (v.revision, v.updated_at, v.id) < (anchor.revision, anchor.updated_at, anchor.id)
+				ORDER BY v.revision DESC, v.updated_at DESC, v.id DESC
 				LIMIT 1
 			`;
 			return row

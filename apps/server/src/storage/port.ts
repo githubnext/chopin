@@ -662,10 +662,11 @@ export interface DecisionInboxStore {
 export interface DocumentVersionStore {
 	/**
 	 * Extend the latest session when it is recent and of the same kind (people's or Chopin's),
-	 * otherwise start one. Records nothing for the latest session's source, or for a revision older
-	 * than the latest session's.
+	 * otherwise start one. Records nothing for a revision older than the latest session's; for the
+	 * latest session's own source it records nothing new but moves its revision on.
 	 */
 	record(input: RecordDocumentVersion): Promise<DocumentVersion | undefined>;
+	/** Sessions newest first by the document's revision, which only grows; clocks may not. */
 	list(channelId: string, limit: number): Promise<DocumentVersion[]>;
 	get(channelId: string, id: string): Promise<StoredDocumentVersion | undefined>;
 	/** The session before `id`, whose source a summary of `id` compares against. */

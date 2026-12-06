@@ -153,7 +153,8 @@ export function versionContract(name: string, factory: StorageFactory) {
 					now: at(2),
 					idleMs: 10 * MINUTE,
 				});
-				expect(started).toMatchObject({ startedAt: at(1), updatedAt: at(2) });
+				expect(started?.startedAt).toEqual(at(1));
+				expect(started?.updatedAt).toEqual(at(2));
 				// A record of an earlier revision, as from a writer that handed the document over late.
 				expect(
 					await storage.versions.record({
@@ -191,7 +192,74 @@ export function versionContract(name: string, factory: StorageFactory) {
 					now: at(45),
 					idleMs: 10 * MINUTE,
 				});
-				expect(back).toMatchObject({ startedAt: at(45), updatedAt: at(45), authors: [] });
+				expect(back?.startedAt).toEqual(at(45));
+				expect(back?.updatedAt).toEqual(at(45));
+				expect(back?.authors).toEqual([]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("moves on with edits that come back to what the newest session holds", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let other = id("user");
+				await storage.users.put({ id: other, login: "hubot", avatarUrl: "", now: new Date(0) });
+				let at = (minutes: number) => new Date(Date.UTC(2026, 0, 2, 3, minutes));
+				let record = (revision: number, source: string, minutes: number, authorIds: string[]) =>
+					storage.versions.record({
+						channelId,
+						authorIds,
+						revision,
+						source,
+						sourceHash: `hash:${source}`,
+						now: at(minutes),
+						idleMs: 10 * MINUTE,
+					});
+				let first = await record(2, "# Plan\n", 0, [userId]);
+				// Someone typed and took it out again: revision 4 holds what revision 2 did.
+				expect(await record(4, "# Plan\n", 1, [other])).toBeUndefined();
+				let [listed] = await storage.versions.list(channelId, 10);
+				expect(listed?.id).toBe(first!.id);
+				expect(listed?.revision).toBe(4);
+				expect(listed?.updatedAt).toEqual(at(1));
+				expect(listed?.authors.map(author => author.login)).toEqual(["octocat", "hubot"]);
+				// So revision 3, recorded late, is still older than the newest session.
+				expect(await record(3, "# Plan, edited\n", 2, [other])).toBeUndefined();
+				expect((await storage.versions.get(channelId, first!.id))?.source).toBe("# Plan\n");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("lists and steps back through sessions by revision, whatever the clocks said", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, userId } = await userAndChannel(storage);
+				let at = (minutes: number) => new Date(Date.UTC(2026, 0, 2, 3, minutes));
+				let first = await storage.versions.record({
+					channelId,
+					authorId: userId,
+					revision: 1,
+					source: "# Plan 1\n",
+					sourceHash: "hash-1",
+					now: at(30),
+					idleMs: 10 * MINUTE,
+				});
+				// The next writer's clock reads earlier.
+				let second = await storage.versions.record({
+					channelId,
+					revision: 2,
+					source: "# Plan 2\n",
+					sourceHash: "hash-2",
+					now: at(5),
+					idleMs: 10 * MINUTE,
+				});
+				expect((await storage.versions.list(channelId, 10)).map(version => version.revision))
+					.toEqual([2, 1]);
+				expect((await storage.versions.previous(channelId, second!.id))?.id).toBe(first!.id);
+				expect(await storage.versions.previous(channelId, first!.id)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}
