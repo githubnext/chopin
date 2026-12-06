@@ -715,8 +715,9 @@ export class MemoryMachineStore implements MachineStore {
 		this.#tokensEnded.add(id);
 		return true;
 	}
-	async markMachineDeleted(lease: Lease, id: string, now: Date) {
+	async markMachineDeleted(lease: Lease, id: string, now: Date, scaler?: Uint8Array) {
 		this.assertLease(lease);
+		if (scaler && !this.scalerLive(scaler)) return "unauthorized" as const;
 		let found = this.#machines.get(id);
 		if (!found || found.owner.kind !== "pool") return undefined;
 		if (!found.revokedAt && !found.spentAt) return "not-retired" as const;

@@ -1002,14 +1002,17 @@ export interface MachineStore {
 	markTokensEnded(lease: Lease, id: string): Promise<boolean>;
 	/**
 	 * The pool scaler says pool machine `id`'s VM is gone: kept once, on storage's clock (`now` where
-	 * storage has none), only for a machine retired or spent. `recorded` then, or where it was kept
-	 * already; `not-retired` for a machine neither; none for no such pool machine.
+	 * storage has none), only for a machine retired or spent, and, with `scaler`, only while that
+	 * scaler token is live, in the same write. `recorded` then, or where it was kept already;
+	 * `not-retired` for a machine neither; `unauthorized` for a scaler token revoked; none for no such
+	 * pool machine.
 	 */
 	markMachineDeleted(
 		lease: Lease,
 		id: string,
 		now: Date,
-	): Promise<"recorded" | "not-retired" | undefined>;
+		scaler?: Uint8Array,
+	): Promise<"recorded" | "not-retired" | "unauthorized" | undefined>;
 	/**
 	 * Writes what storage keeps of a pool machine's Planner (`record`), only while the number of the
 	 * turn begun there last is still `ifTurn` (none: no turn recorded yet), so a write decided from an

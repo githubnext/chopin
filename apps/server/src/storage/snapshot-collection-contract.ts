@@ -411,6 +411,35 @@ export function snapshotCollectionContract(name: string, factory: StorageFactory
 				expect(await storage.machines.markMachineDeleted(lease, id("gone"), new Date())).toBe(
 					undefined,
 				);
+				// Said by a scaler whose token was revoked meanwhile: nothing is kept.
+				let other = (await helper(storage, userId)).machine;
+				expect(await storage.machines.spend(lease, other.id, new Date())).toBe(true);
+				let digest = crypto.getRandomValues(new Uint8Array(32));
+				let scaler = id("scaler");
+				await storage.pool.createScalerToken({
+					id: scaler,
+					digest,
+					name: "scaler",
+					createdBy: userId,
+					createdAt: new Date(),
+				});
+				expect(await storage.pool.revokeScalerToken(scaler, new Date())).toBe(true);
+				expect(await storage.machines.markMachineDeleted(lease, other.id, new Date(), digest)).toBe(
+					"unauthorized",
+				);
+				expect((await storage.machines.get(other.id))?.deletedAt).toBeUndefined();
+				// A live one's is kept.
+				let live = crypto.getRandomValues(new Uint8Array(32));
+				await storage.pool.createScalerToken({
+					id: id("scaler"),
+					digest: live,
+					name: "scaler",
+					createdBy: userId,
+					createdAt: new Date(),
+				});
+				expect(await storage.machines.markMachineDeleted(lease, other.id, new Date(), live)).toBe(
+					"recorded",
+				);
 			} finally {
 				await storage.close();
 			}
