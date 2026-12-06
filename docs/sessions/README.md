@@ -27,4 +27,5 @@ The following table compares the isolation engine, filesystem boundary, networki
 
 - Configure a Linux pool image in [Linux pool sandboxes (MXC)](linux.md).
 - Configure a Windows pool image in [Windows pool sessions (MXC)](windows.md).
+- Build the disk image a Windows Planner's virtual machine boots in [Build a Windows guest image](guest-image-windows.md).
 - Pair and operate pool machines in [Hosted runner pool and `chopin` CLI](../chopin-cli.md).

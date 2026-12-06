@@ -1,5 +1,5 @@
 {
 	"extends": "../../tsconfig.json",
-	"include": ["src", "scripts", "install"],
+	"include": ["src", "scripts", "install", "guest"],
 	"compilerOptions": { "types": ["bun"] }
 }
