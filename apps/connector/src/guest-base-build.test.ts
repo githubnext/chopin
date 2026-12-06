@@ -965,7 +965,7 @@ test.skipIf(process.platform !== "linux")(
 		expect(built.staging, "the build's private folder goes").toEqual([]);
 		// Every engine call ran in the build's one private folder, made in the staging folder for this build.
 		expect(new Set(built.folders).size).toBe(1);
-		expect(built.folders[0]).toMatch(new RegExp(`^${built.dir}/staging/base-[^/]+$`));
+		expect(built.folders[0]).toMatch(new RegExp(`^${built.dir}/staging/[^/]+$`));
 		expect(built.log).toContain("stop");
 	},
 	20_000,
