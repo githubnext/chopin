@@ -3107,7 +3107,7 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 		await Bun.sleep(20);
 		await env.req("GET", "/api/pool/demand", { login: "member" });
 		expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
-		return { m1, link };
+		return { m1, link, turn: id as string };
 	}
 
 	it("idle with files it hasn't saved: the runner stays leased, the Planner starts again on that VM and saves there, and nothing is dropped", async () => {
@@ -3335,12 +3335,15 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 	it("a VM that doesn't connect again is lost once the recovery time is up though nothing else polls: the server's periodic sweep ends its wait", async () => {
 		let env = await poolServer();
 		try {
-			let { m1, link } = await idleUnsaved(env);
+			let { m1, link, turn } = await idleUnsaved(env);
+			let doc = env.channel.id;
 			await connectorStops(m1, link);
 			// No machine polls and nobody asks: only the periodic sweep runs.
 			env.advance(POOL_RUNNER_RECOVERY_MS - 1_000);
 			await env.runtime.sweep();
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", connected: false });
+			// Its unsaved turn is kept while it is waited for: what keeps a signed-out sign-in's rest.
+			expect(env.runtime.runnerUnsaved(doc, { session: "s1", turn })).toBe(true);
 			env.advance(2_000);
 			await env.runtime.sweep();
 			await Bun.sleep(20);
@@ -3349,6 +3352,8 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			// And spent, with nothing of it left live: its VM is the pool's to retire.
 			await env.runtime.sweep();
 			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
+			// Nothing of that turn is kept any more, so a rest on it ends.
+			expect(env.runtime.runnerUnsaved(doc, { session: "s1", turn })).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
