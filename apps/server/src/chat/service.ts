@@ -1100,6 +1100,13 @@ export type Chat = {
 	/** Rows whose entry no longer waits, let go once the Chat is resumed. */
 	staleRows?: Pick<ChatQueueRow, "thread" | "entryId">[];
 	/**
+	 * Who sent each member message whose turn started in this process, by account (its verified
+	 * GitHub user ID): only that account may Retry the message's reply, whatever login another holds
+	 * later. Kept only here, as nothing private rides on an entry: after a restart, a reply that
+	 * failed before it can't be retried.
+	 */
+	senders?: Map<string, string>;
+	/**
 	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
 	 * since when, the current wait between asks, and the timer that asks again.
 	 */
@@ -1627,6 +1634,9 @@ export function restore(
 					...(crashed.row?.focus ? { focus: crashed.row.focus } : {}),
 				}
 				: undefined);
+		// Who sent it, which its Retry asks: from the process before, or the row its turn kept.
+		let sender = half?.request?.userId ?? crashed?.row?.userId;
+		if (request && sender) chat.senders = new Map([[request.entryId, sender]]);
 		appendEntries(
 			chat,
 			failureEntry(
@@ -3884,6 +3894,18 @@ async function processRetry(
 	if (!context.config.agent) return fail(ws, rid, `${PLANNER_NAME} is not running here`);
 	let found = retryTarget(ownEntries(context), message, ws.data.handle);
 	if ("refusal" in found) return fail(ws, rid, found.refusal);
+	// Its sender by account, never by login alone: another account may hold that login now.
+	let sender = chat.senders?.get(message);
+	if (sender === undefined) {
+		return fail(
+			ws,
+			rid,
+			"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
+		);
+	}
+	if (sender !== ws.data.principalId) {
+		return fail(ws, rid, "only the person who sent the message can retry its reply");
+	}
 	let unattached = await context.plannerNotAttached?.();
 	if (unattached) {
 		return fail(ws, rid, unattached.message, "planner-not-attached", unattached.reason);
@@ -6600,6 +6622,7 @@ function startRun(
 		about?.sent?.("unsent");
 		return;
 	}
+	if (member) (context.chat.senders ??= new Map()).set(member.entryId, member.userId);
 	let running = run(
 		context,
 		handle,

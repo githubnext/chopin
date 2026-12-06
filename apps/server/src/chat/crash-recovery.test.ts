@@ -81,6 +81,7 @@ async function killed(h: Recorded, options: Chat.RestoreOptions = {}) {
 		entries: restored.entries,
 		queue: restored.queue,
 		...(restored.staleRows ? { staleRows: restored.staleRows } : {}),
+		...(restored.senders ? { senders: restored.senders } : {}),
 	});
 	return next;
 }
@@ -238,6 +239,42 @@ test("a thread's answer copied into Chat while a Chat turn ran is not that turn'
 	let next = await killed(h, { continues: true });
 	expect(next.chat.queue).toEqual([]);
 	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+});
+
+test("a reply a process that died cut off is retried in the next process by the account that sent its message, from the row its turn kept, and by no other", async () => {
+	let h = await running(["refine_decision"]);
+	let request = h.chat.entries[0]!.id;
+	let next = await killed(h);
+	let said = (principalId: string) => {
+		let frames: Array<{ kind: string; message?: string }> = [];
+		let ws = {
+			data: { handle: "ana", principalId },
+			send: (raw: string) => frames.push(JSON.parse(raw)),
+		} as unknown as Socket;
+		return { ws, frames };
+	};
+	// Another account that holds the sender's login now.
+	let other = said("U_someone_else");
+	await Chat.retry(next.context, other.ws, {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request,
+	});
+	expect(other.frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message: "only the person who sent the message can retry its reply",
+		}),
+	]);
+	let own = said("U_ana");
+	await Chat.retry(next.context, own.ws, {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: request,
+	});
+	expect(own.frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: request })]);
 });
 
 test("a message is sent back once: its reply cut off again by a process that died, it is not run a third time", async () => {
