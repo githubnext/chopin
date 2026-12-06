@@ -1328,22 +1328,24 @@ test("a metadata read that began before a rollback was learned doesn't undo what
 	// Chopin rolls back while two exchanges are under way: the first answer to arrive sends the
 	// next launch to read the metadata, which still said the exchange when it was answered; the
 	// second answer, that this Chopin takes none, comes before that read ends.
+	let both = gate();
 	let first = gate();
 	let second = gate();
-	let metadataAnswered = gate();
+	let reading = gate();
+	let readEnds = gate();
 	let reads = 0;
 	let exchanges = 0;
 	let { url, asked } = exchangingChopin({
 		metadata: async () => {
 			if (reads++ === 0) return TAKES_EXCHANGE.clone();
-			metadataAnswered.open();
-			await second.opened;
-			await Bun.sleep(20);
+			reading.open();
+			await readEnds.opened;
 			return TAKES_EXCHANGE.clone();
 		},
 		exchange: async () => {
 			let n = exchanges++;
 			if (n === 0) return EXCHANGED();
+			if (n === 2) both.open();
 			if (n === 1) {
 				await first.opened;
 				return Response.json({ error: "invalid_client" }, { status: 401 });
@@ -1358,13 +1360,14 @@ test("a metadata read that began before a rollback was learned doesn't undo what
 	await machineMcpToken(url, MACHINE_TOKEN, { run: "run-0" });
 	let a = machineMcpToken(url, MACHINE_TOKEN, { run: "run-a" });
 	let b = machineMcpToken(url, MACHINE_TOKEN, { run: "run-b" });
-	await Bun.sleep(20);
+	await both.opened;
 	first.open();
 	await a;
 	let c = machineMcpToken(url, MACHINE_TOKEN, { run: "run-c" });
-	await metadataAnswered.opened;
+	await reading.opened;
 	second.open();
 	await b;
+	readEnds.open();
 	// The launch that waited on the older read goes by what was learned since: the route.
 	let cut = asked.length;
 	expect((await c).token).toBe("chopin_mcp2_route");
