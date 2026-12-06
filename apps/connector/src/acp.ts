@@ -16,6 +16,8 @@ import { type NoRoom, type OutOfMemory, type Sandbox, spawnIn } from "./sandbox"
 import { type LaunchLines, launchLines } from "./launch-lines";
 import { mxcError, mxcWords } from "./mxc-error";
 import { shownText } from "./terminal-text";
+import { wholeExit } from "./windows-exit";
+import { checkedHow } from "@chopin/protocol/planner-start";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { atMost, background, later } from "./background";
@@ -183,9 +185,12 @@ function startAgent(
 		} catch { /* Process may have already exited. */ }
 	};
 	let head = "";
+	/** Its stderr's last words, where a Windows launch's launcher names its whole exit code. */
+	let recent = "";
 	let heard = launchLines();
 	child.stderr.on("data", chunk => {
 		if (head.length < 4096) head += String(chunk);
+		recent = (recent + String(chunk)).slice(-4096);
 		heard.hear(String(chunk));
 		stderr?.(String(chunk));
 	});
@@ -235,9 +240,21 @@ function startAgent(
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
 			// process it left holding stderr open is not waited on past a second.
 			await atMost(exited.then(() => closed), 1000);
-			let line = head.split("\n").map(text => text.trim()).find(Boolean);
+			// Bun keeps only an exit code's low byte: in a Windows session, the session helper's
+			// launcher names the rest last, words only (see `wholeExit`), which aren't its why.
+			let whole = ended === undefined ? undefined : wholeExit(
+				ended,
+				recent.split("\n").map(text => text.trim()).filter(Boolean),
+				where.sandbox.report.engine === "windows" ? "win32" : "linux",
+			);
+			if (whole) heard.forget(whole.line);
+			let line = head.split("\n").map(text => text.trim()).find(text =>
+				text && text !== whole?.line
+			);
 			return {
-				how: ended ?? (error instanceof Error ? error.message : String(error)),
+				how: whole
+					? checkedHow(whole.how) ?? whole.how
+					: ended ?? (error instanceof Error ? error.message : String(error)),
 				...(line ? { stderr: line } : {}),
 				// Where the machine's pool had no room for it, what it "printed" is the connector's own
 				// words about the machine, which name other launches: none of it is its own to tell.
