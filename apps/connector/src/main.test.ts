@@ -1489,6 +1489,193 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 	}
 });
 
+test("each command's help is its usage, what it does, the sections it takes and the exit codes, word for word", async () => {
+	let shown = "";
+	let log = console.log;
+	console.log = (text: string) => {
+		shown += `${text}\n`;
+	};
+	let { host } = recordingHost(await mkdtemp(join(scratch, "home-")));
+	let help = async (...argv: string[]) => {
+		shown = "";
+		process.exitCode = 0;
+		await runCli(argv, { host });
+		expect(process.exitCode, argv.join(" ")).toBe(0);
+		return shown;
+	};
+	try {
+		let whole = await help("help");
+		let ending = `${
+			whole.slice(whole.indexOf("Exit codes:\n")).trimEnd()
+		}\n\nRun \`${SELF} help\` for every command.\n`;
+		expect(ending).toStartWith("Exit codes:\n  0     The command succeeded.\n");
+		expect(await help("status", "--help")).toBe(
+			[
+				`Usage: ${SELF} status [--json]`,
+				"",
+				"Shows chopin version, server URL, pairing state, sandbox support, active",
+				"connector, recent startup failures, service status, and log path. If",
+				"--json is set, prints JSON.",
+				"",
+				ending,
+			].join("\n"),
+		);
+		expect(await help("windows", "setup", "--help")).toBe(
+			[
+				`Usage: ${SELF} windows setup --for LOCAL_USER`,
+				"",
+				"Runs one-time elevated Windows setup (administrator shell or SYSTEM) for",
+				"LOCAL_USER (a non-administrator local user): installs the session helper",
+				"and checkout projection, turns on Host Networking Service",
+				"(Containers-HNS) and Projected File System (Client-ProjFS), and refuses",
+				"NT LAN Manager (NTLM) sign-ins to file shares. Re-running repairs or",
+				"finishes setup.",
+				"",
+				"Windows setup options:",
+				"  --for LOCAL_USER              Required. Non-administrator local user chopin",
+				"                                runs as.",
+				"",
+				ending,
+			].join("\n"),
+		);
+		// What init and connect both take, in each one's help.
+		let options = [
+			"  --capability LABEL            Repeatable. Extra machine capability (for",
+			"                                example, tool:cuda). chopin adds OS and",
+			"                                architecture labels (such as os:linux or",
+			"                                os:windows, and arch:x64) automatically and",
+			"                                refuses os:* or arch:* here.",
+			"  --planner-command COMMAND     Command that runs document Planners here.",
+			"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
+			"                                variable in config.json for every launch's",
+			"                                agent and Planner. Refuses CHOPIN_* and PATH.",
+			"  --install COMMAND             Repeatable. Runs once with Node.js and npm to",
+			"                                install a custom agent into tools.",
+			"  --planner-install COMMAND     Repeatable. Runs once with Node.js and npm to",
+			"                                install the Planner command into tools.",
+			"  --install-from DIRECTORY      Mounts a read-only copy of DIRECTORY at",
+			"                                /install-from while building tools. Requires",
+			"                                --install or --planner-install.",
+			"  --sandbox-host HOST           Repeatable. Allows sandboxed agents to reach",
+			"                                HOST, *.HOST, or HOST:PORT beyond the built-in",
+			"                                allowlist.",
+		];
+		let agent = [
+			"  --agent AGENT_ID              Built-in agent recipe (copilot, atomic). Pass",
+			"                                extra arguments after --, or omit --agent and",
+			"                                pass a custom ACP command after --.",
+		];
+		let environment = [
+			"  CHOPIN_URL       Chopin server origin (HTTPS, or HTTP on loopback) for init",
+			"                   and connect; saved for status and the service. Default:",
+			"                   https://chopin.githubnext.com.",
+			"  CHOPIN_HOME      State directory for machine token, locks, and launch or",
+			"                   Planner folders. Default: $XDG_STATE_HOME/chopin/connector",
+			"                   (~/.local/state/chopin/connector).",
+		];
+		// init's leaves out the size, which only a boot's connect takes, and what only pairing reads
+		// from the environment, each entry with every line under it, the last one in its section too.
+		expect(await help("init", "--help")).toBe(
+			[
+				`Usage: ${SELF} init [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]`,
+				"",
+				"Stages this pool machine's image: installs MXC, checks that launches run",
+				"isolated, builds the agents' tools, and saves the settings connect runs",
+				"at boot. Pairs nothing, installs no service, and contacts no server.",
+				"",
+				"Options:",
+				...agent,
+				...options,
+				"",
+				"Environment:",
+				...environment,
+				"",
+				"Example:",
+				"  Stage a pool machine image:",
+				`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
+				"",
+				ending,
+			].join("\n"),
+		);
+		let connect = await help("connect", "--help");
+		expect(connect).toStartWith(
+			[
+				`Usage: ${SELF} connect [OPTIONS] [--agent AGENT_ID [-- ARG...] | -- ACP_COMMAND...]`,
+				"",
+				"Pairs this machine into Chopin's pool if needed and runs Agent Client",
+				"Protocol (ACP) launches placed on it. On a machine init staged, pass",
+				"only the connect-only options and --capability size:CORES.",
+				"",
+				"Options:",
+				...agent,
+				"  --capability size:CORES       Pool machine size in CPU cores (positive",
+				"                                integer). Required once by connect; init takes",
+				"                                none, as one image serves every size.",
+				...options,
+				"",
+				"Options for pairing at boot:",
+				"  --name MACHINE_NAME           Machine label used when pairing. Default: host",
+				"                                name.",
+			].join("\n"),
+		);
+		expect(connect).toContain(
+			[
+				"",
+				"Environment:",
+				...environment,
+				"  CHOPIN_POOL_KEY  One-time operator pairing key for non-Azure machines. Never",
+				"                   pass on the command line; mutually exclusive with --attest.",
+				"  CHOPIN_POOL_RESOURCE_ID  Azure VM resource ID when --pool-resource-id is omitted.",
+				"  CHOPIN_IMAGE_HELPER      Helper socket path when --image-helper is omitted.",
+				"",
+				"Example:",
+				"  Boot and register a prepared 8-core Azure VM:",
+				`    ${SELF} connect --attest AUDIENCE --name linux-01 --capability size:8 \\`,
+				"      --install-service",
+				"",
+				ending,
+			].join("\n"),
+		);
+		expect(connect).toEndWith(ending);
+	} finally {
+		console.log = log;
+		process.exitCode = 0;
+	}
+});
+
+test("--help after -- belongs to the agent's command, not chopin's", async () => {
+	let said = "";
+	let write = process.stderr.write.bind(process.stderr);
+	let log = console.log;
+	process.stderr.write = ((chunk: string | Uint8Array) => {
+		said += String(chunk);
+		return true;
+	}) as typeof process.stderr.write;
+	console.log = (text: string) => {
+		said += `${text}\n`;
+	};
+	let before = process.env.CHOPIN_HOME;
+	try {
+		let { host } = recordingHost(await mkdtemp(join(scratch, "home-")));
+		for (let argv of [["status", "--", "--help"], ["init", "--pool", "--", "--help"]]) {
+			process.env.CHOPIN_HOME = join(scratch, `never-made-${argv.join("-")}`);
+			said = "";
+			process.exitCode = 0;
+			await runCli(argv, { host });
+			// Refused as chopin's words read without what follows --, not answered with the help.
+			expect(process.exitCode, argv.join(" ")).toBe(2);
+			expect(said, argv.join(" ")).not.toContain("Usage:");
+			expect(said, argv.join(" ")).toEndWith(`${HINT}\n`);
+		}
+	} finally {
+		process.stderr.write = write;
+		console.log = log;
+		process.exitCode = 0;
+		if (before === undefined) delete process.env.CHOPIN_HOME;
+		else process.env.CHOPIN_HOME = before;
+	}
+});
+
 test(
 	"connect --install-service on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed, and asks Chopin for no work before the service does",
 	async () => {
