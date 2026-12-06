@@ -63,7 +63,11 @@ curl -fsS -X POST https://CHOPIN_HOST/api/pool/scaler-tokens \
 
 Replace `CHOPIN_HOST` with your Chopin server's host. `GITHUB_TOKEN` is your GitHub token as an operator. The answer is `{ "token": "chopin_sc_…", "id": "…" }`: keep `token` secret, and keep `id` to revoke it.
 
-A pool status or scaler token used on an operator-only endpoint answers `403 operator-required`. An endpoint that can't answer now, such as while Chopin's database doesn't respond, answers `503 unavailable` with `Retry-After: 5`: wait that many seconds, then send the same request again.
+A pool status or scaler token used on an operator-only endpoint answers `403 operator-required`. An endpoint that can't answer now, such as while Chopin's database doesn't respond, answers `503 unavailable` with `Retry-After: 5`. A `503` doesn't say whether the request took effect, so wait that many seconds and then:
+
+- Send a `GET`, `PUT`, or `DELETE`, or a drain, retire, revoke, or fence request, again as it was: each is safe to repeat. A repeat may answer that nothing is left to do, such as `404 not-found` for a token already revoked.
+- Mint a pairing key again: a new key for the same label replaces one not spent yet.
+- Mint a scaler or status token again only if you still need one: the first request may have minted a token you never received, which nobody holds but stays active.
 
 A request whose body isn't JSON, or whose fields don't fit the endpoint, answers `400` with `{ "error": "invalid-request", "message" }`, where `message` says what didn't fit (up to three things: a field and what it needs, or that the body has a field the endpoint doesn't take), for example `The request doesn't fit this route: name needs a string; it has a field this route doesn't take.` The message never quotes what the request sent. An endpoint that takes a JSON body, such as `POST /api/pool/scaler-tokens`, answers a request with no body with `400` and `The request has no body: send its fields as JSON.`; `GET` endpoints take no body.
 
