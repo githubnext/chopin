@@ -311,6 +311,12 @@ describe("opening a stored document", () => {
 			"-",
 			"~",
 			"|",
+			// Damaged text an older document may hold in its title: parsing reads a NUL as U+FFFD.
+			"\u0000",
+			"\u0001",
+			"\t",
+			"\uFFFD",
+			"\uD800",
 		];
 		let state = 7;
 		let next = () => (state = (state * 1_103_515_245 + 12_345) >>> 0) / 2 ** 32;
