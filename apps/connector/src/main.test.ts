@@ -423,6 +423,10 @@ test("words wrong on their own are refused before the state folder is made or to
 				// The service runs what --install-service saved, with nothing beside it.
 				["connect", "--service", "--name", "m1"],
 				["connect", "--install-service", "--service"],
+				["connect", "--service", "--service"],
+				// An agent's command with an empty word is no command.
+				["connect", "--", ""],
+				["connect", "--agent", "atomic", "--", ""],
 				["connect", "--attest-client-id", "client-1", "--agent", "atomic"],
 				["status", "extra"],
 			]

@@ -499,10 +499,8 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 	if (agent !== undefined) builtInAgent(agent);
 	if (mode === "connect") {
 		let service = parsed.flags.has("service");
-		if (
-			service
-			&& (parsed.rest || parsed.lists.size || parsed.options.size || parsed.flags.size > 1)
-		) {
+		// Its own word alone: anything beside it, --service again included, is another argument.
+		if (service && args.length !== 1) {
 			throw new UsageError(
 				`${SELF} connect --service takes no other arguments; it runs what --install-service saved.`,
 			);
@@ -517,7 +515,9 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 		// has nothing to run, and a connect's agent comes from its own words.
 		if (!existsSync(configFile(stateDirectory()))) {
 			if (service) throw new Error(CONNECT_FIRST);
-			if (agent === undefined && !parsed.rest?.length) {
+			// Its agent's command: a built-in one or the words after --, none of them empty.
+			let words = parsed.rest ?? [];
+			if (agent === undefined && !words.length || words.some(word => !word)) {
 				throw new UsageError(`${SELF} connect needs an agent. ${NAME_AN_AGENT}`);
 			}
 		}
