@@ -620,6 +620,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 					: input,
 			);
 			// Kept on the login it was asked under alone: a sign-out while it started leaves it unkept.
+			let wrapped = live;
 			live &&= await deps.sessionLive(sessionId!);
 			if (live && result.status === "drafting") {
 				followed = await follow(press(result.planRevision), draftId).catch(err => {
@@ -628,6 +629,11 @@ export function buildHolds(deps: BuildHoldDeps) {
 				}) ?? false;
 				if (outcome) told(outcome);
 				return result;
+			}
+			// Not followed after all: how its draft's build ended, now or later, is said in Chat.
+			if (wrapped) {
+				followed = false;
+				if (outcome) told(outcome);
 			}
 			if (
 				result.status !== "refused" || result.code !== "planner-not-attached"

@@ -349,6 +349,88 @@ test(
 	20_000,
 );
 
+test("a session that opens after its turn stopped takes no one's payer and never becomes the Planner's", async () => {
+	let { context, releases, turnOpened } = await setup();
+	let normal = context.openPlannerSession!;
+	let alice = { userId: "U_alice", handle: "alice" } as never;
+	let bea = { userId: "U_bea", handle: "bea" } as never;
+	/** Whose payer each opening session read, as its harness would to start its models. */
+	let read: Array<[string, unknown, unknown]> = [];
+	let late = Promise.withResolvers<void>();
+	let ended = false;
+	let lateSession = {
+		stream: () => new Promise(() => {}),
+		destroy: async () => void (ended = true),
+	};
+	context.openPlannerSession = async (_binding, options) => {
+		await late.promise;
+		read.push(["late", options.payer?.(), context.chat.payer]);
+		return { ok: true, value: lateSession as never };
+	};
+	context.chat.payer = alice;
+	let first = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, first.ok ? first.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	// The next turn is bea's; only then does the stopped turn's session open.
+	context.chat.payer = bea;
+	late.resolve();
+	await Bun.sleep(20);
+	expect(read).toEqual([["late", undefined, bea]]);
+	expect(ended).toBe(true);
+	expect(context.chat.agent).not.toBe(lateSession as never);
+	// A session that opens for a turn still running serves that turn's payer, as before.
+	context.openPlannerSession = async (binding, options) => {
+		read.push(["next", options.payer?.() === context.chat.payer, true]);
+		return normal(binding, options);
+	};
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	expect(read).toEqual([["late", undefined, bea], ["next", true, true]]);
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
+test("a stopped turn's late owner lookup changes nothing of the next turn's open", async () => {
+	let { context, prompts, releases, turnOpened } = await setup();
+	let resolve = context.activeOwner!;
+	let lookup = Promise.withResolvers<void>();
+	let first = true;
+	context.activeOwner = async () => {
+		if (first) {
+			first = false;
+			await lookup.promise;
+		}
+		return resolve();
+	};
+	let stopped = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, stopped.ok ? stopped.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	// The next draft reaches its session's open; only then does the stopped one's lookup answer.
+	let normal = context.openPlannerSession!;
+	let opening = Promise.withResolvers<void>();
+	let reached = Promise.withResolvers<void>();
+	context.openPlannerSession = async (binding, options) => {
+		reached.resolve();
+		await opening.promise;
+		return normal(binding, options);
+	};
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await reached.promise;
+	lookup.resolve();
+	await Bun.sleep(20);
+	opening.resolve();
+	await started;
+	expect(prompts.at(-1)).toBe("@ana: Prepare.");
+	expect((await context.auth.storage.channels.readAgent(context.room, new Date()))?.agent?.status)
+		.toBe("ready");
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
 test("a stop meant for a draft that has ended leaves the next draft running", async () => {
 	let { context, releases, turnOpened } = await setup();
 	let started = turnOpened();
