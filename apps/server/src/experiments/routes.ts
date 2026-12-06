@@ -37,6 +37,7 @@ import {
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_SERVICE_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
 	parseCapabilities,
@@ -146,6 +147,7 @@ import {
 	readRollbackCandidate,
 } from "../snapshot-store/checkpoint-head";
 import { finishRollback, requestRollback } from "./snapshot-rollback";
+import type { SnapshotDataKey, SnapshotKeys } from "../snapshot-store/data-keys";
 import {
 	acknowledgeSnapshot,
 	markSnapshotLoss,
@@ -314,6 +316,11 @@ type Options = {
 	repositoryStores?: RepositoryStores;
 	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
 	snapshotStore?: SnapshotStore;
+	/**
+	 * Documents' snapshot data keys, with SNAPSHOT_ENCRYPTION=on: a wake hands its document's disk key
+	 * to the machine that runs its Planner, which its snapshot engine encrypts the saved files under.
+	 */
+	snapshotKeys?: SnapshotKeys;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
@@ -6146,6 +6153,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
 	});
 	/**
+	 * With snapshot encryption on, the refusal of a request whose connector doesn't say it keeps keys
+	 * in memory alone at that moment (`CONNECTOR_SNAPSHOT_KEYS_HEADER`): no key is opened for it. None
+	 * where it says so, or encryption is off.
+	 */
+	function keysUnfit(request: Request) {
+		if (!options.snapshotKeys || request.headers.get(CONNECTOR_SNAPSHOT_KEYS_HEADER) === "memory") {
+			return undefined;
+		}
+		return json({
+			error: "snapshot-keys-unfit",
+			message:
+				"This pool machine doesn't keep Chopin's encryption keys in memory alone: its swap is on, it has no private folder in memory to hand them over in, or its snapshot engine can't read them from files. Chopin hands it no key.",
+		}, 409);
+	}
+	/**
 	 * A pool Planner's credential to its document's saved files (`SNAPSHOT_STORE_URL`): a SAS that
 	 * reads, creates and writes only under `<repository>/<document>/`, never lists or deletes, and
 	 * lasts no longer than the Planner credential it is asked with. Its Atomic keeps its
@@ -6169,6 +6191,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ planner: z.string().min(1).max(1024) }).strict(),
 			await body(request),
 		);
+		// The Planner waits for a machine that can take its keys, as for one whose engine can't fork.
+		let unfit = keysUnfit(request);
+		if (unfit) {
+			snapshotStartWaiters.add(machine.id);
+			return unfit;
+		}
 		let held = () => snapshotPlanner(machine, planner);
 		let { issued, channel } = await held();
 		let os = poolLabels(machine.capabilities);
@@ -6253,9 +6281,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		});
 		if (!grants) return snapshotStoreUnavailable();
-		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
-		// out. In one read: the machine's token, the Planner's credential, and its document's archive
-		// and reset.
+		// The document's disk key opens here, for this wake's answer alone, and is never kept: before the
+		// checks below, so that what storage withdrew while Key Vault answered is refused like what it
+		// withdrew while Azure did.
+		let disk: SnapshotDataKey | undefined;
+		if (options.snapshotKeys) {
+			try {
+				disk = await options.snapshotKeys.key(options.lease(), channel.id, "disk");
+			} catch (error) {
+				console.error(
+					`chopin: could not open the snapshot key of document ${channel.id}: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				);
+				let unavailable = json({
+					error: "snapshot-keys-unavailable",
+					message:
+						"Chopin can't open this document's snapshot key just now. Its server's log says why.",
+				}, 503);
+				unavailable.headers.set("retry-after", "30");
+				return unavailable;
+			}
+		}
+		// Withdrawn, archived, moved or no longer this runner's while Azure or Key Vault answered:
+		// nothing is handed out. In one read: the machine's token, the Planner's credential, and its
+		// document's archive and reset.
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
@@ -6351,6 +6401,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(wake.turn === undefined ? {} : { turn: wake.turn }),
 			// The saved point the record names is restored and published as the generation after `head`.
 			...(wake.rollback ? { rollback: wake.rollback } : {}),
+			// The key the engine encrypts the document's saved files under, and its version.
+			...(disk
+				? {
+					encryption: {
+						disk: { version: disk.version, key: Buffer.from(disk.key).toString("base64url") },
+					},
+				}
+				: {}),
 			record: signWakeRecord(
 				images.signing,
 				{ document: channel.id, ...wake },

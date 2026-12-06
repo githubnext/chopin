@@ -1,0 +1,232 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { userAndChannel } from "../storage/contract-support";
+import { MemoryStorage } from "../storage/memory/adapter";
+import {
+	keyVaultWrapper,
+	localWrapper,
+	readSnapshotSecret,
+	snapshotKeyContext,
+	SnapshotKeys,
+	snapshotKeyWrapper,
+} from "./data-keys";
+
+const SECRET = new Uint8Array(32).fill(1);
+const NEXT = new Uint8Array(32).fill(2);
+const KEY = new Uint8Array(32).fill(9);
+
+describe("a local wrapping key", () => {
+	test("opens a data key only for the document, purpose and version it was wrapped for", async () => {
+		let wrapper = localWrapper(SECRET);
+		let context = snapshotKeyContext("doc", "disk", 1);
+		let { wrapperId, wrapped } = await wrapper.wrap(KEY, context);
+		expect(wrapperId).toMatch(/^local:[0-9a-f]{16}$/);
+		expect(Buffer.from(wrapped).includes(Buffer.from(KEY))).toBe(false);
+		expect(await wrapper.unwrap(wrapped, wrapperId, context)).toEqual(KEY);
+		for (
+			let other of [
+				snapshotKeyContext("other", "disk", 1),
+				snapshotKeyContext("doc", "memory", 1),
+				snapshotKeyContext("doc", "disk", 2),
+			]
+		) {
+			await expect(wrapper.unwrap(wrapped, wrapperId, other)).rejects.toThrow(
+				"isn't this document's",
+			);
+		}
+	});
+
+	test("rotates: the next secret opens what the previous one wrapped, and only today's is current", async () => {
+		let context = snapshotKeyContext("doc", "disk", 1);
+		let old = await localWrapper(SECRET).wrap(KEY, context);
+		let rotated = localWrapper(NEXT, [SECRET]);
+		expect(await rotated.unwrap(old.wrapped, old.wrapperId, context)).toEqual(KEY);
+		expect(rotated.current(old.wrapperId)).toBe(false);
+		expect(rotated.current((await rotated.wrap(KEY, context)).wrapperId)).toBe(true);
+		await expect(localWrapper(NEXT).unwrap(old.wrapped, old.wrapperId, context)).rejects.toThrow(
+			"Set SNAPSHOT_PREVIOUS_KEY_FILE",
+		);
+	});
+});
+
+describe("a Key Vault wrapping key", () => {
+	/** A Key Vault key that wraps by returning its input, as RSA-OAEP would hide it. */
+	function vault() {
+		let version = 1;
+		return {
+			id: { url: "https://v.vault.azure.net/keys/k", host: "v.vault.azure.net", name: "k" },
+			rotate: () => void version++,
+			wrap: async (_algorithm: string, key: Uint8Array) => ({
+				keyId: `https://v.vault.azure.net/keys/k/${String(version).padStart(32, "0")}`,
+				value: new Uint8Array(key),
+			}),
+			unwrap: async (_algorithm: string, wrapped: Uint8Array, keyId: string) => ({
+				keyId,
+				value: new Uint8Array(wrapped),
+			}),
+		};
+	}
+
+	test("checks Key Vault gave back this row's key before it is used, and knows a rotated version", async () => {
+		let key = vault();
+		let wrapper = keyVaultWrapper(key as never);
+		let context = snapshotKeyContext("doc", "disk", 1);
+		expect(wrapper.current("anything")).toBeUndefined();
+		let { wrapperId, wrapped } = await wrapper.wrap(KEY, context);
+		expect(await wrapper.unwrap(wrapped, wrapperId, context)).toEqual(KEY);
+		await expect(
+			wrapper.unwrap(wrapped, wrapperId, snapshotKeyContext("other", "disk", 1)),
+		).rejects.toThrow("isn't this document's");
+		expect(wrapper.current(wrapperId)).toBe(true);
+		key.rotate();
+		await wrapper.wrap(KEY, context);
+		expect(wrapper.current(wrapperId)).toBe(false);
+	});
+});
+
+describe("the settings", () => {
+	test("read a 32-byte secret as raw bytes, hex or base64, and refuse anything else with the fix", async () => {
+		let folder = await mkdtemp(join(tmpdir(), "snapshot-secret-"));
+		try {
+			let path = join(folder, "key");
+			for (
+				let written of [
+					Buffer.from(SECRET),
+					Buffer.from(SECRET).toString("hex") + "\n",
+					Buffer.from(SECRET).toString("base64"),
+				]
+			) {
+				await writeFile(path, written);
+				expect(readSnapshotSecret(path, "SNAPSHOT_KEY_FILE")).toEqual(SECRET);
+			}
+			await writeFile(path, "too short");
+			expect(() => readSnapshotSecret(path, "SNAPSHOT_KEY_FILE")).toThrow(
+				"SNAPSHOT_KEY_FILE must hold a 32-byte secret: 32 raw bytes, 64 hex digits, or base64. Make one with: openssl rand -hex 32",
+			);
+			expect(() => readSnapshotSecret(join(folder, "missing"), "SNAPSHOT_KEY_FILE")).toThrow(
+				"SNAPSHOT_KEY_FILE names a file Chopin can't read (ENOENT)",
+			);
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	});
+
+	test("need exactly one wrapping key while encryption is on, and none while it is off", async () => {
+		let folder = await mkdtemp(join(tmpdir(), "snapshot-secret-"));
+		try {
+			let file = join(folder, "key");
+			await writeFile(file, Buffer.from(SECRET).toString("hex"));
+			let vault = "https://v.vault.azure.net/keys/k";
+			expect(snapshotKeyWrapper({})).toBeUndefined();
+			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_FILE: file })).toBeUndefined();
+			expect(() => snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "yes" })).toThrow(
+				"SNAPSHOT_ENCRYPTION must be on or off",
+			);
+			expect(() => snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on" })).toThrow(
+				"set SNAPSHOT_KEY_VAULT_KEY to a Key Vault RSA key, or SNAPSHOT_KEY_FILE",
+			);
+			expect(() =>
+				snapshotKeyWrapper({
+					SNAPSHOT_ENCRYPTION: "on",
+					SNAPSHOT_KEY_FILE: file,
+					SNAPSHOT_KEY_VAULT_KEY: vault,
+				})
+			).toThrow("Set only one of SNAPSHOT_KEY_VAULT_KEY and SNAPSHOT_KEY_FILE");
+			expect(() =>
+				snapshotKeyWrapper({
+					SNAPSHOT_ENCRYPTION: "on",
+					SNAPSHOT_KEY_VAULT_KEY: vault,
+					SNAPSHOT_PREVIOUS_KEY_FILE: file,
+				})
+			).toThrow("a Key Vault key rotates by its versions");
+			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_FILE: file }))
+				.toBeDefined();
+			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: vault }))
+				.toBeDefined();
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	});
+
+	test("refuse a Key Vault key pinned to one version, which a new version would never rotate", () => {
+		let on = (key: string) => () =>
+			snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: key });
+		expect(on(`https://v.vault.azure.net/keys/k/${"a".repeat(32)}`)).toThrow(
+			"SNAPSHOT_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in https://VAULT.vault.azure.net/keys/NAME.",
+		);
+		expect(on("https://v.example.com/keys/k")).toThrow(
+			"SNAPSHOT_KEY_VAULT_KEY must be a Key Vault key identifier without a version, such as https://VAULT.vault.azure.net/keys/NAME",
+		);
+	});
+
+	test("refuse a rotation whose previous secret is the current one, as after overwriting it", async () => {
+		let folder = await mkdtemp(join(tmpdir(), "snapshot-secret-"));
+		try {
+			let file = join(folder, "key");
+			let copy = join(folder, "copy");
+			await writeFile(file, Buffer.from(SECRET).toString("hex"));
+			await writeFile(copy, Buffer.from(SECRET).toString("base64"));
+			for (let previous of [file, copy]) {
+				expect(() =>
+					snapshotKeyWrapper({
+						SNAPSHOT_ENCRYPTION: "on",
+						SNAPSHOT_KEY_FILE: file,
+						SNAPSHOT_PREVIOUS_KEY_FILE: previous,
+					})
+				).toThrow(
+					`SNAPSHOT_PREVIOUS_KEY_FILE holds the same secret as SNAPSHOT_KEY_FILE, so nothing rotates. Set it to the file of the secret you rotate away from: move that secret aside before you make a new one (mv ${file} ${file}.previous), then set SNAPSHOT_PREVIOUS_KEY_FILE=${file}.previous`,
+				);
+			}
+			await writeFile(copy, Buffer.alloc(32, 9).toString("hex"));
+			expect(
+				snapshotKeyWrapper({
+					SNAPSHOT_ENCRYPTION: "on",
+					SNAPSHOT_KEY_FILE: file,
+					SNAPSHOT_PREVIOUS_KEY_FILE: copy,
+				}),
+			).toBeDefined();
+		} finally {
+			await rm(folder, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("documents' data keys", () => {
+	test("are made once per document and purpose, and the same key opens each time", async () => {
+		let storage = new MemoryStorage();
+		let { channelId: document, lease } = await userAndChannel(storage);
+		let keys = new SnapshotKeys(localWrapper(SECRET), storage.machines);
+		let [first, racing] = await Promise.all([
+			keys.key(lease, document, "disk"),
+			keys.key(lease, document, "disk"),
+		]);
+		expect(first.version).toBe(1);
+		expect(racing.key).toEqual(first.key);
+		expect((await keys.key(lease, document, "disk")).key).toEqual(first.key);
+		expect((await keys.key(lease, document, "memory")).key).not.toEqual(first.key);
+		await expect(keys.key(lease, "gone", "disk")).rejects.toThrow("The document is gone");
+	});
+
+	test("move under a rotated wrapping key without changing, and still open there", async () => {
+		let storage = new MemoryStorage();
+		let { channelId: document, lease } = await userAndChannel(storage);
+		let before = await new SnapshotKeys(localWrapper(SECRET), storage.machines).key(
+			lease,
+			document,
+			"disk",
+		);
+		let rotated = new SnapshotKeys(localWrapper(NEXT, [SECRET]), storage.machines);
+		expect(await rotated.rewrap(lease)).toBe(1);
+		expect(await rotated.rewrap(lease)).toBe(0);
+		let kept = (await storage.machines.snapshotKey(document, "disk"))!;
+		expect(localWrapper(NEXT).current(kept.wrapperId)).toBe(true);
+		expect(
+			(await new SnapshotKeys(localWrapper(NEXT), storage.machines).key(lease, document, "disk"))
+				.key,
+		)
+			.toEqual(before.key);
+	});
+});

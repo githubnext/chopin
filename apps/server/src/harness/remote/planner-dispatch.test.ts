@@ -15,6 +15,7 @@ import {
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
@@ -46,6 +47,12 @@ import { MachinePlanners } from "./machine-planners";
 import { RepositoryStores } from "../../machine-store/repositories";
 import { fakeAzure, fakeSnapshotStore } from "../../snapshot-store/fake-azure.test-fixtures";
 import { SnapshotStore } from "../../snapshot-store/store";
+import {
+	localWrapper,
+	snapshotKeyContext,
+	SnapshotKeys,
+	type SnapshotKeyWrapper,
+} from "../../snapshot-store/data-keys";
 import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
 import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
@@ -71,6 +78,8 @@ import type { NewDocumentDeps } from "../../agent/new-documents";
 const CONNECTOR = {
 	[CONNECTOR_VERSION_HEADER]: "dev",
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+	// It keeps Chopin's snapshot keys in memory alone, as a pool machine with no swap on says.
+	[CONNECTOR_SNAPSHOT_KEYS_HEADER]: "memory",
 	...MICROVMS,
 };
 
@@ -117,6 +126,7 @@ async function dispatchServer(
 		revalidateMs,
 		encryptionKey,
 		snapshotStore,
+		snapshotKeyWrapper,
 		snapshotImages,
 		snapshotHelper = true,
 		snapshotBase = true,
@@ -144,6 +154,8 @@ async function dispatchServer(
 		encryptionKey?: Uint8Array;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
+		/** What wraps documents' snapshot data keys (SNAPSHOT_ENCRYPTION=on). */
+		snapshotKeyWrapper?: SnapshotKeyWrapper;
 		snapshotImages?: AuthConfig["snapshotImages"];
 		snapshotHelper?: boolean;
 		snapshotBase?: boolean;
@@ -255,6 +267,9 @@ async function dispatchServer(
 				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
 				...stores ? { repositoryStores: stores } : {},
 				...snapshotStore ? { snapshotStore } : {},
+				...snapshotKeyWrapper
+					? { snapshotKeys: new SnapshotKeys(snapshotKeyWrapper, storage.machines) }
+					: {},
 				attachments: () => server.attachments,
 				documentFocused: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -3108,6 +3123,177 @@ describe("the pool", () => {
 		let blocked = await grant(second);
 		expect(blocked.status).toBe(409);
 		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("hands a wake its document's disk key with SNAPSHOT_ENCRYPTION=on, the same key each wake, and no other document's", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, send, storage, channel } = world;
+		await world.visit();
+		await first.poll([]);
+		let wake = async (machine: typeof first) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: machine.token,
+				headers: CONNECTOR,
+				body: { planner: await machine.credential() },
+			})).json();
+		let answer = await wake(first);
+		expect(answer.encryption).toEqual({ disk: { version: 1, key: expect.any(String) } });
+		let key = Buffer.from(answer.encryption.disk.key, "base64url");
+		expect(key).toHaveLength(32);
+		expect((await wake(first)).encryption.disk.key).toBe(answer.encryption.disk.key);
+		// Storage keeps it only wrapped, and bound to this document.
+		let kept = (await storage.machines.snapshotKey(channel.id, "disk"))!;
+		expect(Buffer.from(kept.wrapped).includes(key)).toBe(false);
+		await expect(
+			localWrapper(new Uint8Array(32).fill(7)).unwrap(
+				kept.wrapped,
+				kept.wrapperId,
+				snapshotKeyContext("other-document", "disk", 1),
+			),
+		).rejects.toThrow("isn't this document's");
+	});
+
+	it("never logs a document's disk key, and answers none where Key Vault fails or a later check refuses the wake", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let failing = false;
+		let opened: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (failing) throw new Error("Key Vault refused to unwrap a key (403 Forbidden)");
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { first, send } = world;
+		let logged: string[] = [];
+		let spies = (["log", "info", "warn", "error"] as const).map(level =>
+			spyOn(console, level).mockImplementation((...words: unknown[]) => {
+				logged.push(words.map(String).join(" "));
+			})
+		);
+		try {
+			await world.visit();
+			await first.poll([]);
+			let wake = async () =>
+				send("/api/connector/snapshot-store", {
+					bearer: first.token,
+					headers: CONNECTOR,
+					body: { planner: await first.credential() },
+				});
+			let key = (await (await wake()).json()).encryption.disk.key as string;
+			failing = true;
+			let unavailable = await wake();
+			let said = await unavailable.text();
+			expect([unavailable.status, JSON.parse(said).error]).toEqual([
+				503,
+				"snapshot-keys-unavailable",
+			]);
+			expect(unavailable.headers.get("retry-after")).toBe("30");
+			// A check after the key opened refuses the wake: an operator revokes the machine meanwhile.
+			failing = false;
+			opened = async () => {
+				opened = undefined;
+				expect(
+					(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} }))
+						.status,
+				).toBe(200);
+			};
+			let refused = await wake();
+			let refusal = await refused.text();
+			expect(refused.status).toBeGreaterThanOrEqual(400);
+			for (let text of [said, refusal, ...logged]) {
+				expect(text).not.toContain(key);
+				expect(text).not.toContain("encryption");
+			}
+		} finally {
+			for (let spy of spies) spy.mockRestore();
+		}
+	});
+
+	it("hands no key to a wake whose machine doesn't say it keeps keys in memory alone, and the Planner waits", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let unwrapped = 0;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					unwrapped++;
+					return await local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { first, send } = world;
+		await world.visit();
+		await first.poll([]);
+		let wake = async (headers: Record<string, string>) =>
+			send("/api/connector/snapshot-store", {
+				bearer: first.token,
+				headers,
+				body: { planner: await first.credential() },
+			});
+		let unfit = await wake({ ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" });
+		expect([unfit.status, await unfit.json()]).toEqual([409, {
+			error: "snapshot-keys-unfit",
+			message:
+				"This pool machine doesn't keep Chopin's encryption keys in memory alone: its swap is on, it has no private folder in memory to hand them over in, or its snapshot engine can't read them from files. Chopin hands it no key.",
+		}]);
+		expect(unwrapped).toBe(0);
+		let fit = await wake(CONNECTOR);
+		expect([fit.status, typeof (await fit.json()).encryption.disk.key]).toEqual([200, "string"]);
+		expect(unwrapped).toBeGreaterThan(0);
+	});
+
+	it("hands out no key where storage withdraws the Planner's credential while the key opens", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let opened: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { first, send, storage } = world;
+		await world.visit();
+		await first.poll([]);
+		let planner = await first.credential();
+		// Withdrawn in storage alone while Key Vault answers: this server's runner still holds the Planner.
+		opened = async () => {
+			opened = undefined;
+			expect(await storage.plannerCredentials.delete(credentialDigest(planner))).toBe(true);
+		};
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner },
+		});
+		let said = await wake.json();
+		expect(opened).toBeUndefined();
+		expect([wake.status >= 400, said.error, said.encryption]).toEqual([
+			true,
+			"credential-invalid",
+			undefined,
+		]);
 	});
 
 	it("hands out no wake whose Planner credential storage's clock says is ending, whatever this server's clock says", async () => {
