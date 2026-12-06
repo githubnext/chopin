@@ -100,7 +100,7 @@ Keep these additional schema details in mind:
 
 ## Checkpoints, recovery, archival, and deletion
 
-- **Checkpointing:** Atomically replaces the prior checkpoint and deletes covered `channel_updates` rows without pruning `channel_operations`, `channel_events`, or MCP replay records. `document_versions` records editing sessions separately outside the commit critical path (10-minute same-author session window; `version-summary@1` writes summaries lazily when someone opens **History**).
+- **Checkpointing:** Atomically replaces the prior checkpoint and deletes covered `channel_updates` rows without pruning `channel_operations`, `channel_events`, or MCP replay records. Every acknowledged update is already in `channel_updates`, so a document being edited is checkpointed only once edits pause for 2 seconds, once its oldest uncovered update is 30 seconds old, or once 100 updates follow its checkpoint; closing a document or handing it to another process checkpoints it too. `document_versions` records editing sessions separately outside the commit critical path (10-minute same-author session window; `version-summary@1` writes summaries lazily when someone opens **History**).
 - **Recovery:** Opening a document reads metadata, sidecar, checkpoint, updates, events, and Planner state in one `REPEATABLE READ` snapshot, loading `chat_entries` in parallel while restoring Yjs and MDX so `plan:open` responds quickly.
 - **Archival and deletion:** Archiving is reversible and idempotent. Deleting a top-level document permanently removes it and all child documents in one fenced transaction (clearing `ON DELETE RESTRICT` research and investigation links first, then cascading all rows). Deleted IDs stay cached in memory for 10 minutes for idempotency.
 
