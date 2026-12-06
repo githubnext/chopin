@@ -9120,14 +9120,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * said (or storage, while it is away); not for a document gone.
 	 */
 	async function runnerCovers(machineId: string, documentId: string, reads?: SettleReads) {
-		let capabilities = connections.newest(machineId)?.about?.capabilities
-			?? (await auth.storage.machines.get(machineId))?.capabilities;
-		let covers = (channel: ChannelRecord | undefined) =>
-			!!channel && !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
+		// The machine's capabilities as they are once the channel is in hand, whichever read it was.
+		let covers = async (channel: ChannelRecord | undefined) => {
+			let capabilities = connections.newest(machineId)?.about?.capabilities
+				?? (await auth.storage.machines.get(machineId))?.capabilities;
+			return !!channel
+				&& !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
+		};
 		// The settle's read says yes for most runners. A no closes the runner, which can't be undone,
-		// and the document's needs may have changed since the settle read them: storage says so first.
-		if (reads && covers(await reads.channel(documentId))) return true;
-		return covers(await auth.storage.channels.get(documentId));
+		// and the document's needs may have changed since the settle read them: storage says so first,
+		// then the machine's capabilities, read after it, as a reconnect may have changed them meanwhile.
+		if (reads && await covers(await reads.channel(documentId))) return true;
+		return await covers(await auth.storage.channels.get(documentId));
 	}
 	/** A pool machine's runner as this process holds it now, for the credential gate. */
 	function runnerState(machineId: string): RunnerState {
