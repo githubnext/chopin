@@ -15,11 +15,13 @@ import {
 import { runnerKey } from "../experiments/runner-key";
 import { storedMachineMay } from "../testing/machine-may";
 import { StorageError } from "../storage/errors";
+import { WriterLease } from "../storage/writer-lease";
 import { UNWRAPPED_FOR_MS } from "../auth/sealing";
 import { MachineStoreRefusal } from "./server";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
 import type { CredentialVault } from "../auth/sealing";
+import type { LeaseStore } from "../storage/port";
 
 const KEY = new Uint8Array(32).fill(7);
 const MINUTE = 60_000;
@@ -41,6 +43,7 @@ async function setup() {
 	let unknown = new Set<string>();
 	let lease = await testLease(storage);
 	let stores = new RepositoryStores({
+		writer: () => true,
 		storage,
 		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
@@ -417,6 +420,7 @@ describe("repository database logins", () => {
 		/** A server process: each keeps the data keys it unwrapped, so each new one asks Key Vault. */
 		let process = () =>
 			new RepositoryStores({
+				writer: () => true,
 				storage,
 				lease: () => lease,
 				machineMay: storedMachineMay(storage.machines),
@@ -446,15 +450,19 @@ describe("repository database logins", () => {
 		expect([again.login, again.password]).toEqual([first.login, first.password]);
 	});
 
-	test("set nothing on the database server once this process lost the writer lease while the login was read again", async () => {
+	test("set nothing on the database server once this process's writer lease was stopped while the login was read again, its lease still in hand", async () => {
 		let { storage, server, paired, launch, now, lease } = await setup();
-		let held = { now: true };
+		let writer = new WriterLease(
+			{ renew: async () => undefined } as unknown as LeaseStore,
+			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 1_000, retryMs: 60_000 },
+			() => {},
+		);
+		writer.hold(lease);
 		let stores = new RepositoryStores({
 			storage,
-			lease: () => {
-				if (!held.now) throw new Error("storage writer lease is unavailable");
-				return lease;
-			},
+			// What production passes: the lease held, still in hand after a stop, and whether it holds.
+			lease: () => writer.held!,
+			writer: () => writer.holds(),
 			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
@@ -467,11 +475,12 @@ describe("repository database logins", () => {
 		let get = logins.get.bind(logins);
 		logins.get = async role => {
 			let found = await get(role);
-			// The next writer takes over during the last read before the server would be asked.
-			if (server.calls.some(call => call.startsWith("repository"))) held.now = false;
+			// The process stops its writer lease during the last read before the server is asked.
+			if (server.calls.some(call => call.startsWith("repository"))) await writer.stop();
 			return found;
 		};
 		await expect(stores.open(planner)).rejects.toThrow("changed; try again");
+		expect(writer.held).toBeDefined();
 		expect(server.calls.filter(call => call.startsWith("login"))).toEqual([]);
 	});
 
@@ -484,6 +493,7 @@ describe("repository database logins", () => {
 		// Chopin was away past the login's deadline, and has just started again.
 		advance(REPOSITORY_LOGIN_MS.planner + MINUTE);
 		let restarted = new RepositoryStores({
+			writer: () => true,
 			storage,
 			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
@@ -602,6 +612,7 @@ describe("repository database logins", () => {
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
 		let other = new RepositoryStores({
+			writer: () => true,
 			storage,
 			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
@@ -640,6 +651,7 @@ describe("repository database logins", () => {
 		// Another Chopin process withdraws the Planner while this ask, its login renewed, makes the
 		// role again on the server.
 		let other = new RepositoryStores({
+			writer: () => true,
 			storage,
 			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),
@@ -672,6 +684,7 @@ describe("repository database logins", () => {
 		let held = await stores.open(planner);
 		// Another Chopin process, as around a restart.
 		let other = new RepositoryStores({
+			writer: () => true,
 			storage,
 			lease: () => lease,
 			machineMay: storedMachineMay(storage.machines),

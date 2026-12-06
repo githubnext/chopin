@@ -8881,6 +8881,7 @@ async function repositoryStoreSetup() {
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let server = new FakeMachineStoreServer();
 	let repositoryStores = new RepositoryStores({
+		writer: () => true,
 		storage,
 		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),
@@ -8991,6 +8992,7 @@ test("a run's login ask checks again, as it acts, that its run is still on the m
 	let repositoryStores = new Watched({
 		storage,
 		lease: () => lease,
+		writer: () => true,
 		machineMay: storedMachineMay(storage.machines),
 		server: new FakeMachineStoreServer(),
 		key: new Uint8Array(32).fill(6),
@@ -9052,6 +9054,7 @@ async function runLoginAsk(
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let server = new FakeMachineStoreServer();
 	let repositoryStores = new RepositoryStores({
+		writer: () => true,
 		storage,
 		lease: () => lease,
 		machineMay: storedMachineMay(storage.machines),

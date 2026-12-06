@@ -5,11 +5,13 @@ import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
 import { CredentialKeyUnavailable } from "./sealing";
+import { WriterLease } from "../storage/writer-lease";
 import { AuthorizationEnded, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
 import type { CredentialVault } from "./sealing";
+import type { LeaseStore } from "../storage/port";
 
 let persistence = {
 	key: new Uint8Array(32).fill(7),
@@ -2561,5 +2563,36 @@ describe("a login sealed under Key Vault", () => {
 		expect((await resolving)?.access.token).toBe("ghu_phone");
 		expect(asked).toBe(0);
 		expect(await github.checkToken("ghu_phone")).toBe(true);
+	});
+
+	it("serves no request from a departing writer's memory once the next writer ended the login", async () => {
+		let { storage, issued, request, clock } = await fixture();
+		let lease = {
+			name: "chopin:writer",
+			holder: "leaving",
+			token: "t1",
+			expiresAt: new Date(clock().getTime() + 60_000),
+		};
+		let leaseOf = new WriterLease(
+			{ renew: async () => undefined } as unknown as LeaseStore,
+			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 1_000, retryMs: 60_000 },
+			() => {},
+		);
+		leaseOf.hold(lease as never);
+		let leaving = new Sessions(storage, true, clock, {
+			persistence,
+			writer: () => leaseOf.holds(),
+		});
+		expect((await leaving.authenticate(request))?.user.id).toBe("U_test");
+		// The process stops; the next writer signs the login out and deletes it.
+		await leaving.stopRefreshing();
+		await leaseOf.stop();
+		let taking = new Sessions(storage, true, clock, { persistence });
+		expect(await taking.restoreSealed()).toBe(1);
+		await taking.end(issued.id);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		// The leaving process still has it in memory, and serves it to nobody.
+		expect(await leaving.authenticate(request)).toBeUndefined();
+		expect(await leaving.forUser("U_test")).toBeUndefined();
 	});
 });

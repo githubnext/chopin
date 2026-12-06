@@ -419,6 +419,7 @@ let repositoryStores = machineStoreServer
 		server: machineStoreServer,
 		key: config.auth.encryptionKey,
 		...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
+		writer: () => writerLease.holds(),
 		clock: () => new Date(),
 		machineMay,
 		live: async record => {

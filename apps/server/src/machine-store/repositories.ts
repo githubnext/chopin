@@ -57,6 +57,11 @@ type Options = {
 	key: Uint8Array;
 	/** The Key Vault key launches' database passwords are sealed under (CREDENTIAL_KEY_VAULT_KEY). */
 	vault?: CredentialVault;
+	/**
+	 * Whether this process holds the writer lease now, not only a lease it could still present:
+	 * checked right before a login is set on the database server.
+	 */
+	writer: () => boolean;
 	clock: () => Date;
 	/**
 	 * Whether the launch a login is for still is: false ends it, and undefined, which a server that
@@ -288,12 +293,7 @@ export class RepositoryStores {
 
 	/** Whether this process still holds the writer lease. */
 	#holdsLease(): boolean {
-		try {
-			this.#options.lease();
-			return true;
-		} catch {
-			return false;
-		}
+		return this.#options.writer();
 	}
 
 	async #password(record: StoredRepositoryLogin): Promise<string> {
