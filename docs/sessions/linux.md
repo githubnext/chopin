@@ -4,6 +4,8 @@ This guide explains how `chopin` isolates every launch on a Linux x86_64 pool VM
 
 On a Linux pool VM (x86_64), `chopin` runs every Planner, build, investigation, and startup check inside its own **MXC sandbox**. MXC's `lxc-exec` (from pinned `@microsoft/mxc-sdk` `1.1.0`, SHA-256 verified) runs each launch under `bubblewrap` with its own mount, process, inter-process communication (IPC), hostname, and network namespaces. No hardware virtualization is required, and there is no unsandboxed fallback.
 
+On a pool VM whose image supports it, `chopin` runs each Planner in a virtual machine of its own instead of an MXC sandbox, and keeps its whole machine from one wake to the next. See [Planners in their own virtual machines](#planners-in-their-own-virtual-machines).
+
 ## What a launch gets
 
 Every Linux sandbox launch receives these isolated filesystem, network, capability, and tool boundaries (where `BASE_DIR` is the connector's state directory, `LAUNCH_ID` is the launch identifier, `DOCUMENT_ID` is the document UUID, and `KEY` is the tool recipe hash):
@@ -160,9 +162,56 @@ Linux MXC sandboxes have these architectural boundaries:
 - **x86_64 only:** Tools run on pinned x86_64 Node.js; Arm64 Linux VMs are refused.
 - **Proxy-aware tools only:** Tools that ignore `HTTP_PROXY` and `HTTPS_PROXY` can't reach the network.
 
+## Planners in their own virtual machines
+
+On a pool VM whose image supports it, `chopin` runs each Planner in a virtual machine of its own, booted by Cloud Hypervisor under KVM. The connector reports `chopin-connector-sandbox: vm`, and Chopin describes the machine as "Each agent in its own virtual machine, with its own disk, memory and network".
+
+Inside its virtual machine the Planner is root: it can install system packages, change system settings, and run Docker. What keeps it in is the boundary of the virtual machine, not a shared kernel. The host never reads the virtual machine's file system: it copies, checks, and saves the disk as bytes. The guest has no gateway and no DNS server, so it reaches the network only through `chopin`'s proxy. For how the host and the guest talk, see [Guest protocol for Planner virtual machines](guest-protocol.md).
+
+### What a wake keeps
+
+When a Planner goes to sleep, `chopin` saves its whole virtual machine: its disk, and its memory and processor state, all from one instant. When the Planner wakes:
+
+- **Every file on its disk is there:** the packages it installed, its settings under `/etc`, its Docker images, containers, and volumes, the services it set up, and the users it added.
+- **Its programs keep running:** when it wakes from the save it took as it went to sleep, the same programs run on with the same process IDs and memory, so a development server or a file watcher continues where it stopped. `chopin` loads the saved memory in full before the Planner continues, so its first turns run at full speed.
+- **Its clock is right:** the guest's clock is set when it resumes.
+
+These don't survive a wake:
+
+- **Connections to other machines:** a connection the Planner held open to another machine is closed. Programs that listen keep listening, so clients connect again. Connections inside the virtual machine, to `localhost`, survive.
+- **Credentials from before the sleep:** each wake gets new ones.
+- **Random state a program keeps for itself:** the guest's kernel reseeds its random number generator at every wake, so `/dev/urandom` gives fresh values. A program that keeps its own random state, as Node.js and OpenSSL do, keeps it across the sleep.
+
+### When a Planner starts from its disk
+
+A program that resumes from the same saved memory twice can repeat random values it already used, such as a key, a token, or a nonce. So a Planner resumes its running programs only from the save it took as it went to sleep, and only once. Otherwise it starts from its disk: every file is there, and its programs start again. That happens when:
+
+- It starts for the first time, from its repository's base.
+- Its machine was lost, and its last save was taken at the end of a turn, while it kept running.
+- A wake failed, and Chopin tries it again.
+- Someone restores one of its saved points.
+- It wakes on a machine that differs from the one it slept on, for example in its processor profile or its hypervisor version.
+- Chopin can't confirm within 30 seconds that the machine it slept on no longer holds working credentials.
+- Its saved memory can't be verified or opened.
+
+A copy of a document always starts from the copied disk: its virtual machine boots, takes a host name, machine ID, and SSH host keys of its own before it reaches the network, and keeps none of the original's running programs. A Planner's memory never moves to another document. When a Planner wakes without its running programs, Chat says so and why.
+
+### How a save stays durable
+
+The guest's root file system sends its disk no cache flushes (`barrier=0`). A save is the point a Planner's work becomes durable: it captures everything the guest wrote, flushed or not, and it counts once `chopin` has uploaded it and Chopin has recorded it as the document's newest generation. If the pool VM fails, the Planner loses what it wrote after its last recorded save, with flushes or without.
+
+### How a repository's base is built
+
+On a pool VM that runs Planners in virtual machines, `chopin` builds each repository's base inside a guest booted from the pool image's prepared guest disk:
+
+1. The guest clones the repository. Its GitHub token is read only by the credential helper the step names, so it never reaches the guest's disk, and `chopin` revokes it at GitHub right after the clone, before any of the repository's code runs.
+2. The repository's setup runs as root in the guest.
+3. A setup that succeeds ends with `fstrim -a` and `sync`, so the saved disk holds no freed blocks.
+4. The guest stops before its disk is taken, and the publish reads the whole base for the token before anything is stored.
+
 ## Implementation files
 
-The following table lists the Linux MXC sandbox implementation and verification files:
+The following table lists the implementation and verification files for Linux pool launches:
 
 | File                                                       | Responsibility                                                                                   |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -173,3 +222,6 @@ The following table lists the Linux MXC sandbox implementation and verification 
 | `apps/connector/src/guest-bridge.ts`, `bridge.ts`          | Run stdio MCP bridge inside launches (bundle mounted read-only)                                  |
 | `apps/connector/src/resources.ts`                          | Pool sizing, FIFO admission, `systemd` cgroup v2 caps                                            |
 | `apps/connector/src/mxc-vm.test.ts`                        | Real-host MXC verification (`CHOPIN_MXC_REQUIRED=1`)                                             |
+| `apps/connector/src/vm-session.ts`, `vm-launch.ts`         | A Planner's guest machine: started through the pool image helper, its launches, attached again   |
+| `apps/connector/src/guest-channel.ts`, `guest-protocol.ts` | The host's side of the guest protocol                                                            |
+| `apps/connector/src/guest-base-build.ts`                   | Building a repository's base inside a guest                                                      |
