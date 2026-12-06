@@ -692,8 +692,10 @@ export function oauthContract(name: string, factory: StorageFactory) {
 			let storage = await openedStorage(factory);
 			try {
 				let client = app().id;
-				// Far in the future, and apart from any earlier run's: no other request is still waiting then.
-				let from = later(3_650 * DAY + (Date.now() % 10_000_000) * 20 * MINUTE);
+				// Every request not expired counts, whenever it began: a database an earlier run used is
+				// first swept of everything, so no request of that run is still waiting then.
+				await storage.oauth.sweep(new Date(8_000_000_000_000_000));
+				let from = later(3_650 * DAY);
 				let first = deviceRequest(client, from);
 				expect(await storage.oauth.startDevice(first, 2)).toBe(true);
 				await expect(
@@ -725,6 +727,16 @@ export function oauthContract(name: string, factory: StorageFactory) {
 					),
 				);
 				expect(started.filter(Boolean)).toHaveLength(3);
+				// Requests can reach storage in another order than they began: one begun later and
+				// stored first counts against one begun before it.
+				let reversed = new Date(crowded.getTime() + 24 * 60 * MINUTE);
+				expect(
+					await storage.oauth.startDevice(
+						deviceRequest(client, new Date(reversed.getTime() + MINUTE)),
+						1,
+					),
+				).toBe(true);
+				expect(await storage.oauth.startDevice(deviceRequest(client, reversed), 1)).toBe(false);
 			} finally {
 				await storage.close();
 			}

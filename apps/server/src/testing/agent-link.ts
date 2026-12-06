@@ -278,6 +278,7 @@ export function linkServer(
 		sharedSetup?: false;
 		granted?: AgentHooks["granted"];
 		gateTimeoutMs?: number;
+		pendingTimeoutMs?: number;
 	} = {},
 ) {
 	let links: AgentLink[] = [];
@@ -322,6 +323,9 @@ export function linkServer(
 					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
 					...(holds.granted ? { granted: holds.granted } : {}),
 					...(holds.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: holds.gateTimeoutMs }),
+					...(holds.pendingTimeoutMs === undefined
+						? {}
+						: { pendingTimeoutMs: holds.pendingTimeoutMs }),
 					...(holds.sessionHeldRetryMs === undefined
 						? {}
 						: { sessionHeldRetryMs: holds.sessionHeldRetryMs }),

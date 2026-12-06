@@ -50,7 +50,7 @@ import type { ServerWebSocket } from "bun";
 import type { HostedAuth } from "../../auth/routes";
 import type { GitHubUser } from "../../github/client";
 import type { HostedCaller } from "../../mcp/hosted";
-import type { PlannerAttachments } from "./attachments";
+import type { AttachRefusal, PlannerAttachments } from "./attachments";
 import type {
 	AttachOutcome,
 	LinkAi,
@@ -194,6 +194,8 @@ export type AgentHooks = {
 	granted?: GrantedLinks;
 	/** How long a check of a frame's grant may take (`LinkOptions.gateTimeoutMs`); tests shorten it. */
 	gateTimeoutMs?: number;
+	/** How long a takeover or a resume may keep frames waiting (`LinkOptions.pendingTimeoutMs`). */
+	pendingTimeoutMs?: number;
 };
 
 /**
@@ -469,7 +471,7 @@ export function agentLink(
 		return true;
 	}
 	/** An attach, or a takeover, by a caller whose grant ended: refused, nothing taken. */
-	async function ended(): Promise<AttachOutcome | undefined> {
+	async function ended(): Promise<AttachRefusal | undefined> {
 		try {
 			if (await granted(true)) return undefined;
 		} catch (err) {
@@ -536,6 +538,8 @@ export function agentLink(
 			...(login
 				? { login, machine: machine!.machine.label, machineId: machine!.machine.id }
 				: {}),
+			// The grant is read again in the document's queue, last before this link takes it.
+			...(grant ? { authority: ended } : {}),
 		}, link);
 		if (!granted.ok) return granted;
 		let document = { id: channel.id, title: channel.title, repository: fullName, url };
@@ -611,6 +615,7 @@ export function agentLink(
 		// the next tool call or question, not only the next turn.
 		...(grant ? { gate: () => granted(false) } : {}),
 		...(hooks.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: hooks.gateTimeoutMs }),
+		...(hooks.pendingTimeoutMs === undefined ? {} : { pendingTimeoutMs: hooks.pendingTimeoutMs }),
 		turnHeld: async start =>
 			channelId === undefined ? undefined : await hooks.turnHeld?.(channelId, start),
 		flushed: (turn, flushed) => {
