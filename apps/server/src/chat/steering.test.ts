@@ -494,6 +494,26 @@ test("a message the machine says never reached its turn, which had ended, runs a
 	expect(h.prompts).toHaveLength(2);
 });
 
+test("a message the machine refused unread is not run for a sender who can no longer edit the document, and Chat says it was not read", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	h.context.chat.agent!.steer = async () => {
+		// The machine's answer is slow: the turn ends meanwhile, and the sender loses write access.
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		h.context.writes = async () => false;
+		throw new SteerUnsent("The turn has ended.");
+	};
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("bo"), ask);
+	await until(() => h.chat.entries.some(entry => /did not read @bo's message/.test(entry.text)));
+	await until(() => !h.chat.busy);
+	await Bun.sleep(10);
+	expect(h.prompts).toHaveLength(1);
+	expect(entryOf(h, ask).unconfirmed).toBeUndefined();
+});
+
 test("an idle Chat starts a turn for the message, as it always did, and nothing is steered", async () => {
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin draft it"));
