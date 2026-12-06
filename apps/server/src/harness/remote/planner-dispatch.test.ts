@@ -3482,6 +3482,71 @@ describe("the pool", () => {
 		).toBe("consumed before");
 	});
 
+	for (
+		let [what, change] of [
+			[
+				"its Planner's credential is withdrawn",
+				({ storage }: Awaited<ReturnType<typeof pooled>>, credential: string) =>
+					storage.plannerCredentials.delete(credentialDigest(credential)),
+			],
+			[
+				"its document's Planner is reset",
+				({ storage, channel }: Awaited<ReturnType<typeof pooled>>) =>
+					storage.channels.markPlannerReset(channel.id, new Date(Date.now() + 1_000)),
+			],
+		] as const
+	) {
+		it(`hands out no memory key, and keeps the image consumed, when ${what} while the image's key is opened`, async () => {
+			let store = fakeSnapshotStore();
+			let local = localWrapper(new Uint8Array(32).fill(7));
+			let opening: (() => Promise<unknown>) | undefined;
+			let world = await pooled(undefined, {
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: store,
+				snapshotKeyWrapper: {
+					...local,
+					unwrap: async (wrapped, wrapperId, context) => {
+						if (context.includes("\0memory\0")) await opening?.();
+						return local.unwrap(wrapped, wrapperId, context);
+					},
+				},
+			});
+			let { second, send, storage, channel } = world;
+			await savePoolImage(world, store.objects);
+			await second.poll([]);
+			await withMemory(world);
+			let credential = await second.credential();
+			opening = async () => {
+				opening = undefined;
+				// The image's key is the wake's last key to open: what the recipient may have still counts after it.
+				await change(world, credential);
+			};
+			let refused = await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: { planner: credential, runner: MEMORY_RUNNER },
+			});
+			expect(opening).toBeUndefined();
+			expect(refused.status).toBeGreaterThanOrEqual(400);
+			let said = await refused.text();
+			expect(JSON.parse(said).error).toBe("credential-invalid");
+			expect(said).not.toContain("memory");
+			let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+			expect(
+				await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+					result: "no write",
+					consume: {
+						digest: "6".repeat(64),
+						machineId: "M_x",
+						keyVersion: 1,
+						signer: "M_x",
+						consumed: made => made ? "consumed" : "consumed before",
+					},
+				})),
+			).toBe("consumed before");
+		});
+	}
+
 	it("resumes nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));

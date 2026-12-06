@@ -6273,32 +6273,36 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		if (!grants) return snapshotStoreUnavailable();
 		// Withdrawn, archived, moved or no longer this runner's while Azure answered: nothing is handed
-		// out. In one read: the machine's token, the Planner's credential, and its document's archive
-		// and reset.
+		// out.
 		let now = await held();
 		if (now.channel.id !== channel.id) {
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
-		let standing = await auth.storage.plannerCredentials.standing(
-			credentialDigest(planner),
-			machine.tokenHash,
-			new Date(),
-		);
-		if (standing && !standing.machineHolds) fail("machine-revoked");
-		if (
-			!standing || standing.credential.machineId !== machine.id
-			|| standing.credential.channelId !== channel.id
-			|| !sameToken(machine, standing.credential.machineTokenHash)
-		) {
-			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
-		}
-		if (!standing.document || standing.document.archivedAt) {
-			fail("credential-invalid", "That Planner's document is archived or gone.");
-		}
-		// Reset meanwhile: the chain read before belongs to the files the reset let go.
-		if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
-			fail("credential-invalid", "This document's Planner was reset; ask again.");
-		}
+		// In one read: the machine's token, the Planner's credential, and its document's archive and reset. Read
+		// before the wake's write, and again after its last key operation.
+		let standingHolds = async () => {
+			let standing = await auth.storage.plannerCredentials.standing(
+				credentialDigest(planner),
+				machine.tokenHash,
+				new Date(),
+			);
+			if (standing && !standing.machineHolds) fail("machine-revoked");
+			if (
+				!standing || standing.credential.machineId !== machine.id
+				|| standing.credential.channelId !== channel.id
+				|| !sameToken(machine, standing.credential.machineTokenHash)
+			) {
+				fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+			}
+			if (!standing.document || standing.document.archivedAt) {
+				fail("credential-invalid", "That Planner's document is archived or gone.");
+			}
+			// Reset meanwhile: the chain read before belongs to the files the reset let go.
+			if (`planner-${standing.document.plannerResetAt?.getTime() ?? 0}` !== selected.chain) {
+				fail("credential-invalid", "This document's Planner was reset; ask again.");
+			}
+		};
+		await standingHolds();
 		// When the Planner's credential ends, as storage's clock read it with the wake's locks held, on
 		// this process's monotonic clock (`SnapshotView.credentialEnds`): what the last check before the
 		// answer reads.
@@ -6377,10 +6381,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				return unavailable;
 			}
 		}
-		// The memory image this wake consumed, with its key: opened here, after every check of the
-		// machine, its lease and its Planner's credential, and handed out with the answer alone. An image
-		// consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next
-		// wake boots the disk, never the image again.
 		// A runner that can save memory gets its lease's own memory key version, for its one sleep checkpoint.
 		let writeKey: SnapshotDataKey | undefined;
 		if (runner && options.snapshotKeys) {
@@ -6394,9 +6394,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					return undefined;
 				});
 		}
-		// After every other wait, the image's key opened and its signer read again: nothing is awaited between them and
-		// the checks below.
+		// The memory image this wake consumed, with its key, opened here and handed out with the answer alone. An
+		// image consumed whose key can't be handed out, or that a later check refuses, stays consumed: the next wake
+		// boots the disk, never the image again.
 		let memory = await memoryKey(channel.id, wake.memory);
+		// After the last key operation, in one wait, the recipient's standing and the image's signer, read again:
+		// nothing is awaited between them and the answer. An operator who revoked the signer since the wake's write
+		// keeps its image from being resumed.
+		let [, signer] = await Promise.all([
+			standingHolds(),
+			wake.memory?.resume === "memory"
+				? auth.storage.machines.get(wake.memory.signer).catch(() => undefined)
+				: undefined,
+		]);
+		if (memory?.resume === "memory" && (!signer || signer.snapshotSignerRevokedAt)) {
+			memory = { resume: "disk", reason: { code: "quarantined" } };
+		}
 		// A runner this server found gone or let go of meanwhile gives nothing more: its state here is
 		// read again, with no wait, as `machineMay` reads it.
 		if (
@@ -6510,12 +6523,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 		}
 		if (!key) return { resume: "disk", reason: { code: "keys-unavailable" } };
-		// The machine whose helper signed the image, read again now that its key is open: an operator who revoked
-		// it since the wake's write keeps its image from being resumed, which stays consumed.
-		let signer = await auth.storage.machines.get(decided.signer).catch(() => undefined);
-		if (!signer || signer.snapshotSignerRevokedAt) {
-			return { resume: "disk", reason: { code: "quarantined" } };
-		}
 		return {
 			resume: "memory",
 			key,
