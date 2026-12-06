@@ -249,7 +249,10 @@ type Persistence = Backend & {
 	pendingChannel?: ChannelRecord;
 	revision: number;
 	sequence: number;
+	/** The text of what storage holds of the sidecar (`sidecarKey`), to spot a save that changes nothing. */
 	lastSidecar: string;
+	/** The Chat storage holds, which a document edit's commit keeps (`commit`); unknown until it is read. */
+	storedChat?: ChatPart;
 	checkpointTimer: ReturnType<typeof setTimeout> | undefined;
 	committedEpoch: string;
 	committedSource: string;
@@ -284,7 +287,12 @@ type Captured = {
 	sourceHash: string;
 	document: Uint8Array;
 	sidecar: JsonValue;
+	/** `sidecarKey` of `sidecar`. */
 	sidecarText: string;
+	/** `sidecar`'s Chat. */
+	chat: ChatPart;
+	/** `chat` is the Chat storage holds, which the commit keeps (`CommitChannel.transcriptKept`). */
+	transcriptKept?: true;
 };
 
 export type Plan = {
@@ -429,7 +437,11 @@ type Sidecar = {
 
 type ChatView = Pick<Chat.Chat, "entries" | "initiativePaused" | "lastSeq">;
 
-function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
+/** What a plan would store now, less its Chat (`ChatPart`). */
+function state(
+	plan: Plan,
+	chat: ChatView = plan.chat,
+): Omit<Sidecar, "transcript" | "transcriptSeq"> {
 	return {
 		version: 1,
 		revision: plan.revision,
@@ -449,8 +461,6 @@ function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
 		questions: [...plan.records.values()],
 		openQuestions: Questions.dump(plan.questions),
 		threads: [...plan.threads.values()],
-		transcript: entriesForStorage(chat.entries),
-		...transcriptSeqOf(chat, plan.chat.lastSeq),
 		conversationPlan: plan.conversationPlan,
 		...(plan.conversationPlanRetries.length
 			? { conversationPlanRetries: plan.conversationPlanRetries }
@@ -480,9 +490,66 @@ function transcriptSeqOf(chat: ChatView, live?: number): { transcriptSeq?: numbe
 	return seq > (chat.entries.at(-1)?.seq ?? 0) ? { transcriptSeq: seq } : {};
 }
 
-function jsonState(plan: Plan, chat?: ChatView): { value: JsonValue; text: string } {
-	let text = JSON.stringify(state(plan, chat));
-	return { value: JSON.parse(text) as JsonValue, text };
+/**
+ * A sidecar's Chat: its transcript, and Chat's last sequence where it is saved (`transcriptSeqOf`),
+ * with the text they are written as. Kept apart from the rest of a sidecar: only Chat's own saves
+ * change it, so a document edit's commit carries it as storage holds it, unwritten and unread.
+ */
+type ChatPart = { transcript: JsonValue; transcriptSeq?: number; text: string };
+
+/** The Chat `transcript` and `transcriptSeq` hold, copied, as `ChatPart`. */
+function chatPart(transcript: JsonValue | undefined, transcriptSeq?: JsonValue): ChatPart {
+	let text = JSON.stringify([transcript ?? [], transcriptSeq ?? null]);
+	let [copied, seq] = JSON.parse(text) as [JsonValue, number | null];
+	return { transcript: copied, ...(seq !== null ? { transcriptSeq: seq } : {}), text };
+}
+
+/** The Chat a sidecar holds. */
+function chatOf(sidecar: JsonValue): ChatPart {
+	let fields = sidecar && typeof sidecar === "object" && !Array.isArray(sidecar)
+		? sidecar as Record<string, JsonValue>
+		: {};
+	return chatPart(fields.transcript, fields.transcriptSeq);
+}
+
+/**
+ * The text a sidecar is compared by: the rest of it, then its Chat (`ChatPart.text`), so a Chat
+ * carried as it is stored is never written out again to compare it.
+ */
+function sidecarKey(core: string, chat: ChatPart): string {
+	return `${core}\u0000${chat.text}`;
+}
+
+/** `sidecarKey` of a whole sidecar. */
+function keyOf(sidecar: JsonValue): string {
+	let { transcript: _transcript, transcriptSeq: _seq, ...core } =
+		sidecar && typeof sidecar === "object"
+			&& !Array.isArray(sidecar)
+			? sidecar as Record<string, JsonValue>
+			: {};
+	return sidecarKey(JSON.stringify(core), chatOf(sidecar));
+}
+
+/**
+ * What a plan would store now: its sidecar, with Chat as `chat` says, or with `kept`, the Chat storage
+ * holds, untouched.
+ */
+function jsonState(
+	plan: Plan,
+	chat: ChatView = plan.chat,
+	kept?: ChatPart,
+): { value: JsonValue; text: string; chat: ChatPart } {
+	let core = JSON.stringify(state(plan, chat));
+	let part = kept ?? chatPart(
+		entriesForStorage(chat.entries) as unknown as JsonValue,
+		transcriptSeqOf(chat, plan.chat.lastSeq).transcriptSeq,
+	);
+	let value = {
+		...JSON.parse(core) as Record<string, JsonValue>,
+		transcript: part.transcript,
+		...(part.transcriptSeq !== undefined ? { transcriptSeq: part.transcriptSeq } : {}),
+	};
+	return { value, text: sidecarKey(core, part), chat: part };
 }
 
 /** `projected`, when given, is the canonical MDX of the document as it is now. */
@@ -490,12 +557,18 @@ function jsonState(plan: Plan, chat?: ChatView): { value: JsonValue; text: strin
  * What a plan would store now. `opening` is what an opening takes as stored: it is checked as an
  * open always checked it, and carries no title, which nothing it is used for reads.
  */
-function capture(plan: Plan, chat?: ChatView, projected?: string, opening = false): Captured {
+function capture(
+	plan: Plan,
+	chat?: ChatView,
+	projected?: string,
+	opening = false,
+	kept?: ChatPart,
+): Captured {
 	// Saving a Chat that has not been read yet would store it empty.
 	if (plan.transcriptPending) throw new Error(`${plan.id}'s Chat is still being read`);
 	assertEventCapacity(plan.conversationPlan, plan.pendingCardActions.length);
 	if (plan.persistence && !opening) assertOptionCapacity(plan);
-	let sidecar = jsonState(plan, chat);
+	let sidecar = jsonState(plan, chat, kept);
 	let source = projected ?? room.project(plan.document);
 	return {
 		...(plan.document.titleKey !== undefined && !opening
@@ -514,6 +587,8 @@ function capture(plan: Plan, chat?: ChatView, projected?: string, opening = fals
 		document: Y.encodeStateAsUpdate(plan.document.doc),
 		sidecar: sidecar.value,
 		sidecarText: sidecar.text,
+		chat: sidecar.chat,
+		...(kept ? { transcriptKept: true as const } : {}),
 	};
 }
 
@@ -1173,6 +1248,7 @@ async function commitHosted(
 				...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
 				...(update ? { update } : {}),
 				sidecar: captured.sidecar,
+				...(captured.transcriptKept ? { transcriptKept: true } : {}),
 				openCards,
 				...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 				events: [],
@@ -1204,6 +1280,7 @@ async function commitHosted(
 					epoch: captured.epoch,
 					...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
 					sidecar: captured.sidecar,
+					...(captured.transcriptKept ? { transcriptKept: true } : {}),
 					openCards,
 					events: [],
 					now: stateNow,
@@ -1214,9 +1291,11 @@ async function commitHosted(
 		}
 		if (sidecar !== undefined) {
 			captured.sidecar = sidecar;
-			captured.sidecarText = JSON.stringify(sidecar);
+			captured.sidecarText = keyOf(sidecar);
+			captured.chat = chatOf(sidecar);
 		}
 		durable.lastSidecar = captured.sidecarText;
+		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
 		durable.committedDocument = captured.document;
@@ -1486,9 +1565,11 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		}
 		if (result.sidecar !== undefined) {
 			captured.sidecar = result.sidecar;
-			captured.sidecarText = JSON.stringify(result.sidecar);
+			captured.sidecarText = keyOf(result.sidecar);
+			captured.chat = chatOf(result.sidecar);
 		}
 		durable.lastSidecar = captured.sidecarText;
+		durable.storedChat = captured.chat;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
 		durable.committedDocument = captured.document;
@@ -1589,6 +1670,8 @@ type RestoredHosted = {
 	sidecar: Sidecar;
 	/** Exact saved sidecar, before interrupted jobs are normalized in memory. */
 	persistedSidecar: JsonValue;
+	/** The Chat storage holds, where the sidecar holds it: undefined while its rows are still read. */
+	storedChat: ChatPart | undefined;
 	interruptedJobs: boolean;
 };
 
@@ -1670,6 +1753,8 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 			&& loaded.channel.revision === 0
 		? loaded.snapshot.sidecar
 		: loaded.sidecar;
+	// What storage holds of Chat, before restoring it changes anything in place.
+	let storedChat = loaded.transcriptRows ? undefined : chatOf(persistedSidecar);
 	let sidecar = restoredState(
 		persistedSidecar,
 		pristine,
@@ -1715,7 +1800,15 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 		needsInitialCheckpoint = true;
 	}
 	document.seq = sidecar.documentSeq;
-	return { document, source, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs };
+	return {
+		document,
+		source,
+		needsInitialCheckpoint,
+		sidecar,
+		persistedSidecar,
+		storedChat,
+		interruptedJobs,
+	};
 }
 
 /** Project a closed channel without attaching it to the live room registry. */
@@ -1900,7 +1993,7 @@ export async function open(
 	reading?.catch(() => {});
 	let restored = await restoreHosted(id, loaded);
 	let { document, source, needsInitialCheckpoint, interruptedJobs } = restored;
-	let { sidecar, persistedSidecar } = restored;
+	let { sidecar, persistedSidecar, storedChat } = restored;
 	// What Chat's waiting messages need is kept apart from their entries (`chat/message-queue.ts`).
 	let line = loaded.channel.parentChannelId
 		? []
@@ -1974,6 +2067,10 @@ export async function open(
 		let transcript = await reading;
 		reading = undefined;
 		if (!transcript) throw new Error(`${id} was written to while it opened`);
+		storedChat = chatPart(
+			transcript,
+			(persistedSidecar as Record<string, JsonValue>).transcriptSeq,
+		);
 		persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
 		let whole = restoredState(persistedSidecar, false, {
 			channelId: loaded.channel.id,
@@ -1997,19 +2094,21 @@ export async function open(
 		closing: false,
 	};
 	let persisted = (projected: string) => {
-		let committed = capture(plan, undefined, projected, true);
+		// Chat as storage holds it: what restoring it changed is saved by Chat's next save.
+		let committed = capture(plan, undefined, projected, true, storedChat);
 		plan.persistence = {
 			...stored,
 			committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
 			committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
 			lastSidecar: committed.sidecarText,
+			...(storedChat ? { storedChat } : {}),
 			committedEpoch: committed.epoch,
 			committedSource: committed.source,
 			committedDocument: committed.document,
 			committedSidecar: committed.sidecar,
 		};
 		if (interruptedJobs) {
-			plan.persistence.lastSidecar = JSON.stringify(persistedSidecar);
+			plan.persistence.lastSidecar = keyOf(persistedSidecar);
 			plan.persistence.committedSidecar = persistedSidecar;
 		}
 	};
@@ -2323,7 +2422,8 @@ async function commit(plan: Plan): Promise<void> {
 			plan,
 			merged,
 			operationId,
-			capture(plan),
+			// An edit keeps the Chat storage holds: only Chat's own saves change Chat.
+			capture(plan, undefined, undefined, false, plan.persistence.storedChat),
 			false,
 			outcome.researchProjections,
 		);
