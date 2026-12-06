@@ -1788,7 +1788,7 @@ describe("a background job's files on a runner", () => {
 		return { env, m1, link, own, flushed, jobTurn, close };
 	}
 
-	it("keeps a job's turn running while its link runs it, and leaves nothing pending for a client that never says its files are saved, so it stops counting as running once it ends", async () => {
+	it("keeps a job's turn running while its link runs it, and, for a client that never says its files are saved, stops counting it as running once it ends, though its runner still counts its files unsaved", async () => {
 		let env = await poolServer();
 		try {
 			let m1 = await env.connectPool("pool-1");
@@ -1824,9 +1824,12 @@ describe("a background job's files on a runner", () => {
 			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
 			await running;
 			await Bun.sleep(20);
-			expect((await env.storage.machines.get(m1.id))?.plannerJobs).toBeUndefined();
+			// Its runner still counts the job's files as not known saved, as before.
+			expect((await env.storage.machines.get(m1.id))?.plannerJobs).toEqual({ "job-1": turn });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ saved: false });
+			// But the login it rested on isn't kept for them: once it ends, nothing says it runs, and its
+			// rest goes with the sweep.
 			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
-			// Once it ends, nothing says it runs: its rest goes with the sweep.
 			expect(runs()).toBe(false);
 		} finally {
 			await env.cleanup();
@@ -1859,6 +1862,19 @@ describe("a background job's files on a runner", () => {
 			expect(env.server.attachments.portable(env.channel.id)).toBe(false);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("keeps a job's turn counting as running, for a client that says when files are saved, until it says so", async () => {
+		let { env, flushed, jobTurn } = await plannerWithJob(true);
+		try {
+			let turn = await jobTurn();
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(true);
+			flushed("job-1", turn, true);
+			await Bun.sleep(20);
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
 		} finally {
 			await env.cleanup();
 		}

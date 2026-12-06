@@ -391,6 +391,17 @@ export class PlannerAttachments {
 		return link ? link.unsaved : this.#unsaved.has(channelId);
 	}
 
+	/**
+	 * Whether the document's Planner's client says when a turn's files are saved (`portable-idle`):
+	 * one that never does can't make a background job's files known saved. Taken as yes while no
+	 * link of it is here to ask.
+	 */
+	reportsSaved(channelId: string): boolean {
+		let hold = this.#holds.get(channelId);
+		let link = hold?.link ?? hold?.parked;
+		return link ? link.offersPortable : true;
+	}
+
 	/** What a dropped link said of saving its turn has been told (`unsaved`): it isn't told again. */
 	forgetUnsaved(channelId: string): void {
 		this.#unsaved.delete(channelId);
