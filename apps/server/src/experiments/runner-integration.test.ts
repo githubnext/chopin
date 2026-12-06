@@ -15,6 +15,7 @@ import { wakePlanner } from "../chat/wake";
 import { rawLink } from "../testing/agent-link";
 import { poolServer } from "../testing/pool-runners";
 import { plannerWork } from "../auth/session";
+import type { RemotePlanner } from "../harness/remote/registry";
 import { plannerWorkRunning } from "../harness/remote/turn-rests";
 import { PoolQueue } from "./pool-queue";
 import { runnerKey } from "./runner-key";
@@ -1875,6 +1876,115 @@ describe("a background job's files on a runner", () => {
 			flushed("job-1", turn, true);
 			await Bun.sleep(20);
 			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("keeps a job started by a client that says when files are saved counting as running, though the client comes back without saying so", async () => {
+		let { env, m1, link, jobTurn } = await plannerWithJob(true);
+		try {
+			let turn = await jobTurn();
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(true);
+			// Its client comes back on a link that doesn't offer `portable-idle`: the job's files, as it
+			// left them, are still not known saved.
+			link.socket.close();
+			await Bun.sleep(20);
+			let again = await m1.backend();
+			await again.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("keeps a job started by a client that says when files are saved counting as running across a hand-over, while its client isn't back to say so", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			let link = await m1.backend(
+				`${AGENT_FEATURES.portableIdle}, ${AGENT_FEATURES.resumableSessions}`,
+			);
+			await link.next("attached");
+			await m1.poll([env.channel.id]);
+			let open = (id: string, planner: RemotePlanner) => {
+				let started = link.next("start").then(start =>
+					link.send({ type: "started", session: start.session })
+				);
+				return Promise.all([env.server.links.at(-1)!.startSession(id, planner), started]);
+			};
+			// The Planner waits on a question nobody answers: the hand-over keeps its session.
+			let unanswered = (...args: unknown[]) =>
+				new Promise((_, reject) => {
+					let { signal } = args.at(-1) as { signal: AbortSignal };
+					signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			await open("s1", {
+				channelId: env.channel.id,
+				isolated: false,
+				humanInput: () =>
+					({
+						confirm: unanswered,
+						select: unanswered,
+						input: unanswered,
+						editor: unanswered,
+						questionnaire: unanswered,
+					}) as never,
+			});
+			link.send({
+				type: "input-request",
+				request: "ask-1",
+				session: "s1",
+				input: { method: "confirm", title: "Go on?", message: "The job is done." },
+			});
+			let [job] = await open("job-1", { channelId: env.channel.id, isolated: true });
+			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+			// A deploy's hand-over before the client says whether the job's files are saved: the new
+			// process rebuilds the client's sessions on a link that stands in for it until it is back,
+			// which doesn't carry what the client offered. The files are still not known saved.
+			await env.restart("handover");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.server.attachments.attached(env.channel.id)).toBe(false);
+			expect(env.server.attachments.waiting(env.channel.id)).toBe(true);
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("counts a job of a client that never says its files are saved as pending again after a restart, which doesn't know how it started", async () => {
+		let env = await poolServer();
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			let link = await m1.backend();
+			await link.next("attached");
+			await m1.poll([env.channel.id]);
+			let started = link.next("start").then(start =>
+				link.send({ type: "started", session: start.session })
+			);
+			let job = await env.server.links.at(-1)!.startSession("job-1", {
+				channelId: env.channel.id,
+				isolated: true,
+			});
+			await started;
+			let running = job.doPromptTurn({ prompt: "job", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			link.send({ type: "turn-end", session: "job-1", turn, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(false);
+			await env.restart("crash");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerUnsaved(env.channel.id, { session: "job-1", turn })).toBe(true);
 		} finally {
 			await env.cleanup();
 		}
