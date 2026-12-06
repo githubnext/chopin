@@ -1,3 +1,4 @@
+import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 import type { RollbackCandidate } from "../snapshot-store/checkpoint-head";
 import type {
 	SnapshotChange,
@@ -86,7 +87,7 @@ export function finishRollback(
 				notices: [...rest.notices ?? [], {
 					id: `snapshot-rollback:${document}:${chain}:${intent.record.generation}`,
 					text:
-						"Chopin couldn't verify the restored files, so the Planner continues from its latest saved point. Ask again to restore the earlier one.",
+						`Chopin couldn't verify the restored files, so ${PLANNER_NAME} continues from its latest saved point. Ask again to restore the earlier one.`,
 				}],
 			},
 		};
@@ -105,9 +106,10 @@ export function finishRollback(
 			},
 			notices: [...rest.notices ?? [], {
 				id: `snapshot-rollback:${document}:${chain}:${read.generation}`,
-				text: `The Planner's files were restored to saved point ${intent.record.generation}, from ${
-					savedAt(intent.record.recordedAt)
-				}. Later saved points are kept.`,
+				text:
+					`${PLANNER_NAME}'s files were restored to saved point ${intent.record.generation}, from ${
+						savedAt(intent.record.recordedAt)
+					}. Later saved points are kept.`,
 			}],
 		},
 	};
