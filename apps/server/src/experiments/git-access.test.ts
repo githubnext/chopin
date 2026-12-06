@@ -238,6 +238,9 @@ describe("an installation token for the git proxy", () => {
 				calls.push(`token ${installation} ${id} ${JSON.stringify(permissions)}`);
 				return { token: "ghs_minted", expiresAt: NOW + 3_600_000, permissions: {} };
 			},
+			revoke: async (token: string) => {
+				calls.push(`revoke ${token}`);
+			},
 			...overrides,
 		} as unknown as GitHubApp;
 		return { value, calls };
@@ -346,5 +349,39 @@ describe("an installation token for the git proxy", () => {
 			})),
 		).toBe("launch-ended");
 		expect(calls).toEqual([]);
+	});
+
+	it("is revoked, and refused, when its launch ends or its person loses access while GitHub mints it", async () => {
+		for (
+			let end of [
+				() => {
+					state.planner = false;
+				},
+				() => {
+					state.role = "no-push";
+				},
+				() => {
+					state.machine = "replaced";
+				},
+			]
+		) {
+			let { value, calls } = app({
+				tokenForRepositoryId: async () => {
+					calls.push("token");
+					end();
+					return { token: "ghs_minted", expiresAt: NOW + 3_600_000, permissions: {} };
+				},
+			} as Partial<GitHubApp>);
+			let error = await minter(value).mint({
+				gitToken: plannerToken(),
+				repositoryId: "R_kgDOscore",
+				permissions: read,
+			}).catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(MintRefusal);
+			expect(calls).toEqual(["token", "revoke ghs_minted"]);
+			state.planner = true;
+			state.role = "push";
+			state.machine = "live";
+		}
 	});
 });

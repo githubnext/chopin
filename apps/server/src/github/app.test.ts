@@ -604,6 +604,33 @@ describe("the GitHub App minting by repository ID", () => {
 			repository_ids: [101],
 			permissions: { contents: "read", metadata: "read" },
 		});
+		let broad = github({
+			"POST /app/installations/77/access_tokens": [201, {
+				token: "ghs_scoped",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { contents: "write", metadata: "read" },
+				repositories: [{ id: 101 }],
+			}],
+			"DELETE /installation/token": [204],
+		});
+		await expect(
+			broad.client.tokenForRepositoryId("77", 101, { contents: "read", metadata: "read" }),
+		)
+			.rejects.toThrow("more than the permissions asked for");
+		expect(broad.calls.at(-1)).toMatchObject({ method: "DELETE", bearer: "ghs_scoped" });
+		let extra = github({
+			"POST /app/installations/77/access_tokens": [201, {
+				token: "ghs_scoped",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { contents: "read", metadata: "read", workflows: "write" },
+				repositories: [{ id: 101 }],
+			}],
+			"DELETE /installation/token": [204],
+		});
+		await expect(
+			extra.client.tokenForRepositoryId("77", 101, { contents: "read", metadata: "read" }),
+		)
+			.rejects.toThrow(GitHubError);
 		for (let repositories of [[{ id: 101 }, { id: 102 }], [{ id: 102 }], []]) {
 			let wide = github({
 				"POST /app/installations/77/access_tokens": answer(repositories),

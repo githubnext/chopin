@@ -104,8 +104,8 @@ export interface GitHubApp {
 	): Promise<{ databaseId: number; fullName: string } | undefined>;
 	/**
 	 * A token of `installation` for exactly the repository whose numeric ID is `repositoryId`, with
-	 * exactly `permissions`. Throws unless GitHub's answer names that one repository alone. Optional
-	 * for Apps that never mint by ID.
+	 * exactly `permissions`. Throws, having revoked the token, unless GitHub's answer names that one
+	 * repository alone and grants nothing past `permissions`. Optional for Apps that never mint by ID.
 	 */
 	tokenForRepositoryId?(
 		installation: string,
@@ -445,11 +445,20 @@ export class GitHubAppClient implements GitHubApp {
 		if (!item || typeof item.token !== "string" || !item.token || Number.isNaN(expiresAt)) {
 			throw new GitHubError("GitHub returned an invalid installation token");
 		}
-		if (!only) {
+		let granted = levels(item.permissions);
+		// Nothing GitHub grants may go past what was asked for: no other permission, no write for a read.
+		let within = Object.entries(granted).every(([name, level]) =>
+			permissions[name] === level || (permissions[name] === "write" && level === "read")
+		);
+		if (!only || !within) {
 			await this.revoke(item.token);
-			throw new GitHubError("GitHub minted a token for other repositories than the one asked for");
+			throw new GitHubError(
+				only
+					? "GitHub minted a token with more than the permissions asked for"
+					: "GitHub minted a token for other repositories than the one asked for",
+			);
 		}
-		return { token: item.token, expiresAt, permissions: levels(item.permissions) };
+		return { token: item.token, expiresAt, permissions: granted };
 	}
 
 	/**

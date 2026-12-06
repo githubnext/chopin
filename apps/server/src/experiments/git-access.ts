@@ -216,7 +216,7 @@ export type AppInstallationTokenDeps = {
  * Installation tokens minted with this server's App key for exactly the repository of a live git
  * token's launch: `gitAccess` decides the launch and the person's push access first, and GitHub
  * mints for the repository's numeric ID, found from its stored node ID, never for a name. A token
- * GitHub minted for anything more is revoked at once.
+ * GitHub minted for anything more, or one whose launch ended while it was minted, is revoked at once.
  */
 export class AppInstallationTokens implements InstallationTokens {
 	#deps: AppInstallationTokenDeps;
@@ -295,6 +295,25 @@ export class AppInstallationTokens implements InstallationTokens {
 			found.databaseId,
 			request.permissions as AppPermissions,
 		);
+		// The launch, its machine, its person and their push access, asked again now GitHub has
+		// minted: one that ended meanwhile gets nothing, and the token is revoked at once.
+		let after = await this.#deps.access(request.gitToken).catch(() => undefined);
+		let stillMay = after?.ok && after.context.repository.id === id
+			&& await this.#deps.machineMay(
+				context.machineId,
+				"github-token",
+				context.documentId,
+				context.userId,
+			).catch(() => false);
+		if (!stillMay) {
+			await app.revoke(minted.token).catch(() => {});
+			let refusal = after && !after.ok ? after.refusal : undefined;
+			throw new MintRefusal(
+				refusal?.status ?? 403,
+				refusal?.error ?? "launch-ended",
+				refusal?.message ?? "Chopin no longer runs the launch this git token is for.",
+			);
+		}
 		let level = request.permissions.contents === "write" ? "write" : "read";
 		let launch = context.launch.kind === "run" ? `run ${context.launch.runId}` : "planner";
 		(this.#deps.log ?? console.info)(
