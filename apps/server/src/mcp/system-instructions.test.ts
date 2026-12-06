@@ -126,6 +126,45 @@ test("a person's request lets a waiting instruction through for a writer that ta
 	}
 });
 
+test("a Planner that attaches while a person's Build waits for it takes the Build's drafting before a waiting instruction", async () => {
+	let room = await openPlan("# Notes\n");
+	try {
+		let time = 10_000;
+		let turns: string[] = [];
+		let queue = new PendingSystemInstructions({
+			store: room.storage.systemInstructions,
+			lease: () => room.lease,
+			now: () => new Date(time),
+			available: async () => true,
+			deliver: async row => {
+				turns.push(row.instruction.text);
+				return "done";
+			},
+		});
+		let id = room.channel.id;
+		await queue.keep({
+			channelId: id,
+			id: "follow-up",
+			instruction: { userId: "U_member", handle: "member", text: "Update the summary." },
+		}, true);
+		let attached = Promise.withResolvers<void>();
+		let build = queue.during(async requested => {
+			requested(id, new Date(++time));
+			await attached.promise;
+			turns.push("Draft the tasks.");
+		});
+		// The Planner the Build asked for attaches while the Build still waits for it.
+		await queue.resume(id);
+		expect(turns).toEqual([]);
+		attached.resolve();
+		await build;
+		await queue.resume(id);
+		expect(turns).toEqual(["Draft the tasks.", "Update the summary."]);
+	} finally {
+		await Service.close(room.plan);
+	}
+});
+
 test("an instruction whose turn ends before its prompt goes out is tried again, once per later chance", async () => {
 	let room = await openPlan("# Notes\n");
 	try {
