@@ -291,15 +291,31 @@ test.skipIf(!run)(
 	600_000,
 );
 
+/**
+ * Setup script lines that open `$p` twice, remove it through the first handle as `removeFirst` says,
+ * and then say what removing it through the second does: "gone", or why it failed.
+ */
+function removedTwice(removeFirst: string) {
+	return [
+		"$first = Handle $p 0x1F00A1; $second = Handle $p 0x1F00A1",
+		removeFirst,
+		"try { Privileged { Drop $second $p }; 'removed' } catch [IO.IOException] { 'gone' } catch { \"failed: $($_.Exception.Message)\" }",
+	].join("\n");
+}
+
 test.skipIf(!run)(
-	"a file another run removed while this one had it open is gone, which a run waiting its turn waits out",
+	"a file another run removed while this one had it open is gone, which a run waiting its turn waits out; outside chopin's folder it is still refused",
 	() => {
 		// Two runs that start together both open an earlier run's setup.lock, and one removes it first:
 		// the other's removal is of a file Windows already took out of its folder, so it isn't a failure.
 		let folder = realpathSync.native(mkdtempSync(join(tmpdir(), "chopin-setup-gone-")));
 		try {
-			let lock = join(folder, "setup.lock");
+			let dir = join(folder, "Chopin");
+			mkdirSync(dir);
+			let lock = join(dir, "setup.lock");
+			let outside = join(folder, "outside.lock");
 			writeFileSync(lock, "");
+			writeFileSync(outside, "");
 			// The setup script's own functions, before it does anything.
 			let functions = SETUP_SCRIPT.slice(0, SETUP_SCRIPT.indexOf("\ntry {\n"));
 			expect(functions).toContain("function Drop(");
@@ -310,10 +326,13 @@ test.skipIf(!run)(
 					`$in = @{ nonce = '${"0".repeat(32)}' }; $sys = [Environment]::SystemDirectory`,
 					functions,
 					"Microsoft.PowerShell.Core\\Import-Module -Name ([IO.Path]::Combine($modules, 'Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Management.psd1'))",
-					`$dir = '${folder}'; $p = '${lock}'`,
-					"$first = Handle $p 0x1F00A1; $second = Handle $p 0x1F00A1",
-					"Privileged { Drop $first $p }",
-					"try { Privileged { Drop $second $p }; 'removed' } catch [IO.IOException] { 'gone' } catch { \"failed: $($_.Exception.Message)\" }",
+					`$dir = '${dir}'; $p = '${lock}'`,
+					removedTwice("Privileged { Drop $first $p }"),
+					// Outside the folder, nothing is chopin's to remove, whoever removed it first.
+					`$p = '${outside}'`,
+					removedTwice(
+						"[void]$win32::SetFileInformationByHandle($first, 21, [byte[]](0x13, 0, 0, 0), 4); $first.Dispose()",
+					),
 				].join("\n"),
 				"utf8",
 			);
@@ -321,8 +340,8 @@ test.skipIf(!run)(
 				windowsPowerShell(),
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
 				{ encoding: "utf8" },
-			).trim();
-			expect(said).toBe("gone");
+			).trim().split(/\r?\n/);
+			expect(said).toEqual(["gone", `failed: ${outside} isn't chopin's to remove.`]);
 			expect(existsSync(lock)).toBe(false);
 		} finally {
 			rmSync(folder, { recursive: true, force: true });

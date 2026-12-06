@@ -230,7 +230,8 @@ function Lost($h, $p) {
 }
 function Drop($h, $p) {
 	try {
-		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) -or (Final $h) -ne $p) { Lost $h $p; throw "$p isn't chopin's to remove." }
+		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { throw "$p isn't chopin's to remove." }
+		if ((Final $h) -ne $p) { Lost $h $p; throw "$p isn't chopin's to remove." }
 		if (((Attributes $h) -band 0x410) -eq 0x10) {
 			Secure $h 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 			foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) { Drop (Open $h $c.Name 0x1F00A1) "$p\$($c.Name)" }
