@@ -2713,6 +2713,9 @@ test("a push while a builder reads the head it builds is built by one more build
 		expect(
 			(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true })).status,
 		).toBe(204);
+		// No sooner than 15 minutes after the last build started.
+		expect((await other.ask("/api/connector/base-build")).status).toBe(204);
+		context.clock.offset += 15 * 60_000;
 		let next = await other.ask("/api/connector/base-build");
 		expect([next.status, next.status === 200 ? "" : await next.text()]).toEqual([200, ""]);
 	}));

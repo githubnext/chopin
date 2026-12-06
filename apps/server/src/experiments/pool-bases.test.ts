@@ -346,6 +346,23 @@ describe("the base builds Chopin wants", () => {
 		expect(wanted.waiting()).toHaveLength(1);
 	});
 
+	test("starts a push's build 15 minutes after the last build started, however long that one waited for a builder", async () => {
+		let { wanted, clock } = builds();
+		wanted.rebuild(KEY, REPOSITORY, head(1));
+		// No builder is free for 40 minutes.
+		clock.now += 40 * 60_000;
+		let late = wanted.waiting()[0]!;
+		wanted.take(late, "lease-1", late.pushes);
+		wanted.rebuild(KEY, REPOSITORY, head(2));
+		clock.now += 60_000;
+		wanted.ended("lease-1", "recorded");
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += BASE_PUSH_EVERY_MS - 60_000 - 1;
+		expect(wanted.waiting()).toEqual([]);
+		clock.now += 1;
+		expect(wanted.waiting()).toHaveLength(1);
+	});
+
 	test("follows a build with one more when a push came while its builder read the head it builds", async () => {
 		let { wanted, clock } = builds();
 		wanted.rebuild(KEY, REPOSITORY, head(1));
@@ -366,8 +383,9 @@ describe("the base builds Chopin wants", () => {
 		wanted.ended("lease-1", "none");
 		clock.now += 1;
 		expect(await wanted.request(KEY, REPOSITORY, "doc-1")).toEqual({ building: false });
-		// The push may be the fix: no hour's wait.
+		// The push may be the fix: no hour's wait, only the 15 minutes since the last build started.
 		wanted.rebuild(KEY, REPOSITORY, head(1));
+		clock.now += BASE_PUSH_EVERY_MS;
 		expect(wanted.waiting()).toHaveLength(1);
 		let wait = wanted.waiting()[0]!;
 		wanted.take(wait, "lease-2", wait.pushes);

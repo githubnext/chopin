@@ -231,8 +231,8 @@ export class BaseBuilds {
 	#again = new Set<string>();
 	/** Each repository's push heads already acted on, newest last (`rebuild`). */
 	#heads = new Map<string, string[]>();
-	/** When the last build a push asked for may start, by key. */
-	#pushDue = new Map<string, number>();
+	/** When a builder last took a build, by key: a build a push asks for starts 15 minutes after. */
+	#started = new Map<string, number>();
 
 	constructor(
 		/**
@@ -325,11 +325,9 @@ export class BaseBuilds {
 		return true;
 	}
 
-	/** When the next build a push asks for of key `text` may start, counted as asked from then. */
+	/** When a build a push asks for of key `text` may start: 15 minutes after a builder last took one. */
 	#nextPush(text: string): number {
-		let due = Math.max(this.now(), (this.#pushDue.get(text) ?? -Infinity) + BASE_PUSH_EVERY_MS);
-		this.#pushDue.set(text, due);
-		return due;
+		return Math.max(this.now(), (this.#started.get(text) ?? -Infinity) + BASE_PUSH_EVERY_MS);
 	}
 
 	/** The builds waiting for a builder that may start now, oldest first. */
@@ -360,6 +358,8 @@ export class BaseBuilds {
 		let text = keyText(wait.key);
 		if ((wait.pushes ?? 0) !== (pushes ?? 0)) this.#again.add(text);
 		this.#waits.delete(text);
+		// Counted from when it starts, however long it waited for a builder.
+		this.#started.set(text, this.now());
 		this.#building.set(lease, {
 			key: wait.key,
 			repository: wait.repository,
