@@ -5778,6 +5778,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			os: lease.os,
 			image: lease.image,
 			expiresAt: lease.expiresAt.toISOString(),
+			// What its lease has left by this server's clock, which its machine times its build from:
+			// never its own clock against `expiresAt`.
+			expiresInMs: Math.max(0, lease.expiresAt.getTime() - auth.clock().getTime()),
 			store: grant,
 			github: { token: github.token, expiresAt: github.expiresAt },
 		});

@@ -2549,10 +2549,19 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 		expect((await context.storage.machines.builderLease(job.leaseId))?.expiresAt.getTime()).toBe(
 			Date.parse(job.expiresAt),
 		);
-		// Asked again, the same job and commit, its credentials renewed.
+		// What its lease has left, by Chopin's clock as it answers: what the machine times its build
+		// from, whatever its own clock says.
+		expect(job.expiresInMs).toBeGreaterThan(59 * 60_000);
+		expect(job.expiresInMs).toBeLessThanOrEqual(60 * 60_000);
+		// Asked again 20 minutes later by Chopin's clock, the same job and commit, its credentials
+		// renewed, and 20 minutes less left.
+		context.clock.offset += 20 * 60_000;
 		let renewed = await (await ask("/api/connector/base-build")).json();
+		context.clock.offset -= 20 * 60_000;
 		expect([renewed.leaseId, renewed.commit]).toEqual([job.leaseId, job.commit]);
 		expect(renewed.github.token).not.toBe(job.github.token);
+		expect(renewed.expiresInMs).toBeGreaterThan(39 * 60_000);
+		expect(renewed.expiresInMs).toBeLessThanOrEqual(40 * 60_000);
 		// No document's credential, ever.
 		for (let purpose of ["planner-credential", "github-token", "mcp-token"] as const) {
 			expect(await context.runtime.machineMay(machine.id, purpose, context.documentId, "alice"))
