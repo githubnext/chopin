@@ -265,6 +265,14 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 					value.machineId === machineId
 				);
 				expect(live).toHaveLength(2);
+				// One handed out at or before that time, or with no time, is never stored after it.
+				let late = credential(later(900), { requester: userId, createdAt: AT });
+				expect(await storage.plannerCredentials.put(late)).toBe(false);
+				expect(await storage.plannerCredentials.put(credential(later(900), { requester: userId })))
+					.toBe(false);
+				expect(await storage.plannerCredentials.find(late.digest, AT)).toBeUndefined();
+				let fresh = credential(later(900), { requester: userId, createdAt: later(2) });
+				expect(await storage.plannerCredentials.put(fresh)).toBe(true);
 			} finally {
 				await storage.close();
 			}

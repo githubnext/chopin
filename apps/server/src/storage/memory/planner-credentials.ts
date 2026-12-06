@@ -59,6 +59,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 			credential.machineTokenHash
 			&& !this.deps.machineHolds(credential.machineId, credential.machineTokenHash)
 		) return false;
+		if (!this.#stands(credential)) return false;
 		this.#credentials.set(key, copy(credential));
 		return true;
 	}

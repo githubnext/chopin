@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
-import { contractId as id, openedStorage, testLease } from "./contract-support";
+import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
 
+import type { Investigation } from "@chopin/experiment/records";
 import type { StorageFactory } from "./contract-support";
 import type { OAuthGrantRecord, RestTurn } from "./model";
 import type { StorageAdapter } from "./port";
@@ -134,6 +135,35 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 					await storage.sessions.rest(sessionId, work, turnOf(turn.session), LATER, lease),
 				).toEqual({ ended: [] });
 				expect((await storage.sessions.get(sessionId, LATER))?.rests).toEqual(rests);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a second sign-out of a held login, at once or later, keeps it as the first kept it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let sessionId = await login(storage, await person(storage));
+				let turn = turnOf();
+				let work = id("planner");
+				let { restId } = await storage.sessions.rest(sessionId, work, turn, NOW, lease);
+				let held = { outcome: "held", rests: [{ work, restId: restId! }], signedOutAt: NOW };
+				let [first, second] = await Promise.all([
+					storage.sessions.signOut(sessionId, NOW, lease),
+					storage.sessions.signOut(sessionId, NOW, lease),
+				]);
+				expect([first, second]).toMatchObject([held, held]);
+				expect(await storage.sessions.signOut(sessionId, LATER, lease)).toMatchObject(held);
+				// A takeover restores it with its credentials, for the turn resting on it.
+				await storage.sessions.reset(LATER, lease, 60_000);
+				let restored = (await storage.sessions.sealed(LATER)).find(value => value.id === sessionId);
+				expect(restored).toMatchObject({ signedOutAt: NOW, rests: [{ work, restId, turn }] });
+				expect(restored?.credentials).toEqual({
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				});
 			} finally {
 				await storage.close();
 			}
@@ -356,6 +386,47 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				await storage.sessions.deleteForUser(userId, latest, lease);
 				await storage.sessions.deleteForUser(userId, NOW, lease);
 				expect(await storage.sessions.signedOutEverywhereAt(userId)).toEqual(latest);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("an investigation keeps when its latest attempt was asked for, as Run moves it from requested to queued", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId, lease } = await userAndChannel(storage);
+				let at = (minutes: number) => NOW.getTime() + minutes * 60_000;
+				let value: Investigation = {
+					id: crypto.randomUUID(),
+					documentId: channelId,
+					requester: userId,
+					brief: "Measure",
+					revision: 0,
+					state: "requested",
+					generation: 0,
+					expiresAt: 0,
+					createdAt: at(0),
+					updatedAt: at(0),
+					progress: "",
+					views: {},
+					decisions: [],
+					receipts: {},
+				};
+				let save = async (state: Investigation["state"], minutes: number) => {
+					let next = { ...value, revision: value.revision + 1, state, updatedAt: at(minutes) };
+					expect(await storage.experiments.save(next, value.revision, lease)).toBe(true);
+					value = next;
+				};
+				expect(await storage.experiments.save(value, undefined, lease)).toBe(true);
+				expect(await storage.experiments.attemptAt(value.id)).toBeUndefined();
+				await save("queued", 1);
+				await save("running", 2);
+				await save("failed", 3);
+				expect(await storage.experiments.attemptAt(value.id)).toEqual(new Date(at(1)));
+				// Retry, then Run: the next attempt.
+				await save("requested", 4);
+				await save("queued", 5);
+				expect(await storage.experiments.attemptAt(value.id)).toEqual(new Date(at(5)));
 			} finally {
 				await storage.close();
 			}

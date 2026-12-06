@@ -184,12 +184,17 @@ async function setup(
 	let lease = (shared?.lease as Awaited<ReturnType<typeof storage.leases.acquire>>)
 		?? (await storage.leases.acquire("writer", "test", 60_000))!;
 	let refusing = extra.refusing;
+	/** What was minted on a person's word ends once they are signed out everywhere, as main.ts wires it. */
+	let everywhere = {
+		onSignedOutEverywhere: async (userId: string) => runtime.userEnded(userId),
+	};
 	let sessions = new Sessions(
 		storage,
 		true,
 		undefined,
 		refusing
 			? {
+				...everywhere,
 				authorize: async user => {
 					if (refusing.has(user.id)) throw new GitHubError("Bad credentials", 401);
 					return true;
@@ -201,7 +206,7 @@ async function setup(
 					refreshExpiresIn: 7200,
 				}),
 			}
-			: {},
+			: everywhere,
 	);
 	let grant = {
 		accessToken: "token",
@@ -5690,6 +5695,24 @@ test("a person Chopin no longer vouches for has the App tokens minted on their w
 	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
+test("a person signed out everywhere has the App tokens minted on their word revoked, with no login left to end", async () => {
+	let { app, revoked } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, { app });
+	let { id, machine } = await bobsRunOnPool(world);
+	let { token } = await machine("/api/connector/github-token", {
+		repository: "org/repo",
+		purpose: "run",
+		run: id,
+	});
+	expect(token).toStartWith("ghs_");
+	await world.sessions.end(world.bob.id);
+	expect(await world.sessions.forUser("bob")).toBeUndefined();
+	await Bun.sleep(10);
+	expect(revoked).toEqual([]);
+	expect(await world.sessions.signOutEverywhere("bob")).toBe(0);
+	expect(await revokedSoon(revoked, [token])).toEqual([token]);
+});
+
 test("a person found no longer admitted, signed out, has the App tokens minted on their word revoked", async () => {
 	let member = true;
 	let { app, revoked } = fakeApp(new Set(["bob"]));
@@ -5982,6 +6005,98 @@ test("a run begun before its person signed out everywhere gets nothing again, af
 		let restarted = await setup({ storage: world.storage, lease: world.lease }, { app });
 		expect({ mint, minted: await minted(restarted, before) }).toEqual({ mint, minted: false });
 	}
+});
+
+test("an investigation's run gets nothing more from the connector's tools once its person is signed out everywhere, and its failure is still told", async () => {
+	let world = await setup(undefined, { app: fakeApp(new Set(["bob"])).app });
+	let { tool, sessions, request, documentId } = world;
+	let { id, claim, connection } = await bobsRunOnPool(world);
+	expect(text(await tool(claim.runToken, "read_experiment", {})).input.id).toBe(id);
+	let renewal = { id, generation: claim.generation };
+	expect(error(await tool(connection.token, "renew_experiment", renewal))).toBe("");
+	await sessions.signOutEverywhere("bob");
+	let words =
+		"invalid-state: @bob was signed out of Chopin everywhere, so this run goes no further.";
+	expect(error(await tool(claim.runToken, "read_experiment", {}))).toStartWith(words);
+	expect(error(await tool(claim.runToken, "submit_experiment_result", { result: performance })))
+		.toStartWith(words);
+	expect(error(await tool(connection.token, "renew_experiment", renewal))).toStartWith(words);
+	expect(error(await tool(connection.token, "complete_experiment", renewal))).toStartWith(words);
+	expect(error(await tool(connection.token, "fail_experiment", { ...renewal, error: "Stopped." })))
+		.toBe("");
+	let again = await sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 3600,
+		refreshToken: "refresh",
+		refreshExpiresIn: 7200,
+	});
+	let state = async () =>
+		(await (await request(
+			`/api/documents/${documentId}/experiments/${id}`,
+			undefined,
+			again.cookie.split(";", 1)[0]!,
+		)).json()).state;
+	expect(await state()).toBe("failed");
+});
+
+test("an investigation card made before its person signed out everywhere runs again once Run or Retry asks after they sign in", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let world = await setup(undefined, { app });
+	let { request, tool, sessions, documentId, pairPool } = world;
+	let id = crypto.randomUUID();
+	await request(
+		`/api/documents/${documentId}/experiments`,
+		{ id, brief: "Measure" },
+		world.bob.cookie,
+	);
+	await sessions.signOutEverywhere("bob");
+	await Bun.sleep(2);
+	let again = await sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 3600,
+		refreshToken: "refresh",
+		refreshExpiresIn: 7200,
+	});
+	let cookie = again.cookie.split(";", 1)[0]!;
+	let connection = await pairPool();
+	// Its first Run, after the new sign-in: a new attempt, which runs.
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, cookie);
+	expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
+	let claim = text(await tool(connection.token, "claim_experiment", { id }));
+	expect(claim.runToken).toBeString();
+	let token = async () =>
+		(await (await request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run: id },
+			undefined,
+			connection.machineToken,
+		)).json()).token;
+	expect(await token()).toStartWith("ghs_");
+	expect(error(
+		await tool(connection.token, "fail_experiment", {
+			id,
+			generation: claim.generation,
+			error: "Stopped.",
+		}),
+	)).toBe("");
+	// Signed out everywhere again: a Retry asked for after the next sign-in runs too.
+	await sessions.signOutEverywhere("bob");
+	await Bun.sleep(2);
+	let third = await sessions.issue("bob", {
+		accessToken: "token",
+		accessExpiresIn: 3600,
+		refreshToken: "refresh",
+		refreshExpiresIn: 7200,
+	});
+	let latest = third.cookie.split(";", 1)[0]!;
+	expect(
+		(await request(`/api/documents/${documentId}/experiments/${id}/retry`, {}, latest)).status,
+	).toBe(200);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, latest);
+	expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
+	let retried = text(await tool(connection.token, "claim_experiment", { id }));
+	expect(retried.generation).toBeGreaterThan(claim.generation);
+	expect(await token()).toStartWith("ghs_");
 });
 
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */

@@ -46,6 +46,12 @@ export class PostgresExperimentStore implements ExperimentStore {
 			WHERE experiments.child_channel_id = ${childId}`;
 		return row ? decode(row) : undefined;
 	}
+	async attemptAt(id: string) {
+		let [row] = await this.sql<{ at: Date | string | null }[]>`
+			SELECT attempt_at AS at FROM experiments WHERE id = ${id}
+		`;
+		return row?.at ? new Date(row.at) : undefined;
+	}
 	async active() {
 		let rows = await this.sql<Row[]>`SELECT payload, claim FROM experiments
 			WHERE state IN ('queued', 'running', 'publishing')`;
@@ -85,7 +91,13 @@ export class PostgresExperimentStore implements ExperimentStore {
 				)}, ${JSON.stringify(parsed)}::jsonb, ${assignment}::jsonb)
 					ON CONFLICT DO NOTHING RETURNING id`
 				: await sql`UPDATE experiments SET revision = ${value.revision}, state = ${value.state},
-					payload = ${JSON.stringify(parsed)}::jsonb, claim = ${assignment}::jsonb
+					payload = ${JSON.stringify(parsed)}::jsonb, claim = ${assignment}::jsonb,
+					-- An attempt asked for (Run) moves it from requested to queued: when, for attemptAt.
+					attempt_at = CASE
+						WHEN state = 'requested' AND ${value.state} = 'queued'
+						THEN ${new Date(value.updatedAt)}::timestamptz
+						ELSE attempt_at
+					END
 					WHERE id = ${value.id} AND channel_id = ${value.documentId} AND revision = ${expected} RETURNING id`;
 			return rows.length === 1;
 		}) as boolean;

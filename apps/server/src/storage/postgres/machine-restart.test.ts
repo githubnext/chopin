@@ -28,12 +28,11 @@ if (url) {
 			let leased = (await first.machines.get(paired.machine.id))!;
 			/** What Planner credentials never ask of the hosted auth here: its config and GitHub. */
 			let unasked = {} as Pick<MachinePlannerAuth, "config" | "github">;
-			/** The requester's live sign-in, which a Planner rests on. */
-			let sessions = {
-				forUser: async () => ({
-					access: { token: "gho_live", expiresAt: new Date(Date.now() + 3_600_000) },
-				}),
-			} as unknown as MachinePlannerAuth["sessions"];
+			/** The requester's live sign-in, which a Planner rests on, for any work of theirs. */
+			let live = async () => ({
+				access: { token: "gho_live", expiresAt: new Date(Date.now() + 3_600_000) },
+			});
+			let sessions = { forUser: live, forWork: live } as unknown as MachinePlannerAuth["sessions"];
 			let planners = (storage: PostgresStorage, clock?: () => Date) =>
 				new MachinePlanners({
 					...unasked,

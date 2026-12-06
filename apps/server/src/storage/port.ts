@@ -223,7 +223,8 @@ export interface SessionStore {
 	unrest(id: string, restId: string, lease?: Lease): Promise<boolean>;
 	/**
 	 * A browser's sign-out of login `id`, in one write: kept, without its cookie, while work rests
-	 * on it (`held`, from `now`), else deleted as `delete` does. Either way, in the same write, every
+	 * on it (`held`, from `now`, or as an earlier sign-out of it kept it), else deleted as `delete`
+	 * does. Either way, in the same write, every
 	 * OAuth grant the login approved ends and it approves none again. With `lease`, only while it is
 	 * held, checked in the same write; once it has passed, nothing changes and it throws unavailable.
 	 */
@@ -902,7 +903,9 @@ export type PlannerCredentialStanding = {
 export interface PlannerCredentialStore {
 	/**
 	 * Throws a conflict for a digest already stored. With `machineTokenHash`, stores it only while
-	 * that is still the live machine's token, checked in the same write; false when it stored nothing.
+	 * that is still the live machine's token, and never one whose requester was signed out everywhere
+	 * at or after its `createdAt` (`SessionStore.deleteForUser`), each checked in the same write;
+	 * false when it stored nothing.
 	 */
 	put(credential: PlannerCredential): Promise<boolean>;
 	/**
