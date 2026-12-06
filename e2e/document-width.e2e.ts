@@ -7,6 +7,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 
+import { seedEarlierVersion } from "./database";
 import { authenticate, content, expect, ready, test, written } from "./room";
 
 import type { Page } from "@playwright/test";
@@ -184,20 +185,17 @@ test("code wraps, and Wrap lines makes one block scroll for every reader, and st
 	await written(ana, room, /^```ts\nlet unreasonablyLongName/m);
 });
 
-test("an earlier version is read at the document's width, each block wrapped as its fence says", async ({ join, room, seed }) => {
-	await seed(DOCUMENT.replace("```ts\n", "```ts nowrap\n"));
+test("an earlier version is read at the document's width, each block wrapped as its fence says", async ({ baseURL, join, room, seed }) => {
+	let source = DOCUMENT.replace("```ts\n", "```ts nowrap\n");
+	await seed(source);
+	// A session that ended long ago, so Ana's edit starts one of its own after it.
+	await seedEarlierVersion(Number(new URL(baseURL!).port), room, source, 30);
 	let ana = await join("ana");
 	await ana.setViewportSize({ width: 1600, height: 900 });
 	await content(ana).getByText("A paragraph long enough").click();
 	await ana.keyboard.press("End");
 	await ana.keyboard.type(" Edited.");
 	await written(ana, room, /Edited\./);
-	// A second person's edit makes Ana's an earlier session.
-	let bo = await join("bo");
-	await content(bo).getByText("A paragraph long enough").click();
-	await bo.keyboard.press("End");
-	await bo.keyboard.type(" Again.");
-	await written(bo, room, /Again\./);
 	await menuButton(ana).click();
 	await fullWidth(ana).click();
 	await ana.keyboard.press("Escape");
