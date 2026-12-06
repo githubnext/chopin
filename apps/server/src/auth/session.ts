@@ -376,6 +376,11 @@ function decoded(value: string): Uint8Array | undefined {
 	}
 }
 
+/** A refresh token's SHA-256, to tell whether one was presented without keeping it. */
+function digest(token: string): string {
+	return createHash("sha256").update(token).digest("base64");
+}
+
 function hash(value: Uint8Array): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(value).digest());
 }
@@ -497,8 +502,9 @@ export class Sessions {
 	 */
 	readonly #renewals = new Map<string, Promise<void>>();
 	/**
-	 * The refresh token each login's last renewal presented to GitHub: spent, refused, or with its
-	 * answer lost, it is never presented again to revoke the login.
+	 * A digest of the refresh token each login's last renewal presented to GitHub, kept until the
+	 * login ends or a later revision replaces it: spent, refused, or with its answer lost, that token
+	 * is never presented again to revoke the login.
 	 */
 	readonly #presented = new Map<string, string>();
 	readonly #revocations = new Map<string, Promise<boolean>>();
@@ -1767,7 +1773,7 @@ export class Sessions {
 					&& this.#renewable(id),
 			}, () => {
 				this.#renewals.set(id, renewal.promise);
-				this.#presented.set(id, current.refreshToken);
+				this.#presented.set(id, digest(current.refreshToken));
 				return refresh(current.refreshToken).then(value => answered = value);
 			});
 			if (grant === SUPERSEDED) {
@@ -2590,10 +2596,14 @@ export class Sessions {
 	 * which isn't Chopin's to revoke.
 	 */
 	#revokeAtGitHub(current: MemorySession, because?: SessionEnd["because"]): void {
-		if (!this.#options.revokeToken || current.source) return;
 		// A renewal GitHub was asked for spends the refresh token: GitHub's answer is the newest grant,
-		// and the renewal revokes it as it finds the login ended (`#rotateOnce`).
-		let renewing = this.#renewals.get(current.session.id);
+		// and the renewal revokes it as it finds the login ended (`#rotateOnce`). Whether one presented
+		// this refresh token is decided as the login ends, and nothing of it is kept after.
+		let id = current.session.id;
+		let renewing = this.#renewals.get(id);
+		let presented = this.#presented.get(id) === digest(current.refreshToken);
+		this.#presented.delete(id);
+		if (!this.#options.revokeToken || current.source) return;
 		this.#tracked(current.user.login, async () => {
 			if (current.accessExpiresAt > this.#clock()) {
 				await this.#revoked(current.accessToken);
@@ -2603,10 +2613,7 @@ export class Sessions {
 			// it to GitHub. Then GitHub spent it, and the grant it gave is that renewal's to revoke; or
 			// refused it; or its answer was lost: it isn't presented again.
 			await renewing;
-			if (this.#presented.get(current.session.id) === current.refreshToken) {
-				this.#presented.delete(current.session.id);
-				return;
-			}
+			if (presented) return;
 			let refresh = this.#refreshing ? this.#options.refresh : undefined;
 			if (because === "refused" || current.refreshExpiresAt <= this.#clock() || !refresh) return;
 			// The login has ended by design: only the writer that still refreshes spends its token.
