@@ -853,6 +853,9 @@ async function noFields(request: Request) {
 		fail("invalid-request", "This route takes no fields: send no body, or {}.");
 	}
 }
+/** What a route that hands out a document's saved files says while snapshot images are off. */
+const SNAPSHOT_IMAGES_OFF = "Snapshot images are off on this Chopin: a document's saved files need "
+	+ "SNAPSHOT_IMAGES=on as well as SNAPSHOT_STORE_URL.";
 /** What a route that needs the snapshot store says while snapshots are off. */
 const SNAPSHOTS_OFF = "This Chopin has no snapshot store: SNAPSHOT_STORE_URL is unset, "
 	+ "or its server's log says why it couldn't use it.";
@@ -5895,7 +5898,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (
 			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
 		) fail("machine-revoked");
-		if (!images) fail("not-found");
+		if (!images) fail("not-found", SNAPSHOT_IMAGES_OFF);
 		let { planner } = z.object({ planner: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
@@ -6033,9 +6036,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machine.owner.kind === "pool"
 			&& !holds(runnerOf(machine.id), runnerKey(channel.id, now.issued.requester!))
 		) fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
-		snapshotStartWaiters.delete(machine.id);
 		let time = auth.clock().getTime();
 		let [grant, baseGrant] = grants;
+		// Nothing is awaited from here to the answer, so the Planner's credential, and the store's
+		// credentials minted for it, are live as the records are signed and sent.
+		let ends = Math.min(
+			now.issued.expiresAt.getTime(),
+			Date.parse(grant.credential.expiresAt),
+			Date.parse(baseGrant.credential.expiresAt),
+		);
+		if (!(ends > Math.max(time, Date.now()))) {
+			fail("credential-invalid", "That Planner credential has expired; ask with a new one.");
+		}
+		snapshotStartWaiters.delete(machine.id);
 		return json({
 			...grant,
 			chain: wake.chain,
@@ -6162,7 +6175,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (
 			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
 		) fail("machine-revoked");
-		if (!auth.config.snapshotImages) fail("not-found");
+		if (!auth.config.snapshotImages) fail("not-found", SNAPSHOT_IMAGES_OFF);
 		let planner = z.string().min(1).max(1024);
 		let input = z.discriminatedUnion("action", [
 			z.strictObject({ planner, action: z.literal("begin") }),
