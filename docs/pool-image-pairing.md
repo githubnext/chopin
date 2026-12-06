@@ -58,7 +58,7 @@ For Linux, UUID removal replaces name fencing. To supersede a name fence recorde
 
 When the server advertises snapshot images for Linux, `chopin connect --attest` uses the pool image's privileged helper. The connector doesn't read the Azure Instance Metadata Service (IMDS) on this path. Windows keeps its existing Azure managed-identity pairing when the server advertises snapshot images only for Linux.
 
-Before boot, stage [the pool image](chopin-cli.md#2-stage-the-image---prepare) and configure its privileged helper with the identity and audience for pairing. Set `CHOPIN_POOL_RESOURCE_ID` to the full Azure resource ID supplied by provisioning for this VM. Set `CHOPIN_IMAGE_HELPER` to the helper's Unix socket path. Neither has a default.
+Before boot, stage [the pool image](chopin-cli.md#2-stage-the-image-chopin-init) and configure its privileged helper with the identity and audience for pairing. Set `CHOPIN_POOL_RESOURCE_ID` to the full Azure resource ID supplied by provisioning for this VM. Set `CHOPIN_IMAGE_HELPER` to the helper's Unix socket path. Neither has a default.
 
 - To pass the resource ID and socket as flags instead, run this command on the prepared VM:
 

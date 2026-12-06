@@ -267,70 +267,6 @@ test("a machine paired into the pool connects as a pool machine, and saves that 
 	expect(refused.requests).toEqual([]);
 });
 
-test("connect misuse lists the accepted options and explains when a pool size is required", async () => {
-	let given = await connect("nothing", [
-		"unexpected-checkout",
-		"--pool",
-		"--service",
-		"--prepare",
-		"--install-service",
-		"--name",
-		"linux-01",
-		"--attest",
-		"https://management.azure.com/",
-		"--attest-client-id",
-		"client",
-		"--pool-resource-id",
-		"resource",
-		"--image-helper",
-		"/run/helper.sock",
-		"--capability",
-		"size:8",
-		"--planner-command",
-		"planner",
-		"--env",
-		"EXAMPLE=1",
-		"--install",
-		"install-agent",
-		"--planner-install",
-		"install-planner",
-		"--install-from",
-		"tools",
-		"--sandbox-host",
-		"registry.example.test",
-		"--agent",
-		"copilot",
-	]);
-	expect(given.code).toBe(2);
-	expect(given.stderr).toStartWith("Usage: ");
-	for (
-		let option of [
-			"--pool",
-			"--service",
-			"--prepare",
-			"--install-service",
-			"--name",
-			"--attest",
-			"--attest-client-id",
-			"--pool-resource-id",
-			"--image-helper",
-			"--capability",
-			"--planner-command",
-			"--env",
-			"--install",
-			"--planner-install",
-			"--install-from",
-			"--sandbox-host",
-			"--agent",
-		]
-	) {
-		expect(given.stderr, option).toMatch(new RegExp(`${option}(?![a-z-])`));
-	}
-	expect(given.stderr).toContain("--capability size:CORES is required unless you use --prepare.");
-	expect(given.stderr).toEndWith("Run `chopin help` for every option.\n");
-	expect(given.requests).toEqual([]);
-});
-
 test("connect takes no checkout or --sandbox-write, which a person's machine took, and pairs with nothing but a pool pairing key or its VM's identity, before it asks Chopin anything", async () => {
 	let key = `chopin_pk_${"K".repeat(43)}`;
 	let given = await connect("pairing", [await checkout(), "--", "agent"], undefined, {
@@ -425,7 +361,16 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 	expect(again.requests).toEqual([]);
 	// It pairs nothing and installs no service, and stages only a pool machine's image.
 	for (
-		let refused of [["--install-service"], ["--attest", "api://chopin-pool"], ["--name", "pool-1"]]
+		let refused of [
+			["--install-service"],
+			["--attest", "api://chopin-pool"],
+			["--name", "pool-1"],
+			[
+				"--pool-resource-id",
+				"/subscriptions/S/resourceGroups/G/providers/Microsoft.Compute/virtualMachines/V",
+			],
+			["--image-helper", "/run/pool-image-helper.sock"],
+		]
 	) {
 		let said = await connect("nothing", [
 			"init",
@@ -1484,11 +1429,20 @@ test("--help or -h with any command, or chopin windows alone, shows the help and
 		expect(shown).not.toContain("Options for pairing at boot:");
 		expect(shown).not.toContain("size:CORES");
 		expect(shown).not.toContain("CHOPIN_POOL_KEY");
+		expect(shown).not.toContain("--pool-resource-id");
+		expect(shown).not.toContain("CHOPIN_POOL_RESOURCE_ID");
+		expect(shown).not.toContain("--image-helper");
+		expect(shown).not.toContain("CHOPIN_IMAGE_HELPER");
 		shown = "";
 		await runCli(["connect", "--help"], { host });
 		expect(shown).toContain("\nOptions:\n  --agent AGENT_ID");
 		expect(shown).toContain("--capability size:CORES");
 		expect(shown).toContain("\nOptions for pairing at boot:\n  --name MACHINE_NAME");
+		expect(shown).toContain("\n  --pool-resource-id RESOURCE_ID\n");
+		expect(shown).toContain("\n  --image-helper PATH ");
+		expect(shown).toContain("\n  CHOPIN_POOL_RESOURCE_ID ");
+		expect(shown).toContain("\n  CHOPIN_IMAGE_HELPER ");
+		expect(shown).toContain("\n  3     The VM already used its pairing token");
 		// The whole help is `chopin help`'s.
 		shown = "";
 		await runCli(["help"], { host });

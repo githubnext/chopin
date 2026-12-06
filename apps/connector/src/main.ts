@@ -1317,7 +1317,7 @@ const HELP = [
 
 /**
  * A help block's lines as `command`'s help shows them. init takes no size and pairs nothing, so its
- * help leaves out `--capability size:CORES` and the pairing key.
+ * help leaves out `--capability size:CORES` and what only pairing reads from the environment.
  */
 function shownFor(command: string, title: string, blocks: Map<string, string[]>) {
 	let lines = blocks.get(title) ?? [];
@@ -1330,6 +1330,8 @@ function shownFor(command: string, title: string, blocks: Map<string, string[]>)
 	};
 	left("  --capability size:CORES");
 	left("  CHOPIN_POOL_KEY");
+	left("  CHOPIN_POOL_RESOURCE_ID");
+	left("  CHOPIN_IMAGE_HELPER");
 	return lines;
 }
 
