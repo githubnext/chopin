@@ -809,6 +809,60 @@ test("deleting a parent with its archived child updates the project total for a 
 	}
 });
 
+test("a document someone creates before the sidebar watches its project still shows once it does", async ({ baseURL, browser, join, room }) => {
+	let port = Number(new URL(baseURL!).port);
+	let project = ownProject();
+	let own = project.repository;
+	let existing = crypto.randomUUID();
+	await createChannel(port, existing, own);
+	let creator = await openAs(
+		browser,
+		baseURL!,
+		project.writer("creator"),
+		documentPath(own, existing),
+	);
+	try {
+		let viewer = await join(project.reader("viewer"));
+		await addProject(viewer, baseURL!, own);
+		// The server is asked to watch the project only after the document exists, as when it is
+		// created while the viewer's page is still loading.
+		let held: Array<{ message: string; send: () => void }> = [];
+		let holding = true;
+		await viewer.routeWebSocket(SIDEBAR_SOCKET, route => {
+			let server = route.connectToServer();
+			route.onMessage(message => {
+				if (
+					holding && typeof message === "string"
+					&& JSON.parse(message).kind === "sidebar:watch"
+				) {
+					held.push({ message, send: () => server.send(message) });
+					return;
+				}
+				server.send(message);
+			});
+			server.onMessage(message => route.send(message));
+		});
+		await viewer.goto(`/documents/${own.owner}/${own.name}`);
+		let projects = sidebar(viewer);
+		await expect(projects.getByRole("link", { name: new RegExp(`^Test ${existing.slice(0, 8)}`) }))
+			.toBeVisible();
+		await expect.poll(() => held.some(({ message }) => message.includes(`"${own.name}"`)))
+			.toBe(true);
+
+		let title = `Early ${room.slice(0, 8)}`;
+		let created = await creator.page.request.post(
+			`/api/repositories/${own.owner}/${own.name}/channels`,
+			{ headers: { origin: baseURL! }, data: { title } },
+		);
+		expect(created.status()).toBe(201);
+		holding = false;
+		for (let { send } of held.splice(0)) send();
+		await expect(projects.getByRole("link", { name: new RegExp(`^${title}`) })).toBeVisible();
+	} finally {
+		await creator.context.close();
+	}
+});
+
 test("documents someone else creates, renames, archives or deletes show in the sidebar without a reload", async ({ baseURL, browser, join, room }) => {
 	let port = Number(new URL(baseURL!).port);
 	// The project is this test's own, so its rows are only this test's.

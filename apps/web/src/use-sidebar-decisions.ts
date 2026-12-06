@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
 	awaitingRetry,
 	emptyResyncQueue,
+	newlyWatched,
 	planDecisionWatch,
 	requestResync,
 	retryDecisionWatch,
@@ -29,6 +30,12 @@ type Handlers = {
 	onUnwatched?: (repositoryIds: string[]) => void;
 	/** The server answered a watch: which repositories it watches, refused or couldn't check. */
 	onWatched?: (reply: Sidebar.Watched) => void;
+	/**
+	 * The socket began watching these repositories on this connection. Nothing was sent of their
+	 * documents before it did, so a document created, renamed, archived or deleted in between was
+	 * missed: read them again.
+	 */
+	onWatching?: (repositoryIds: string[]) => void;
 };
 
 /**
@@ -56,6 +63,8 @@ export function useSidebarDecisions(
 	let resyncs = useRef<ResyncQueue>(emptyResyncQueue());
 	let resyncTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	let connections = useRef(0);
+	/** Repositories the server said it watches on this connection. */
+	let watching = useRef(new Set<string>());
 
 	useEffect(() => {
 		let socket = new Wire({
@@ -63,6 +72,7 @@ export function useSidebarDecisions(
 			onStatus: status => {
 				generation.current++;
 				ledger.current = new Map();
+				watching.current = new Set();
 				resyncs.current = emptyResyncQueue();
 				clearTimeout(retryTimer.current);
 				retryTimer.current = undefined;
@@ -89,6 +99,7 @@ export function useSidebarDecisions(
 			}),
 			socket.on<Sidebar.Unwatched>("sidebar:unwatched", frame => {
 				ledger.current = unwatchedDecisionWatch(ledger.current, frame.repositoryIds);
+				for (let repositoryId of frame.repositoryIds) watching.current.delete(repositoryId);
 				latestHandlers.current.onUnwatched?.(frame.repositoryIds);
 			}),
 		];
@@ -109,14 +120,22 @@ export function useSidebarDecisions(
 		let plan = planDecisionWatch(ledger.current, repositories);
 		ledger.current = plan.ledger;
 		let sentIn = generation.current;
-		for (let repositoryIds of plan.unwatch) wire.send("sidebar:unwatch", { repositoryIds });
+		for (let repositoryIds of plan.unwatch) {
+			for (let repositoryId of repositoryIds) watching.current.delete(repositoryId);
+			wire.send("sidebar:unwatch", { repositoryIds });
+		}
 		for (let frame of plan.frames) {
 			wire.ask<Sidebar.Watched>("sidebar:watch", { repositories: frame.repositories })
 				.catch(() => undefined)
 				.then(reply => {
 					if (generation.current !== sentIn) return;
 					ledger.current = settleDecisionWatch(ledger.current, frame, reply);
-					if (reply) latestHandlers.current.onWatched?.(reply);
+					if (reply) {
+						let started = newlyWatched(ledger.current, watching.current, reply);
+						for (let repositoryId of started) watching.current.add(repositoryId);
+						latestHandlers.current.onWatched?.(reply);
+						if (started.length > 0) latestHandlers.current.onWatching?.(started);
+					}
 					if (!awaitingRetry(ledger.current)) {
 						retryAttempts.current = 0;
 						return;
