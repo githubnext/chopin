@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -15,9 +15,9 @@ import { PassThrough } from "node:stream";
 import type { Downloader } from "./images";
 import type { AgentSize } from "@chopin/protocol/connector";
 import { type ResourcePool, resourcePool } from "./resources";
-import type { Launch, Sandbox } from "./sandbox";
-import type { SessionHelper } from "./windows-helper";
-import { createWindowsSandbox, relocate, runsIn } from "./windows-sandbox";
+import { type Launch, OutOfMemory, type Sandbox } from "./sandbox";
+import { HelperRefused, type SessionHelper } from "./windows-helper";
+import { createWindowsSandbox, ENDED_ASK_MS, relocate, runsIn } from "./windows-sandbox";
 import {
 	type AgentUser,
 	appIdFor,
@@ -162,9 +162,24 @@ function fakeSessions(
 
 const LAUNCHER = "C:\\Program Files\\Chopin\\chopin-session-helper.exe";
 
-function fakeHelper(log: Log, ended = new Map<string, string>()): SessionHelper {
+/** What the stand-in helper says of the launches it found must end, by agent account. */
+type Ended = Map<string, { reason: string; outOfMemory: boolean }>;
+
+/**
+ * A stand-in helper that logs. `old`: it refuses a launch's kind, as one older than a pool that
+ * shares one budget does.
+ */
+function fakeHelper(
+	log: Log,
+	ended: Ended = new Map(),
+	old = false,
+	answering?: () => Promise<void>,
+): SessionHelper {
 	return {
 		async ended() {
+			log.push("asked what ended");
+			await answering?.();
+			log.push("answered what ended");
 			return ended;
 		},
 		async attach(request) {
@@ -172,14 +187,22 @@ function fakeHelper(log: Log, ended = new Map<string, string>()): SessionHelper 
 				log.push(`attach ${request.agentUserName}`);
 				return { compartment: 2 };
 			}
-			log.push(`attach ${request.agentUserName} at ${request.memoryMib} MiB ${request.cpus} CPUs`);
+			if (old && request.kind) {
+				log.push(`refuse ${request.agentUserName}'s kind`);
+				throw new HelperRefused("malformed", "The request isn't one the helper reads.");
+			}
+			log.push(
+				`attach ${request.agentUserName} at ${request.memoryMib} MiB ${request.cpus} CPUs${
+					request.kind ? ` as ${request.kind}` : ""
+				}`,
+			);
 			return {
 				compartment: 2,
 				job: { name: `Global\\chopin-launch-${request.agentUserName}`, launcher: LAUNCHER },
 			};
 		},
 		async pool() {
-			return { memoryUsed: 0, launches: 0 };
+			return { memoryUsed: 0, launches: 0, sharedBudget: false };
 		},
 		async join(request) {
 			log.push(`join ${request.agentUserName} ${request.group}`);
@@ -218,7 +241,11 @@ async function sandboxFor(
 		prepareFails?: string;
 		execThrows?: string;
 		prepareHangs?: boolean;
-		ended?: Map<string, string>;
+		ended?: Ended;
+		/** The helper refuses a launch's kind, as an older one does. */
+		oldHelper?: boolean;
+		/** What the helper waits for before it says what ended. */
+		answering?: () => Promise<void>;
 		unended?: (what: string, why: string) => void;
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
@@ -279,7 +306,7 @@ async function sandboxFor(
 		wxcExec: "wxc-exec.exe",
 		...options.mxc ? { mxc: options.mxc } : {},
 		download: (() => {}) as unknown as Downloader,
-		helper: fakeHelper(log, options.ended),
+		helper: fakeHelper(log, options.ended, options.oldHelper, options.answering),
 		sessions: fakeSessions(log, options),
 		tools,
 		folders: {
@@ -683,7 +710,7 @@ test("each program of a launch let in with a share joins the launch's job as it 
 	let launch = plannerLaunch(base, join(base, "Users", "ada", "shop"));
 	await sandbox.makeDisk!(launch.disk!);
 	await ran(sandbox, launch);
-	expect(log).toContain("attach A1-B1 at 4096 MiB 2 CPUs");
+	expect(log).toContain("attach A1-B1 at 4096 MiB 2 CPUs as planner");
 	let inJob = `run ${LAUNCHER} launch Global\\chopin-launch-A1-B1 with`;
 	// Its repository's preparing, and its program: never a program of its outside the job.
 	expect(log.filter(line => line.startsWith("run "))).toEqual([
@@ -1001,7 +1028,7 @@ test("each launch's temporary files go to a folder of its own, lent to its accou
 
 test("a launch the helper found must end is ended, saying why on its stderr", async () => {
 	let log: Log = [];
-	let ended = new Map<string, string>();
+	let ended: Ended = new Map();
 	let { sandbox } = await sandboxFor(log, { running: true, ended });
 	let spawned = sandbox.spawn({
 		kind: "build",
@@ -1014,13 +1041,155 @@ test("a launch the helper found must end is ended, saying why on its stderr", as
 	spawned.stderr.on("data", chunk => said += chunk);
 	let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
 	await new Promise(resolve => spawned.once("workload", resolve));
-	ended.set(
-		"A1-B1",
-		"The machine's DNS service restarted while this launch was starting a lookup.",
-	);
+	ended.set("A1-B1", {
+		reason: "The machine's DNS service restarted while this launch was starting a lookup.",
+		outOfMemory: false,
+	});
 	await closed;
 	expect(said).toContain(
 		"The machine's DNS service restarted while this launch was starting a lookup.",
 	);
 	expect(log).toContain("deprovision A1-B1");
 }, 10_000);
+
+test("a launch's kind goes with its share, and a helper that refuses it is asked again without and never told one again", async () => {
+	let log: Log = [];
+	let { sandbox, base } = await sandboxFor(log, {
+		size: { processors: 2, memoryMib: 4096 },
+		oldHelper: true,
+	});
+	let launch = plannerLaunch(base, join(base, "Users", "ada", "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	await ran(sandbox, launch);
+	expect(log.filter(line => /^(attach|refuse) /.test(line))).toEqual([
+		"refuse A1-B1's kind",
+		"attach A1-B1 at 4096 MiB 2 CPUs",
+		"attach A2-B2 at 4096 MiB 2 CPUs",
+	]);
+});
+
+/** Waits for `line` in `log`, failing if it isn't there within `ms`. */
+async function logged(log: Log, line: string, ms: number) {
+	let deadline = Date.now() + ms;
+	while (!log.includes(line)) {
+		if (Date.now() > deadline) {
+			throw new Error(`"${line}" wasn't logged within ${ms} ms: ${log.join("; ")}`);
+		}
+		await Bun.sleep(5);
+	}
+}
+
+describe("a build the helper ended because its pool's memory was full", () => {
+	let build = {
+		kind: "build" as const,
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore" as const,
+	};
+	let memory = {
+		reason:
+			"Stopped for memory: this runner's memory was full, and its Planner keeps priority on it, so chopin ended this build.",
+		outOfMemory: true,
+	};
+
+	test(
+		"says so as it exits, as its machine ending it for memory, never in the helper's words on its stderr",
+		async () => {
+			let log: Log = [];
+			let ended: Ended = new Map();
+			let { sandbox } = await sandboxFor(log, { running: true, ended });
+			let spawned = sandbox.spawn(build);
+			let said = "";
+			spawned.stderr.on("data", chunk => said += chunk);
+			let heard: string[] = [];
+			spawned.once(
+				"out-of-memory",
+				(error: Error) => heard.push(`out of memory: ${error instanceof OutOfMemory}`),
+			);
+			spawned.once("exit", () => heard.push("exit"));
+			let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+			await new Promise(resolve => spawned.once("workload", resolve));
+			ended.set("A1-B1", memory);
+			await closed;
+			expect(heard).toEqual(["out of memory: true", "exit"]);
+			expect(said).not.toContain("Stopped for memory");
+			expect(log).toContain("deprovision A1-B1");
+		},
+		10_000,
+	);
+
+	test("says so when its session ends before chopin next asks the helper, which it asks as it exits", async () => {
+		let log: Log = [];
+		let ended: Ended = new Map();
+		let { sandbox } = await sandboxFor(log, { ended });
+		ended.set("A1-B1", memory);
+		let spawned = sandbox.spawn(build);
+		let heard: string[] = [];
+		spawned.once("out-of-memory", () => heard.push("out of memory"));
+		spawned.once("exit", () => heard.push("exit"));
+		await new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		expect(heard).toEqual(["out of memory", "exit"]);
+		// Asked before its session is let go of, while the helper still holds its record.
+		expect(log.indexOf("asked what ended")).toBeLessThan(log.indexOf("detach A1-B1"));
+	});
+
+	test("says so when its session is let go of while the helper is still being asked, which it is first", async () => {
+		let log: Log = [];
+		let ended: Ended = new Map([["A1-B1", memory]]);
+		let answer!: () => void;
+		let answered = new Promise<void>(resolve => answer = resolve);
+		let { sandbox } = await sandboxFor(log, { ended, answering: () => answered });
+		let spawned = sandbox.spawn(build);
+		let heard: string[] = [];
+		spawned.once("out-of-memory", () => heard.push("out of memory"));
+		spawned.once("exit", () => heard.push("exit"));
+		let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		await logged(log, "asked what ended", 2_000);
+		// Its run lets go of it at once, as one that read its agent's end does.
+		spawned.kill("SIGKILL");
+		await Bun.sleep(50);
+		expect(log).not.toContain("detach A1-B1");
+		answer();
+		await closed;
+		expect(heard).toEqual(["out of memory", "exit"]);
+		expect(log.indexOf("answered what ended")).toBeLessThan(log.indexOf("detach A1-B1"));
+		expect(log.filter(line => line === "asked what ended")).toHaveLength(1);
+	});
+
+	test(
+		"a launch let go of is stopped at once, however long the helper takes to say how it ended",
+		async () => {
+			let log: Log = [];
+			let { sandbox } = await sandboxFor(log, {
+				running: true,
+				// A helper that never answers.
+				answering: () => new Promise(() => {}),
+			});
+			let spawned = sandbox.spawn(build);
+			let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+			await new Promise(resolve => spawned.once("workload", resolve));
+			let started = Date.now();
+			spawned.kill("SIGKILL");
+			// Its session's stop begins within a second.
+			await logged(log, "stop A1-B1", 1_000);
+			// Its record goes once the helper had its chance to say, within the bound.
+			await closed;
+			expect(Date.now() - started).toBeLessThan(ENDED_ASK_MS + 2_000);
+			expect(log.indexOf("stop A1-B1")).toBeLessThan(log.indexOf("detach A1-B1"));
+		},
+		10_000,
+	);
+
+	test("a launch that ended otherwise exits as before", async () => {
+		let log: Log = [];
+		let { sandbox } = await sandboxFor(log);
+		let spawned = sandbox.spawn(build);
+		let heard: string[] = [];
+		spawned.once("out-of-memory", () => heard.push("out of memory"));
+		spawned.once("exit", () => heard.push("exit"));
+		await new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		expect(heard).toEqual(["exit"]);
+	});
+});

@@ -43,6 +43,8 @@ Resource limits combine per-launch Windows job objects with a machine-wide pool 
 - **Process containment:** Programs start through `chopin-session-helper launch` (resolving on the tools `Path` only, never the current directory, and passing arguments through an environment variable) so processes join the job from instruction one with no breakaway. A 250 ms sweep adds any COM or WMI child of the launch account or stops processes that can't join.
 - **Shared pool limits:** Because one job wraps one session, the helper adjusts active launch jobs together every second to enforce the pool's combined CPU and memory caps. Jobs outlive helper restarts and reattach by name.
 
+`chopin` asks the session helper to hold its launches under one budget, with each launch's kind, Planner or build. In that budget, the helper keeps the Planner's memory and ends a build first when memory runs out (see the [session helper reference](../../apps/session-helper/README.md)). While the helper says it holds every launch that way, `chopin` sends `chopin-connector-shared-budget: 1` with its limits, and Chopin admits a document's builds beside its Planner by build slots alone. A build the helper ended for memory ends with "Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it runs out again, ask whoever runs this Chopin server for larger runners." An older session helper refuses the request; `chopin` then holds launches as before, sends no header, and `chopin connect` and `chopin status` say why.
+
 ## Pool machines
 
 Windows creates isolation sessions only inside an interactive sign-in, never in Windows session 0. Configure a Windows pool VM image before taking pool work.

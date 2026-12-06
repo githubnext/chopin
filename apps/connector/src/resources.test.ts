@@ -16,6 +16,7 @@ import {
 	windowsCap,
 } from "./resources";
 import { pass } from "./testing/clock";
+import { HelperRefused } from "./windows-helper";
 import { CONNECTOR_SHARED_BUDGET_HEADER, type UncappedReason } from "@chopin/protocol/connector";
 
 const GIB = 1024 ** 3;
@@ -910,6 +911,10 @@ describe("each launch's own share of the pool, on Linux", () => {
 		expect(sharesWords({ own: true }, 6144)).toBe(
 			" Each launch has its own share of it: a Planner's first 1.5 GiB are reclaimed last, and a build is stopped first if memory runs out, unless it lowers its own out-of-memory score.",
 		);
+		// On Windows the session helper's job limits keep the floor, which no launch can change.
+		expect(sharesWords({ own: true }, 28_672, "win32")).toBe(
+			" Each launch has its own share of it: builds leave room for a Planner's floor of 4 GiB, and a build is stopped first if memory runs out.",
+		);
 	});
 
 	test("Chopin hears the pool shares its budget only while every launch has its own share, and not while one runs without", () => {
@@ -986,15 +991,15 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 	test("the helper is told the limits, and again while chopin runs, and says what the launches use", async () => {
 		jest.useFakeTimers();
 		try {
-			let eight = { appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 };
-			let sixteen = { appId: "chopin-0a1b2c3d", memoryMib: 16_384 };
+			let eight = { appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4, sharedBudget: true };
+			let sixteen = { appId: "chopin-0a1b2c3d", memoryMib: 16_384, sharedBudget: true };
 			let told: Array<{ appId: string; memoryMib: number; cpus?: number }> = [];
 			let used = 0;
 			let cap = windowsCap("chopin-0a1b2c3d", {
 				helper: {
 					async pool(request) {
 						told.push(request);
-						return { memoryUsed: used, launches: 1 };
+						return { memoryUsed: used, launches: 1, sharedBudget: true };
 					},
 				},
 				everyMs: 20,
@@ -1031,7 +1036,9 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 			helper: {
 				pool(request) {
 					told.push(request.memoryMib);
-					return new Promise(resolve => answer = () => resolve({ memoryUsed: 0, launches: 0 }));
+					return new Promise(resolve =>
+						answer = () => resolve({ memoryUsed: 0, launches: 0, sharedBudget: true })
+					);
 				},
 			},
 			everyMs: 60_000,
@@ -1053,7 +1060,7 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 			helper: {
 				async pool() {
 					if (refusing) throw new Error("The session helper isn't running.");
-					return { memoryUsed: GIB, launches: 1 };
+					return { memoryUsed: GIB, launches: 1, sharedBudget: true };
 				},
 			},
 			everyMs: 60_000,
@@ -1069,6 +1076,79 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 		expect(cap.used()).toBe(GIB);
 		expect(() => cap.set(8 * GIB)).not.toThrow();
 		expect(heard).toHaveLength(1);
+		cap.close?.();
+	});
+
+	test("the launches share the pool as one budget only while the helper says it holds every one so", async () => {
+		let answers: boolean[] = [];
+		let refuse: Error | undefined;
+		let changes = 0;
+		let cap = windowsCap("chopin-0a1b2c3d", {
+			helper: {
+				async pool() {
+					if (refuse) throw refuse;
+					return { memoryUsed: 0, launches: 1, sharedBudget: answers.shift() ?? true };
+				},
+			},
+			everyMs: 60_000,
+			sharesChanged: () => changes++,
+		});
+		// Not before it has answered.
+		expect([cap.shared!(), cap.unshared!()]).toEqual([
+			false,
+			"the session helper hasn't answered yet",
+		]);
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		expect([cap.shared!(), cap.unshared!(), changes]).toEqual([true, undefined, 1]);
+		// A launch it holds without knowing what it is: not shared, said why.
+		answers.push(false);
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		expect([cap.shared!(), changes]).toEqual([false, 2]);
+		expect(cap.unshared!()).toContain(
+			"a launch started before the session helper held them under one budget",
+		);
+		// A helper that can't be told drops it at once.
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		expect(cap.shared!()).toBe(true);
+		refuse = new Error("The session helper isn't running.");
+		expect(() => cap.set(8 * GIB)).not.toThrow();
+		await Bun.sleep(0);
+		expect([cap.shared!(), changes]).toEqual([false, 4]);
+		expect(cap.unshared!()).toContain("The session helper isn't running.");
+		cap.close?.();
+	});
+
+	test("an older helper that refuses to share the pool's budget is told the limits again without, and never asked again", async () => {
+		let told: Array<Record<string, unknown>> = [];
+		let failed: unknown[] = [];
+		let cap = windowsCap("chopin-0a1b2c3d", {
+			helper: {
+				async pool(request) {
+					told.push(request);
+					if (request.sharedBudget) {
+						throw new HelperRefused("malformed", "The request isn't one the helper reads.");
+					}
+					return { memoryUsed: GIB, launches: 1, sharedBudget: false };
+				},
+			},
+			everyMs: 60_000,
+			failed: error => failed.push(error),
+		});
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		let limits = { appId: "chopin-0a1b2c3d", memoryMib: 8192 };
+		expect(told).toEqual([{ ...limits, sharedBudget: true }, limits, limits]);
+		expect([cap.used(), cap.shared!(), failed]).toEqual([GIB, false, []]);
+		expect(cap.unshared!()).toContain("older than one that holds them under one budget");
+		// So Chopin hears nothing of a shared budget from this machine.
+		let pool = resourcePool({ host: HOST, cap });
+		expect(pool.applied().sharedBudget).toBeUndefined();
+		expect(pool.shares!()).toEqual({ own: false, why: cap.unshared!() });
 		cap.close?.();
 	});
 });

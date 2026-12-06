@@ -289,7 +289,11 @@ function sandboxRows(report: SandboxReport) {
 }
 
 /** The report as lines for a person; `now` says when a failing Planner is tried again. */
-export function formatStatus(report: StatusReport, now = Date.now()) {
+export function formatStatus(
+	report: StatusReport,
+	now = Date.now(),
+	platform: NodeJS.Platform = process.platform,
+) {
 	let { machine, service } = report;
 	let named = `paired as ${shownText(machine.label ?? "this machine")}${
 		machine.login ? ` (${shownText(machine.login)})` : ""
@@ -327,7 +331,10 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 						...item.builds.shares
 							? [
 								item.builds.shares.own
-									? "  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score"
+									? platform === "win32"
+										// The session helper's job limits keep the Planner's floor, out of any launch's reach.
+										? "  Each launch has its own share of the machine's memory: builds leave room for a Planner's floor, and a build is stopped first if it runs out"
+										: "  Each launch has its own share of the machine's memory: a Planner's is reclaimed last, and a build is stopped first if it runs out, unless the build lowers its own out-of-memory score"
 									: `  Launches have no share of their own in the machine's memory now, so a build isn't stopped before its Planner if it runs out: ${
 										item.builds.shares.why ?? "chopin couldn't give them one"
 									}`,

@@ -20,7 +20,7 @@ import { guestProgram, programAt, SandboxRefused } from "./launch-spec";
 import { holdDisk } from "./planner-disks";
 import type { AgentKind } from "@chopin/protocol/connector";
 import type { Admission, ResourcePool } from "./resources";
-import { awaitingStart, type Launch, type Sandbox, type Spawned } from "./sandbox";
+import { awaitingStart, type Launch, OutOfMemory, type Sandbox, type Spawned } from "./sandbox";
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import { launchSecrets, startProxy } from "./sandbox-proxy";
 import { hostLoopbackInGuest } from "./launch-spec";
@@ -28,6 +28,7 @@ import { checkOwnFolder, makePrivateFolder, sidKnown, takeSid } from "./windows-
 import { WINDOWS_PREPARE } from "./windows-prepare";
 import {
 	type Attached,
+	HelperRefused,
 	PROJECTION_PROGRAM,
 	type SessionHelper,
 	sessionHelper,
@@ -345,7 +346,15 @@ type Held = {
 	 * didn't end its session, which may still run (see `holdRoom`); until a later try ends it.
 	 */
 	unhold?: () => void;
+	/**
+	 * Asks the helper how it ended, once its session has stopped and before its record goes with its
+	 * network (`begin`): never holding up the stop itself, and for `ENDED_ASK_MS` at most.
+	 */
+	observe?: () => Promise<void>;
 };
+
+/** How long a launch's end waits for the helper to say whether it ended the launch for memory. */
+export const ENDED_ASK_MS = 3_000;
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
 const LAUNCH_ENV = "CHOPIN_LAUNCH";
@@ -543,6 +552,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	let aiRelay = startAiRelay({ reachedAs: HOST_NAME });
 	let hosts = [...allowedHosts(options.server, options.settings?.hosts), aiRelay.host];
 	let secrets = launchSecrets();
+	/**
+	 * Set once the helper refused a launch's kind, as one older than a pool that shares one budget
+	 * does: no launch is said to be a Planner or a build again, and the helper never holds the pool
+	 * that way (`windowsCap`'s `shared`).
+	 */
+	let kindless = false;
 	let proxy = await startProxy({
 		hosts,
 		launches: secrets,
@@ -582,12 +597,20 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			await lend(session, held);
 			await sessions.start(session);
 			held.attached = true;
-			let attached = await helper.attach({
+			let request = {
 				agentUserName: session.agentUserName,
 				appId: sessions.appId,
 				proxyPort: proxy.port,
 				secret,
 				...size ? { memoryMib: size.memoryMib, cpus: size.processors } : {},
+			};
+			// What it is goes with its share, so a pool that shares one budget keeps its Planner and
+			// ends a build first; a helper that refuses it is asked again without.
+			let told = size && kind && !kindless;
+			let attached = await helper.attach(told ? { ...request, kind } : request).catch(error => {
+				if (!told || !(error instanceof HelperRefused) || error.code !== "malformed") throw error;
+				kindless = true;
+				return helper.attach(request);
 			});
 			if (attached.job) held.job = attached.job;
 		} catch (error) {
@@ -603,6 +626,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	let endSession = (held: Held) =>
 		sessions.end(held.session, async () => {
 			if (!held.attached) return;
+			await held.observe?.();
 			await helper.detach(held.session.agentUserName);
 			held.attached = false;
 		});
@@ -859,11 +883,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 * helper may find one must end (`SessionHelper.ended`), which it asks every `ENDED_EVERY_MS`
 	 * while any runs.
 	 */
-	let running = new Map<string, (reason: string) => void>();
+	let running = new Map<string, (ended: { reason: string; outOfMemory: boolean }) => void>();
 	let watching = every("ask which launches must end", ENDED_EVERY_MS, () => {
 		if (!running.size) return;
 		return helper.ended().then(ended => {
-			for (let [agent, reason] of ended) running.get(agent)?.(reason);
+			for (let [agent, end] of ended) running.get(agent)?.(end);
 		}, () => {});
 	});
 	watching.unref?.();
@@ -889,6 +913,35 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			}),
 			stdin: launch.stdin,
 		});
+		let agent = held.session.agentUserName;
+		/**
+		 * Why the helper ended it, where it did because its pool's memory was full: said as it exits
+		 * (`out-of-memory`), so its run tells Chopin it ran out of memory, never the helper's words.
+		 */
+		let outOfMemory: string | undefined;
+		/**
+		 * Whether the helper ended it for memory, asked once, unless `watching` heard it already: as it
+		 * exits, or once its session has stopped, whichever comes first, and always before its record
+		 * goes, while the helper still holds it. The helper may end it between two of `watching`'s asks.
+		 * A helper that doesn't answer within `ENDED_ASK_MS` holds up neither.
+		 */
+		let observed: Promise<void> | undefined;
+		let observe = () =>
+			observed ??= outOfMemory !== undefined ? Promise.resolve() : new Promise<void>(resolve => {
+				let timer = later(
+					"stop waiting for the helper to say how a launch ended",
+					ENDED_ASK_MS,
+					resolve,
+				);
+				helper.ended().then(ended => {
+					let end = ended.get(agent);
+					if (end?.outOfMemory) outOfMemory ??= end.reason;
+				}, () => {}).finally(() => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+		held.observe = observe;
 		let stopping: Promise<void> | undefined;
 		let stop = (graceMs: number) =>
 			stopping ??= (async () => {
@@ -911,9 +964,9 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		// Its stderr, and what chopin says there of why it ended it.
 		let errors = new PassThrough();
 		child.stderr!.pipe(errors);
-		let agent = held.session.agentUserName;
-		running.set(agent, reason => {
-			if (!errors.writableEnded) errors.write(`${reason}\n`);
+		running.set(agent, end => {
+			if (end.outOfMemory) outOfMemory ??= end.reason;
+			else if (!errors.writableEnded) errors.write(`${end.reason}\n`);
 			background("end a launch's session", stop(0));
 		});
 		let launched = Object.assign(new EventEmitter(), {
@@ -940,11 +993,20 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			launched.emit("workload");
 		});
 		child.once("error", error => launched.emit("error", error));
-		child.once("exit", (code, signal) => launched.emit("exit", code, signal));
+		/** Its exit, heard once the helper was asked whether it ended it for memory, which is said first. */
+		let exiting: Promise<void> | undefined;
+		child.once("exit", (code, signal) => {
+			exiting = (async () => {
+				await observe();
+				if (outOfMemory !== undefined) launched.emit("out-of-memory", new OutOfMemory(outOfMemory));
+				launched.emit("exit", code, signal);
+			})();
+		});
 		child.once("close", (code, signal) => {
 			running.delete(agent);
 			background("end a launch's session", async () => {
 				try {
+					await exiting;
 					await stop(0);
 				} finally {
 					launched.emit("close", code, signal);
