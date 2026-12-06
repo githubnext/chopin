@@ -239,13 +239,13 @@ bun run build            # build web client and chopin connector
 bun run ci               # formatting, lint, token, and design-contract checks
 ```
 
-Run `bun run e2e:browsers` once to install Chromium. On Linux, Chromium also needs system libraries that a fresh machine lacks; without them the first `bun run e2e` fails with `libatk-1.0.so.0: cannot open shared object file`. To install them once, run the following command as your normal user, not with `sudo`; Playwright asks for your `sudo` password when it runs the package manager:
+Run `bun run e2e:browsers` once to install Chromium. On Linux, Chromium also needs system libraries that a fresh machine lacks; without them the first `bun run e2e` fails, and its long output includes `libatk-1.0.so.0: cannot open shared object file` (search it for `libatk`). To install them once, run the following command as your normal user, not with `sudo`; Playwright asks for your `sudo` password when it runs the package manager:
 
 ```bash
 bun run e2e:deps
 ```
 
-To see what it would install without changing anything, run `bun run e2e:deps -- --dry-run`.
+To see what it would install without changing anything, run `bun run e2e:deps -- --dry-run`. It lists the missing packages and exits `1` while any are missing; once they're installed, it says `All system dependencies are installed.` and exits `0`.
 
 The end-to-end (E2E) suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. For the full contributor guide, see [Working on Chopin](AGENTS.md).
 
