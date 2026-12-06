@@ -381,14 +381,15 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	// A PostgreSQL that stops answering doesn't hold a request: each call answers within the deadline,
 	// or fails as unavailable, which every route answers with 503 and Retry-After.
 	let deadline = dependencies.storageDeadlineMs ?? STORAGE_DEADLINE_MS;
-	// Connections that stay stuck through a long hang are reopened (`StorageAdapter.recycle`).
-	let recycle = dependencies.storage.recycle?.bind(dependencies.storage);
+	// On connections of its own, which are reopened when they stay stuck through a long hang
+	// (`StorageAdapter.detached`), without touching any other caller's.
+	let detached = dependencies.storage.detached?.();
 	let storage = answeringWithin(
 		deadline,
 		"PostgreSQL didn't answer an OAuth request",
 		OUTSTANDING_CALLS,
-		recycle ? { recycle } : undefined,
-	)(dependencies.storage);
+		detached ? { recycle: detached.recycle } : undefined,
+	)(detached?.storage ?? dependencies.storage);
 	// The person a token or a page acts for, whose sign-in may be read from PostgreSQL or renewed
 	// at GitHub: within the same time.
 	let sessions = answeringWithin(deadline, "A sign-in an OAuth request needed didn't answer")(

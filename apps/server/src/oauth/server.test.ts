@@ -4178,12 +4178,15 @@ describe("Chopin's OAuth endpoints while PostgreSQL stops answering", () => {
 		let storage = new MemoryStorage();
 		let reopened = 0;
 		let hung: ReturnType<typeof hang> | undefined;
-		// Connections that stay stuck while the database answers new ones: reopening them is what
-		// makes storage answer again.
-		(storage as { recycle?: () => Promise<void> }).recycle = async () => {
-			reopened++;
-			await hung?.answer();
-		};
+		// Connections of OAuth's own that stay stuck while the database answers new ones: reopening
+		// them is what makes storage answer again.
+		(storage as { detached?: () => unknown }).detached = () => ({
+			storage,
+			recycle: async () => {
+				reopened++;
+				await hung?.answer();
+			},
+		});
 		let harness = setup(CONFIG, undefined, storage, undefined, DEADLINE_MS);
 		let tokens = await harness.connect(await harness.register());
 		hung = hang(storage, 1);
