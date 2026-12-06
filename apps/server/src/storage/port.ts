@@ -188,10 +188,10 @@ export interface RevocationOwedStore {
 	due(now: Date, limit: number): Promise<OwedRevocation[]>;
 	/**
 	 * Claims, as `SessionStore.present` does, that an attempt to revoke `sessionId`'s grant presents
-	 * its refresh token to GitHub, unless a claim is recorded already. Under the writer lease; true
-	 * where it recorded it.
+	 * its refresh token to GitHub: only while storage owes the `revision` of its credentials the
+	 * attempt read, and records no claim. Under the writer lease; true where it recorded it.
 	 */
-	present(sessionId: string, claim: Uint8Array, lease: Lease): Promise<boolean>;
+	present(sessionId: string, revision: number, claim: Uint8Array, lease: Lease): Promise<boolean>;
 	/** Clears `claim` where it is still exactly what `sessionId` records. */
 	unpresent(sessionId: string, claim: Uint8Array): Promise<void>;
 	/**
@@ -207,8 +207,17 @@ export interface RevocationOwedStore {
 	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
 	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
-	/** `sessionId`'s grant is revoked, or nothing is left to revoke. Under the writer lease. */
-	done(sessionId: string, lease: Lease): Promise<void>;
+	/**
+	 * What was owed for `sessionId` as `covered` describes it, the `revision` of its credentials with
+	 * `claim` (none where undefined), is revoked, or nothing is left of it to revoke: removed only
+	 * while storage still owes exactly that, so a grant kept in its place since (`restage`), or a
+	 * claim made since, stays owed. Under the writer lease; true where it removed it.
+	 */
+	done(
+		sessionId: string,
+		covered: { revision: number; claim?: Uint8Array },
+		lease: Lease,
+	): Promise<boolean>;
 	/** How many are owed, and since when the oldest. */
 	count(): Promise<{ count: number; oldest?: Date }>;
 }

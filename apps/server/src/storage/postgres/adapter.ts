@@ -1439,13 +1439,13 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				return rows.map(owed);
 			}),
-		present: (sessionId, claim, lease) =>
+		present: (sessionId, revision, claim, lease) =>
 			this.#run("claim a revocation's refresh token", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
 					let updated = await transaction<{ sessionId: string }[]>`
 						UPDATE revocations_owed SET presented = ${claim}
-						WHERE session_id = ${sessionId} AND presented IS NULL
+						WHERE session_id = ${sessionId} AND revision = ${revision} AND presented IS NULL
 						RETURNING session_id AS "sessionId"
 					`;
 					return updated.length > 0;
@@ -1479,11 +1479,17 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE session_id = ${sessionId}
 					`;
 				})),
-		done: (sessionId, lease) =>
+		done: (sessionId, covered, lease) =>
 			this.#run("remove an owed revocation", () =>
 				this.#sql.begin(async transaction => {
 					await this.#assertLease(transaction, lease);
-					await transaction`DELETE FROM revocations_owed WHERE session_id = ${sessionId}`;
+					let deleted = await transaction<{ sessionId: string }[]>`
+						DELETE FROM revocations_owed
+						WHERE session_id = ${sessionId} AND revision = ${covered.revision}
+							AND presented IS NOT DISTINCT FROM ${covered.claim ?? null}
+						RETURNING session_id AS "sessionId"
+					`;
+					return deleted.length > 0;
 				})),
 		count: () =>
 			this.#run("count owed revocations", async () => {

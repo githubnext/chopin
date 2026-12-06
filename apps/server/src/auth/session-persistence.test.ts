@@ -4175,8 +4175,9 @@ describe("revocations owed for ended sign-ins", () => {
 		now = new Date(now.getTime() + 120_000);
 		expect(await next.revoke(request)).toBe(issued.id);
 		await next.revocations();
-		// Claimed by that renewal, it is presented nowhere: the grant it gave died with the process.
-		expect(await next.revokeOwed()).toBe(0);
+		// Claimed by that renewal, it is presented nowhere: a pass removes it without asking GitHub, as
+		// the grant that renewal got died with its process.
+		expect(await next.revokeOwed()).toBe(1);
 		expect(asked).toEqual(["ghr_laptop"]);
 		expect((await storage.revocationsOwed.count()).count).toBe(0);
 	});
@@ -4251,6 +4252,125 @@ describe("refresh tokens presented to GitHub, across processes", () => {
 			expect([asked, revoked]).toEqual([["ghr_laptop"], []]);
 			// GitHub answers again: the grant the refresh gave is revoked, and nothing presented again.
 			failing = false;
+			now = new Date(now.getTime() + 2 * 60 * 60_000);
+			expect(await sessions.revokeOwed()).toBe(1);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);
+			expect((await storage.revocationsOwed.count()).count).toBe(0);
+		} finally {
+			paused.mockRestore();
+			warned.mockRestore();
+		}
+	});
+
+	it("keep what a renewal got while the sign-in's live token was revoked as it ended, until that is revoked too", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let failing = true;
+		let reached = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let lease = (await storage.leases.acquire("writer", "only", 60_000))!;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			lease: () => lease,
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				let given = await github.refresh(refreshToken);
+				reached.resolve();
+				await answer.promise;
+				return given;
+			},
+			revokeToken: async token => {
+				if (failing && token !== "ghu_laptop") {
+					throw new GitHubError("GitHub didn't revoke the token", 502);
+				}
+				revoked.push(token);
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warned = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Its access token is near its end and still serves: GitHub renews it, and the browser
+			// signs out before the answer comes. The token it ended with is revoked at once.
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 - 60_000);
+			let renewing = sessions.resolve(issued.id).catch(() => undefined);
+			await reached.promise;
+			expect(await sessions.revoke(request)).toBe(issued.id);
+			await sessions.revocations();
+			expect(revoked).toEqual(["ghu_laptop"]);
+			// Then the renewal's answer comes, and revoking what GitHub gave fails.
+			answer.resolve();
+			await renewing;
+			await sessions.revocations();
+			expect(revoked).toEqual(["ghu_laptop"]);
+			// Still owed: once GitHub answers, what the renewal got is revoked, nothing presented again.
+			failing = false;
+			now = new Date(now.getTime() + 2 * 60 * 60_000);
+			expect(await sessions.revokeOwed()).toBe(1);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_laptop", "ghu_rotated_1"]]);
+			expect((await storage.revocationsOwed.count()).count).toBe(0);
+		} finally {
+			paused.mockRestore();
+			warned.mockRestore();
+		}
+	});
+
+	it("act on no owed revocation as a pass read it, once a grant was kept in its place since", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let github = new GitHubTokens();
+		let asked: string[] = [];
+		let revoked: string[] = [];
+		let failing = true;
+		let lease = (await storage.leases.acquire("writer", "only", 60_000))!;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			lease: () => lease,
+			refresh: async refreshToken => {
+				asked.push(refreshToken);
+				return github.refresh(refreshToken);
+			},
+			revokeToken: async token => {
+				if (failing) throw new GitHubError("GitHub didn't revoke the token", 502);
+				revoked.push(token);
+			},
+		});
+		let issued = await sessions.issue("U_test", github.grant("laptop"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warned = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			// Revoked by a refresh as it ends with its access token run out: what GitHub gave is kept
+			// in place of what was owed, and revoking it fails.
+			let before = (await storage.sessions.get(issued.id, now))!.credentials!;
+			now = new Date(now.getTime() + grant.accessExpiresIn * 1_000 + 60_000);
+			expect(await sessions.revoke(request)).toBe(issued.id);
+			await sessions.revocations();
+			expect([asked, revoked]).toEqual([["ghr_laptop"], []]);
+			let [owed] = await storage.revocationsOwed.due(clock(), 10);
+			expect(owed?.credentials.revision).toBe(before.revision + 1);
+			// A pass works through a page read before then: the sign-in as it ended. It presents
+			// nothing again and removes nothing.
+			let { presented: _, ...kept } = owed!;
+			let reading = spyOn(storage.revocationsOwed, "due").mockImplementation(async () => [
+				{ ...kept, credentials: before },
+			]);
+			failing = false;
+			expect(await sessions.revokeOwed()).toBe(0);
+			expect([asked, revoked]).toEqual([["ghr_laptop"], []]);
+			expect((await storage.revocationsOwed.count()).count).toBe(1);
+			// A pass that reads it again revokes what the refresh gave.
+			reading.mockRestore();
 			now = new Date(now.getTime() + 2 * 60 * 60_000);
 			expect(await sessions.revokeOwed()).toBe(1);
 			expect([asked, revoked]).toEqual([["ghr_laptop"], ["ghu_rotated_1"]]);

@@ -2916,13 +2916,15 @@ export class Sessions {
 		this.#presented.delete(id);
 		if (!this.#options.revokeToken || current.source) return;
 		// Storage owes it too, from the write that ended it (`revocationsOwed`): once it is revoked
-		// here, nothing is owed any more; until then, the writer's sweep leaves it to this.
+		// here, nothing is owed any more for what this process holds; until then, the writer's sweep
+		// leaves it to this. What a renewal claimed, or kept there since, stays owed.
+		let covered = { revision: current.revision };
 		this.#revokingHere.add(id);
 		this.#tracked(current.user.login, async () => {
 			try {
 				if (current.accessExpiresAt > this.#clock()) {
 					await this.#revoked(current.accessToken);
-					await this.#owedDone(id);
+					await this.#owedDone(id, covered);
 					return;
 				}
 				// Its access token has run out: its refresh token is what is left, unless a renewal
@@ -2933,7 +2935,7 @@ export class Sessions {
 				if (presented) return;
 				// Nothing left that GitHub would take.
 				if (because === "refused" || current.refreshExpiresAt <= this.#clock()) {
-					await this.#owedDone(id);
+					await this.#owedDone(id, covered);
 					return;
 				}
 				// No longer renewing, as it drains: the next writer revokes what is owed.
@@ -2944,15 +2946,14 @@ export class Sessions {
 					// A renewal here that claimed its refresh token settles that first.
 					await this.#markedHere.get(id);
 					// Storage owes it: presented once, claimed there first, what GitHub gives kept there.
-					// Claimed by another attempt, it is left to the writer's sweep.
-					let revoked = await this.#refreshToRevoke(
+					// Claimed by another attempt, or kept there since, it is left to the writer's sweep.
+					await this.#refreshToRevoke(
 						current.session,
 						current.secretHash,
 						current.revision,
 						current,
 						lease,
 					);
-					if (revoked === true) await this.#owedDone(id);
 					return;
 				}
 				// The login has ended by design: only the writer that still refreshes spends its token.
@@ -2968,11 +2969,14 @@ export class Sessions {
 		});
 	}
 
-	/** Nothing is owed any more for login `id`: removed from storage, as the writer. */
-	async #owedDone(id: string): Promise<void> {
+	/**
+	 * Nothing is owed any more for login `id` as `covered` describes it: removed from storage, as the
+	 * writer, where storage still owes exactly that.
+	 */
+	async #owedDone(id: string, covered: { revision: number; claim?: Uint8Array }): Promise<void> {
 		if (!this.#key || this.#options.writer?.() === false) return;
 		let lease = this.#options.lease?.();
-		if (lease) await this.#storage.revocationsOwed.done(id, lease);
+		if (lease) await this.#storage.revocationsOwed.done(id, covered, lease);
 	}
 
 	/**
@@ -3022,34 +3026,40 @@ export class Sessions {
 	/** Revokes one owed login's grant; true once nothing is owed for it. Throws to try again later. */
 	async #revokeOwedOne(owed: OwedRevocation, lease: Lease): Promise<boolean> {
 		let id = owed.session.id;
+		// Only what was read is done with: a grant kept in its place since, or a claim made since,
+		// stays owed for the next pass.
+		let covered = {
+			revision: owed.credentials.revision,
+			...(owed.presented ? { claim: owed.presented } : {}),
+		};
 		let tokens = await this.#opened(owed.session, owed.credentials);
 		let now = this.#clock();
 		let refresh = this.#options.refresh;
 		if (tokens && tokens.accessExpiresAt > now) {
 			await this.#revoked(tokens.accessToken);
-		} else if (tokens && refresh && tokens.refreshExpiresAt > now) {
-			let revoked = await this.#refreshToRevoke(
+		} else if (tokens && refresh && tokens.refreshExpiresAt > now && !owed.presented) {
+			return this.#refreshToRevoke(
 				owed.session,
 				owed.credentials.secretHash,
 				owed.credentials.revision,
 				tokens,
 				lease,
 			);
-			if (revoked === false) return false;
 		}
 		// Revoked, or nothing left that GitHub would take: its tokens run out, or one it gave, or
-		// sealed so this deployment can't open it.
-		await this.#storage.revocationsOwed.done(id, lease);
-		return true;
+		// sealed so this deployment can't open it, or its refresh token claimed by an attempt before,
+		// whose grant, if GitHub gave one, that attempt kept.
+		return this.#storage.revocationsOwed.done(id, covered, lease);
 	}
 
 	/**
 	 * Revokes an ended login's grant by its refresh token, as its access token has run out: the token
-	 * presented once, claimed in what storage owes first; what GitHub gives kept there, sealed, before
-	 * it is revoked, so a revocation that fails is tried again with it rather than lost. True once
-	 * nothing more is to be done for it here: revoked, or claimed by an attempt before, whose grant, if
-	 * GitHub gave one, that attempt kept; or GitHub refusing the token outright. False where GitHub
-	 * was asked nothing, to try again. Throws where GitHub or storage failed, the claim kept.
+	 * presented once, claimed in what storage owes first, while storage still owes the `revision` of
+	 * its credentials read; what GitHub gives kept there, sealed, before it is revoked, so a revocation
+	 * that fails is tried again with it rather than lost. Then nothing is owed for it any more, unless
+	 * storage owes something else since. True once revoked, or GitHub refused the token outright;
+	 * false where it is left owed: storage owes another revision or a claim already, or GitHub was
+	 * asked nothing. Throws where GitHub or storage failed, the claim kept.
 	 */
 	async #refreshToRevoke(
 		session: WebSession,
@@ -3064,7 +3074,7 @@ export class Sessions {
 		// Ready to seal before GitHub is asked: what it gives is then kept with local work alone.
 		let sealing = await this.#sealer!.prepare();
 		let claim = claimFor(tokens.refreshToken);
-		if (!await this.#storage.revocationsOwed.present(id, claim, lease)) return true;
+		if (!await this.#storage.revocationsOwed.present(id, revision, claim, lease)) return false;
 		let grant: GitHubTokenGrant | typeof SUPERSEDED;
 		try {
 			grant = await whileStill("github-refresh-to-revoke", {
@@ -3073,7 +3083,10 @@ export class Sessions {
 			}, () => refresh(tokens.refreshToken));
 		} catch (err) {
 			// Refused outright: GitHub keeps nothing of it to revoke.
-			if (err instanceof GitHubTokenError && err.terminal && err.status === 401) return true;
+			if (err instanceof GitHubTokenError && err.terminal && err.status === 401) {
+				await this.#storage.revocationsOwed.done(id, { revision, claim }, lease);
+				return true;
+			}
 			throw err;
 		}
 		if (grant === SUPERSEDED) {
@@ -3082,19 +3095,21 @@ export class Sessions {
 		}
 		// Kept where it is owed before it is revoked. Where storage can't keep it now, it is revoked
 		// from here alone.
-		await this.#keepOwed(
+		let kept = await this.#keepOwed(
 			session,
 			secretHash,
 			revision,
-			{
-				grant,
-				authorizedAt: tokens.authorizedAt,
-			},
+			{ grant, authorizedAt: tokens.authorizedAt },
 			claim,
 			lease,
 			sealing,
 		);
 		await this.#revoked(grant.accessToken);
+		await this.#storage.revocationsOwed.done(
+			id,
+			kept ? { revision: revision + 1 } : { revision, claim },
+			lease,
+		);
 		return true;
 	}
 
