@@ -604,14 +604,14 @@ export function implementationConnector(
 			}
 			// Its machine may still come back after the restart and carry on with it.
 			if (resuming(build)) return;
-			// Its own connection has gone quiet while its machine is back on a newer one, as when its
-			// connector stopped and its service started it again. A connector still running the build
-			// renews it on the new connection within seconds of registering, which moves the build
-			// there, so one that hasn't, a heartbeat's allowance on, started without it. The allowance
-			// is counted on the clock that only moves forward, so a step of the wall clock never cuts
-			// it short.
-			let back = !connected && connections.known(build.connectionId) && build.machineId
-				? connections.newestOpenFor(build.machineId)
+			// Its own connection has gone quiet while its machine is back on one it opened after it, as
+			// when its connector stopped and its service started it again. A connector still running
+			// the build renews it on the new connection within seconds of registering, which moves the
+			// build there, so one that hasn't, a heartbeat's allowance on, started without it. The
+			// allowance is counted on the clock that only moves forward, so a step of the wall clock
+			// never cuts it short.
+			let back = !connected && build.machineId
+				? connections.backFor(build.machineId, build.connectionId)
 				: undefined;
 			let left = back !== undefined && back >= RECONNECTED_MS;
 			// Otherwise ended only once no heartbeat came for the whole window its connector waits out

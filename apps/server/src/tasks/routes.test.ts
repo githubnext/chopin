@@ -2213,6 +2213,41 @@ test("a step of the wall clock as a machine reconnects never ends a build its co
 	}
 });
 
+test("a running build whose connection goes quiet while an older connection of its machine stays live is kept for the whole window, as no newer one came", async () => {
+	let context = await setup();
+	let clocks = clocksFor(context);
+	try {
+		let { connection, built } = await running(context);
+		let hint = { id: built.id, documentId: context.plan.id };
+		await clocks.advance(5_000);
+		// A second process of the machine takes the build over on a connection of its own; the first
+		// still asks for work on the older one.
+		let second = await reconnect(context, connection.machineToken);
+		expect(await tool(context, second.token, "renew_implementation_build", hint))
+			.toEqual({ accepted: true });
+		context.experiments.connections.stopWaiting();
+		let after = async (ms: number) => {
+			await clocks.advance(ms);
+			await tool(context, connection.token, "wait_for_work");
+			await context.implementations.sweep();
+			return context.plan.builds.at(-1)!;
+		};
+		// The build's connection goes quiet: unheard for 90 seconds by 90 seconds on.
+		expect(await after(60_000)).toMatchObject({
+			state: "running",
+			connectionId: second.connection.id,
+		});
+		expect(await after(60_000)).toMatchObject({
+			state: "running",
+			connectionId: second.connection.id,
+		});
+	} finally {
+		clocks.restore();
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
 test("a running build its connector renews on the machine's new connection carries on, however long its old one still counts", async () => {
 	let context = await setup();
 	let clock = clockFor(context);
