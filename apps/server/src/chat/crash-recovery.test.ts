@@ -97,6 +97,8 @@ test("a reply that only read, cut off by a process that died, is run again by th
 	// Nobody is offered a Retry of a message that waits to be answered.
 	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBeUndefined();
 	expect(next.chat.queue.map(item => item.text)).toEqual(["write the plan"]);
+	// Clients are told it waits again: its waiting state is a newer revision than any they had.
+	expect(next.chat.entries[0]?.queued).toEqual({ rev: 1, position: 1 });
 
 	Chat.resume(next.context);
 	await until(() => next.prompts.length === 1);
@@ -194,6 +196,48 @@ test("a reply that called a write where no session is kept is not run again: Cha
 	Chat.resume(next.context);
 	await Bun.sleep(10);
 	expect(next.prompts).toEqual([]);
+});
+
+test("the Retry Chat offers for a reply cut off while a child document was open runs it with that child open", async () => {
+	let h = await running(["refine_decision"]);
+	for (let row of h.line.rows.values()) row.focus = { channelId: "C_child", title: "Rollout" };
+	let next = await killed(h);
+	expect(next.chat.entries.at(-1)?.turnFailure).toMatchObject({
+		request: h.chat.entries[0]!.id,
+		focus: "C_child",
+	});
+});
+
+test("a message given to a turn while it ran is not that turn's reply: a turn that may have changed something and saved nothing of its own is not gone on with", async () => {
+	let h = recorded();
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	await h.chat.beforeWrite!();
+	await Chat.send(h.context, speaking("bo"), member("and add tests"));
+	await until(() => h.chat.entries.some(entry => entry.text === "and add tests"));
+	await h.context.persist();
+	let next = await killed(h, { continues: true });
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+});
+
+test("a thread's answer copied into Chat while a Chat turn ran is not that turn's reply: a turn that may have changed something and saved nothing of its own is not gone on with", async () => {
+	let h = recorded();
+	await Chat.send(h.context, socket(), member("@chopin write the plan"));
+	await until(() => h.prompts.length === 1);
+	await h.chat.beforeWrite!();
+	// A thread's answer to a message also sent to Chat lands in Chat meanwhile, as a copy.
+	appendEntries(h.chat, {
+		id: "thread-answer",
+		author: { kind: "agent" },
+		text: "The thread's answer.",
+		ts: 0,
+		fromThread: "thread-root",
+	});
+	await h.context.persist();
+	let next = await killed(h, { continues: true });
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
 });
 
 test("a message is sent back once: its reply cut off again by a process that died, it is not run a third time", async () => {
@@ -665,4 +709,22 @@ test("an instruction an MCP caller gave while nothing ran, its process killed on
 	Chat.resume(next.context);
 	await until(() => next.prompts.length === 1);
 	expect(next.prompts[0]).toContain("write the plan");
+});
+
+test("a restart that cuts a reply once it saved that a change is about to run, before the change's line is in the transcript, never runs it again as at first", async () => {
+	let h = await running(["read_plan"]);
+	let request = h.chat.entries[0]!.id;
+	// A change is about to run: the turn saved that it may have changed something.
+	await h.chat.beforeWrite!();
+	Chat.holdStarts();
+	Chat.interrupt(h.chat, Chat.RESTART_INTERRUPTED);
+	await until(() => !h.chat.busy);
+	await h.context.persist();
+	let next = await killed(h);
+	Chat.holdStarts(false);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.chat.entries.at(-1)?.turnFailure?.request).toBe(request);
+	Chat.resume(next.context);
+	await Bun.sleep(20);
+	expect(next.prompts).toEqual([]);
 });

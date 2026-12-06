@@ -81,7 +81,7 @@ function reporting(tools: ToolSet, room: DocumentRoom, toolSignal?: AbortSignal)
 					let stops = [options.abortSignal, toolSignal].filter(signal => signal !== undefined);
 					try {
 						// A call that may change something runs only once Chat has saved that it may.
-						if (!READ_TOOLS.has(name)) await room.plan.chat?.beforeWrite?.();
+						if (!READ_TOOLS.has(name)) await room.beforeWrite?.();
 						output = await execute(
 							input,
 							toolSignal ? { ...options, abortSignal: AbortSignal.any(stops) } : options,

@@ -204,6 +204,9 @@ test("a person's message already waiting to start keeps its place, and the instr
 	h.emit("session.idle");
 	await until(() => h.prompts.length === 3);
 	expect(h.prompts[2]).toBe("@bo: Add rate limiting.");
+	// Another document's instruction is not a person's own message: its row goes as its turn starts,
+	// and nothing sends it back after a restart.
+	expect(h.line.rows.size).toBe(0);
 	await finish(h);
 });
 

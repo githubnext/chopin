@@ -235,6 +235,11 @@ export type DocumentRoom = {
 	readReference?: (id: string, repositoryId: string) => Promise<unknown>;
 	/** The current turn's cancellation, read per call when a session is retained. */
 	turnSignal?: () => AbortSignal | undefined;
+	/**
+	 * Resolves once the Chat or thread whose turn runs here has saved that the turn may have changed
+	 * something: a call that may runs only after it (`Chat.beforeWrite`).
+	 */
+	beforeWrite?: () => Promise<void>;
 	/** Hears the ids of the Decision cards this room's Planner creates; set in a Chat thread. */
 	decisionsAsked?: (ids: string[]) => void;
 	/**

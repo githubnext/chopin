@@ -837,14 +837,16 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 /**
  * How a reply a restart cuts off can be picked up again by the next process: run again as at first
  * when every call it made only read (`READ_TOOLS`; a tool it does not name counts as a write, and so
- * does a decision it opened), whether or not a write it called was applied yet; gone on with from
- * the agent's saved session when it called a write and its harness keeps one (a full Atomic
- * session); otherwise not at all, and Retry is offered.
+ * does a decision it opened) and its message isn't marked as one whose turn may have changed
+ * something (`turnWrote`: saved before a write runs, and from the start on a machine's Planner);
+ * gone on with from the agent's saved session when it may have written and its harness keeps one (a
+ * full Atomic session); otherwise not at all, and Retry is offered.
  */
-function recoveryOf(context: Room): Recovery["kind"] | undefined {
+function recoveryOf(context: Room, entry: MemberEntry): Recovery["kind"] | undefined {
 	let { chat } = context;
 	let calls = [...chat.toolEntries?.keys() ?? []].map(id => tool(chat, id)?.name);
-	let wrote = (chat.captured?.size ?? 0) > 0
+	// Saved ahead of a change, before its call's line may be in the transcript (`aheadOfWrites`).
+	let wrote = !!entry.turnWrote || (chat.captured?.size ?? 0) > 0
 		|| calls.some(name => name === undefined || !READ_TOOLS.has(name));
 	if (!wrote) return "retry";
 	return context.config.harness === "atomic" && context.sessionForks ? "continue" : undefined;
@@ -865,7 +867,7 @@ async function requeueCut(context: Room, notice: string): Promise<boolean> {
 	if (!entry || entry.author.kind !== "member" || (entry.recovery?.attempts ?? 0) >= 1) {
 		return false;
 	}
-	let kind = recoveryOf(context);
+	let kind = recoveryOf(context, entry);
 	if (!kind) return false;
 	let item: Queued = {
 		entry: entry.id,
@@ -1507,9 +1509,11 @@ export function restore(
 			if (turnWrote) wrote = true;
 		}
 		if (kept.has(entry.id)) return streaming ? { ...rest, streaming } : rest;
-		if (streaming) cut = true;
+		// A thread's reply copied into Chat is the thread's to pick up, not Chat's.
+		let own = thread !== "" || entry.fromThread === undefined;
+		if (streaming && own) cut = true;
 		if (!rest.tools?.some(tool => tool.status === "running")) return rest;
-		cut = true;
+		if (own) cut = true;
 		return {
 			...rest,
 			tools: rest.tools.map(tool => {
@@ -1769,10 +1773,14 @@ export function publicEntry(value: Wire.Entry): Wire.Entry {
 }
 
 export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
-	let { viaReaction, answeredIntents } = value as MemberEntry;
+	let { viaReaction, answeredIntents, recovery, turnRunning, turnWrote } = value as MemberEntry;
 	let kept: MemberEntry = publicEntry(value);
 	if (viaReaction) kept.viaReaction = viaReaction;
 	if (answeredIntents?.length) kept.answeredIntents = [...answeredIntents];
+	// What a restart reads to pick up a thread's message whose reply it cut off, as in Chat.
+	if (recovery) kept.recovery = { ...recovery };
+	if (turnRunning) kept.turnRunning = turnRunning;
+	if (turnWrote) kept.turnWrote = turnWrote;
 	return kept;
 }
 
@@ -3716,7 +3724,7 @@ async function processSend(
 		// prompt.
 		chat.busy = true;
 		chat.turn = begin(chat, handle, chat.entries.length + 1);
-		if (lineStore(context) && !context.threadRoot) {
+		if (lineStore(context)) {
 			let requester = { userId: ws.data.principalId, ...(focus ? { focus } : {}) };
 			row = runningRow(context, entry, requester, handle, text, context.claimantSessionId);
 		}
@@ -3911,7 +3919,7 @@ async function processRetry(
 	// still sends the message back (`restore`).
 	let retried = chat.entries.find(entry => entry.id === request.id) as MemberEntry | undefined;
 	let requester = { userId: ws.data.principalId, ...(focus ? { focus } : {}) };
-	let row = retried && lineStore(context) && !context.threadRoot
+	let row = retried && lineStore(context)
 		? runningRow(
 			context,
 			retried,
@@ -4584,6 +4592,7 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 		jobs: context.jobs,
 		...(context.children ? { children: causedBy(context.children, cause) } : {}),
 		turnSignal: () => chat.turnController?.signal,
+		beforeWrite: async () => await chat.beforeWrite?.(),
 		...(context.threadAsked && { decisionsAsked: context.threadAsked }),
 		...(context.unsentDecisions && { unsentDecisions: context.unsentDecisions }),
 		...(!chat.job && {
@@ -5529,7 +5538,7 @@ async function run(
 		) as MemberEntry | undefined
 		: undefined;
 	try {
-		if (member && !member.orchestrated && chat.turn && !context.threadRoot) {
+		if (member && !member.orchestrated && chat.turn) {
 			marked = await markRunning(context, member, handle, text, claimantSessionId);
 		}
 		chat.beforeWrite = marked ? aheadOfWrites(context, marked) : undefined;
@@ -5993,7 +6002,7 @@ async function run(
 		}
 		// Its row goes only once the turn's end is saved: until then, what was saved still says the
 		// turn runs, and a process that takes over needs the row to send its message back.
-		if (marked && ended && !handedOver && !waitsInLine(marked)) {
+		if (marked && ended && !handedOver && !waitsInLine(marked, lineThread(context))) {
 			await forgetRow(context, marked.id);
 		}
 		if (jobTurn) {
@@ -6218,7 +6227,7 @@ async function startQueued(
 		leave(entry, now());
 		// A person's own message keeps its row while its turn runs, and is saved as running with its
 		// start, for a process that dies under it to send it back (`restore`).
-		let rowKept = !item.orchestrated && !context.threadRoot;
+		let rowKept = !item.orchestrated;
 		// A message a restart sent back is picked up as its record says, once.
 		let picked = pickUp(chat, entry as MemberEntry, item.handle, lineThread(context));
 		if (picked.removed.length) takeOut(chat, picked.removed);
