@@ -1,4 +1,5 @@
 import { registerImplementationRoutes } from "./tasks/routes";
+import { UNWRAPPED_FOR_MS } from "./auth/sealing";
 import { launchIssuers, registerIssuers } from "./machine-issuers";
 import { draftInstruction, draftRefusal } from "./tasks/draft";
 import { planningReadiness } from "./tasks/plan-graphs";
@@ -5396,6 +5397,35 @@ let timed = async <T>(name: string, step: () => Promise<T>): Promise<T> => {
 };
 
 let listening: Server<SocketData> | undefined;
+/** Until this process takes the writer lease, when it next unwraps stored credentials' keys. */
+let warming: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Unwraps, in standby, the data keys of the sign-ins and AI credentials this process opens as it
+ * takes over, where Key Vault sealed them, so the handover waits on no Key Vault; again before
+ * they expire, while the wait goes on.
+ */
+function warmCredentials(): void {
+	let started = performance.now();
+	void hostedAuth.sessions.warm()
+		.then(people => aiCredentials?.warm(people))
+		.then(() =>
+			console.info(
+				`chopin: unwrapped the keys of stored credentials in standby (${
+					Math.round(performance.now() - started)
+				} ms)`,
+			)
+		)
+		.catch(err =>
+			console.warn(
+				"chopin: could not unwrap the keys of stored credentials in standby -",
+				err instanceof Error ? err.message : String(err),
+			)
+		)
+		.finally(() => {
+			if (writerLease.held || leaseWait?.signal.aborted) return;
+			warming = setTimeout(warmCredentials, UNWRAPPED_FOR_MS / 2);
+		});
+}
 if (config.handover.wait) {
 	// Before the wait, so a stop that arrives in standby leaves at once with nothing to release.
 	process.on("SIGINT", signal);
@@ -5405,6 +5435,8 @@ if (config.handover.wait) {
 	console.log(
 		`chopin: standby on ${config.host}:${config.port}, waiting for the writer lease`,
 	);
+	// Sealing under Key Vault off, there is nothing to unwrap, and Key Vault is asked nothing.
+	if (config.auth.credentialVault) warmCredentials();
 }
 
 let acquiredAt = 0;
@@ -5433,6 +5465,7 @@ try {
 	} else {
 		acquired = await storage.leases.acquire("chopin:writer", owner, LEASE_TTL_MS);
 	}
+	if (warming) clearTimeout(warming);
 	if (!acquired) throw new Error("another Chopin instance owns the database");
 	acquiredAt = performance.now();
 	readiness.acquired();

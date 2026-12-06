@@ -592,6 +592,9 @@ type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
  * Copilot refuses a request sent with it, never asked before each launch; the token never leaves
  * the server.
  */
+/** How many people's AI credentials `warm` reads at a time. */
+const WARM_AT_ONCE = 8;
+
 export class AiCredentials {
 	readonly #storage: StorageAdapter;
 	/** What seals and opens AI accounts' keys and tokens. */
@@ -1576,6 +1579,31 @@ export class AiCredentials {
 	/** Ends every launch on a machine asked for with a token other than `tokenHash`, its own now. */
 	async machineTokenReplaced(machineId: string, tokenHash: Uint8Array): Promise<void> {
 		await this.#storage.aiPlaceholders.deleteReplaced(this.#lease(), machineId, tokenHash);
+	}
+
+	/**
+	 * Has Key Vault unwrap the data keys of `people`'s stored AI keys and sign-ins, a few at a time,
+	 * without opening any, as `Sessions.warm` does for their logins: a process about to take over
+	 * then opens them without waiting on Key Vault. Asks Key Vault nothing for one sealed with
+	 * SESSION_ENCRYPTION_KEY; one it can't unwrap now is opened, or refused, when it is used.
+	 */
+	async warm(people: Iterable<string>): Promise<void> {
+		let queue = [...people];
+		let next = async (): Promise<void> => {
+			let userId = queue.shift();
+			if (userId === undefined) return;
+			try {
+				for (let record of await this.#storage.aiCredentials.list(userId)) {
+					for (let sealed of [record.ciphertext, record.tokens]) {
+						if (sealed) await this.#sealer.warm(sealed);
+					}
+				}
+			} catch {
+				// Opened, or refused, when it is used.
+			}
+			return next();
+		};
+		await Promise.all(Array.from({ length: Math.min(WARM_AT_ONCE, queue.length) }, next));
 	}
 
 	/**
