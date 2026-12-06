@@ -10,8 +10,8 @@ import { imageHelperReply } from "./pool-image-helper";
 /**
  * A guest virtual machine the connector runs on a pool machine, as the base builder sees it: started
  * through the pool image helper on a disk the helper verified, reached through the guest's launcher,
- * and stopped in order. The `vm` sandbox engine provides `startVm`; a pool image without it has no
- * guest machines, and its connector builds bases on the host as before.
+ * and stopped in order. The `vm` sandbox engine opens them with `openGuestMachines`; a pool image
+ * without it has no guest machines, and its connector builds bases on the host as before.
  */
 
 /** One of a launch's two output streams. */
@@ -369,25 +369,41 @@ type LaunchState = "starting" | "running" | "stopping";
 /** A launch id or image id as the helper takes it. */
 const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
-/** Starts guest machines as `startVm` does, keeping what a failed start owes in `cleanups`. */
-export function createStartVm(cleanups?: ReturnType<typeof vmCleanups>): StartVm {
-	return (helper, request, signal) =>
-		cleanups
-			? cleanups.serial(request.imageId, () => startMachine(helper, request, signal, cleanups))
-			: startMachine(helper, request, signal);
+/** The guest machines this connector may have running, as `vmCleanups` keeps them. */
+type VmLaunches = ReturnType<typeof vmCleanups>;
+
+/**
+ * The `vm` engine's guest machines, each start written down in the connector's own `folder`: what
+ * the connector opens them with, once, before it takes any work. Every cleanup still owed there, a
+ * machine a connector before this one handed off and left running included, is run through
+ * `helper` first; a machine still owed after that keeps its disk from any other start.
+ */
+export async function openGuestMachines(options: {
+	folder: string;
+	helper: string;
+	cpus: number;
+	memoryMiB: number;
+}): Promise<GuestMachines> {
+	let launches = vmCleanups(options.folder);
+	await launches.settle(options.helper);
+	return { startVm: createStartVm(launches), cpus: options.cpus, memoryMiB: options.memoryMiB };
 }
 
 /**
- * Starts a guest machine through the helper at `helper`, answering once its launcher answers.
- * A refusal throws `VmRefused` with the helper's code; a boot that timed out is tried once more.
+ * Starts a guest machine through the helper at `helper`, answering once its launcher answers, its
+ * launch written down in `launches` throughout. A refusal throws `VmRefused` with the helper's code;
+ * a boot that timed out is tried once more. Starts of one image take turns.
  */
-export const startVm: StartVm = createStartVm();
+export function createStartVm(launches: VmLaunches): StartVm {
+	return (helper, request, signal) =>
+		launches.serial(request.imageId, () => startMachine(helper, request, signal, launches));
+}
 
 async function startMachine(
 	helper: string,
 	request: StartVmRequest,
 	signal: AbortSignal,
-	cleanups?: ReturnType<typeof vmCleanups>,
+	cleanups: VmLaunches,
 ): Promise<VmSession> {
 	let { imageId, launchId } = request;
 	if (!LAUNCH_ID.test(imageId) || !LAUNCH_ID.test(launchId)) {
@@ -406,17 +422,17 @@ async function startMachine(
 	 */
 	let forgetting = (launch: string) => () => {
 		try {
-			cleanups?.clear(imageId, launch);
+			cleanups.clear(imageId, launch);
 		} catch {}
 	};
 	let forget = forgetting(launchId);
-	let earlier: ReturnType<ReturnType<typeof vmCleanups>["find"]>;
+	let earlier: ReturnType<VmLaunches["find"]>;
 	try {
-		earlier = cleanups?.find(imageId);
+		earlier = cleanups.find(imageId);
 	} catch (error) {
 		throw error instanceof VmRefused ? error : unrecorded(error);
 	}
-	if (earlier && cleanups?.holds(imageId)) {
+	if (earlier && cleanups.holds(imageId)) {
 		throw new VmRefused(
 			"vm-running",
 			"A guest machine this connector started still runs on this disk, so no other starts.",
@@ -440,7 +456,7 @@ async function startMachine(
 	}
 	// Written down before the helper is asked, so a connector that stops anywhere after still knows it.
 	try {
-		cleanups?.begin(imageId, launchId);
+		cleanups.begin(imageId, launchId);
 	} catch (error) {
 		throw unrecorded(error);
 	}
@@ -535,13 +551,13 @@ async function startMachine(
 	// Its session answers: it is its engine's now, once that is written down; a machine that can't
 	// be is taken down rather than left looking like an unfinished start.
 	try {
-		cleanups?.move(imageId, launchId, "running");
+		cleanups.move(imageId, launchId, "running");
 	} catch (error) {
 		launcher.close();
 		agent.close();
 		throw await undo(unrecorded(error));
 	}
-	cleanups?.hold(imageId, launchId);
+	cleanups.hold(imageId, launchId);
 	let stopping: Promise<void> | undefined;
 	let stopped = false;
 	return {
@@ -561,9 +577,9 @@ async function startMachine(
 					// From here the machine owes its cleanup, should this stop not see it through: no session
 					// holds it, whether or not `stopping` could be written down, so a later start of its
 					// image or `settle` takes it down.
-					cleanups?.release(imageId, launchId);
+					cleanups.release(imageId, launchId);
 					try {
-						cleanups?.move(imageId, launchId, "stopping");
+						cleanups.move(imageId, launchId, "stopping");
 					} catch {}
 					// The guest's own shutdown, unless the caller can't wait for it.
 					if (!stopSignal.aborted) {
