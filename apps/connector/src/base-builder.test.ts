@@ -344,11 +344,34 @@ test.skipIf(process.platform !== "linux")(
 			text: "",
 		});
 		expect(built(["image:1"], {}, "bubblewrap")).toEqual({ builder: undefined, text: "" });
-		// An image size it can't use: none, and the machine's log says how to set it.
-		for (let size of ["", "1024", String(1024 ** 3 + 1), "4GiB", String(2 ** 60)]) {
+		// An image size it can't use: none, and the machine's log says how to set it. Only whole decimal digits
+		// count, so a sign, a space, hex or a fraction, which Number() would take, is refused too.
+		for (
+			let size of [
+				"",
+				"1024",
+				String(1024 ** 3 - 4096),
+				String(1024 ** 3 + 1),
+				"4GiB",
+				String(2 ** 60),
+				` ${4 * 1024 ** 3}`,
+				`${4 * 1024 ** 3} `,
+				`+${4 * 1024 ** 3}`,
+				"0x100000000",
+				`${4 * 1024 ** 3}.0`,
+			]
+		) {
 			let { builder, text } = built(["image:1"], { CHOPIN_SNAPSHOT_IMAGE_BYTES: size });
 			expect(builder, size).toBeUndefined();
 			expect(text, size).toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+		}
+		// A size it can use, 1 GiB itself among them, gets past that check: what stops these is the host tools, which
+		// aren't set up here.
+		for (let size of [String(1024 ** 3), String(4 * 1024 ** 3), String(1024 ** 3 + 4096)]) {
+			let { builder, text } = built(["image:1"], { CHOPIN_SNAPSHOT_IMAGE_BYTES: size });
+			expect(builder, size).toBeUndefined();
+			expect(text, size).not.toContain("CHOPIN_SNAPSHOT_IMAGE_BYTES");
+			expect(text, size).toContain("The pool snapshot tools aren't set up.");
 		}
 	},
 );

@@ -1,0 +1,433 @@
+import { expect, test } from "bun:test";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { BaseBuildReport } from "./base-build";
+import {
+	baseEngine,
+	engineCheckpoint,
+	type HostTools,
+	reportBase,
+	type StoreGrant,
+} from "./base-engine";
+
+const COMMIT = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+const SHA = "a".repeat(64);
+const BASE = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+const CONTENT = `base-${"b".repeat(32)}`;
+
+/** A folder for one test, removed after it. */
+function folder(name: string) {
+	let path = mkdtempSync(join(tmpdir(), `chopin-${name}-`));
+	return { path, [Symbol.dispose]: () => rmSync(path, { recursive: true, force: true }) };
+}
+
+/**
+ * Atomic's engine as a script: it writes what it was run with to `ran`, and prints `reply`, exiting
+ * with `code`. The engine reaches neither: both are named in the script itself, as runHostSnapshots
+ * hands the engine an environment of its own.
+ */
+function engine(dir: string, reply: string, code = 0) {
+	let path = join(dir, "atomic");
+	writeFileSync(join(dir, "reply"), reply);
+	writeFileSync(
+		path,
+		[
+			"#!/bin/sh",
+			`{ pwd; printf '%s\\n' "$@"; printf 'cache=%s\\n' "$ATOMIC_SNAPSHOTS_BASE_CACHE_DIR"; } > '${
+				join(dir, "ran")
+			}'`,
+			`cat '${join(dir, "reply")}'`,
+			`exit ${code}`,
+			"",
+		].join("\n"),
+	);
+	chmodSync(path, 0o755);
+	return path;
+}
+
+const host = (engine: string): HostTools =>
+	({
+		engine,
+		helper: "/run/pool/helper.sock",
+		images: "/srv/images",
+		staging: "/srv/staging",
+	}) as HostTools;
+
+test.skipIf(process.platform === "win32")(
+	"the engine runs one host command through the helper in the build's private folder, its base cache there, and answers its JSON",
+	async () => {
+		using dir = folder("base-engine");
+		using scratch = folder("base-scratch");
+		let run = baseEngine(host(engine(dir.path, '{"handle":"h-1"}\n')), () => scratch.path);
+
+		expect(await run(["checkpoint", "--image", "/srv/images/b.img"], new AbortController().signal))
+			.toEqual({ handle: "h-1" });
+
+		expect(readFileSync(join(dir.path, "ran"), "utf8").split("\n")).toEqual([
+			scratch.path,
+			"snapshots",
+			"host",
+			"checkpoint",
+			"--image",
+			"/srv/images/b.img",
+			"--mount-helper",
+			"/run/pool/helper.sock",
+			"--json",
+			`cache=${join(scratch.path, "cache")}`,
+			"",
+		]);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"the engine refuses without the build's private folder, and names a refused base's credential apart from any other failure",
+	async () => {
+		using dir = folder("base-engine");
+		using scratch = folder("base-scratch");
+		let signal = new AbortController().signal;
+
+		await expect(baseEngine(host(engine(dir.path, "{}\n")), () => undefined)(["release"], signal))
+			.rejects.toThrow("The base build's private folder isn't available.");
+		expect(existsSync(join(dir.path, "ran"))).toBe(false);
+
+		let other =
+			"Atomic couldn't prepare the repository base. Check the pool image's snapshot tools and storage.";
+		for (
+			let [reply, code] of [
+				['{"error":{"code":"chain-conflict"}}\n', 1],
+				["not json\n", 0],
+				['{"ok":true}\n', 3],
+			] as const
+		) {
+			await expect(
+				baseEngine(host(engine(dir.path, reply, code)), () => scratch.path)(["publish"], signal),
+			)
+				.rejects.toThrow(other);
+		}
+		await expect(
+			baseEngine(
+				host(engine(dir.path, '{"error":{"code":"secret-in-diff"}}\n', 1)),
+				() => scratch.path,
+			)([
+				"publish",
+			], signal),
+		).rejects.toThrow(
+			"The repository base held a credential its build used, so it wasn't published.",
+		);
+	},
+);
+
+/** A checkpoint through a stand-in engine that records each call and answers as `answers` says. */
+async function checkpointed(
+	scratch: string | undefined,
+	options: {
+		checkpoint?: Record<string, unknown>;
+		base?: Record<string, unknown>;
+		publish?: (args: string[], signal: AbortSignal) => Promise<Record<string, unknown>>;
+		deadline?: number;
+		secrets?: readonly string[];
+	} = {},
+) {
+	let calls: string[][] = [];
+	let checkpoint = await engineCheckpoint({
+		host: host("/opt/atomic"),
+		imagePath: "/srv/images/b.img",
+		job: { repository: "octocat/Hello-World", commit: COMMIT },
+		scratch: () => scratch,
+		renew: async (): Promise<StoreGrant> => ({
+			url: "https://acct.blob.core.windows.net/c/r/_bases/b",
+			credential: { type: "azure-sas", sas: "sv=1", expiresAt: "2026-12-06T13:00:00.000Z" },
+			deadline: options.deadline ?? performance.now() + 60_000,
+		}),
+		runEngine: async (args, signal) => {
+			calls.push(args);
+			if (args[0] === "checkpoint") {
+				return options.checkpoint ?? { handle: "h/1", attestation: { sig: "s" }, position: 2 };
+			}
+			if (args[0] === "publish" && options.publish) return options.publish(args, signal);
+			return {
+				base: options.base ?? { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA },
+			};
+		},
+		...(options.secrets ? { secrets: options.secrets } : {}),
+	}, new AbortController().signal);
+	return { checkpoint, calls };
+}
+
+test("a checkpoint names the image to the helper, publishes it as the commit of its repository, and releases it by the helper's handle", async () => {
+	using scratch = folder("base-scratch");
+	let stored: { credential: unknown; mode: number } | undefined;
+	let { checkpoint, calls } = await checkpointed(scratch.path, {
+		publish: async args => {
+			let file = args[args.indexOf("--credential-file") + 1]!;
+			stored = {
+				credential: JSON.parse(readFileSync(file, "utf8")),
+				mode: statSync(file).mode & 0o777,
+			};
+			return { base: { baseId: CONTENT, rawSha256: SHA, compactSha256: "c".repeat(64) } };
+		},
+	});
+	expect(checkpoint.position).toBe(2);
+	expect(checkpoint.attestation).toEqual({ sig: "s" });
+
+	expect(await checkpoint.upload(new AbortController().signal)).toEqual({
+		contentId: CONTENT,
+		rawSha256: SHA,
+		compactSha256: "c".repeat(64),
+	});
+	await checkpoint.release();
+
+	expect(calls).toEqual([
+		["checkpoint", "--mount-helper-image-dir", "/srv/images", "--image", "/srv/images/b.img"],
+		[
+			"publish",
+			"--handle",
+			'"h/1"',
+			"--storage",
+			"https://acct.blob.core.windows.net/c/r/_bases/b",
+			"--credential-file",
+			join(scratch.path, "store.json"),
+			"--repo-url",
+			"https://github.com/octocat/Hello-World.git",
+			"--head",
+			COMMIT,
+		],
+		["release", "--handle", '"h/1"'],
+	]);
+	expect(stored).toEqual({
+		credential: { type: "azure-sas", sas: "sv=1", expiresAt: "2026-12-06T13:00:00.000Z" },
+		mode: 0o600,
+	});
+	expect(readdirSync(scratch.path)).toEqual([]);
+});
+
+test("a checkpoint the helper answers without a handle, an attestation or a position is refused", async () => {
+	using scratch = folder("base-scratch");
+	await expect(checkpointed(scratch.path, { checkpoint: { handle: "h-1", position: 1 } })).rejects
+		.toThrow(
+			"The image helper returned an invalid base checkpoint.",
+		);
+});
+
+test("an upload without the build's private folder, or with Chopin's credential run out, publishes nothing", async () => {
+	using scratch = folder("base-scratch");
+	let missing = await checkpointed(undefined);
+	await expect(missing.checkpoint.upload(new AbortController().signal)).rejects.toThrow(
+		"The base build's private folder isn't available.",
+	);
+	let expired = await checkpointed(scratch.path, { deadline: performance.now() - 1 });
+	await expect(expired.checkpoint.upload(new AbortController().signal)).rejects.toThrow(
+		"Chopin's upload credential expired.",
+	);
+	for (let { calls } of [missing, expired]) {
+		expect(calls.map(args => args[0])).toEqual(["checkpoint"]);
+	}
+	expect(readdirSync(scratch.path)).toEqual([]);
+});
+
+test("a publish stops when Chopin's credential runs out while it runs, and leaves no credential behind", async () => {
+	using scratch = folder("base-scratch");
+	let { checkpoint } = await checkpointed(scratch.path, {
+		deadline: performance.now() + 200,
+		publish: (_args, signal) =>
+			new Promise((_resolve, reject) => {
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+			}),
+	});
+	await expect(checkpoint.upload(new AbortController().signal)).rejects.toThrow();
+	expect(readdirSync(scratch.path)).toEqual([]);
+});
+
+test("a publish with values to scan reads them from a private file; without any, it lists no file", async () => {
+	using scratch = folder("base-scratch");
+	let seen: { values: unknown; mode: number } | undefined;
+	let scanned = await checkpointed(scratch.path, {
+		secrets: ["ghs_guestBaseCloneToken0123456789"],
+		publish: async args => {
+			let scan = args[args.indexOf("--scan-secrets-file") + 1]!;
+			seen = {
+				values: JSON.parse(readFileSync(scan, "utf8")).values,
+				mode: statSync(scan).mode & 0o777,
+			};
+			return { base: { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA } };
+		},
+	});
+	await scanned.checkpoint.upload(new AbortController().signal);
+	expect(scanned.calls[1]!.slice(-2)).toEqual([
+		"--scan-secrets-file",
+		join(scratch.path, "scan.json"),
+	]);
+	expect(seen).toEqual({ values: ["ghs_guestBaseCloneToken0123456789"], mode: 0o600 });
+
+	let plain = await checkpointed(scratch.path, { secrets: [] });
+	await plain.checkpoint.upload(new AbortController().signal);
+	expect(plain.calls[1]).not.toContain("--scan-secrets-file");
+	expect(readdirSync(scratch.path)).toEqual([]);
+});
+
+test("a publish never writes over a credential or scan file already in the build's folder", async () => {
+	using scratch = folder("base-scratch");
+	for (let name of ["store.json", "scan.json"]) {
+		writeFileSync(join(scratch.path, name), "kept");
+		let { checkpoint, calls } = await checkpointed(scratch.path, {
+			secrets: ["ghs_guestBaseCloneToken0123456789"],
+		});
+		await expect(checkpoint.upload(new AbortController().signal)).rejects.toThrow(/EEXIST/);
+		expect(calls.map(args => args[0]), name).toEqual(["checkpoint"]);
+		rmSync(join(scratch.path, name), { force: true });
+	}
+});
+
+test("a publish whose base lacks its id or either digest fails, and removes its files all the same", async () => {
+	using scratch = folder("base-scratch");
+	let whole = { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA };
+	for (let missing of ["baseId", "rawSha256", "compactSha256"] as const) {
+		let base: Record<string, unknown> = { ...whole };
+		delete base[missing];
+		let { checkpoint } = await checkpointed(scratch.path, {
+			base,
+			secrets: ["ghs_guestBaseCloneToken0123456789"],
+		});
+		await expect(checkpoint.upload(new AbortController().signal), missing).rejects.toThrow(
+			"Atomic returned incomplete base information.",
+		);
+		expect(readdirSync(scratch.path), missing).toEqual([]);
+	}
+	let { checkpoint } = await checkpointed(scratch.path, {
+		publish: async () => ({}),
+	});
+	await expect(checkpoint.upload(new AbortController().signal)).rejects.toThrow(
+		"Atomic returned incomplete base information.",
+	);
+});
+
+/** Chopin's base-build/result, answering each post with the next of `answers`, recording what it got. */
+function chopin(answers: Array<() => Response>) {
+	let posts: unknown[] = [];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			if (new URL(request.url).pathname !== "/api/connector/base-build/result") {
+				return new Response(null, { status: 404 });
+			}
+			posts.push(await request.json());
+			return (answers.shift() ?? (() => new Response(null, { status: 503 })))();
+		},
+	});
+	return { url: server.url.origin, posts, [Symbol.asyncDispose]: () => server.stop(true) };
+}
+
+const PUBLISHED: BaseBuildReport = {
+	lease: "11111111-2222-4333-8444-555555555555",
+	attestation: { sig: "s" },
+	setup: { ok: true },
+	contentId: CONTENT,
+	rawSha256: SHA,
+	compactSha256: "c".repeat(64),
+};
+const confirmed = (base: Record<string, unknown>) => () =>
+	Response.json({
+		base: {
+			id: BASE,
+			contentId: CONTENT,
+			rawSha256: SHA,
+			compactSha256: "c".repeat(64),
+			kind: "blueprint",
+			...base,
+		},
+	});
+
+test("a report of a published base counts only when Chopin answers with that very base, of the kind its setup made", async () => {
+	let signal = new AbortController().signal;
+	{
+		await using server = chopin([confirmed({})]);
+		await reportBase(server.url, "machine", BASE, PUBLISHED, signal);
+		expect(server.posts).toEqual([PUBLISHED]);
+	}
+	{
+		await using server = chopin([confirmed({ kind: "clone-only" })]);
+		await reportBase(server.url, "machine", BASE, {
+			...PUBLISHED,
+			setup: { ok: false, step: 2, exitCode: 1 },
+		}, signal);
+	}
+	for (
+		let wrong of [
+			{ id: "77777777-7777-4888-8999-aaaaaaaaaaaa" },
+			{ contentId: `base-${"d".repeat(32)}` },
+			{ rawSha256: "d".repeat(64) },
+			{ compactSha256: "d".repeat(64) },
+			{ kind: "clone-only" },
+		]
+	) {
+		await using server = chopin([confirmed(wrong)]);
+		await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal), JSON.stringify(wrong))
+			.rejects.toThrow(
+				"Chopin didn't confirm the base build result.",
+			);
+		expect(server.posts).toHaveLength(1);
+	}
+	{
+		await using server = chopin([() => new Response(null, { status: 204 })]);
+		await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal)).rejects.toThrow(
+			"Chopin didn't confirm the base build result.",
+		);
+	}
+});
+
+test("a report of a failed build counts when Chopin takes it with nothing to say, and not when it answers otherwise", async () => {
+	let signal = new AbortController().signal;
+	let failed: BaseBuildReport = { lease: PUBLISHED.lease, failed: true };
+	{
+		await using server = chopin([() => new Response(null, { status: 204 })]);
+		await reportBase(server.url, "machine", BASE, failed, signal);
+		expect(server.posts).toEqual([failed]);
+	}
+	{
+		await using server = chopin([confirmed({})]);
+		await expect(reportBase(server.url, "machine", BASE, failed, signal)).rejects.toThrow(
+			"Chopin didn't confirm the base build result.",
+		);
+	}
+});
+
+test(
+	"a report Chopin can't take yet is tried three times, a second and then two apart, and a stopped build reports nothing",
+	async () => {
+		let signal = new AbortController().signal;
+		{
+			await using server = chopin([
+				() => new Response(null, { status: 503 }),
+				() => new Response(null, { status: 502 }),
+				confirmed({}),
+			]);
+			let started = performance.now();
+			await reportBase(server.url, "machine", BASE, PUBLISHED, signal);
+			expect(server.posts).toHaveLength(3);
+			expect(performance.now() - started).toBeGreaterThanOrEqual(2_900);
+		}
+		{
+			await using server = chopin([]);
+			await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal)).rejects.toThrow();
+			expect(server.posts).toHaveLength(3);
+		}
+		{
+			await using server = chopin([confirmed({})]);
+			await expect(reportBase(server.url, "machine", BASE, PUBLISHED, AbortSignal.abort())).rejects
+				.toThrow();
+			expect(server.posts).toEqual([]);
+		}
+	},
+	20_000,
+);
