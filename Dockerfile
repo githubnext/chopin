@@ -3,7 +3,9 @@
 ARG BUN_VERSION=1.4.5
 # The image that runs now, by a tag (BuildKit takes no image ID in FROM), so this build keeps the
 # hashed files of the builds before it and a tab left open across a deploy still finds its chunks.
-# Without one, or with an empty one as a first deploy passes, only this build's are served.
+# A first deploy passes no-previous, or nothing, and only this build's are served. The FROM below
+# reads it plainly, with no default of its own: a registry's scanner (`az acr build`) reads FROM
+# lines before the build, and can't parse a substitution with a modifier.
 ARG PREVIOUS_IMAGE=no-previous
 
 FROM oven/bun:${BUN_VERSION} AS manifests
@@ -44,7 +46,7 @@ RUN bun run build
 FROM oven/bun:${BUN_VERSION} AS no-previous
 RUN mkdir -p /app/apps/web/dist/assets /app/apps/web/kept-assets/assets
 
-FROM ${PREVIOUS_IMAGE:-no-previous} AS previous
+FROM ${PREVIOUS_IMAGE} AS previous
 # An image built before kept assets has no kept-assets directory. Making an empty one here keeps the
 # copy below working on Docker's classic builder, which some hosted image builds use and which,
 # unlike BuildKit, fails a COPY whose wildcard matches nothing.
