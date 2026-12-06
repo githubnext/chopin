@@ -53,7 +53,7 @@ Each turn runs on the GitHub App token and Copilot seat of the person who caused
 
 - Requires `HARNESS_AUTH=auto` (loopback `127.0.0.1` only; reads host Atomic login and env keys) or `HARNESS_AUTH=ai-gateway` (any bind; uses `AI_GATEWAY_API_KEY`).
 - Requires exact `MODEL` (`provider/model` in Atomic's catalog).
-- Uses a verified `checkout` from MCP [`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner) or a private `$XDG_STATE_HOME/chopin/planner/<doc-id>` folder (mount `/var/lib/chopin` in Docker). Sessions do not persist across restarts; provider 429s share one cooldown up to 60 s.
+- Uses a verified `checkout` from MCP [`invoke_planner`](mcp-tools.md#hand-an-instruction-to-the-planner) or a private `$XDG_STATE_HOME/chopin/planner/<doc-id>` folder (mount `/var/lib/chopin` in Docker). Sessions do not persist across restarts; provider 429s share one cooldown up to 60 s.
 
 ## Register the GitHub App
 

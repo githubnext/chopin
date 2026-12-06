@@ -80,15 +80,15 @@ Each task graph stores ordered tasks, dependencies, acceptance criteria, and thr
 
 The following table lists the MCP task lifecycle tools:
 
-| Tool                          | What it does                                                                                                                                                       |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `build_plan`                  | Starts, drafts-then-starts, retries, or rebuilds on the runner pool (see [Starting builds with `build_plan`](local-agent-mcp.md#starting-builds-with-build_plan)). |
-| `read_implementation`         | Reads the approved task graph, plan text, and repository metadata.                                                                                                 |
-| `start_implementation`        | Locks that exact graph version with repository, branch, and commit; returns `runId`.                                                                               |
-| `start_task` / `block_task`   | Starts a dependency-ready task or records a blocker without unlocking the graph.                                                                                   |
-| `report_pr` / `complete_task` | Links a PR to a task and completes it (or accepts `noChange: { reason, evidence }` when no code edit is needed; mutually exclusive with PRs).                      |
-| `report_verification`         | Submits whole-graph verification evidence; failures reopen named tasks.                                                                                            |
-| `request_revision`            | Unlocks the document so the plan can be revised.                                                                                                                   |
+| Tool                          | What it does                                                                                                                                             |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build_plan`                  | Starts, drafts-then-starts, retries, or rebuilds on the runner pool (see [Start a build with `build_plan`](mcp-tools.md#start-a-build-with-build_plan)). |
+| `read_implementation`         | Reads the approved task graph, plan text, and repository metadata.                                                                                       |
+| `start_implementation`        | Locks that exact graph version with repository, branch, and commit; returns `runId`.                                                                     |
+| `start_task` / `block_task`   | Starts a dependency-ready task or records a blocker without unlocking the graph.                                                                         |
+| `report_pr` / `complete_task` | Links a PR to a task and completes it (or accepts `noChange: { reason, evidence }` when no code edit is needed; mutually exclusive with PRs).            |
+| `report_verification`         | Submits whole-graph verification evidence; failures reopen named tasks.                                                                                  |
+| `request_revision`            | Unlocks the document so the plan can be revised.                                                                                                         |
 
 Every call after `start_implementation` requires a unique `idempotencyKey` and the permanent document UUID. Queuing or starting a build locks the document against planning edits, Planner writes, and Decision changes until the build ends. External `/mcp` callers sign in with OAuth (`documents:read` and repository read access to inspect; `work:start` and repository write access to start builds, claim a graph, or report lifecycle updates); a GitHub bearer token remains accepted as a deprecated fallback unless `MCP_GITHUB_BEARER=deny` is set (see [Connect a coding agent over MCP](local-agent-mcp.md)).
 

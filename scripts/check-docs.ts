@@ -408,23 +408,41 @@ export function checkCli(docs: Map<string, string>, facts: Facts): Problem[] {
 	return problems;
 }
 
-/** Rule 5: the MCP guide names every tool, and every tool it names exists. */
+/**
+ * Rule 5: the MCP tool reference names every tool, and neither MCP page (the reference and the
+ * guide to connecting a client) names anything else as one.
+ */
 export function checkMcp(docs: Map<string, string>, facts: Facts): Problem[] {
-	let file = "docs/local-agent-mcp.md";
-	let guide = docs.get(file);
-	if (guide === undefined) return [];
 	let problems: Problem[] = [];
 	let tools = new Set(facts.mcpTools);
 	let verbs = new Set(facts.mcpTools.map(tool => tool.split("_")[0]!));
-	for (let tool of tools) {
-		if (new RegExp(`\\b${escaped(tool)}\\b`).test(guide)) continue;
-		problems.push({
-			file,
-			line: 1,
-			message:
-				`never names \`${tool}\`, an MCP tool in apps/server/src/mcp.ts's TOOLS. Document it.`,
-		});
+	let reference = docs.get("docs/mcp-tools.md");
+	if (reference !== undefined) {
+		for (let tool of tools) {
+			if (new RegExp(`\\b${escaped(tool)}\\b`).test(reference)) continue;
+			problems.push({
+				file: "docs/mcp-tools.md",
+				line: 1,
+				message:
+					`never names \`${tool}\`, an MCP tool in apps/server/src/mcp.ts's TOOLS. Document it.`,
+			});
+		}
 	}
+	for (let file of ["docs/mcp-tools.md", "docs/local-agent-mcp.md"]) {
+		let guide = docs.get(file);
+		if (guide !== undefined) problems.push(...misnamedTools(file, guide, tools, verbs));
+	}
+	return problems;
+}
+
+/** The snake_case names on `file` that start as a tool does but aren't one. */
+function misnamedTools(
+	file: string,
+	guide: string,
+	tools: Set<string>,
+	verbs: Set<string>,
+): Problem[] {
+	let problems: Problem[] = [];
 	for (let line of linesOf(guide)) {
 		for (let span of line.spans) {
 			// A snake_case name that starts as a tool does, such as `read_documents`, is meant as one;

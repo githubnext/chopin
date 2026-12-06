@@ -242,7 +242,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
   - `instruct`: never steers into a running turn. It interrupts non-human turns (`interrupted: true`) and queues behind human turns, decision-delivery turns, or earlier same-doc instructions in `chat.queue` (humans jump ahead; Chopin turns stop max 3× in a row). `INTERRUPT_MS` leaves an unended stop as `pending: true` (`interrupt-pending`); instructions mark turns `Chat.Orchestrated`, survive closes/restarts, and drop only on archive.
   - `build`: uses shared `startPlanBuild` (`apps/server/src/tasks/start-build.ts`).
   - `index`: updates `## Documents created from this one` (auto-refreshed by `open`/`list`/`answer`/`build` only when changed).
-- **Limits:** Pre-054 documents lack `createdFrom`; `list`, `decisions`, `instruct`, `build`, and `index` cover up to 200 created documents. See [Creating documents](docs/hosted-agent.md#creating-documents) and [Orchestrating created documents](docs/local-agent-mcp.md#orchestrating-created-documents-with-orchestrate).
+- **Limits:** Pre-054 documents lack `createdFrom`; `list`, `decisions`, `instruct`, `build`, and `index` cover up to 200 created documents. See [Creating documents](docs/hosted-agent.md#creating-documents) and [Orchestrate created documents](docs/mcp-tools.md#orchestrate-created-documents-with-orchestrate).
 
 ## Research requests and child documents
 
@@ -396,3 +396,4 @@ When a disposable Planner session starts, diagnostics report available tool name
 - [exe.dev remote development](docs/exe-dev.md)
 - [PR preview testing](docs/preview-testing.md)
 - [Local coding-agent MCP](docs/local-agent-mcp.md)
+- [Chopin MCP tool reference](docs/mcp-tools.md)
