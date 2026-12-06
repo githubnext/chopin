@@ -9466,7 +9466,7 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	}
 });
 
-test("a Planner's MCP call made as nobody is logged once answered: its tool and how it ended, never its token or arguments", async () => {
+test("a Planner's MCP call made as nobody is logged: a tool call as it starts, every call as it ends, never its token or arguments", async () => {
 	let { documentId, request, pairRunner, runtime, storage, auth } = await setup(undefined, {
 		ai: () =>
 			({ sessionLaunch: async () => undefined, endedLaunches: new EndedLaunches() }) as never,
@@ -9516,6 +9516,7 @@ test("a Planner's MCP call made as nobody is logged once answered: its tool and 
 		let made = `chopin: Planner MCP call document=${documentId} machine=${connection.machine} `
 			+ "as=nobody reason=no-live-turn";
 		expect(lines).toEqual([
+			`${made} method=tools/call tool=invoke_planner outcome=started`,
 			`${made} method=tools/call tool=invoke_planner outcome=refused code=turn-required`,
 			`${made} method=tools/list outcome=done`,
 			`${made} method=other outcome=error code=-32700`,

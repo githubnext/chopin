@@ -347,18 +347,18 @@ export type McpSessions<Caller> = {
 };
 
 /**
- * What one request of a resolved caller came to, for a host's log: its method (one of MCP's,
- * `events` for opening the event stream, or `other`), the tool a `tools/call` named when it is one
- * of this server's (else `other`), and how it ended: done, refused (by the call's own refusal code,
- * or before dispatch: `not-acceptable`, `method-not-allowed`, `too-large`, `insufficient-scope`), or
- * an error (its JSON-RPC code, or `thrown`). A notification is told what it came to though it gets
- * no reply. Never the call's arguments or result. Told once the request ends: one still running,
- * or cut off by the process ending, hasn't been told.
+ * One request of a resolved caller, for a host's log: its method (one of MCP's, `events` for opening
+ * the event stream, or `other`), the tool a `tools/call` named when it is one of this server's (else
+ * `other`), and its outcome: `started` as a `tools/call` is dispatched, then how the request ended:
+ * done, refused (by the call's own refusal code, or before dispatch: `not-acceptable`,
+ * `method-not-allowed`, `too-large`, `insufficient-scope`), or an error (its JSON-RPC code, or
+ * `thrown`). A notification is told what it came to though it gets no reply. Never the call's
+ * arguments or result. A `tools/call` cut off by the process ending leaves its `started` alone.
  */
-export type AnsweredCall = {
+export type CallReport = {
 	method: string;
 	tool?: string;
-	outcome: "done" | "refused" | "error";
+	outcome: "started" | "done" | "refused" | "error";
 	code?: string;
 };
 
@@ -375,8 +375,11 @@ export type McpOptions<Caller> = {
 	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
 	 */
 	unpaid?: (caller: Caller) => boolean;
-	/** Told once what each request of a resolved caller came to (`AnsweredCall`). */
-	answered?: (caller: Caller, call: AnsweredCall) => void;
+	/**
+	 * Told what each request of a resolved caller came to, once it ends, and of a `tools/call` also
+	 * as it is dispatched (`CallReport`).
+	 */
+	called?: (caller: Caller, call: CallReport) => void;
 	/**
 	 * The scopes the caller's token holds, when it holds any: a tool call it doesn't cover is
 	 * answered by `insufficient` before anything runs.
@@ -1410,7 +1413,7 @@ const METHODS = new Set(["initialize", "notifications/initialized", "tools/list"
 const CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** A request's method and, for a `tools/call`, its tool: only names this server has. */
-function askedOf(body: unknown): Pick<AnsweredCall, "method" | "tool"> {
+function askedOf(body: unknown): Pick<CallReport, "method" | "tool"> {
 	let method = record(body)?.method;
 	if (typeof method !== "string" || !METHODS.has(method)) return { method: "other" };
 	if (method !== "tools/call") return { method };
@@ -1419,7 +1422,7 @@ function askedOf(body: unknown): Pick<AnsweredCall, "method" | "tool"> {
 }
 
 /** How `result` ended: an error's JSON-RPC code, a refusal's own code when it names one, or done. */
-function answer(result: Reply | undefined): Pick<AnsweredCall, "outcome" | "code"> {
+function answer(result: Reply | undefined): Pick<CallReport, "outcome" | "code"> {
 	if (result?.error) return { outcome: "error", code: String(result.error.code) };
 	let answered = record(result?.result);
 	if (answered?.isError !== true) return { outcome: "done" };
@@ -1823,7 +1826,7 @@ export function handler<Caller>(
 		if (!hasObjectParams(call)) return error(call.id, -32600, "invalid request");
 		let notification = !Object.hasOwn(call, "id");
 		// What the call came to is kept in `came`, answered or not: a notification gets no reply, but
-		// how it ended is still told (`AnsweredCall`).
+		// how it ended is still told (`CallReport`).
 		let respond = (result: unknown) => {
 			came.reply = reply(call.id, result);
 			return notification ? undefined : came.reply;
@@ -2418,8 +2421,9 @@ export function handler<Caller>(
 	async function answering(
 		request: Request,
 		caller: Caller,
-		ask: (call: Pick<AnsweredCall, "method" | "tool">) => void,
-		tell: (call: Pick<AnsweredCall, "outcome" | "code">) => void,
+		ask: (call: Pick<CallReport, "method" | "tool">) => void,
+		tell: (call: Pick<CallReport, "outcome" | "code">) => void,
+		dispatched: () => void,
 	): Promise<Response> {
 		if (request.method === "GET") {
 			ask({ method: "events" });
@@ -2462,6 +2466,7 @@ export function handler<Caller>(
 			return options.insufficient?.(request, lacking) ?? new Response("forbidden", { status: 403 });
 		}
 		let came: { reply?: Reply } = {};
+		dispatched();
 		let result = await dispatch(body, caller, client, created, known !== undefined, came);
 		tell(answer(came.reply ?? result));
 		return result
@@ -2477,19 +2482,24 @@ export function handler<Caller>(
 			return options.refuse?.(request) ?? new Response("unauthorized", { status: 401 });
 		}
 		// Every request of a resolved caller is told once, whatever it came to: answered, refused
-		// before it was dispatched, or failed with a throw.
-		let asked: Pick<AnsweredCall, "method" | "tool"> = { method: "other" };
-		let told: AnsweredCall | undefined;
-		let tell = (call: Pick<AnsweredCall, "outcome" | "code">) => {
+		// before it was dispatched, or failed with a throw. A `tools/call` is told as it is dispatched
+		// too, so one cut off by a crash still shows what was called.
+		let asked: Pick<CallReport, "method" | "tool"> = { method: "other" };
+		let told: CallReport | undefined;
+		let tell = (call: Pick<CallReport, "outcome" | "code">) => {
 			told = { ...asked, ...call };
 		};
 		try {
-			return await answering(request, caller, call => (asked = call), tell);
+			return await answering(request, caller, call => (asked = call), tell, () => {
+				if (asked.method === "tools/call") {
+					options.called?.(caller, { ...asked, outcome: "started" });
+				}
+			});
 		} catch (err) {
 			tell({ outcome: "error", code: "thrown" });
 			throw err;
 		} finally {
-			if (told) options.answered?.(caller, told);
+			if (told) options.called?.(caller, told);
 		}
 	};
 }

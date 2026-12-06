@@ -250,7 +250,7 @@ import {
 import { sameAttempt } from "../auth/launch-token-read";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import type { AiCredentials } from "../ai/credentials";
-import type { AnsweredCall } from "../mcp";
+import type { CallReport } from "../mcp";
 import type { HostedCaller } from "../mcp/hosted";
 import type { GitHubApp } from "../github/app";
 import type { GitHubTools } from "../github/as-app";
@@ -5559,7 +5559,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!channel || !user || !requester) return undefined;
 		if (await vouched(requester) !== "admitted") return undefined;
 		// A Planner's call made as someone other than its owner, the person whose turn made it or
-		// nobody, is logged once it is answered: what it called and how that ended, never its arguments.
+		// nobody, is logged: a tool call as it is dispatched, and every call once it ends, saying what
+		// it called and how that ended, never its arguments.
 		let madeAs = launch.kind !== "planner" || paying === launch.userId
 			? undefined
 			: paying
@@ -5619,7 +5620,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				...(paying ? {} : { unpaid: true as const }),
 				...(madeAs
 					? {
-						answered: (call: AnsweredCall) =>
+						called: (call: CallReport) =>
 							console.info(
 								`chopin: Planner MCP call document=${launch.documentId} machine=${launch.machineId} `
 									+ `as=${madeAs} method=${call.method}${call.tool ? ` tool=${call.tool}` : ""} `

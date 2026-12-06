@@ -695,11 +695,11 @@ describe("the MCP read protocol", () => {
 
 describe("what a request came to, for the host's log", () => {
 	it("names the method, a tool this server has, and the refusal's or error's code, never the arguments", async () => {
-		let answered: unknown[] = [];
+		let reported: unknown[] = [];
 		let mcp = handler({
 			caller: () => "octocat",
 			unpaid: () => true,
-			answered: (_caller, call) => answered.push(call),
+			called: (_caller, call) => reported.push(call),
 			documents: {
 				...reader(),
 				list: async (_caller, repository) => {
@@ -725,23 +725,61 @@ describe("what a request came to, for the host's log", () => {
 		await expect(tool("list_documents", { repository: "githubnext/broken" })).rejects.toThrow(
 			"storage is down",
 		);
-		expect(answered).toEqual([
+		expect(reported).toEqual([
 			{ method: "tools/list", outcome: "done" },
+			{ method: "tools/call", tool: "read_document", outcome: "started" },
 			{ method: "tools/call", tool: "read_document", outcome: "done" },
+			{ method: "tools/call", tool: "build_plan", outcome: "started" },
 			{ method: "tools/call", tool: "build_plan", outcome: "refused", code: "turn-required" },
+			{ method: "tools/call", tool: "list_documents", outcome: "started" },
 			{ method: "tools/call", tool: "list_documents", outcome: "error", code: "-32602" },
+			{ method: "tools/call", tool: "other", outcome: "started" },
 			{ method: "tools/call", tool: "other", outcome: "error", code: "-32601" },
 			{ method: "other", outcome: "error", code: "-32601" },
+			{ method: "tools/call", tool: "list_documents", outcome: "started" },
 			{ method: "tools/call", tool: "list_documents", outcome: "error", code: "thrown" },
 		]);
 	});
 
+	it("tells a tool call as it is dispatched, so one that never ends still shows what was called", async () => {
+		let reported: unknown[] = [];
+		let mcp = handler({
+			caller: () => "octocat",
+			called: (_caller, call) => reported.push(call),
+			documents: {
+				...reader(),
+				list: (_caller, repository) =>
+					repository === "githubnext/hang" ? new Promise<never>(() => {}) : Promise.resolve([]),
+			},
+		});
+		let list = (repository: string) =>
+			mcp(request({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "list_documents", arguments: { repository } },
+			}));
+		void list("githubnext/hang");
+		for (let waited = 0; reported.length === 0 && waited < 2_000; waited += 5) await Bun.sleep(5);
+		expect(reported).toEqual([{
+			method: "tools/call",
+			tool: "list_documents",
+			outcome: "started",
+		}]);
+		reported.length = 0;
+		await list("githubnext/chopin");
+		expect(reported).toEqual([
+			{ method: "tools/call", tool: "list_documents", outcome: "started" },
+			{ method: "tools/call", tool: "list_documents", outcome: "done" },
+		]);
+	});
+
 	it("tells a notification what it came to, though it gets no reply", async () => {
-		let answered: unknown[] = [];
+		let reported: unknown[] = [];
 		let mcp = handler({
 			caller: () => "octocat",
 			unpaid: () => true,
-			answered: (_caller, call) => answered.push(call),
+			called: (_caller, call) => reported.push(call),
 			documents: reader(),
 		});
 		let notify = (name: string, arguments_: unknown) =>
@@ -751,19 +789,22 @@ describe("what a request came to, for the host's log", () => {
 		expect((await notify("build_plan", { id: document.id })).status).toBe(202);
 		expect((await notify("list_documents", {})).status).toBe(202);
 		expect((await notify("read_document", { id: document.id })).status).toBe(202);
-		expect(answered).toEqual([
+		expect(reported).toEqual([
+			{ method: "tools/call", tool: "build_plan", outcome: "started" },
 			{ method: "tools/call", tool: "build_plan", outcome: "refused", code: "turn-required" },
+			{ method: "tools/call", tool: "list_documents", outcome: "started" },
 			{ method: "tools/call", tool: "list_documents", outcome: "error", code: "-32602" },
+			{ method: "tools/call", tool: "read_document", outcome: "started" },
 			{ method: "tools/call", tool: "read_document", outcome: "done" },
 		]);
 	});
 
 	it("tells each request a resolved caller made that is refused before dispatch, with a fixed code", async () => {
-		let answered: unknown[] = [];
+		let reported: unknown[] = [];
 		let mcp = handler({
 			caller: request =>
 				request.headers.get("authorization") === "Bearer allowed" ? "octocat" : undefined,
-			answered: (_caller, call) => answered.push(call),
+			called: (_caller, call) => reported.push(call),
 			scopes: () => ["documents:read"],
 			sessions: {
 				create: async () => {},
@@ -817,7 +858,7 @@ describe("what a request came to, for the host's log", () => {
 		).rejects.toThrow("sessions are down");
 		// A caller that isn't resolved is the host's to answer, and isn't told here.
 		await mcp(new Request("https://chopin.test/mcp", { method: "POST", body: "{}" }));
-		expect(answered).toEqual([
+		expect(reported).toEqual([
 			{ method: "events", outcome: "done" },
 			{ method: "events", outcome: "refused", code: "not-acceptable" },
 			{ method: "other", outcome: "refused", code: "method-not-allowed" },
