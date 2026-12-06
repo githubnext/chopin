@@ -167,9 +167,9 @@ verdict for the record `expected` at `now`, trusting `helperKey` alone:
 
 - `accept`, with the fields, and `resumable`, whether a wake may resume the memory image it records. Signing the
   fields with `signingKey` to expire at `expiresAt` gives the envelope byte for byte;
-- `refuse`, with the reason (`why`): `bad-signature` or `unknown-key` from the envelope, `fields` for fields that
-  aren't the disk fields alone or with the whole memory set, an unknown field, or a value of the wrong form, and
-  `not-expected` for a checkpoint of another document or generation.
+- `refuse`, with the reason (`why`): `bad-signature` or `unknown-key` from the envelope, `malformed` for fields
+  that aren't the disk fields alone or with the whole memory set, an unknown field, or a value of the wrong form,
+  and `other-document` for another document's checkpoint.
 
 ## Shared corpus
 

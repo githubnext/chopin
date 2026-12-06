@@ -250,7 +250,7 @@
 		{
 			"name": "The memory set without `memory`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -261,7 +261,7 @@
 		{
 			"name": "The memory set without `state`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -272,7 +272,7 @@
 		{
 			"name": "The memory set without `config`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -283,7 +283,7 @@
 		{
 			"name": "The memory set without `parent`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -294,7 +294,7 @@
 		{
 			"name": "The memory set without `compat`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -305,7 +305,7 @@
 		{
 			"name": "The memory set without `terminal`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -316,7 +316,7 @@
 		{
 			"name": "The disk with `memory` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -327,7 +327,7 @@
 		{
 			"name": "The disk with `state` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -338,7 +338,7 @@
 		{
 			"name": "The disk with `config` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -349,7 +349,7 @@
 		{
 			"name": "The disk with `parent` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -360,7 +360,7 @@
 		{
 			"name": "The disk with `compat` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -371,7 +371,7 @@
 		{
 			"name": "The disk with `terminal` alone of the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -382,7 +382,7 @@
 		{
 			"name": "An unknown field beside the memory set.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -393,7 +393,7 @@
 		{
 			"name": "An unknown field on a disk-only checkpoint.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -404,7 +404,7 @@
 		{
 			"name": "A member with a field it doesn't have (`config.bytes`).",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -415,7 +415,7 @@
 		{
 			"name": "`compat` without `devices`.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -426,7 +426,7 @@
 		{
 			"name": "`compat` with a field it doesn't have (`baseImage`).",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -437,7 +437,7 @@
 		{
 			"name": "`terminal` as a string.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -448,7 +448,7 @@
 		{
 			"name": "`terminal` null.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -459,7 +459,7 @@
 		{
 			"name": "`memory.bytes` negative.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -470,7 +470,7 @@
 		{
 			"name": "`state.bytes` as a string.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -481,7 +481,7 @@
 		{
 			"name": "`memory.digest` in uppercase.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -492,7 +492,7 @@
 		{
 			"name": "`config.digest` 63 characters.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -503,7 +503,7 @@
 		{
 			"name": "`parent` zero.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -514,7 +514,7 @@
 		{
 			"name": "`parent` as a string.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -525,7 +525,7 @@
 		{
 			"name": "`compat.snapshotFormat` as a string.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -536,7 +536,7 @@
 		{
 			"name": "`compat.vmm` null.",
 			"verdict": "refuse",
-			"why": "fields",
+			"why": "malformed",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
@@ -547,23 +547,12 @@
 		{
 			"name": "Another document's checkpoint.",
 			"verdict": "refuse",
-			"why": "not-expected",
+			"why": "other-document",
 			"envelope": {
 				"v": 1,
 				"keyId": "b184520a24c21584",
 				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0yIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo0LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
 				"signature": "mY6urZFAROwKWqqwUjbkacXKftIg2jXjBHBT4XXwt74YRW2LTdvrgX81B6LjqavWZUWU3qT15jeEK1MzfIaHDg"
-			}
-		},
-		{
-			"name": "Another generation.",
-			"verdict": "refuse",
-			"why": "not-expected",
-			"envelope": {
-				"v": 1,
-				"keyId": "b184520a24c21584",
-				"payload": "eyJiYXNlSWQiOiJiYXNlLTEiLCJjaGFpbiI6InBsYW5uZXItMCIsImNvbXBhdCI6eyJjcHVGZWF0dXJlcyI6IjFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWEiLCJjcHVNb2RlbCI6ImNob3Bpbi1wb29sLWNwdS0xIiwiZGV2aWNlcyI6IjVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWU1ZTVlNWUiLCJmaXJtd2FyZSI6IjNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MzYzNjM2MiLCJtZW1vcnlCeXRlcyI6NDI5NDk2NzI5Niwic25hcHNob3RGb3JtYXQiOjEsInRvb2xzRGlzayI6IjRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQ0ZDRkNGQiLCJ2bW0iOiIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiIn0sImNvbmZpZyI6eyJkaWdlc3QiOiI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiOGI4YjhiIn0sImRpZ2VzdCI6IjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYiLCJkb2N1bWVudCI6ImRvYy0xIiwiZXhwaXJlc0F0IjoxODMzMzE4MDAwMDAwLCJnZW5lcmF0aW9uIjo1LCJtZW1vcnkiOnsiYnl0ZXMiOjQyOTQ5NjcyOTYsImRpZ2VzdCI6IjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmY2ZjZmNmYifSwicGFyZW50IjozLCJwdXJwb3NlIjoiY2hlY2twb2ludCIsInN0YXRlIjp7ImJ5dGVzIjoxODM3MjksImRpZ2VzdCI6IjdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2E3YTdhN2EifSwidGVybWluYWwiOnRydWUsInR1cm4iOiJ0dXJuLTcifQ",
-				"signature": "70R82zk7HoF89K5zl23dtU3OxYkHPTv2fi_o7-VTykiijJCl4IA03V1kV1LU-DdoG45Aall-ipBHMPpbjM1rDA"
 			}
 		},
 		{
