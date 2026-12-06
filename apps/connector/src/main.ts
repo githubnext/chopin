@@ -713,7 +713,7 @@ export async function connect(
 	let helper = image?.imageHelper;
 	if (!preparing && helper !== undefined && !(injected.trustHelper ?? trustedHelper)(helper)) {
 		throw new Error(
-			`The image helper's socket ${helper} isn't there, or isn't one only root could have placed, so nothing was paired or started. It must be a socket root owns that other users can't open, at its real path, in folders only root can change. Start the helper, or make the image again with ${SELF} init --image-helper SOCKET.`,
+			`The image helper's socket ${helper} isn't there, or isn't one only root could have placed, so nothing was paired or started. It must be a socket root owns that only root and the socket's group can open, at its real path, in folders only root can change. Start the helper, or make the image again with ${SELF} init --image-helper SOCKET.`,
 		);
 	}
 	// What a prepared image staged is what this chopin finds, or nothing is paired.
@@ -1535,7 +1535,7 @@ const HELP = [
 	"Examples:",
 	"  Stage a pool machine image:",
 	`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
-	"  Stage a Linux pool image whose Planners save snapshots:",
+	"  Stage a Linux pool image with its snapshot disk and image helper:",
 	`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic \\`,
 	"      --snapshot-root /var/lib/chopin-snapshots \\",
 	"      --image-helper /run/chopin-images.sock --snapshot-image-size 64GiB",

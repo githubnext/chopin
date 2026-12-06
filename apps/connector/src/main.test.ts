@@ -2052,7 +2052,7 @@ test("each command's help is its usage, what it does, the sections it takes and 
 				"Example:",
 				"  Stage a pool machine image:",
 				`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic`,
-				"  Stage a Linux pool image whose Planners save snapshots:",
+				"  Stage a Linux pool image with its snapshot disk and image helper:",
 				`    CHOPIN_URL=https://chopin.example ${SELF} init --agent atomic \\`,
 				"      --snapshot-root /var/lib/chopin-snapshots \\",
 				"      --image-helper /run/chopin-images.sock --snapshot-image-size 64GiB",

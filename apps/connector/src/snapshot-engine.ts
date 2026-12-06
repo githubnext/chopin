@@ -67,7 +67,7 @@ function rootsOnly(path: string, facts: PathFacts) {
 
 /**
  * Whether `helper`, the image helper's socket `chopin init` was given, is one only root could have
- * placed: a socket root owns that other users can't open, at its real path, in folders only root can
+ * placed: a socket root owns that only root and its group can open, at its real path, in folders only root can
  * change, on a POSIX filesystem. Pairing, the helper key's registration and guest machines' stops
  * all trust what answers there, and config.json, where the path is saved, is the pool user's.
  */
