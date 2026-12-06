@@ -76,10 +76,10 @@ export type BuildHoldDeps = {
 	 */
 	withdraw: (channelId: string) => Promise<void>;
 	/**
-	 * Stops the document's draft turn, which went silent, as a CI system ends a job that produced
-	 * nothing; nothing when none runs.
+	 * Stops the draft turn `draftId` names, which went silent, as a CI system ends a job that
+	 * produced nothing; nothing when that draft's turn isn't the one running.
 	 */
-	stopDraft?: (channelId: string, cause: string) => void;
+	stopDraft?: (channelId: string, draftId: string, cause: string) => void;
 	/** Says in the document's Chat why its Build didn't start. */
 	notice: (channelId: string, text: string) => Promise<void>;
 	/** The document's hold changed: its people read its build again. */
@@ -137,16 +137,24 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * Each drafting hold's silence watch, by document: when its draft last produced output, on the
 	 * monotonic clock, and how to stop the watch.
 	 */
-	let silences = new Map<string, { hold: string; heard: number; stop: () => void }>();
+	let silences = new Map<
+		string,
+		{ hold: string; draft?: string; heard: number; stop: () => void }
+	>();
 
 	/**
 	 * Watches a hold's draft for silence: one that produces no output for `DRAFT_SILENCE_MS` ends
 	 * the hold, saying so; any output starts the time again (`heard`).
 	 */
-	function watch(hold: BuildHold): void {
+	function watch(hold: BuildHold, draft?: string): void {
 		let { channelId } = hold;
 		silences.get(channelId)?.stop();
-		let watching = { hold: hold.id, heard: monotonic(), stop: () => {} };
+		let watching = {
+			hold: hold.id,
+			...(draft !== undefined ? { draft } : {}),
+			heard: monotonic(),
+			stop: () => {},
+		};
 		let check = () => {
 			if (silences.get(channelId) !== watching) return;
 			let quiet = monotonic() - watching.heard;
@@ -159,9 +167,12 @@ export function buildHolds(deps: BuildHoldDeps) {
 				let kept = await deps.store.get(channelId);
 				if (!kept || kept.endedAt || kept.id !== hold.id) return;
 				if (drafting.get(channelId) === hold.id) drafting.delete(channelId);
-				await end(kept, DRAFT_SILENT);
-				// Its turn stops too: it won't build anything now, and holds the Planner for nothing.
-				deps.stopDraft?.(channelId, DRAFT_STOPPED);
+				// Its own draft's turn stops too, once this very hold ended for its silence: it won't
+				// build anything now. A later draft, or any other turn, runs on.
+				let ended = await end(kept, DRAFT_SILENT);
+				if (ended === "ended" && watching.draft !== undefined) {
+					deps.stopDraft?.(channelId, watching.draft, DRAFT_STOPPED);
+				}
 			}).catch(err => {
 				console.error(`chopin: a held Build of ${channelId} could not end -`, err);
 				arm(channelId, BUILD_HOLD_RETRY_MS);
@@ -322,6 +333,8 @@ export function buildHolds(deps: BuildHoldDeps) {
 		deps.changed(channelId);
 		// A press made before requests kept their options builds stopped tasks again, as Build plan.
 		let options = hold.options ?? { retry: true };
+		/** The draft of tasks this start began, which a silence ends. */
+		let draftId: string | undefined;
 		let result: StartPlanBuildResult;
 		try {
 			result = await deps.start({
@@ -338,6 +351,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 				...(options.retry !== undefined ? { retry: options.retry } : {}),
 				settled: outcome => void settle(hold, outcome),
 				mayQueue: () => mayStart(hold),
+				drafting: id => {
+					draftId = id;
+				},
 			});
 		} catch (err) {
 			drafting.delete(channelId);
@@ -349,7 +365,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			await deps.store.drafting(deps.lease(), channelId, hold.id, deps.now()).catch(err =>
 				console.error("chopin: could not record that a held Build's draft started -", err)
 			);
-			watch(hold);
+			watch(hold, draftId);
 			return;
 		}
 		drafting.delete(channelId);

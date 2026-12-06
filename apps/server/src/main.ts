@@ -5009,9 +5009,9 @@ buildHoldService = plannerAttachments && config.agent
 					return "forgotten" as const;
 				})),
 		busy: channelId => Rooms.get(channelId)?.plan?.chat.running,
-		stopDraft: (channelId, cause) => {
+		stopDraft: (channelId, draftId, cause) => {
 			let opened = Rooms.get(channelId)?.plan;
-			if (opened) Chat.stopDraft({ chat: opened.chat }, cause);
+			if (opened) Chat.stopDraft({ chat: opened.chat }, draftId, cause);
 		},
 		// Only while nothing else asks for the Planner: a message or a thread's reply waiting in
 		// line, or a saved answer waiting for it, keeps the request.
@@ -5097,6 +5097,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 		return {
 			kind: "drafting",
 			planRevision: result.draft.planRevision,
+			draftId: result.draft.id,
 			ended: done.promise,
 			release,
 		};

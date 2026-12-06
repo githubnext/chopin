@@ -4347,16 +4347,17 @@ let { job, cancelQueuedJobs, stopAfterPersistenceFailure } = createJobQueue({
 export { cancelQueuedJobs, job };
 
 /**
- * Stops the running turn when it is the document's draft of tasks (`TaskDraft`), with `cause` as
- * why it stopped; false when no draft turn runs. The server's own stop, as a CI system ends a job
- * that produced nothing for too long: whoever needs telling is told by its caller.
+ * Stops the running turn when it is the draft of tasks `draftId` names (`TaskDraft.id`), with
+ * `cause` as why it stopped; false when that draft's turn isn't the one running, so a later draft
+ * or any other turn runs on. The server's own stop, as a CI system ends a job that produced nothing
+ * for too long: whoever needs telling is told by its caller.
  */
-export function stopDraft(context: Pick<Room, "chat">, cause: string): boolean {
+export function stopDraft(context: Pick<Room, "chat">, draftId: string, cause: string): boolean {
 	let { chat } = context;
 	let draft = chat.draft;
 	let turn = chat.turnController;
 	if (
-		!chat.busy || !draft || !turn || turn.signal.aborted
+		!chat.busy || !draft || draft.id !== draftId || !turn || turn.signal.aborted
 		|| (draft.turn !== undefined && chat.turn?.id !== draft.turn)
 	) return false;
 	chat.stopCause = cause;
