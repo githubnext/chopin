@@ -39,8 +39,6 @@ type ManagedThread = {
 	copied: Set<string>;
 	/** The request ids of replies being sent with Also send to Chat, until the thread announces them. */
 	copyNext: Set<string>;
-	/** The reply to the Planner, also sent to Chat, whose turn's answer is copied into Chat. */
-	answering?: string;
 	saving?: Promise<void>;
 	/** Where the thread's session stood before the first turn for each message: a Retry goes back there. */
 	beforeTurn: Map<
@@ -111,10 +109,14 @@ function nowSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
+/** What a thread's loading changed in Chat: its copies that went, and the entries it added. */
+type Reconciled = { removed: string[]; added: Wire.Entry[] };
+
 function buildManagedThread(
 	topChat: Chat.Chat,
 	record: ChatThreadRecord,
 	rows: readonly ChatQueueRow[] = [],
+	reconciled: Reconciled = { removed: [], added: [] },
 ): ManagedThread {
 	let threadChat = Chat.restore(record.entries, false, rows, record.rootId);
 	if (record.lastSeq !== undefined) {
@@ -130,14 +132,31 @@ function buildManagedThread(
 	threadChat.composing = (turn, writing) =>
 		topChat.typists?.composing(record.rootId, turn, writing);
 	// What is in both transcripts is one object, so what streams into the thread streams into Chat.
+	// The thread says what became of its own entries: Chat's copy of one the thread doesn't have (the
+	// first words of a reply a restart cut off, saved in Chat but not in the thread) leaves Chat.
 	let copied = new Set<string>();
-	topChat.entries = topChat.entries.map(entry => {
-		if (entry.fromThread !== record.rootId) return entry;
+	topChat.entries = topChat.entries.flatMap(entry => {
+		if (entry.fromThread !== record.rootId) return [entry];
 		let own = threadChat.entries.find(value => value.id === entry.id);
-		if (!own) return entry;
-		copied.add(entry.id);
-		return own;
+		if (own) {
+			copied.add(entry.id);
+			return [own];
+		}
+		if (entry.author.kind === "member") return [entry];
+		reconciled.removed.push(entry.id);
+		return [];
 	});
+	// What the thread's restore says of a cut reply to a message also sent to Chat, its notice with
+	// Retry, Chat says too, as it would have heard it live.
+	for (let entry of threadChat.entries) {
+		let request = entry.turnFailure?.request;
+		if (request === undefined || !copied.has(request)) continue;
+		if (record.entries.some(value => value.id === entry.id)) continue;
+		entry.fromThread = record.rootId;
+		copied.add(entry.id);
+		appendEntries(topChat, entry);
+		reconciled.added.push(entry);
+	}
 	let managed: ManagedThread = {
 		record: structuredClone(record),
 		chat: threadChat,
@@ -158,8 +177,18 @@ function buildManagedThread(
 function goesToChat(managed: ManagedThread, entry: Wire.Entry): boolean {
 	if (managed.copied.has(entry.id)) return true;
 	if (entry.author.kind === "member") return managed.copyNext.has(entry.id);
-	return entry.author.kind === "agent" && managed.answering !== undefined
+	return entry.author.kind === "agent" && answersCopied(managed)
 		|| entry.turnFailure?.request !== undefined && managed.copied.has(entry.turnFailure.request);
+}
+
+/**
+ * Whether the thread's turn running now answers a message also sent to Chat: the request it
+ * answers, whether it began now, on a Retry, or as a restart sent it back. Any other turn's answer,
+ * a reaction's say, stays in the thread.
+ */
+function answersCopied(managed: ManagedThread): boolean {
+	let request = managed.chat.activeRequest?.entryId;
+	return request !== undefined && managed.copied.has(request);
 }
 
 async function ensureLoaded(
@@ -198,14 +227,30 @@ async function ensureLoaded(
 			}
 		}
 		let opened: ManagedThread[] = [];
+		let reconciled: Reconciled = { removed: [], added: [] };
 		for (let record of storedThreads) {
 			if (!state.threads.has(record.rootId)) {
-				let managed = buildManagedThread(context.chat, record, rows);
+				let managed = buildManagedThread(context.chat, record, rows, reconciled);
 				state.threads.set(record.rootId, managed);
 				opened.push(managed);
 			}
 		}
 		state.loaded = true;
+		// Whoever was shown Chat's history before its threads loaded is told what that changed.
+		if (reconciled.removed.length) {
+			broadcast(context.server, context.room, {
+				kind: "chat:removed",
+				ts: 0,
+				ids: reconciled.removed,
+			});
+		}
+		for (let entry of reconciled.added) {
+			broadcast(context.server, context.room, {
+				kind: "chat:message",
+				ts: 0,
+				entry: Chat.publicEntry(entry),
+			});
+		}
 		// Messages a thread kept waiting in line, through a restart, start once it is loaded again,
 		// and rows a thread no longer needs go.
 		for (let managed of opened) {
@@ -388,9 +433,7 @@ function copyToChat(
 		case "chat:message": {
 			let entry = (frame as Wire.Message).entry;
 			if (!goesToChat(managed, entry)) return undefined;
-			if (entry.author.kind === "member" && managed.copyNext.delete(entry.id)) {
-				if (entry.to === "planner") managed.answering = entry.id;
-			}
+			if (entry.author.kind === "member") managed.copyNext.delete(entry.id);
 			entry.fromThread = rootId;
 			let own = shared(entry.id);
 			if (own) own.fromThread = rootId;
@@ -428,7 +471,6 @@ function copyToChat(
 			return { ...(frame as Wire.Removed), ids };
 		}
 		case "chat:state":
-			if (!(frame as Wire.State).busy) managed.answering = undefined;
 			return undefined;
 		case "chat:reactions": {
 			// The message is one object in both transcripts: Chat saves and shows its reactions too.
@@ -954,13 +996,8 @@ export async function retryMessage(
 		fail(ws, msg.rid, "thread was not found");
 		return;
 	}
-	// The answer streams into Chat again, as the failed one did.
-	let answering = managed.copied.has(msg.message) && !managed.chat.busy;
-	if (answering) managed.answering = msg.message;
+	// The answer streams into Chat again, as the failed one did: its turn answers a copied message.
 	await Chat.retry(buildThreadRoom(boundTop, managed, override), ws, msg);
-	if (answering && !managed.chat.busy && managed.answering === msg.message) {
-		managed.answering = undefined;
-	}
 }
 
 /**

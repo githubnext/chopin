@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 
 import * as Chat from "./service";
+import * as Threads from "./threads";
 import * as Plan from "../plan/service";
 import { openPlan } from "../testing/plan";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
@@ -168,4 +169,95 @@ test("a document edit runs only after a save that says the turn may have changed
 test("a read saves nothing ahead of it", async () => {
 	let { commits } = await run("read_plan");
 	expect(commits.some(commit => commit.wrote)).toBe(false);
+});
+
+/** A Planner session that runs `harness` with the real tool wrapper, for `identity`'s room. */
+function plannerOf(identity: Awaited<ReturnType<typeof authenticatedMemory>>, harness: HarnessV1) {
+	identity.context.openPlannerSession = (owner, channel) =>
+		openPlannerSession(owner, channel, {
+			agent: createPlannerAgent(harness),
+			githubTools: async () => ({ ok: true, value: {} }),
+			createSandbox: async () =>
+				({
+					defaultWorkingDirectory: "/tmp",
+					async run() {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					},
+					async destroy() {},
+				}) as never,
+			registerCredential: () => () => {},
+		});
+}
+
+/** Sends "@chopin rewrite it" to the Planner in a thread of a new root message, and returns the thread. */
+async function askInThread(
+	opened: Awaited<ReturnType<typeof openPlan>>,
+	identity: Awaited<ReturnType<typeof authenticatedMemory>>,
+) {
+	let context = Threads.bindTopLevel(identity.context);
+	let socket = { data: { handle: "ana", principalId: "U_test" }, send() {} } as unknown as Socket;
+	let rootId = crypto.randomUUID();
+	await Threads.sendMessage(context, socket, {
+		kind: "chat:send",
+		rid: "root",
+		requestId: rootId,
+		text: "The rollout.",
+		to: "room",
+		ts: 0,
+	});
+	await Threads.sendMessage(context, socket, {
+		kind: "chat:send",
+		rid: "asked",
+		requestId: crypto.randomUUID(),
+		text: "@chopin rewrite it",
+		to: "planner",
+		thread: rootId,
+		ts: 0,
+	});
+	return opened.plan.chat.childChats!.get(rootId)!;
+}
+
+/** An edit of the plan to "After.". */
+function rewrite(opened: Awaited<ReturnType<typeof openPlan>>) {
+	return () => ({
+		revision: opened.plan.revision,
+		operations: [{ op: "replace_root", source: "# Plan\n\nAfter.\n" }],
+	});
+}
+
+test("in a thread, a document edit runs only after the thread saved that its turn may have changed something", async () => {
+	let opened = await openPlan("# Plan\n\nBefore.\n");
+	let identity = await authenticatedMemory(opened);
+	let holding = false;
+	let ranWhileHeld = false;
+	let aheadSaved = false;
+	let putThread = opened.storage.chatThreads.putThread.bind(opened.storage.chatThreads);
+	opened.storage.chatThreads.putThread = async (lease, record) => {
+		let wrote = record.entries.some(entry =>
+			entry.text === "rewrite it" && (entry as { turnWrote?: true }).turnWrote === true
+		);
+		if (wrote && !aheadSaved) {
+			aheadSaved = true;
+			holding = true;
+			await Bun.sleep(30);
+			holding = false;
+		}
+		return putThread(lease, record);
+	};
+	let earlier = opened.storage.channels.earlierSlugs.bind(opened.storage.channels);
+	opened.storage.channels.earlierSlugs = async id => {
+		if (holding) ranWhileHeld = true;
+		return earlier(id);
+	};
+	plannerOf(identity, calling("edit_plan", rewrite(opened)));
+	try {
+		let thread = await askInThread(opened, identity);
+		await thread.running;
+		expect(Plan.source(opened.plan)).toContain("After.");
+		expect(aheadSaved).toBe(true);
+		expect(ranWhileHeld).toBe(false);
+	} finally {
+		identity.revokeAll();
+		await Plan.close(opened.plan);
+	}
 });

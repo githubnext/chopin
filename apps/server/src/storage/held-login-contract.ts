@@ -155,8 +155,10 @@ export function heldLoginContract(name: string, factory: StorageFactory) {
 				expect(await storage.sessions.signedIn(userId, LATER)).toBe(false);
 				let sessionId = await login(storage, userId);
 				expect(await storage.sessions.signedIn(userId, LATER)).toBe(true);
-				// Expired by then.
+				// Expired by then, or just then.
 				expect(await storage.sessions.signedIn(userId, new Date(NOW.getTime() + 25 * 60 * 60_000)))
+					.toBe(false);
+				expect(await storage.sessions.signedIn(userId, new Date(NOW.getTime() + 24 * 60 * 60_000)))
 					.toBe(false);
 				await storage.sessions.rest(sessionId, id("planner"), turnOf(), NOW, lease);
 				expect((await storage.sessions.signOut(sessionId, LATER, lease)).outcome).toBe("held");

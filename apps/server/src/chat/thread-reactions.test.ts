@@ -297,6 +297,32 @@ test("❓ on the Planner's reply in a thread is answered in that thread, by its 
 	).toBe(true);
 });
 
+test("a reaction's answer in a thread stays out of Chat while a message also sent to Chat waits behind it, whose own answer goes there", async () => {
+	let reading = Promise.withResolvers<void>();
+	let held = false;
+	let w = await world(async function*(prompt) {
+		if (prompt.includes("reacted")) {
+			held = true;
+			await reading.promise;
+		}
+		yield* answering(prompt);
+	});
+	let ana = w.socket("ana");
+	let root = await w.send(ana.ws, "Root: use expand-only tables.");
+	await w.send(ana.ws, "@chopin which index?", { thread: root });
+	let thread = w.plan.chat.childChats!.get(root)!;
+	await until(() => agents(thread).length === 1 && !thread.busy);
+	await w.react(ana.ws, root, agents(thread)[0]!.id, "\u2753");
+	await until(() => held && thread.busy);
+	await w.send(ana.ws, "@chopin and the other one?", { thread: root, alsoToChat: true });
+	reading.resolve();
+	await until(() => agents(thread).length === 3 && !thread.busy);
+	let [, reaction, other] = agents(thread);
+	let inChat = new Set(w.plan.chat.entries.map(entry => entry.id));
+	expect(inChat.has(reaction!.id)).toBe(false);
+	expect(inChat.has(other!.id)).toBe(true);
+});
+
 test("❓ on a Planner's root in its thread is answered in the thread, started for it if nobody had", async () => {
 	let w = await world();
 	let ana = w.socket("ana");

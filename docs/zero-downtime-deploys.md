@@ -115,7 +115,7 @@ If the outgoing server tries to close an AI launch after losing the writer lease
 In-flight Planner turns handle a deploy as follows:
 
 - **Remote clients with `turn-handover`:** The outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), saves the turn cursor and completed write results in `planner_link_holds`, and exits. The new server resumes the same reply without replaying frames. If the client doesn't return within the window (at least 30 seconds), Chat posts a reconnect notice. See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
-- **Other turns:** Stopped cleanly with a notice; read-only or `HARNESS=atomic` turns re-queue once in place, and background jobs return to `pending` without spending retry attempts. A server that stops without warning leaves the choice to the next server, made from what it last saved; see [Chat](chat.md) for when it runs a message again.
+- **Other turns:** Stopped cleanly with a notice. A turn that only read re-queues once in place and runs again; a `HARNESS=atomic` turn that may have changed something re-queues once and goes on from its saved session. A turn under `HARNESS=remote` counts as one that may have changed something from its start, because the machine can run tools of its own, so it offers **Retry** instead. Background jobs return to `pending` without spending retry attempts. A server that stops without warning leaves the choice to the next server, made from what it last saved; see [Chat](chat.md) for when it runs a message again.
 
 **Rollback:** Keep migrations expand-only so old and new slots can share PostgreSQL during handover. Rolling back past new migrations requires restoring a pre-upgrade backup.
 
