@@ -229,7 +229,8 @@ pub fn shared_limits(cap: u64, members: &[Member]) -> Vec<(u64, Option<u64>)> {
 	let wanted: Vec<(u64, u64)> = members
 		.iter()
 		.filter(|m| !planner(m))
-		.map(|m| (if m.ended { m.used } else { cap.max(m.used) }, m.used))
+		// One ended grows no more: it is held to what it uses, never to nothing, which Windows refuses.
+		.map(|m| (if m.ended { m.used.max(AT_LIMIT) } else { cap.max(m.used) }, m.used))
 		.collect();
 	let build_limits = memory_limits(room, &wanted);
 	// What the builds' limits leave, shared out evenly where there is more than one Planner, as while
@@ -550,7 +551,7 @@ mod tests {
 		// together they're inside the pool less the margin. Without a Planner, nothing goes.
 		assert_eq!(victims(cap, &[planner(GIB), build(26 * GIB)]), [1]);
 		let gone = Member { kind: Some(Kind::Build), used: 0, ended: true };
-		assert_eq!(shared_limits(cap, &[planner(GIB), gone])[0], (cap, None));
+		assert_eq!(shared_limits(cap, &[planner(GIB), gone])[0], (cap - AT_LIMIT, None));
 		assert_eq!(victims(cap, &[build(27 * GIB)]), Vec::<usize>::new());
 		// An ended build isn't counted, and a launch of no kind is never ended.
 		let ended = Member { kind: Some(Kind::Build), used: 20 * GIB, ended: true };
