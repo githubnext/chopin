@@ -102,7 +102,7 @@ test("a reply cut off as its machine's connection dropped is the connection's to
 	expect(failureView({ kind: "dropped" }, now)).toBeUndefined();
 	expect(failureView({ kind: "dropped" }, now, true)).toEqual({
 		kind: "dropped",
-		title: "The reply stopped: this session's machine disconnected while it replied.",
+		title: "The reply stopped because this session's machine disconnected.",
 		retry: true,
 	});
 	expect(INTERNAL_IN_STATUS.test(failureView({ kind: "dropped" }, now, true)!.title)).toBe(false);

@@ -5908,9 +5908,10 @@ async function run(
 				? chopinWords(
 					// A link closed for good took what it had open with it; one kept for its client keeps it.
 					err instanceof PlannerLinkClosedError
-						? "The machine's connection closed during this reply. You can retry once it's back."
-						: "The machine's connection dropped during this reply. Its open questions are kept; "
-							+ "ask again once it has reconnected.",
+						? "This session's machine disconnected during this reply. Whoever sent the message can "
+							+ "retry it once the machine is back."
+						: "This session's machine disconnected during this reply. Its open questions are kept, "
+							+ "and whoever sent the message can retry it once the machine is back.",
 				)
 				: failure.kind === "tool"
 				? TOOL_UNAVAILABLE

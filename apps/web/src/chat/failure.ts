@@ -39,7 +39,7 @@ const TITLE: Record<Chat.TurnFailure["kind"], string> = {
 	tool: "The reply stopped: a tool it needed isn't available.",
 	"timed-out": "The reply took too long.",
 	unreachable: "Couldn't reach this session's machine to reply.",
-	dropped: "The reply stopped: this session's machine disconnected while it replied.",
+	dropped: "The reply stopped because this session's machine disconnected.",
 };
 
 /** Whether sending the same turn again can help: not for one that was refused, which would be again. */

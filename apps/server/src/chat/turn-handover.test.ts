@@ -1473,7 +1473,7 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		a.raw.socket.close(3000, "network failed");
 		await until(() => !a.first.context.chat.busy);
 		expect(said(a.first.context).at(-1)).toBe(
-			"The machine's connection closed during this reply. You can retry once it's back.",
+			"This session's machine disconnected during this reply. Whoever sent the message can retry it once the machine is back.",
 		);
 		expect(a.first.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "dropped" });
 		await until(async () =>
