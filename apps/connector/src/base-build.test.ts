@@ -203,3 +203,71 @@ test("a checkpoint refusal ends the build without an upload", async () => {
 	expect(events).toEqual(["mount", "clone", "detach", "report"]);
 	expect(reports).toEqual([{ lease: leaseId, failed: true }]);
 });
+
+test("a lease already over, or a stop already asked, starts nothing and reports nothing", async () => {
+	for (
+		let [what, deadline, stop] of [
+			["over", performance.now() - 1, false],
+			["ending now", performance.now(), false],
+			["unknown", Number.NaN, false],
+			["stopped", performance.now() + 60 * 60_000, true],
+		] as const
+	) {
+		let { runtime, events } = builder({ ok: true });
+		let signal = stop ? AbortSignal.abort() : new AbortController().signal;
+		await expect(runBaseBuild({ leaseId, deadline, runtime, signal }), what).resolves.toBe(
+			"stopped",
+		);
+		expect(events, what).toEqual([]);
+	}
+});
+
+test("a lease that ends during the build stops it, gives its image back, and reports nothing", async () => {
+	let { runtime, events } = builder({ ok: true });
+	runtime.clone = async () => {
+		events.push("clone");
+		await Bun.sleep(80);
+	};
+	await expect(
+		runBaseBuild({
+			leaseId,
+			deadline: performance.now() + 40,
+			runtime,
+			signal: new AbortController().signal,
+		}),
+	)
+		.resolves.toBe("stopped");
+	expect(events).toEqual(["mount", "clone", "detach"]);
+});
+
+test("a base whose integrity information isn't whole is reported as a failed build", async () => {
+	for (
+		let given of [
+			{ ...base, contentId: "base-0123" },
+			{ ...base, contentId: `${base.contentId}0` },
+			{ ...base, contentId: `x${base.contentId}` },
+			{ ...base, rawSha256: "a".repeat(63) },
+			{ ...base, rawSha256: `${"a".repeat(64)}0` },
+			{ ...base, rawSha256: "A".repeat(64) },
+			{ ...base, compactSha256: `0${"b".repeat(64)}` },
+			{ ...base, compactSha256: "" },
+		]
+	) {
+		let { runtime, reports } = builder({ ok: false, step: 1, exitCode: 1 });
+		let checkpoint = runtime.checkpoint;
+		runtime.checkpoint = async signal => ({
+			...await checkpoint(signal),
+			upload: async () => given,
+		});
+		await expect(run(runtime), JSON.stringify(given)).resolves.toBe("failed");
+		expect(reports, JSON.stringify(given)).toEqual([{ lease: leaseId, failed: true }]);
+	}
+});
+
+test("a report Chopin doesn't take leaves the build unconfirmed", async () => {
+	let { runtime } = builder({ ok: true });
+	runtime.report = async () => {
+		throw new Error("Chopin didn't confirm the base build result.");
+	};
+	await expect(run(runtime)).resolves.toBe("unconfirmed");
+});
