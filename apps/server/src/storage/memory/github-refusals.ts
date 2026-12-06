@@ -96,6 +96,14 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let { pending: _pending, ...refusal } = this.refusalNow(userId);
 		return refusal;
 	}
+	async lastRefusedAmong(userIds: readonly string[]) {
+		let refused = new Map<string, Date>();
+		for (let userId of userIds) {
+			let at = this.#lastRefused.get(userId);
+			if (at) refused.set(userId, new Date(at));
+		}
+		return refused;
+	}
 	async refusedAmong(userIds: readonly string[]) {
 		let refused = new Map<string, Date>();
 		for (let userId of userIds) {

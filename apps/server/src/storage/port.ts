@@ -953,6 +953,8 @@ export interface GitHubRefusalStore {
 	refusedAt(userId: string): Promise<Date | undefined>;
 	/** When GitHub last refused them, whether they signed in since or not. */
 	lastRefusedAt(userId: string): Promise<Date | undefined>;
+	/** `lastRefusedAt` for many people in one read: those of `userIds` GitHub ever refused, and when. */
+	lastRefusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
 	/**
 	 * `refusedAt` and `lastRefusedAt` read together in one step, so a refusal and a sign-in that
 	 * lifts it between two reads can't hide from both.
