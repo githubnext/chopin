@@ -418,11 +418,23 @@ let machineStores = config.machineStore && machineStoreServer
 			: { retentionMs: config.machineStore.retentionMs }),
 	})
 	: undefined;
-/** Where pool Planners save their files (`SNAPSHOT_STORE_URL`). */
-let snapshotStore = config.snapshotStore ? new SnapshotStore(config.snapshotStore) : undefined;
 /** Documents' snapshot data keys, wrapped in storage (SNAPSHOT_ENCRYPTION=on). */
 let snapshotKeys = config.snapshotKeys
 	? new SnapshotKeys(config.snapshotKeys, storage.machines)
+	: undefined;
+/**
+ * Where pool Planners save their files (`SNAPSHOT_STORE_URL`). With encryption on, a document's
+ * manifests are read under its disk key, opened for each read or collection that asks.
+ */
+let snapshotStore = config.snapshotStore
+	? new SnapshotStore(
+		config.snapshotStore,
+		snapshotKeys
+			? {
+				documentKey: async document => (await snapshotKeys!.key(heldLease(), document, "disk")).key,
+			}
+			: {},
+	)
 	: undefined;
 /**
  * Launches' logins to their repositories' databases on the machine store's server. A run's ends

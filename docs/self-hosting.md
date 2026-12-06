@@ -648,6 +648,10 @@ PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop 
 
 With `SNAPSHOT_ENCRYPTION=on`, Chopin gives each document a random 32-byte data key for its snapshot images, which the snapshot engine encrypts the document's saved files under. Chopin keeps each data key only wrapped, under one wrapping key of its own, and bound to its document, so a wrapped key copied to another document doesn't open. A wake hands the document's key to the pool machine that runs its Planner, only after every check of the machine, its lease and its Planner's credential, and Chopin never logs it. Chopin hands a key only to a machine whose connector says it keeps keys in memory alone at that moment: swap off, a private folder in memory to hand them to the snapshot engine in, and an engine that reads them from files. Any other gets `409 snapshot-keys-unfit` and no key, and a Planner's wake then waits for a machine that can take its keys. Keep swap off on the pool's machines that take encrypted Planners, as Azure's Linux images have it. Deleting a document deletes its keys, so nothing it saved can be read again.
 
+The snapshot engine seals each saved point's manifest, the list of what it saved, under the document's key, and stores each piece of its files under a name that says nothing of its contents. To check a save before it records it, and to know what a cleanup may delete, Chopin opens the manifest with the document's key, only for that check or that cleanup, and keeps neither. A cleanup asks Key Vault for each document's key once. A document whose key Chopin can't open at the time, or whose manifests another key sealed, keeps all its files until a later cleanup can open them.
+
+Turn encryption on before Planners save files. A Planner whose files were saved without encryption can't restore them once it is on: reset it to start again from the repository's base.
+
 > [!CAUTION]
 > If you lose the wrapping key, the Key Vault key or the secret's file, no Planner's saved files can be read again. Back it up where you back up `SESSION_ENCRYPTION_KEY`.
 
