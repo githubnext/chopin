@@ -4070,10 +4070,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function recoverPool() {
 		poolRecovery ??= (async () => {
-			let now = await storedNow();
 			// This process's start on storage's clock, which Planner credentials are stamped by: one an
 			// earlier process just handed out is never taken for this one's when the two clocks differ.
-			let startedAt = now.getTime() - (performance.now() - startedMonotonic);
+			// The time since it is taken before storage is asked, so the start found is never earlier than
+			// the true one, and one handed out around then counts as the earlier's, as below.
+			let elapsed = performance.now() - startedMonotonic;
+			let now = await storedNow();
+			let startedAt = now.getTime() - elapsed;
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
@@ -5463,10 +5466,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		storageTimed = false,
 	) {
 		// A Planner's token is timed on storage's clock, as its credential is: read before the last
-		// check, so that check stays the last wait, and carried past it by a monotonic clock.
-		let stored = storageTimed
-			? { at: (await storedNow()).getTime(), read: performance.now() }
-			: undefined;
+		// check, so that check stays the last wait, and carried past it by a monotonic clock started
+		// before storage is asked, so the time it is judged at is never earlier than storage's.
+		let read = performance.now();
+		let stored = storageTimed ? { at: (await storedNow()).getTime(), read } : undefined;
 		if (person) await handedOut(request, person, "a model relay token");
 		else {
 			await stillAsked(request);
