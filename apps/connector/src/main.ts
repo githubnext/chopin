@@ -12,7 +12,7 @@ import type { AgentInfo } from "./acp";
 import { ConnectorStopped, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
 import { runsGuestLaunches, sweepGuests } from "./guests";
-import { checkCapabilities, checkPoolSize, machineCapabilities } from "./capabilities";
+import { checkCapabilities, checkPoolSize, machineCapabilities, poolSize } from "./capabilities";
 import { parseArgs, UsageError } from "./args";
 import {
 	connectorMessage,
@@ -72,6 +72,7 @@ import {
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { poolBaseBuilder } from "./base-builder";
+import { poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
@@ -1058,7 +1059,21 @@ export async function connect(
 				},
 			},
 		);
-		let claimBuilder = !installing
+		// A Linux pool machine whose image sets guest machines opens them before it takes any work.
+		let { guests, buildsOnHost } = !installing && process.platform === "linux"
+				&& capabilities.some(label => label.startsWith("image:"))
+			? await poolGuests({
+				env: process.env,
+				directory,
+				helper: helperPath,
+				size: poolSize(capabilities) ?? pool.host.processors,
+				limits: pool.limits(),
+				log: { say: line => output.say(line), error: line => output.error(line) },
+				signal: abort.signal,
+			})
+			: { buildsOnHost: true };
+		// An image that meant its bases to be built in guest machines builds none on the host instead.
+		let claimBuilder = !installing && (guests || buildsOnHost)
 			? poolBaseBuilder({
 				url,
 				machine,
@@ -1067,6 +1082,7 @@ export async function connect(
 				capabilities,
 				sandbox,
 				output,
+				...guests ? { guests } : {},
 			})
 			: undefined;
 		let announced = false;

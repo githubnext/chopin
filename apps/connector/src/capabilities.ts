@@ -55,6 +55,12 @@ export function machineCapabilities(
 /** A pool machine's size: the cores of the pool-wide preset it was made for, as `size:<cores>`. */
 const SIZE_LABEL = /^size:[1-9][0-9]*$/;
 
+/** The cores a pool machine's one `size:<cores>` label names, or none without exactly one. */
+export function poolSize(given: string[]) {
+	let sizes = given.filter(label => SIZE_LABEL.test(label));
+	return sizes.length === 1 ? Number(sizes[0]!.slice("size:".length)) : undefined;
+}
+
 /**
  * Refuses a pool machine whose capabilities don't name exactly one size (`size:<cores>`): Chopin
  * leases a spare to a document by the pool's current size, so a pool machine without one, or with
