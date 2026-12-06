@@ -197,18 +197,18 @@ nor re-approves the graph; coordinate a graph update and approval before expecti
 
 ### Resolve refusals
 
-If the response contains an `issues` array, fix the reported Markdown or wireframe and submit the
-corrected update with a new key. For responses with a `code`, use the recovery steps in this table:
+If the response contains an `issues` array, fix the reported content and submit the corrected
+update with a new key. For responses with a `code`, use the recovery steps in this table:
 
-| Refusal code           | Why it happened and how to respond                                                                                                                                                                    |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `revision-conflict`    | Collaborators edited the document after your read. Re-read the full document, merge your edit with theirs, and submit with a new idempotency key.                                                     |
-| `idempotency-conflict` | The key was reused with different arguments. Use identical arguments for an uncertain retry, or re-read and pick a new key for a new edit.                                                            |
-| `protected-projection` | A server-owned component was altered or failed reconciliation. Re-read and preserve projections verbatim; if unchanged projections still fail, stop and report the refusal instead of stripping them. |
-| `document-locked`      | An active implementation run holds the lock. Stop document edits and use the implementation revision/graph-release workflow; never fork a copy.                                                       |
-| `document-archived`    | The document is archived. Stop and ask the user whether to restore it rather than restoring or replacing it implicitly.                                                                               |
-| `repository-forbidden` | The caller lacks push/admin access to the repository. Report the access issue rather than recreating elsewhere.                                                                                       |
-| `document-unavailable` | Chopin couldn't find or load the document. Report the error instead of creating a replacement.                                                                                                        |
+| Refusal code           | Why it happened and how to respond                                                                                                                                                                                                                                                                                                           |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `revision-conflict`    | Collaborators edited the document after your read. Re-read the full document, merge your edit with theirs, and submit with a new idempotency key.                                                                                                                                                                                            |
+| `idempotency-conflict` | The key was reused with different arguments. Use identical arguments for an uncertain retry, or re-read and pick a new key for a new edit.                                                                                                                                                                                                   |
+| `protected-projection` | Chopin refused the rewrite without naming an issue, for example because a server-owned component was added, removed, or changed, a block was duplicated, or Chopin refuses a new link or image. Re-read, copy server-owned components verbatim, and check what you added. If the refusal persists, report it instead of dropping components. |
+| `document-locked`      | An active implementation run holds the lock. Stop document edits and use the implementation revision/graph-release workflow; never fork a copy.                                                                                                                                                                                              |
+| `document-archived`    | The document is archived. Stop and ask the user whether to restore it rather than restoring or replacing it implicitly.                                                                                                                                                                                                                      |
+| `repository-forbidden` | The caller lacks push/admin access to the repository. Report the access issue rather than recreating elsewhere.                                                                                                                                                                                                                              |
+| `document-unavailable` | Chopin couldn't find or load the document. Report the error instead of creating a replacement.                                                                                                                                                                                                                                               |
 
 ## Handoff format
 
