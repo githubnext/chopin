@@ -380,12 +380,15 @@ export function registerOAuthRoutes(router: Router, dependencies: Dependencies):
 	let { config, clock } = dependencies;
 	// A PostgreSQL that stops answering doesn't hold a request: each call answers within the deadline,
 	// or fails as unavailable, which every route answers with 503 and Retry-After.
-	let answering = answeringWithin(
-		dependencies.storageDeadlineMs ?? STORAGE_DEADLINE_MS,
-		"PostgreSQL didn't answer an OAuth request",
+	let deadline = dependencies.storageDeadlineMs ?? STORAGE_DEADLINE_MS;
+	let storage = answeringWithin(deadline, "PostgreSQL didn't answer an OAuth request")(
+		dependencies.storage,
 	);
-	let storage = answering(dependencies.storage);
-	let sessions = answering(dependencies.sessions);
+	// The person a token or a page acts for, whose sign-in may be read from PostgreSQL or renewed
+	// at GitHub: within the same time.
+	let sessions = answeringWithin(deadline, "A sign-in an OAuth request needed didn't answer")(
+		dependencies.sessions,
+	);
 	let origin = config.origin;
 	let resource = `${origin}/mcp`;
 	let resourceMetadata = `${origin}/.well-known/oauth-protected-resource/mcp`;

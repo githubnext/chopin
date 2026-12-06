@@ -27,7 +27,7 @@ export function answeringWithin(ms: number, what: string): <T extends object>(st
 						`chopin: ${what} within ${ms / 1_000} s; answering 503 with Retry-After until it does`,
 					);
 				}
-				reject(new StorageError("unavailable", `PostgreSQL didn't answer within ${ms / 1_000} s`));
+				reject(new StorageError("unavailable", `${what} within ${ms / 1_000} s`));
 			}, ms);
 		});
 		// A call that answers after its deadline is dropped, its failure too.
