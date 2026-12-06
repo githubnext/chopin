@@ -1887,8 +1887,8 @@ if (url) {
 				"077_document_os_fixed",
 				"078_oauth",
 				"080_snapshot_pairing",
-				"087_document_refs",
 				"085_github_refusal_pending",
+				"087_document_refs",
 				"089_github_refusals_last",
 			]);
 			expect([
