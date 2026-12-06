@@ -61,6 +61,14 @@ export class PostgresPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		return this.run("save a Planner link hold", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
+				// A machine's hold waits for a revocation of it in flight, which holds its row, and is
+				// never written for one revoked: what revoking it ends is what was there as it was revoked.
+				if (input.machineId !== undefined) {
+					let [machine] = await sql<{ live: boolean }[]>`
+						SELECT revoked_at IS NULL AS live FROM machines WHERE id = ${input.machineId} FOR SHARE
+					`;
+					if (machine && !machine.live) throw conflict(`machine ${input.machineId} is revoked`);
+				}
 				await sql`
 					INSERT INTO planner_link_holds (
 						channel_id, user_id, login, owner_session_id, generation, machine_id, machine_label,

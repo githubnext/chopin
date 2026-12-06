@@ -7902,11 +7902,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				throw error;
 			});
 		if (!revoked) fail("not-found");
-		await disconnectMachine(machine.id);
-		// Its runner, if it is one, is gone: spent once what ran there is ended, and its document leases
-		// nothing else meanwhile.
-		await poolMachineLost(machine.id, "revoked");
 		let listed = checked ? { work: checked.work, ended: checked.ended } : {};
+		try {
+			await disconnectMachine(machine.id);
+			// Its runner, if it is one, is gone: spent once what ran there is ended, and its document
+			// leases nothing else meanwhile.
+			await poolMachineLost(machine.id, "revoked");
+		} catch (error) {
+			if (!checked) throw error;
+			// Revoked already: what that ended is said now, as a repeat, ending nothing, lists none.
+			console.error(`chopin: ending what ran on revoked pool machine ${machine.id} failed:`, error);
+			let unfinished = json({
+				error: "unavailable",
+				message:
+					"The pool machine is revoked, but Chopin couldn't finish ending what ran there yet. Keep this answer's work and ended, then revoke it again to finish: that ends nothing more and lists nothing.",
+				...listed,
+			}, 503);
+			unfinished.headers.set("retry-after", "5");
+			return unfinished;
+		}
 		if (revoked instanceof MachineCutoffError) {
 			return cutoffIncomplete(revoked, "revoke it again", listed);
 		}

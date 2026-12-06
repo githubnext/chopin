@@ -25,6 +25,7 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 			userExists: (id: string) => boolean;
 			sessionExists: (id: string) => boolean;
 			machineExists: (id: string) => boolean;
+			machineRevoked: (id: string) => boolean;
 			assertLease: (lease: Lease) => void;
 		},
 	) {}
@@ -42,6 +43,9 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		}
 		if (input.machineId !== undefined && !this.deps.machineExists(input.machineId)) {
 			throw missing(`machine ${input.machineId} does not exist`);
+		}
+		if (input.machineId !== undefined && this.deps.machineRevoked(input.machineId)) {
+			throw conflict(`machine ${input.machineId} is revoked`);
 		}
 		this.#holds.set(input.channelId, copy({ ...input, fencing: lease.fencing }));
 	}

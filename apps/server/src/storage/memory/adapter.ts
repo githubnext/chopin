@@ -1,4 +1,4 @@
-import { digestPrefix, inventoryTime, type PoolWorkRow } from "../pool-work";
+import { digestPrefix, inventoryTime, type PoolWorkRow, sessionsPrefix } from "../pool-work";
 import { finalizeTitleReceipt } from "../title";
 import { conflict, missing, unavailable, WriterLeaseLost } from "../errors";
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
@@ -392,7 +392,12 @@ export class MemoryStorage implements StorageAdapter {
 			});
 		}
 		for (let hold of this.#plannerHolds.onMachine(machineId)) {
-			rows.push({ id: `hold:${hold.channelId}:${hold.generation}:${hold.fencing}`, active: true });
+			rows.push({
+				id: `hold:${hold.channelId}:${hold.generation}:${hold.fencing}:${
+					sessionsPrefix(hold.sessions)
+				}`,
+				active: true,
+			});
 		}
 		for (let [channelId, sidecar] of this.#sidecars) {
 			let builds = (sidecar as { builds?: unknown } | null)?.builds;
@@ -418,6 +423,7 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 		sessionExists: id => this.#sessions.has(id),
 		machineExists: id => this.#machines.has(id),
+		machineRevoked: id => this.#machines.isRevoked(id),
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly plannerHolds: PlannerLinkHoldStore = this.#plannerHolds;
