@@ -267,7 +267,9 @@ describe("the committed state of a document", () => {
 			let acknowledged = Service.source(plan);
 			expect(acknowledged).toBe("# Release\n\nFirst paragraph.\n\ntwo, edited\n\nthree\n");
 			expect((await storage.collaboration.load(channel.id, now))!.updates).toHaveLength(1);
-			// Killed: nothing of its shutdown runs, and the next process opens what storage holds.
+			// Killed: nothing of its shutdown writes, its timers stop as a dead process's do, and the next
+			// process opens what storage holds.
+			await Service.abortOpening(plan);
 			next = await Service.open(channel.id, backend, server);
 			expect(Service.source(next)).toBe(acknowledged);
 			await deliver(next, five);
