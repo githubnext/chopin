@@ -5949,10 +5949,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!selected) fail("run-unknown", "The Planner's document went away.");
 		if (selected.mode === "legacy") return snapshotLaunchLegacy();
 		let pinned = selected.baseId;
-		let imagesOnMachine = (machine.capabilities ?? []).filter(label => label.startsWith("image:"));
-		let image = imagesOnMachine.length === 1
-			? imagesOnMachine[0]?.slice("image:".length)
-			: undefined;
+		let image = poolImage(machine.capabilities);
+		// A machine that names no one pool image builds and gets no base: its Planner starts without
+		// snapshot images, from a plain clone, instead of waiting for a base that never comes. Its
+		// operator is told how to fix its labels, once, in the server log.
+		if (!pinned && image === undefined) {
+			saysImage(machine, machine.capabilities);
+			return snapshotLaunchLegacy(
+				"This pool machine reports no single `image:` label, so Chopin has no base for it. The "
+					+ "Planner starts without snapshot images, from a plain clone. Label its pool image with "
+					+ "`chopin init --capability image:VERSION`.",
+			);
+		}
 		// A chain not pinned yet starts from the repository's current base, and asking for it also
 		// asks for a build where none is current or it is a day old (`requestBase`).
 		let asked = !pinned && os.ok && image ? await requestBase(machine.id, channel.id) : undefined;
@@ -5968,7 +5976,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 			}
 			// Said to be on its way only where a build of it waits or runs now: none is asked for
-			// within an hour of one that left no base, nor for a machine that names no pool image.
+			// within an hour of one that left no base.
 			let building = asked?.building === true;
 			let unavailable = json({
 				error: "snapshot-base-unavailable",
@@ -6282,12 +6290,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}, 409);
 	}
 
-	function snapshotLaunchLegacy() {
-		return json({
-			error: "snapshot-launch-legacy",
-			message:
-				"This Planner started without snapshot images. It can't switch until its next launch.",
-		}, 409);
+	function snapshotLaunchLegacy(
+		message =
+			"This Planner started without snapshot images. It can't switch until its next launch.",
+	) {
+		return json({ error: "snapshot-launch-legacy", message }, 409);
 	}
 	function snapshotPending() {
 		return json({
