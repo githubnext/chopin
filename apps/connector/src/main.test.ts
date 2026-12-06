@@ -1957,6 +1957,8 @@ test(
 			runCli(["connect", "--install-service", "--capability", "size:8"], {
 				host,
 				executable: process.execPath,
+				// Not run as its service, as a boot's connect isn't: nothing holds its agents together yet.
+				cap: () => ({ reason: "not-service" }),
 				support: { ...SUPPORTED_HOST, platform: "linux" },
 				recipes: hostRecipes,
 				openSandbox: async options => {
@@ -1989,10 +1991,10 @@ test(
 			await boot();
 			expect(process.exitCode, said).toBe(0);
 			// What it says of the machine's limits tells it of the service it installs, not to install one.
-			if (said.includes("together: chopin doesn't run as its background service.")) {
-				expect(said).toContain("The service this command installs holds them to it.");
-				expect(said).not.toContain("To hold them to it, run chopin as its service");
-			}
+			expect(said).toContain(
+				"together: chopin doesn't run as its background service. The service this command installs holds them to it.",
+			);
+			expect(said).not.toContain("To hold them to it, run chopin as its service");
 			expect(opened, said).toEqual([{ prepared: true }, { prepared: true }]);
 			expect(ran).toEqual([
 				"systemctl --user show --property=Version",

@@ -148,6 +148,8 @@ export type Injected = {
 	state?: StateAccess;
 	/** Where its work's repositories come from, which a stand-in clones from no GitHub. */
 	checkouts?: typeof machineCheckouts;
+	/** What holds its agents to the machine's limits together, which a stand-in reads from no cgroup. */
+	cap?: typeof machineCap;
 };
 
 /**
@@ -729,7 +731,7 @@ export async function connect(
 					errorLine(error)
 				}).`,
 			);
-		let cap = machineCap(service, appIdFor(directory), { failed: capFailed });
+		let cap = (injected.cap ?? machineCap)(service, appIdFor(directory), { failed: capFailed });
 		if ("reason" in cap) uncapped = cap.detail;
 		else closeCap = cap.close;
 		let waiting = waitingLaunches(directory, directory);
