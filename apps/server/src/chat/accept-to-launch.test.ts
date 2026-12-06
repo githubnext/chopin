@@ -17,8 +17,13 @@ import { PlannerLinkClosedError } from "../harness/remote/link";
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
 
+/** Each held start, let go on every exit, so a failed check never leaves a turn waiting on it. */
+let held: Array<() => void> = [];
+afterEach(() => {
+	for (let release of held.splice(0)) release();
+	Chat.holdStarts(false);
+});
 installJobCleanup();
-afterEach(() => Chat.holdStarts(false));
 
 type Frame = { kind: string; [key: string]: unknown };
 type Harness = ReturnType<typeof recorded>;
@@ -52,6 +57,8 @@ function holdLaunch(h: Harness) {
 	let open = h.context.openPlannerSession!;
 	let reached = Promise.withResolvers<void>();
 	let gate = Promise.withResolvers<boolean>();
+	// Let go on every exit, refused as a closed link refuses it, unless the test lets it go first.
+	held.push(() => gate.resolve(true));
 	h.context.openPlannerSession = async (...args) => {
 		h.context.openPlannerSession = open;
 		reached.resolve();
@@ -94,7 +101,12 @@ async function accepted(h: Harness, what: "message" | "retry") {
 	} else {
 		await Chat.retry(h.context, speaking("ana", frames), retrying(message));
 	}
-	await launch.reached;
+	await Promise.race([
+		launch.reached,
+		Bun.sleep(2_000).then(() => {
+			throw new Error(`the ${what}'s turn never asked to start on the Planner`);
+		}),
+	]);
 	// Accepted, and saved as running with its row, but not yet started on the Planner.
 	expect(frames).toEqual([
 		expect.objectContaining({ kind: what === "retry" ? "chat:retry" : "chat:send" }),
@@ -145,27 +157,23 @@ async function endsOneOfTwoWays(
 	message: string,
 	turnsBefore: number,
 ): Promise<"waited" | "retried" | "stands"> {
-	await Bun.sleep(10);
-	let last = h.chat.entries.at(-1);
+	let failed = () => h.chat.entries.at(-1)?.turnFailure?.request === message;
+	// Until its turn starts again, or it stands failed, with nothing busy or waiting.
+	await until(() =>
+		h.prompts.length > turnsBefore || (failed() && !h.chat.busy && h.chat.queue.length === 0)
+	);
 	let frames: Frame[] = [];
 	let outcome: "waited" | "retried" | "stands";
 	if (h.prompts.length > turnsBefore) {
 		// It waited, and ran once by itself.
-		expect(h.prompts).toHaveLength(turnsBefore + 1);
-		await answer(h);
-		await Bun.sleep(10);
-		expect(h.prompts).toHaveLength(turnsBefore + 1);
 		outcome = "waited";
-	} else if (last?.turnFailure?.request === message) {
+	} else {
 		// It says why it stopped; its sender's Retry runs it once, or is refused as from before a
 		// restart.
 		await Chat.retry(h.context, speaking("ana", frames), retrying(message));
 		let reply = frames.at(-1);
 		if (reply?.kind === "chat:retry") {
-			await until(() => h.prompts.length === turnsBefore + 1);
-			await answer(h);
-			await Bun.sleep(10);
-			expect(h.prompts).toHaveLength(turnsBefore + 1);
+			await until(() => h.prompts.length > turnsBefore);
 			outcome = "retried";
 		} else {
 			expect(reply).toMatchObject({
@@ -173,15 +181,22 @@ async function endsOneOfTwoWays(
 				message:
 					"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
 			});
-			expect(h.prompts).toHaveLength(turnsBefore);
 			outcome = "stands";
 		}
-	} else {
-		throw new Error(`a third way: ${JSON.stringify(last)}`);
 	}
-	expect(h.chat.busy).toBe(false);
-	expect(h.chat.entries.some(entry => "turnRunning" in entry)).toBe(false);
-	expect(h.chat.queue).toEqual([]);
+	if (outcome !== "stands") await answer(h);
+	// Settled: nothing runs, starts or waits that could start it again.
+	await until(() => !h.chat.busy && !h.chat.starting && h.chat.queue.length === 0);
+	expect(h.prompts).toHaveLength(turnsBefore + (outcome === "stands" ? 0 : 1));
+	// Nothing is left running or waiting, as this process has it and as the next would find it.
+	let running = (entries: readonly Wire.Entry[]) => entries.some(entry => "turnRunning" in entry);
+	let waiting = (entries: readonly Wire.Entry[]) =>
+		entries.some(entry => entry.queued?.position !== undefined);
+	expect(running(h.chat.entries)).toBe(false);
+	expect(running(h.saved())).toBe(false);
+	expect(waiting(h.chat.entries)).toBe(false);
+	expect(waiting(h.saved())).toBe(false);
+	expect(h.saved().at(-1)?.id).toBe(h.chat.entries.at(-1)?.id);
 	expect(h.line.rows.size).toBe(0);
 	return outcome;
 }
@@ -223,8 +238,13 @@ for (let what of ["message", "retry"] as const) {
 		await until(() => !h.chat.busy);
 		expect(h.prompts).toHaveLength(before);
 		expect(h.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "dropped", request: message });
-		// While the machine is away its sender's Retry is refused, and nothing changes.
-		let entries = h.chat.entries.map(entry => entry.id);
+		// While the machine is away its sender's Retry is refused, and nothing changes: its
+		// transcript, what is saved, and the line's rows.
+		let unchanged = {
+			entries: structuredClone(h.chat.entries),
+			saved: structuredClone(h.saved()),
+			rows: structuredClone([...h.line.rows.values()]),
+		};
 		let frames: Frame[] = [];
 		await Chat.retry(h.context, speaking("ana", frames), retrying(message));
 		expect(frames).toEqual([
@@ -234,7 +254,11 @@ for (let what of ["message", "retry"] as const) {
 				reason: "offline",
 			}),
 		]);
-		expect(h.chat.entries.map(entry => entry.id)).toEqual(entries);
+		expect({
+			entries: h.chat.entries,
+			saved: h.saved(),
+			rows: [...h.line.rows.values()],
+		}).toEqual(unchanged);
 		// The machine comes back.
 		h.context.plannerNotAttached = undefined;
 		expect(await endsOneOfTwoWays(h, message, before)).toBe("retried");
