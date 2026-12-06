@@ -747,9 +747,13 @@ export async function connect(
 			failed: capFailed,
 		});
 		// As a pool machine's service, it holds every agent to the machine's limits, or takes no work.
-		let refused = service
-			? capRefusal(process.platform, pool.applied().uncapped, uncapped)
-			: undefined;
+		let refused = capRefusal({
+			platform: process.platform,
+			service,
+			uncapped: pool.applied().uncapped,
+			detail: uncapped,
+			unit: "reason" in cap ? cap.unit : undefined,
+		});
 		if (refused) throw new MachineUnsupported(refused);
 		sandbox = await (injected.openSandbox ?? openMachineSandbox)({
 			directory,
