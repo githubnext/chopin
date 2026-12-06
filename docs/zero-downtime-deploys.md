@@ -21,7 +21,7 @@ Sending `SIGTERM` to the active slot drains it in four phases:
 4. **Runs the cut in strict order:**
    1. Returns `503 draining` from `/api/health/ready` for `HANDOVER_UNREADY_MS` while finishing in-flight requests (logs readiness-check count; zero indicates proxy misconfiguration).
    2. Stops accepting new TCP connections while keeping open sockets alive.
-   3. Waits up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancels any leftovers.
+   3. Waits up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancels any leftovers. A machine connector's call that waits for work is answered at once with no work, so it asks the new slot.
    4. Stops document edits, commits final state, and saves remote Planner holds to `planner_link_holds`.
    5. Waits until every GitHub token refresh already under way has saved GitHub's answer, then releases `chopin:writer`. The wait ends at most 20 seconds after phase 1 stopped refreshing; past that, the log warns and the lease is released anyway. A refresh token GitHub has used is spent, so a new process that loaded the old one would find its sign-in refused (see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
    6. Sends restart notices, closes WebSockets with code `1012`, and exits `0`.

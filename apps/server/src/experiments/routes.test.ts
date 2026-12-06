@@ -7305,6 +7305,35 @@ test("the connector versions this server wants are public", async () => {
 	expect(await response.json()).toEqual({ protocol: CONNECTOR_PROTOCOLS, version: "0.1.3" });
 });
 
+test("a poll woken because the server is stopping answers at once with no work, and asks the pool nothing more", async () => {
+	let polls = 0;
+	let offered: string | undefined;
+	let { pairPool, tool, documentId, runtime } = await setup(undefined, {
+		implementations: () =>
+			({
+				...noBuilds(),
+				poll: async () => {
+					polls++;
+					return {
+						offers: offered ? [{ id: "B_1", kind: "implementation", documentId: offered }] : [],
+						busy: false,
+					};
+				},
+			}) as unknown as ImplementationConnector,
+	});
+	let paired = await pairPool();
+	let waiting = tool(paired.token, "wait_for_work", {});
+	while (polls < 1) await Bun.sleep(1);
+	await Bun.sleep(5);
+	// Work arrives while it waits, unannounced, and then the server stops its waits on its way out.
+	offered = documentId;
+	runtime.connections.stopWaiting();
+	let answer = text(await waiting);
+	expect(answer).toMatchObject({ waiting: true });
+	expect(answer.id).toBeUndefined();
+	expect(polls).toBe(1);
+});
+
 test("stopping the waits wakes every connector that waits for work, and none waits again", async () => {
 	let connections = new Connections(() => 0);
 	let machine = { id: "machine", owner: "alice", login: "alice", autoRun: false };

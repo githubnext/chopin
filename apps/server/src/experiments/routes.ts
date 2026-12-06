@@ -9717,7 +9717,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let control = await changed();
 				if (!control && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal, wakes);
-					control = await changed();
+					// A server on its way out answers at once, nothing changed: the connector asks the next.
+					if (!connections.waitsStopped) control = await changed();
 				}
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
@@ -9750,11 +9751,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let offered = await queued();
 				if (!offered && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal, wakes);
-					({ machine } = await connector(token));
-					offered = await queued();
+					// A server on its way out answers at once with no work: the connector asks the next.
+					if (!connections.waitsStopped) {
+						({ machine } = await connector(token));
+						offered = await queued();
+					}
 				}
 				// Checked again just before it answers: a token replaced meanwhile gets no work.
-				({ machine } = await connector(token));
+				if (offered || !connections.waitsStopped) ({ machine } = await connector(token));
 				value = { ...offered ?? { waiting: true }, ...told(connection, machine) };
 			} else if (implementationRun || Object.hasOwn(implementationSchemas(false), name)) {
 				if (!implementation) fail("tool-forbidden");
@@ -9817,11 +9821,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value = await queued();
 				if (!value) {
 					await connections.wait(connection, request.signal);
-					await connector(token);
-					value = await queued();
+					// A server on its way out answers at once with no work: the connector asks the next.
+					if (!connections.waitsStopped) {
+						await connector(token);
+						value = await queued();
+					}
 				}
 				// Checked again just before it answers: a token replaced meanwhile gets no work.
-				await connector(token);
+				if (value || !connections.waitsStopped) await connector(token);
 				value = value ? { id: (value as { id: string }).id } : { waiting: true };
 			} else if (name === "claim_experiment") {
 				let id = z.string().uuid().parse(args.id);
