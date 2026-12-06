@@ -4587,6 +4587,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					...(appTokens ? { issued: appTokens } : {}),
 					planner: plannerHolder,
 					admitted: admittedToMint,
+					endedRuns,
 					people: {
 						mark: userId => endings.get(userId) ?? 0,
 						endedSince: (userId, mark) => (endings.get(userId) ?? 0) !== mark,
