@@ -8,7 +8,7 @@ import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
 import { machineUser } from "../storage/model";
-import type { ChannelRecord, StoredMachine } from "../storage/model";
+import type { ChannelRecord, RepositoryLoginSlot, StoredMachine } from "../storage/model";
 import { signedOutSince } from "../auth/session";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Router } from "../http/router";
@@ -7972,6 +7972,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** The GitHub identity of a person a launch token was last issued for, to credit them. */
 		identity: (userId: string) => identities.get(userId),
 		runLive,
+		/**
+		 * Whether a run's repository login is still its run's, as the logins' sweep asks
+		 * (`RepositoryStores` `live`): the run still runs, at the attempt the login was asked for in. A
+		 * login of an earlier attempt of a run that started again is not the next one's, and one from
+		 * before attempts were named stands for the first attempt alone (`sameAttempt`). Undefined
+		 * when the run can't be read now.
+		 */
+		runLoginLive: async (slot: Extract<RepositoryLoginSlot, { kind: "run" }>) => {
+			try {
+				return await runLive(slot.runId, slot.documentId, slot);
+			} catch {
+				return undefined;
+			}
+		},
 		/**
 		 * Whether the run a launch's owner names (`runOwner`) still runs at the attempt the launch was
 		 * handed out for; false for a malformed one.

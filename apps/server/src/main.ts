@@ -420,19 +420,7 @@ let repositoryStores = machineStoreServer
 		clock: () => new Date(),
 		machineMay,
 		live: async record => {
-			if (record.slot.kind === "run") {
-				try {
-					// A login of an earlier attempt of a run that started again is not the next one's; one
-					// from before attempts were named stands for the first attempt alone (`sameAttempt`).
-					return await experiments?.runLive(
-						record.slot.runId,
-						record.slot.documentId,
-						record.slot,
-					);
-				} catch {
-					return undefined;
-				}
-			}
+			if (record.slot.kind === "run") return await experiments?.runLoginLive(record.slot);
 			if (record.slot.kind === "planner") {
 				let channel = await storage.channels.get(record.slot.documentId);
 				if (!channel || channel.archivedAt) return false;
