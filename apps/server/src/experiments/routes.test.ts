@@ -4294,9 +4294,20 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	})).json()).token as string;
 	let fence = (resourceId: string) =>
 		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
+	// What a read of the pool finds the moment the machine is stored: the labels it paired with.
+	let machines = context.storage.machines;
+	let create = machines.create.bind(machines);
+	let stored: (string[] | undefined)[] = [];
+	machines.create = async (...args: Parameters<typeof create>) => {
+		let made = await create(...args);
+		stored.push((await machines.get(args[0].id))?.capabilities);
+		return made;
+	};
 	// Two at once: one pairs.
 	let raced = await Promise.all([pair(await token()), pair(await token())]);
 	expect(raced.map(response => response.status).sort()).toEqual([200, 409]);
+	expect(stored).toEqual([["os:linux", "arch:x64", "size:8"]]);
+	machines.create = create;
 	let first = raced.find(response => response.status === 200)!;
 	let machine = await context.auth.machines.authenticate((await first.json()).token);
 	expect(machine).toMatchObject({ owner: { kind: "pool" }, label: "pool-vm-1", resourceId: vm });
