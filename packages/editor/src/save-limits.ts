@@ -16,6 +16,7 @@
 import { syncLexicalUpdateToYjs } from "@lexical/yjs";
 import {
 	$getNodeByKey,
+	$isElementNode,
 	$isTextNode,
 	COLLABORATION_TAG,
 	COMMAND_PRIORITY_CRITICAL,
@@ -26,6 +27,7 @@ import {
 import { limits } from "@chopin/dialect";
 
 import type { Binding, Provider } from "@lexical/yjs";
+import type * as Y from "yjs";
 import type { EditorState, LexicalEditor, NodeKey } from "lexical";
 import type { PlanProvider } from "./provider";
 
@@ -40,37 +42,52 @@ const UNDONE_TAG = "plan-too-large";
  */
 const NODE_BYTES = 100;
 
+/**
+ * What one deleted range adds to an update, at most: Yjs records a deletion as a clock and a length
+ * for each run of what it removes, each at most 5 bytes.
+ */
+const RANGE_BYTES = 10;
+
 const encoder = new TextEncoder();
 
 function bytes(text: string): number {
 	return encoder.encode(text).byteLength;
 }
 
-/** A node as the binding writes it: the text of a text node, and everything else it says of itself. */
-type Written = { text: string; rest: string };
+/** A node as the binding writes it: its text, if a text node, everything else it says of itself, and its children's keys. */
+type Written = { text: string; rest: string; keys: number; children: NodeKey[] };
 
-/** Each of `keys` in `state` as the binding writes it, or nothing for a node it lacks. */
-function written(state: EditorState, keys: NodeKey[]): Map<NodeKey, Written> {
+/** Each node of `state` reached from `keys`, as the binding writes it, with those under `under`. */
+function written(
+	state: EditorState,
+	keys: Iterable<NodeKey>,
+	under: Iterable<NodeKey> = [],
+): Map<NodeKey, Written> {
 	let found = new Map<NodeKey, Written>();
 	state.read(() => {
-		for (let key of keys) {
+		let visit = (key: NodeKey, deep: boolean) => {
+			if (found.has(key)) return;
 			let node = $getNodeByKey(key);
-			if (!node) continue;
-			let json = node.exportJSON();
+			if (!node) return;
+			let json = node.exportJSON() as Record<string, unknown>;
 			let text = $isTextNode(node) ? node.getTextContent() : "";
-			found.set(key, { text, rest: JSON.stringify(text ? { ...json, text: "" } : json) });
-		}
+			let children = $isElementNode(node) ? node.getChildrenKeys() : [];
+			let rest = JSON.stringify(text ? { ...json, text: "" } : json);
+			found.set(key, { text, rest, keys: Object.keys(json).length, children });
+			if (deep) { for (let child of children) visit(child, true); }
+		};
+		for (let key of keys) visit(key, false);
+		for (let key of under) visit(key, true);
 	});
 	return found;
 }
 
 /**
- * The text the binding inserts when a text node goes from `before` to `after`: what lies between
- * the parts they share at the start and at the end (`simpleDiffWithCursor` in `@lexical/yjs`), as
- * split with the caret at either end, whichever inserts more.
+ * Where the binding splits a text node's change from `before` to `after` (`simpleDiffWithCursor` in
+ * `@lexical/yjs`), with the caret at either end: the most it inserts, and the most it removes.
  */
-function inserted(before: string, after: string): string {
-	let most = "";
+function change(before: string, after: string): { insert: string; remove: number } {
+	let most = { insert: "", remove: 0 };
 	for (let cursor of [0, Infinity]) {
 		let left = 0;
 		let right = 0;
@@ -87,36 +104,95 @@ function inserted(before: string, after: string): string {
 			right + left < before.length && right + left < after.length && before[left] === after[left]
 		) left++;
 		let insert = after.slice(left, after.length - right);
-		if (insert.length > most.length) most = insert;
+		if (insert.length > most.insert.length) most.insert = insert;
+		most.remove = Math.max(most.remove, before.length - left - right);
 	}
 	return most;
 }
 
+/** The items of `doc` not yet deleted: no deletion can record more ranges than there are. */
+function liveItems(doc: Y.Doc): number {
+	let live = 0;
+	for (let structs of doc.store.clients.values()) {
+		for (let struct of structs) if (!struct.deleted) live++;
+	}
+	return live;
+}
+
 /**
- * How much an update from `before` to `after` adds to the shared document, at most: each node it
- * made, in full; for each text node it changed, the text the binding inserts; and for each node
- * whose properties changed, all of them; each with what the binding keeps beside it. Removing adds
- * next to nothing.
+ * How large the update from `before` to `after` can be, at most, as the binding writes it to `doc`.
+ *
+ * What it inserts: each node put under another, in full, with all beneath it, whether new or moved,
+ * as the binding writes a moved node anew; for each text node changed in place, the text the binding
+ * inserts; and for each node whose properties changed, all of them; each with what the binding
+ * keeps beside it.
+ *
+ * What it deletes: a range for each item removed, at most, and no more items than are removed nor
+ * than the document holds. An item is at least one unit of what the binding writes (an embedded
+ * node, a letter, a property), so the units a change removes count the items it can remove.
  */
-function addedBytes(
+function updateBytes(
 	before: EditorState,
 	after: EditorState,
+	doc: Y.Doc,
 	dirtyLeaves: Set<NodeKey>,
 	dirtyElements: Map<NodeKey, boolean>,
 ): number {
-	let keys = [...dirtyLeaves, ...dirtyElements.keys()];
-	let was = written(before, keys);
-	let added = 0;
-	for (let [key, now] of written(after, keys)) {
-		let then = was.get(key);
-		if (!then) {
-			added += bytes(now.text) + bytes(now.rest) + NODE_BYTES;
+	let dirty = [...dirtyLeaves, ...dirtyElements.keys()];
+	let then = written(before, dirty);
+	let now = written(after, dirty);
+	// The children each dirty element writes anew or takes out, as the binding walks them
+	// (`syncChildrenFromLexical` in `@lexical/yjs`): a child out of its place is written anew.
+	let added: NodeKey[] = [];
+	let removed: NodeKey[] = [];
+	for (let key of dirtyElements.keys()) {
+		let next = now.get(key)?.children;
+		if (!next) continue;
+		let prev = then.get(key)?.children ?? [];
+		let had = new Set(prev);
+		let has = new Set(next);
+		let i = 0;
+		let j = 0;
+		while (i < prev.length && j < next.length) {
+			if (prev[i] === next[j]) {
+				i++;
+				j++;
+			} else if (!has.has(prev[i]!)) {
+				removed.push(prev[i++]!);
+			} else {
+				added.push(next[j++]!);
+				if (had.has(next[j - 1]!)) removed.push(prev[i++]!);
+			}
+		}
+		for (; j < next.length && i >= prev.length; j++) added.push(next[j]!);
+		for (; i < prev.length && j >= next.length; i++) removed.push(prev[i]!);
+	}
+	let put = written(after, [], added);
+	let taken = written(before, [], removed);
+
+	let inserted = 0;
+	for (let node of put.values()) inserted += bytes(node.text) + bytes(node.rest) + NODE_BYTES;
+	let units = 0;
+	for (let node of taken.values()) units += 1 + node.text.length + node.keys;
+	for (let [key, node] of now) {
+		if (put.has(key)) continue;
+		let was = then.get(key);
+		if (!was) {
+			inserted += bytes(node.text) + bytes(node.rest) + NODE_BYTES;
 			continue;
 		}
-		if (now.text !== then.text) added += bytes(inserted(then.text, now.text)) + NODE_BYTES;
-		if (now.rest !== then.rest) added += bytes(now.rest) + NODE_BYTES;
+		if (node.text !== was.text) {
+			let { insert, remove } = change(was.text, node.text);
+			inserted += bytes(insert) + NODE_BYTES;
+			units += remove;
+		}
+		if (node.rest !== was.rest) inserted += bytes(node.rest) + NODE_BYTES;
 	}
-	return added;
+	// Counted only when the units alone could be too many, as it reads the whole document.
+	let ranges = inserted + units * RANGE_BYTES > limits.MAX_UPDATE_BYTES
+		? Math.min(units, liveItems(doc))
+		: units;
+	return inserted + ranges * RANGE_BYTES + NODE_BYTES;
 }
 
 /**
@@ -142,7 +218,8 @@ export function registerSync(
 			// What came from the shared document is in it already.
 			if (
 				!tags.has(COLLABORATION_TAG)
-				&& addedBytes(from, editorState, dirtyLeaves, dirtyElements) > limits.MAX_UPDATE_BYTES
+				&& updateBytes(from, editorState, binding.doc, dirtyLeaves, dirtyElements)
+					> limits.MAX_UPDATE_BYTES
 			) {
 				shared = from;
 				editor.setEditorState(from, { tag: UNDONE_TAG });
