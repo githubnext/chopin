@@ -258,8 +258,6 @@ type Converted = {
 	changed?: { from: Converted; indices: number[] };
 };
 
-const conversions = new WeakMap<object, Converted>();
-
 /**
  * What changed in an editor since its last conversion: the top-level blocks, or anything at all.
  * Every update reports what it changed (`dirtyElements`, `dirtyLeaves`); one this misses, or one
@@ -274,7 +272,7 @@ type Changes = {
 
 const changes = new WeakMap<LexicalEditor, Changes>();
 
-function track(editor: LexicalEditor): void {
+function track(editor: LexicalEditor): Changes {
 	let tracked: Changes = { latest: editor.getEditorState(), blocks: new Set(), whole: true };
 	changes.set(editor, tracked);
 	editor.registerUpdateListener(({ dirtyElements, dirtyLeaves, editorState, prevEditorState }) => {
@@ -291,6 +289,7 @@ function track(editor: LexicalEditor): void {
 			tracked.blocks.add(block);
 		}
 	});
+	return tracked;
 }
 
 /** The key of the top-level block that holds `key` in `state`. */
@@ -352,16 +351,14 @@ function holdsDefinitions(node: Nodes): boolean {
 /** The current state's conversion, from the last one's when only plain paragraphs changed. */
 function conversion(target: Document): Converted {
 	let state = target.editor.getEditorState();
-	let known = conversions.get(state);
-	if (known) return known;
-	let tracked = changes.get(target.editor);
-	let result = (tracked && blockwise(state, tracked)) ?? convertWhole(state);
-	conversions.set(state, result);
-	if (tracked) {
-		tracked.last = result;
-		tracked.blocks = new Set();
-		tracked.whole = tracked.latest !== state;
-	}
+	let tracked = changes.get(target.editor) ?? track(target.editor);
+	// Only the current state's conversion is kept: a state something else holds on to never keeps
+	// its document's source and tree alive.
+	if (tracked.last?.state === state) return tracked.last;
+	let result = blockwise(state, tracked) ?? convertWhole(state);
+	tracked.last = result;
+	tracked.blocks = new Set();
+	tracked.whole = tracked.latest !== state;
 	return result;
 }
 
