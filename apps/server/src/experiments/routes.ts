@@ -3004,12 +3004,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * moves to that machine's newest connection, as the machine's own report would move it, and the
 	 * credential is accepted there. Otherwise, it stays unknown here.
 	 */
-	async function resumeInvestigationCredential(token: string) {
+	async function resumeInvestigationCredential(token: string, asking?: string) {
 		let run = !connections.holds(token) ? connections.durableInvestigation(token) : undefined;
 		if (!run) return;
 		let value = await service.store.get(run.id);
 		if (
 			!value?.claim || value.documentId !== run.documentId || value.generation !== run.generation
+			// A machine asking with the credential must be the one the claim names.
+			|| asking !== undefined && asking !== value.claim.machineId
 		) {
 			return;
 		}
@@ -3027,14 +3029,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function claimedMachine(value: StoredInvestigation): Promise<string | undefined> {
 		let claim = value.claim;
 		if (!claim) return undefined;
-		// Live on a connection of its machine: that connection ends if the machine's token is replaced.
 		let held = value.connectionId === undefined ? undefined : connections.get(value.connectionId);
-		if (held) return held.machineId === claim.machineId ? claim.machineId : undefined;
-		if (!resumingInvestigation(value)) return undefined;
+		if (held && held.machineId !== claim.machineId) return undefined;
+		if (!held && !resumingInvestigation(value)) return undefined;
+		// The token the claim was made under must still be the machine's, as storage has it now: a
+		// replacement another process made isn't known to this one's connections yet.
 		let machine = await auth.storage.machines.get(claim.machineId);
-		return machine && sameToken(machine, Buffer.from(claim.tokenHash, "hex"))
-			? claim.machineId
-			: undefined;
+		if (machine && sameToken(machine, Buffer.from(claim.tokenHash, "hex"))) return claim.machineId;
+		// Its own connection under that token: the token went, and the work given under it with it.
+		if (held) fail("machine-revoked");
+		return undefined;
 	}
 	async function restoreInvestigations() {
 		await readPoolRunners();
@@ -4178,7 +4182,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			z.object({ planner: credential }).strict(),
 			z.object({ run: credential }).strict(),
 		]).parse(await body(request));
-		if ("run" in from) await resumeInvestigationCredential(from.run);
+		if ("run" in from) await resumeInvestigationCredential(from.run, machine.id);
 		let minted = await mintMcpToken(mcpSources, machine, from);
 		await auth.machines.seen(machine);
 		return json(await stillLive(request, minted));
@@ -4217,7 +4221,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			compatible(asked.request, auth.config.origin, recommended);
 			microvmsOnly(asked.request, auth.config.origin, recommended);
 			let machine = await machineOf(asked.request, asked.actorToken);
-			if ("run" in asked.subject) await resumeInvestigationCredential(asked.subject.run);
+			if ("run" in asked.subject) {
+				await resumeInvestigationCredential(asked.subject.run, machine.id);
+			}
 			let minted = "aiLaunch" in asked.subject
 				? await aiLaunchToken(machine, asked.subject.aiLaunch)
 				: await mintMcpToken(mcpSources, machine, asked.subject);

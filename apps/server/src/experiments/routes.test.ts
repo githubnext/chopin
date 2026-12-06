@@ -2815,6 +2815,16 @@ test("an investigation's agent keeps using its credential after a restart, befor
 	let next = await setup({ storage: original.storage, lease: undefined }, { app });
 	await next.runtime.restoreInvestigations();
 	let { connection } = await (await next.openPool(machine.machineToken)).json();
+	// Another machine holding the credential moves nothing, and gets nothing.
+	let another = await next.pairPool("another-pool-machine");
+	let stolen = await next.request(
+		"/api/connector/mcp-token",
+		{ run: claim.runToken },
+		undefined,
+		another.machineToken,
+	);
+	expect(stolen.status).not.toBe(200);
+	expect((await next.storage.experiments.get(id))?.connectionId).toBe(machine.connection.id);
 	// No report from the machine yet: the agent's own call moves the run to the machine's connection.
 	expect(
 		error(await next.tool(claim.runToken, "submit_investigation_result", { result: performance })),
@@ -4124,20 +4134,23 @@ test("every connector route writes or hands back what a machine's token asks for
 				let { runToken } = await claimed(paired);
 				let before = launches.length;
 				await refused("/api/connector/ai-launch", { run: runToken }, paired);
-				expect(launches.length).toBe(before + 1);
+				// The run's claim names the token another process replaced, so nothing is launched.
+				expect(launches.length).toBe(before);
 			},
 		},
 		"POST /api/connector/github-token": {
 			"{repository, purpose: run, run}": async () => {
 				let paired = await fresh();
 				let { id } = await claimed(paired);
+				let before = revoked.length;
 				let { status } = await raced(
 					"/api/connector/github-token",
 					{ repository: "org/repo", purpose: "run", run: id },
 					paired,
 				);
 				expect(status).toBe(401);
-				expect(revoked.length).toBeGreaterThan(0);
+				// The run's claim names the token another process replaced: no token goes out to revoke.
+				expect(revoked.length).toBe(before);
 			},
 			"{repository, purpose: planner, document}": async () => {
 				let paired = await fresh();
@@ -4198,7 +4211,8 @@ test("every connector route writes or hands back what a machine's token asks for
 				let { runToken } = await claimed(paired);
 				ended.length = 0;
 				await refused("/api/connector/repository-store", { run: runToken }, paired);
-				expect(ended).toEqual(["r_login"]);
+				// The run's claim names the token another process replaced: no login is opened at all.
+				expect(ended).toEqual([]);
 			},
 		},
 	};
