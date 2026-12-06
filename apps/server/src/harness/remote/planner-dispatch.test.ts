@@ -15,6 +15,7 @@ import {
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
+	CONNECTOR_SNAPSHOT_KEYS_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
 	POOL_CHOICE,
@@ -77,6 +78,8 @@ import type { NewDocumentDeps } from "../../agent/new-documents";
 const CONNECTOR = {
 	[CONNECTOR_VERSION_HEADER]: "dev",
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+	// It keeps Chopin's snapshot keys in memory alone, as a pool machine with no swap on says.
+	[CONNECTOR_SNAPSHOT_KEYS_HEADER]: "memory",
 	...MICROVMS,
 };
 
@@ -4149,6 +4152,41 @@ describe("the pool", () => {
 		} finally {
 			for (let spy of spies) spy.mockRestore();
 		}
+	});
+
+	it("hands no key to a wake whose machine doesn't say it keeps keys in memory alone, and the Planner waits", async () => {
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let unwrapped = 0;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: fakeSnapshotStore(),
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					unwrapped++;
+					return await local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { first, send } = world;
+		await world.visit();
+		await first.poll([]);
+		let wake = async (headers: Record<string, string>) =>
+			send("/api/connector/snapshot-store", {
+				bearer: first.token,
+				headers,
+				body: { planner: await first.credential() },
+			});
+		let unfit = await wake({ ...CONNECTOR, [CONNECTOR_SNAPSHOT_KEYS_HEADER]: "" });
+		expect([unfit.status, await unfit.json()]).toEqual([409, {
+			error: "snapshot-keys-unfit",
+			message:
+				"This pool machine doesn't keep Chopin's encryption keys in memory alone: its swap is on, it has no private folder in memory to hand them over in, or its snapshot engine can't read them from files. Chopin hands it no key.",
+		}]);
+		expect(unwrapped).toBe(0);
+		let fit = await wake(CONNECTOR);
+		expect([fit.status, typeof (await fit.json()).encryption.disk.key]).toEqual([200, "string"]);
+		expect(unwrapped).toBeGreaterThan(0);
 	});
 
 	it("hands out no key where storage withdraws the Planner's credential while the key opens", async () => {
