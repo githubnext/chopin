@@ -57,8 +57,13 @@ A form is one of:
   'kv:*'                                               every version of it, to unset the key
   local                                                SESSION_ENCRYPTION_KEY alone
 
+Example, to retire one version of the key:
+  ${COMMAND} retire kv:https://VAULT.vault.azure.net/keys/chopin-credentials/VERSION
+
 Exit status: 0 done (for census and retire, the form is certified), 1 storage failed, 2 something
-listed blocks it, 3 nothing to acknowledge, 64 a command this doesn't take.`;
+listed blocks it, 3 nothing to acknowledge, 64 a command this doesn't take.
+
+Docs: docs/self-hosting.md, "Retire a key version or the key".`;
 
 export type CredentialsCommand =
 	| { command: "census" | "retire" | "unretire"; form: CredentialForm }
