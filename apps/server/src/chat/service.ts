@@ -128,7 +128,7 @@ import { MAX_MESSAGE_BYTES } from "./limits";
 import { actor, alone, contributed } from "./initiative";
 import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 import { withSessionContext } from "./session-context";
-import { isPlannerDisconnectedError } from "../harness/remote/link";
+import { isPlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
 import {
 	failureEntry,
 	type FailureLine,
@@ -6044,8 +6044,11 @@ async function run(
 				)
 				: dropped
 				? chopinWords(
-					"The machine's connection dropped during this reply. Its open questions are kept; "
-						+ "ask again once it has reconnected.",
+					// A link closed for good took what it had open with it; one kept for its client keeps it.
+					err instanceof PlannerLinkClosedError
+						? "The machine's connection closed during this reply. You can retry once it's back."
+						: "The machine's connection dropped during this reply. Its open questions are kept; "
+							+ "ask again once it has reconnected.",
 				)
 				: failure.kind === "tool"
 				? TOOL_UNAVAILABLE

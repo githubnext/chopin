@@ -375,6 +375,19 @@ export class PlannerDisconnectedError extends Error {
 	}
 }
 
+/**
+ * The link closed for good under a running turn, as when its machine's connector restarts: its
+ * session isn't kept for the client, so what it had open went with it. Chat ends the turn as
+ * dropped, as for `PlannerDisconnectedError`, and its words stay Chopin's own, so a job it cut keeps
+ * them as its reason.
+ */
+export class PlannerLinkClosedError extends ChopinTurnError {
+	readonly disconnected = true as const;
+	constructor() {
+		super("The machine disconnected during the turn.");
+	}
+}
+
 export function isPlannerDisconnectedError(error: unknown): error is PlannerDisconnectedError {
 	return error instanceof PlannerDisconnectedError
 		|| (error instanceof Error && (error as { disconnected?: unknown }).disconnected === true);
@@ -1634,7 +1647,7 @@ class RemoteSession {
 		if (turn) {
 			this.#finish(
 				turn,
-				turn.stopped ? undefined : new ChopinTurnError("The machine disconnected during the turn."),
+				turn.stopped ? undefined : new PlannerLinkClosedError(),
 			);
 		}
 		// A turn the process before handed over cannot come back without its session.

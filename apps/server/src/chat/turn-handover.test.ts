@@ -1467,13 +1467,15 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(failure?.request).toBeUndefined();
 	});
 
-	it("fails as before when its link drops while its process runs on, kept for no client", async () => {
+	it("ends as dropped when its link drops while its process runs on, kept for no client", async () => {
 		let a = await armed();
 		await write(a.raw, a.client, a.first.plan.revision);
 		a.raw.socket.close(3000, "network failed");
 		await until(() => !a.first.context.chat.busy);
-		expect(said(a.first.context).at(-1)).toBe("The machine disconnected during the turn.");
-		expect(a.first.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "error" });
+		expect(said(a.first.context).at(-1)).toBe(
+			"The machine's connection closed during this reply. You can retry once it's back.",
+		);
+		expect(a.first.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ kind: "dropped" });
 		await until(async () =>
 			(await a.linked.storage.plannerHolds.get(a.linked.channel.id)) === undefined
 		);
