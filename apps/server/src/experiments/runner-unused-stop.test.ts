@@ -170,6 +170,33 @@ describe("an unused document's Planner stop, racing a turn", () => {
 	);
 
 	it(
+		"offers the Planner to no machine while its idle stop withdraws its copy, though the line had admitted it there",
+		async () => {
+			let env = await poolServer();
+			try {
+				let { machine } = await plannerAndBuild(env);
+				env.advance(IDLE_MS + 1_000);
+				let withdrawal = holdWithdrawal(env);
+				let sweep = env.runtime.sweep();
+				await withdrawal.held;
+				// Someone asks for the Planner while its old copy's credentials are being withdrawn.
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				let polled = await machine.poll([]);
+				expect(polled.planners ?? []).toEqual([]);
+				// The connector is told why its copy stopped instead.
+				expect(polled.stopped).toEqual({
+					[env.channel.id]: expect.stringContaining("stopped running its Planner"),
+				});
+				withdrawal.release();
+				await sweep;
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
 		"keeps a document whose attached Planner starts a turn while the sweep judges it, and judges it again only after another idle time",
 		async () => {
 			let env = await poolServer();

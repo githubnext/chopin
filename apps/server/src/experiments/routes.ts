@@ -2056,6 +2056,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * for it first, and none runs it yet.
 	 */
 	function poolPlannerMachine(channel: ChannelRecord): string | undefined {
+		// Not while its idle stop withdraws its copy (`idleStopping`), even where the line admitted it:
+		// an offer then would race that copy's end. Whoever asked meanwhile gets it once the stop ends.
+		if (idleStopping.has(channel.id)) return undefined;
 		let id = plannerItem(channel.id);
 		let machineId = poolQueue.machineOf(id);
 		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
@@ -2191,7 +2194,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (channel: ChannelRecord, requester: string) => {
 			// Never one whose yield began here: its link is closed and its copy ends next.
-			if (seen.has(channel.id)) return;
+			if (seen.has(channel.id) || idleStopping.has(channel.id)) return;
 			if (yielding.get(plannerItem(channel.id))?.machineId === connection.machineId) return;
 			if (runnerStops.get(plannerItem(channel.id)) === connection.machineId) return;
 			seen.add(channel.id);
