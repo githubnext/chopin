@@ -303,15 +303,35 @@ export function vmCleanups(folder: string) {
 		if (find(imageId)?.launchId === launchId) rmSync(path(imageId), { force: true });
 	};
 	/** The images the record folder names a launch for; none where it isn't there yet. */
-	let images = () => {
-		let entries;
+	/**
+	 * Whether the record's folder is there: false where it isn't yet; true where it is a private folder
+	 * of the connector's own (a real folder, not a link, its owner's, nobody else's to write); it
+	 * throws for anything else, before anything in it is read or acted on.
+	 */
+	let trusted = () => {
+		let entry;
 		try {
-			entries = readdirSync(folder, { withFileTypes: true });
+			entry = lstatSync(folder);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 			throw error;
 		}
-		return entries.filter(entry => entry.name.endsWith(".launch")).map(
+		if (
+			!entry.isDirectory() || (process.getuid && entry.uid !== process.getuid())
+			|| (entry.mode & 0o022) !== 0
+		) {
+			throw new VmRefused(
+				"launch-unrecorded",
+				"The connector's guest machine record isn't a private folder of its own.",
+			);
+		}
+		return true;
+	};
+	let images = () => {
+		if (!trusted()) return [];
+		return readdirSync(folder, { withFileTypes: true }).filter(entry =>
+			entry.name.endsWith(".launch")
+		).map(
 			entry => entry.name.slice(0, -".launch".length),
 		).filter(id => LAUNCH_ID.test(id));
 	};
@@ -363,16 +383,7 @@ export function vmCleanups(folder: string) {
 		 */
 		prepare() {
 			mkdirSync(folder, { recursive: true, mode: 0o700 });
-			let entry = lstatSync(folder);
-			if (
-				!entry.isDirectory() || (process.getuid && entry.uid !== process.getuid())
-				|| (entry.mode & 0o022) !== 0
-			) {
-				throw new VmRefused(
-					"launch-unrecorded",
-					"The connector's guest machine record isn't a private folder of its own.",
-				);
-			}
+			trusted();
 			readdirSync(folder);
 		},
 		/**

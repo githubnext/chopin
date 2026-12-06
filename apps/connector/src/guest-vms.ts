@@ -106,12 +106,16 @@ function guestRecovery(
 				unreadable ? ` (${unreadable} with a record that can't be read)` : ""
 			}`;
 		} catch {
-			return "the guest machine record can't be read";
+			return "record";
 		}
 	};
 	let tell = (words: string) => {
 		if (words === told) return;
-		if (words) {
+		if (words === "record") {
+			log.error(
+				"Guest VMs: the guest machine record (vm-launches in the connector's folder) isn't a private folder of its own it can read, so this machine builds no repository bases until it is.",
+			);
+		} else if (words) {
 			log.error(
 				`Guest VMs: ${words}, so this machine builds no repository bases until ${
 					helper
