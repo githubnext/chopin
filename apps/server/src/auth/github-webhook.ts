@@ -192,6 +192,9 @@ export function registerGitHubWebhook(router: Router, dependencies: Dependencies
 				// A sign-in of theirs was refreshed, or begun, after GitHub was asked: its no says
 				// nothing of that.
 				if (revoked === "changed") return await unconfirmed(person, now);
+				// GitHub took a token of theirs as asked from `now`: what an earlier, unconfirmed try held
+				// pending before then ends here, without waiting for the pending sweep.
+				if (checked.stands) await sessions.revocationStale(person, now);
 				first = revoked.first;
 				taken = revoked;
 			}
