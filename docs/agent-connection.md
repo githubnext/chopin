@@ -205,7 +205,7 @@ With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-f
 
 ### A turn when the server stops without warning
 
-A server that is killed sends no `turn-handover`, so without `turn-reattach` its running turn ends with the link. With `turn-reattach`, Chopin arms each Planner turn it can take back: the `turn` frame carries `reattachWithinMs` (120000, which is 2 minutes). Before Chopin sends an armed turn, it saves what the next server process needs to take the turn back. It also saves each write host call's start before it runs the call, and the call's result before it answers. When a save fails, Chopin sends `abort` for the turn and leaves that call unanswered.
+A server that is killed sends no `turn-handover`, so without `turn-reattach` its running turn ends with the link. With `turn-reattach`, Chopin arms each Planner turn it can take back, which is a turn in the document's Chat and not one in a comment thread: the `turn` frame carries `reattachWithinMs` (120000, which is 2 minutes). Before Chopin sends an armed turn, it saves what the next server process needs to take the turn back. It also saves each write host call's start before it runs the call, and the call's result before it answers. When a save fails, Chopin sends `abort` for the turn and leaves that call unanswered.
 
 To keep an armed turn alive across a server that stops without warning, follow these rules:
 
