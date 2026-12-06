@@ -399,25 +399,19 @@ function digest(token: string): string {
 
 /**
  * A claim, for one attempt, that it presents `token` to GitHub (`SessionStore.present`): the token's
- * SHA-256, then when the attempt made it, at `at`, then bytes of the attempt's own.
+ * SHA-256, then bytes of the attempt's own.
  */
-function claimFor(token: string, at: Date): Uint8Array {
+function claimFor(token: string): Uint8Array {
 	let claim = new Uint8Array(48);
 	claim.set(createHash("sha256").update(token).digest());
-	new DataView(claim.buffer).setBigUint64(32, BigInt(at.getTime()));
-	claim.set(crypto.getRandomValues(new Uint8Array(8)), 40);
+	claim.set(crypto.getRandomValues(new Uint8Array(16)), 32);
 	return claim;
 }
 
-/** When `claim` was made (`claimFor`), in milliseconds since the epoch. */
-function claimedAt(claim: Uint8Array): number {
-	return Number(new DataView(claim.buffer, claim.byteOffset, claim.byteLength).getBigUint64(32));
-}
-
 /**
- * How long an attempt that claimed an ended login's refresh token has to keep in what storage owes
- * what GitHub gave it (`restage`), or to clear its claim, before another writer takes its claim over
- * as one whose outcome nothing recorded. An attempt's process that has lost the writer lease exits
+ * How long, by storage's clock, an attempt that claimed an ended login's refresh token has to keep in
+ * what storage owes what GitHub gave it (`restage`), or to clear its claim, before another writer
+ * takes its claim over as one whose outcome nothing recorded (`revocationsOwed.reclaim`). An attempt's process that has lost the writer lease exits
  * within seconds, so only one paused for longer is still waiting on GitHub's answer then. Taking
  * its claim over presents a token that attempt may have spent: GitHub refuses it, which ends what is
  * owed, and that attempt, once it reads its answer, ends what GitHub gave it itself (`#endOrphan`).
@@ -2056,7 +2050,7 @@ export class Sessions {
 		// Whether storage took GitHub's answer as the login's next revision.
 		let stored = false;
 		// This attempt's claim that it presents the refresh token, while storage records it.
-		let claim = this.#key ? claimFor(current.refreshToken, this.#clock()) : undefined;
+		let claim = this.#key ? claimFor(current.refreshToken) : undefined;
 		let marked = false;
 		let settledMark = Promise.withResolvers<void>();
 		// Whether GitHub was asked, and whether it refused the token outright.
@@ -2081,19 +2075,21 @@ export class Sessions {
 				throw new GitHubTokenError("GitHub's answer about this person is being recorded", 503);
 			}
 			askedAt = this.#clock();
-			// `stored`: storage still keeps the revision this login is at, no other process rotated it,
-			// and no renewal presented its refresh token yet. Recorded as presented there before GitHub
-			// is asked: a token another process may have spent isn't presented again, by any process.
+			// Storage still keeps the revision this login is at, no other process rotated it, and no
+			// renewal presented its refresh token yet. Recorded as presented there before GitHub is
+			// asked: a token another process may have spent isn't presented again, by any process.
 			// Written as the renewal's own write is, unfenced: what it records holds whoever then holds
 			// the lease.
+			let claimHere = async () => {
+				if (!this.#key) return true;
+				if (!this.#refreshing || this.#options.writer?.() === false) return false;
+				let { sessions } = this.#storage;
+				marked = await sessions.present(id, current.revision, claim!, undefined, this.#clock());
+				if (marked) this.#markedHere.set(id, settledMark.promise);
+				return marked;
+			};
 			let grant = await whileStill("github-refresh", {
-				stored: async () => {
-					if (!this.#key) return true;
-					if (!this.#refreshing || this.#options.writer?.() === false) return false;
-					marked = await this.#storage.sessions.present(id, current.revision, claim!);
-					if (marked) this.#markedHere.set(id, settledMark.promise);
-					return marked;
-				},
+				stored: claimHere,
 				writer: () => this.#refreshing && this.#options.writer?.() !== false,
 				current: () =>
 					this.#sessions.get(id) === current && !this.#agingOut.has(current.session.userId)
@@ -3161,10 +3157,10 @@ export class Sessions {
 		if (held && tokens?.accessToken === held.grant.accessToken) this.#unkept.delete(id);
 		if (owed.presented) {
 			// Its refresh token claimed by another attempt, which keeps here what GitHub gave it, or
-			// clears its claim: left to it for a while. Past that, nothing recorded its outcome, and it
-			// is never taken for done: the claim is taken over and the token presented, which GitHub
-			// refuses where that attempt spent it, and answers with a grant to revoke where it didn't.
-			if (now.getTime() - claimedAt(owed.presented) < CLAIM_SETTLE_MS) return false;
+			// clears its claim: left to it for CLAIM_SETTLE_MS by storage's clock (`reclaim` declines
+			// before). Past that, nothing recorded its outcome, and it is never taken for done: the
+			// claim is taken over and the token presented, which GitHub refuses where that attempt
+			// spent it, and answers with a grant to revoke where it didn't.
 			if (tokens && refresh && tokens.refreshExpiresAt > now) {
 				return this.#refreshToRevoke(
 					owed.session,
@@ -3219,10 +3215,19 @@ export class Sessions {
 		if (!refresh) return false;
 		// Ready to seal before GitHub is asked: what it gives is then kept with local work alone.
 		let sealing = await this.#sealer!.prepare();
-		let claim = claimFor(tokens.refreshToken, this.#clock());
+		let claim = claimFor(tokens.refreshToken);
+		// A claim taken over only once storage's clock says it has had its time.
 		let claimed = takeover
-			? await this.#storage.revocationsOwed.reclaim(id, revision, takeover, claim, lease)
-			: await this.#storage.revocationsOwed.present(id, revision, claim, lease);
+			? await this.#storage.revocationsOwed.reclaim(
+				id,
+				revision,
+				takeover,
+				claim,
+				CLAIM_SETTLE_MS,
+				lease,
+				this.#clock(),
+			)
+			: await this.#storage.revocationsOwed.present(id, revision, claim, lease, this.#clock());
 		if (!claimed) return false;
 		// From here until what GitHub answers is kept, or held here, a drain waits for it (`settled`).
 		let keeping = Promise.withResolvers<void>();
@@ -3242,11 +3247,7 @@ export class Sessions {
 				// attempt before spent it. Its access token is revoked where it may still serve.
 				if (err instanceof GitHubTokenError && err.terminal && err.status === 401) {
 					if (takeover) {
-						this.#tookOver(
-							id,
-							takeover,
-							"GitHub refused its refresh token, as that attempt spent it",
-						);
+						this.#tookOver(id, "GitHub refused its refresh token, as that attempt spent it");
 						if (tokens.accessExpiresAt > this.#clock()) {
 							await this.#revoked(tokens.accessToken, tokens.accessExpiresAt).catch(() => false);
 						}
@@ -3260,7 +3261,7 @@ export class Sessions {
 				await this.#storage.revocationsOwed.unpresent(id, claim);
 				return false;
 			}
-			if (takeover) this.#tookOver(id, takeover, "GitHub gave a grant, which is revoked");
+			if (takeover) this.#tookOver(id, "GitHub gave a grant, which is revoked");
 			// Kept where it is owed before it is revoked. Where storage can't keep it now, it is held
 			// here until it is.
 			owed = {
@@ -3295,13 +3296,11 @@ export class Sessions {
 	}
 
 	/** Tells, once per takeover, that a claim whose outcome nothing recorded was taken over. */
-	#tookOver(id: string, claim: Uint8Array, outcome: string): void {
+	#tookOver(id: string, outcome: string): void {
 		console.info(
 			`[sessions] took over the claim on an ended sign-in ${
 				id.slice(0, 8)
-			}…, whose attempt recorded no outcome for ${
-				Math.round((this.#clock().getTime() - claimedAt(claim)) / 1_000)
-			} s: ${outcome}`,
+			}…, whose attempt recorded no outcome within ${CLAIM_SETTLE_MS / 60_000} minutes: ${outcome}`,
 		);
 	}
 
