@@ -69,6 +69,11 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 		let at = this.#people.get(userId)?.refusedAt;
 		return at && new Date(at);
 	}
+	/** When GitHub last refused the person, read at once. */
+	lastRefusedNow(userId: string): Date | undefined {
+		let at = this.#lastRefused.get(userId);
+		return at && new Date(at);
+	}
 	async lastRefusedAt(userId: string) {
 		let at = this.#lastRefused.get(userId);
 		return at && new Date(at);
@@ -134,10 +139,12 @@ export class MemoryGitHubRefusalStore implements GitHubRefusalStore {
 	}
 	async signedIn(userId: string, at: Date) {
 		if (!this.deps.userExists(userId)) return;
-		let { signedInAt: before, pending, confirmedAt } = this.#people.get(userId) ?? {};
+		let { signedInAt: before, refusedAt, pending, confirmedAt } = this.#people.get(userId) ?? {};
 		this.#people.set(userId, {
 			signedInAt: new Date(before && before > at ? before : at),
-			// Only one begun before it: at the same moment, which came first can't be told.
+			// A refusal recorded at or after its authorization's exchange began stands, and so does a
+			// pending one begun then: at the same moment, which came first can't be told.
+			...(refusedAt && refusedAt >= at ? { refusedAt } : {}),
 			...(pending && pending.since >= at ? { pending } : {}),
 			...(confirmedAt ? { confirmedAt } : {}),
 		});

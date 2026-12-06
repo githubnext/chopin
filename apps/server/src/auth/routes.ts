@@ -3,7 +3,7 @@ import { StorageError } from "../storage/errors";
 import { demoRoster } from "../demo/roster";
 import { Admission, AdmissionDenied } from "./admission";
 import { ownOrigin } from "./config";
-import { OAuthAttempts, Sessions } from "./session";
+import { AuthorizationEnded, OAuthAttempts, Sessions } from "./session";
 import { Machines } from "./machines";
 import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
@@ -419,6 +419,8 @@ export function registerAuthRoutes(
 				if (!code || !state || !stored || stored.state !== state) {
 					return json({ error: "OAuth state is missing or invalid" }, 400, clear);
 				}
+				// A refusal Chopin records from here on may be of the authorization this code gives.
+				let exchanging = clock();
 				let grant = await github.exchange({
 					clientId: config.clientId,
 					clientSecret: config.clientSecret!,
@@ -441,7 +443,20 @@ export function registerAuthRoutes(
 				}
 				let now = clock();
 				await storage.users.put({ ...profile, now });
-				let session = await sessions.issue(profile.id, grant);
+				let session: Awaited<ReturnType<Sessions["issue"]>>;
+				try {
+					session = await sessions.issue(profile.id, grant, exchanging);
+				} catch (err) {
+					if (!(err instanceof AuthorizationEnded)) throw err;
+					let response = problem(
+						"Sign in again",
+						"GitHub ended the authorization this sign-in used while it was under way, as when "
+							+ "the GitHub App for Chopin is revoked. Sign in again to authorize it anew.",
+						409,
+					);
+					response.headers.append("set-cookie", clear);
+					return response;
+				}
 				dependencies.onSignedIn?.(profile.id);
 				return redirected(stored.returnPath ?? "/", 303, [clear, session.cookie]);
 			} catch (err) {

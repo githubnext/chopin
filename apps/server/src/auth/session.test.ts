@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { OAuthAttempts, Sessions } from "./session";
+import { AuthorizationEnded, OAuthAttempts, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 
@@ -415,6 +415,7 @@ describe("hosted login sessions", () => {
 		// Signing in again is GitHub authorizing them anew. A token refreshed fine that GitHub still
 		// answers with 401 is refused all the same.
 		refusing = { token: false, refresh: false };
+		now = new Date("2026-08-13T12:01:00.000Z");
 		let again = await sessions.issue("U_test", grant("ghu_second"));
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 		let calls = 0;
@@ -426,6 +427,7 @@ describe("hosted login sessions", () => {
 		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
 
 		// Losing admission, or signing out, isn't GitHub refusing anything.
+		now = new Date("2026-08-13T12:02:00.000Z");
 		let denied = await sessions.issue("U_test", grant("ghu_third"));
 		allowed = false;
 		expect(await sessions.forUser("U_test")).toBeUndefined();
@@ -464,6 +466,39 @@ describe("hosted login sessions", () => {
 		// GitHub takes the newer one: whatever revoked the older one, the person authorized again.
 		expect((await sessions.authorization("U_test")).stands).toBe(true);
 		expect(checked).not.toContain("ghu_machine");
+	});
+
+	it("holds no new sign-in a refusal covers, not even while that is being decided", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let sessions = new Sessions(storage, false, () => now);
+		await storage.githubRefusals.refuse("U_test", now, now);
+		let create = storage.sessions.createAuthorized;
+		let deciding = Promise.withResolvers<void>();
+		let decide = Promise.withResolvers<void>();
+		storage.sessions.createAuthorized = async (...asked) => {
+			deciding.resolve();
+			await decide.promise;
+			return create(...asked);
+		};
+		// Its code began to be exchanged in the refusal's millisecond, before a newer sign-in lifted it.
+		let issuing = sessions.issue("U_test", grant("ghu_old"), now);
+		await deciding.promise;
+		expect(sessions.signedIn("U_test")).toBe(false);
+		expect(await sessions.forUser("U_test")).toBeUndefined();
+		decide.resolve();
+		await expect(issuing).rejects.toBeInstanceOf(AuthorizationEnded);
+		expect(sessions.signedIn("U_test")).toBe(false);
+		expect(await storage.sessions.sealedOf("U_test", now, 10)).toEqual([]);
+
+		// Storage that can't decide holds nothing either.
+		storage.sessions.createAuthorized = async () => {
+			throw new Error("storage is unavailable");
+		};
+		await expect(sessions.issue("U_test", grant("ghu_new"), new Date(now.getTime() + 1)))
+			.rejects.toThrow("storage is unavailable");
+		expect(sessions.signedIn("U_test")).toBe(false);
 	});
 
 	it("never takes a sign-in GitHub refused after the person signed in again for GitHub refusing them now", async () => {

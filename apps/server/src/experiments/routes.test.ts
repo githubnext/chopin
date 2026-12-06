@@ -5567,9 +5567,10 @@ test("no token is minted for a person whose authorization GitHub revoked, until 
 					expect(await sessions.forUser("bob")).toBeUndefined();
 					expect(await auth.storage.githubRefusals.refusedAt("bob")).toBeDefined();
 					refusing.delete("bob");
-					// They sign in again after the refusal, not in the same millisecond, which can't tell
-					// which came first and counts as refused.
+					// They sign in again after the refusal, on an authorization GitHub gives after it: not in
+					// the same millisecond, which can't tell which came first and counts as refused.
 					world.clock.offset += 1;
+					await Bun.sleep(2);
 					await sessions.issue("bob", {
 						accessToken: "token",
 						accessExpiresIn: 3600,

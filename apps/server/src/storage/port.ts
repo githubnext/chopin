@@ -153,6 +153,12 @@ export interface UserStore {
 
 export interface SessionStore {
 	create(session: CreateWebSession): Promise<void>;
+	/**
+	 * Creates the login `session`, whose authorization GitHub gave by `authorizedAt`, unless GitHub
+	 * refused its person at or after then (`GitHubRefusalStore.lastRefusedAt`): checked and created in
+	 * one step ordered with a refusal of theirs, so neither misses the other. True where it created it.
+	 */
+	createAuthorized(session: CreateWebSession, authorizedAt: Date): Promise<boolean>;
 	get(id: string, now: Date): Promise<StoredWebSession | undefined>;
 	/**
 	 * Every login unexpired at `now` whose credentials storage keeps sealed, newest first, but none
@@ -955,8 +961,10 @@ export interface GitHubRefusalStore {
 	/** `refusedAt` for many people at once: those of `userIds` GitHub refused, and when. */
 	refusedAmong(userIds: readonly string[]): Promise<Map<string, Date>>;
 	/**
-	 * They signed in at `at`: GitHub authorized them anew. Ends their refusal, and a pending one begun
-	 * no later than `at`.
+	 * They signed in on an authorization GitHub gave them by `at`, when its code began to be
+	 * exchanged: a refusal recorded before then ends, and a pending one begun no later than `at`; a
+	 * refusal recorded at or after it stands, as that sign-in may rest on the authorization GitHub
+	 * refused (a tie can't tell, so it stands).
 	 */
 	signedIn(userId: string, at: Date): Promise<void>;
 	/**

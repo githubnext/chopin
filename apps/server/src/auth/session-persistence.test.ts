@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { StorageError } from "../storage/errors";
-import { Sessions } from "./session";
+import { AuthorizationEnded, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StoredWebSession } from "../storage/model";
@@ -241,6 +241,107 @@ describe("encrypted hosted sessions", () => {
 		await expect(asking.authorization("U_test")).rejects.toMatchObject({
 			failure: "unavailable",
 		});
+	});
+
+	it("keeps when a login's authorization was given, across a takeover and a refresh, so a refusal of it keeps it from being restored", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => ({
+				...grant,
+				accessToken: "ghu_refreshed",
+				refreshToken: "ghr_refreshed",
+			}),
+		});
+		// Its code was exchanged at 11:59, and its login issued at 12:00.
+		let issued = await sessions.issue("U_test", grant, new Date("2026-08-13T11:59:00.000Z"));
+		// A takeover holds it, as it was authorized; its token is refreshed there at 13:00.
+		let next = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => ({
+				...grant,
+				accessToken: "ghu_refreshed",
+				refreshToken: "ghr_refreshed",
+			}),
+		});
+		expect(await next.restoreSealed()).toBe(1);
+		now = new Date("2026-08-13T13:00:00.000Z");
+		let first = true;
+		let used = await next.use((await next.forUser("U_test"))!, async token => {
+			if (first) {
+				first = false;
+				throw new GitHubError("Bad credentials", 401);
+			}
+			return token;
+		});
+		expect(used.value).toBe("ghu_refreshed");
+		// GitHub refused the authorization it was given, at 11:59:30; a newer sign-in lifts that.
+		expect(
+			await storage.githubRefusals.refuse(
+				"U_test",
+				new Date("2026-08-13T11:59:30.000Z"),
+				new Date("2026-08-13T11:59:30.000Z"),
+			),
+		).toBe(true);
+		now = new Date("2026-08-13T13:01:00.000Z");
+		let newer = await next.issue("U_test", { ...grant, accessToken: "ghu_newer" });
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		// The next takeover restores the newer one alone: the refreshed login still rests on 11:59.
+		let after = new Sessions(storage, true, clock, { persistence });
+		expect(await after.restoreSealed()).toBe(1);
+		expect(after.isLive(newer.id)).toBe(true);
+		expect(after.isLive(issued.id)).toBe(false);
+	});
+
+	it("refuses a sign-in whose code was being exchanged as a pending refusal was recorded, and takes the next one", async () => {
+		let storage = new MemoryStorage();
+		let now = new Date("2026-08-13T12:00:00.000Z");
+		let clock = () => now;
+		await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+		let sessions = new Sessions(storage, true, clock, { persistence });
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		await storage.githubRefusals.pend("U_test", now, "GitHub didn't answer");
+		// mona's code is being exchanged from 12:01; at 12:02 the pending refusal is recorded, as the
+		// pending sweep does when GitHub takes none of her tokens, or a day has passed.
+		let exchanging = new Date("2026-08-13T12:01:00.000Z");
+		now = new Date("2026-08-13T12:02:00.000Z");
+		expect(
+			await storage.githubRefusals.refusePending(
+				"U_test",
+				new Date("2026-08-13T12:00:00.000Z"),
+				now,
+				lease,
+			),
+		).toBe(true);
+		await expect(sessions.issue("U_test", grant, exchanging)).rejects.toBeInstanceOf(
+			AuthorizationEnded,
+		);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toEqual(now);
+		expect(sessions.signedIn("U_test")).toBe(false);
+		// The next sign-in rests on an authorization given after the refusal.
+		let again = new Date("2026-08-13T12:03:00.000Z");
+		now = new Date("2026-08-13T12:03:30.000Z");
+		let issued = await sessions.issue("U_test", grant, again);
+		expect(sessions.isLive(issued.id)).toBe(true);
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+	});
+
+	it("never takes back a login whose authorization GitHub refused, after a newer sign-in lifted the refusal", async () => {
+		let { storage, sessions, issued, request, clock, advance } = await fixture();
+		advance(1_000);
+		await storage.githubRefusals.refuse("U_test", clock(), clock());
+		advance(1_000);
+		let newer = await sessions.issue("U_test", { ...grant, accessToken: "ghu_newer" });
+		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
+		let next = new Sessions(storage, true, clock, { persistence });
+		expect(await next.restoreSealed()).toBe(1);
+		expect(next.isLive(newer.id)).toBe(true);
+		expect(next.isLive(issued.id)).toBe(false);
+		expect(await new Sessions(storage, true, clock, { persistence }).authenticate(request))
+			.toBeUndefined();
 	});
 
 	it("restores only with the browser proof and never exposes ciphertext in session metadata", async () => {
@@ -1053,7 +1154,7 @@ describe("encrypted hosted sessions", () => {
 	});
 
 	it("ends nothing where the person signs in again between reading their refusal and ending their logins", async () => {
-		let { storage, clock, github, laptop, phone } = await laptopAndPhone();
+		let { storage, clock, advance, github, laptop, phone } = await laptopAndPhone();
 		let taking: Sessions = new Sessions(storage, true, clock, {
 			persistence,
 			refresh: github.refresh,
@@ -1061,11 +1162,12 @@ describe("encrypted hosted sessions", () => {
 		});
 		expect(await taking.restoreSealed()).toBe(2);
 		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
-		// The refusal is read; then the person's sign-in, begun no later, is GitHub authorizing them anew.
+		// The refusal is read; then the person signs in on an authorization GitHub gives after it.
 		let read = storage.githubRefusals.refusedAmong.bind(storage.githubRefusals);
 		let again: { id: string } | undefined;
 		storage.githubRefusals.refusedAmong = async userIds => {
 			let refused = await read(userIds);
+			advance(1);
 			again = await taking.issue("U_test", github.grant("again"));
 			return refused;
 		};
@@ -1178,7 +1280,8 @@ describe("encrypted hosted sessions", () => {
 		expect(await storage.githubRefusals.pending("U_test")).toBeUndefined();
 		expect(await storage.sessions.get(laptop.id, clock())).toBeUndefined();
 		expect(await storage.sessions.get(phone.id, clock())).toBeUndefined();
-		// Signing in again is GitHub authorizing them anew.
+		// Signing in again, on an authorization given after the refusal, is GitHub authorizing them anew.
+		advance(1);
 		await taking.issue("U_test", grant);
 		expect(await storage.githubRefusals.refusedAt("U_test")).toBeUndefined();
 	});

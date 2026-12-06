@@ -806,6 +806,29 @@ export class PostgresStorage implements StorageAdapter {
 				)
 			`;
 			}),
+		createAuthorized: (input, authorizedAt) =>
+			this.#run("create an authorized login session", () =>
+				this.#sql.begin(async transaction => {
+					// The person's row orders this with a refusal of theirs (GitHubRefusalStore.refuse).
+					await transaction`SELECT id FROM users WHERE id = ${input.userId} FOR UPDATE`;
+					// A row refused before last_refused_at existed keeps that time in refused_at alone.
+					let [refused] = await transaction<{ at: Date | string | null }[]>`
+						SELECT COALESCE(last_refused_at, refused_at) AS at
+						FROM github_refusals WHERE user_id = ${input.userId}
+					`;
+					if (refused?.at && new Date(refused.at) >= authorizedAt) return false;
+					await transaction`
+						INSERT INTO web_sessions (
+							id, user_id, expires_at, created_at, secret_hash, credential_ciphertext,
+							credential_revision
+						) VALUES (
+							${input.id}, ${input.userId}, ${input.expiresAt}, ${input.createdAt},
+							${input.credentials?.secretHash ?? null}, ${input.credentials?.ciphertext ?? null},
+							${input.credentials?.revision ?? null}
+						)
+					`;
+					return true;
+				})),
 		get: (id, now) =>
 			this.#run("read login session", async () => {
 				let [found] = await this.#sql<SessionRow[]>`

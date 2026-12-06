@@ -450,6 +450,15 @@ export class MemoryStorage implements StorageAdapter {
 			this.#sessions.set(input.id, session(input));
 			return Promise.resolve();
 		},
+		createAuthorized: async (input, authorizedAt) => {
+			if (!this.#users.has(input.userId)) throw missing(`user ${input.userId} does not exist`);
+			if (this.#sessions.has(input.id)) throw conflict(`session ${input.id} already exists`);
+			// Checked and created in one step, as the transaction Postgres runs.
+			let refused = this.#githubRefusals.lastRefusedNow(input.userId);
+			if (refused && refused >= authorizedAt) return false;
+			this.#sessions.set(input.id, session(input));
+			return true;
+		},
 		get: (id, now) => {
 			let found = this.#sessions.get(id);
 			return Promise.resolve(found && found.expiresAt > now ? session(found) : undefined);
