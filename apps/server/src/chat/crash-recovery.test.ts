@@ -1052,10 +1052,17 @@ test("a message going into line from the turn it was given to as the Chat closes
 	await closing;
 	await h.context.persist();
 	let next = await killed(h);
+	// Its place in line couldn't be saved, which Chat says once: not also that it may not have
+	// been read, and nothing waits for it.
 	let entry = next.chat.entries.find(value => value.id === given);
-	expect(entry?.unconfirmed === true || next.chat.queue.some(item => item.entry === given)).toBe(
-		true,
-	);
+	expect(entry?.unconfirmed).toBeUndefined();
+	expect(next.chat.queue.some(item => item.entry === given)).toBe(false);
+	expect(
+		next.chat.entries.filter(value =>
+			value.text
+				=== "chopin did not read @ana's message: its place in line couldn't be saved. Send it again."
+		),
+	).toHaveLength(1);
 });
 
 /**

@@ -13,6 +13,7 @@ import * as Chat from "./service";
 import { harness, installJobCleanup, member, until } from "./job.test-fixtures";
 import { queueRows } from "./job-harness.test-fixtures";
 import { PlannerLinkClosedError } from "../harness/remote/link";
+import { SteerUnsent } from "../harness/turn-errors";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -334,10 +335,27 @@ test("a person's MCP instruction whose running row can't be kept, killed at the 
 	expect(next.line.rows.size).toBe(0);
 });
 
+/** What Chat says, for @ana, of a message of hers whose place in line couldn't be saved. */
+const LINE_UNSAVED =
+	"chopin did not read @ana's message: its place in line couldn't be saved. Send it again.";
+
+/** The rows the line's store refuses, by message, each time it is asked; others go on as usual. */
+function refusingRows(h: Harness, refused: (entry: string) => boolean) {
+	let put = h.line.put.bind(h.line);
+	h.line.put = async (lease, row) => {
+		if (refused(row.entryId)) throw new Error("the row can't be written now");
+		return await put(lease, row);
+	};
+	return () => {
+		h.line.put = put;
+	};
+}
+
 test("a message given to a turn that ends before it could take it, which then starts a turn of its own whose row can't be kept, killed before that turn starts, isn't left unanswered with nothing to say so", async () => {
 	let h = recorded();
 	// The first turn's first model call waits, so a message sent meanwhile is given to it then.
 	let calling = Promise.withResolvers<void>();
+	held.push(() => calling.resolve());
 	let open = h.context.openPlannerSession!;
 	h.context.openPlannerSession = async (...args) => {
 		h.context.openPlannerSession = open;
@@ -362,19 +380,128 @@ test("a message given to a turn that ends before it could take it, which then st
 	await Chat.send(h.context, speaking("ana", frames), ask);
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
 	expect(h.chat.queue).toEqual([]);
-	// Its own turn's row can't be kept; the first turn fails before its first model call, so the
-	// message starts a turn of its own, held at its start. (It goes through the line here, which marks
-	// it as it starts; `markRunning`'s own start, for a Chat already free, isn't reached by a test.)
-	let put = h.line.put;
-	h.line.put = async () => {
-		throw new Error("the row can't be written now");
-	};
+	// Its row can't be kept; the first turn fails before its first model call, so the message goes
+	// in line for a turn of its own, where its place can't be saved either: it is let go at once,
+	// saying so, and no turn starts for it.
+	let rows = refusingRows(h, () => true);
 	let launch = holdLaunch(h);
 	calling.resolve();
-	await launch.reached;
-	expect([...h.line.rows.values()].map(row => row.entryId)).not.toContain(ask.requestId);
-	expect(h.saved().find(entry => entry.id === ask.requestId)).toHaveProperty("turnRunning");
-	h.line.put = put;
+	await until(() => h.saved().some(entry => entry.text === LINE_UNSAVED));
+	expect(h.prompts).toHaveLength(0);
+	expect(h.chat.queue).toEqual([]);
+	expect(h.saved().find(entry => entry.id === ask.requestId)?.queued?.position).toBeUndefined();
+	// Killed then: the next process has it said, and nothing waits or runs for it.
+	rows();
+	launch.release(true);
 	let next = await nextProcess(h);
-	expect(await endsOneOfTwoWays(next, ask.requestId, 0)).toBe("stands");
+	expect(next.chat.entries.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
+	expect(next.chat.queue).toEqual([]);
+	expect(next.prompts).toEqual([]);
+});
+
+test("a message the running turn's machine refused unread, whose place in line can't be saved, is let go at once, saying so, and the one behind it moves up", async () => {
+	let h = recorded();
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	// The running turn's machine answers the next message given to it only once let go: unread.
+	let answered = Promise.withResolvers<void>();
+	held.push(() => answered.resolve());
+	h.context.chat.agent!.steer = async () => {
+		await answered.promise;
+		throw new SteerUnsent("The turn has ended.");
+	};
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("ana"), ask);
+	// Meanwhile @bo's message, sent after it, waits in line.
+	h.context.steers = () => false;
+	let behind = member("@chopin and the tests");
+	await Chat.send(h.context, speaking("bo"), behind);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([behind.requestId]);
+	// @ana's goes in line ahead of it, where its place can't be saved.
+	let rows = refusingRows(h, entry => entry === ask.requestId);
+	answered.resolve();
+	await until(() => h.saved().some(entry => entry.text === LINE_UNSAVED));
+	expect(h.chat.queue.map(item => item.entry)).toEqual([behind.requestId]);
+	expect(h.chat.entries.find(entry => entry.id === behind.requestId)?.queued?.position).toBe(1);
+	let left = h.saved().find(entry => entry.id === ask.requestId);
+	expect(left?.queued).toBeDefined();
+	expect(left?.queued?.position).toBeUndefined();
+	// Everyone in the room is told it no longer waits.
+	let shown = h.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === ask.requestId);
+	expect(shown.at(-1)?.queued?.position).toBeUndefined();
+	// Killed then: the next process has it said, and only the one behind it waits, for a turn of its
+	// own once the turn that was running is sent back.
+	rows();
+	let next = await nextProcess(h);
+	// Said once: not also that it may not have been read.
+	expect(next.chat.entries.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
+	expect(next.chat.entries.find(entry => entry.id === ask.requestId)?.unconfirmed).toBeUndefined();
+	expect(next.chat.queue.map(item => item.entry)).toContain(behind.requestId);
+	expect(next.chat.queue.map(item => item.entry)).not.toContain(ask.requestId);
+	expect(next.prompts.some(prompt => prompt.includes("keep it short"))).toBe(false);
+});
+
+test("a message whose turn started from the line while its place there was being saved, which then failed, runs: nothing says it wasn't read", async () => {
+	let h = recorded();
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	h.context.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	// Its place in line is being saved, and fails only once its turn has started.
+	let saving = Promise.withResolvers<void>();
+	let failing = Promise.withResolvers<void>();
+	held.push(() => failing.resolve());
+	let put = h.line.put.bind(h.line);
+	let ask = member("@chopin keep it short");
+	h.line.put = async (lease, row) => {
+		if (row.entryId !== ask.requestId) return await put(lease, row);
+		saving.resolve();
+		await failing.promise;
+		throw new Error("the row can't be written now");
+	};
+	await Chat.send(h.context, speaking("ana"), ask);
+	await saving.promise;
+	expect(h.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
+	// The running turn ends: the line starts it.
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	failing.resolve();
+	await until(() => !h.chat.givingCount);
+	await h.context.persist();
+	expect(h.prompts[1]).toContain("keep it short");
+	expect(h.chat.entries.some(entry => entry.text === LINE_UNSAVED)).toBe(false);
+	expect(h.chat.entries.find(entry => entry.id === ask.requestId)).toHaveProperty("turnRunning");
+});
+
+test("a message the running turn's machine refuses unread once its Chat is closing, whose place in line can't be saved, is let go in what the close saves, saying so", async () => {
+	let h = recorded();
+	await Chat.send(h.context, speaking("ana"), member("@chopin draft it"));
+	await until(() => h.prompts.length === 1);
+	// The running turn's machine answers the message given to it only once the Chat is closing.
+	let answered = Promise.withResolvers<void>();
+	held.push(() => answered.resolve());
+	h.context.chat.agent!.steer = async () => {
+		await answered.promise;
+		throw new SteerUnsent("The turn has ended.");
+	};
+	let ask = member("@chopin keep it short");
+	await Chat.send(h.context, speaking("ana"), ask);
+	refusingRows(h, entry => entry === ask.requestId);
+	let closing = Chat.close(h.chat);
+	await until(() => h.chat.closed);
+	answered.resolve();
+	await closing;
+	// What the close leaves is what the document's last save keeps: the next process opens it.
+	let kept = structuredClone(h.chat.entries);
+	let left = kept.find(entry => entry.id === ask.requestId);
+	expect(left?.queued).toBeDefined();
+	expect(left?.queued?.position).toBeUndefined();
+	expect(kept.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
+	let line = await h.line.list("room");
+	expect(line.map(row => row.entryId)).not.toContain(ask.requestId);
+	let restored = Chat.restore(kept, false, line);
+	expect(restored.queue).toEqual([]);
+	expect(restored.entries.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
 });

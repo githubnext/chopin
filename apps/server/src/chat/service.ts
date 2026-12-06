@@ -3459,17 +3459,25 @@ async function deliver(
 		...(message.orchestrated ? { orchestrated: message.orchestrated } : {}),
 		...(message.invoked ? { invoked: true as const } : {}),
 	};
-	await lineUpSaved(context, entry, item);
+	let reached = await lineUpSaved(context, entry, item);
 	if (unsent) resume(context);
-	return "reached";
+	return reached;
 }
 
 /**
  * Puts a message already saved in the transcript in line at once, where it goes among those
- * waiting, then saves its place: nothing that comes after it can start ahead of it meanwhile. One
- * whose place could not be saved still waits in this process.
+ * waiting, then saves its row and its place: nothing that comes after it can start ahead of it
+ * meanwhile. Answers `reached` once both are saved and it still waits, which is as good as reaching
+ * a turn, or once a turn the line started for it meanwhile has begun, its start saved. One whose
+ * row or place could not be saved is let go at once, and Chat says so: as last saved, nothing would
+ * keep it waiting were this process to stop. That one, one a document being archived or deleted
+ * lets go, and one let go meanwhile answer `unread`.
  */
-async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Promise<void> {
+async function lineUpSaved(
+	context: Room,
+	entry: Wire.Entry,
+	item: Queued,
+): Promise<"reached" | "unread"> {
 	let { chat } = context;
 	// A document being archived or deleted keeps no line: it is let go at once, saying why.
 	if (chat.lineClosed) {
@@ -3480,33 +3488,64 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 				console.error("[chat] could not say that a waiting message was not read:", err)
 			);
 		}
-		return;
+		return "unread";
 	}
-	// Still given to the turn until its row is saved: a save meanwhile, or a refused row, keeps the
-	// mark, so a process that dies says it may not have been read rather than nothing.
+	// Still given to the turn until its row is saved: a save meanwhile keeps the mark, so a process
+	// that dies then says it may not have been read rather than nothing.
 	lineUp(context, entry, item);
-	if (chat.closed) {
-		// Closing, it starts nothing more; its row keeps it for the Chat that opens it next, and the
-		// close saves the entry with its place.
-		try {
-			await saveRow(context, item);
-			delete (entry as MemberEntry).turnGiven;
-		} catch (err) {
-			console.error("[chat] could not save a message's place in line:", err);
-		}
-		return;
+	// Closing, it starts nothing more: its row keeps it for the Chat that opens it next, and the close
+	// saves the entry with its place.
+	let closing = chat.closed;
+	// Whether a turn the line starts for it meanwhile began, its start saved (`true`), or why not.
+	let began = Promise.withResolvers<true | LetGo>();
+	item.delivered = outcome => began.resolve(outcome);
+	if (!closing) {
+		joinLine(context, item);
+		announce(context.server, context.room, entry);
 	}
-	joinLine(context, item);
-	announce(context.server, context.room, entry);
-	try {
-		await saveRow(context, item);
-		// No longer given to a turn: it waits in line, saved with its place.
-		delete (entry as MemberEntry).turnGiven;
-		await context.persist();
-	} catch (err) {
+	let unsaved = (err: unknown) => {
 		console.error("[chat] could not save a message's place in line:", err);
+		return false;
+	};
+	let rowKept = await saveRow(context, item).then(() => true, unsaved);
+	// No longer given to a turn: it waits in line with its row, or it is let go, which says so.
+	delete (entry as MemberEntry).turnGiven;
+	if (closing && rowKept) return "reached";
+	let placeKept = rowKept && !closing && await context.persist().then(() => true, unsaved);
+	if (!closing) {
+		let at = chat.queue.indexOf(item);
+		if (at === -1) {
+			// Let go meanwhile, for another reason, which said so.
+			if (entry.queued?.started === undefined) return "unread";
+			// Started from the line meanwhile: with its own place saved it is kept either way, else only
+			// once that turn has begun, its start saved.
+			return placeKept || await began.promise === true ? "reached" : "unread";
+		}
+		if (placeKept) return "reached";
+		chat.queue.splice(at, 1);
+		reline(context);
 	}
+	leave(entry);
+	settleItem(item);
+	if (rowKept) dropRow(context, item.entry);
+	// Said with whatever is saved next, closing or not, so it is never let go without a word.
+	say(chat, context.server, context.room, {
+		id: ulid(),
+		author: { kind: "system" },
+		text: unread(item.handle, LINE_UNSAVED),
+		ts: now(),
+	});
+	announce(context.server, context.room, entry);
+	if (!closing) {
+		await context.persist().catch(err =>
+			console.error("[chat] could not say that a waiting message was not read:", err)
+		);
+	}
+	return "unread";
 }
+
+/** Why a message given up its place in line was not read: it couldn't be saved there. */
+const LINE_UNSAVED = "its place in line couldn't be saved. Send it again.";
 
 /**
  * Marks a message given to the running turn, whose machine did not confirm taking it, as one that
@@ -3869,8 +3908,9 @@ export async function invoke(
 			return undefined;
 		}
 		// An instruction already posted by an earlier call that waits in line, or whose turn started
-		// from it, is not started again: it reached, or will reach, a turn of its own.
-		if (posted?.queued) {
+		// from it, is not started again: it reached, or will reach, a turn of its own. One the line let
+		// go unread is delivered again, as one never delivered.
+		if (posted?.queued?.position !== undefined || posted?.queued?.started !== undefined) {
 			if (verified) rememberCheckout(room, verified);
 			if (posted.queued.machine && posted.queued.position !== undefined) keep?.waiting();
 			awaiting(chat, invoked.delivered)?.tell("reached");
@@ -3996,8 +4036,8 @@ export async function invoke(
 				invoked: true,
 				...(settled ? { settled } : {}),
 			};
-			await lineUpSaved(context, entry, behind);
-			waiter?.tell("reached");
+			let reached = await lineUpSaved(context, entry, behind);
+			waiter?.tell(reached);
 		} else if (steer) {
 			announce(server, room, entry);
 			let given = give(context, {
@@ -7368,7 +7408,12 @@ async function startQueued(
 			stopAfterPersistenceFailure(chat, server, room);
 			return "closed";
 		}
-		if (chat.closed) return "closed";
+		if (chat.closed) {
+			// Its start is saved, but its turn won't begin here: whoever waits to hear is told so.
+			item.delivered?.("closed");
+			settleItem(item);
+			return "closed";
+		}
 		if (picked.removed.length) {
 			broadcast(server, room, { kind: "chat:removed", ts: 0, ids: picked.removed });
 		}
