@@ -2031,13 +2031,13 @@ test.each([
 	"a build whose machine never comes back after a restart ends as disconnected after %s",
 	async (_name, resumeMs, window) => {
 		let context = await setup({ resumeMs });
-		let clock = clockFor(context);
+		let clocks = clocksFor(context);
 		try {
 			let { claim } = await running(context);
 			context.restart();
 			await context.call(context.path);
 			let after = async (ms: number) => {
-				await clock.advance(ms);
+				await clocks.advance(ms);
 				await context.implementations.sweep();
 				return context.plan.builds.at(-1)!;
 			};
@@ -2052,6 +2052,7 @@ test.each([
 			}, null);
 			expect(late.content?.[0].text ?? late.error).toMatch(/^build-inactive/);
 		} finally {
+			clocks.restore();
 			setSystemTime();
 			await Plan.close(context.plan);
 		}
@@ -2060,13 +2061,13 @@ test.each([
 
 test("a build whose machine comes back without it after a restart ends as stopped responding", async () => {
 	let context = await setup();
-	let clock = clockFor(context);
+	let clocks = clocksFor(context);
 	try {
 		let { connection } = await running(context);
 		context.restart();
 		await context.call(context.path);
 		let after = async (ms: number) => {
-			await clock.advance(ms);
+			await clocks.advance(ms);
 			await context.implementations.sweep();
 			return context.plan.builds.at(-1)!;
 		};
@@ -2081,6 +2082,35 @@ test("a build whose machine comes back without it after a restart ends as stoppe
 			error: "Your local agent stopped responding.",
 		});
 	} finally {
+		clocks.restore();
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
+test("a step of the wall clock after a restart neither ends the window a build's machine may come back in, nor its allowance once it has", async () => {
+	let context = await setup();
+	let clocks = clocksFor(context);
+	try {
+		let { connection } = await running(context);
+		context.restart();
+		await context.call(context.path);
+		let sweep = async () => {
+			await context.implementations.sweep();
+			return context.plan.builds.at(-1)!;
+		};
+		// The wall clock alone steps 20 minutes on, past the whole window, two minutes after the
+		// restart: the build's machine may still come back.
+		await clocks.advance(120_000);
+		await clocks.step(20 * 60_000);
+		expect(await sweep()).toMatchObject({ state: "running" });
+		// It comes back, and the wall clock steps again before its connector has had its allowance.
+		await reconnect(context, connection.machineToken);
+		await clocks.advance(5_000);
+		await clocks.step(2 * 60_000);
+		expect(await sweep()).toMatchObject({ state: "running" });
+	} finally {
+		clocks.restore();
 		setSystemTime();
 		await Plan.close(context.plan);
 	}

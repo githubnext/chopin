@@ -388,3 +388,21 @@ test("a person's machine's opens aren't kept with the pool's", () => {
 	for (let index = 0; index < 5; index++) personConnect(connections, `alice-${index}`);
 	expect(connections.poolOpenRecord()).toEqual({ machines: 0, opens: 0 });
 });
+
+test("a machine's newest connection is the one it opened last, and how long it has been connected counts on the clock that only moves forward, whatever the wall clock says", () => {
+	let now = 10_000_000;
+	let elapsed = 0;
+	let connections = new Connections(() => now, undefined, undefined, () => elapsed);
+	let first = shared(connections, 1);
+	elapsed += 5_000;
+	// The wall clock steps back an hour before the machine opens its second connection.
+	now -= 60 * 60_000;
+	let second = shared(connections, 1);
+	expect(connections.newest("machine")?.id).toBe(second.id);
+	expect(connections.newest("machine")?.id).not.toBe(first.id);
+	// Ten seconds on, the wall clock 70: the machine has been connected 15 seconds, since its first
+	// connection opened.
+	now += 70_000;
+	elapsed += 10_000;
+	expect(connections.connectedFor("machine")).toBe(15_000);
+});

@@ -243,8 +243,6 @@ export class Connections {
 	#runs = new Map<string, string>();
 	/** When each connection that ended in the last hour ended, by id. */
 	#ended = new Map<string, number>();
-	/** When each live connection opened, by id. */
-	#opened = new Map<string, number>();
 	/** When each live connection opened on the clock that only moves forward (`elapsed`). */
 	#openedElapsed = new Map<string, number>();
 	/** The order this process opened each connection it knows (`known`) in, from 1. */
@@ -418,7 +416,6 @@ export class Connections {
 		if (about.draining) this.#ownDraining.add(connection.id);
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
-		this.#opened.set(connection.id, this.now());
 		this.#openedElapsed.set(connection.id, this.elapsed());
 		this.#openOrder.set(connection.id, ++this.#opens);
 		if (machine.owner === POOL_OWNER) {
@@ -501,10 +498,16 @@ export class Connections {
 			value.machineId === machineId && value.expiresAt > this.now()
 		);
 	}
-	/** Since when a paired machine has been connected: its oldest live connection's opening. */
-	connectedSince(machineId: string) {
-		let opened = this.machine(machineId).map(value => this.#opened.get(value.id) ?? this.now());
-		return opened.length ? Math.min(...opened) : undefined;
+	/**
+	 * How long a paired machine has been connected: since its oldest live connection opened, on the
+	 * clock that only moves forward, so a step of the wall clock neither ages it nor makes it
+	 * younger. None while it has no live connection.
+	 */
+	connectedFor(machineId: string) {
+		let ages = this.machine(machineId).map(value =>
+			this.elapsed() - (this.#openedElapsed.get(value.id) ?? this.elapsed())
+		);
+		return ages.length ? Math.max(...ages) : undefined;
 	}
 	/**
 	 * How long a machine has been back on a live connection it opened after `since`, one of its
@@ -878,7 +881,6 @@ export class Connections {
 		let connection = this.#connections.get(id);
 		this.#connections.delete(id);
 		this.#ownDraining.delete(id);
-		this.#opened.delete(id);
 		this.#openedElapsed.delete(id);
 		if (connection) this.#ended.set(id, this.now());
 		for (let key of this.#runTokens.keys()) {
@@ -894,11 +896,14 @@ export class Connections {
 	endedAt(id: string) {
 		return this.#ended.get(id);
 	}
-	/** The live connection of a machine that opened last, which its connector polls on now. */
+	/**
+	 * The live connection of a machine that opened last, in the order this process opened them,
+	 * which its connector polls on now.
+	 */
 	newest(machineId: string) {
 		return this.machine(machineId).reduce<Connection | undefined>(
 			(found, value) =>
-				!found || (this.#opened.get(value.id) ?? 0) >= (this.#opened.get(found.id) ?? 0)
+				!found || (this.#openOrder.get(value.id) ?? 0) >= (this.#openOrder.get(found.id) ?? 0)
 					? value
 					: found,
 			undefined,
