@@ -431,6 +431,32 @@ test("a stopped turn's late owner lookup changes nothing of the next turn's open
 	await context.chat.running;
 });
 
+test("a stopped turn's session that fails to open late leaves the next turn's ready session as it is", async () => {
+	let { context, prompts, releases, turnOpened } = await setup();
+	let normal = context.openPlannerSession!;
+	let late = Promise.withResolvers<void>();
+	context.openPlannerSession = async () => {
+		await late.promise;
+		throw new Error("The machine went away.");
+	};
+	let stopped = await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await Bun.sleep(20);
+	expect(Chat.stopDraft(context, stopped.ok ? stopped.draft.id : "", "silent")).toBe(true);
+	await context.chat.running;
+	context.openPlannerSession = normal;
+	let started = turnOpened();
+	await Chat.draftTasks(context, "ana", 3, "Prepare.", "@ana asked.");
+	await started;
+	expect(prompts.at(-1)).toBe("@ana: Prepare.");
+	// Only now does the stopped turn's open fail: the next turn's session stays ready.
+	late.resolve();
+	await Bun.sleep(20);
+	expect((await context.auth.storage.channels.readAgent(context.room, new Date()))?.agent?.status)
+		.toBe("ready");
+	releases.at(-1)!();
+	await context.chat.running;
+});
+
 test("a stop meant for a draft that has ended leaves the next draft running", async () => {
 	let { context, releases, turnOpened } = await setup();
 	let started = turnOpened();
