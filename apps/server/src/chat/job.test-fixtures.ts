@@ -72,6 +72,7 @@ export async function reopened(h: ReturnType<typeof harness>, rows = h.line) {
 		entries: restored.entries,
 		queue: restored.queue,
 		...(restored.staleRows ? { staleRows: restored.staleRows } : {}),
+		...(restored.senders ? { senders: restored.senders } : {}),
 	});
 	return next;
 }

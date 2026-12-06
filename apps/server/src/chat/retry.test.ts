@@ -7,7 +7,7 @@ import { expect, test } from "bun:test";
 
 import * as Chat from "./service";
 import { retryTarget } from "./retry";
-import { harness, installJobCleanup, member, until } from "./job.test-fixtures";
+import { harness, installJobCleanup, member, reopened, until } from "./job.test-fixtures";
 import { PlannerDisconnectedError, PlannerLinkClosedError } from "../harness/remote/link";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
@@ -211,17 +211,32 @@ for (
 	});
 }
 
-test("a reply nobody's message asked for, cut off as its machine disconnected, says so without offering anyone a Retry", async () => {
-	let h = recording();
-	void Chat.instruct(h.context, "ana", "Apply the comment.", "Comment accepted.");
-	await until(() => h.prompts.length > 0);
-	h.emitPart({ type: "error", error: new PlannerLinkClosedError() });
-	h.emit("session.idle");
-	await until(() => !h.chat.busy);
-	let notice = h.chat.entries.at(-1)!;
-	expect(notice.turnFailure).toEqual({ kind: "dropped" });
-	expect(notice.text).toBe("This session's machine disconnected during this reply.");
-});
+for (
+	let [how, cut, words] of [
+		[
+			"closed for good",
+			() => new PlannerLinkClosedError(),
+			"This session's machine disconnected during this reply.",
+		],
+		[
+			"kept for its client",
+			() => new PlannerDisconnectedError(),
+			"This session's machine disconnected during this reply. Its open questions are kept.",
+		],
+	] as const
+) {
+	test(`a reply nobody's message asked for, cut off as its machine's link was ${how}, says so without offering anyone a Retry`, async () => {
+		let h = recording();
+		void Chat.instruct(h.context, "ana", "Apply the comment.", "Comment accepted.");
+		await until(() => h.prompts.length > 0);
+		h.emitPart({ type: "error", error: cut() });
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		let notice = h.chat.entries.at(-1)!;
+		expect(notice.turnFailure).toEqual({ kind: "dropped" });
+		expect(notice.text).toBe(words);
+	});
+}
 
 test("a Retry whose machine goes again while its account is checked starts nothing, and the cut-off reply stays", async () => {
 	let h = recording();
@@ -274,6 +289,49 @@ test("only the sender may retry, only the latest failure, and nothing changes wh
 	expect(h.chat.entries).toEqual(before);
 	expect(h.chat.busy).toBe(false);
 	expect(h.given).toHaveLength(1);
+});
+
+test("only the account that sent the message may retry it, whatever login another account has now", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let before = [...h.chat.entries];
+	// Another account that holds the sender's login now, as after a rename on GitHub.
+	let other: Frame[] = [];
+	await Chat.retry(
+		h.context,
+		{
+			data: { handle: "ana", principalId: "U_someone_else" },
+			send: (raw: string) => other.push(JSON.parse(raw) as Frame),
+		} as unknown as Socket,
+		retrying(ask.requestId),
+	);
+	expect(other).toEqual([expect.objectContaining({ kind: "session:error" })]);
+	expect(String(other[0]!.message)).toContain("only the person who sent the message");
+	expect(h.chat.entries).toEqual(before);
+	expect(h.given).toHaveLength(1);
+	// The account that sent it may, and the sender is never shown in Chat.
+	let own: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", own), retrying(ask.requestId));
+	expect(own).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+	expect(JSON.stringify(h.chat.entries.map(Chat.publicEntry))).not.toContain("U_ana");
+});
+
+test("a reply that failed before a restart can't be retried after it, as nothing kept says which account sent it, and says to send it again", async () => {
+	let h = recording();
+	let ask = await failedTurn(h, "draft it", "503");
+	let next = await reopened(h);
+	let before = [...next.chat.entries];
+	let frames: Frame[] = [];
+	await Chat.retry(next.context, speaking("ana", frames), retrying(ask.requestId));
+	expect(frames).toEqual([
+		expect.objectContaining({
+			kind: "session:error",
+			message:
+				"Chopin restarted since this reply failed, so it can't be retried. Send the message again.",
+		}),
+	]);
+	expect(next.chat.entries).toEqual(before);
+	expect(next.chat.busy).toBe(false);
 });
 
 test("the failed attempt is what the agent wrote between the message and its failure; what members said stays", () => {
