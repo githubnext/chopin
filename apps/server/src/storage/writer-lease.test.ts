@@ -67,16 +67,17 @@ describe("WriterLease", () => {
 		}
 	});
 
-	it("ends its hold at the expiry the database gave, though the monotonic clock says there's time left, as after a suspend", async () => {
+	it("ends its hold at its deadline by the wall clock after a suspend, though the monotonic clock says there's time left and the database's clock runs ahead", async () => {
 		let writer = new WriterLease(
 			leases(async () => undefined),
 			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 5_000, retryMs: 60_000 },
 			() => {},
 		);
-		writer.hold(lease(new Date(Date.now() + 60_000)));
+		// The database's clock is two minutes ahead of this machine's, so its expiry reads three minutes away.
+		writer.hold(lease(new Date(Date.now() + 180_000)));
 		expect(writer.holds()).toBe(true);
-		// The process's machine was suspended for two minutes: the wall clock moved on, the monotonic didn't.
-		setSystemTime(new Date(Date.now() + 120_000));
+		// The machine was suspended for a minute: the wall clock moved on, the monotonic didn't.
+		setSystemTime(new Date(Date.now() + 60_000));
 		try {
 			expect(writer.holds()).toBe(false);
 		} finally {
@@ -84,15 +85,14 @@ describe("WriterLease", () => {
 		}
 	});
 
-	it("ends its hold the safety margin before the database's expiry, by the wall clock", () => {
+	it("holds the lease by its own clocks, whatever the database's clock says its expiry is", () => {
 		let writer = new WriterLease(
 			leases(async () => undefined),
 			{ ttlMs: 60_000, renewMs: 60_000, safetyMs: 5_000, retryMs: 60_000 },
 			() => {},
 		);
-		writer.hold(lease(new Date(Date.now() + 4_000)));
-		expect(writer.holds()).toBe(false);
-		writer.hold(lease(new Date(Date.now() + 6_000)));
+		// The database's clock is two minutes behind this machine's.
+		writer.hold(lease(new Date(Date.now() - 60_000)));
 		expect(writer.holds()).toBe(true);
 	});
 
