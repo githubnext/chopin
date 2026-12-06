@@ -749,7 +749,8 @@ export function attach(
  * docs/agent-connection.md states the `restart-notice` rule: connect again at once, and retry a
  * `resume` the server refused with `retry` every 250 ms until the `reconnectWithinMs` the server
  * announced has passed, then on the backend's own backoff (`fallbackMs`). Any other refusal is
- * final and thrown. Resolves with the client that got its sessions back.
+ * final and thrown. Resolves with the client that got its sessions back. `token` may be read
+ * again for each attempt, as a pool runner's Planner reads its renewed credential before each.
  */
 export async function resumeAfterRestart(
 	previous: AgentClient,
@@ -757,7 +758,7 @@ export async function resumeAfterRestart(
 		url: string;
 		document: string;
 		handlers: AgentHandlers;
-		token?: string;
+		token?: string | (() => string);
 		fallbackMs?: number;
 		/** What the client offers, reported again once it has resumed. */
 		capabilities?: CapabilityCatalog;
@@ -769,9 +770,10 @@ export async function resumeAfterRestart(
 	let deadline = Date.now() + (closed.reconnectWithinMs ?? 0);
 	for (let attempts = 1;; attempts++) {
 		try {
+			let token = typeof options.token === "function" ? options.token() : options.token;
 			let client = await connectAgent({
 				url: options.url,
-				token: options.token ?? MEMBER_TOKEN,
+				token: token ?? MEMBER_TOKEN,
 				document: options.document,
 				handlers: options.handlers,
 				resume,
