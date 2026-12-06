@@ -65,6 +65,13 @@ export function whoAll(authors: VersionAuthor[], self: string): string {
 	return `${names[0]}, ${names[1]} and ${others === 1 ? "1 other" : `${others} others`}`;
 }
 
+/** Whose edits an earlier session on show holds, as its bar names them: "Edits by you and Mona". */
+export function editsBy(version: DocumentVersionSummary, self: string): string {
+	let authors = versionAuthors(version);
+	if (authors.length > 1) return `Edits by ${whoAll(authors, self).replace(/^You\b/, "you")}`;
+	return authors[0]?.login === self ? "Your edits" : `${who(authors[0], self)}’s edits`;
+}
+
 /** Everyone whose edits a session holds, first editor first; none for Chopin's own. */
 export function versionAuthors(version: DocumentVersionSummary): VersionAuthor[] {
 	return version.authors?.length ? version.authors : version.author ? [version.author] : [];

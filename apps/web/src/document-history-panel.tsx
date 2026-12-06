@@ -8,6 +8,7 @@ import { createPortal } from "react-dom";
 import {
 	documentHistory,
 	documentVersion,
+	editsBy,
 	historyAge,
 	historyEntries,
 	historyExact,
@@ -334,12 +335,7 @@ export function DocumentVersionBar(
 			mounted.current = false;
 		};
 	}, []);
-	let authors = versionAuthors(version);
-	let name = authors.length > 1
-		? `Edits by ${whoAll(authors, self).replace(/^You\b/, "you")}`
-		: version.author?.login === self
-		? "Your edits"
-		: `${who(version.author, self)}’s edits`;
+	let name = editsBy(version, self);
 	return (
 		<div className="history-version-bar">
 			<button className="btn btn-sm btn-ghost shrink-0" onClick={onBack} type="button">
