@@ -3155,6 +3155,70 @@ describe("the pool", () => {
 		).rejects.toThrow("isn't this document's");
 	});
 
+	it("never logs a document's disk key, and answers none where Key Vault fails or a later check refuses the wake", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(5));
+		let failing = false;
+		let opened: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (failing) throw new Error("Key Vault refused to unwrap a key (403 Forbidden)");
+					let key = await local.unwrap(wrapped, wrapperId, context);
+					await opened?.();
+					return key;
+				},
+			},
+		});
+		let { first, send } = world;
+		let logged: string[] = [];
+		let spies = (["log", "info", "warn", "error"] as const).map(level =>
+			spyOn(console, level).mockImplementation((...words: unknown[]) => {
+				logged.push(words.map(String).join(" "));
+			})
+		);
+		try {
+			await world.visit();
+			await first.poll([]);
+			let wake = async () =>
+				send("/api/connector/snapshot-store", {
+					bearer: first.token,
+					headers: CONNECTOR,
+					body: { planner: await first.credential() },
+				});
+			let key = (await (await wake()).json()).encryption.disk.key as string;
+			failing = true;
+			let unavailable = await wake();
+			let said = await unavailable.text();
+			expect([unavailable.status, JSON.parse(said).error]).toEqual([
+				503,
+				"snapshot-keys-unavailable",
+			]);
+			expect(unavailable.headers.get("retry-after")).toBe("30");
+			// A check after the key opened refuses the wake: an operator revokes the machine meanwhile.
+			failing = false;
+			opened = async () => {
+				opened = undefined;
+				expect(
+					(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} }))
+						.status,
+				).toBe(200);
+			};
+			let refused = await wake();
+			let refusal = await refused.text();
+			expect(refused.status).toBeGreaterThanOrEqual(400);
+			for (let text of [said, refusal, ...logged]) {
+				expect(text).not.toContain(key);
+				expect(text).not.toContain("encryption");
+			}
+		} finally {
+			for (let spy of spies) spy.mockRestore();
+		}
+	});
+
 	it("hands out no wake whose Planner credential storage's clock says is ending, whatever this server's clock says", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
