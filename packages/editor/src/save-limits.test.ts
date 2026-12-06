@@ -88,7 +88,7 @@ function wire(): Transport {
  * updates the shared document gets, and how many edits were too large. `checked` is false for one
  * bound without the limit.
  */
-function room(checked = true) {
+function fresh(checked = true) {
 	let editor = headless.createHeadlessEditor({
 		nodes: REGISTRY.nodes,
 		onError(error) {
@@ -116,6 +116,12 @@ function room(checked = true) {
 			},
 		);
 	}
+	// What others change in the shared document reaches the editor, as the plan editor binds it.
+	binding.root.getSharedType().observeDeep((events, transaction) => {
+		if (transaction.origin !== binding) {
+			yjs.syncYjsChangesToLexical(binding, AWARENESS, events as never, false);
+		}
+	});
 	richText.registerRichText(editor);
 	markdown.registerMarkdownPaste(editor);
 	editor.update(() => {
@@ -126,6 +132,39 @@ function room(checked = true) {
 	let updates: number[] = [];
 	doc.on("update", (update: Uint8Array) => updates.push(update.byteLength));
 	return { editor, doc, updates, refused };
+}
+
+const room = fresh;
+
+/** Appends `n` as Yjs's V1 updates write a number, to build a deletion by hand. */
+function varUint(out: number[], n: number): void {
+	while (n > 0x7f) {
+		out.push(0x80 | (n & 0x7f));
+		n = Math.floor(n / 0x80);
+	}
+	out.push(n);
+}
+
+/**
+ * Text pasted as one run, then every other letter of it deleted by someone else, a range each: what
+ * is left is as many separate items as letters, as text typed a letter at a time in scattered places
+ * is.
+ */
+async function fragmented(room: ReturnType<typeof fresh>, letters: number) {
+	paste(room.editor, { "text/plain": "x".repeat(letters) });
+	await Promise.resolve();
+	let client = room.doc.clientID;
+	let first = Y.decodeUpdate(Y.encodeStateAsUpdate(room.doc)).structs.find(
+		struct => struct.id.client === client && struct.length >= letters,
+	)!;
+	let out: number[] = [0, 1];
+	varUint(out, client);
+	varUint(out, Math.floor(letters / 2));
+	for (let i = 0; i + 1 < letters; i += 2) {
+		varUint(out, first.id.clock + i);
+		varUint(out, 1);
+	}
+	Y.applyUpdate(room.doc, Uint8Array.from(out), "someone else");
 }
 
 function text(editor: LexicalEditor): string {
@@ -339,6 +378,75 @@ it("undoes a change of a node's properties too large to share", async () => {
 			expect(updates).toEqual([]);
 		} else {
 			expect(Math.max(...updates)).toBeGreaterThan(limits.MAX_UPDATE_BYTES);
+		}
+	}
+});
+
+it(
+	"undoes a deletion whose record of ranges would be larger than the server takes, and shares one however large that isn't",
+	async () => {
+		for (let checked of [false, true]) {
+			let scattered = room(checked);
+			await fragmented(scattered, 300_000);
+			let sent = scattered.updates.length;
+			editor: {
+				let { editor } = scattered;
+				editor.update(() => {
+					lexical.$getRoot().select(0, lexical.$getRoot().getChildrenSize());
+					(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
+				}, { discrete: true });
+			}
+			await Promise.resolve();
+			if (checked) {
+				expect(scattered.refused.count).toBe(1);
+				expect(scattered.updates).toHaveLength(sent);
+			} else {
+				expect(Math.max(...scattered.updates.slice(sent))).toBeGreaterThan(limits.MAX_UPDATE_BYTES);
+			}
+		}
+
+		// The same amount of text in one run is one range to delete.
+		let whole = room();
+		paste(whole.editor, { "text/plain": "x".repeat(300_000) });
+		await Promise.resolve();
+		let sent = whole.updates.length;
+		whole.editor.update(() => {
+			lexical.$getRoot().select(0, lexical.$getRoot().getChildrenSize());
+			(lexical.$getSelection() as import("lexical").RangeSelection).removeText();
+		}, { discrete: true });
+		await Promise.resolve();
+		expect(whole.refused.count).toBe(0);
+		expect(whole.updates.length).toBeGreaterThan(sent);
+		expect(whole.updates.slice(sent).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(1024);
+	},
+	60_000,
+);
+
+it("undoes a move of more than the server takes in one update, which the shared document gets anew", async () => {
+	for (let checked of [false, true]) {
+		let { editor, updates, refused } = room(checked);
+		// Two paragraphs of 300 KiB each, each shared on its own, after "kept".
+		for (let i = 0; i < 2; i++) {
+			editor.update(() => {
+				let paragraph = lexical.$createParagraphNode().append(
+					lexical.$createTextNode("y".repeat(300 * 1024)),
+				);
+				lexical.$getRoot().append(paragraph);
+			}, { discrete: true });
+		}
+		let sent = updates.length;
+		// Both moved before "kept", in one edit.
+		editor.update(() => {
+			let [kept, first, second] = lexical.$getRoot().getChildren();
+			kept!.insertBefore(first!);
+			kept!.insertBefore(second!);
+		}, { discrete: true });
+		await Promise.resolve();
+		if (checked) {
+			expect(refused.count).toBe(1);
+			expect(updates).toHaveLength(sent);
+		} else {
+			expect(Math.max(...updates.slice(sent))).toBeGreaterThan(limits.MAX_UPDATE_BYTES);
 		}
 	}
 });
