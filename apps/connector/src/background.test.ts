@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
-import { background, every, later } from "./background";
+import { atMost, background, every, later } from "./background";
 import { unwatched } from "./testing/unwatched";
 
 let restore: Array<() => void> = [];
@@ -151,6 +151,35 @@ test(
 		expect(lines).toContain("chopin couldn't ask Chopin (offline), and goes on.");
 		expect(lines).toContain("chopin couldn't renew the token (refused), and goes on.");
 		expect(lines.filter(line => line.includes("check the drain")).length).toBeGreaterThanOrEqual(2);
+	},
+	60_000,
+);
+
+test(
+	"a wait of at most so long ends with what it waited on, or with nothing once the time is up",
+	async () => {
+		expect(await atMost(Promise.resolve("exited"), 60_000)).toBe("exited");
+		expect(await atMost(new Promise(() => {}), 1)).toBeUndefined();
+		await expect(atMost(Promise.reject(new Error("refused")), 60_000)).rejects.toThrow("refused");
+	},
+	60_000,
+);
+
+test(
+	"a wait of at most so long that is over leaves no timer to keep chopin's process alive",
+	async () => {
+		// Ended by what it waited on, and by failing, each well before a minute: the process ends then, not
+		// once the minute is up.
+		let child = Bun.spawn([
+			process.execPath,
+			"-e",
+			`import { atMost } from ${JSON.stringify(join(import.meta.dir, "background.ts"))};
+		await atMost(Promise.resolve(), 60_000);
+		await atMost(Promise.reject(new Error("refused")), 60_000).catch(() => {});`,
+		], { stdout: "ignore", stderr: "pipe" });
+		let ended = await Promise.race([child.exited, Bun.sleep(30_000).then(() => "still running")]);
+		child.kill("SIGKILL");
+		expect(ended, await new Response(child.stderr).text()).toBe(0);
 	},
 	60_000,
 );

@@ -44,7 +44,7 @@ import {
 	type SessionStore,
 	stopLaunchStore,
 } from "./machine-store";
-import { background, later } from "./background";
+import { atMost, background, later } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
 import { type LaunchLines, launchLines } from "./launch-lines";
 
@@ -1024,7 +1024,7 @@ async function launch(
 	// Windows its process id may already belong to another process, so nothing more is stopped.
 	if (how === undefined || process.platform !== "win32") await stopBackend(child);
 	how ??= await exited;
-	await Promise.race([drained, Bun.sleep(500)]);
+	await atMost(drained, 500);
 	let reason = startFailureReason(tail);
 	return { how, ...(reason ? { reason } : {}), ...(noRoom ? {} : { heard }) };
 }
