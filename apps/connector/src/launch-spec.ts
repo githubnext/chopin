@@ -222,17 +222,20 @@ export const PREPARE = [
  * `GIT_WORK_TREE`, none of the launch's variables (so none of its credentials), no system or user
  * settings, no hooks or file monitor, and only local fetches. The restored HEAD and branch are read
  * and written as files, never through Git, and only where no part of their path is a link; the
- * branch moves by renaming a file made beside it. If the files or the branch can't move, the files
- * are put back as they were; if they can't be, the agent doesn't start. A restored
+ * branch moves by renaming a file made beside it. It moves only when every file the head adds is
+ * absent beforehand along a path with no links, and no entry changes type. If the files or the
+ * branch can't move, the files it added are removed and the restored ones written back; if that
+ * fails, the agent doesn't start. A restored
  * repository whose objects borrow from elsewhere, or whose index or objects are links, stays as it is.
  */
 export const FAST_FORWARD = [
 	'H="$CHOPIN_GUEST_HEAD"; S="$CHOPIN_GUEST_SOURCE"; unset CHOPIN_GUEST_HEAD CHOPIN_GUEST_SOURCE',
 	'W=$(pwd -P); D="$W/.git"; T=$(mktemp -d 2>/dev/null) || exec "$@"',
 	'g() { env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_DIR="$T" GIT_WORK_TREE="$W" GIT_OBJECT_DIRECTORY="$D/objects" GIT_INDEX_FILE="$D/index" git -c safe.directory=\'*\' -c core.bare=false -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.allow=never -c protocol.file.allow=always "$@"; }',
-	'plain() { p="$D"; set -f; IFS=/; for part in $1; do p="$p/$part"; if [ -L "$p" ]; then unset IFS; set +f; return 1; fi; done; unset IFS; set +f; [ ! -e "$D/$1" ] || [ -f "$D/$1" ]; }',
-	'back() { g read-tree --reset "$c" >/dev/null 2>&1 && g checkout-index -a -f >/dev/null 2>&1 \\',
-	' && { g diff-tree -r -z --name-only --no-commit-id --diff-filter=A "$c" "$H" | (cd "$W" && xargs -0 rm -f --); } \\',
+	'plain() { p="$1"; set -f; IFS=/; for part in $2; do p="$p/$part"; if [ -L "$p" ]; then unset IFS; set +f; return 1; fi; done; unset IFS; set +f; }',
+	'fresh() { while IFS= read -r a; do plain "$W" "$a" && [ ! -e "$W/$a" ] || return 1; done < "$T/added"; }',
+	'back() { while IFS= read -r a; do plain "$W" "$a" && rm -f -- "$W/$a" || return 1; done < "$T/added" \\',
+	' && g read-tree --reset "$c" >/dev/null 2>&1 && g checkout-index -a -f >/dev/null 2>&1 \\',
 	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ]; }',
 	"c=; ref=HEAD; n=; stuck=",
 	'if [ -d "$D" ] && [ ! -L "$D" ] && [ -d "$D/objects" ] && [ ! -L "$D/objects" ] && [ ! -e "$D/objects/info/alternates" ] \\',
@@ -242,7 +245,7 @@ export const FAST_FORWARD = [
 	' head=$(cat "$D/HEAD")',
 	' case "$head" in',
 	`  "ref: refs/heads/"*) ref=\${head#ref: }; case "$ref" in *..*|*//*|*/) ref=;; esac`,
-	'   if [ -n "$ref" ] && plain "$ref"; then',
+	'   if [ -n "$ref" ] && plain "$D" "$ref" && { [ ! -e "$D/$ref" ] || [ -f "$D/$ref" ]; }; then',
 	'    if [ -f "$D/$ref" ]; then c=$(cat "$D/$ref"); else c=$(awk -v r="$ref" \'$2 == r { print $1 }\' "$D/packed-refs" 2>/dev/null); fi',
 	"   fi;;",
 	"  *) c=$head;;",
@@ -250,13 +253,17 @@ export const FAST_FORWARD = [
 	"fi",
 	`if expr "$c" : '[0-9a-f]\\{40\\}$' >/dev/null && [ "\${#c}" -eq 40 ] && mkdir "$T/refs" "$T/objects" \\`,
 	' && printf \'[core]\\n\\trepositoryformatversion = 0\\n\' > "$T/config" && printf \'%s\\n\' "$c" > "$T/HEAD" \\',
-	' && mkdir -p "$(dirname "$D/$ref")" && plain "$ref" && n=$(mktemp "$(dirname "$D/$ref")/.chopin-head.XXXXXX") \\',
+	' && mkdir -p "$(dirname "$D/$ref")" && plain "$D" "$ref" && { [ ! -e "$D/$ref" ] || [ -f "$D/$ref" ]; } \\',
+	' && n=$(mktemp "$(dirname "$D/$ref")/.chopin-head.XXXXXX") \\',
 	' && changes=$(g status --porcelain 2>/dev/null) && [ -z "$changes" ] \\',
 	' && g fetch -q --no-tags --no-recurse-submodules "$S" "$H" >/dev/null 2>&1 \\',
-	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null && printf \'%s\\n\' "$H" > "$n"',
+	' && g merge-base --is-ancestor "$c" "$H" 2>/dev/null \\',
+	' && g diff-tree -r --name-only --no-commit-id --diff-filter=A "$c" "$H" > "$T/added" 2>/dev/null \\',
+	' && ! grep -q \'^"\' "$T/added" && [ -z "$(g diff-tree -r --name-only --no-commit-id --diff-filter=T "$c" "$H")" ] \\',
+	' && fresh && printf \'%s\\n\' "$H" > "$n"',
 	"then",
 	' if g read-tree -u -m "$c" "$H" >/dev/null 2>&1; then',
-	'  { plain "$ref" && mv -f "$n" "$D/$ref" 2>/dev/null && [ -f "$D/$ref" ] && [ ! -e "$n" ]; } || back || stuck=1',
+	'  { plain "$D" "$ref" && [ ! -d "$D/$ref" ] && mv -f "$n" "$D/$ref" 2>/dev/null && [ -f "$D/$ref" ] && [ ! -e "$n" ]; } || back || stuck=1',
 	" else back || stuck=1; fi",
 	"fi",
 	'[ -z "$n" ] || rm -f "$n"',
