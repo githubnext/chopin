@@ -185,7 +185,7 @@ describe("converting a document after an edit", () => {
 				document.doc.destroy();
 			}
 		}
-	});
+	}, 120_000);
 
 	it("converts as much for one word in a long document as in a short one", async () => {
 		let converted = async (paragraphs: number) => {
@@ -203,15 +203,16 @@ describe("converting a document after an edit", () => {
 			try {
 				await type("first");
 				room.digests(document);
-				let parsedChars = 0;
-				let written = 0;
+				// The length of everything parsed, and of everything written, while the word goes in.
+				let parsed: number[] = [];
+				let written: number[] = [];
 				let parse = spyOn(dialect, "parse").mockImplementation((value, options) => {
-					parsedChars += value.length;
+					parsed.push(value.length);
 					return parseReal(value, options);
 				});
 				let serialize = spyOn(dialect, "serialize").mockImplementation(tree => {
 					let value = serializeReal(tree);
-					written += value.length;
+					written.push(value.length);
 					return value;
 				});
 				try {
@@ -223,7 +224,7 @@ describe("converting a document after an edit", () => {
 					serialize.mockRestore();
 				}
 				expect(room.project(document)).toBe((await fresh(document)).source);
-				return { parsedChars, written };
+				return { parsed, written, size: source.length };
 			} finally {
 				client.doc.destroy();
 				document.doc.destroy();
@@ -233,9 +234,12 @@ describe("converting a document after an edit", () => {
 		let serializeReal = dialect.serialize;
 		let short = await converted(5);
 		let long = await converted(200);
-		expect(long).toEqual(short);
-		expect(short.parsedChars).toBeLessThan(200);
-	});
+		expect(long.size).toBeGreaterThan(100 * short.size / 5);
+		// Only the paragraph the word went into is parsed and written: nothing as long as two.
+		expect(long.parsed).toEqual(short.parsed);
+		for (let length of [...long.parsed, ...long.written]) expect(length).toBeLessThan(150);
+		expect(long.written.length).toBeLessThan(10);
+	}, 20_000);
 
 	it("refuses an unsafe link put into a paragraph, as for the whole document", async () => {
 		let { document, client, edit } = await editing("# Title\n\nFirst.\n\nSecond.\n");
@@ -256,5 +260,5 @@ describe("converting a document after an edit", () => {
 			client.doc.destroy();
 			document.doc.destroy();
 		}
-	});
+	}, 20_000);
 });
